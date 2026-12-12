@@ -19,6 +19,15 @@ pub struct Unit {
     bodies: Vec<u8>,
 }
 
+/// The last byte is the version of the format. The length of the facts follows.
+const MAGIC: &[u8; 8] = b"mordant\x01";
+
+/// Where the facts of a file start, if it is whole and of this format.
+pub(crate) fn facts_start(bytes: &[u8]) -> Option<usize> {
+    let (len, rest) = bytes.strip_prefix(MAGIC)?.split_first_chunk()?;
+    (u64::from_le_bytes(*len) == rest.len() as u64).then_some(bytes.len() - rest.len())
+}
+
 impl Unit {
     /// Where the body starts, for [`Func::body`].
     pub fn add_body(&mut self, body: &Body) -> u32 {
@@ -42,6 +51,8 @@ impl Unit {
         table(&mut out, &self.funcs);
         table(&mut out, &self.levels);
         out.extend(self.bodies);
+        let len = (out.len() as u64).to_le_bytes();
+        out.splice(..0, MAGIC.iter().copied().chain(len));
         out
     }
 }

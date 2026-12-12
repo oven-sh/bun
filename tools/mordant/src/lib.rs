@@ -222,6 +222,9 @@ pub struct MordantConfig {
     /// The keys that the lints of `mordant_world` read.
     #[serde(skip)]
     pub world: mordant_world::Config,
+    /// The keys of [`RETIRED_KEYS`] that the file has.
+    #[serde(skip)]
+    pub retired: Vec<&'static str>,
 }
 
 /// Called by `mordant-driver` once per compiler session, before any lint
@@ -236,6 +239,18 @@ pub fn register_lints(sess: &rustc_session::Session, s: &mut rustc_lint::LintSto
     };
     let config: &'static MordantConfig = Box::leak(Box::new(config));
     baseline::setup(&config.baseline);
+    for (old, new) in baseline_file::RENAMED {
+        if config.disabled.iter().any(|it| it == old) {
+            sess.dcx().warn(format!(
+                "mordant: `disabled` in mordant.toml names `{old}`, which was renamed to `{new}`"
+            ));
+        }
+    }
+    for key in &config.retired {
+        sess.dcx().warn(format!(
+            "mordant: `{key}` in mordant.toml has no effect any more; remove it"
+        ));
+    }
     let unknown = register(config, s, sess.is_test_crate());
     if !unknown.is_empty() {
         sess.dcx().warn(format!(
@@ -285,11 +300,13 @@ fn parse_config(text: &str) -> Result<MordantConfig, toml::de::Error> {
     let mut table: toml::Table = toml::from_str(text)?;
     match table.remove(env!("CARGO_PKG_NAME")) {
         Some(toml::Value::Table(mut table)) => {
-            table.retain(|key, _| !RETIRED_KEYS.contains(&key));
+            let retired = (RETIRED_KEYS.iter().copied()).filter(|it| table.remove(*it).is_some());
+            let retired = retired.collect();
             let (world, rest): (Vec<_>, Vec<_>) =
                 (table.into_iter()).partition(|it| mordant_world::Config::has_key(&it.0));
             Ok(MordantConfig {
                 world: toml::Table::from_iter(world).try_into()?,
+                retired,
                 ..toml::Table::from_iter(rest).try_into()?
             })
         }
@@ -413,7 +430,9 @@ fn register(
     // In a test build too, where it writes only the `.over` file.
     r.add_pass(true, Vec::new(), || BaselineWriter);
     r.groups();
-    r.store.register_renamed("parallel_bools", "bool_cluster");
+    for (old, new) in baseline_file::RENAMED {
+        r.store.register_renamed(old, new);
+    }
     unknown_names(disabled, &r.known)
 }
 
@@ -493,7 +512,7 @@ fn resolve_disabled(written: &[String]) -> Vec<String> {
     for entry in written {
         match names::group_members(entry) {
             Some(members) => disabled.extend(members.iter().map(|m| m.to_string())),
-            None => disabled.push(entry.clone()),
+            None => disabled.push(baseline_file::current_name(entry).to_string()),
         }
     }
     disabled
@@ -569,7 +588,7 @@ fn unknown_key_is_an_error_naming_it() {
 fn retired_keys_are_still_accepted() {
     for key in RETIRED_KEYS {
         let parsed = parse_config(&format!("[mordant]\n{key} = 1\n")).expect("the old key parses");
-        assert_eq!(parsed, MordantConfig::default());
+        assert_eq!(parsed.retired, [*key]);
     }
 }
 

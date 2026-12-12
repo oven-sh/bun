@@ -4,7 +4,7 @@
 //!     cargo run --release -p mordant_world --example world -- <facts directory> judge [lint]..
 //!     cargo run --release -p mordant_world --example world -- <facts directory> show <end of a path>
 
-use mordant_world::{Config, Lint, World, judge};
+use mordant_world::{Config, Lint, World, header, judge};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,7 +14,8 @@ fn main() {
     let files = std::fs::read_dir(dir).expect("the directory of the facts");
     let units = (files.flatten().map(|it| it.path()))
         .filter(|path| path.extension().is_some_and(|it| it == "facts"))
-        .map(|path| std::fs::read(path).expect("a unit's facts"));
+        .map(|path| std::fs::read(path).expect("a unit's facts"))
+        .inspect(|it| assert!(header(it).is_some(), "facts of another format"));
     let worlds = World::load(units.collect(), |_| false);
     if command == "show" {
         for world in worlds {

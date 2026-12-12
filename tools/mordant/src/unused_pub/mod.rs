@@ -227,10 +227,11 @@ impl<'tcx> LateLintPass<'tcx> for UnusedPub {
                         .filter(|id| cx.effective_visibilities.is_reachable(**id))
                         .filter_map(|id| own_ref(cx, *id)),
                 );
-                records::write_refs(&unit.refs(dir), &refs);
+                written(cx, records::write_refs(&unit.refs(dir), &refs));
                 if !self.is_test && !self.is_proc_macro {
                     let section = crate::baseline::section_name(cx);
-                    records::write_defs(&unit.defs(dir), &section, defs.iter().map(|(.., d)| d));
+                    let defs = defs.iter().map(|(.., d)| d);
+                    written(cx, records::write_defs(&unit.defs(dir), &section, defs));
                 }
             }
         }
@@ -269,6 +270,14 @@ pub(crate) fn this_unit(cx: &LateContext<'_>) -> Option<(PathBuf, Unit)> {
             extra_filename: cx.tcx.sess.opts.cg.extra_filename.clone(),
         },
     ))
+}
+
+/// Fails the compilation, or `cargo mordant` would read the record of an earlier one.
+pub(crate) fn written(cx: &LateContext<'_>, result: Result<(), records::NotWritten>) {
+    if let Err(records::NotWritten { path, cause }) = result {
+        let path = path.display();
+        (cx.tcx.dcx()).err(format!("mordant: could not write `{path}`: {cause}"));
+    }
 }
 
 impl UnusedPub {

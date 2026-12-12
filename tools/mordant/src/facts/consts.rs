@@ -6,13 +6,20 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
 use rustc_middle::mir::{self, Body, ConstOperand, ConstValue};
 use rustc_middle::ty::{self, Ty, TypeVisitableExt, TypingEnv};
-use rustc_span::sym;
+use rustc_span::{Span, sym};
 
 use super::items::Recorder;
 
 const MAX_BYTES: usize = 64;
 const MAX_ITEMS: usize = 32;
 const MAX_DEPTH: usize = 4;
+const OPTIONS: &[&str] = &[
+    "debug_assertions",
+    "feature",
+    "overflow_checks",
+    "panic",
+    "test",
+];
 
 impl<'tcx> Recorder<'tcx> {
     /// `promoted` has the value of each of the body's borrowed constants.
@@ -20,6 +27,7 @@ impl<'tcx> Recorder<'tcx> {
         let (tcx, ty) = (self.tcx, c.const_.ty());
         let mut item = None;
         let value = match c.const_ {
+            mir::Const::Val(..) if ty.is_bool() && self.is_build_option(c.span) => Value::Unknown,
             mir::Const::Val(value, _) => self.value(value, ty, 0),
             mir::Const::Ty(_, value) => match value.kind() {
                 ty::ConstKind::Param(param) => Value::Param(self.sym(param.name.as_str())),
@@ -31,7 +39,11 @@ impl<'tcx> Recorder<'tcx> {
                 None => {
                     item = Some(self.def(named.def));
                     let env = TypingEnv::fully_monomorphized();
-                    let evaluated = (!named.args.has_non_region_param() && self.is_small(ty))
+                    let is_sound = match self.always_compiled {
+                        true => !named.args.has_non_region_param(),
+                        false => named.args.non_erasable_generics().next().is_none(),
+                    };
+                    let evaluated = (is_sound && self.is_small(ty))
                         .then(|| tcx.const_eval_resolve(env, named, c.span).ok());
                     match evaluated.flatten() {
                         Some(value) => self.value(value, ty, 0),
@@ -45,6 +57,25 @@ impl<'tcx> Recorder<'tcx> {
             item,
             value,
         }
+    }
+
+    /// Whether `cfg!` wrote this, about something that another build of the target may change.
+    fn is_build_option(&self, span: Span) -> bool {
+        let tcx = self.tcx;
+        let expansion = span.ctxt().outer_expn_data();
+        if expansion.macro_def_id.map(|it| tcx.item_name(it)) != Some(sym::cfg) {
+            return false;
+        }
+        // What a `debug_assert!` says holds in every build.
+        let around = expansion.call_site.ctxt().outer_expn_data().macro_def_id;
+        if around.is_some_and(|it| tcx.item_name(it).as_str().starts_with("debug_assert")) {
+            return false;
+        }
+        let Ok(text) = tcx.sess.source_map().span_to_snippet(expansion.call_site) else {
+            return true;
+        };
+        let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+        text.trim_start_matches("$crate").contains('$') || words.any(|it| OPTIONS.contains(&it))
     }
 
     fn size_of(&self, ty: Ty<'tcx>) -> Option<Size> {
@@ -170,6 +201,11 @@ impl<'tcx> Recorder<'tcx> {
 
     fn parts(&mut self, value: ConstValue, ty: Ty<'tcx>, depth: usize) -> Value {
         if depth >= MAX_DEPTH || ty.is_union() || !(ty.is_unit() || self.is_small(ty)) {
+            return Value::Unknown;
+        }
+        if let ty::Array(_, len) = ty.kind()
+            && (len.try_to_target_usize(self.tcx)).is_none_or(|it| it > MAX_ITEMS as u64)
+        {
             return Value::Unknown;
         }
         let parts = (self.tcx).try_destructure_mir_constant_for_user_output(value, ty);

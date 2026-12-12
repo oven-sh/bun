@@ -136,12 +136,14 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn source(&mut self, file: &str) -> Option<String> {
+    /// The text of `file`, if it has the bytes from `lo` to `hi`.
+    fn source(&mut self, file: &str, lo: u32, hi: u32) -> Option<String> {
         let path = self.root.join(file);
         self.sources
             .entry(path.clone())
             .or_insert_with(|| std::fs::read_to_string(&path).ok())
             .clone()
+            .filter(|text| text.get(lo as usize..hi as usize).is_some())
     }
 
     pub(crate) fn finding(&mut self, finding: Located<'_>, severity: Severity) {
@@ -155,16 +157,20 @@ impl<'a> Printer<'a> {
             notes,
             unit,
         } = finding;
-        let Some(source) = self.source(file) else {
+        match severity {
+            Severity::Warning => self.warnings += 1,
+            Severity::Error => self.errors += 1,
+        }
+        let Some(source) = self.source(file, lo, hi) else {
             self.plain(
-                Severity::Warning,
+                severity,
                 format!("mordant: {message} ({file} could not be read)"),
             );
             return;
         };
         let sources: Vec<Option<String>> = notes
             .iter()
-            .map(|n| n.at.as_ref().and_then(|(file, ..)| self.source(file)))
+            .map(|n| (n.at.as_ref()).and_then(|(file, lo, hi)| self.source(file, *lo, *hi)))
             .collect();
         let report = |renderer: &Renderer| {
             let span = lo as usize..hi as usize;
@@ -197,10 +203,6 @@ impl<'a> Printer<'a> {
             report.extend(groups);
             renderer.render(&report)
         };
-        match severity {
-            Severity::Warning => self.warnings += 1,
-            Severity::Error => self.errors += 1,
-        }
         if !matches!(self.output, Output::Json(_)) {
             eprintln!("{}\n", report(&self.renderer));
             return;

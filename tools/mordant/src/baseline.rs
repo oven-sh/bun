@@ -390,10 +390,9 @@ fn print_over(
 fn summarize(cx: &LateContext<'_>, over: usize) {
     let name = section_name(cx);
     if let Some((dir, unit)) = crate::unused_pub::this_unit(cx) {
-        crate::unused_pub::records::write_over(
-            &unit.over(&dir),
-            (over > 0).then_some((name.as_str(), over)),
-        );
+        let count = (over > 0).then_some((name.as_str(), over));
+        let result = crate::unused_pub::records::write_over(&unit.over(&dir), count);
+        crate::unused_pub::written(cx, result);
     }
     if over == 0 {
         return;
@@ -412,15 +411,17 @@ fn write_section(cx: &LateContext<'_>, path: &Path, recorded: &Mutex<Vec<Key>>) 
             .or_default() += 1;
     }
     let name = section_name(cx);
+    let is_alone = crate::facts::file_of_facts(cx).is_none();
+    let is_ours = |lint: &str| is_alone && mordant_world::LINTS.iter().any(|it| it.name == lint);
     baseline_file::update(path, |doc| {
-        // `unused_pub`'s entries are `cargo mordant`'s to write, once the
-        // run is built; this compilation never reports that lint.
+        // The entries that are `cargo mordant`'s to write, once the run is built.
         let theirs: BTreeMap<String, u64> = doc
             .get(&name)
             .into_iter()
             .flatten()
             .filter(|(key, _)| {
-                baseline_file::workspace_lints().any(|it| it == baseline_file::lint_of(key))
+                let lint = baseline_file::lint_of(key);
+                baseline_file::workspace_lints().any(|it| it == lint) && !is_ours(lint)
             })
             .map(|(key, n)| (key.clone(), *n))
             .collect();

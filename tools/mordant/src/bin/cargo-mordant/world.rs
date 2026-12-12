@@ -1,16 +1,17 @@
 //! The findings of `mordant_world`, from the facts that the units of the run recorded.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use mordant_world::ir::Level;
 use mordant_world::{Config, World};
 
 use crate::printer::Severity;
-use crate::records::Note;
+use crate::records::{Note, Unit};
 use crate::report::{Finding, Records, RunUnit};
 
-/// `closed` names the members whose users are all in the run.
+/// `judged` names the members whose baseline entries the run decides, and `closed` the ones that
+/// have no users outside the records.
 pub(crate) fn judge<'a>(
     facts: &Path,
     units: &'a [RunUnit],
@@ -19,36 +20,44 @@ pub(crate) fn judge<'a>(
     config: &Config,
     disabled: &[String],
 ) -> Records<'a> {
-    let (mut recorded, mut missing, mut open) = (Vec::new(), Vec::new(), HashSet::new());
-    let (mut of_section, mut sections) = (HashMap::new(), BTreeSet::new());
-    for run_unit in units.iter().filter(|it| !it.unit.test) {
-        let Ok(bytes) = std::fs::read(run_unit.unit.facts(facts)) else {
-            missing.push(run_unit.unit.src.as_path());
+    let (mut recorded, mut recorded_by) = (Vec::new(), Vec::new());
+    let (mut missing, mut sections) = (Vec::new(), BTreeSet::new());
+    for run_unit in units {
+        let unit = &run_unit.unit;
+        // A test target with `harness = false` is built without `--test`.
+        let plain = Unit {
+            src: unit.src.clone(),
+            test: false,
+            extra_filename: unit.extra_filename.clone(),
+        };
+        let bytes = std::fs::read(plain.facts(facts)).unwrap_or_default();
+        let Some(header) = mordant_world::header(&bytes) else {
+            missing.extend((!unit.test).then_some(unit.src.as_path()));
             continue;
         };
-        let section = mordant_world::header(&bytes).section;
-        if !closed.contains(run_unit.package_id.as_str()) {
-            open.insert(section.clone());
-        }
         if judged.contains(run_unit.package_id.as_str()) {
-            sections.insert((run_unit.manifest_path.as_str(), section.clone()));
-            of_section.entry(section).or_insert(run_unit);
+            sections.insert((run_unit.manifest_path.as_str(), header.section));
         }
-        recorded.push(bytes);
+        if !unit.test {
+            recorded.push(bytes);
+            recorded_by.push(run_unit);
+        }
     }
     if !missing.is_empty() {
         return Records::Missing(missing);
     }
-    let worlds = World::load(recorded, |it| open.contains(&it.section));
+    let worlds = World::load(recorded, |it| {
+        !closed.contains(recorded_by[it].package_id.as_str())
+    });
     let found = mordant_world::judge(worlds, config, &|it| !it.is_in(disabled));
-    let found = found.into_iter().filter_map(|judged| {
+    let found = found.into_iter().map(|judged| {
         let finding = judged.finding;
         let note = |(at, message): (mordant_world::Location, String)| Note {
             help: false,
             message,
             at: Some((at.file, at.lo, at.hi)),
         };
-        Some(Finding {
+        Finding {
             lint: finding.lint,
             message: finding.message,
             file: finding.at.file,
@@ -60,10 +69,14 @@ pub(crate) fn judge<'a>(
                 Level::Allow | Level::Warn => Severity::Warning,
             },
             notes: finding.notes.into_iter().map(note).collect(),
-            level_notes: Vec::new(),
-            unit: of_section.get(&judged.section)?,
+            level_notes: vec![Note {
+                help: false,
+                message: format!("reported by `{}`", finding.lint),
+                at: None,
+            }],
+            unit: recorded_by[judged.unit],
             section: judged.section,
-        })
+        }
     });
     Records::Judged {
         found: found.collect(),

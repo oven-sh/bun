@@ -1,13 +1,15 @@
 //! Strings, spans, items and types, numbered as the unit meets them.
 
+use std::path::{Component, PathBuf};
+
 use mordant_world::ir::{self, DefFlags, Repr, TyFlags};
 use mordant_world::unit::Unit;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
-use rustc_span::{BytePos, DesugaringKind, ExpnKind, FileName, Span, SyntaxContext};
+use rustc_span::{BytePos, DesugaringKind, ExpnKind, FileName, SourceFile, Span, SyntaxContext};
 use rustc_structures::CrateType;
 
 pub(super) struct Recorder<'tcx> {
@@ -19,9 +21,10 @@ pub(super) struct Recorder<'tcx> {
     defs: FxHashMap<DefId, ir::Def>,
     paths: FxHashMap<DefId, String>,
     tys: FxHashMap<Ty<'tcx>, ir::Ty>,
-    outside: FxHashMap<CrateNum, bool>,
-    /// Enums of crates outside the workspace, which no unit of their own describes.
+    /// Enums of other crates, which may have no unit of their own.
     pub(super) foreign_enums: Vec<DefId>,
+    /// Whether the compiler evaluates the constants of the current body even if nothing uses it.
+    pub(super) always_compiled: bool,
 }
 
 pub(super) fn mutability(m: ty::Mutability) -> ir::Mutability {
@@ -42,8 +45,8 @@ impl<'tcx> Recorder<'tcx> {
             defs: FxHashMap::default(),
             paths: FxHashMap::default(),
             tys: FxHashMap::default(),
-            outside: FxHashMap::default(),
             foreign_enums: Vec::new(),
+            always_compiled: false,
         };
         recorder.sym("");
         recorder.unit.expns.push(Box::default());
@@ -71,11 +74,7 @@ impl<'tcx> Recorder<'tcx> {
         let name = match self.files.get(&file.start_pos) {
             Some(&name) => name,
             None => {
-                let path = match &file.name {
-                    FileName::Real(real) => real.local_path().map(|p| p.to_string_lossy()),
-                    _ => None,
-                };
-                let name = self.sym(&without_dots(path.as_deref().unwrap_or("")));
+                let name = self.sym(&name_of(&file));
                 self.files.insert(file.start_pos, name);
                 name
             }
@@ -156,7 +155,7 @@ impl<'tcx> Recorder<'tcx> {
         let def = ir::Def(self.unit.defs.len() as u32);
         self.unit.defs.push(info);
         self.defs.insert(id, def);
-        if kind == DefKind::Enum && self.is_outside(id.krate) {
+        if kind == DefKind::Enum && !id.is_local() {
             self.foreign_enums.push(id);
         }
         def
@@ -225,20 +224,6 @@ impl<'tcx> Recorder<'tcx> {
                 }
                 kind => matches!(kind, DefKind::Enum | DefKind::Fn | DefKind::AssocFn),
             }
-    }
-
-    /// Cargo names the files of a member from the workspace root, where it runs the compiler.
-    fn is_outside(&mut self, krate: CrateNum) -> bool {
-        let tcx = self.tcx;
-        *self.outside.entry(krate).or_insert_with(|| {
-            let root = tcx.def_span(krate.as_def_id());
-            let FileName::Real(file) = tcx.sess.source_map().span_to_filename(root) else {
-                return true;
-            };
-            let here = std::env::current_dir().unwrap_or_default();
-            let is_inside = |path: &std::path::Path| path.is_relative() || path.starts_with(&here);
-            krate != LOCAL_CRATE && !file.local_path().is_some_and(is_inside)
-        })
     }
 
     fn path(&mut self, id: DefId) -> String {
@@ -408,7 +393,9 @@ impl<'tcx> Recorder<'tcx> {
         }
         let repr = adt.repr();
         let ty = tcx.type_of(id).instantiate_identity().skip_normalization();
-        let size = (id.is_local() && !ty.has_non_region_param()).then(|| {
+        // A bound that cannot hold makes a type that has no layout.
+        let is_plain = !ty.has_non_region_param() && tcx.explicit_clauses_of(id).clauses.is_empty();
+        let size = (id.is_local() && is_plain).then(|| {
             let ty = tcx.erase_and_anonymize_regions(ty);
             let layout = tcx.layout_of(TypingEnv::fully_monomorphized().as_query_input(ty));
             layout.ok().map(|layout| layout.size.bytes())
@@ -429,15 +416,23 @@ impl<'tcx> Recorder<'tcx> {
     }
 }
 
-/// `#[path = "../a.rs"]` leaves `..` in a file's name.
-fn without_dots(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+/// `#[path = "../a.rs"]` leaves `..` in a file's name. After a link, it has to stay.
+pub(super) fn name_of(file: &SourceFile) -> String {
+    let FileName::Real(real) = &file.name else {
+        return String::new();
+    };
+    let Some(path) = real.local_path() else {
+        return String::new();
+    };
+    let mut plain = PathBuf::new();
+    for part in path.components() {
         match part {
-            "." => {}
-            ".." if parts.last().is_some_and(|it| !["", ".."].contains(it)) => drop(parts.pop()),
-            part => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if plain.file_name().is_some() => drop(plain.pop()),
+            part => plain.push(part),
         }
     }
-    parts.join("/")
+    let is_same = plain == path || plain.canonicalize().ok() == path.canonicalize().ok();
+    let name = if is_same { &plain } else { path };
+    name.to_string_lossy().into_owned()
 }

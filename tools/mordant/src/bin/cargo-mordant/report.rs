@@ -46,6 +46,8 @@ pub(crate) struct Analysis<'a> {
     pub(crate) name: &'a str,
     /// The lints whose baseline entries it decides.
     pub(crate) lints: &'a [&'a str],
+    /// Whether code that several crates compile has its findings once, not once for each crate.
+    pub(crate) merges_crates: bool,
     pub(crate) records: Records<'a>,
 }
 
@@ -146,7 +148,7 @@ pub(crate) fn report(
     }
     if record {
         for (path, group) in &governed {
-            write(path, group, analysis.lints);
+            write(path, group, analysis.lints, analysis.merges_crates);
         }
         return (printer.tally(analysis.name), Vec::new());
     }
@@ -269,18 +271,27 @@ fn show(
 
 /// Rewrites the entries of `lints` in the sections this run judged, and
 /// leaves every other entry as the compilations wrote it.
-fn write(path: &Path, group: &Governed<'_>, lints: &[&str]) {
+fn write(path: &Path, group: &Governed<'_>, lints: &[&str], merges_crates: bool) {
     baseline_file::update(path, |doc| {
         for section in &group.sections {
             if let Some(entries) = doc.get_mut(*section) {
                 entries.retain(|key, _| !lints.contains(&baseline_file::lint_of(key)));
             }
         }
-        for finding in &group.findings {
-            *doc.entry(finding.section.clone())
-                .or_default()
-                .entry(baseline_file::entry(finding.lint, &group.file(finding)))
-                .or_default() += 1;
+        let mut elsewhere: HashMap<String, u64> = HashMap::new();
+        for (key, n) in doc.values().flatten().filter(|_| merges_crates) {
+            *elsewhere.entry(key.clone()).or_default() += n;
+        }
+        let is_judged = |it: &&&Finding<'_>| group.sections.contains(it.section.as_str());
+        for finding in group.findings.iter().filter(is_judged) {
+            let key = baseline_file::entry(finding.lint, &group.file(finding));
+            match elsewhere.get_mut(&key) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => {
+                    let entries = doc.entry(finding.section.clone()).or_default();
+                    *entries.entry(key).or_default() += 1;
+                }
+            }
         }
         doc.retain(|_, entries| !entries.is_empty());
     });

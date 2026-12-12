@@ -13,7 +13,7 @@ It lives in the Bun repository and knows nothing about Bun: what a lint has to b
 Mordant links the compiler, so it is built and run with the nightly in [`rust-toolchain`](rust-toolchain), which has to be able to compile your code:
 
 ```sh
-rustup toolchain install nightly-2026-11-14 --component rustc-dev llvm-tools-preview
+rustup toolchain install nightly-2026-11-14 --component rustc-dev,llvm-tools-preview
 cargo +nightly-2026-11-14 install --locked --git https://github.com/oven-sh/bun mordant
 cargo +nightly-2026-11-14 mordant --workspace
 ```
@@ -85,7 +85,7 @@ There are 48, in families. Each family is a lint group, so `#![allow(mordant_nam
 
 Most lints see one crate at a time. The ones that `cargo mordant --list-workspace-lints` names see every crate and every `--target` of the run at once: each compilation records its types and control flow, and the lints in [`world/`](world) read the records once cargo is done.
 
-They take a `pub` item of a library to have users that they cannot see, unless its package has `publish = false` or `mordant.toml` has `closed-workspace = true`.
+They take a `pub` item of a library to have users that they cannot see, unless its package has `publish = false` or `mordant.toml` has `closed-workspace = true`. Code under a `cfg`, feature or profile that the run does not build is not seen, and neither are tests. They do not follow a panic, and they take a `debug_assert!` at its word. `#[expect]` acts as `#[allow]` for these lints.
 
 ## Develop
 

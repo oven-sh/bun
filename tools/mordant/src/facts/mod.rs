@@ -5,6 +5,7 @@ mod body;
 mod consts;
 mod items;
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use mordant_world::ir::{self, Header, Level};
@@ -12,10 +13,13 @@ use mordant_world::{Config, Judged, World};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_hir::{CRATE_HIR_ID, ConstContext, HirId, ItemKind, Node};
+use rustc_lint::builtin::WARNINGS;
 use rustc_lint::{LateContext, LateLintPass, Lint, LintContext, LintId};
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_span::{BytePos, FileName, Span};
+use rustc_span::Span;
 
+use crate::unused_pub::records::write_whole;
+use crate::unused_pub::written;
 use items::Recorder;
 
 /// The world's lints as the compiler knows them, so that `allow` and `-D` can name them.
@@ -45,15 +49,19 @@ rustc_lint::impl_lint_pass!(Facts => []);
 
 impl<'tcx> LateLintPass<'tcx> for Facts {
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
-        let name = cx.tcx.crate_name(LOCAL_CRATE);
         let bytes = record(cx);
-        match crate::unused_pub::this_unit(cx) {
-            Some((dir, unit)) if name.as_str() != crate::baseline::BUILD_SCRIPT_CRATE => {
-                crate::unused_pub::records::write_whole(&unit.facts(&dir), &bytes);
-            }
-            _ => self.judge_alone(cx, bytes),
+        match file_of_facts(cx) {
+            Some(path) => written(cx, write_whole(&path, &bytes)),
+            None => self.judge_alone(cx, bytes),
         }
     }
+}
+
+/// `None` for a crate that is judged alone.
+pub(crate) fn file_of_facts(cx: &LateContext<'_>) -> Option<PathBuf> {
+    let (dir, unit) = crate::unused_pub::this_unit(cx)?;
+    let name = cx.tcx.crate_name(LOCAL_CRATE);
+    (name.as_str() != crate::baseline::BUILD_SCRIPT_CRATE).then(|| unit.facts(&dir))
 }
 
 impl Facts {
@@ -81,14 +89,11 @@ impl Facts {
 
 fn span_of(tcx: TyCtxt<'_>, at: &mordant_world::Location) -> Option<Span> {
     let files = tcx.sess.source_map().files();
-    let file = files.iter().find(|file| match &file.name {
-        FileName::Real(real) => real.local_path().is_some_and(|it| it.ends_with(&at.file)),
-        _ => false,
-    })?;
-    let (lo, hi) = (BytePos(at.lo), BytePos(at.hi));
+    let file =
+        (files.iter()).find(|file| !file.is_imported() && items::name_of(file) == at.file)?;
     Some(Span::with_root_ctxt(
-        file.start_pos + lo,
-        file.start_pos + hi,
+        file.normalized_byte_pos(at.lo),
+        file.normalized_byte_pos(at.hi),
     ))
 }
 
@@ -157,6 +162,8 @@ impl<'tcx> Recorder<'tcx> {
 
     fn body_of(&mut self, id: LocalDefId) -> Option<ir::Body> {
         let tcx = self.tcx;
+        self.always_compiled = !tcx.is_coroutine(id.to_def_id())
+            && !tcx.generics_of(id).requires_monomorphization(tcx);
         match tcx.hir_body_const_context(id) {
             Some(ConstContext::Const { .. } | ConstContext::Static(_)) => {
                 let is_for_types = tcx.def_kind(id) == DefKind::AnonConst
@@ -230,22 +237,21 @@ impl<'tcx> Recorder<'tcx> {
                     local_id: *local_id,
                 };
                 let is_ours = |lint: &&'static Lint| specs.contains_key(&LintId::of(lint));
-                if node != CRATE_HIR_ID && lints().iter().any(is_ours) {
+                if node != CRATE_HIR_ID && lints().iter().chain([&WARNINGS]).any(is_ours) {
                     nodes.push((node, tcx.hir_span_with_body(node)));
                 }
             }
+            let with_attribute = nodes.len();
             // A module in a file of its own is not within the span of what is around it.
             if let Node::Item(item) = tcx.hir_node_by_def_id(owner.def_id)
                 && let ItemKind::Mod(_, module) = item.kind
             {
                 nodes.push((item.hir_id(), module.spans.inner_span));
             }
-            for (node, span) in nodes {
+            for (n, (node, span)) in nodes.into_iter().enumerate() {
                 for lint in lints() {
                     let level = level_at(cx, lint, node);
-                    if level != level_at(cx, lint, CRATE_HIR_ID)
-                        || !matches!(tcx.hir_node(node), Node::Item(it) if matches!(it.kind, ItemKind::Mod(..)))
-                    {
+                    if n < with_attribute || level != level_at(cx, lint, CRATE_HIR_ID) {
                         let at = ir::LevelAt {
                             span: self.span(span),
                             lint: self.sym(&lint.name_lower()),

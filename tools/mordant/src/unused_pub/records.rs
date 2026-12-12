@@ -127,7 +127,11 @@ impl Unit {
     }
 }
 
-pub fn write_defs<'a>(path: &Path, section: &str, defs: impl Iterator<Item = &'a Def>) {
+pub fn write_defs<'a>(
+    path: &Path,
+    section: &str,
+    defs: impl Iterator<Item = &'a Def>,
+) -> Result<(), NotWritten> {
     let mut out = format!("{section}\n");
     for d in defs {
         // Compact JSON has no tab or newline outside its escaped strings.
@@ -137,7 +141,7 @@ pub fn write_defs<'a>(path: &Path, section: &str, defs: impl Iterator<Item = &'a
             d.key, d.file, d.lo, d.hi, d.descr, d.path, d.parent, d.level
         ));
     }
-    write_whole(path, &out);
+    write_whole(path, &out)
 }
 
 /// `None` if the file is missing.
@@ -164,23 +168,23 @@ pub fn read_defs(path: &Path) -> Option<Defs> {
     Some(Defs { section, defs })
 }
 
-pub fn write_refs(path: &Path, refs: &BTreeSet<String>) {
+pub fn write_refs(path: &Path, refs: &BTreeSet<String>) -> Result<(), NotWritten> {
     let mut out = String::new();
     for r in refs {
         out.push_str(r);
         out.push('\n');
     }
-    write_whole(path, &out);
+    write_whole(path, &out)
 }
 
 /// Writes `section` and its number of findings over the baseline count to the
 /// `.over` file at `path`, or an empty file when there are none.
-pub fn write_over(path: &Path, over: Option<(&str, usize)>) {
+pub fn write_over(path: &Path, over: Option<(&str, usize)>) -> Result<(), NotWritten> {
     let out = match over {
         Some((section, n)) => format!("{section}\t{n}\n"),
         None => String::new(),
     };
-    write_whole(path, &out);
+    write_whole(path, &out)
 }
 
 /// What a `.over` file says.
@@ -227,12 +231,20 @@ pub fn all_def_keys(dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-pub fn write_whole(path: &Path, contents: impl AsRef<[u8]>) {
+pub struct NotWritten {
+    pub path: PathBuf,
+    pub cause: std::io::Error,
+}
+
+pub fn write_whole(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), NotWritten> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, contents).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    std::fs::write(&tmp, contents)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|cause| NotWritten {
+            path: path.to_path_buf(),
+            cause,
+        })
 }

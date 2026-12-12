@@ -8,10 +8,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::calls::Calls;
 use crate::codec::{Codec, Maps, Reader};
 use crate::ir::*;
+use crate::unit::facts_start;
 use crate::{FastMap, FastSet, Location};
 
 struct Loaded {
+    /// Its place among the units that [`World::load`] was given.
+    index: usize,
     header: Header,
+    levels: Vec<LevelAt>,
+    /// The spans of its own items, fields and bodies.
+    compiled: FastMap<Sym, Vec<Span>>,
     bytes: Vec<u8>,
     maps: Maps,
     bodies_at: usize,
@@ -33,9 +39,6 @@ pub struct World {
     func_of: FastMap<Def, usize>,
     implementors: FastMap<Def, Vec<Def>>,
     exports: FastMap<Sym, Def>,
-    levels: FastMap<Sym, Vec<LevelAt>>,
-    /// The unit of each file that holds an item.
-    unit_of: FastMap<Sym, usize>,
     members: FastSet<Sym>,
     units: Vec<Loaded>,
     calls: OnceLock<Calls>,
@@ -72,23 +75,24 @@ fn read<T: Codec>(bytes: &[u8], at: &mut usize, maps: &Maps) -> T {
     item
 }
 
-pub fn header(bytes: &[u8]) -> Header {
-    read(bytes, &mut 0, &Maps::default())
+/// `None` if the bytes are cut short or of another format.
+pub fn header(bytes: &[u8]) -> Option<Header> {
+    Some(read(bytes, &mut facts_start(bytes)?, &Maps::default()))
 }
 
 impl World {
     /// One world for each target, built when the iterator gets to it. What only tests do says
-    /// nothing about the program, so test builds are left out.
+    /// nothing about the program, so test builds are left out. So are units without a [`header`].
+    /// `has_outside_users` is given an index into `units`.
     pub fn load(
         units: Vec<Vec<u8>>,
-        has_outside_users: impl Fn(&Header) -> bool,
+        has_outside_users: impl Fn(usize) -> bool,
     ) -> impl Iterator<Item = World> {
-        let mut targets: BTreeMap<String, Vec<(Header, Vec<u8>)>> = BTreeMap::new();
-        for bytes in units {
-            let header = header(&bytes);
-            if !header.is_test {
+        let mut targets: BTreeMap<String, Vec<(Header, Vec<u8>, usize)>> = BTreeMap::new();
+        for (index, bytes) in units.into_iter().enumerate() {
+            if let Some(header) = header(&bytes).filter(|it| !it.is_test) {
                 let units = targets.entry(header.target.clone()).or_default();
-                units.push((header, bytes));
+                units.push((header, bytes, index));
             }
         }
         targets.into_iter().map(move |(target, mut units)| {
@@ -99,8 +103,8 @@ impl World {
             };
             world.syms.add(String::new());
             world.expns.add(Box::default());
-            for (header, bytes) in units {
-                world.add(bytes, has_outside_users(&header));
+            for (_, bytes, index) in units {
+                world.add(bytes, index, has_outside_users(index));
             }
             for (def, info) in (0..).map(Def).zip(&world.defs) {
                 world.by_path.entry(info.path).or_default().push(def);
@@ -109,8 +113,14 @@ impl World {
         })
     }
 
-    fn add(&mut self, bytes: Vec<u8>, has_outside_users: bool) {
-        let (mut at, mut maps, unit) = (0, Maps::default(), self.units.len());
+    fn add(&mut self, bytes: Vec<u8>, index: usize, has_outside_users: bool) {
+        let Some(mut at) = facts_start(&bytes) else {
+            return;
+        };
+        let (mut maps, unit) = (Maps::default(), self.units.len());
+        let (mut own, mut levels) = (FastSet::default(), Vec::new());
+        let mut compiled: FastMap<Sym, Vec<Span>> = FastMap::default();
+        let mut compiles = |span: Span| compiled.entry(span.file).or_default().push(span);
         let header: Header = read(&bytes, &mut at, &maps);
         self.members
             .insert(Sym(self.syms.add(header.krate.clone())));
@@ -127,7 +137,13 @@ impl World {
         each!(|it: DefInfo| {
             let is_exported = has_outside_users && it.flags.has(DefFlags::PUBLIC);
             let flags = it.flags.with(DefFlags::EXPORTED, is_exported);
-            maps.defs.push(self.add_def(DefInfo { flags, ..it }));
+            let span = it.span;
+            let def = self.add_def(DefInfo { flags, ..it });
+            if span != Span::default() {
+                own.insert(def);
+                compiles(span);
+            }
+            maps.defs.push(def);
         });
         each!(|it: TyInfo| {
             let ty = self.tys.add(it.kind);
@@ -136,7 +152,13 @@ impl World {
             }
             maps.tys.push(Ty(ty));
         });
-        each!(|it: Adt| self.adts.insert(it.def, it));
+        each!(|it: Adt| if own.contains(&it.def) {
+            let fields = it.variants.iter().flat_map(|it| &it.fields);
+            fields.for_each(|it| compiles(it.span));
+            self.adts.insert(it.def, it);
+        } else {
+            self.adts.entry(it.def).or_insert(it);
+        });
         each!(|it: Impl| self.impls.push(it));
         each!(|it: Func| {
             let info = &self.defs[it.def.0 as usize];
@@ -146,18 +168,16 @@ impl World {
             if let Some(item) = it.implements {
                 self.implementors.entry(item).or_default().push(it.def);
             }
+            compiles(it.span);
             self.func_of.insert(it.def, self.funcs.len());
             self.funcs.push((it, unit));
         });
-        each!(|it: LevelAt| self.levels.entry(it.span.file).or_default().push(it));
-        for &def in &maps.defs {
-            let info = &self.defs[def.0 as usize];
-            if self.str(info.krate) == header.krate {
-                self.unit_of.entry(info.span.file).or_insert(unit);
-            }
-        }
+        each!(|it: LevelAt| levels.push(it));
         self.units.push(Loaded {
+            index,
             header,
+            levels,
+            compiled,
             bytes,
             maps,
             bodies_at: at,
@@ -283,16 +303,24 @@ impl World {
         }
     }
 
-    /// The header of the unit that compiled the file, and the level of the lint at the location.
-    pub fn level(&self, lint: &str, at: &Location) -> Option<(&Header, Level)> {
-        let file = self.sym(&at.file)?;
-        let header = &self.units[*self.unit_of.get(&file)?].header;
-        let innermost = (self.levels.get(&file).into_iter().flatten())
-            .filter(|it| it.span.lo <= at.lo && at.lo <= it.span.hi && self.str(it.lint) == lint)
-            .min_by_key(|it| it.span.hi - it.span.lo);
-        let of_crate = header.levels.iter().find(|it| it.0 == lint);
-        let level = (innermost.map(|it| it.level)).or(of_crate.map(|it| it.1));
-        Some((header, level.unwrap_or(Level::Warn)))
+    /// Each unit that compiled the code at the location, with the level that it gives the lint.
+    pub(crate) fn levels(&self, lint: &str, at: &Location) -> Vec<(usize, &Header, Level)> {
+        let Some(file) = self.sym(&at.file) else {
+            return Vec::new();
+        };
+        let covers = |it: &Span| it.file == file && it.lo <= at.lo && at.lo <= it.hi;
+        let mut levels = Vec::new();
+        for unit in &self.units {
+            if unit.compiled.get(&file).into_iter().flatten().any(covers) {
+                let innermost = (unit.levels.iter())
+                    .filter(|it| covers(&it.span) && self.str(it.lint) == lint)
+                    .min_by_key(|it| it.span.hi - it.span.lo);
+                let of_crate = unit.header.levels.iter().find(|it| it.0 == lint);
+                let level = (innermost.map(|it| it.level)).or(of_crate.map(|it| it.1));
+                levels.push((unit.index, &unit.header, level.unwrap_or(Level::Warn)));
+            }
+        }
+        levels
     }
 
     /// Runs `visit` on every body, on every core. The results are in the order of the bodies.

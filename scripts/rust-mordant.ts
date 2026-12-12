@@ -103,8 +103,12 @@ if (!args.includes("--baseline")) {
 // recorded, which is what every process of a later run is held to. The workspace
 // lints are the other way round: only a run over all the targets sees everything,
 // and `cargo mordant` writes their entries itself, once, after the build.
-const workspaceLints = spawnSync(join(bin, "cargo-mordant"), ["--list-workspace-lints"], { encoding: "utf8" }).stdout;
-const isOfWorkspace = (key: string) => workspaceLints.split("\n").includes(key.split(":")[0]);
+const listed = spawnSync(join(bin, "cargo-mordant"), ["--list-workspace-lints"], { encoding: "utf8" });
+if (listed.status !== 0) {
+  console.error(`rust-mordant: --list-workspace-lints failed: ${listed.error?.message ?? listed.stderr}`);
+  process.exit(1);
+}
+const isOfWorkspace = (key: string) => listed.stdout.split("\n").includes(key.split(":")[0]);
 type Doc = Record<string, Record<string, number>>;
 const config = readFileSync(join(repo, "mordant.toml"), "utf8");
 const scratch = "target/mordant/baseline";

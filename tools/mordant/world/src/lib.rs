@@ -23,6 +23,7 @@ mod types;
 pub mod unit;
 mod world;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -62,9 +63,11 @@ pub struct Finding {
     pub help: String,
 }
 
-/// A finding, with what the compilation of its file says about it.
+/// A finding, with what the strictest compilation of its code says about it.
 pub struct Judged {
     pub finding: Finding,
+    /// An index into the units that [`World::load`] was given.
+    pub unit: usize,
     pub krate: String,
     pub section: String,
     pub level: ir::Level,
@@ -96,12 +99,13 @@ pub fn judge(
     let mut judged = BTreeMap::new();
     let is_on = |it: &Finding| LINTS.iter().any(|lint| lint.name == it.lint && is_on(lint));
     for finding in found.into_iter().filter(is_on) {
-        let level = |world| World::level(world, finding.lint, &finding.at);
-        if let Some((header, level)) = seen.iter().find_map(level)
+        let levels = (seen.iter()).flat_map(|world| world.levels(finding.lint, &finding.at));
+        if let Some((unit, header, level)) = levels.min_by_key(|it| Reverse(it.2))
             && level != ir::Level::Allow
         {
-            let key = (finding.lint, finding.at.clone());
+            let key = (finding.lint, finding.at.clone(), finding.message.clone());
             judged.entry(key).or_insert(Judged {
+                unit,
                 krate: header.krate.clone(),
                 section: header.section.clone(),
                 level,

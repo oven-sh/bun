@@ -114,7 +114,7 @@ facts! {
         pub levels: Box<[(String, Level)]>,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
     pub enum Level { Allow, Warn, Deny, }
 
     /// The level that an attribute gives a lint within `span`.

@@ -1236,6 +1236,77 @@ fn error_code_arg(value: JSValue) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldSection {
+    Request,
+    Response,
+    Trailers,
+}
+
+impl FieldSection {
+    /// RFC 9114 §4.2 and §4.3. `pairs` alternates names and values.
+    fn is_malformed(self, pairs: &[Vec<u8>]) -> bool {
+        use bun_http_types::h2::fields;
+
+        const METHOD: u8 = 1;
+        const SCHEME: u8 = 1 << 1;
+        const PATH: u8 = 1 << 2;
+        const AUTHORITY: u8 = 1 << 3;
+        const PROTOCOL: u8 = 1 << 4;
+        const STATUS: u8 = 1 << 5;
+
+        let mut seen = 0u8;
+        let mut is_connect = false;
+        let mut has_regular = false;
+        let mut has_host = false;
+        for [name, value] in pairs.as_chunks::<2>().0 {
+            if fields::is_malformed_name(name) {
+                return true;
+            }
+            if name[0] == b':' {
+                let field = match (self, name.as_slice()) {
+                    (Self::Request, b":method") => METHOD,
+                    (Self::Request, b":scheme") => SCHEME,
+                    (Self::Request, b":path") => PATH,
+                    (Self::Request, b":authority") => AUTHORITY,
+                    (Self::Request, b":protocol") => PROTOCOL,
+                    (Self::Response, b":status") => STATUS,
+                    _ => return true,
+                };
+                let is_valid = match field {
+                    STATUS => bun_http_types::parse_status_pseudo_header(value).is_some(),
+                    _ => !value.is_empty(),
+                };
+                if has_regular || seen & field != 0 || !is_valid {
+                    return true;
+                }
+                seen |= field;
+                is_connect |= field == METHOD && value == b"CONNECT";
+                continue;
+            }
+            has_regular = true;
+            has_host |= name == b"host" && !value.is_empty();
+            if fields::is_connection_specific(name)
+                || (name == b"te" && !value.eq_ignore_ascii_case(b"trailers"))
+            {
+                return true;
+            }
+        }
+        match self {
+            Self::Trailers => false,
+            Self::Response => seen != STATUS,
+            // RFC 9114 §4.4: a CONNECT without :protocol (RFC 9220) has no :scheme and no :path.
+            Self::Request if is_connect && seen & PROTOCOL == 0 => seen != METHOD | AUTHORITY,
+            Self::Request => {
+                const REQUIRED: u8 = METHOD | SCHEME | PATH;
+                seen & REQUIRED != REQUIRED
+                    || (seen & AUTHORITY == 0 && !has_host)
+                    || (seen & PROTOCOL != 0 && (seen & AUTHORITY == 0 || !is_connect))
+            }
+        }
+    }
+}
+
 /// SAFETY: `s` is on a conn of ours. lsquic makes the result its ctx, and calls `on_stream_close` before it frees `s`.
 pub(super) unsafe extern "C" fn on_new_stream(
     _owner: Option<&super::QuicEndpoint>,
@@ -1282,17 +1353,23 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, s: &lsquic::lsquic_stre
                 let mut fields = pairs.as_chunks::<2>().0.iter();
                 fields.find(|kv| kv[0] == name).map(|kv| kv[1].as_slice())
             };
-            let has_status = field(b":status").map(|status| status.len() == 3 && status[0] == b'1');
-            // A :status in a request is malformed: node's nghttp3 resets the
-            // stream (RFC 9114 §4.1.2), and routing it to `oninfo` would leave
-            // the request unanswered until the idle timeout.
+            let status = field(b":status");
             let peer_is_client = qs.session_ref().is_some_and(|s| s.is_server());
-            if peer_is_client && has_status.is_some() {
+            // 1xx interim responses are HINTS (RFC 9114 §4.1).
+            let is_interim = !peer_is_client
+                && !qs.headers_received.get()
+                && status.is_some_and(|status| status.len() == 3 && status[0] == b'1');
+            let section = if qs.headers_received.get() {
+                FieldSection::Trailers
+            } else if peer_is_client {
+                FieldSection::Request
+            } else {
+                FieldSection::Response
+            };
+            if section.is_malformed(&pairs) {
                 qs.reset_malformed();
                 return false;
             }
-            // 1xx interim responses are HINTS (RFC 9114 §4.1).
-            let is_interim = has_status.unwrap_or(false);
             let kind = if is_interim {
                 QUIC_STREAM_HEADERS_KIND_HINTS
             } else if qs.mark_headers_received() {

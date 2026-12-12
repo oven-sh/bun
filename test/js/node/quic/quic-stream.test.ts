@@ -2996,6 +2996,161 @@ describe("QuicStream.opened", () => {
   });
 });
 
+describe("a malformed HTTP/3 header block", () => {
+  const H3_MESSAGE_ERROR = 0x10en;
+  const request = { ":method": "POST", ":scheme": "https", ":path": "/", ":authority": "localhost" };
+  const without = (...names: string[]) => Object.entries(request).filter(([name]) => !names.includes(name));
+
+  // sendHeaders() refuses most of these blocks, so this peer drives the native binding, like Node's internal tests.
+  // The binding's callbacks are per VM, so it needs its own. Kind 1 is the initial block, and flag 1 ends the stream.
+  const rawClient = `
+    const { parentPort, workerData } = require("node:worker_threads");
+    const quic = require("internal/test/binding").internalBinding("quic");
+    let open = workerData.requests.length;
+    const callbacks = {
+      onStreamClose: () => --open === 0 && session.gracefulClose(),
+      onSessionClose: () => parentPort.postMessage("closed"),
+    };
+    // setCallbacks() wants every callback, and its error names the first one that's missing.
+    for (;;) {
+      try {
+        quic.setCallbacks(callbacks);
+        break;
+      } catch (err) {
+        callbacks[err.message.slice("Missing Callback: ".length)] = () => {};
+      }
+    }
+    const session = new quic.Endpoint({}).connect(
+      new (require("node:net").SocketAddress)({ address: "127.0.0.1", port: workerData.port }),
+      { tls: { alpn: Buffer.from("\\x02h3"), servername: "localhost", groups: quic.DEFAULT_GROUPS }, verifyPeer: "manual" },
+    );
+    const block = pairs => [pairs.map(([name, value]) => name + "\\0" + value + "\\0\\0").join(""), pairs.length];
+    for (const { head, trailers } of workerData.requests) {
+      const stream = session.openStream(0);
+      stream.sendHeaders(1, block(head), trailers ? 0 : 1);
+      if (trailers) stream.sendHeaders(2, block(trailers), 0);
+    }
+  `;
+
+  test("resets the stream of a request", async () => {
+    type Pairs = [string, string][];
+    const all = Object.entries(request) as Pairs;
+    const valid: Record<string, Pairs> = {
+      plain: all,
+      "te: trailers": [...all, ["te", "trailers"]],
+      "host for :authority": [...without(":authority"), ["host", "localhost"]] as Pairs,
+      "one content-length": [...all, ["content-length", "0"]],
+      CONNECT: [
+        [":method", "CONNECT"],
+        [":authority", "localhost:1"],
+      ],
+      "extended CONNECT": [...(without(":method") as Pairs), [":method", "CONNECT"], [":protocol", "websocket"]],
+    };
+    const malformed: Record<string, Pairs> = {
+      "no :method": without(":method") as Pairs,
+      "no :scheme": without(":scheme") as Pairs,
+      "no :path": without(":path") as Pairs,
+      "no :authority": without(":authority") as Pairs,
+      "an empty :path": [...(without(":path") as Pairs), [":path", ""]],
+      "two :path": [...all, [":path", "/admin"]],
+      ":status": [...all, [":status", "200"]],
+      "an unknown pseudo-header": [...all, [":unknown", "x"]],
+      "an empty host": [...without(":authority"), ["host", ""]] as Pairs,
+      "extended CONNECT with a host": [
+        ...(without(":method", ":authority") as Pairs),
+        [":method", "CONNECT"],
+        [":protocol", "websocket"],
+        ["host", "localhost"],
+      ],
+      ":protocol without CONNECT": [...all, [":protocol", "websocket"]],
+      "a pseudo-header after a field": [["x-first", "1"], ...all],
+      "an uppercase name": [...all, ["X-Upper", "1"]],
+      "a name that isn't a token": [...all, ["x y", "1"]],
+      connection: [...all, ["connection", "close"]],
+      "transfer-encoding": [...all, ["transfer-encoding", "chunked"]],
+      "te: gzip": [...all, ["te", "gzip"]],
+      "CONNECT with a :path": [...(without(":method") as Pairs), [":method", "CONNECT"]],
+    };
+    const requests: { head: Pairs; trailers?: Pairs }[] = [];
+    // Each block ends with its number, after whatever is wrong with it.
+    const add = (pairs: Pairs) => requests.push({ head: [...pairs, ["x-index", String(requests.length)]] });
+    Object.values(valid).forEach(add);
+    Object.values(malformed).forEach(add);
+    requests.push({ head: [...all, ["x-index", "trailers"]], trailers: [[":path", "/admin"]] });
+
+    const delivered: string[] = [];
+    let gotTrailers = false;
+    const codes: unknown[] = [];
+    await using server = await listen(
+      async (session: any) => {
+        session.onstream = (stream: any) =>
+          stream.closed.then(
+            () => {},
+            (err: any) => codes.push(err.errorCode),
+          );
+        await session.closed.catch(() => {});
+      },
+      {
+        sni: { "*": { keys: [key], certs: [cert] } },
+        onheaders(this: any, headers: Record<string, any>) {
+          delivered.push(headers["x-index"]);
+          if (headers["x-index"] !== "trailers") this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+        ontrailers() {
+          gotTrailers = true;
+        },
+      },
+    );
+    const client = new Worker(rawClient, { eval: true, workerData: { port: server.address!.port, requests } });
+    try {
+      await once(client, "message");
+    } finally {
+      await client.terminate();
+    }
+
+    expect(delivered.sort()).toEqual([...Object.keys(valid).keys()].map(String).concat("trailers"));
+    expect(gotTrailers).toBe(false);
+    expect(codes).toEqual(Array(Object.keys(malformed).length + 1).fill(H3_MESSAGE_ERROR));
+  });
+
+  test.each<[string, Record<string, string>]>([
+    ["no :status", { "x-a": "1" }],
+    ["a :status that isn't a number", { ":status": "abc" }],
+    ["a :status of 101", { ":status": "101" }],
+    ["a request's pseudo-header", { ":status": "200", ":path": "/" }],
+  ])("resets the stream of a response with %s, and no other", async (_, response) => {
+    await using server = await listen(
+      async (session: any) => {
+        session.onstream = (stream: any) => stream.closed.catch(() => {});
+        await session.closed.catch(() => {});
+      },
+      {
+        sni: { "*": { keys: [key], certs: [cert] } },
+        onheaders(this: any, headers: Record<string, any>) {
+          this.sendHeaders(headers[":path"] === "/bad" ? response : { ":status": "200" }, { terminal: true });
+        },
+      },
+    );
+    const client = await connect(server.address!, { verifyPeer: "manual" } as SessionOptions);
+    await client.opened;
+    const get = async (path: string) => {
+      const got: unknown[] = [];
+      const stream = await client.createBidirectionalStream({
+        headers: { ...request, ":path": path },
+        onheaders: (headers: object) => got.push({ ...headers }),
+        oninfo: (headers: object) => got.push({ ...headers }),
+      });
+      return await stream.closed.then(
+        () => got,
+        (err: any) => [...got, err.errorCode],
+      );
+    };
+    expect(await get("/bad")).toEqual([H3_MESSAGE_ERROR]);
+    expect(await get("/good")).toEqual([{ ":status": "200" }]);
+    await client.close();
+  });
+});
+
 describe("QuicStream.onstopsending", () => {
   const serverOptions = { sni: { "*": { keys: [key], certs: [cert] } }, alpn: "quic-test" };
   const clientOptions = { alpn: "quic-test", servername: "localhost", verifyPeer: "manual" } as SessionOptions;

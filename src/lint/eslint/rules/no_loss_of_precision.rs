@@ -134,7 +134,7 @@ fn base_ten_loses_precision(raw: &[u8]) -> bool {
 }
 
 /// True if the number literal `raw` isn't the number it evaluates to at run time.
-fn loses_precision(raw: &[u8], is_oxlint: bool) -> bool {
+fn loses_precision(raw: &[u8], tool: Tool) -> bool {
     // Fast path: at most 15 decimal digits, or 13 digits of 4 bits, and no exponent.
     let has_radix = matches!(raw, [b'0', b'x' | b'X' | b'o' | b'O' | b'b' | b'B', ..]);
     if raw.len() <= f64::DIGITS as usize
@@ -142,9 +142,9 @@ fn loses_precision(raw: &[u8], is_oxlint: bool) -> bool {
     {
         return false;
     }
-    let not_base_ten: fn(&[u8], u32) -> bool = match is_oxlint {
-        true => not_base_ten_loses_precision_in_oxlint,
-        false => not_base_ten_loses_precision,
+    let not_base_ten: fn(&[u8], u32) -> bool = match tool {
+        Tool::Oxlint => not_base_ten_loses_precision_in_oxlint,
+        Tool::Eslint => not_base_ten_loses_precision,
     };
     match raw {
         [b'0', b'x' | b'X', digits @ ..] => not_base_ten(digits, 4),
@@ -178,7 +178,7 @@ pub fn ignores_decimals(options: &Options) -> bool {
 pub fn check<'a, R: Rule>(literal: Literal<'a>, ignore_decimals: bool, cx: &Cx<'a, R>) {
     let raw = literal.text();
     // An exponent needs at least three characters.
-    if raw.len() > 2 && !raw.ends_with(b"n") && loses_precision(raw, cx.language().is_oxlint) {
+    if raw.len() > 2 && !raw.ends_with(b"n") && loses_precision(raw, cx.language().tool()) {
         report(literal, ignore_decimals, cx);
     }
 }

@@ -11,7 +11,7 @@ use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::Plugin as JsPlugin;
 use bun_lint::linter::{
-    Missing, NamedPlugin, Registry, RuleId, Step, mistake_in_options, oxlint_category,
+    EntryPart, Missing, NamedPlugin, Registry, RuleId, Step, mistake_in_options, oxlint_category,
     parse_rule_id, severity_of, write_json,
 };
 use bun_lint::options::Json;
@@ -307,7 +307,8 @@ fn check(
                             .collect();
                         return Err(Mistake {
                             message: [b"Invalid options for ", &id[..], b"\n", &lines].concat(),
-                            at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], false)),
+                            at: rule_location
+                                .map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
                         });
                     }
                 },
@@ -354,14 +355,14 @@ fn check(
             let path: Vec<Step> = after_severity.collect();
             return Err(Mistake {
                 message: mistake.message,
-                at: rule_location.map(|it| it.offsets.find(&path, mistake.is_about_key)),
+                at: rule_location.map(|it| it.offsets.find(&path, mistake.part)),
             });
         }
         // Some errors get past the schema, like an invalid selector or regular expression.
         if let Some(Err(thrown)) = entry.map(|it| linter.validate(it, given)) {
             return Err(Mistake {
                 message: [b"Invalid options for ", &id[..], b"\n  ", &thrown].concat(),
-                at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], false)),
+                at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
             });
         }
     }

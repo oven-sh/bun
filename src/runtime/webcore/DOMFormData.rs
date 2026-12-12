@@ -8,6 +8,7 @@ use bun_collections::smallvec::SmallVec;
 use bun_core::{String, WTFString, WTFStringImplExt as _};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, WeakObject};
 use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{JSArray, JSObject, JSString, JsResult, PreparedString};
 use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
 
@@ -47,7 +48,7 @@ impl File {
             return object.as_value();
         }
         let blob = self.blob.dupe();
-        blob.is_jsdom_file.set(true);
+        blob.interface.set(BlobInterface::File);
         if self.name.length() > 0 {
             // `self.blob` has the old name too, so this does not release it.
             blob.name.set(String::from_wtf(self.name.clone()));
@@ -92,7 +93,7 @@ impl Value {
                 let name = blob.get_name_string().map_or(String::EMPTY, Clone::clone);
                 let object = value
                     .downcast::<JSObject>()
-                    .filter(|_| blob.is_jsdom_file.get());
+                    .filter(|_| blob.interface.get() == BlobInterface::File);
                 let object = object.map(JsLocal::downgrade);
                 (WTFString::try_from_string(name)?.into_well_formed(), object)
             }

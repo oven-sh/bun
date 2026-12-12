@@ -2,6 +2,7 @@
 //! version-tagged subdir store the post-transpile source + JSC bytecode; the
 //! stored source is byte-compared on load so stale caches recompile normally.
 
+use crate::resolved_source::ModuleSystem;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bstr::ByteSlice;
@@ -177,12 +178,11 @@ enum CacheKind {
     StrippedTypeScript = 2,
 }
 
-impl CacheKind {
-    fn from_is_cjs(is_cjs: bool) -> Self {
-        if is_cjs {
-            CacheKind::CommonJs
-        } else {
-            CacheKind::Esm
+impl From<ModuleSystem> for CacheKind {
+    fn from(system: ModuleSystem) -> Self {
+        match system {
+            ModuleSystem::CommonJs => Self::CommonJs,
+            ModuleSystem::Esm => Self::Esm,
         }
     }
 }
@@ -611,13 +611,13 @@ pub fn get_dir() -> Option<Vec<u8>> {
 /// transpile text). The pointer stays valid for the process (entry map owns it).
 pub fn fetch(
     filename: &[u8],
-    is_cjs: bool,
+    system: ModuleSystem,
     code: &[u8],
 ) -> Option<crate::resolved_source::Bytecode> {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return None;
     }
-    let kind = CacheKind::from_is_cjs(is_cjs);
+    let kind = CacheKind::from(system);
     let Ok(code_size) = u32::try_from(code.len()) else {
         return None;
     };
@@ -675,11 +675,11 @@ pub fn fetch(
 /// Parse-failure hook: mirrors Node registering an entry before compilation.
 /// The entry stays "not initialized" so exit-time persist logs the skip line
 /// (and the cache directory exists with zero entries — Node parity).
-pub fn note_parse_failure(filename: &[u8], is_cjs: bool) {
+pub fn note_parse_failure(filename: &[u8], system: ModuleSystem) {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return;
     }
-    let kind = CacheKind::from_is_cjs(is_cjs);
+    let kind = CacheKind::from(system);
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
     let key = key_for(state, filename, kind);
@@ -1014,10 +1014,9 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
 
 /// One unit of persist work, snapshotted out of `STATE` so bytecode generation runs with the lock
 /// dropped. `code` is moved out (concurrent `fetch` sees `code: None` and skips). Keys hash
-/// `(is_cjs, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
+/// `(kind, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
 struct PersistJob {
     key: u64,
-    format: Format,
     code: Box<[u8]>,
     filename: Box<[u8]>,
     kind: CacheKind,
@@ -1059,11 +1058,6 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
         };
         jobs.push(PersistJob {
             key,
-            format: if entry.kind == CacheKind::CommonJs {
-                Format::Cjs
-            } else {
-                Format::Esm
-            },
             code,
             filename: entry.filename.clone(),
             kind: entry.kind,
@@ -1190,10 +1184,10 @@ fn persist_pass() {
     // Phase 2: generate bytecode, unlocked.
     let mut generated: Vec<(PersistJob, Option<Box<[u8]>>)> = Vec::with_capacity(jobs.len());
     for mut job in jobs {
-        let blob = if job.kind == CacheKind::StrippedTypeScript {
-            job.transpiled.take()
-        } else {
-            generate_bytecode(job.format, &job.code, &job.filename)
+        let blob = match job.kind {
+            CacheKind::StrippedTypeScript => job.transpiled.take(),
+            CacheKind::CommonJs => generate_bytecode(Format::Cjs, &job.code, &job.filename),
+            CacheKind::Esm => generate_bytecode(Format::Esm, &job.code, &job.filename),
         };
         if blob.is_none() {
             cclog!(

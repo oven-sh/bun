@@ -15,6 +15,7 @@ use bun_ptr::{BackRef, RefPtr};
 use bun_sys::net::Address;
 use bun_sys_jsc::SystemErrorJsc as _;
 use bun_uws as uws;
+use bun_uws_sys::udp::SocketBuffer;
 
 use super::context::{Context, wrong_role};
 use super::cookie::{ClientHello, CookieSecret, PeerKey, could_be_client_hello};
@@ -480,17 +481,17 @@ impl Endpoint {
         };
         // macOS and FreeBSD refuse a datagram that is larger than the send buffer, which starts at 9216 bytes.
         let mut send_buffer_size = 0;
-        check(socket.buffer_size(false, 0, &mut send_buffer_size))?;
+        check(socket.buffer_size(SocketBuffer::Send, 0, &mut send_buffer_size))?;
         if send_buffer_size < LARGEST_RECORD {
-            check(socket.buffer_size(false, LARGEST_RECORD, &mut 0))?;
+            check(socket.buffer_size(SocketBuffer::Send, LARGEST_RECORD, &mut 0))?;
         }
-        for (is_receive, size) in [
-            (true, options.udp_receive_buffer_size),
-            (false, options.udp_send_buffer_size),
+        for (buffer, size) in [
+            (SocketBuffer::Receive, options.udp_receive_buffer_size),
+            (SocketBuffer::Send, options.udp_send_buffer_size),
         ] {
             if let Some(size) = size {
                 let size = i32::try_from(size).unwrap_or(i32::MAX);
-                check(socket.buffer_size(is_receive, size, &mut 0))?;
+                check(socket.buffer_size(buffer, size, &mut 0))?;
             }
         }
         if let Some(ttl) = options.udp_ttl {

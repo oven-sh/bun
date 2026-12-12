@@ -39,6 +39,15 @@ use crate::{
     JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
 };
 
+#[derive(Default)]
+enum ThreadState {
+    Running(WorkerThread),
+    /// Its global scope is destroyed, and the last events are being dispatched.
+    Closing(WorkerThread),
+    #[default]
+    Released,
+}
+
 /// While it has a thread, `VirtualMachine::child_workers` holds it.
 pub struct Worker {
     context: OwnerContext,
@@ -47,10 +56,9 @@ pub struct Worker {
     id: u32,
     kind: WorkerKind,
     name: Option<SharedString>,
-    /// `None` once it is released. It is not borrowed while script runs.
-    thread: RefCell<Option<WorkerThread>>,
+    /// It is not borrowed while script runs.
+    thread: RefCell<ThreadState>,
     was_terminated: Cell<bool>,
-    is_closing: Cell<bool>,
     /// What has left the mailbox and has not been dispatched.
     taken: RefCell<Queue>,
     unanswered: RefCell<Ordered<JSPromiseStrong, 0>>,
@@ -253,12 +261,18 @@ impl ErrorReport {
 
 impl Worker {
     pub(crate) fn with_thread<R>(&self, f: impl FnOnce(&WorkerThread) -> R) -> Option<R> {
-        self.thread.borrow().as_ref().map(f)
+        match &*self.thread.borrow() {
+            ThreadState::Running(thread) | ThreadState::Closing(thread) => Some(f(thread)),
+            ThreadState::Released => None,
+        }
     }
 
     /// `None` once it has reported its end.
     pub(crate) fn with_running_thread<R>(&self, f: impl FnOnce(&WorkerThread) -> R) -> Option<R> {
-        (!self.is_closing.get()).then(|| self.with_thread(f))?
+        match &*self.thread.borrow() {
+            ThreadState::Running(thread) => Some(f(thread)),
+            ThreadState::Closing(_) | ThreadState::Released => None,
+        }
     }
 
     fn object<'a>(&self, heap: &JsHeap<'a>) -> Option<Object<'a>> {
@@ -267,12 +281,12 @@ impl Worker {
 
     #[inline]
     fn dispatches_events(&self) -> bool {
-        !self.was_terminated.get() && self.thread.borrow().is_some()
+        !self.was_terminated.get() && !matches!(*self.thread.borrow(), ThreadState::Released)
     }
 
     #[inline]
     fn has_exited(&self) -> bool {
-        self.is_closing.get() || self.thread.borrow().is_none()
+        !matches!(*self.thread.borrow(), ThreadState::Running(_))
     }
 
     // ── what script asks for ──
@@ -539,7 +553,9 @@ impl Worker {
     fn global_scope_destroyed(&self, exit_code: i32, stopped_by_parent: bool) -> Completion {
         let is_failure = self.kind == WorkerKind::Node && stopped_by_parent;
         let exit_code = if is_failure { 1 } else { exit_code };
-        self.is_closing.set(true);
+        if let ThreadState::Running(thread) | ThreadState::Closing(thread) = self.thread.take() {
+            self.thread.replace(ThreadState::Closing(thread));
+        }
         let result = (self.reject_unanswered())
             .and_then(|()| self.dispatch_messages(Budget::Unlimited).map(drop))
             .and_then(|()| self.dispatch_close_event(exit_code));
@@ -549,7 +565,7 @@ impl Worker {
 
     /// The ports that have not arrived are closed.
     fn release_thread(&self) {
-        if let Some(thread) = self.thread.take() {
+        if let ThreadState::Running(thread) | ThreadState::Closing(thread) = self.thread.take() {
             thread.release(VirtualMachine::get());
         }
         self.taken.take();
@@ -610,9 +626,8 @@ impl Worker {
             id,
             kind,
             name,
-            thread: RefCell::new(thread),
+            thread: RefCell::new(thread.map_or(ThreadState::Released, ThreadState::Running)),
             was_terminated: Cell::new(false),
-            is_closing: Cell::new(false),
             taken: RefCell::default(),
             unanswered: RefCell::default(),
             next_request_id: Cell::new(0),

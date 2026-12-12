@@ -13,7 +13,7 @@
 //! 3. Add a match arm in `bun_runtime::dispatch::run_task` (and `__bun_release_task_unrun`).
 
 use crate::event_loop::Stopped;
-use crate::virtual_machine::VirtualMachine;
+use crate::virtual_machine::{ErrorOrigin, VirtualMachine};
 use crate::{JSGlobalObject, JsError};
 
 // ─── Task / TaskTag / Taskable ───────────────────────────────────────────────
@@ -48,7 +48,7 @@ pub fn report_error_or_terminate_keep_alive(
     fold(global, proof, VirtualMachine::uncaught_exception_keep_alive)
 }
 
-type Report = fn(&VirtualMachine, &JSGlobalObject, crate::JSValue, bool) -> bool;
+type Report = fn(&VirtualMachine, &JSGlobalObject, crate::JSValue, ErrorOrigin) -> bool;
 
 #[inline]
 fn fold(global: &JSGlobalObject, proof: JsError, report: Report) -> Result<(), Stopped> {
@@ -58,7 +58,7 @@ fn fold(global: &JSGlobalObject, proof: JsError, report: Report) -> Result<(), S
         return Err(Stopped);
     }
     let vm = global.bun_vm();
-    let _ = report(vm, global, ex, false);
+    let _ = report(vm, global, ex, ErrorOrigin::UncaughtException);
     if vm.is_shutting_down() {
         return Ok(());
     }

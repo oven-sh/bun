@@ -107,7 +107,7 @@ pub fn write_migrated(manager: &mut PackageManager) {
 pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     if manager.subcommand != Subcommand::Add
         || manager.options.add_catalog.is_some()
-        || manager.update_requests.iter().all(|r| r.is_aliased)
+        || manager.update_requests.iter().all(|r| r.is_aliased())
     {
         return;
     }
@@ -133,7 +133,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
 
         for (index, request) in requests.iter().enumerate() {
             // An entry that already had this literal took the request, so there is no second row.
-            if request.is_aliased || written.expr.as_property(request.get_name()).is_none() {
+            if request.is_aliased() || written.expr.as_property(request.get_name()).is_none() {
                 continue;
             }
             let buf = lockfile.buffers.string_bytes.as_slice();
@@ -305,7 +305,7 @@ fn edit_update_targets(
             let name = names[pkg_id].slice(buf);
             if !targets
                 .iter()
-                .any(|t| t.matches(name_hash.is_none(), name_hashes[pkg_id], name))
+                .any(|t| t.matches(super::Importer::new(res.tag, name_hashes[pkg_id], name)))
             {
                 continue;
             }

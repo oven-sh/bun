@@ -11,7 +11,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys::permission;
 use bun_sys::{self};
 
-use super::bun_test::{BunTest, EntryId, ScopeId, TestScheduleEntry};
+use super::bun_test::{BunTest, EntryId, Flavor, ScopeId, TestScheduleEntry};
 use super::diff_format::DiffFormatter;
 use super::execution::Result as TestResult;
 use super::expect::Expect;
@@ -155,7 +155,7 @@ pub(crate) struct InlineSnapshotToWrite {
     pub(crate) start_indent: Option<Box<[u8]>>,
     /// owned (was: owned by Snapshots.allocator)
     pub(crate) end_indent: Option<Box<[u8]>>,
-    pub(crate) is_in_vitest_test: bool,
+    pub(crate) flavor: Flavor,
 }
 
 impl InlineSnapshotToWrite {
@@ -1032,7 +1032,8 @@ impl Snapshots {
                             // regular line. indent.
                             re_indented_string.extend_from_slice(start_indent);
                             if needs_more_spaces {
-                                let by_tab = ils.is_in_vitest_test && strings::contains_char(start_indent, b'\t');
+                                let by_tab =
+                                    ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
                                 re_indented_string.extend_from_slice(if by_tab { b"\t" } else { b"  " });
                             }
                         }

@@ -61,7 +61,7 @@ impl NoUselessComputedKey {
             _ => false,
         };
         let location = match key.kind() {
-            _ if !(is_property && cx.language().is_oxlint) => node.span(),
+            _ if !(is_property && cx.language().is_oxlint()) => node.span(),
             KeyKind::Computed(e) => e.outer_span(),
             _ => literal,
         };

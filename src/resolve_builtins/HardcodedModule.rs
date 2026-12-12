@@ -349,8 +349,15 @@ pub struct Alias {
     // (length-carrying NUL-terminated; module specifiers are bytes, not &str).
     pub path: &'static ZStr,
     pub tag: import_record::Tag,
-    pub node_builtin: bool,
-    pub node_only_prefix: bool,
+    pub provider: Provider,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Provider {
+    Bun,
+    Node,
+    /// Resolves only with the `node:` prefix.
+    NodeWithPrefixOnly,
 }
 
 /// Prepend `"node:"` to a literal at compile time iff it isn't already prefixed.
@@ -383,8 +390,7 @@ macro_rules! node_entry {
             Alias {
                 path: ensure_node_prefix!($path),
                 tag: import_record::Tag::Builtin,
-                node_builtin: true,
-                node_only_prefix: false,
+                provider: Provider::Node,
             },
         )
     };
@@ -397,8 +403,7 @@ macro_rules! node_entry_only_prefix {
             Alias {
                 path: ensure_node_prefix!($path),
                 tag: import_record::Tag::Builtin,
-                node_builtin: true,
-                node_only_prefix: true,
+                provider: Provider::NodeWithPrefixOnly,
             },
         )
     };
@@ -411,8 +416,7 @@ macro_rules! entry {
             Alias {
                 path: zstr!($path),
                 tag: import_record::Tag::Builtin,
-                node_builtin: false,
-                node_only_prefix: false,
+                provider: Provider::Bun,
             },
         )
     };
@@ -569,8 +573,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:util"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -578,8 +581,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:util"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     //
@@ -590,8 +592,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_duplex"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -599,8 +600,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_passthrough"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -608,8 +608,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_readable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -617,8 +616,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_transform"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -626,8 +624,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -635,8 +632,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_writable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -644,8 +640,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -653,8 +648,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_common"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -662,8 +656,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_duplex"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -671,8 +664,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_passthrough"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -680,8 +672,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_readable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -689,8 +680,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_transform"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -698,8 +688,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -707,8 +696,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_writable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -716,8 +704,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -725,8 +712,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_common"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
 ];
@@ -737,8 +723,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun"),
             tag: import_record::Tag::Bun,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     entry!("bun:test"),
@@ -755,8 +740,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("internal:cluster/RoundRobinHandle"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     // Node internal modules for the vendored Node.js test suite (gated in
@@ -771,8 +755,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun:ffi"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     //
@@ -788,8 +771,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("ws"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     //
@@ -800,8 +782,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("abort-controller"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     //
@@ -811,8 +792,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("ws"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     (
@@ -820,8 +800,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node-fetch"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     (
@@ -829,8 +808,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("undici"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
 ];
@@ -841,8 +819,7 @@ const BUN_TEST_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun:test"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     (
@@ -850,8 +827,7 @@ const BUN_TEST_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun:test/vitest"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
 ];
@@ -1033,6 +1009,10 @@ pub struct Cfg {
 }
 
 impl Alias {
+    pub const fn is_node_builtin(&self) -> bool {
+        matches!(self.provider, Provider::Node | Provider::NodeWithPrefixOnly)
+    }
+
     pub fn has(name: &[u8], target: Target, cfg: Cfg) -> bool {
         Self::get(name, target, cfg).is_some()
     }

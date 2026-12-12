@@ -23,6 +23,7 @@ use crate::parser::{
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::{B, E, Expr, G, S, Stmt};
 
 // Named instantiations of `P<'_, TS>`.
@@ -219,8 +220,7 @@ impl<'a> Options<'a> {
                 auto_import_jsx: f.auto_import_jsx,
                 allow_runtime: f.allow_runtime,
                 inlining: f.inlining,
-                inject_jest_globals: f.inject_jest_globals,
-                is_test_entry_point: f.is_test_entry_point,
+                test_role: f.test_role,
                 vitest_globals: f.vitest_globals,
                 own_test_globals: f.own_test_globals,
                 no_macros: f.no_macros,
@@ -833,7 +833,7 @@ fn lower_one_date_time_literal<'a>(
     work: &mut Vec<DateTimeLowerContainer>,
 ) -> Result<(), Error> {
     match expr.data {
-        js_ast::ExprData::EString(str) if str.toml_datetime.is_some() => {
+        js_ast::ExprData::EString(str) if str.toml_datetime().is_some() => {
             let ref_ = match *temporal_ref {
                 Some(ref_) => ref_,
                 None => {
@@ -845,7 +845,7 @@ fn lower_one_date_time_literal<'a>(
             };
             let (class, text) = {
                 let str = str.get();
-                let kind = str.toml_datetime.expect("infallible: guard checked");
+                let kind = str.toml_datetime().expect("infallible: guard checked");
                 (kind.temporal_class(), str.slice8())
             };
             let loc = expr.loc;
@@ -1127,11 +1127,12 @@ impl<'a, 'log> Parser<'a, 'log> {
             // When tree shaking is disabled, everything comes in a single part
             p.append_part(&mut parts, stmts)?;
         } else {
-            let mock_hoist_order = if p.options.features.inject_jest_globals || asks_uses_test_api {
-                p.plan_mock_hoisting(stmts)
-            } else {
-                None
-            };
+            let mock_hoist_order =
+                if p.options.features.test_role.injects_globals() || asks_uses_test_api {
+                    p.plan_mock_hoisting(stmts)
+                } else {
+                    None
+                };
 
             // Preprocess TypeScript enums to improve code generation. Otherwise
             // uses of an enum before that enum has been declared won't be inlined:
@@ -1274,6 +1275,31 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         // `perf::Ctx` ends the span in its `Drop` impl — bind it for the rest of `_parse`.
         let _postvisit_tracer = bun_core::perf::trace("JSParser::postvisit");
+
+        if p.import_meta_ref.is_valid() {
+            p.warn_about_import_metas();
+            let (ref_, loc) = (p.import_meta_ref, bun_ast::Loc::EMPTY);
+            let decls = G::DeclList::init_one(G::Decl {
+                binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                value: None,
+            });
+            let local = S::Local {
+                decls,
+                ..Default::default()
+            };
+            let mut declared_symbols =
+                bun_ast::DeclaredSymbolList::init_capacity(1).expect("unreachable");
+            declared_symbols.append_assume_capacity(DeclaredSymbol {
+                ref_,
+                is_top_level: true,
+            });
+            before.push(js_ast::Part {
+                stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
+                declared_symbols,
+                can_be_removed_if_unused: true,
+                ..Default::default()
+            });
+        }
 
         let mut uses_dirname =
             p.symbols.as_slice()[p.dirname_ref.inner_index() as usize].use_count_estimate > 0;
@@ -2147,7 +2173,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         // Auto inject jest globals into the test file
         'outer: {
-            if !p.options.features.inject_jest_globals {
+            if !p.options.features.test_role.injects_globals() {
                 break 'outer;
             }
 
@@ -2361,7 +2387,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &mut before,
                     None,
                     b"import_",
-                    true,
                     js_ast::PartTag::Runtime,
                 )
                 .expect("unreachable");
@@ -2395,7 +2420,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &mut before,
                     None,
                     b"",
-                    false,
                     js_ast::PartTag::JsxImport,
                 )
                 .expect("unreachable");
@@ -2408,7 +2432,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &mut before,
                     None,
                     b"",
-                    false,
                     js_ast::PartTag::JsxImport,
                 )
                 .expect("unreachable");
@@ -2423,7 +2446,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                 &mut before,
                 None,
                 b"import_",
-                false,
                 js_ast::PartTag::None,
             )
             .expect("unreachable");
@@ -2565,7 +2587,9 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
         // A test entry point gets its own cache key.
         debug_assert!(
-            uses_test_api || p.options.features.is_test_entry_point || !p.did_apply_test_feature
+            uses_test_api
+                || p.options.features.test_role == TestRunRole::EntryPoint
+                || !p.did_apply_test_feature
         );
 
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;

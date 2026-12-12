@@ -121,7 +121,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let owes_proof = match construct {
             Construct::Flow => true,
             Construct::Assertion => !flags.contains(PositionFlags::IS_DECLARED_BY_DEPENDENCY),
-            Construct::CallResult { .. } => false,
+            Construct::CallResult(_) | Construct::InstantiatedCallResult => false,
         };
         let breaks_no_promise = is_promise
             && (!owes_proof
@@ -139,9 +139,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if self.is_converted(value, position) {
             return value;
         }
-        let is_assertion = matches!(construct, Construct::Assertion);
         let cause = self.file.find_cause(position, source, construct);
-        self.describe_int32_flow(position, source, is_assertion);
+        self.describe_int32_flow(position, source, construct);
         self.emit_convert(value, position, cause)
     }
 

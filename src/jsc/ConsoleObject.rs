@@ -128,6 +128,14 @@ impl ConsoleObject {
     fn writer(&self) -> &bun_core::io::Writer {
         &self.writer
     }
+
+    #[inline]
+    fn writer_for(&self, stream: Destination) -> &bun_core::io::Writer {
+        match stream {
+            Destination::Stderr => self.error_writer(),
+            Destination::Stdout => self.writer(),
+        }
+    }
 }
 
 #[repr(u32)]
@@ -230,46 +238,44 @@ thread_local! {
 /// mutex on first entry), releases on `Drop` (decrementing and unlocking on
 /// last exit).
 struct ConsoleStreamLock {
-    use_stderr: bool,
+    stream: Destination,
 }
 
 impl ConsoleStreamLock {
-    fn acquire(use_stderr: bool) -> Self {
-        if use_stderr {
-            STDERR_LOCK_COUNT.with(|c| {
+    fn acquire(stream: Destination) -> Self {
+        match stream {
+            Destination::Stderr => STDERR_LOCK_COUNT.with(|c| {
                 if c.get() == 0 {
                     STDERR_MUTEX.lock();
                 }
                 c.set(c.get() + 1);
-            });
-        } else {
-            STDOUT_LOCK_COUNT.with(|c| {
+            }),
+            Destination::Stdout => STDOUT_LOCK_COUNT.with(|c| {
                 if c.get() == 0 {
                     STDOUT_MUTEX.lock();
                 }
                 c.set(c.get() + 1);
-            });
+            }),
         }
-        Self { use_stderr }
+        Self { stream }
     }
 }
 
 impl Drop for ConsoleStreamLock {
     fn drop(&mut self) {
-        if self.use_stderr {
-            STDERR_LOCK_COUNT.with(|c| {
+        match self.stream {
+            Destination::Stderr => STDERR_LOCK_COUNT.with(|c| {
                 c.set(c.get() - 1);
                 if c.get() == 0 {
                     STDERR_MUTEX.unlock();
                 }
-            });
-        } else {
-            STDOUT_LOCK_COUNT.with(|c| {
+            }),
+            Destination::Stdout => STDOUT_LOCK_COUNT.with(|c| {
                 c.set(c.get() - 1);
                 if c.get() == 0 {
                     STDOUT_MUTEX.unlock();
                 }
-            });
+            }),
         }
     }
 }
@@ -400,12 +406,15 @@ pub fn message_with_type_and_level(
     global: &JSGlobalObject,
     vals: &[JSValue],
 ) {
-    let stream = match level {
+    if let Err(err) = print_message(message_type, level, stream_for(level), global, vals) {
+        leave_pending(global, err);
+    }
+}
+
+fn stream_for(level: MessageLevel) -> Destination {
+    match level {
         MessageLevel::Warning | MessageLevel::Error => Destination::Stderr,
         _ => Destination::Stdout,
-    };
-    if let Err(err) = print_message(message_type, level, stream, global, vals) {
-        leave_pending(global, err);
     }
 }
 
@@ -413,10 +422,10 @@ pub fn message_with_type_and_level(
 /// so no `Formatter` is made and no option is looked up: what `format2` writes for a lone
 /// string is the indent of the open groups, its characters and a line break.
 fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -> JsResult<()> {
-    let use_stderr = matches!(level, MessageLevel::Warning | MessageLevel::Error);
+    let stream = stream_for(level);
     let is_red = level == MessageLevel::Error && Output::enable_ansi_colors_stderr();
     let default_indent = vm_console(global).default_indent.get();
-    with_console_sink(global, use_stderr, |writer| {
+    with_console_sink(global, stream, |writer| {
         if formatter::write_indent_n(u32::from(default_indent), writer).is_err() {
             return Ok(());
         }
@@ -469,24 +478,27 @@ fn print_message(
         return Ok(());
     }
 
-    let use_stderr = stream == Destination::Stderr || message_type == MessageType::Assert;
+    let stream = if message_type == MessageType::Assert {
+        Destination::Stderr
+    } else {
+        stream
+    };
 
     if message_type == MessageType::Clear {
-        let _stream_lock = ConsoleStreamLock::acquire(use_stderr);
+        let _stream_lock = ConsoleStreamLock::acquire(stream);
         Output::reset_terminal();
         return Ok(());
     }
 
-    let enable_colors = if use_stderr {
-        Output::enable_ansi_colors_stderr()
-    } else {
-        Output::enable_ansi_colors_stdout()
+    let enable_colors = match stream {
+        Destination::Stderr => Output::enable_ansi_colors_stderr(),
+        Destination::Stdout => Output::enable_ansi_colors_stdout(),
     };
 
     let default_indent = console.default_indent.get();
 
     let mut table_to_publish = None;
-    with_console_sink(global, use_stderr, |writer| {
+    with_console_sink(global, stream, |writer| {
         write_message(
             message_type,
             level,
@@ -502,7 +514,7 @@ fn print_message(
     if let Some((hook, text)) = table_to_publish
         && !publish_table(global, hook, &text)?
     {
-        with_console_sink(global, use_stderr, |writer| {
+        with_console_sink(global, stream, |writer| {
             let _ = writer.write_all(&text);
             Ok(())
         })?;
@@ -513,20 +525,15 @@ fn print_message(
 /// Runs `f` on the writer of the stream, under its lock.
 fn with_console_sink(
     global: &JSGlobalObject,
-    use_stderr: bool,
+    stream: Destination,
     f: impl FnOnce(&mut dyn bun_io::Write) -> JsResult<()>,
 ) -> JsResult<()> {
-    let _stream_lock = ConsoleStreamLock::acquire(use_stderr);
+    let _stream_lock = ConsoleStreamLock::acquire(stream);
     // The bun test reporter's `onBeforePrint`, through `RuntimeHooks` (a forward dep).
     if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
         (hooks.console_on_before_print)();
     }
-    let console = vm_console(global);
-    let mut native = if use_stderr {
-        console.error_writer()
-    } else {
-        console.writer()
-    };
+    let mut native = vm_console(global).writer_for(stream);
     let result = f(&mut native);
     let _ = native.flush();
     result
@@ -2880,6 +2887,13 @@ pub mod formatter {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PropertyKeyKind {
+        String,
+        Symbol,
+        PrivateSymbol,
+    }
+
     pub(crate) struct PropertyIteratorCtx<'a, 'b, const C: bool> {
         pub(crate) formatter: &'a mut Formatter<'b>,
         pub(crate) writer: &'a mut dyn bun_io::Write,
@@ -2931,12 +2945,11 @@ pub mod formatter {
         fn write_property_key(
             writer: &mut WrappedWriter<'_>,
             key: &EncodedSlice,
-            is_symbol: bool,
-            is_private_symbol: bool,
+            key_kind: PropertyKeyKind,
             quote_keys: bool,
             value_is_string_like: bool,
         ) {
-            if !is_symbol {
+            if key_kind == PropertyKeyKind::String {
                 // TODO: make this one pass?
                 if (!key.is_16bit()
                     && (!quote_keys && JSLexer::is_latin1_identifier_u8(key.slice())))
@@ -2981,7 +2994,7 @@ pub mod formatter {
                         pfmt!("<r><d>:<r> ", C),
                     ));
                 }
-            } else if cfg!(debug_assertions) && is_private_symbol {
+            } else if cfg!(debug_assertions) && key_kind == PropertyKeyKind::PrivateSymbol {
                 writer.add_for_new_line(1 + "$:".len() + key.len);
                 writer.print(format_args!(
                     "{}{}{}{}",
@@ -3022,8 +3035,7 @@ pub mod formatter {
             global_this: &JSGlobalObject,
             key: &EncodedSlice,
             value: JSValue,
-            is_symbol: bool,
-            is_private_symbol: bool,
+            key_kind: PropertyKeyKind,
         ) -> Option<TagResult> {
             if key.eq_ascii(b"constructor") {
                 return None;
@@ -3082,8 +3094,7 @@ pub mod formatter {
             Self::write_property_key(
                 &mut writer,
                 key,
-                is_symbol,
-                is_private_symbol,
+                key_kind,
                 quote_keys,
                 tag.cell.is_string_like(),
             );
@@ -3103,9 +3114,12 @@ pub mod formatter {
             is_symbol: bool,
             is_private_symbol: bool,
         ) {
-            let Some(tag) =
-                Self::for_each_prelude(ctx, global_this, key, value, is_symbol, is_private_symbol)
-            else {
+            let key_kind = match (is_symbol, is_private_symbol) {
+                (false, _) => PropertyKeyKind::String,
+                (true, false) => PropertyKeyKind::Symbol,
+                (true, true) => PropertyKeyKind::PrivateSymbol,
+            };
+            let Some(tag) = Self::for_each_prelude(ctx, global_this, key, value, key_kind) else {
                 return;
             };
 
@@ -5676,7 +5690,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
         return;
     }
 
-    let _ = with_console_sink(global_this, false, |writer| {
+    let _ = with_console_sink(global_this, Destination::Stdout, |writer| {
         if Output::enable_ansi_colors_stdout() {
             let _ = writeln!(
                 writer,
@@ -5765,7 +5779,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(global: &JSGlobalObject, la
     {
         return;
     }
-    let _ = with_console_sink(global, true, |writer| {
+    let _ = with_console_sink(global, Destination::Stderr, |writer| {
         write_elapsed(writer, elapsed, slice);
         let _ = writer.write_all(b"\n");
         Ok(())
@@ -5813,7 +5827,7 @@ pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     {
         return;
     }
-    let _ = with_console_sink(global, true, |writer| {
+    let _ = with_console_sink(global, Destination::Stderr, |writer| {
         write_elapsed(writer, elapsed, slice);
 
         let mut fmt = Formatter::new(global);
@@ -5850,7 +5864,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__takeHeapSnapshot(global_this: &JSGl
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__ConsoleObject__writeToStderr(text: &bun_core::String) {
-    let _stream_lock = ConsoleStreamLock::acquire(true);
+    let _stream_lock = ConsoleStreamLock::acquire(Destination::Stderr);
     Output::flush();
     let _ = Output::error_writer().write_all(text.to_utf8().slice());
 }

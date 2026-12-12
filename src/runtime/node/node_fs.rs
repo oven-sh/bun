@@ -19,6 +19,7 @@ use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
 use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
+use bun_standalone_graph::compiled_program::SourcePathKind;
 use bun_sys::FdExt as _;
 use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
 use bun_threading::UnboundedQueue;
@@ -6523,11 +6524,11 @@ impl NodeFS {
         matches!(errno, E::ENOENT | E::ENOTDIR | E::EPERM)
     }
 
-    /// `basename` is the path below the root of the directory that failed, unless that is the root itself.
-    fn readdir_error(root: &[u8], basename: &ZStr, is_root: bool, err: &sys::Error) -> sys::Error {
-        match is_root {
-            true => err.with_path(root),
-            false => err.with_path(&Path::join(&[root, basename])),
+    /// `subdir` is the path below the root of the directory that failed, unless that is the root itself.
+    fn readdir_error(root: &[u8], subdir: Option<&ZStr>, err: &sys::Error) -> sys::Error {
+        match subdir {
+            None => err.with_path(root),
+            Some(subdir) => err.with_path(&Path::join(&[root, subdir])),
         }
     }
 
@@ -6584,27 +6585,26 @@ impl NodeFS {
         entries: &mut Vec<T>,
         target: ReaddirTarget,
     ) -> Maybe<()> {
-        let is_root = target == ReaddirTarget::Root;
         let is_link = target == ReaddirTarget::Link;
+        let subdir = (target != ReaddirTarget::Root).then_some(basename);
         let root_basename = &*async_task.shown_root;
-        let subdir;
-        let dir: &sys::File = if is_root {
-            sys::File::borrow(&async_task.root_fd)
-        } else {
-            match Self::readdir_open_subdir(async_task.root_fd, basename, is_link) {
-                Ok(None) => return Ok(()),
-                Err(err) => {
-                    return Err(Self::readdir_error(root_basename, basename, false, &err));
-                }
-                Ok(Some(opened)) => {
-                    subdir = opened;
-                    &subdir
+        let opened;
+        let dir: &sys::File = match subdir {
+            None => sys::File::borrow(&async_task.root_fd),
+            Some(basename) => {
+                match Self::readdir_open_subdir(async_task.root_fd, basename, is_link) {
+                    Ok(None) => return Ok(()),
+                    Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
+                    Ok(Some(file)) => {
+                        opened = file;
+                        &opened
+                    }
                 }
             }
         };
 
         let mut iterator = Scandir::new(dir.fd());
-        let below_root = if is_root { b"" } else { basename.as_bytes() };
+        let below_root = subdir.map_or(&b""[..], ZStr::as_bytes);
         let mut dirent_path = BunString::EMPTY;
         let mut entry_path = Path::from(below_root);
 
@@ -6612,10 +6612,10 @@ impl NodeFS {
             let current = match iterator.next() {
                 Ok(Some(ent)) => ent,
                 Ok(None) => break,
-                Err(err) if !is_root && Self::readdir_skips_subdir(err.get_errno()) => break,
-                Err(err) => {
-                    return Err(Self::readdir_error(root_basename, basename, is_root, &err));
+                Err(err) if subdir.is_some() && Self::readdir_skips_subdir(err.get_errno()) => {
+                    break;
                 }
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
             };
             let utf8_name = current.name.as_bytes();
 
@@ -6662,9 +6662,9 @@ impl NodeFS {
             }
 
             if T::IS_DIRENT && dirent_path.is_empty() {
-                dirent_path = match is_root {
-                    true => BunString::clone_utf8(root_basename),
-                    false => webcore::encoding::to_bun_string(
+                dirent_path = match subdir {
+                    None => BunString::clone_utf8(root_basename),
+                    Some(_) => webcore::encoding::to_bun_string(
                         &Path::join(&[root_basename, below_root]),
                         async_task.encoding,
                     ),
@@ -6899,7 +6899,7 @@ impl NodeFS {
     }
 
     fn append_embedded_entries<T: ReaddirEntry>(
-        list: Vec<(Box<[u8]>, bool)>,
+        list: Vec<(Box<[u8]>, SourcePathKind)>,
         args: &args::Readdir,
         recursive: bool,
         entries: &mut Vec<T>,
@@ -6911,12 +6911,8 @@ impl NodeFS {
             BunString::EMPTY
         };
         let mut joined = Path::from(input_path);
-        for (mut name, is_dir) in list {
-            let kind = if is_dir {
-                sys::FileKind::Directory
-            } else {
-                sys::FileKind::File
-            };
+        for (mut name, kind) in list {
+            let kind = sys::FileKind::from(kind);
             if recursive {
                 paths::to_native_in_place(&mut name);
                 let (base, parent) = (paths::basename(&name), paths::dirname_or_root(&name));
@@ -7301,8 +7297,7 @@ impl NodeFS {
                                 Some(buffer) => Ok(ret::ReadFileWithOptions::Buffer(
                                     bun_jsc::MarkedArrayBuffer {
                                         buffer,
-                                        owns_buffer: false,
-                                        is_private_copy: false,
+                                        backing: bun_jsc::array_buffer::Backing::Borrowed,
                                     },
                                 )),
                                 // This case shouldn't really happen.

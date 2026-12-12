@@ -1104,10 +1104,9 @@ pub mod fs {
                 // do iff created with SYMBOLIC_LINK_FLAG_DIRECTORY; AppExec
                 // links and file symlinks don't), so this is already the
                 // correct `Entry.Kind` without following the chain.
-                cache.kind = if file.is_directory {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
+                cache.kind = match file.kind {
+                    bun_sys::ExistsAtType::Directory => EntryKind::Dir,
+                    bun_sys::ExistsAtType::File => EntryKind::File,
                 };
                 if !file.is_reparse_point {
                     return Ok(cache);

@@ -5,7 +5,7 @@
 //! A [`SyntaxError`] also carries `oxc_regular_expression`'s diagnostic for the pattern, for
 //! oxlint's `no-invalid-regexp`.
 
-use super::ast::{EscapeSet, Flags, INFINITY, ModifierFlags, Reference};
+use super::ast::{EscapeSet, Flags, INFINITY, LookaroundKind, ModifierFlags, Reference};
 use super::{unicode, wtf8};
 use bun_core::strings;
 use rustc_hash::FxHashMap;
@@ -268,8 +268,15 @@ pub trait Handler {
     fn on_capturing_group_leave(&mut self, start: u32, end: u32, name: Option<&[u8]>) {}
     /// `max` is [`INFINITY`] if there's no upper bound.
     fn on_quantifier(&mut self, start: u32, end: u32, min: u32, max: u32, greedy: bool) {}
-    fn on_lookaround_assertion_enter(&mut self, start: u32, behind: bool, negate: bool) {}
-    fn on_lookaround_assertion_leave(&mut self, start: u32, end: u32, behind: bool, negate: bool) {}
+    fn on_lookaround_assertion_enter(&mut self, start: u32, kind: LookaroundKind, negate: bool) {}
+    fn on_lookaround_assertion_leave(
+        &mut self,
+        start: u32,
+        end: u32,
+        kind: LookaroundKind,
+        negate: bool,
+    ) {
+    }
     /// `^`, or `$` if `at_end`.
     fn on_edge_assertion(&mut self, start: u32, end: u32, at_end: bool) {}
     fn on_word_boundary_assertion(&mut self, start: u32, end: u32, negate: bool) {}
@@ -1337,25 +1344,26 @@ impl<'s, 'h> Validator<'s, 'h> {
         }
 
         if self.eat2(b'(', b'?') {
-            let behind = self.ecma_version() >= 2018 && self.eat(b'<');
+            let kind = if self.ecma_version() >= 2018 && self.eat(b'<') {
+                LookaroundKind::Lookbehind
+            } else {
+                LookaroundKind::Lookahead
+            };
             let mut negate = false;
             if self.eat(b'=') || {
                 negate = self.eat(b'!');
                 negate
             } {
                 self.handler
-                    .on_lookaround_assertion_enter(start as u32, behind, negate);
+                    .on_lookaround_assertion_enter(start as u32, kind, negate);
                 self.consume_disjunction()?;
                 if !self.eat(b')') {
                     return self.raise("Unterminated group");
                 }
-                self.last_assertion_is_quantifiable = !behind && !self.strict();
-                self.handler.on_lookaround_assertion_leave(
-                    start as u32,
-                    self.pos(),
-                    behind,
-                    negate,
-                );
+                self.last_assertion_is_quantifiable =
+                    kind == LookaroundKind::Lookahead && !self.strict();
+                self.handler
+                    .on_lookaround_assertion_leave(start as u32, self.pos(), kind, negate);
                 return Ok(true);
             }
             self.rewind(start);

@@ -1229,7 +1229,11 @@ impl WsPackageSocket {
             if global_object.has_exception() {
                 return Err(bun_jsc::JsError::Thrown);
             }
-            let _ = handler.vm().uncaught_exception(global_object, err, false);
+            let _ = handler.vm().uncaught_exception(
+                global_object,
+                err,
+                bun_jsc::virtual_machine::ErrorOrigin::UncaughtException,
+            );
         }
         Ok(())
     }

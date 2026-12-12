@@ -15,7 +15,7 @@ use bun_core::{pretty, pretty_errorln, prettyln};
 use bun_dotenv as DotEnv;
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::virtual_machine::{
-    InitOptions as VmInitOptions, MainEntryPoint, NodeMain, VirtualMachine,
+    InitOptions as VmInitOptions, MainEntryPoint, NodeMain, VirtualMachine, VmThread,
 };
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
@@ -1049,7 +1049,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             smol: ctx.runtime_options.smol,
             mini_mode: ctx.runtime_options.smol,
             eval_mode: ctx.runtime_options.eval.eval_and_print,
-            is_main_thread: true,
+            thread: VmThread::Main,
             graph: crate::cli::run_compiled::graph(),
             ..Default::default()
         };
@@ -1256,7 +1256,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
             graph: Some(graph),
-            is_main_thread: true,
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is

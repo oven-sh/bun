@@ -21,6 +21,7 @@ function project(files: Files) {
   const cwd = String(dir);
   return {
     cwd,
+    env: env as Record<string, string | undefined>,
     [Symbol.dispose]: () => dir[Symbol.dispose](),
     written: () => [...new Bun.Glob("**/*tsbuildinfo*").scanSync(cwd)].map(it => it.replaceAll("\\", "/")).sort(),
     edit(edit: Edit) {
@@ -37,7 +38,7 @@ function project(files: Files) {
     },
     async check(...args: string[]) {
       const cmd = [bunExe(), "check", "--timing", ...args];
-      await using proc = spawn({ timeout: longLimit, cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
+      await using proc = spawn({ timeout: longLimit, cmd, cwd, env: this.env, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       const timing = /(\d+) files loaded in \S+ (\d+) checked/.exec(stderr);
       if (!timing) throw new Error(stderr);
@@ -205,6 +206,32 @@ describe.concurrent("the saved state", () => {
     expect(broken).toMatchObject({ codes: ["TS1109"], output: full.output });
     it.edit(files);
     expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+  });
+
+  const decimal = (on: string, literals: string) => ({
+    ...env,
+    BUN_JSC_useDecimal: on,
+    BUN_JSC_useDecimalLiterals: literals,
+  });
+
+  test("what was found with Decimal literals isn't used without them", async () => {
+    using it = project({ "a.ts": `export const x = 1m;` });
+    it.env = decimal("1", "1");
+    const first = await it.check();
+    expect(first).toMatchObject({ codes: [], checked: 1, output: { exitCode: 0 } });
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+    it.env = decimal("1", "0");
+    expect(await it.check()).toMatchObject({ codes: ["TS1351"], output: { exitCode: 1 } });
+  });
+
+  test("what was found without Decimal literals isn't used with them", async () => {
+    using it = project(files);
+    it.env = decimal("0", "0");
+    const first = await it.check();
+    it.env = decimal("1", "0");
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+    it.env = decimal("1", "1");
+    expect(await it.check()).toEqual(first);
   });
 
   test.each<[string, (bytes: Buffer) => Uint8Array | string]>([

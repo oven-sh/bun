@@ -12,6 +12,7 @@ mod state;
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
 use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
+use bun_core::decimal_options::DecimalOptions;
 use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
@@ -154,6 +155,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
             (request.cwd, request.threads, host.is_case_sensitive()),
+            DecimalOptions::of_process().has_literals(),
             (
                 options.is_build,
                 options.is_only_checked,

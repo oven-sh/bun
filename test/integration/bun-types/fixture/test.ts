@@ -668,6 +668,10 @@ expectType(expect(Promise.resolve(1)).resolves.not.toBe(2)).is<Promise<void>>();
 expectType(expect(Promise.resolve(1)).not.resolves.toBe(2)).is<Promise<void>>();
 expectType(expect(Promise.reject(new Error())).rejects.toThrow()).is<Promise<void>>();
 expectType(expect(async () => 1).resolves.toBe(1)).is<Promise<void>>();
+expectType(expect(Promise.resolve(spy)).resolves.toHaveBeenCalledOnce()).is<Promise<void>>();
+expectType(expect(Promise.reject(spy)).rejects.toHaveBeenCalledOnce()).is<Promise<void>>();
+expectType(expect(Promise.resolve(spy)).resolves.not.toHaveBeenCalledOnce()).is<Promise<void>>();
+expectType(expect.poll(() => spy).toHaveBeenCalledOnce()).is<Promise<void>>();
 expectType(expect(1).toBe(1)).is<void>();
 expectType(expect(1).not.toBe(2)).is<void>();
 // @ts-expect-error

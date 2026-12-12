@@ -62,7 +62,7 @@ Many rules can fix what they report. `--fix` applies those fixes and writes the 
 bun lint --fix
 ```
 
-`--fix` is for changes that keep what your program does and keep your comments. Where a rule's fix is known to alter behavior or drop a comment, the problem is still reported, but only `--fix-suggestions` or `--fix-dangerously` applies the fix, even if ESLint or oxlint apply it with `--fix`. Each rule's page says which flag it needs.
+`--fix` is for changes that keep what your program does and keep your comments. Where a rule's fix is known to alter behavior or drop a comment, the problem is still reported, but only `--fix-suggestions` or `--fix-dangerously` applies the fix, even if ESLint or oxlint apply it with `--fix`. (With an oxlint config, a fix that oxlint considers safe can still drop a comment.) Each rule's page says which flag it needs.
 
 ## Default rules
 

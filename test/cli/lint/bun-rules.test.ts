@@ -327,7 +327,7 @@ const rules: Record<string, Case[]> = {
     { code: `try {} catch (error: «unknown») {}`, output: `try {} catch (error) {}` },
     { code: `try {} catch (error : «unknown» ) {}`, output: `try {} catch (error ) {}` },
     { code: `try {} catch (error: «unknown») {} finally {}`, output: `try {} catch (error) {} finally {}` },
-    { code: `try {} catch (error: /* always */ «unknown») {}`, output: `try {} catch (error) {}` },
+    { code: `try {} catch (error: /* always */ «unknown») {}`, suggestions: [`try {} catch (error) {}`] },
     {
       code: `function f() {\n  try {\n    g();\n  } catch (error: «unknown») {\n    throw error;\n  }\n}`,
       output: `function f() {\n  try {\n    g();\n  } catch (error) {\n    throw error;\n  }\n}`,

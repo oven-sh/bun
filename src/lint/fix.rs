@@ -264,6 +264,63 @@ fn is_attached_to_next_code(comment: &Token) -> bool {
     comment.text().starts_with(b"/**") || is_next_line_directive(comment)
 }
 
+/// True if only whitespace comes before the first line break in `rest`.
+fn is_at_end_of_line(rest: &[u8]) -> bool {
+    let after = strings::trim_js_whitespace_start(rest);
+    let space = rest.strip_suffix(after).unwrap_or_default();
+    after.is_empty()
+        || ["\n", "\r", "\u{2028}", "\u{2029}"]
+            .iter()
+            .any(|it| strings::contains(space, it.as_bytes()))
+}
+
+/// Finds comments in a text that isn't parsed, each in its own place.
+struct CommentFinder<'t> {
+    text: &'t [u8],
+    /// The positions of the comments found so far.
+    found: Vec<Span>,
+    /// The end of the last one in the text.
+    end: usize,
+}
+
+impl CommentFinder<'_> {
+    /// True if `comment` is in the text. Its lines can be indented differently.
+    fn find(&mut self, comment: &Token) -> bool {
+        let part = strings::trim_js_whitespace_end(comment.text());
+        // Most fixes keep the comments in order, so try the part of the text where none has been found first.
+        for from in [self.end, 0] {
+            let mut start = from;
+            while let Some(at) = strings::index_of(self.text.get(start..).unwrap_or_default(), part)
+            {
+                let at = start + at;
+                let span = Span::new(at as u32, (at + part.len()) as u32);
+                let rest = self.text.get(at + part.len()..).unwrap_or_default();
+                // `// a` isn't the comment `// ab`.
+                let is_whole = comment.kind() != TokenKind::Line || is_at_end_of_line(rest);
+                let is_free = at >= self.end
+                    || !self
+                        .found
+                        .iter()
+                        .any(|it| it.start < span.end && span.start < it.end);
+                if is_whole && is_free {
+                    self.found.push(span);
+                    self.end = self.end.max(span.end as usize);
+                    return true;
+                }
+                start = at + part.len();
+            }
+        }
+        let without_spaces = |it: &[u8]| -> Vec<u8> {
+            it.iter()
+                .copied()
+                .filter(|it| !it.is_ascii_whitespace())
+                .collect()
+        };
+        strings::contains_char(part, b'\n')
+            && strings::contains(&without_spaces(self.text), &without_spaces(part))
+    }
+}
+
 /// Creates [`Fix`]es, like ESLint's `fixer`. Each method takes a node, a token, a comment or a [`Span`].
 #[derive(Copy, Clone)]
 pub struct Fixer<'a> {
@@ -288,11 +345,41 @@ impl<'a> Fixer<'a> {
         (count <= MAX_STRING_LENGTH).then(|| vec![byte; count as usize])
     }
 
-    /// True if every comment in the span that `fix` replaces also appears in the new text. Rules don't offer a fix that
-    /// drops a comment.
+    /// True if every comment in the span that `fix` replaces also appears in the new text, where its lines can be
+    /// indented differently. Rules don't offer a fix that drops a comment.
     pub fn keeps_comments(self, fix: &Fix) -> bool {
-        let mut comments = self.file.comments_in(fix.span);
-        comments.all(|it| strings::contains(&fix.text, it.text()))
+        self.keeps_comments_except_at(fix, None)
+    }
+
+    /// [`Fixer::keeps_comments`], ignoring a comment at `offset`.
+    pub(crate) fn keeps_comments_except_at(self, fix: &Fix, offset: Option<u32>) -> bool {
+        // A language's rules know its comments.
+        if fix.span.is_empty() || self.file.parsed().is_some() {
+            return true;
+        }
+        let is_at_offset =
+            |it: &Token| offset.is_some_and(|offset| it.span().contains_offset(offset));
+        // `/** @type {A} */ (a) && /** @type {A} */ (a).b` -> `/** @type {A} */ (a)?.b`
+        let is_repeated_cast = |it: &Token| {
+            let mut before = self.file.comments_before(fix.span);
+            it.text().starts_with(b"/** @type")
+                && self
+                    .file
+                    .text()
+                    .get(it.end() as usize..)
+                    .is_some_and(|rest| strings::trim_js_whitespace_start(rest).starts_with(b"("))
+                && before.any(|before| before.text() == it.text())
+        };
+        let mut finder = CommentFinder {
+            text: &fix.text,
+            found: Vec::new(),
+            end: 0,
+        };
+        let mut comments = self
+            .file
+            .comments_in(fix.span)
+            .filter(|it| !is_at_offset(it));
+        comments.all(|it| finder.find(&it) || is_repeated_cast(&it))
     }
 
     /// Returns the end of the trailing comments on the same line as `at`, which is the end of a statement. Returns `at`

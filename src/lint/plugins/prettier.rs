@@ -169,7 +169,7 @@ impl Settings {
             cx.report(span, message)
                 .data("deleteText", show_invisibles(deleted))
                 .data("insertText", show_invisibles(inserted))
-                .fix(|fixer| fixer.replace(span, inserted));
+                .fix_formatting(|fixer| fixer.replace(span, inserted));
         }
     }
 }

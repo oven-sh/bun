@@ -30,6 +30,16 @@ pub(crate) struct WriteFile {
     written: usize,
     could_block: bool,
     mkdirp: bool,
+    opened: Option<JobFd>,
+}
+
+/// A synchronous write that ended with `EAGAIN`.
+#[cfg(not(windows))]
+pub(crate) struct PartialWrite {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) written: usize,
+    /// Of a path. If it were closed and opened again, the reader of a FIFO would see its end.
+    pub(crate) opened: Option<sys::File>,
 }
 
 #[cfg(not(windows))]
@@ -48,12 +58,35 @@ impl WriteFile {
             written: 0,
             could_block: false,
             mkdirp,
+            opened: None,
             destination,
             source,
         };
+        write.schedule(cx)
+    }
+
+    /// Writes the rest. The promise counts all of the bytes.
+    pub(crate) fn resume(
+        destination: RefPtr<Store>,
+        partial: PartialWrite,
+        cx: &bun_jsc::JsThread<'_>,
+    ) -> JSValue {
+        let write = WriteFile {
+            range: 0..partial.bytes.len(),
+            written: partial.written,
+            could_block: false,
+            mkdirp: false,
+            opened: partial.opened.map(JobFd::opened),
+            destination,
+            source: Store::init(partial.bytes),
+        };
+        write.schedule(cx)
+    }
+
+    fn schedule(self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        FdJob::schedule(write, (promise, bun_ptr::BackRef::new(cx.global())), cx);
+        FdJob::schedule(self, (promise, bun_ptr::BackRef::new(cx.global())), cx);
         value
     }
 }
@@ -67,11 +100,14 @@ impl FdOp for WriteFile {
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let file = self.destination.data.as_file();
         let pathlike = &file.pathlike;
-        let fd = fd_job::open(
-            pathlike,
-            sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
-            self.mkdirp,
-        )?;
+        let fd = match self.opened.take() {
+            Some(fd) => fd,
+            None => fd_job::open(
+                pathlike,
+                sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
+                self.mkdirp,
+            )?,
+        };
 
         // Only what the store knows by now: fstat() is expensive, and a path is opened with O_NONBLOCK.
         self.could_block =

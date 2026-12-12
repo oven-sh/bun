@@ -2085,3 +2085,38 @@ it
   expect(requests).toEqual([["PUT", "/bucket/key", "data"]]);
   expect(exitCode).toBe(0);
 });
+
+describe.skipIf(isWindows)("a short write that does not fit in a non-blocking pipe", () => {
+  // More than a pipe holds, and less than the limit of the synchronous path.
+  const text = Array.from({ length: 25_000 }, (_, i) => i + "é").join();
+  const bytes = Buffer.from(text);
+
+  describe.each([
+    ["a descriptor", fifo => Bun.file(fifo.writer)],
+    ["a path", fifo => (fifo.close(fifo.writer), fifo.path)],
+  ])("to %s", (_, destinationOf) => {
+    it.each([
+      ["a string", () => text],
+      ["a buffer", () => Buffer.from(bytes)],
+    ])("delivers %s once", async (_, makeData) => {
+      using dir = tempDir("bun-write-partial", {});
+      using fifo = openFifo(String(dir));
+      const data = makeData();
+      const write = Bun.write(destinationOf(fifo), data).finally(() => fifo.close(fifo.writer));
+      data.fill?.(0);
+
+      const chunks = [];
+      for (const page = Buffer.alloc(65536); chunks.at(-1)?.length !== 0;) {
+        try {
+          chunks.push(Buffer.from(page.subarray(0, fs.readSync(fifo.reader, page))));
+        } catch (error) {
+          if (error.code !== "EAGAIN") throw error;
+          await new Promise(setImmediate);
+        }
+      }
+      const received = Buffer.concat(chunks);
+      expect({ length: received.length, same: received.equals(bytes) }).toEqual({ length: bytes.length, same: true });
+      expect(await write).toBe(bytes.length);
+    });
+  });
+});

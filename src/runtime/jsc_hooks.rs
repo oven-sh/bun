@@ -1125,10 +1125,10 @@ mod without_on_load_plugins {
             Fs::Path::init(normalized_file_path_from_specifier)
         };
 
-        // SAFETY: this runs on the JS thread, and the borrow of `loaders` ends with this statement.
         let mut loader = if path.is_data_url() {
             Some(bun_bundler::options::data_url_loader(path.text))
         } else {
+            // SAFETY: this runs on the JS thread, and the borrow of `loaders` ends with this statement.
             path.loader(unsafe { &(*jsc_vm.transpiler.as_ptr()).options.loaders })
         };
         let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;

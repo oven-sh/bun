@@ -9,15 +9,18 @@ use bun_core::strings::{
     BOM, contains, contains_char, is_valid_utf8, last_index_of_char, rsplit_once_char,
     split_once_char, without_trailing_slash,
 };
-use bun_paths::{Path, path_buffer_pool};
+use bun_paths::{Path, path_buffer_pool, without_leading_dot_slash, without_leading_sep};
 use bun_sema::atom::Interner;
+use bun_sema::content_mapper::Processes;
+pub use bun_sema::content_mapper::{Call, CallError, Connection, Mapper, Transport};
 use bun_sema::hir;
-use bun_sema::json::Json;
+pub use bun_sema::json::Json;
+use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
-    basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
-    is_same_path, join, parent_directory, root_length, to_file_name_lower_case, to_path,
-    typescript_path,
+    basename, case_insensitive_hash, inside, is_declaration_file_name, is_javascript,
+    is_plainly_normalized, is_same_path, join, output_declaration_file_name, parent_directory,
+    remove_file_extension, root_length, to_file_name_lower_case, to_path, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -63,10 +66,13 @@ fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
     is_representable.then_some(native)
 }
 
+pub(crate) fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
+    bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()
+}
+
 /// Opening a named pipe waits for a writer, and some devices never end.
 pub fn is_regular_file(path: &[u8]) -> bool {
-    let stat = to_syscall_path(path).and_then(|it| bun_sys::stat(&Path::from(it)).ok());
-    stat.is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
+    stat(path).is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
 }
 
 /// A drive's root is `/C:`. The system treats `C:` as the working directory on that drive, so it needs `/C:/`. The same
@@ -144,6 +150,137 @@ pub fn check_entry_point_dirs(cwd: &[u8], entry_points: &[Vec<u8>], log: &bun_as
         }
     }
     true
+}
+
+/// `package_around` for a native path. The directory is native too.
+pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = from_native(path);
+    let (directory, name) = bun_sema::program::package_around(&UncachedDisk::new(&path), &path)?;
+    Some((to_native(directory).to_vec(), name))
+}
+
+/// What `require()` adds to `main` to find the file.
+pub const ENDS_OF_MAIN: [&[u8]; 3] = [b"", b".js", b"/index.js"];
+
+/// `"./a"` for `a.js` and for `a/index.js`.
+pub fn subpath_named_after(portable_path: &[u8]) -> Vec<u8> {
+    let extension = bun_paths::extension(portable_path);
+    let stem = &portable_path[..portable_path.len() - extension.len()];
+    match stem.strip_suffix(b"index") {
+        Some([]) => b".".to_vec(),
+        Some([folder @ .., b'/']) => [&b"./"[..], folder].concat(),
+        _ => [&b"./"[..], stem].concat(),
+    }
+}
+
+/// The specifiers that can import the entry point at `path` from its package, and the declaration file that
+/// `package.json` names for it, or for what is built from it. Both paths are native. `built`: `outdir`, and `path`
+/// from `root`. `published`: its subpath, if the build writes a `package.json`. `inputs`: of `BuildFiles`.
+pub fn types_named_for(
+    path: &[u8],
+    built: Option<(&[u8], &[u8])>,
+    published: Option<Vec<u8>>,
+    inputs: &[Vec<u8>],
+) -> Option<(Vec<Vec<u8>>, Option<Vec<u8>>)> {
+    /// Adds each subpath with a file and its types, if any. `types`: of the conditions around `exports`.
+    fn add<'j>(
+        exports: &'j Json,
+        (subpath, types): (&'j [u8], Option<&'j [u8]>),
+        named: &mut Vec<[&'j [u8]; 3]>,
+    ) {
+        match exports {
+            Json::String(file) => named.push([subpath, file, types.unwrap_or_default()]),
+            Json::Array(items) => (items.iter()).for_each(|it| add(it, (subpath, types), named)),
+            Json::Object(members) => {
+                let types = exports.get(b"types").and_then(Json::as_str).or(types);
+                let is_types = |name: &[u8]| name == b"types" || name.starts_with(b"types@");
+                for (name, value) in members.iter().filter(|it| !is_types(&it.0)) {
+                    match name.starts_with(b".") && name != b"." {
+                        true => add(value, (name, None), named),
+                        false => add(value, (subpath, types), named),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = from_native(path);
+    let (session, disk) = (Session::new(), UncachedDisk::new(&path));
+    let (directory, name) = bun_sema::program::package_around(&disk, &path)?;
+    let text = disk.read(&inside(directory, b"package.json"))?;
+    let json = parse_json_object(session.arena(), &text)?;
+    let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
+    let is_implied = types.is_none() && json.get(b"exports").is_none();
+    let types = types.or_else(|| is_implied.then_some(b"index.d.ts"));
+    let (mut named, mut executables) = (Vec::new(), Vec::new());
+    let fields = [&b"exports"[..], b"module", b"main"].into_iter();
+    (fields.filter_map(|it| json.get(it))).for_each(|it| add(it, (b".", types), &mut named));
+    if json.get(b"exports").or_else(|| json.get(b"main")).is_none() {
+        named.extend(types.map(|types| [&b"."[..], b"index.js", types]));
+    }
+    (json.get(b"bin").into_iter()).for_each(|it| add(it, (b"", None), &mut executables));
+
+    let files =
+        |it: &[&[u8]; 3]| ENDS_OF_MAIN.map(|end| join(directory, &[b"./", it[1], end].concat()));
+    let is_source = |it: &&[&[u8]; 3]| files(it).contains(&path);
+    let bundle = built.map(|(outdir, in_root)| inside(outdir, in_root));
+    let bundle = bundle.as_deref().map(remove_file_extension);
+    let is_bundle =
+        |it: &&[&[u8]; 3]| (files(it).iter()).any(|it| bundle == Some(remove_file_extension(it)));
+    let in_package = without_leading_sep(&path[directory.len()..]);
+    let by_name = subpath_named_after(in_package.strip_prefix(b"src/").unwrap_or(in_package));
+    // `dist` stands for the package, and `dist/react` doesn't.
+    let has_main = |&(outdir, _): &(&[u8], &[u8])| {
+        let mains = named.iter().filter(|it| it[0] == b".");
+        mains
+            .flat_map(files)
+            .any(|it| parent_directory(&it) == outdir)
+    };
+    // `src/index.js` is the better guess than `src/a.js` and `src/a/index.js`.
+    let folders = ancestors(parent_directory(&path)).enumerate();
+    let is_other = (folders.take_while(|it| it.0 == 0 || it.1.len() > directory.len()))
+        .map(|it| [it.1, b"/index", bun_paths::extension(&path)].concat())
+        .any(|index| index != path && disk.is_file(&index))
+        || (executables.iter()).any(|it| is_source(&it) || is_bundle(&it));
+    let published = published
+        .or_else(|| built.filter(has_main).map(|it| subpath_named_after(it.1)))
+        .filter(|it| it != b"." || !is_other);
+    let subpaths = |is_meant: &dyn Fn(&&[&[u8]; 3]) -> bool| -> Vec<&[u8]> {
+        named.iter().filter(is_meant).map(|it| it[0]).collect()
+    };
+    let like = |subpath: &[u8]| subpaths(&|it| remove_file_extension(it[0]) == subpath);
+    let declared = [subpaths(&is_source), subpaths(&is_bundle), like(&by_name)];
+    let own = declared.into_iter().find(|it| !it.is_empty());
+    let own = own.unwrap_or_else(|| match &published {
+        Some(published) => [vec![&by_name[..], published], like(published)].concat(),
+        None => vec![&by_name[..]],
+    });
+    let is_built_by_another_tool = |[subpath, file, _]: &&[&[u8]; 3]| {
+        let file = join(directory, file);
+        own.contains(subpath)
+            && parent_directory(&file) != parent_directory(&path)
+            && !inputs.contains(&file)
+    };
+    // The tool that wrote `lib/cjs/index.js` wrote `lib/types/index.d.ts` too.
+    let folder = |it| bun_core::strings::split(without_leading_dot_slash(it), b"/").next();
+    let typed = || named.iter().filter(|it| !it[2].is_empty());
+    let hand_written = || typed().filter(|it| !is_implied && folder(it[1]) != folder(it[2]));
+    let found = (typed().find(is_source))
+        .or_else(|| hand_written().find(is_bundle))
+        .or_else(|| hand_written().find(is_built_by_another_tool));
+    let types = found.map(|it| join(directory, it[2])).and_then(|types| {
+        let spellings = [
+            Some(types.clone()).filter(|it| !is_javascript(it)),
+            output_declaration_file_name(&types, None),
+            Some([&types[..], b".d.ts"].concat()),
+            Some(inside(&types, b"index.d.ts")),
+        ];
+        spellings.into_iter().flatten().find(|it| disk.is_file(it))
+    });
+    Some((
+        own.iter().map(|it| [&name, &it[1..]].concat()).collect(),
+        types.map(|it| to_native(&it).to_vec()),
+    ))
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
@@ -305,6 +442,7 @@ impl Listing {
 /// for entries that don't exist.
 pub struct Disk {
     pub threads: usize,
+    pub(crate) fitted: Option<Arc<crate::FittedThreads>>,
     /// `Some` while several programs are read through it at the same time.
     pub(crate) shares: bun_threading::Guarded<Option<Arc<crate::Shares>>>,
     pub(crate) caches: crate::ThreadCaches,
@@ -339,6 +477,8 @@ pub struct Disk {
     pub(crate) keeps_byte_order_marks: bool,
     /// `Provided::ends_the_process`
     pub(crate) ends_the_process: bool,
+    /// `Provided::build_files`
+    pub(crate) build_files: BuildFiles,
     /// `Host::drop_before_the_process_ends`
     pub(crate) to_drop_before_the_process_ends: bun_threading::Guarded<Vec<Session>>,
     /// The contents of `BUNDLED_LIBS`.
@@ -347,12 +487,16 @@ pub struct Disk {
     pub(crate) script_kinds: Vec<(Vec<u8>, ScriptKind)>,
     /// `Request::script_kinds_by_extension`
     pub(crate) script_kinds_by_extension: Vec<(Vec<u8>, ScriptKind)>,
+    /// `PlanOptions::parses_as_before_typescript_7_1`
+    pub(crate) parses_as_before_typescript_7_1: bool,
     pub before_read: Option<BeforeRead>,
     /// `Host::extended_config`. The projects of a build often extend the same file.
     extended_configs: bun_threading::Guarded<FxHashMap<Vec<u8>, CachedConfig>>,
     /// `Host::shared_paths`
     paths: bun_threading::Guarded<FxHashSet<Arc<Paths>>>,
     pub(crate) scripts_of_page: Option<ScriptsOfPage>,
+    /// `Host::content_mapper_processes`
+    pub(crate) content_mapper_processes: Option<Processes>,
 }
 
 /// The text of files that the check's caller has already read, by path in the checker's format, as UTF-8, without a
@@ -380,6 +524,12 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
+    /// `--runExternalCode`: starts the content mappers that configuration files list, and talks to them. `None`: no
+    /// content mapper runs. Only a flag that a person typed on the command line may set this, or the caller of
+    /// `Bun.build`.
+    pub content_mapper_transport: Option<Box<dyn Transport>>,
+    /// `Options::build_files`
+    pub build_files: BuildFiles,
 }
 
 /// For one directory, the names of the `AlreadyRead` files in it and of its subdirectories that lead to such files.
@@ -476,7 +626,7 @@ fn read_file(directory: Fd, name: &[u8], buffer: &mut Vec<u8>) -> Option<Vec<u8>
 
 #[cfg(unix)]
 fn stamp_on_disk(path: &[u8]) -> Option<FileStamp> {
-    let stat = bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()?;
+    let stat = stat(path)?;
     Some(FileStamp {
         device: stat.st_dev as u64,
         inode: stat.st_ino as u64,
@@ -581,11 +731,35 @@ impl Disk {
         self
     }
 
+    fn did_read(&self, bytes: usize) {
+        match &self.fitted {
+            Some(fitted) => fitted.did_read(bytes),
+            None => crate::did_read_source(bytes),
+        }
+    }
+
+    fn on_threads(
+        &self,
+        count: usize,
+        run: usize,
+        work: &(dyn Fn(usize) + Sync),
+        meanwhile: &mut dyn FnMut(),
+    ) {
+        let (caches, threads) = (&self.caches, self.threads);
+        match &self.fitted {
+            Some(fitted) => {
+                crate::for_each_fitted(caches, fitted, threads, count, run, work, meanwhile);
+            }
+            None => crate::for_each_parallel_while(caches, threads, count, run, work, meanwhile),
+        }
+    }
+
     /// `project`: a path in the project, in the checker's path format.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
         let case_sensitive = is_file_system_case_sensitive(project);
         Disk {
             threads,
+            fitted: None,
             shares: bun_threading::Guarded::new(None),
             in_memory: InMemory::by_directory(&already_read, case_sensitive),
             already_read: match case_sensitive {
@@ -596,6 +770,7 @@ impl Disk {
             },
             keeps_byte_order_marks: false,
             ends_the_process: false,
+            build_files: BuildFiles::default(),
             to_drop_before_the_process_ends: Default::default(),
             extended_configs: Default::default(),
             paths: Default::default(),
@@ -621,8 +796,10 @@ impl Disk {
             bundled_libs: None,
             script_kinds: Vec::new(),
             script_kinds_by_extension: Vec::new(),
+            parses_as_before_typescript_7_1: false,
             before_read: None,
             scripts_of_page: None,
+            content_mapper_processes: None,
         }
     }
 
@@ -1232,7 +1409,7 @@ impl Expected {
     }
 }
 
-/// `unmarshalJSONValueV2`. Returns `None` if `strconv.ParseFloat` returns `ErrRange` for a number, or if the stack,
+/// `unmarshalJSONValueFrom`. Returns `None` if `strconv.ParseFloat` returns `ErrRange` for a number, or if the stack,
 /// which grows in Go, is exhausted.
 fn unmarshal_json_value(value: &JsonValue, has_duplicates: bool) -> Option<Json> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
@@ -1346,6 +1523,51 @@ fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
     unmarshal_fields(root.get(), log.warnings.get() > 0)
 }
 
+/// `Connection::receive` with this crate's JSON parser.
+pub fn receive_from_content_mapper(
+    connection: &Connection,
+    bytes: &[u8],
+) -> Result<Vec<u8>, CallError> {
+    connection.receive(bytes, &|text| {
+        parse_json_with(&Arena::new(), text, DuplicateNames::Rejected)
+    })
+}
+
+/// `json.AllowDuplicateNames`
+#[derive(Copy, Clone, PartialEq)]
+enum DuplicateNames {
+    Allowed,
+    Rejected,
+}
+
+/// `Host::parse_json`
+fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json> {
+    parse_json_with(arena, text, DuplicateNames::Allowed)
+}
+
+fn parse_json_with(arena: &Arena, text: &[u8], duplicate_names: DuplicateNames) -> Option<Json> {
+    use bun_parsers::json::ParsedJson;
+    if !is_valid(text) {
+        return None;
+    }
+    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
+    let _ast_scope = ast_memory_allocator.enter();
+    let source = bun_ast::Source::init_path_string(b"value.json".as_slice(), text);
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
+    let root = match parsed.root.data {
+        bun_ast::expr::Data::EObjectJSON(object) => JsonValue::Object(object),
+        bun_ast::expr::Data::EArrayJSON(array) => JsonValue::Array(array),
+        _ => return None,
+    };
+    // The only warning is about a duplicate key.
+    let has_duplicates = log.warnings.get() > 0;
+    if has_duplicates && duplicate_names == DuplicateNames::Rejected {
+        return None;
+    }
+    unmarshal_json_value(&root, has_duplicates)
+}
+
 /// Every member of a JSON object, such as a source map.
 pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
     use bun_parsers::json::ParsedJson;
@@ -1453,11 +1675,15 @@ impl Host for UncachedDisk<'_> {
             atoms,
             options.experimental_decorators,
             options.module_detection == ModuleDetection::Force,
+            false,
             options.reads_as_bun_run,
         )
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        parse_json(arena, text)
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         (0..count).for_each(work);
@@ -1489,7 +1715,7 @@ impl Host for Disk {
         if !self.already_read.is_empty()
             && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitive))
         {
-            crate::did_read_source(text.len());
+            self.did_read(text.len());
             return Some(Cow::Owned(text.clone()));
         }
         if is_bundled(path) {
@@ -1504,7 +1730,7 @@ impl Host for Disk {
         // Config files and `package.json` are read as JSON, so they never keep the mark.
         let keeps_mark = self.keeps_byte_order_marks && ScriptKind::from_file_name(path).is_some();
         if name.is_empty() || Self::is_never_listed(parent) {
-            return read_at(path, keeps_mark).inspect(|text| crate::did_read_source(text.len()));
+            return read_at(path, keeps_mark).inspect(|text| self.did_read(text.len()));
         }
         let _turn = self.reader_limit.as_ref().map(ReadSlot::wait_for);
         let mut reader = self.take_reader(parent);
@@ -1533,7 +1759,7 @@ impl Host for Disk {
         self.return_reader(reader);
         self.return_buffer(buffer);
         read.map(|bytes| {
-            crate::did_read_source(bytes.len());
+            self.did_read(bytes.len());
             decoded(bytes, keeps_mark)
         })
     }
@@ -1639,6 +1865,26 @@ impl Host for Disk {
             atoms,
             options.experimental_decorators,
             options.module_detection == ModuleDetection::Force,
+            self.parses_as_before_typescript_7_1,
+            options.reads_as_bun_run,
+        )
+    }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &Interner<'s>,
+        options: ParseOptions,
+    ) -> Option<hir::File<'s>> {
+        bun_sema_parser::summarize_head(
+            arena,
+            path,
+            self.script_kind(path),
+            text,
+            atoms,
+            options.experimental_decorators,
+            options.module_detection == ModuleDetection::Force,
             options.reads_as_bun_run,
         )
     }
@@ -1663,6 +1909,12 @@ impl Host for Disk {
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        parse_json(arena, text)
+    }
+    fn content_mapper_processes(&self) -> Option<&Processes> {
+        self.content_mapper_processes.as_ref()
     }
     fn loaded(&self) {
         // With shares, the threads continue with the next program's files, so they keep the parser's caches.
@@ -1697,7 +1949,7 @@ impl Host for Disk {
         let shares = self.shares.lock().clone();
         match shares {
             Some(shares) => crate::for_each_with_share(&self.caches, &shares, count, run, work),
-            None => crate::for_each_parallel_in_runs(&self.caches, self.threads, count, run, work),
+            None => self.on_threads(count, run, work, &mut || ()),
         }
     }
     fn parallel_while(
@@ -1712,7 +1964,7 @@ impl Host for Disk {
             return meanwhile();
         }
         let run = chunk_len_for(count);
-        crate::for_each_parallel_while(&self.caches, self.threads, count, run, work, meanwhile);
+        self.on_threads(count, run, work, meanwhile);
     }
     fn run_regions_inline(&self, work: &mut dyn FnMut()) {
         crate::run_regions_inline_during(work);

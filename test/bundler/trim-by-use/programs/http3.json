@@ -1,1 +1,1 @@
-{ "features": ["Http3", "ServeHttp2", "NodeHttp2"] }
+{ "features": ["Http3", "FetchHttp3", "ServeHttp2", "NodeHttp2"] }

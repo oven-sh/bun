@@ -7,6 +7,7 @@ use super::written_members::{follows_unlisted_names_of, holder_of, writes_on_fir
 use crate::builtins::table::{
     self, BuiltinId, BuiltinKind, BuiltinName, Intrinsic, Platforms, Prototype, Scope,
 };
+use crate::ir::Opcode;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, BindingStability, Parent, SymbolId};
 use bun_sema::hir::{
@@ -363,6 +364,9 @@ impl Resolver<'_, '_> {
         if is_first && self.input.runs_tests && self.is_receiver_of_own_method(operand, callee) {
             return MentionUse::Inspected;
         }
+        if self.takes_receiver(call, operand) {
+            return MentionUse::Inspected;
+        }
         let Some(builtin) = mentioned_id(self.state(callee)) else {
             return MentionUse::Exposed;
         };
@@ -384,6 +388,34 @@ impl Resolver<'_, '_> {
     fn is_of_loader(&self, object: ExprId) -> bool {
         let object = self.input.hir.skip_type_assertions(object);
         mentioned_id(self.state(object)).is_none_or(is_of_loader)
+    }
+
+    pub(super) fn is_receiver(&self, object: ExprId) -> bool {
+        let operand = self.outermost_assertion_of(object);
+        match self.input.bound.parent_of_expr(operand) {
+            Parent::Expr(user) => match self.input.hir[user].kind {
+                ExprKind::Call(call) => self.takes_receiver(call, operand),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn takes_receiver(&self, call: CallId, operand: ExprId) -> bool {
+        let hir = self.input.hir;
+        if self.input.dialect == SourceDialect::Program {
+            return false;
+        }
+        let callee = hir.skip_type_assertions(hir[call].callee);
+        match self.state(callee) {
+            ExprState::Intrinsic(Intrinsic::Operation(
+                Opcode::FindsDeclaredMember | Opcode::FindsNoMember,
+            )) => true,
+            _ => {
+                hir.ids(hir[call].args).next() == Some(operand)
+                    && self.is_receiver_of_own_method(operand, callee)
+            }
+        }
     }
 
     fn is_receiver_of_own_method(&self, operand: ExprId, callee: ExprId) -> bool {
@@ -424,6 +456,9 @@ impl Resolver<'_, '_> {
             }
             Some((_, MemberKey::Name(_) | MemberKey::PrivateName(_))) => MentionUse::Holder,
             Some((_, MemberKey::Computed(_))) if self.is_resolved(member) => MentionUse::Holder,
+            Some((_, MemberKey::Computed(key))) if self.names_no_builtin_member(object, key) => {
+                MentionUse::Holder
+            }
             Some((_, MemberKey::Computed(_))) => MentionUse::ReadByComputedKey,
             None => MentionUse::Exposed,
         }

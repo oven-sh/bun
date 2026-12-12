@@ -5,14 +5,13 @@ use core::ptr::NonNull;
 
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::jsc::{
-    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, DOMFormData, JSGlobalObject,
-    JSPromise, JSValue, JsResult, SystemError, URLSearchParams, VirtualMachine,
+    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject, JSPromise, JSValue,
+    JsResult, SystemError, VirtualMachine, webcore::URLSearchParams,
 };
 use crate::webcore::{
     self, AnyBlob, Blob, BlobExt as _, ByteStream, DrainResult, FetchHeaders, Lifetime,
     ReadableStream, blob, streams,
 };
-use bun_core::Output;
 use bun_http_types::MimeType::MimeType;
 // Re-export so callers can write `body::InternalBlob`.
 use crate::jsc::HTTPHeaderName;
@@ -81,11 +80,7 @@ impl Body {
         F: bun_jsc::ConsoleFormatter,
     {
         formatter.write_indent(writer)?;
-        write!(
-            writer,
-            "{}",
-            Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>bodyUsed<d>:<r> ")
-        )?;
+        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>bodyUsed<d>:<r> ")?;
         formatter
             .print_as::<W, ENABLE_ANSI_COLORS>(
                 jsc::FormatAs::Boolean,
@@ -386,7 +381,7 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
     // What comes out of the program's own stream has no type unless the program gave it one.
     set_type_of_body_blob(
         &blob,
-        blob::BlobContentType::Owned(content_type.slice().into()),
+        blob::BlobContentType::owned(content_type.slice()),
         facts.contains(BodyFacts::NATIVE_STREAM),
     );
 }
@@ -615,7 +610,7 @@ impl Value {
     /// Fetch's "extract a body": the type goes in the header list unless the list has one.
     pub(crate) fn put_content_type_default(
         &self,
-        headers: &mut FetchHeaders,
+        headers: &FetchHeaders,
         global_this: &JSGlobalObject,
     ) -> JsResult<()> {
         let content_type = self.content_type();
@@ -893,18 +888,16 @@ impl Value {
             }
         }
 
-        if let Some(form_data) = DOMFormData::from_js(&value) {
+        if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(global_this, &form_data) {
                 Ok(blob) => Ok(Value::Blob(blob)),
                 Err(err) => Err(err.throw(global_this)),
             };
         }
 
-        if let Some(params) = URLSearchParams::from_js(&value) {
-            return Ok(Value::Blob(Blob::from_url_search_params(
-                global_this,
-                &params,
-            )));
+        if let Some(params) = value.as_class_ref::<URLSearchParams>() {
+            let bytes = params.serialize_to_vec()?;
+            return Ok(Value::Blob(Blob::from_url_encoded_form(global_this, bytes)));
         }
 
         if js_type == jsc::JSType::DOMWrapper {

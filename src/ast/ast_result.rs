@@ -203,6 +203,7 @@ pub struct ScopeUseSpan {
     pub first: u32,
     pub last: u32,
 }
+bun_sort::number_key! { ScopeUseSpan: (u32, u32, u32), |it| (it.symbol, it.first, it.last); }
 
 impl ScopeUseSpan {
     pub const fn whole_file(symbol: u32) -> ScopeUseSpan {

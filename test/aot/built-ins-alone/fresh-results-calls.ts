@@ -292,6 +292,9 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:event_loop.bind.ts:getActiveTasks": [
     'import { getEventLoopStats } from "bun:internal-for-testing";\ngetEventLoopStats()',
   ],
+  "native:Bindgen:virtual_machine_exports.bind.ts:rustDomainsForTesting": [
+    'import { dedicatedByteRange } from "bun:internal-for-testing";\ndedicatedByteRange.rustDomains()',
+  ],
   "native:Bindgen:headers_jsc.bind.ts:h2LiveCounts": [
     'import { fetchH2Internals } from "bun:internal-for-testing";\nfetchH2Internals.liveCounts()',
   ],
@@ -396,6 +399,8 @@ export const calls: Record<string, string[]> = {
     'let asked;\nconst server = Bun.serve({\n  port: 0,\n  routes: {\n    "/:name": request => {\n      request.cookies.set("first", "1");\n      asked = request.clone().cookies;\n      return new Response("x");\n    },\n  },\n});\nawait fetch(new URL("/a", server.url));\nawait server.stop(true);\nasked',
   ],
   "%BlockList%": ['import { BlockList } from "node:net";\nnew BlockList()'],
+  "%MIMEParams%": ['import { MIMEParams } from "node:util";\nnew MIMEParams()'],
+  "%MIMEType%": ['import { MIMEType } from "node:util";\nnew MIMEType("text/plain;a=b")'],
   "%ChannelWrap%": ['import { Resolver } from "node:dns";\nnew (new Resolver()._handle.constructor)(-1, 4, 0)'],
   "%SocketAddress%": [
     'import { SocketAddress } from "node:net";\nnew SocketAddress({ address: "127.0.0.1", port: 1 })',
@@ -572,7 +577,6 @@ const ofTheCompiler = "the compiler puts it in the place of other calls: only co
 const ofOneModule = (module: string) => `only ${module} holds it, and hands it to nobody`;
 const withCertificate =
   "it takes a server with a certificate; the native code that makes the object is the one of a server without";
-const withAssertions = "no server is of this class in a build without assertions";
 const alwaysThrows = "the constructor throws whatever it is given";
 
 /** Rows that are not called, by what their paths look like. */
@@ -638,6 +642,7 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
   "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
   "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
+  "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),
@@ -647,7 +652,6 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:internalErrorEntries": ofOneModule("node:util"),
-  "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": ofOneModule("internal/url"),
   "native:NewCppFunction:BunCompiledModules.cpp:jsFunctionCallOwnFunctionsWithoutParameters": ofOneModule(
     "ahead-of-time/internal/primordials",
   ),
@@ -663,19 +667,12 @@ export const notCalled: Record<string, string> = {
   "Bun.secrets.set": "it writes to the store of secrets of the operating system",
   "process.nextTick > Array": "the list goes to a function of internal/process/task_queues, which hands it to nobody",
   ...Object.fromEntries(
-    ["ServerWebSocket", "Request", "BunRequest", "ArrayBuffer Blob Buffer Uint8Array"].flatMap(classes => [
-      [`%HTTPSServer%.prototype.reload > ${classes}`, withCertificate],
-      [`%DebugHTTPSServer%.prototype.reload > ${classes}`, withAssertions],
-      [`%DebugHTTPServer%.prototype.reload > ${classes}`, withAssertions],
+    ["ServerWebSocket", "Request", "BunRequest", "ArrayBuffer Blob Buffer Uint8Array"].map(classes => [
+      `%HTTPSServer%.prototype.reload > ${classes}`,
+      withCertificate,
     ]),
   ),
   "%HTTPSServer%.prototype.address": withCertificate,
-  "%DebugHTTPSServer%.prototype.address": withAssertions,
-  "%DebugHTTPServer%.prototype.address": withAssertions,
   "%HTTPSServer%.prototype.requestIP": withCertificate,
-  "%DebugHTTPSServer%.prototype.requestIP": withAssertions,
-  "%DebugHTTPServer%.prototype.requestIP": withAssertions,
   "%HTTPSServer%.prototype.fetch > Request": withCertificate,
-  "%DebugHTTPSServer%.prototype.fetch > Request": withAssertions,
-  "%DebugHTTPServer%.prototype.fetch > Request": withAssertions,
 };

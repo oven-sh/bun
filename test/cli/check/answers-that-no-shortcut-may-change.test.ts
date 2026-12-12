@@ -210,3 +210,55 @@ test.each<[string, number, (count: number) => string]>([
   },
   longLimit,
 );
+
+async function codesOf(source: string) {
+  const output = await check(`export {};\n${source}\nconst checkedToTheEnd: string = 1;\n`);
+  const codes = Array.from(output.matchAll(/error TS(\d+)/g), match => Number(match[1]));
+  expect(codes.pop()).toBe(2322);
+  return codes;
+}
+
+test.concurrent.each<[string, string, number[]]>([
+  ["in its body", "for (const k in list) list[k];", []],
+  ["in a function in its body", "for (const k in list) () => list[k];", []],
+  ["in a parameter's default in its body", "for (const k in list) (function ({ p = list[k] }) {});", []],
+  ["in a field in its body", "for (const k in list) (class { f = list[k] });", []],
+  ["in a method's key in its body", "for (const k in list) ({ [list[k]]() {} });", []],
+  ["in an enum in its body", "for (const k in list) { enum E { A = list[k] } }", []],
+  ["behind it", "for (var k in list) {}\n() => list[k];", [7015]],
+  ["of another loop", 'for (const k of ["0"]) list[k];', [7015]],
+])("the key of a for-in over an array indexes an array only inside the loop: %s", async (_, source, expected) => {
+  expect(await codesOf("declare const list: number[];\n" + source)).toEqual(expected);
+});
+
+test.concurrent.each<[string, string, string]>([
+  ["a name", "x = 1 + 1;", "number"],
+  ["a name in parentheses", "(x) = 1 << 1;", "number"],
+  ["a name that is asserted", "x! = 1 * 1;", "number"],
+  ["an element of a pattern", "[x] = ([1] as any) + 1;", "number"],
+  ["a property of a pattern", "({ x } = ({} as any) + 1);", "number"],
+  ["an element's default", "[x = 1 + 1] = [1 as const];", "number"],
+  ["no arithmetic", "x = 1;", "1"],
+])("assigning the result of arithmetic widens a literal type: %s", async (_, source, expected) => {
+  expect(await typesHeldAgainstNever(`let x: 0 | 1 = 0;\n${source}\nconst r: never = x;\n`)).toEqual([expected]);
+});
+
+test.concurrent.each<[string, string, number[]]>([
+  ["behind its statement", "const a = 1;\nconst enum E { A = a }", []],
+  ["behind a statement of two", "const a = 1, b = a + 1;\nconst enum E { A = b }", []],
+  ["in the body of its loop", "for (const a = 1; ; ) { const enum E { A = a } }", []],
+  ["in front of its statement", "const enum E { A = a }\nconst a = 1;", [2448, 2454, 2474]],
+  ["in its own initializer", "const a: number = a;", [2448, 2454]],
+  ["in what its for-of iterates over", "declare function f(p: unknown): 1[];\nfor (const a of f(a)) {}", [7022, 2448]],
+  ["in what its for-in iterates over", "declare function f(p: unknown): {};\nfor (const a in f(a)) {}", [7022, 2448]],
+])("a constant has a value only from its declaration on: %s", async (_, source, expected) => {
+  expect(await codesOf(source)).toEqual(expected);
+});
+
+test.concurrent.each([
+  ["they differ in it", 'Tagged<"a">, q: Tagged<"b">', '(Tagged<"a"> | Tagged<"b">)[]'],
+  ["one is a subtype of the other", 'Tagged<"a">, q: Tagged<string>', "Tagged<string>[]"],
+])("a type argument is a unit type behind a method, and %s", async (_, declared, expected) => {
+  const tagged = "interface Tagged<T> { get(): T; tag: T }\n";
+  expect(await typeOfList(`${tagged}declare const p: ${declared};\nconst n: number = [p, q];`)).toBe(expected);
+});

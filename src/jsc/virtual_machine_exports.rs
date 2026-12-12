@@ -1,8 +1,8 @@
 use core::ffi::c_void;
 
-use crate::{
-    CppTask, JSGlobalObject, JSPromise, JSValue, Strong, Task, VirtualMachineRef as VirtualMachine,
-};
+use crate::generated_bindgen::virtual_machine_exports::RustDomains;
+use crate::webcore::structured_clone::Message;
+use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::String as BunString;
 use bun_sourcemap::SourceProviderMap;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
@@ -85,23 +85,6 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
     }
 }
 
-/// `ScriptExecutionContext::postTask` — the context addresses the thread's VM
-/// directly because it outlives the `Zig::GlobalObject` it was created with.
-// HOST_EXPORT(Bun__VM__queueTask, c)
-pub fn vm_queue_task(this: &VirtualMachine, task: crate::cpp_task::CppTask) {
-    crate::mark_binding!();
-    this.event_loop().enqueue_task(Task::new::<CppTask>(task));
-}
-
-/// [`vm_queue_task`] for a task that must let the loop poll I/O and timers
-/// first (a drain re-posting its own continuation).
-// HOST_EXPORT(Bun__VM__queueTaskAfterYield, c)
-pub fn vm_queue_task_after_yield(this: &VirtualMachine, task: crate::cpp_task::CppTask) {
-    crate::mark_binding!();
-    this.event_loop()
-        .enqueue_task_after_yield(Task::new::<CppTask>(task));
-}
-
 // HOST_EXPORT(Bun__handleRejectedPromise, c)
 /// `rejection_owner`: the `Bun.ModuleGraph` whose code rejected the promise
 /// (decided by promiseRejectionTracker when it happened), or null.
@@ -174,30 +157,6 @@ pub fn set_tls_reject_unauthorized_value(value: i32) {
         .set(Some(value != 0));
 }
 
-// HOST_EXPORT(Bun__getTLSRejectUnauthorizedValue, c)
-pub fn get_tls_reject_unauthorized_value() -> i32 {
-    if VirtualMachine::get().get_tls_reject_unauthorized() {
-        1
-    } else {
-        0
-    }
-}
-
-// HOST_EXPORT(Bun__isNoProxy, c)
-/// # Safety
-/// `hostname_ptr[..hostname_len]` must be valid for reads for the duration of
-/// the call (or `hostname_len` must be 0).
-pub unsafe fn is_no_proxy(hostname_ptr: *const u8, hostname_len: usize, port: u16) -> bool {
-    if hostname_len == 0 {
-        return false;
-    }
-    // SAFETY: VM singleton is process-lifetime.
-    let vm = VirtualMachine::get();
-    // SAFETY: caller guarantees `hostname_ptr[..hostname_len]` is valid for reads.
-    let hostname = unsafe { bun_core::ffi::slice(hostname_ptr, hostname_len) };
-    vm.env_loader().is_no_proxy(hostname, port)
-}
-
 // HOST_EXPORT(Bun__setVerboseFetchValue, c)
 pub fn set_verbose_fetch_value(value: i32) {
     use bun_http::HTTPVerboseLevel;
@@ -250,4 +209,41 @@ pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
     crate::virtual_machine::STRING_ALLOCATION_LIMIT
         .store(limit, core::sync::atomic::Ordering::Relaxed);
     prev
+}
+
+/// The domain of a fresh allocation of each kind, or -1 in a build without domains.
+pub(crate) fn rust_domains_for_testing() -> RustDomains {
+    #[cfg(bun_hardened_malloc)]
+    fn domain_of<T>(block: *const T) -> i32 {
+        bun_alloc::mimalloc::mi_domain_of(block.cast())
+    }
+    #[cfg(not(bun_hardened_malloc))]
+    fn domain_of<T>(_: *const T) -> i32 {
+        -1
+    }
+    #[repr(align(64))]
+    struct Aligned {
+        _bytes: [u8; 64],
+    }
+    let arena = bun_alloc::MimallocArena::new();
+    let mut shrunk = Vec::<u8>::with_capacity(4096);
+    shrunk.resize(100, 0);
+    shrunk.shrink_to_fit();
+    RustDomains {
+        vec_u8: domain_of(Vec::<u8>::with_capacity(64).as_ptr()),
+        shrunk_vec_u8: domain_of(shrunk.as_ptr()),
+        blob_type: domain_of(
+            crate::webcore_types::BlobContentType::owned(&b"text/x-other"[..])
+                .as_slice()
+                .as_ptr(),
+        ),
+        short_message: domain_of(Message::empty().bytes().as_ptr()),
+        vec_u16: domain_of(Vec::<u16>::with_capacity(64).as_ptr()),
+        vec_u32: domain_of(Vec::<u32>::with_capacity(64).as_ptr()),
+        box_usize: domain_of(&raw const *Box::new(0usize)),
+        apart_box: domain_of(&raw const *bun_alloc::ApartBox::new(0usize)),
+        apart_zeroed: bun_alloc::try_apart_zeroed::<Aligned>()
+            .map_or(-1, |block| domain_of(&raw const *block)),
+        arena: domain_of(&raw const *arena.alloc(0usize)),
+    }
 }

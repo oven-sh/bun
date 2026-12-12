@@ -30,7 +30,7 @@ use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{BindingKind, Bound, Decl, SymFlags, SymbolId};
 use bun_sema::file_analysis::FileAnalysis;
-use bun_sema::hir::{self, ExprId, ImportId};
+use bun_sema::hir::{self, ExprId, ImportId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxImport};
 use bun_sema::program::{FileId, FileRole, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -82,6 +82,9 @@ pub(super) struct FileImports {
     pub copies_called_through: Vec<SymbolId>,
     pub unread_sites: Vec<(ExprId, bool)>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
+    pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
+    pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub required_names: Vec<RequiredName>,
     pub names_searched_behind_stars: Vec<(FileId, Atom)>,
     pub replaced_variables: Vec<Sym>,

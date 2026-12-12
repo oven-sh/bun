@@ -40,6 +40,7 @@ pub struct Span {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { Span: (FileId, u32, u32), |it| (it.file, it.start, it.end); }
 
 impl Span {
     pub fn of_node(hir: &File<'_>, file: FileId, node: NodeData) -> Span {
@@ -306,6 +307,8 @@ pub(crate) fn new_driver_diagnostic(
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: COMPILER_DIAGNOSTIC_CLASS,
         subject: DiagnosticSubject::None,
         file: None,

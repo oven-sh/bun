@@ -24,7 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <mimalloc.h>
+#include "bun_malloc.h"
 #ifndef WIN32
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -124,7 +124,7 @@ static int us_internal_lingers_idly(struct us_socket_t *s) {
 }
 
 /* Whether a reset would cut off what the kernel has yet to send. Elsewhere that can't be told from what a vanished peer never acknowledges. */
-static int us_internal_has_unsent_bytes(struct us_socket_t *s) {
+int us_internal_has_unsent_bytes(struct us_socket_t *s) {
     int unsent = 0;
 #ifdef __linux__
     ioctl(us_poll_fd(&s->p), SIOCOUTQNSD, &unsent);
@@ -268,7 +268,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.sweep_next_tick_ns = -1;
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
-    loop->data.recv_buf = us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
     loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
     /* Every read on this loop writes into recv_buf; a NULL here makes each one
      * fail with EFAULT for the life of the process. */

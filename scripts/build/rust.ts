@@ -235,7 +235,7 @@ export interface RustBuildInputs {
 const generatedBuiltinTables = ["aot_builtin_ids.rs", "aot_builtin_syntax.rs", "aot_builtin_table.rs"];
 
 const generatedFilesReadBy: Record<string, string[] | "all"> = {
-  bun_aot: [...generatedBuiltinTables, "aot_schema.rs"],
+  bun_aot: [...generatedBuiltinTables, "aot_schema.rs", "compressed/src/aot/"],
   bun_aot_builtins: [...generatedBuiltinTables, "aot_schema_builtins.rs"],
   bun_aot_interface: ["aot_schema_interface.rs"],
   bun_ast: ["runtime.out.js"],
@@ -256,6 +256,7 @@ const generatedFilesReadBy: Record<string, string[] | "all"> = {
   ],
   bun_lint: ["compressed/lint/", "compressed/src/lint/"],
   bun_lint_driver: ["compressed/lint/", "compressed/codegen/lint-rule-pages.txt.zst"],
+  bun_lint_plugins: ["compressed/src/lint/"],
   bun_parsers: ["json_byte_class.rs", "xml_byte_class.rs"],
   bun_patch_jsc: ["generated_bindgen_bun_patch_jsc.rs"],
   bun_removable_features: ["removable_features.rs"],
@@ -362,6 +363,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // The one of `hardeningFlags` (flags.ts) rustc has and does not already do:
   // its stack probes are inline on this target with or without this.
   if (cfg.hardened) rustflags.push("-Zstack-protector=strong");
+  if (cfg.hardened && cfg.hardenedMalloc && cfg.arm64) rustflags.push("-Zbranch-protection=pac-ret");
   if (cfg.hardened) rustflags.push("-Coverflow-checks=on");
   if (cfg.hardened) rustflags.push("-Zub-checks=yes");
   // Parallel frontend: rustc's default is single-threaded for parse / macro
@@ -431,6 +433,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // `builtin.mode == .Debug`, which the Rust port had proxied via
   // `debug_assertions` only because the two were coextensive until now.
   rustflags.push("--check-cfg=cfg(bun_debug)");
+  rustflags.push("--check-cfg=cfg(bun_hardened_malloc)");
+  if (cfg.hardenedMalloc) rustflags.push("--cfg=bun_hardened_malloc");
   rustflags.push("--check-cfg=cfg(bun_hardened)");
   rustflags.push("--check-cfg=cfg(bun_starts_without_mdwe)");
   rustflags.push("--check-cfg=cfg(bun_locked_environment)");

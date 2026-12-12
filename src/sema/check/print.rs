@@ -6,10 +6,12 @@
 
 use super::enclosing_declaration::Enclosing;
 use super::errors_declaration_emit::{EndOfChain, Meaning};
+use super::explain::NOWHERE;
 use crate::util::SharedSort;
 
 use super::*;
 use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner, Parent, ScopeId, ScopeKind, SymbolId};
+use crate::program::{ImportAttribute, ImportAttributes};
 use crate::resolve::{displayed_path, remove_file_extension};
 use crate::verify::is_identifier_text;
 use bun_core::fmt::{ItoaBuf, VecWriter, digit_count, itoa};
@@ -38,6 +40,9 @@ pub(super) const MULTILINE_OBJECT_LITERALS: u32 = 1 << 13;
 const FORBID_INDEXED_ACCESS_SYMBOL_REFERENCES: u32 = 1 << 14;
 pub(super) const WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME: u32 = 1 << 15;
 pub(super) const WRITE_ARRAY_AS_GENERIC_TYPE: u32 = 1 << 16;
+/// TypeScript has no such flag: `NO_TRUNCATION` truncates after a million characters.
+pub(super) const ANY_LENGTH: u32 = 1 << 17;
+pub(super) const IN_TYPE_ALIAS: u32 = 1 << 18;
 /// The flags that `typeToString` passes to `typeToStringEx`.
 pub(super) const TYPE_TO_STRING: u32 =
     ALLOW_UNIQUE_ES_SYMBOL_TYPE | USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE;
@@ -212,7 +217,13 @@ impl Checker<'_, '_> {
         let enclosing_declaration = self
             .value_declaration_expression_of_type(ty)
             .filter(|&(file, e, _)| !self.is_context_sensitive(file, e))
-            .map(|(file, e, scope)| (Enclosing::at_scope(file, scope), e));
+            .map(|(file, e, scope)| {
+                let at = Enclosing {
+                    node: self.hir(file).node(e),
+                    ..Enclosing::at_scope(file, scope)
+                };
+                (at, e)
+            });
         type_to_string_with(self, ty, enclosing_declaration, TYPE_TO_STRING)
     }
 
@@ -243,7 +254,9 @@ impl Checker<'_, '_> {
     /// `getSpecifierForModuleSymbol` without an enclosing file: the name of the symbol without its quotes.
     pub(super) fn specifier_of_module(&self, symbol: Sym) -> Vec<u8> {
         let files = self.files();
-        let decls = files.decls_of(symbol);
+        // A symbol that `cloneTypeAsModuleType` created has its target's declarations.
+        let target = files.target_of_module_clone(symbol);
+        let (decls, is_clone) = (files.decls_of(target.unwrap_or(symbol)), target.is_some());
         if let Some(&(file, _)) = decls.iter().find(|d| d.1 == Decl::File) {
             let file_name = displayed_path(files.module(file).file_name());
             return remove_file_extension(&file_name).to_owned();
@@ -255,14 +268,16 @@ impl Checker<'_, '_> {
             },
             _ => None,
         };
-        // `GetSourceFileOfModule(symbol).FileName()`: what `export =` names, with what
-        // `declare module "m"` adds to the module (`getCommonJSExportEquals`), has its own name.
-        if let Some(&(file, _)) = decls.iter().find(|it| ambient_name(it).is_none()) {
+        // `GetSourceFileOfModule(symbol).FileName()`: what `export =` refers to, with what `declare module "m"` adds to
+        // the module. `getFileSymbolIfFileSymbolExportEqualsContainer` doesn't find the file of a clone.
+        if !is_clone && let Some(&(file, _)) = decls.iter().find(|it| ambient_name(it).is_none()) {
             return displayed_path(files.module(file).file_name()).into_owned();
         }
-        match decls.iter().find_map(ambient_name) {
-            Some(name) => self.atom_text(name),
-            None => Vec::new(),
+        // `core.Find(symbol.Declarations(), ast.IsModuleWithStringLiteralName)`
+        match (decls.iter().find_map(ambient_name), decls.first()) {
+            (Some(name), _) => self.atom_text(name),
+            (None, Some(&(file, _))) => displayed_path(files.module(file).file_name()).into_owned(),
+            (None, None) => Vec::new(),
         }
     }
 
@@ -335,6 +350,16 @@ impl Checker<'_, '_> {
 
     /// `signatureToString`. It's truncated regardless of `noErrorTruncation`.
     pub(super) fn write_signature(&mut self, out: &mut Vec<u8>, signature: SigId) {
+        out.append(&mut self.signature_to_string_with(signature, None, 0));
+    }
+
+    /// `signatureToStringEx`
+    pub(super) fn signature_to_string_with(
+        &mut self,
+        signature: SigId,
+        enclosing_declaration: Option<Enclosing>,
+        flags: u32,
+    ) -> Vec<u8> {
         let kind = match *self.types().sig(self.types().sig_origin(signature)) {
             SigData::Construct { .. } | SigData::DefaultConstruct { .. } => {
                 SignatureKind::Construct
@@ -349,12 +374,15 @@ impl Checker<'_, '_> {
             }
             _ => SignatureKind::Call,
         };
-        let flags = IGNORE_ERRORS | WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME;
-        let mut text = with_printer(self, None, None, flags, |printer| {
+        let flags = flags | IGNORE_ERRORS | WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME;
+        self.printing_closes_cycles = true;
+        self.printing_floors.push(self.stack.len());
+        let text = with_printer(self, enclosing_declaration, None, flags, |printer| {
             printer.never_ascii_escape = true;
             printer.signature_to_text(signature, kind, b"", false, None)
         });
-        out.append(&mut text);
+        self.printing_floors.pop();
+        text
     }
 
     /// `c.varianceTypeParameter = parameter`: the type parameter that `sub-T` and `super-T` are
@@ -440,10 +468,13 @@ impl<'p, 's> Checker<'p, 's> {
         enclosing_declaration: Enclosing,
         tracker: &mut dyn SymbolTracker<'p>,
     ) -> Vec<u8> {
-        // `getTypeParametersFromDeclaration`
-        let type_parameters = match self.full_signature(file, signature_declaration) {
-            Some(signature) => self.sig_type_params(signature).into_vec(),
-            None => Vec::new(),
+        // `getSymbolOfDeclaration`. A function expression or an arrow function that has no symbol yet
+        // would be the only declaration of its symbol.
+        let symbol = (self.bound(file)).symbol_of_function(self.hir(file), signature_declaration);
+        let type_parameters = if symbol.is_some() {
+            self.type_parameters_to_declare(self.files().sym(file, symbol))
+        } else {
+            self.type_parameters_from_declaration(file, signature_declaration)
         };
         if type_parameters.is_empty() {
             return Vec::new();
@@ -453,14 +484,39 @@ impl<'p, 's> Checker<'p, 's> {
             Some(enclosing_declaration),
             Some(tracker),
             DECLARATION_EMIT_NODE_BUILDER_FLAGS,
-            |printer| {
-                let mut declarations = Vec::with_capacity(type_parameters.len());
-                for parameter in type_parameters {
-                    declarations.push(printer.type_parameter_declaration(parameter, &[]));
-                }
-                cat!(b"<", declarations.join(&b", "[..]), b">")
-            },
+            |printer| printer.type_parameter_declarations(type_parameters),
         )
+    }
+
+    /// The type parameters that `typeParametersToTypeParameterDeclarations` declares for `symbol`:
+    /// those of a class, an interface or a type alias, or else those of a function.
+    fn type_parameters_to_declare(&mut self, symbol: Sym) -> Vec<TypeId> {
+        let files = self.files();
+        let flags = files.flags(symbol);
+        if flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::TYPE_ALIAS) {
+            return self.local_type_params_of_symbol(symbol).into_vec();
+        }
+        match files.value_declaration(symbol) {
+            Some((file, Decl::Fn(function))) if flags.contains(SymFlags::FUNCTION) => {
+                self.type_parameters_from_declaration(file, function)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `getTypeParametersFromDeclaration`
+    fn type_parameters_from_declaration(&mut self, file: FileId, function: FnId) -> Vec<TypeId> {
+        if let Some(signature) = self.full_signature(file, function) {
+            return self.sig_type_params(signature).into_vec();
+        }
+        let mut type_parameters = Vec::new();
+        for tp in self.hir(file)[function].type_params.iter() {
+            let declared = self.declared_type_of_type_parameter(file, tp);
+            if !type_parameters.contains(&declared) {
+                type_parameters.push(declared);
+            }
+        }
+        type_parameters
     }
 
     /// `NodeBuilder.TypeToTypeNode`
@@ -599,8 +655,9 @@ pub(super) fn type_to_string_with(
     enclosing_declaration: Option<(Enclosing, ExprId)>,
     flags: u32,
 ) -> Vec<u8> {
-    let counts = !checker.reprinting;
-    if counts && checker.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL {
+    if checker.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL {
+        // Printing the type could have closed a cycle.
+        checker.discard_task_unless_first();
         return b"?".to_vec();
     }
     let no_truncation = checker.files().options.no_error_truncation || flags & NO_TRUNCATION != 0;
@@ -609,8 +666,8 @@ pub(super) fn type_to_string_with(
     } else {
         flags
     } | IGNORE_ERRORS;
-    checker.serialization_level += u32::from(counts);
-    checker.printing_closes_cycles = counts;
+    checker.serialization_level += 1;
+    checker.printing_closes_cycles = true;
     checker.printing_floors.push(checker.stack.len());
     let maximum = 2 * if no_truncation {
         NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH
@@ -625,7 +682,7 @@ pub(super) fn type_to_string_with(
         printer.type_to_node(ty).text
     });
     checker.printing_floors.pop();
-    checker.serialization_level -= u32::from(counts);
+    checker.serialization_level -= 1;
     if text.len() < maximum {
         return text;
     }
@@ -661,13 +718,28 @@ fn with_printer<'p, T>(
     flags: u32,
     print: impl FnOnce(&mut Printer<'_, 'p, '_>) -> T,
 ) -> T {
+    let (mut print, mut result) = (Some(print), None);
+    call_with_printer(checker, enclosing_declaration, tracker, flags, &mut |it| {
+        result = print.take().map(|print| print(it));
+    });
+    result.expect("`call_with_printer` calls `print`")
+}
+
+/// Calls `print` once.
+fn call_with_printer<'p>(
+    checker: &mut Checker<'p, '_>,
+    enclosing_declaration: Option<Enclosing>,
+    tracker: Option<&mut dyn SymbolTracker<'p>>,
+    flags: u32,
+    print: &mut dyn FnMut(&mut Printer<'_, 'p, '_>),
+) {
     let saved = checker.relation_too_complex;
     let is_barrier = !std::mem::take(&mut checker.printing_closes_cycles);
     if is_barrier {
         checker.eager.push(checker.stack.len());
     }
     let indent = (checker.declaration_indent).filter(|_| flags & MULTILINE_OBJECT_LITERALS != 0);
-    let result = {
+    {
         let mut printer = Printer {
             stack_in_use_below: checker.stack_in_use(),
             c: &mut *checker,
@@ -702,15 +774,13 @@ fn with_printer<'p, T>(
             fake_scope_type_parameters: Vec::new(),
             fake_scope_parameters: Vec::new(),
         };
-        let result = print(&mut printer);
+        print(&mut printer);
         printer.exit_context_check();
-        result
-    };
+    }
     if is_barrier {
         checker.eager.pop();
     }
     checker.relation_too_complex = saved;
-    result
 }
 
 /// A type node as the printer emits it.
@@ -1140,18 +1210,29 @@ struct SerializedTypeEntry {
     tracked_symbols: Vec<TrackedSymbolArgs>,
 }
 
-/// `CompositeTypeCacheIdentity`, preceded by the node that has the links: the enclosing declaration
-/// and `Printer::enclosing_expression`.
-type SerializedTypeKey = (Enclosing, Option<ExprId>, TypeId, u32);
+/// `CompositeTypeCacheIdentity`, preceded by the node that has the links.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SerializedTypeKey {
+    enclosing_declaration: Enclosing,
+    /// `Printer::enclosing_expression`
+    enclosing_expression: Option<ExprId>,
+    ty: TypeId,
+    flags: u32,
+    infer_type_parameters: Box<[TypeId]>,
+}
 
-/// `links.serializedTypes` of every node, in `c.typeToStringNodebuilder`.
-#[derive(Default)]
+/// `links.serializedTypes` of every node, in a node builder that lasts longer than a `Printer`.
+#[derive(Default, Clone)]
 pub(super) struct SerializedTypes(FxHashMap<SerializedTypeKey, SerializedTypeEntry>);
 
 /// The locals of `visitAndTransformType` that outlive the `transform` call.
 struct TypeVisit {
+    /// `typeId`
     ty: TypeId,
     identity: Option<Identity>,
+    /// The declaration of the mapped type that a reverse mapped type comes from, and the previous value of
+    /// `Printer::symbol_depth` for it.
+    reverse_mapped_origin: Option<(Identity, u32)>,
     /// The key of the result among the `serializedTypes`.
     key: Option<SerializedTypeKey>,
     /// The previous value of `Printer::symbol_depth` for `identity`.
@@ -1599,7 +1680,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         } else {
             DEFAULT_MAXIMUM_TRUNCATION_LENGTH
         };
-        self.truncating = self.approximate_length > maximum;
+        self.truncating = self.approximate_length > maximum && self.flags & ANY_LENGTH == 0;
         self.truncating
     }
 
@@ -1646,6 +1727,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     }
 
     fn type_to_node_worker(&mut self, ty: TypeId) -> Node {
+        let is_in_type_alias = self.flags & IN_TYPE_ALIAS != 0;
+        self.flags &= !IN_TYPE_ALIAS;
         let ty = if self.flags & NO_TYPE_REDUCTION == 0 {
             self.c.reduced(ty)
         } else {
@@ -1757,7 +1840,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
             _ => {}
         }
-        if let Some((alias, arguments)) = self.c.alias_of_type(ty)
+        if !is_in_type_alias
+            && let Some((alias, arguments)) = self.c.alias_of_type(ty)
             && (self.flags & USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE != 0
                 || self.is_type_symbol_accessible(alias))
         {
@@ -1771,31 +1855,32 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             .deferred(ty)
             .map(|reference| Identity::Node(reference.file, reference.node));
         match self.c.data(ty) {
+            // A deferred array or tuple nests through its node, like any deferred reference. One without a node isn't
+            // limited by the depth of the `Array` symbol or of the tuple target that it shares.
+            TypeData::Ref { target, .. } if self.c.is_array(ty) => {
+                self.visit_and_transform_type(ty, node_of_reference, |printer, ty| {
+                    printer.array_type_to_node(ty, *target)
+                })
+            }
+            TypeData::Tuple {
+                flags, readonly, ..
+            } => self.visit_and_transform_type(ty, node_of_reference, |printer, ty| {
+                let elems = printer.c.type_arguments(ty);
+                printer.tuple_to_node(elems, flags, *readonly)
+            }),
             TypeData::Ref { target, .. } if node_of_reference.is_some() => self
                 .visit_and_transform_type(ty, node_of_reference, |printer, ty| {
                     let args = printer.c.type_arguments(ty);
                     printer.type_reference_to_node(ty, *target, args)
                 }),
-            TypeData::Tuple {
-                flags, readonly, ..
-            } if node_of_reference.is_some() => {
-                self.visit_and_transform_type(ty, node_of_reference, |printer, ty| {
-                    let elems = printer.c.type_arguments(ty);
-                    printer.tuple_to_node(elems, flags, *readonly)
-                })
-            }
             TypeData::Ref { target, .. } => {
                 let args = self.c.type_arguments(ty);
                 self.type_reference_to_node(ty, *target, args)
             }
-            TypeData::Tuple {
-                flags, readonly, ..
-            } => {
-                let elems = self.c.type_arguments(ty);
-                self.tuple_to_node(elems, flags, *readonly)
-            }
             TypeData::TypeParam(..) => self.type_parameter_to_node(ty),
-            TypeData::Marker(Marker::Restrictive(of)) => self.type_to_node(*of),
+            TypeData::Marker(Marker::Restrictive(of) | Marker::Distributed(of)) => {
+                self.type_to_node(*of)
+            }
             TypeData::Marker(marker) => Node::simple(self.name_of_marker(*marker)),
             TypeData::Union(_) => self.union_to_node(ty),
             TypeData::Intersection(members) => self.intersection_to_node(members),
@@ -1876,7 +1961,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `getTypeAliasForTypeLiteral`
     fn type_alias_for_type_literal(&self, ty: TypeId) -> Option<Sym> {
-        // A function type and a mapped type have the symbol of a type literal too.
+        // The binder gives a mapped type, a function type and a constructor type a `SymbolFlagsTypeLiteral` symbol too.
         let (file, node) = match self.c.data(ty) {
             &TypeData::Anon {
                 origin: Origin::TypeLiteral(file, node) | Origin::Mapped(file, node),
@@ -1954,13 +2039,20 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     }
 
     /// `b.links.Get(b.ctx.enclosingDeclaration).serializedTypes`. `typeToStringEx` uses one node builder for the life
-    /// of the checker, every other caller creates a new one, and a synthetic block of `enterNewScope` is a new node.
+    /// of the checker. The `EmitResolver`, which is the only caller with a tracker, uses one for all the declarations
+    /// of a file. Every other caller creates a new one. A synthetic block of `enterNewScope` is a new node, and so is
+    /// the namespace that the declaration transformer creates for each property assigned to a function.
     fn serialized_types_of(
         &mut self,
         key: &SerializedTypeKey,
     ) -> &mut FxHashMap<SerializedTypeKey, SerializedTypeEntry> {
-        if key.1.is_some() && key.0.fake_scope == 0 {
+        let at = key.enclosing_declaration;
+        if at.fake_scope != 0 || at.is_synthesized {
+            &mut self.serialized_types
+        } else if key.enclosing_expression.is_some() {
             &mut self.c.serialized_types.0
+        } else if self.tracker.is_some() {
+            &mut self.c.emit_resolver_links.serialized_types.0
         } else {
             &mut self.serialized_types
         }
@@ -1972,9 +2064,28 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         ty: TypeId,
         identity: Option<Identity>,
     ) -> ControlFlow<Node, TypeVisit> {
+        if self.check_truncation_length() {
+            return ControlFlow::Break(self.elided_information_placeholder());
+        }
+        // A deferred reference and a regular one are the same type for a cycle.
+        let ty = if self.c.types().deferred(ty).is_some() && self.c.is_array_or_tuple(ty) {
+            let arguments = self.c.type_arguments(ty);
+            self.c.create_type_reference(ty, arguments)
+        } else {
+            ty
+        };
+        if self.visited_types.contains(&ty) {
+            return ControlFlow::Break(self.elided_information_placeholder());
+        }
         let key = self
             .enclosing_declaration
-            .map(|at| (at, self.enclosing_expression, ty, self.flags));
+            .map(|enclosing_declaration| SerializedTypeKey {
+                enclosing_declaration,
+                enclosing_expression: self.enclosing_expression,
+                ty,
+                flags: self.flags,
+                infer_type_parameters: self.infer_type_parameters.as_slice().into(),
+            });
         if let Some(key) = &key
             && let Some(cached) = self.serialized_types_of(key).get(key)
         {
@@ -1990,27 +2101,37 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 _ => node,
             });
         }
+        // The type arguments of a reverse mapped type can grow forever, so that no type repeats.
+        let mut reverse_mapped_origin = None;
+        if let TypeData::ReverseMapped { mapped, .. } = *self.c.data(ty)
+            && let Some((file, node, _)) = self.c.mapped_origin(mapped)
+        {
+            let origin = Identity::Node(file, node);
+            match self.enter_symbol(origin, 99) {
+                Some(depth) => reverse_mapped_origin = Some((origin, depth)),
+                None => {
+                    self.truncating = true;
+                    return ControlFlow::Break(self.elided_information_placeholder());
+                }
+            }
+        }
         let mut depth = 0;
         if let Some(identity) = identity {
-            match self
-                .symbol_depth
-                .iter_mut()
-                .find(|entry| entry.0 == identity)
-            {
-                Some(entry) => {
-                    depth = entry.1;
-                    if depth > 10 {
-                        return ControlFlow::Break(self.elided_information_placeholder());
+            match self.enter_symbol(identity, 10) {
+                Some(previous) => depth = previous,
+                None => {
+                    if let Some((origin, depth)) = reverse_mapped_origin {
+                        self.set_symbol_depth(origin, depth);
                     }
-                    entry.1 = depth + 1;
+                    return ControlFlow::Break(self.elided_information_placeholder());
                 }
-                None => self.symbol_depth.push((identity, 1)),
             }
         }
         self.visited_types.push(ty);
         ControlFlow::Continue(TypeVisit {
             ty,
             identity,
+            reverse_mapped_origin,
             key,
             depth,
             previous_tracked_symbols: std::mem::take(&mut self.tracked_symbols),
@@ -2018,11 +2139,42 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         })
     }
 
+    /// Adds one to `symbolDepth[identity]` and returns the previous value. If that's over `maximum`, nothing is added
+    /// and `None` is returned.
+    fn enter_symbol(&mut self, identity: Identity, maximum: u32) -> Option<u32> {
+        match self
+            .symbol_depth
+            .iter_mut()
+            .find(|entry| entry.0 == identity)
+        {
+            Some(entry) if entry.1 > maximum => None,
+            Some(entry) => {
+                entry.1 += 1;
+                Some(entry.1 - 1)
+            }
+            None => {
+                self.symbol_depth.push((identity, 1));
+                Some(0)
+            }
+        }
+    }
+
+    fn set_symbol_depth(&mut self, identity: Identity, depth: u32) {
+        if let Some(entry) = self
+            .symbol_depth
+            .iter_mut()
+            .find(|entry| entry.0 == identity)
+        {
+            entry.1 = depth;
+        }
+    }
+
     /// `visitAndTransformType` from where `transform` has returned `node`.
     fn end_type_visit(&mut self, visit: TypeVisit, mut node: Node) -> Node {
         let TypeVisit {
             ty,
             identity,
+            reverse_mapped_origin,
             key,
             depth,
             previous_tracked_symbols,
@@ -2051,13 +2203,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             self.serialized_types_of(&key).insert(key, entry);
         }
         self.visited_types.retain(|&visited| visited != ty);
-        if let Some(identity) = identity
-            && let Some(entry) = self
-                .symbol_depth
-                .iter_mut()
-                .find(|entry| entry.0 == identity)
-        {
-            entry.1 = depth;
+        if let Some(identity) = identity {
+            self.set_symbol_depth(identity, depth);
+        }
+        if let Some((origin, depth)) = reverse_mapped_origin {
+            self.set_symbol_depth(origin, depth);
         }
         node
     }
@@ -2119,22 +2269,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
     }
 
-    /// `DeclarationNameToString`. The source text is used only for what `node.Text()` lacks, the
-    /// escapes of an identifier. A name isn't always at `start` (the name of an `@overload` is at
-    /// the tag), and a missing name still has a token at that position.
+    /// `DeclarationNameToString`. The source text is used only for what `node.Text()` lacks: the
+    /// escapes of an identifier, and what a `JsxNamespacedName` has besides its two names. A name
+    /// isn't always at `start` (the name of an `@overload` is at the tag), and a missing name still
+    /// has a token at that position.
     fn declaration_name_to_string(&self, file: FileId, name: hir::Node) -> Vec<u8> {
-        let text = match self.c.get_text_of_node(file, name) {
+        match self.c.get_text_of_node(file, name) {
             raw_text if bun_core::strings::contains_char(raw_text, b'\\') => raw_text.to_vec(),
+            raw_text if self.c.hir(file).kind(name) == Kind::JsxNamespacedName => raw_text.to_vec(),
             _ => self.property_key_text(file, name),
-        };
-        let hir = self.c.hir(file);
-        if hir.jsdoc_asterisks.is_empty() {
-            return text;
         }
-        // `GetTextOfNode` doesn't skip the `*` before the name.
-        let (start, end) = (hir.start(name), self.c.end_of_node(file, name));
-        let from = super::spans::start_of_error_range(hir, start, end);
-        [&hir.text[from as usize..start as usize], &text[..]].concat()
     }
 
     /// The same for a clone of the name, which the printer emits as its `node.Text()`, so an
@@ -2336,7 +2480,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         yield_module_symbol: YieldModuleSymbol,
     ) -> Vec<Sym> {
         self.track_symbol(symbol, meaning);
-        // `lookupSymbolChainWorker`
+        self.lookup_symbol_chain_worker(symbol, meaning, yield_module_symbol)
+    }
+
+    /// `lookupSymbolChainWorker`
+    fn lookup_symbol_chain_worker(
+        &mut self,
+        symbol: Sym,
+        meaning: SymFlags,
+        yield_module_symbol: YieldModuleSymbol,
+    ) -> Vec<Sym> {
         let flags = self.c.files().flags(symbol);
         if flags.contains(SymFlags::TYPE_PARAMETER)
             || self.enclosing_declaration.is_none() && self.flags & USE_FULLY_QUALIFIED_TYPE == 0
@@ -2420,20 +2573,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `typeParametersToTypeParameterDeclarations`, as printed: `<T, U>`, or nothing.
     fn type_parameters_to_type_parameter_declarations(&mut self, symbol: Sym) -> Vec<u8> {
-        let files = self.c.files();
-        let flags = files.flags(symbol);
-        let params: Vec<TypeId> =
-            if flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::ALIAS) {
-                self.c.local_type_params_of_symbol(symbol).into_vec()
-            } else if flags.contains(SymFlags::FUNCTION)
-                && let Some((file, Decl::Fn(function))) = files.value_declaration(symbol)
-            {
-                let type_params = self.c.hir(file)[function].type_params;
-                let declared = |tp| self.c.declared_type_of_type_parameter(file, tp);
-                type_params.iter().map(declared).collect()
-            } else {
-                Vec::new()
-            };
+        let params = self.c.type_parameters_to_declare(symbol);
+        self.type_parameter_declarations(params)
+    }
+
+    /// `typeParameterToDeclaration` of each of `params`: `<T, U>`, or nothing.
+    fn type_parameter_declarations(&mut self, params: Vec<TypeId>) -> Vec<u8> {
         if params.is_empty() {
             return Vec::new();
         }
@@ -2476,7 +2621,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `symbolToExpression(symbol, SymbolFlagsValue)`
     fn symbol_to_expression(&mut self, symbol: Sym) -> Vec<u8> {
-        let chain = self.lookup_symbol_chain(symbol, SymFlags::VALUE, YieldModuleSymbol::No);
+        self.track_symbol(symbol, SymFlags::VALUE);
+        self.symbol_to_expression_worker(symbol)
+    }
+
+    /// `symbolToExpressionWorker(symbol, SymbolFlagsValue)`
+    fn symbol_to_expression_worker(&mut self, symbol: Sym) -> Vec<u8> {
+        let chain = self.lookup_symbol_chain_worker(symbol, SymFlags::VALUE, YieldModuleSymbol::No);
         self.create_expression_from_symbol_chain(&chain, chain.len() - 1)
     }
 
@@ -2541,10 +2692,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     /// `symbolToTypeNode` with the meaning `SymbolFlagsValue`, for the symbol that
     /// `cloneTypeAsModuleType` created from `module` for `originating_import`.
     fn module_clone_to_type_node(&mut self, module: Sym, originating_import: Sym) -> Node {
-        let Some(at) = self.enclosing_declaration else {
-            return self.symbol_to_type_node(module, true, Vec::new());
-        };
         let clone = self.c.module_clone(originating_import);
+        let Some(at) = self.enclosing_declaration else {
+            return self.symbol_chain_to_type_node(module, &[clone], true, Vec::new());
+        };
         self.track_symbol(clone, SymFlags::VALUE);
         let yield_module_symbol = self.yield_module_symbol();
         let chain =
@@ -2566,15 +2717,19 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if self.c.is_external_module_symbol(chain[0]) {
             let non_root_parts =
                 (last > 0).then(|| self.create_access_from_symbol_chain(chain, last, 1));
-            let (specifier, attributes) = self.import_type_specifier(chain[0]);
+            let (specifier, mode) = self.import_type_specifier(chain[0]);
             if self.flags & ALLOW_NODE_MODULES_RELATIVE_PATHS == 0
-                && attributes.is_empty()
+                && mode.is_none()
                 && bun_core::strings::contains(&specifier, b"/node_modules/")
             {
                 self.encountered_error = true;
                 let name = self.symbol_name(symbol);
                 self.report(Report::LikelyUnsafeImportRequired(specifier.clone(), name));
             }
+            let attributes =
+                self.import_attributes_for_module_specifier(chain[0], &specifier, mode);
+            let rewritten = self.rewrite_content_mapped_module_specifier(&specifier);
+            let specifier = rewritten.unwrap_or(specifier);
             self.approximate_length += specifier.len() + 10;
             let query: &[u8] = if is_type_of { b"typeof " } else { b"" };
             let specifier = self.string_literal(&specifier, b'"');
@@ -2603,7 +2758,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return Node::new(entity_name.text, POSTFIX);
         }
         if is_type_of {
-            return Node::new(cat!(b"typeof ", entity_name.text), TYPE_OPERATOR);
+            let text = cat!(b"typeof ", entity_name.text, type_arguments);
+            return Node::new(text, TYPE_OPERATOR);
         }
         let text = cat!(entity_name.text, type_arguments);
         Node {
@@ -2623,8 +2779,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     ) -> Vec<u8> {
         let (files, hir) = (self.c.files(), self.c.hir(file));
         let class = hir.class_of(hir.get_containing_class(hir.node(declaration)));
+        (self.c).note_search_of_program(self.c.task.file.unwrap_or(file));
         let in_files_bound_before: usize = (files.order.iter())
-            .skip(files.rank_of_file(file) as usize + 1)
+            .skip(files.index_in_program(file) as usize + 1)
             .map(|&later| files.module(later).facts.private_name_class_count as usize)
             .sum();
         let mut in_file = self.c.bound(file).classes_of_private_names.iter();
@@ -2766,8 +2923,24 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
     }
 
-    /// `getSpecifierForModuleSymbol`, and the import attributes `symbolToTypeNode` emits after it.
-    fn import_type_specifier(&mut self, module: Sym) -> (Vec<u8>, Vec<u8>) {
+    /// `rewriteContentMappedModuleSpecifier`. Returns `None` if `specifier` doesn't change.
+    pub(super) fn rewrite_content_mapped_module_specifier(
+        &self,
+        specifier: &[u8],
+    ) -> Option<Vec<u8>> {
+        // `InternalFlagsRewriteModuleSpecifiers`, which only the declaration transformer sets.
+        if self.tracker.is_none() && !self.is_transformer {
+            return None;
+        }
+        let files = self.c.files();
+        // `enclosingFile`
+        let enclosing = self.enclosing_declaration.filter(|it| it.file != NOWHERE.0);
+        let importing_file = enclosing.map(|it| files.module(it.file).file_name());
+        (files.options).rewritten_module_specifier(importing_file, specifier)
+    }
+
+    /// `getSpecifierForModuleSymbol`, and `importModeOverride` of `symbolToTypeNode`.
+    fn import_type_specifier(&mut self, module: Sym) -> (Vec<u8>, Option<&'static [u8]>) {
         if let Some(at) = self.enclosing_declaration {
             let allows_node_modules_relative_paths =
                 self.flags & ALLOW_NODE_MODULES_RELATIVE_PATHS != 0;
@@ -2778,16 +2951,79 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             );
             // It's empty if `paths` or `rootDirs` may affect it, which isn't computed.
             if !specifier.is_empty() {
-                let attributes = match mode {
-                    Some(mode) => {
-                        cat! { b", { with: { \"resolution-mode\": \"", mode, b"\" } }" }
-                    }
-                    None => Vec::new(),
-                };
-                return (specifier, attributes);
+                return (specifier, mode);
             }
         }
-        (self.c.specifier_of_module(module), Vec::new())
+        (self.c.specifier_of_module(module), None)
+    }
+
+    /// `importAttributesType` of the result of `getSpecifierForModuleSymbol` for `module`, whose specifier is
+    /// `specifier`.
+    fn import_attributes_of_module_specifier(
+        &self,
+        module: Sym,
+        specifier: &[u8],
+    ) -> ImportAttributes {
+        let files = self.c.files();
+        // `moduleSpecifierResolvesToSymbol` with `originalImportAttributesType`
+        if let Some(at) = self.enclosing_declaration
+            && let Some(original) = self.c.enclosing_module_specifier
+            && original.attributes.is_some()
+        {
+            let attributes = files.import_attributes(at.file, original.attributes);
+            let specifier = self.c.atoms().intern(specifier);
+            let resolved =
+                files.module_of_specifier_with(at.file, specifier, original.mode, &attributes);
+            if resolved == Some(files.canonical(module)) {
+                return attributes;
+            }
+        }
+        let attributes = files.attributes_of_module(module).iter();
+        let attributes = attributes.map(|it| ImportAttribute {
+            name: it.name,
+            value: match *it.values {
+                [value] => Some(value),
+                _ => None,
+            },
+        });
+        attributes.collect()
+    }
+
+    /// `createImportAttributesForModuleSpecifier`: what follows `specifier` in an import type of `module`.
+    fn import_attributes_for_module_specifier(
+        &mut self,
+        module: Sym,
+        specifier: &[u8],
+        mode: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut attributes: Vec<Vec<u8>> = Vec::new();
+        if let Some(mode) = mode {
+            attributes.push(cat!(b"\"resolution-mode\": \"", mode, b"\""));
+            self.approximate_length += b"resolution-mode".len() + mode.len() + 6;
+        }
+        let mut properties = self.import_attributes_of_module_specifier(module, specifier);
+        properties.shared_sort_unstable_by_key(|it| self.c.atoms().bytes(it.name));
+        for property in properties {
+            // `propertyType.flags&TypeFlagsStringLiteral`
+            let Some(value) = property.value else {
+                continue;
+            };
+            let (name, value) = (self.text(property.name), self.text(value));
+            self.approximate_length += name.len() + value.len() + 4;
+            let name = match is_identifier_text(&name) {
+                true => name,
+                false => {
+                    self.approximate_length += 2;
+                    self.string_literal(&name, b'"')
+                }
+            };
+            attributes.push(cat!(name, b": ", self.string_literal(&value, b'"')));
+        }
+        if attributes.is_empty() {
+            return Vec::new();
+        }
+        self.approximate_length += 16 + 2 * (attributes.len() - 1);
+        cat!(b", { with: { ", attributes.join(&b", "[..]), b" } }")
     }
 
     // ───────────────────────────── lists of types ─────────────────────────────
@@ -2994,26 +3230,29 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         Node::simple(cat!(parent.text, b".", name))
     }
 
-    /// `typeReferenceToTypeNode` for a reference to a class or an interface.
-    fn type_reference_to_node(&mut self, ty: TypeId, target: Sym, args: &[TypeId]) -> Node {
-        if let Some(element) = self.c.array_element(ty) {
-            let is_readonly = self.c.global_type_symbol(known::ReadonlyArray) == Some(target);
-            let element = self.type_to_node(element);
-            if self.flags & WRITE_ARRAY_AS_GENERIC_TYPE != 0 {
-                let name: &[u8] = if is_readonly {
-                    b"ReadonlyArray"
-                } else {
-                    b"Array"
-                };
-                return Node::simple(cat!(name, type_arguments_text(vec![element])));
-            }
-            let array = cat!(element.emit(POSTFIX), b"[]");
-            return if is_readonly {
-                Node::new(cat!(b"readonly ", array), TYPE_OPERATOR)
+    /// `arrayOrTupleTypeToNode` for an array.
+    fn array_type_to_node(&mut self, ty: TypeId, target: Sym) -> Node {
+        let is_readonly = self.c.global_type_symbol(known::ReadonlyArray) == Some(target);
+        let element = self.c.array_element(ty).unwrap_or(TypeId::ERROR);
+        let element = self.type_to_node(element);
+        if self.flags & WRITE_ARRAY_AS_GENERIC_TYPE != 0 {
+            let name: &[u8] = if is_readonly {
+                b"ReadonlyArray"
             } else {
-                Node::new(array, POSTFIX)
+                b"Array"
             };
+            return Node::simple(cat!(name, type_arguments_text(vec![element])));
         }
+        let array = cat!(element.emit(POSTFIX), b"[]");
+        if is_readonly {
+            Node::new(cat!(b"readonly ", array), TYPE_OPERATOR)
+        } else {
+            Node::new(array, POSTFIX)
+        }
+    }
+
+    /// `typeReferenceToTypeNode`
+    fn type_reference_to_node(&mut self, ty: TypeId, target: Sym, args: &[TypeId]) -> Node {
         if self.flags & WRITE_CLASS_EXPRESSION_AS_TYPE_LITERAL != 0
             && self.c.files().flags(target).contains(SymFlags::CLASS)
             && !self.is_value_symbol_accessible(target)
@@ -3303,35 +3542,46 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     continue;
                 };
                 let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-                let mut pat = hir[declaration].pat;
-                // `bindPattern` stops after the first element.
-                while !is_expanded
-                    && let Some(first) = match hir[pat].kind {
-                        PatKind::Object(props) if !props.is_empty() => Some(hir[props.at(0)].value),
-                        PatKind::Array(elems) if !elems.is_empty() => Some(hir[elems.at(0)].pat),
-                        _ => None,
+                let pat = hir[declaration].pat;
+                match hir[pat].kind {
+                    // `bindPattern` adds the symbol of the declaration of every element, nested
+                    // ones too. A hole has none.
+                    PatKind::Object(_) | PatKind::Array(_) if !is_expanded => {
+                        let mut elements = Vec::new();
+                        names_bound_by(hir, pat, &mut elements);
+                        for (name, element) in elements {
+                            let id = bound.pat_symbol[element.idx()];
+                            if id.is_some() {
+                                let symbol = self.c.files().sym(file, id);
+                                (self.fake_scope_parameters).push((name, Some(symbol), false));
+                            }
+                        }
                     }
-                {
-                    pat = first;
-                }
-                if let PatKind::Ident(name) = hir[pat].kind
-                    && bound.pat_symbol[pat.idx()].is_some()
-                {
-                    let symbol = self.c.files().sym(file, bound.pat_symbol[pat.idx()]);
-                    // `instantiateSymbol` returns the symbol itself if its type can't contain type
-                    // variables. `bindPattern` adds the symbols of the declarations.
-                    let is_declared_symbol = !is_instantiated
-                        || pat != hir[declaration].pat
-                        || maps_this_only && self.c.is_thisless_parameter(file, declaration)
-                        || {
-                            let declared = self.c.type_of_pat(file, pat);
-                            !self.c.types().object_flags(declared).intersects(
-                                ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
-                                    | ObjectFlags::HAS_REVERSE_MAPPED,
-                            )
-                        };
-                    let symbol = is_declared_symbol.then_some(symbol);
-                    (self.fake_scope_parameters).push((name, symbol, is_expanded));
+                    PatKind::Ident(name) if bound.pat_symbol[pat.idx()].is_some() => {
+                        let symbol = self.c.files().sym(file, bound.pat_symbol[pat.idx()]);
+                        // `instantiateSymbol` returns the symbol itself if its type can't contain
+                        // type variables.
+                        #[cfg(feature = "baselines")]
+                        let was_resolved = !self.c.questions.has_instantiated_unresolved(
+                            file,
+                            declaration,
+                            mapper,
+                        );
+                        #[cfg(not(feature = "baselines"))]
+                        let was_resolved = true;
+                        let is_declared_symbol = !is_instantiated
+                            || maps_this_only && self.c.is_thisless_parameter(file, declaration)
+                            || was_resolved && {
+                                let declared = self.c.type_of_pat(file, pat);
+                                !self.c.types().object_flags(declared).intersects(
+                                    ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                                        | ObjectFlags::HAS_REVERSE_MAPPED,
+                                )
+                            };
+                        let symbol = is_declared_symbol.then_some(symbol);
+                        (self.fake_scope_parameters).push((name, symbol, is_expanded));
+                    }
+                    _ => {}
                 }
             }
             for &type_parameter in type_parameters {
@@ -3669,9 +3919,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
         // `symbol.ValueDeclaration.Parent != b.ctx.enclosingDeclaration`
         let own = bound.fn_symbol[func.idx()];
-        let is_itself = self
-            .enclosing_declaration
-            .is_some_and(|at| (at.file, at.variable) == (file, declaration));
+        let is_itself = self.enclosing_declaration.is_some_and(|at| {
+            (at.file, at.node, at.fake_scope) == (file, hir.node(declaration), 0)
+        });
         let symbol = if is_itself && own.is_some() {
             own
         } else {
@@ -3713,7 +3963,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 && bound.member_symbol[m.idx()].is_some()
                 && !self.is_late_bindable_index_signature(file, member.key)
             {
-                return Some(self.c.symbol_of_member(file, m));
+                // `typeof C.name` needs a name that's an identifier.
+                let symbol = self.c.symbol_of_member(file, m);
+                let name = self.c.files().symbol(symbol).name;
+                return is_identifier_text(self.c.atoms().bytes(name)).then_some(symbol);
             }
         }
         None
@@ -3736,14 +3989,21 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `createAnonymousTypeNode`
     fn anonymous_type_to_node(&mut self, ty: TypeId) -> Node {
-        // `createAnonymousTypeNodeEx`: "Anonymous types without a symbol are never circular."
+        // `createAnonymousTypeNodeEx`: a reverse mapped type has no symbol. For display, placeholders for its properties
+        // and index signatures end the recursion.
         if matches!(self.c.data(ty), TypeData::ReverseMapped { .. }) {
-            return self.object_type_to_node(ty);
+            if self.flags & ALLOW_ANONYMOUS_IDENTIFIER != 0 {
+                return self.object_type_to_node(ty);
+            }
+            if self.visited_types.contains(&ty) {
+                return self.elided_information_placeholder();
+            }
+            return self.visit_and_transform_type(ty, None, Self::object_type_to_node);
         }
         // An `InstantiationExpressionType` that's the type of its type query is printed as that query.
         if let TypeData::Synth(shape) = self.c.data(ty)
             && let Some(InstantiationExpression::TypeNode(file, node)) =
-                shape.instantiation_expression
+                shape.instantiation_expression()
             && matches!(self.c.hir(file)[node].kind, TypeNodeKind::Typeof { .. })
         {
             let declared = self.c.type_from_node(file, node);
@@ -3802,8 +4062,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 }
                 Identity::Instance(target)
             }
+            // "Anonymous types without a symbol are never circular." So `visitAndTransformType` doesn't elide one.
+            TypeData::Synth(shape)
+                if !Checker::shape_has_symbol(shape)
+                    && shape.call().is_empty()
+                    && shape.construct().is_empty() =>
+            {
+                return self.object_type_to_node(ty);
+            }
             TypeData::Synth(shape) => {
-                if let Some(symbol) = shape.symbol
+                if let Some(symbol) = shape.symbol()
                     && self.should_emit_type_of_symbol(symbol, SymFlags::VALUE)
                 {
                     return self.symbol_to_type_node(symbol, true, Vec::new());
@@ -3818,7 +4086,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     },
                     Some((file, pos, _)) => Identity::Declaration(file, pos),
                     // `getInstantiatedTypePart` creates a symbol.
-                    None => Identity::Type(shape.instantiation_target.unwrap_or(ty)),
+                    None => Identity::Type(shape.instantiation_target().unwrap_or(ty)),
                 }
             }
             _ => Identity::Type(ty),
@@ -3873,7 +4141,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 _ => {}
             }
         }
-        // `getNamedMembers`: what a class declares precedes what it inherits. Its shape already has that order.
+        // `resolved.getProperties()`: the shape of a class or interface is in the order of its member layout, and the
+        // one of a static side in the order of `getNamedMembers`.
         let properties: Vec<&Prop> = match self.c.data(ty) {
             TypeData::Ref { .. }
             | TypeData::Anon {
@@ -4120,23 +4389,25 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let text = self.signature_to_text(signature, kind, b"", false, Some(ty));
             elements.push(cat!(text, b";"));
         }
-        let is_reverse_mapped = matches!(self.c.data(ty), TypeData::ReverseMapped { .. });
+        let uses_placeholder = matches!(self.c.data(ty), TypeData::ReverseMapped { .. })
+            && self.flags & ALLOW_ANONYMOUS_IDENTIFIER != 0;
         for info in index {
-            // The placeholder is created whether or not it is used.
-            let placeholder = self.elided_information_placeholder();
-            let type_node = is_reverse_mapped.then_some(&placeholder);
-            if let Some(names) = self.index_info_to_object_computed_names(info, type_node) {
+            let placeholder = uses_placeholder.then(|| self.elided_information_placeholder());
+            if let Some(names) =
+                self.index_info_to_object_computed_names(info, placeholder.as_ref())
+            {
                 elements.extend(names);
                 continue;
             }
             let name = self.get_name_from_index_info(info);
             let key = self.c.instantiate(info.key, mapper);
             let key = self.type_to_node(key);
-            let value = if is_reverse_mapped {
-                placeholder
-            } else {
-                let value = self.c.instantiate(info.value, mapper);
-                self.type_to_node(value)
+            let value = match placeholder {
+                Some(placeholder) => placeholder,
+                None => {
+                    let value = self.c.instantiate(info.value, mapper);
+                    self.type_to_node(value)
+                }
             };
             self.approximate_length += name.len() + 4;
             let modifier: &[u8] = if info.readonly {
@@ -4320,7 +4591,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 None => ((1, (false, 0, 0), name), prop),
             });
         }
-        keyed.shared_sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.shared_sort_by_as_go(|a, b| a.0.cmp(&b.0));
         keyed.into_iter().map(|entry| entry.1).collect()
     }
 
@@ -4473,11 +4744,24 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 self.enclosing_declaration = Some(own);
             }
             let expression = match self.symbol_of_name_type(prop.name) {
-                Ok(symbol) => self.symbol_to_expression(symbol),
+                // `trackComputedName` has tracked the name where the type is printed.
+                Ok(symbol) => self.symbol_to_expression_worker(symbol),
                 Err(description) => self.text(description),
             };
             self.enclosing_declaration = outer;
             return cat!(b"[", expression, b"]");
+        }
+        // The `nameType` is an enum member.
+        if let Some(at) = self.enclosing_declaration
+            && let name_type = self.c.name_type_of_copy(TypeId::UNRESOLVED, prop)
+            && let TypeData::EnumLit { member, .. } | TypeData::Enum { symbol: member, .. } =
+                *self.c.data(name_type)
+        {
+            let parent = self.c.files().parent_of_symbol(member);
+            if (self.c).is_value_symbol_accessible_without_import_type(parent.unwrap_or(member), at)
+            {
+                return cat!(b"[", self.symbol_to_expression(member), b"]");
+            }
         }
         let name = self.text(prop.name);
         let mut name_syntaxes = Vec::new();
@@ -4662,6 +4946,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     _ => self.symbol_to_text(*symbol),
                 };
             }
+            // It has neither a declaration nor a `nameType`.
+            PropSource::Type(_) if !self.c.atoms().is_symbol_name(prop.name) => {
+                return self.c.written_name(prop.name).to_vec();
+            }
             _ => {}
         }
         self.name_from_name_type(prop.name)
@@ -4686,6 +4974,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `shouldUsePlaceholderForProperty`
     fn should_use_placeholder_for_property(&self, property: &ReverseMappedProperty) -> bool {
+        // The placeholders are for display, not for declaration files.
+        if self.flags & ALLOW_ANONYMOUS_IDENTIFIER == 0 {
+            return false;
+        }
         let stack = &self.reverse_mapped_stack;
         if stack
             .iter()
@@ -5211,8 +5503,15 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 cat!(b"<const>", emit(operand, P::Update)?)
             }
             ExprKind::AsConst(operand) => cat!(emit(operand, P::Relational)?, b" as const"),
-            ExprKind::ImportCall { args } if hir.type_args_of_import_call(args).is_empty() => {
-                cat!(b"import", emit_arguments(args)?)
+            ExprKind::ImportCall { args, phase }
+                if hir.type_args_of_import_call(args).is_empty() =>
+            {
+                let callee: &[u8] = match phase {
+                    ImportPhase::Evaluation => b"import",
+                    ImportPhase::Defer => b"import.defer",
+                    ImportPhase::Source => b"import.source",
+                };
+                cat!(callee, emit_arguments(args)?)
             }
             ExprKind::ImportMeta => b"import.meta".to_vec(),
             ExprKind::NewTarget(name) => cat!(b"new.", self.text(name)),
@@ -5272,11 +5571,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 for p in props.iter() {
                     let prop = &hir[p];
                     let value = self.binding_name_text(file, prop.value);
-                    parts.push(if prop.is_rest {
-                        cat!(b"...", value)
-                    } else if prop.value.is_some() && hir[prop.value].pos == prop.pos {
-                        value
-                    } else {
+                    // After `...` a property name is an error (2566), and it's printed. In
+                    // `...{ a }` the name is missing, and only its `:` is printed.
+                    let dots: &[u8] = if prop.is_rest { b"..." } else { b"" };
+                    let has_property_name = match prop.is_rest {
+                        true => !matches!(prop.key, PropKey::None),
+                        false => !(prop.value.is_some() && hir[prop.value].pos == prop.pos),
+                    };
+                    let is_name_missing = matches!(prop.key, PropKey::Name(known::empty))
+                        && prop.name_kind == NameKind::Identifier;
+                    parts.push(if has_property_name && is_name_missing {
+                        cat!(dots, b": ", value)
+                    } else if has_property_name {
                         let cloned = match self.is_transformer {
                             true => None,
                             false => self.cloned_property_name_text(file, p),
@@ -5284,7 +5590,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         let name = cloned.unwrap_or_else(|| {
                             self.property_key_text(file, hir.property_name(hir.node(p)))
                         });
-                        cat!(name, b": ", value)
+                        cat!(dots, name, b": ", value)
+                    } else if prop.is_rest {
+                        cat!(dots, value)
+                    } else {
+                        value
                     });
                 }
                 let ends: Vec<u32> = (props.iter())
@@ -5681,7 +5991,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let (file, func, composed) = self.c.sig_decl(signature)?;
         let mapper = match of.map(|of| self.c.data(of)) {
             // `resolveAnonymousTypeMembers`: `instantiateSignatures(.., t.mapper)`
-            Some(TypeData::Synth(shape)) if shape.instantiation_target.is_some() => shape.mapper,
+            Some(TypeData::Synth(shape)) if shape.instantiation_target().is_some() => shape.mapper,
             _ => match self.c.steps_of_sig_mapper(file, func, composed) {
                 Some((_, last)) => last,
                 None => composed,
@@ -5930,6 +6240,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let (_, _, mut mapper, nodes) = self.c.cond_origin(ty);
         // The check type was a type parameter and no longer is, so a new type parameter keeps the type distributive.
         let root_check_type = self.c.type_from_node(file, nodes[0]);
+        let root_check_type = self.c.non_distributed(root_check_type);
         let new_type_variable = if self.flags & GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS != 0
             && !self.c.is_type_param(check_type)
         {

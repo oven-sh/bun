@@ -8,6 +8,7 @@
 unsafe extern "C" {
     // src/jsc/bindings/wtf-bindings.cpp
     fn Bun__parseDateTimeString(bytes: *const u8, length: usize) -> f64;
+    fn WTF__parseDate(bytes: *const u8, length: usize) -> f64;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,12 @@ pub fn parse_date(buf: &[u8]) -> Result<f64, InvalidDate> {
     } else {
         Err(InvalidDate)
     }
+}
+
+/// `WTF::parseDate`, which takes a date-time with no time zone for local time. NaN if it is no date.
+pub fn parse_legacy_date(latin1: &[u8]) -> f64 {
+    // SAFETY: `latin1.as_ptr()` is valid for `latin1.len()` bytes.
+    unsafe { WTF__parseDate(latin1.as_ptr(), latin1.len()) }
 }
 
 // `WTF::parseDouble` — re-exported from the merged `string::wtf` module so

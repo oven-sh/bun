@@ -1,6 +1,7 @@
 use core::marker::PhantomData;
 
 use crate::bindgen::JsWrapper;
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue, JsCell, Strong, WrapperGuard};
 
 /// Holds a reference to a JSValue with lifecycle management.
@@ -199,6 +200,15 @@ pub unsafe trait HasJsRef: Sized {
     fn finalize_js_ref(&self) {
         self.js_ref().set(JsRef::Finalized);
     }
+    /// What `self` shares its `JsRef` with can have got another object since `collected` died.
+    #[doc(hidden)]
+    fn finalize_js_ref_to(&self, collected: JSValue) {
+        match self.js_ref().get() {
+            JsRef::Weak(it) if it.is_cell() && *it != collected => {}
+            JsRef::Strong(it) if it.get() != collected => {}
+            _ => self.finalize_js_ref(),
+        }
+    }
 }
 
 impl<T: HasJsRef> WrapperGuard<'_, T> {
@@ -236,6 +246,10 @@ pub trait JsCellRefExt {
     fn try_get(&self) -> Option<JSValue>;
     /// [`JsRef::get`] on the contained ref: `try_get().unwrap_or(UNDEFINED)`.
     fn get_or_undefined(&self) -> JSValue;
+    /// [`JsRef::upgrade`], if there is an object, or [`JsRef::downgrade`]. It is not for a finalizer.
+    fn keep_object_if(&self, is_needed: impl Fn() -> bool);
+    /// [`JsRef::downgrade`]
+    fn release_object(&self);
 }
 
 impl JsCellRefExt for crate::JsCell<JsRef> {
@@ -247,5 +261,25 @@ impl JsCellRefExt for crate::JsCell<JsRef> {
     #[inline]
     fn get_or_undefined(&self) -> JSValue {
         self.get().get()
+    }
+
+    fn keep_object_if(&self, is_needed: impl Fn() -> bool) {
+        if is_needed() {
+            let (JsRef::Weak(_), Some(object)) = (self.get(), self.try_get()) else {
+                return;
+            };
+            let strong = Strong::create(object, VirtualMachine::get().global());
+            self.set(JsRef::Strong(strong));
+            // Finalizers can have run.
+            if is_needed() {
+                return;
+            }
+        }
+        self.release_object();
+    }
+
+    #[inline]
+    fn release_object(&self) {
+        self.with_mut(JsRef::downgrade);
     }
 }

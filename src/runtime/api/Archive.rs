@@ -18,7 +18,7 @@ use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
-use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
+use bun_core::{self, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
@@ -239,12 +239,8 @@ impl Archive {
         {
             let mut formatter = formatter.indented();
             formatter.write_indent(writer).map_err(fmt_err)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>files<d>:<r> "),
-            )
-            .map_err(fmt_err)?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>files<d>:<r> ")
+                .map_err(fmt_err)?;
             formatter
                 .print_as::<W, ENABLE_ANSI_COLORS>(
                     jsc::FormatTag::Double,
@@ -1278,7 +1274,6 @@ impl Archive {
 // Generic Async Task Infrastructure
 // ============================================================================
 
-#[expect(clippy::large_enum_variant, reason = "there is one for each task")]
 enum Operation {
     Extract {
         path: Box<[u8]>,

@@ -1,6 +1,7 @@
 //! The `bun.strings` namespace:
 //! SIMD-accelerated immutable string utilities operating on `&[u8]` (NOT `&str`).
 
+use bun_sort::SharedSort;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
@@ -36,6 +37,8 @@ pub use whitespace::{
 };
 #[path = "immutable/icu_collation.rs"]
 mod icu_collation;
+#[path = "immutable/icu_idna.rs"]
+pub(crate) mod icu_idna;
 #[path = "immutable/icu_normalize.rs"]
 mod icu_normalize;
 #[path = "immutable/icu_properties.rs"]
@@ -45,6 +48,7 @@ mod unicode_draft;
 pub use icu_collation::{locale_compare, locale_compare_numeric_base};
 pub use icu_normalize::{NormalizationForm, normalize};
 pub use icu_properties::{is_id_continue, is_id_start};
+pub(crate) use icu_properties::{is_mark, is_right_to_left_or_arabic_number};
 #[path = "immutable/utf16_offsets.rs"]
 mod utf16_offsets;
 pub use utf16_offsets::Utf16OffsetTable;
@@ -74,11 +78,11 @@ pub use crate::strings_impl::{
 };
 // Transcoding helpers from `unicode_draft` — re-exported so downstream
 // `bun_core::strings::*` callers (e.g. runtime/webcore/encoding.rs) resolve.
+pub(crate) use unicode_draft::utf8_to_latin1;
 pub use unicode_draft::{
     BOM, DecodedUtf8, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
-    copy_latin1_into_ascii, copy_latin1_into_utf8_stop_on_non_ascii, copy_latin1_into_utf16,
-    copy_u8_into_u16, copy_u16_into_u8, copy_utf16_into_utf8_impl,
-    decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
+    copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
+    copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
     element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
     u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
     wtf8_sequence,
@@ -299,16 +303,18 @@ pub fn without_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
+pub use crate::string::code_units::{cmp_short, copy_replacing_until};
+
 // Transcoding suite re-exported from bun_core (T0).
 /// Compile-time UTF-8→UTF-16 literal. This **must** be a
 /// macro (callers write `bun_core::strings::w!("…")`); a `fn` returning
 /// `&'static [u16]` would require leaking. Re-export of the crate-root `w!`.
 pub use crate::string::w;
 pub use crate::strings_impl::{
-    EncodeIntoResult, copy_latin1_into_utf8, copy_utf16_into_utf8,
-    copy_utf16_into_utf8_with_utf8_len, element_length_latin1_into_utf8,
-    element_length_utf16_into_utf8, encode_surrogate_pair, push_codepoint_utf16, to_utf8_alloc_z,
-    to_utf8_from_latin1_z, u16_lead, u16_trail,
+    EncodeIntoResult, copy_ascii_prefix, copy_latin1_into_utf8, copy_utf16_into_utf8,
+    element_length_latin1_into_utf8, element_length_utf16_into_utf8, encode_surrogate_pair,
+    push_codepoint_utf16, to_utf8_alloc_z, to_utf8_from_latin1_z, u16_lead, u16_trail,
+    write_utf16_as_utf8,
 };
 
 /// memmem — `highway_memmem` (HWY_DYNAMIC_DISPATCH MemMemImpl), same on all platforms.
@@ -515,6 +521,12 @@ pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
 pub fn last_index_before_char(in_: &[u8], char: u8, before: u8) -> Option<usize> {
     let before_pos = index_of_char(in_, before).map_or(in_.len(), |i| i as usize);
     last_index_of_char(&in_[0..before_pos], char)
+}
+
+/// The part of `text` after its last `char`, or all of it.
+#[inline]
+pub fn after_last_char(text: &[u8], char: u8) -> &[u8] {
+    last_index_of_char(text, char).map_or(text, |at| &text[at + 1..])
 }
 
 #[inline]
@@ -1740,12 +1752,12 @@ pub type U3Fast = u8;
 
 pub fn sort_asc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(a, b));
+    in_.shared_sort_by(|a, b| order(a, b));
 }
 
 pub fn sort_desc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(b, a));
+    in_.shared_sort_by(|a, b| order(b, a));
 }
 
 #[inline]

@@ -99,9 +99,9 @@ fn truncate_to_width(text: &[u8], width: usize) -> &[u8] {
 /// lines up to the line it starts on. Only an error includes its code.
 fn to_data(d: &Diagnostic, style: &Style, includes_code: bool, max_lines: usize) -> bun_ast::Data {
     // Bun's own diagnostics have no code.
-    let text = match d.code {
-        code if code != 0 && includes_code => alloc_print!("TS{code}: {}", d.text.as_bstr()).into(),
-        _ => d.text.clone(),
+    let text = match d.code_label().filter(|_| includes_code) {
+        Some(code) => alloc_print!("{}: {}", code.as_bstr(), d.text.as_bstr()).into(),
+        None => d.text.clone(),
     };
     // Leading blank lines carry no information.
     let lines = &d.source[..d.source.len().min((d.line - d.source_line) as usize + 1)];
@@ -252,7 +252,7 @@ fn count_by_file<'a>(
         by_file[at].1 += 1;
     }
     // The sort is stable, so the projects stay in build order.
-    by_file.shared_sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    by_file.shared_sort_by_as_go(|a, b| a.0.path.cmp(&b.0.path));
     by_file
 }
 
@@ -273,14 +273,11 @@ fn write_plain(out: &mut Vec<u8>, d: &Diagnostic, path: &BStr) {
     if !d.path.is_empty() {
         let _ = write!(out, "{path}({},{}): ", d.line, d.column);
     }
-    match d.code {
-        0 => {
-            let _ = writeln!(out, "{}: {}", d.category.name(), d.text.as_bstr());
-        }
-        code => {
-            let _ = writeln!(out, "{} TS{code}: {}", d.category.name(), d.text.as_bstr());
-        }
+    let _ = write!(out, "{}", d.category.name());
+    if let Some(code) = d.code_label() {
+        let _ = write!(out, " {}", code.as_bstr());
     }
+    let _ = writeln!(out, ": {}", d.text.as_bstr());
 }
 
 /// Escapes an attribute value. Doesn't add the quotes.
@@ -332,8 +329,8 @@ fn write_agent(out: &mut Vec<u8>, d: &Diagnostic, duplicates: &[&Diagnostic], st
             d.column
         );
     }
-    if d.code != 0 {
-        let _ = write!(out, " code=\"TS{}\"", d.code);
+    if let Some(code) = d.code_label() {
+        let _ = write!(out, " code=\"{}\"", attribute(&code));
     }
     if !duplicates.is_empty() {
         let _ = write!(out, " times=\"{}\"", duplicates.len() + 1);
@@ -433,7 +430,9 @@ fn write_github_annotation(out: &mut Vec<u8>, d: &Diagnostic, style: &Style) {
         b"%0D",
     );
     let text = strings::replace_owned(&text, b"\n", b"%0A");
-    let _ = writeln!(out, "title=TS{}::{}", d.code, text.as_bstr());
+    let code = d.code_label().unwrap_or_default();
+    let code = bun_core::fmt::github_action_property(&code);
+    let _ = writeln!(out, "title={code}::{}", text.as_bstr());
 }
 
 /// Writes the diagnostics, in order.
@@ -551,9 +550,9 @@ fn write_grouped(out: &mut Vec<u8>, report: &Report, style: &Style) {
             pretty!(
                 out,
                 style.color,
-                "  {:>2$}  <d>TS{:<6}<r>",
+                "  {:>2$}  <d>{:<8}<r>",
                 with_commas(group.len()),
-                first.code,
+                first.code_label().unwrap_or_default().as_bstr(),
                 width
             );
             let reported = summary_line(&first.text);
@@ -698,7 +697,7 @@ pub fn write_slowest_files(out: &mut Vec<u8>, report: &Report, style: &Style) {
         *time_of.entry(path).or_default() += *time;
     }
     let mut slowest: Vec<(&[u8], Duration)> = time_of.into_iter().collect();
-    slowest.shared_sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    slowest.shared_sort_by_as_go(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     slowest.truncate(SHOWN);
     if slowest.is_empty() {
         return;
@@ -803,6 +802,19 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         );
     }
     let errors = report.error_count();
+    let skipped = report.files_with_no_check.min(report.files_checked);
+    let files_checked = report.files_checked - skipped;
+    let only_skipped =
+        skipped > 0 && files_checked == 0 && errors == 0 && report.incomplete.is_empty();
+    let skipped_files = plural(skipped, b"file", b"files");
+    if skipped > 0 && !only_skipped {
+        pretty!(
+            out,
+            style.color,
+            "<blue>note<r><d>:<r> Skipped type checking {} because noCheck is on.\n",
+            skipped_files
+        );
+    }
     let took = bun_core::output::Elapsed {
         colors: style.color,
         ms: (report.load_time + report.check_time).as_secs_f64() * 1000.0,
@@ -812,7 +824,17 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         0 => BString::default(),
         n => alloc_print!(" across {}", plural(n, b"project", b"projects")),
     };
-    let checked = plural(report.files_checked, b"file", b"files");
+    if only_skipped {
+        pretty!(
+            out,
+            style.color,
+            "Skipped type checking {} because noCheck is on. No syntax errors.<d>{}<r>\n",
+            skipped_files,
+            took
+        );
+        return;
+    }
+    let checked = plural(files_checked, b"file", b"files");
     if errors == 0 && !report.incomplete.is_empty() {
         pretty!(
             out,

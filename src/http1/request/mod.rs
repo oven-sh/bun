@@ -16,6 +16,8 @@ use head::{MAX_FIELDS, MAX_TRAILER_FIELDS, Stop, for_each_trailer};
 
 /// Room for what `max_header_size` does not count: the method, the version, colons and line ends.
 const MAX_FRAMING_LEN: u64 = (MAX_FIELDS as u64 + 2) * 4 + 64;
+/// Whatever the options say, so that JavaScript has a string for each part.
+const MAX_HEAD_LEN: usize = i32::MAX as usize;
 /// Of one chunk.
 const MAX_EXTENSION_LEN: usize = 16 * 1024;
 
@@ -117,6 +119,14 @@ impl RequestParser {
         !matches!(self.body, Body::None | Body::AfterTrailers)
     }
 
+    pub fn release_buffers(&mut self) {
+        *self = Self {
+            partial_head: Vec::new(),
+            trailers: Vec::new(),
+            ..*self
+        };
+    }
+
     /// The trailer section of the current request, with the empty line that ends it.
     pub fn take_trailers(&mut self) -> Vec<u8> {
         take(&mut self.trailers)
@@ -167,7 +177,7 @@ pub fn read<const IS_NODE: bool>(
     let read = Read::<IS_NODE> {
         bytes,
         options,
-        max_head_len,
+        max_head_len: max_head_len.min(MAX_HEAD_LEN),
     };
     read.run(connection).err().unwrap_or(Outcome::Consumed)
 }

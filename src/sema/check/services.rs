@@ -13,6 +13,9 @@
 //!   come up, so equal numbers mean the same `ts.Symbol` object in TypeScript.
 
 mod jsdoc;
+#[cfg(feature = "baselines")]
+#[path = "../standalone/questions.rs"]
+pub mod questions;
 pub(in crate::check) mod symbol_at_location;
 mod symbols;
 mod type_at_location;

@@ -179,7 +179,7 @@ const TIMINGS_META_DATA = "timings:";
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Base triplet (bun-os-arch[-musl][-hardened][-baseline]). Variant suffix (-profile,
+ * Base triplet (bun-os-arch[-musl][-hardened[-malloc]][-baseline]). Variant suffix (-profile,
  * -asan) is added by the caller. Matches ci.ts getTargetTriplet() and
  * cmake's bunTriplet — any drift breaks test-step downloads.
  */
@@ -189,6 +189,7 @@ export function computeBunTriplet(cfg: Config): string {
   if (cfg.abi === "android") t += "-android";
   // The release fetches its files by name, and CI builds a hardened Bun beside the one that ships.
   if (cfg.hardened) t += "-hardened";
+  if (cfg.hardenedMalloc) t += "-malloc";
   // No `-baseline` suffix: x64 is always baseline and the historical
   // `-baseline` names are published as release-side aliases.
   return t;
@@ -526,10 +527,9 @@ export async function* candidateBuilds(
   const seen = new Set<string>();
 
   // Probe downwards from this build: the nearest file matches this link best.
-  // Rust symbol names embed a per-crate hash that changes with the crate's
-  // dependencies or the toolchain, so an older file can lose half its names to
-  // one commit. A build can fail its tests, or be cancelled, and still have
-  // linked and published.
+  // Rust symbol names embed a per-crate hash (`symbolHash` in rust/units.ts), so
+  // an older file can lose all of those to a new toolchain or cargo profile. A
+  // build can fail its tests, or be cancelled, and still have linked and published.
   let number = ctx.buildNumber;
   for (let probes = 0; number !== undefined && number > 1 && probes < NUMBER_PROBE_BUDGET; probes++) {
     if (seen.size >= PREVIOUS_BUILDS_TO_TRY) break;

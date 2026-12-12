@@ -3,6 +3,7 @@ import { socketOptions } from "../../codegen/builtins/host/socket-options.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 import { SecureContext } from "../api/bun/SecureContext.bind.ts";
 import { ServerWebSocket } from "../server/server.bind.ts";
+import { WebSocket } from "../webcore/WebSocket.bind.ts";
 
 export default b.module({ rustPath: "crate::socket::socket_body" });
 
@@ -174,6 +175,7 @@ export const upgradeDuplexToTLS = b.fn({
 export const releaseHeldFlight = b.fn({ args: { socket: SocketHandle } });
 export const checkServerIdentityInHandshake = b.fn({ args: { socket: SocketHandle, inHandshake: b.bool } });
 export const firstFlightBeforeFin = b.fn({ args: { socket: SocketHandle } });
+export const usePsk = b.fn({ args: { socket: SocketHandle, identityHint: b.string.utf8 }, returns: b.bool });
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
@@ -181,8 +183,14 @@ export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f6
 
 // `bun:internal-for-testing`
 export const createSocketPair = b.fn({ ...js, returns: b.array(b.i32) });
-/** `other` is a `WebSocket` or the native handle of a node:http server socket. */
-export const AnySocket = b.union({ tcp: TCPSocket, tls: TLSSocket, serverWebSocket: ServerWebSocket, other: b.any });
+/** `other` is the native handle of a node:http server socket. */
+export const AnySocket = b.union({
+  tcp: TCPSocket,
+  tls: TLSSocket,
+  serverWebSocket: ServerWebSocket,
+  webSocket: WebSocket,
+  other: b.any,
+});
 export const setSocketOptions = b.fn({ ...js, args: { socket: AnySocket, option: b.i32, size: b.i32 } });
 const testing = (name: string) => `crate::socket::socket_body::testing_apis::${name}`;
 export const socketFaultInjectionAvailable = b.fn({

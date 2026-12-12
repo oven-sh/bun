@@ -15,7 +15,7 @@ use crate::import_sites::call_sites::is_free_name;
 use crate::import_sites::is_process;
 use crate::util::{FxBuild, FxHashMap, FxHashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
 
 const MOST_STEPS: u32 = 1 << 15;
@@ -54,8 +54,12 @@ struct EnvironmentVariable {
     differs: Vec<Vec<u8>>,
 }
 
+/// One pointer, since hundreds of places move a state or drop it.
 #[derive(Clone, Default)]
-struct State {
+struct State(Rc<StateContents>);
+
+#[derive(Clone, Default)]
+struct StateContents {
     variables: Rc<FxHashMap<SymbolId, Rc<Value>>>,
     objects: Rc<Vec<Rc<Object>>>,
     environment: Vec<(Atom, EnvironmentVariable)>,
@@ -240,6 +244,20 @@ fn may_depend_on_stores(follower: &Follower<'_, '_, '_>, operand: ExprId, has_pa
 
 fn undefined() -> Value {
     Value::Held(Held::Primitive(Constant::Undefined))
+}
+
+impl Deref for State {
+    type Target = StateContents;
+
+    fn deref(&self) -> &StateContents {
+        &self.0
+    }
+}
+
+impl DerefMut for State {
+    fn deref_mut(&mut self) -> &mut StateContents {
+        Rc::make_mut(&mut self.0)
+    }
 }
 
 impl PartialEq for State {
@@ -1811,7 +1829,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                 }
                 Some(ways)
             }
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 let ways = self.evaluate_all(state, hir.ids(args))?.into_iter();
                 Some(ways.map(|it| (it.0, Value::Unknown)).collect())
             }

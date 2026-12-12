@@ -5,6 +5,7 @@
 #include "Utilities.h"
 
 
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -77,6 +78,12 @@ struct Http3Request {
         if (authority.empty()) authority = host;
         else if (!host.empty() && host != authority) return;
         if (authority.empty()) return;
+        /* We own no writable buffer, so lowercase into a per-request scratch. */
+        size_t n = getMethod().size();
+        for (size_t i = 0; i < n; i++) {
+            char c = method[i];
+            methodLower[i] = (char) (c | ((unsigned char) (c - 'A') < 26 ? 0x20 : 0));
+        }
         malformed = false;
     }
 
@@ -102,14 +109,8 @@ struct Http3Request {
 
     std::string_view getCaseSensitiveMethod() { return method; }
 
-    /* We own no writable buffer, so lowercase into a per-request scratch. */
     std::string_view getMethod() {
-        size_t n = method.size() < sizeof(methodLower) ? method.size() : sizeof(methodLower);
-        for (size_t i = 0; i < n; i++) {
-            char c = method[i];
-            methodLower[i] = (char) (c | ((unsigned char) (c - 'A') < 26 ? 0x20 : 0));
-        }
-        return {methodLower, n};
+        return {methodLower, method.size() < sizeof(methodLower) ? method.size() : sizeof(methodLower)};
     }
 
     std::string_view getHeader(std::string_view lowerCasedHeader) {
@@ -123,16 +124,7 @@ struct Http3Request {
         return {};
     }
 
-    /* :authority, or the Host field that stands in for it, comes last as "host". */
-    template <typename Fn> void forEachHeader(Fn &&fn) {
-        for (unsigned int i = 0; i < headerCount; i++) {
-            const us_quic_header_t *h = &headers[i];
-            std::string_view name{h->name, h->name_len};
-            if (name[0] == ':' || name == "host") continue;
-            fn(name, std::string_view{h->value, h->value_len});
-        }
-        fn(std::string_view{"host"}, authority);
-    }
+    std::span<const us_quic_header_t> getHeaders() { return {headers, headerCount}; }
 
     void setParameters(std::pair<int, std::string_view *> p) { params = p; }
     std::string_view getParameter(unsigned short index) {

@@ -1,7 +1,7 @@
 //! Circularity errors: 2313, and 2502 2577 7022 7023 7024. `report_circularity_error` reports 7022 when
 //! `check_circular_resolutions` requests the types.
 //!
-//! In TypeScript 7.0.2's checker.go these are reported when `pushTypeResolution` finds the requested resolution already
+//! In TypeScript 7.1's checker.go these are reported when `pushTypeResolution` finds the requested resolution already
 //! in progress, in `getBaseConstructorTypeOfClass`, `getBaseTypes` and `getResolvedBaseConstraint`. Every entry from
 //! that one to the top of the stack is in the cycle. An entry that only leads into the cycle isn't. Here they're the
 //! cycles that `Checker::enter` found when the types were requested.
@@ -34,6 +34,7 @@ impl Checker<'_, '_> {
                 || bound.type_param_scope[p].is_none()
                 || bound.type_param_symbol[p].is_none()
                 || unchecked.contain(hir[constraint].pos)
+                || self.is_never_checked(hir[constraint].pos)
             {
                 continue;
             }
@@ -61,9 +62,14 @@ impl Checker<'_, '_> {
     /// `GetDiagnostics` reads a file's diagnostics right after checking it, in program order, so diagnostics that checking
     /// a later file adds to it are never read.
     fn is_checked_before_visited_file(&self, file: FileId) -> bool {
-        let files = self.files();
-        let order = |f: FileId| (!files.module(f).is_lib, files.rank_of_file(f));
+        let order = |f: FileId| self.position_in_check_order(f);
         (self.task.file).is_some_and(|visited| order(file) < order(visited))
+    }
+
+    /// The sort key of `file` in the order in which the files are checked. Library files come first.
+    pub(super) fn position_in_check_order(&self, file: FileId) -> (bool, u32) {
+        let files = self.files();
+        (!files.module(file).is_lib, files.rank_of_file(file))
     }
 
     /// `getResolvedBaseConstraint`: reports 2313 for the key of the mapped type at `mapped`, whose base constraint
@@ -82,7 +88,7 @@ impl Checker<'_, '_> {
         let end = self.end_of_type_node_from(file, constraint, start);
         let mut err = self.new_diagnostic((file, start, end), 2313, &[Arg::Atom(param.name)]);
         let key = self.type_param(file, hir[m].param);
-        if !(self.circular_constraint_origins.iter()).any(|it| it.0 == key) {
+        if self.circular_constraint_origin(key).is_none() {
             let current = self.current_node().or(self.current_source_element);
             let current = current.filter(|_| self.eager.is_empty());
             self.circular_constraint_origins.push((key, current));
@@ -105,6 +111,8 @@ impl Checker<'_, '_> {
                 || unchecked.contain(hir[pat].pos)
                 || self.is_never_checked(hir[pat].pos)
                 || self.returns_before_type_of_symbol(file, pat)
+                // "For a commonjs `const x = require`, validate the alias and exit"
+                || bound.required_by(hir, pat).is_some()
             {
                 continue;
             }
@@ -149,12 +157,20 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            // An annotated accessor of a class, an interface or a type literal was already requested above, along with
-            // the property it declares.
-            let is_member = matches!(hir[func].kind, FnKind::Getter | FnKind::Setter)
-                && !(hir[func].kind == FnKind::Getter
-                    && matches!(bound.fns[i].owner, FnOwner::Expr(_)));
-            if hir[func].ret.is_some() && !is_member
+            let is_annotation_requested = match hir[func].kind {
+                // An annotated accessor of a class, an interface or a type literal was already requested above, along
+                // with the property it declares.
+                FnKind::Getter => matches!(bound.fns[i].owner, FnOwner::Expr(_)),
+                FnKind::Setter => false,
+                // `checkSignatureDeclaration` is all that visits them. It doesn't call `getReturnTypeFromAnnotation`.
+                FnKind::CallSignature
+                | FnKind::ConstructSignature
+                | FnKind::FunctionType
+                | FnKind::ConstructorType
+                | FnKind::IndexSignature => false,
+                _ => true,
+            };
+            if hir[func].ret.is_some() && is_annotation_requested
                 || hir[func].ret.is_none()
                     && !matches!(hir[func].body, FnBody::None)
                     && self.is_inferred_return_type_requested(file, func)
@@ -178,7 +194,9 @@ impl Checker<'_, '_> {
             }
             _ => true,
         };
-        is_requested_at_declaration || !info.returns.is_empty()
+        // `checkWithStatement` doesn't check the body.
+        is_requested_at_declaration
+            || (self.bound(file).ids(info.returns)).any(|s| !hir.is_in_with(hir[s].start))
     }
 
     /// The end of `getTypeOfAccessors`, where `popTypeResolution` finds the cycle. `members` are the declarations of
@@ -252,6 +270,13 @@ impl Checker<'_, '_> {
     /// `module.exports = e`.
     fn check_circular_exports(&mut self, file: FileId) {
         for (i, symbol) in self.bound(file).symbols.iter().enumerate() {
+            let is_requested = |decl: &Decl| match *decl {
+                Decl::ExportExpr(_) => true,
+                Decl::ModuleExports(assignment) => {
+                    self.assigns_to_commonjs_module(file, assignment)
+                }
+                _ => false,
+            };
             if symbol
                 .flags
                 .intersects(SymFlags::VARIABLE | SymFlags::PROPERTY)
@@ -259,11 +284,27 @@ impl Checker<'_, '_> {
                     symbol.decls.first(),
                     Some(Decl::ExportExpr(_) | Decl::ModuleExports(_))
                 )
+                && symbol.decls.iter().any(is_requested)
             {
                 let sym = self.files().sym(file, SymbolId(i as u32));
                 self.type_of_symbol(sym);
             }
         }
+    }
+
+    /// False if `module` in `assignment`, which is `module.exports = e`, isn't CommonJS's, but a parameter or a variable of
+    /// the file.
+    fn assigns_to_commonjs_module(&self, file: FileId, assignment: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let ExprKind::Assign { target, .. } = hir[assignment].kind else {
+            return true;
+        };
+        let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = hir.checked_kind(target)
+        else {
+            return true;
+        };
+        let module = bound.symbol_of_expr(obj);
+        module.is_none() || (bound.symbol(module).flags).contains(SymFlags::MODULE_EXPORTS)
     }
 
     /// `checkPropertyAccessExpression` resolves the type of a property declared by `f.a = e`, `this.a = e` or
@@ -338,38 +379,38 @@ impl Checker<'_, '_> {
             }
             false
         };
-        if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
-            // Accessors of classes, interfaces and type literals are reported with the property they declare.
-            if let FnOwner::Expr(e) = fn_owner {
-                // `symbolToString`: the name of the symbol's first declaration.
-                let symbol = match bound.parent_of_expr(e) {
-                    Parent::Prop(p) => {
-                        let first = self.first_declaration_of_literal_member(file, p);
-                        Some(hir[first].pos)
-                    }
-                    _ => None,
-                };
-                let getter = (hir[func].kind == FnKind::Getter).then_some(func);
-                let setter = match getter {
-                    Some(getter) => (self.sibling_accessor(file, getter, FnKind::Setter))
-                        .map(|(_, setter)| setter),
-                    None => Some(func),
-                };
-                let setter = setter.filter(|&s| {
-                    let node = hir[s].effective_set_accessor_type_annotation_node(hir);
-                    node.is_some()
-                });
-                match (getter, setter) {
-                    (Some(getter), _) if hir[getter].ret.is_some() => {
-                        report_at_name(self, getter, 2502, symbol)
-                    }
-                    (_, Some(setter)) => report_at_name(self, setter, 2502, symbol),
-                    (Some(getter), None) => {
-                        no_implicit_any && report_at_name(self, getter, 7023, symbol)
-                    }
-                    (None, None) => false,
-                };
-            }
+        if let FnOwner::Expr(e) = fn_owner
+            && matches!(hir[func].kind, FnKind::Getter | FnKind::Setter)
+        {
+            // `symbolToString`: the name of the symbol's first declaration.
+            let symbol = match bound.parent_of_expr(e) {
+                Parent::Prop(p) => {
+                    let first = self.first_declaration_of_literal_member(file, p);
+                    Some(hir[first].pos)
+                }
+                _ => None,
+            };
+            let getter = (hir[func].kind == FnKind::Getter).then_some(func);
+            let setter = match getter {
+                Some(getter) => {
+                    (self.sibling_accessor(file, getter, FnKind::Setter)).map(|(_, setter)| setter)
+                }
+                None => Some(func),
+            };
+            let setter = setter.filter(|&s| {
+                let node = hir[s].effective_set_accessor_type_annotation_node(hir);
+                node.is_some()
+            });
+            match (getter, setter) {
+                (Some(getter), _) if hir[getter].ret.is_some() => {
+                    report_at_name(self, getter, 2502, symbol)
+                }
+                (_, Some(setter)) => report_at_name(self, setter, 2502, symbol),
+                (Some(getter), None) => {
+                    no_implicit_any && report_at_name(self, getter, 7023, symbol)
+                }
+                (None, None) => false,
+            };
         } else if hir[func].ret.is_some() {
             let ret = hir[func].ret;
             let start = start_of_type(hir, ret);
@@ -386,6 +427,16 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// What `c.currentNode` was when `param`'s constraint was found to be circular, by this task or by the one that ran
+    /// `transform_before_check`. `None` if neither has found that.
+    pub(super) fn circular_constraint_origin(&self, param: TypeId) -> Option<Option<CurrentNode>> {
+        let found = |origins: &[(TypeId, Option<CurrentNode>)]| {
+            origins.iter().find(|it| it.0 == param).map(|it| it.1)
+        };
+        found(&self.circular_constraint_origins)
+            .or_else(|| found(&self.p.circular_constraint_origins_of_transforms.lock()))
+    }
+
     /// `getResolvedBaseConstraint`: 2751 at what `c.currentNode` was when `param`'s constraint was found to be
     /// circular, unless that node is inside `error_node` (the constraint) or encloses it.
     fn origin_of_circular_constraint(
@@ -394,8 +445,7 @@ impl Checker<'_, '_> {
         file: FileId,
         error_node: TypeNodeId,
     ) -> Option<Reported> {
-        let mut origins = self.circular_constraint_origins.iter();
-        let current = origins.find(|it| it.0 == param)?.1?;
+        let current = self.circular_constraint_origin(param)??;
         let (of, current_node) = self.node_of_current_node(current);
         let hir = self.hir(file);
         let error_node = hir.node(error_node);

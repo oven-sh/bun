@@ -20,6 +20,7 @@ use crate::utils::ancestor_memo::AncestorMemo;
 use bun_core::strings;
 use bun_sema::bind::Parent;
 use bun_sema::hir::{self, DiagnosticKind, Flags, ModifierKind, rare};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
@@ -930,15 +931,16 @@ impl<'a> Checks<'a, '_> {
             }
         }
         // In `import defer * as a from "a"`, acorn reads `defer` as the default import's name.
-        for raw in file.hir.imports.iter().filter(|it| it.is_deferred) {
+        let has_phase = |it: &&hir::Import| it.phase != hir::ImportPhase::Evaluation;
+        for raw in file.hir.imports.iter().filter(has_phase) {
             if !self.is_babel {
                 self.unexpected(self.after_token(raw.clause_start));
                 continue;
             }
             // `import defer * as a from "a"`, `import source a from "a"`
             let (has_default, has_namespace) = (!raw.default.is_none(), !raw.namespace.is_none());
-            let is_valid = match self.token_at(raw.clause_start) {
-                b"source" => has_default && !has_namespace,
+            let is_valid = match raw.phase {
+                hir::ImportPhase::Source => has_default && !has_namespace,
                 _ => has_namespace && !has_default,
             };
             if !is_valid || raw.has_named_imports {
@@ -2287,7 +2289,7 @@ impl<'a> Checks<'a, '_> {
         // labels from the outermost in and track the open ones by name. Nested labels in the same function share an
         // outermost label, which is part of the key.
         let mut outermost_first: Vec<usize> = (0..labeled.len()).collect();
-        outermost_first.sort_unstable_by_key(|&index| labeled[index].0.span().start);
+        outermost_first.sort_by_number(|&index| labeled[index].0.span().start);
         let mut enclosing_label: AncestorMemo<'a, Option<Stmt<'a>>> = AncestorMemo::default();
         let mut outermost_of: FxHashMap<u32, u32> = FxHashMap::default();
         let mut open: FxHashMap<_, SmallVec<[usize; 1]>> = FxHashMap::default();

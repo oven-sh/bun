@@ -1,6 +1,7 @@
 use bun_sema::bind::{Bound, ScopeId};
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{self, ExprId, StmtId, StmtKind, VarKind};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::Context;
@@ -35,7 +36,7 @@ pub(super) fn collect_loop_updates(
         Some((bound.own_scope(walked.statement).some()?, update.some()?))
     });
     let mut updates: Vec<(ScopeId, ExprId)> = updates.collect();
-    updates.sort_unstable_by_key(|update| update.0);
+    updates.sort_by_number(|update| update.0);
     updates
 }
 

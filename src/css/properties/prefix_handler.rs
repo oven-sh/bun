@@ -3,6 +3,7 @@ use crate::css_properties::custom::{CustomProperty, CustomPropertyName, Unparsed
 use crate::css_properties::{Property, PropertyIdTag};
 use crate::generics::{DeepClone as _, IsCompatible as _};
 use bun_alloc::ArenaVecExt as _;
+use bun_sort::SortByNumber;
 
 /// *NOTE* The struct field names must match their corresponding variants in `Property`!
 #[derive(Default)]
@@ -229,7 +230,7 @@ impl FallbackHandler {
         if self.overridden.is_empty() {
             return;
         }
-        self.overridden.sort_unstable();
+        self.overridden.sort_numbers();
         let mut overridden = self.overridden.drain(..).peekable();
         let mut indices = 0..;
         declarations.retain(|_| overridden.next_if_eq(&indices.next().unwrap()).is_none());

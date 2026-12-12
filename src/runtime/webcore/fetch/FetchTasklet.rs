@@ -294,7 +294,7 @@ impl HTTPRequestBody {
                 InternalBlob::from_string_bytes(bytes),
             )));
         }
-        if let Some(form_data) = jsc::DOMFormData::from_js(&value) {
+        if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
                 Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
                 Err(err) => Err(cx
@@ -1281,8 +1281,8 @@ impl FetchTasklet {
                 // would forward-depend on bun_runtime; reconstruct the trivial
                 // mapping at the call site (per AbortSignal.rs note).
                 let out = match reason {
-                    jsc::abort_signal::AbortReason::Common(r) => BodyValueError::AbortReason(r),
-                    jsc::abort_signal::AbortReason::Js(v) => {
+                    jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
+                    jsc::AbortReason::Js(v) => {
                         BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
                     }
                 };
@@ -1930,7 +1930,7 @@ impl FetchTasklet {
         // at this point we always should have metadata
         let metadata = self.metadata.as_ref().unwrap();
         // reshaped for borrowck — capture metadata fields before to_body_value() takes &mut self
-        let mut headers = HeadersRef::create_from_headers(metadata.headers());
+        let headers = HeadersRef::create_from_headers(metadata.headers());
         if self.result.decoded_from.is_compressed() {
             headers.set_body_facts(BodyFacts::decoded_from(self.result.decoded_from));
         }
@@ -2251,7 +2251,9 @@ impl FetchTasklet {
         if this.is_waiting_request_stream_start {
             if let HTTPRequestBody::ReadableStream(stream_ref) = &this.request_body {
                 this.is_waiting_request_stream_start = false;
-                if let Some(stream) = stream_ref.get() {
+                if let Some(stream) = stream_ref.get()
+                    && this.global_this.bun_vm().script_allowed()
+                {
                     crate::dispatch::fold(stream.cancel_with_reason(&this.global_this, reason));
                 }
             }

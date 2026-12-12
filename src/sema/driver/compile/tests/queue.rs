@@ -2,8 +2,10 @@ use super::support::{TestProgram, check, with_program};
 use crate::Report;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use crate::compile::{CompileRequest, FileWork};
+use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
 use bun_sema::check::{Checker, Requested};
-use bun_sema::program::{FileId, Files, ReadingTask};
+use bun_sema::hir::ExprId;
+use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
 use bun_sema::util::SharedSort;
 use bun_threading::{Condvar, Guarded};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -660,6 +662,179 @@ fn task_numbers_differ_between_passes() {
     }
 }
 
+struct NoNamedValues;
+
+impl NamedValues for NoNamedValues {
+    fn find_named_value(&self, _: FileId, _: ExprId) -> Option<NamedValue> {
+        None
+    }
+}
+
+/// A pass that checks the files for which `is_checked` returns true and asks for the type of every expression of each
+/// file, as lowering does.
+fn ask_for_every_type<'s>(
+    program: &TestProgram<'_, 's>,
+    is_checked: &(dyn Fn(FileId) -> bool + Sync),
+) -> Report {
+    let all = program.files();
+    let roles = vec![FileRole::Checked; all.modules.len()];
+    let inputs = QueryInputs {
+        roles: &roles,
+        checked_elsewhere: &[],
+        builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+        named_values: &NoNamedValues,
+        alias_mentions: None,
+        max_inference_nodes: 0,
+        limits: Default::default(),
+    };
+    let requested = |file: FileId| match is_checked(file) {
+        true => Requested::All,
+        false => Requested::EarlyErrors,
+    };
+    run_pass(program, LOWERING_PASS, &requested, &|checker, file| {
+        checker.with_queries(file, &inputs, |queries| {
+            for index in 0..queries.hir().exprs.len() {
+                let _ = queries.expression_type(ExprId(index as u32));
+            }
+        })
+    })
+}
+
+const MISSING_PROPERTY: (&str, u32) = ("o.missing", 2339);
+const NOT_ITERABLE: (&str, u32) = ("[...o]", 2488);
+
+/// `count` files, each of which exports the `level` of the file below it. The lowest has `wrong`, the error of which
+/// is deferred to the end of a file's check. With `is_lowest_last` that file imports the others, so it is the last in
+/// program order.
+fn levels_above_a_deferred_error(
+    count: usize,
+    wrong: &str,
+    is_lowest_last: bool,
+) -> Vec<(String, String)> {
+    let highest = count - 1;
+    let others = match is_lowest_last {
+        true => format!("import \"./level{highest}\";\n"),
+        false => String::new(),
+    };
+    let lowest =
+        format!("{others}declare const o: {{ x: number }};\nexport const level = {wrong};\n");
+    let level = |index: usize| {
+        let below = index - 1;
+        format!(
+            "import {{ level as below }} from \"./level{below}\";\nexport const level = below;\n"
+        )
+    };
+    let above = (1..count).map(|index| (format!("level{index}.ts"), level(index)));
+    // With no `Iterable` a spread of what is no array is not a deferred error.
+    let iterable = "interface Iterable<T, TReturn = any, TNext = any> {}\n".to_owned();
+    [
+        ("iterable.d.ts".to_owned(), iterable),
+        ("level0.ts".to_owned(), lowest),
+    ]
+    .into_iter()
+    .chain(above)
+    .collect()
+}
+
+fn queries_to_lower_levels(count: usize, wrong: &str, is_lowest_last: bool) -> usize {
+    let levels = levels_above_a_deferred_error(count, wrong, is_lowest_last);
+    let files: Vec<(&str, &str)> = levels.iter().map(|it| (&it.0[..], &it.1[..])).collect();
+    let entry = match is_lowest_last {
+        true => "./level0.ts".to_owned(),
+        false => format!("./level{}.ts", count - 1),
+    };
+    with_program(&files, &[&entry[..]], 1, |program| {
+        let files = program.files();
+        let rank_of = |path: &str| files.rank_of_file(program.file(path));
+        let is_last = rank_of("level0.ts") > rank_of("level1.ts");
+        assert_eq!(is_last, is_lowest_last);
+        let report = ask_for_every_type(program, &|_| false);
+        assert!(report.diagnostics.is_empty());
+        report.queries
+    })
+}
+
+/// The error is in a file that no task checks, so nobody calls its callback. Each file above it asks about the one
+/// below, and finds what the lowering of that file stored.
+#[test]
+fn a_deferred_error_that_nobody_reports_is_evaluated_once() {
+    for (wrong, _) in [MISSING_PROPERTY, NOT_ITERABLE] {
+        for is_lowest_last in [false, true] {
+            let [few, many] =
+                [20, 40].map(|count| queries_to_lower_levels(count, wrong, is_lowest_last));
+            assert!(
+                many * 2 < few * 5,
+                "{wrong}, lowest last: {is_lowest_last}: {few} queries for 20 levels, {many} for 40"
+            );
+        }
+    }
+}
+
+/// Returns what the check with little stack says about the stack, and the codes that the check of the whole program reports.
+fn check_chain_with_small_stack(step: &str) -> (bool, Vec<u32>) {
+    use std::fmt::Write;
+    let length = 400;
+    let mut chain = "import { run } from \"./run\";\n".to_owned();
+    for index in 0..length {
+        let call = step.replace("next", &format!("step{}", index + 1));
+        writeln!(chain, "export function step{index}(x: number) {{ {call} }}").unwrap();
+    }
+    writeln!(
+        chain,
+        "export function step{length}(x: number) {{ return {{ end: x }}; }}\n\
+         export const last: {{ end: string }} = step0(0);"
+    )
+    .unwrap();
+    let run = "export declare function run<T, U>(x: T, get: (y: T) => U): U;";
+    let files = [("run.ts", run), ("chain.ts", &chain[..])];
+    with_program(&files, &["./chain.ts"], 1, |program| {
+        let (run, chain) = (program.file("run.ts"), program.file("chain.ts"));
+        let rank_of = |file: FileId| program.files().rank_of_file(file);
+        assert!(rank_of(run) < rank_of(chain));
+        let overflows = AtomicUsize::new(0);
+        let report = check_all_files(program, LOWERING_PASS, &|checker, file| {
+            if file == run {
+                checker.set_stack_limit(1 << 20);
+                checker.set_requested(Requested::All);
+                checker.check_file(chain);
+                let has_overflowed = checker.take_ran_out_of_stack();
+                overflows.fetch_add(usize::from(has_overflowed), Ordering::Relaxed);
+                checker.begin_stack_budget();
+            }
+        });
+        let of_chain = report
+            .diagnostics
+            .iter()
+            .filter(|it| it.file == Some(chain));
+        let codes = of_chain.map(|it| it.code).collect();
+        (overflows.load(Ordering::Relaxed) != 0, codes)
+    })
+}
+
+#[test]
+fn deep_call_chain_in_arguments_fits_small_stack() {
+    for step in [
+        "return run(x, (y) => next(y));",
+        "return run(x, (y) => { const result = next(y); return result; });",
+        "return run(x, () => run(x, (y) => next(y)));",
+        "return run(next(x), (y) => y);",
+    ] {
+        let checked = check_chain_with_small_stack(step);
+        assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
+#[test]
+fn deep_call_chain_in_loops_fits_small_stack() {
+    for step in [
+        "let result; for (;;) { if (result) return result; result = next(x); }",
+        "let result; while (!result) { result = run(x, (y) => next(y)); } return result;",
+    ] {
+        let checked = check_chain_with_small_stack(step);
+        assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
 #[test]
 fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the_commit() {
     let files = [
@@ -734,6 +909,90 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
             assert_eq!(codes_reported(&report, reader), [0; 0], "{path}");
         }
         assert_eq!(codes_reported(&report, ring), [0; 0]);
+    });
+}
+
+#[test]
+fn measuring_cyclic_variances_returns_unused_ids() {
+    let rings = [
+        "export interface N0<T> { m0(x: N1<T>): N1<T>; m3: T }\n\
+         export interface N1<T> { m1: (x: N0<() => T>) => void }\n",
+        "export interface N0<T> { m0: <U extends T>(x: U) => N1<T[]>; m1: N2<T> }\n\
+         export interface N1<T> { m0: N1<() => T>; m1: <U extends T>(x: U) => N2<T>; m2: (x: T) => void }\n\
+         export interface N2<T> { m0: T[]; m1: N0<{ a: T }>; m2: <U extends T>(x: U) => N2<() => T> }\n",
+        "export interface N0<T> { m0: (x: N1<T>) => N1<T>; m1: N2<T | string> }\n\
+         export interface N1<T> { m0: N2<{ a: T; b(x: T): T }>; m1: T }\n\
+         export interface N2<T> { m0: () => N0<[T, { a: T }]>; m1: N1<(x: T) => T> }\n",
+        "export interface N0<T> { m0(x: N1<string>): N1<string>; m1(x: N1<T[]>): N1<T[]> }\n\
+         export interface N1<T> { m0: N2<T>; m1(x: N2<N0<T>>): N2<N0<T>>; m2: (x: N2<T[]>) => void }\n\
+         export interface N2<T> { readonly m0: T; readonly m1: N0<T>; m2: (x: N1<string>) => void; m3: (x: T) => void }\n",
+        "export interface N0<T> { m0: N1<{ a: T }>; m1: (x: T) => void }\n\
+         export interface N1<T> { m0: N0<{ b: () => T }>; m1: () => T }\n",
+    ];
+    let names: Vec<[String; 2]> = (0..rings.len())
+        .map(|ring| [format!("ring{ring}.ts"), format!("uses{ring}.ts")])
+        .collect();
+    let uses: Vec<String> = (0..rings.len())
+        .map(|ring| {
+            format!(
+                "import type {{ N0 }} from \"./ring{ring}\";\n\
+                 export const v: N0<{{ a: string }}> = null! as N0<{{ a: \"x\"; b: number }}>;\n"
+            )
+        })
+        .collect();
+    let imports: String = (0..rings.len())
+        .map(|ring| format!("import \"./uses{ring}\";\n"))
+        .collect();
+    let main = format!("import \"./first\";\n{imports}");
+    let mut files = vec![
+        ("main.ts", &main[..]),
+        ("first.ts", "export const first = 1;\n"),
+    ];
+    for ((names, ring), uses) in names.iter().zip(rings).zip(&uses) {
+        files.extend([(&names[0][..], ring), (&names[1][..], &uses[..])]);
+    }
+    with_program(&files, &["./main.ts"], 1, |program| {
+        let first = program.file("first.ts");
+        let readers: Vec<FileId> = names.iter().map(|it| program.file(&it[1])).collect();
+        let visits = AtomicUsize::new(0);
+        let mut to_check: Vec<FileId> = (0..program.files().modules.len() as u32)
+            .map(FileId)
+            .collect();
+        to_check.shared_sort_by_key(|&file| program.files().rank_of_file(file));
+        let report = run_queue(
+            program.loaded,
+            program.host,
+            program.request,
+            to_check,
+            &FileWork {
+                requested: &|_| Requested::All,
+                after_file: Some(&|checker, file, parts| {
+                    if file != first {
+                        return;
+                    }
+                    let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
+                        checker.set_first_in_order(false, false);
+                        checker.set_first_in_round(false);
+                        checker.set_requested(Requested::All);
+                        drop(checker.check_file(readers[part]));
+                        visits.fetch_add(1, Ordering::Relaxed);
+                    };
+                    let types = &checker.p.types;
+                    let before = types.count_unreturned_ids();
+                    parts.run(readers.len(), &check_reader, &mut || {});
+                    assert_eq!(types.count_unreturned_ids(), before);
+                }),
+                after_commit: &|_| {},
+                frees_tree: &|_| false,
+                is_last_pass: &|| false,
+                note_cycles_entered: None,
+                cycles_entered_before: &Default::default,
+                first_round: LOWERING_ROUNDS,
+                left_out_bodies: None,
+            },
+        );
+        assert_eq!(visits.into_inner(), readers.len());
+        drop(report);
     });
 }
 

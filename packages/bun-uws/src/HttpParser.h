@@ -73,7 +73,7 @@ struct Options {
     bool requireHostHeader, useInsecureHTTPParser, useLenientTransferEncoding;
 };
 
-/* A handler that upgraded or closed the socket, which destroys the parser, has to return nullptr. */
+/* A handler that closed or upgraded the socket has to return nullptr. */
 struct Socket {
     HttpParser *parser;
     void *user;
@@ -93,7 +93,7 @@ struct Result {
 };
 
 extern "C" void Bun__RequestParser__construct(HttpParser *, size_t defaultMaxHeadLength);
-extern "C" void Bun__RequestParser__destruct(HttpParser *);
+extern "C" void Bun__RequestParser__releaseBuffers(HttpParser *);
 extern "C" Result Bun__RequestParser__read(Socket *, const char *data, size_t length, const Options *);
 extern "C" Result Bun__RequestParser__readForNode(Socket *, const char *data, size_t length, const Options *);
 extern "C" bool Bun__RequestParser__hasPartialHead(const HttpParser *);
@@ -106,7 +106,6 @@ extern "C" bool Bun__Http1Request__isHttp10(const Request *);
 extern "C" bool Bun__Http1Request__endsWithRead(const Request *);
 extern "C" uint64_t Bun__Http1Request__contentLength(const Request *);
 extern "C" void Bun__Http1Request__field(const Request *, const char *name, size_t length, Bytes *);
-extern "C" bool Bun__Http1Request__fieldAt(const Request *, size_t index, Bytes *name, Bytes *value);
 
 }
 
@@ -127,13 +126,6 @@ struct HttpRequest {
     /* The `head` argument of node:http's 'connect' and 'upgrade' events. */
     std::string_view getBytesAfterHead() { return get<http1::Bun__Http1Request__afterHead>(); }
     std::string_view getHeader(std::string_view name) { return get<http1::Bun__Http1Request__field>(name.data(), name.length()); }
-
-    template <typename Fn> void forEachHeader(Fn &&fn) {
-        http1::Bytes name, value;
-        for (size_t i = 0; http1::Bun__Http1Request__fieldAt(parsed, i, &name, &value); i++) {
-            fn(name, value);
-        }
-    }
 
     bool getYield() { return didYield; }
     /* If you do not want to handle this route */
@@ -166,10 +158,11 @@ struct alignas(8) HttpParser {
     bool parkAtNextBoundary;
 
     HttpParser() { http1::Bun__RequestParser__construct(this, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE); }
-    ~HttpParser() { http1::Bun__RequestParser__destruct(this); }
+    ~HttpParser() { releaseBuffers(); }
     HttpParser(const HttpParser &) = delete;
     HttpParser &operator=(const HttpParser &) = delete;
 
+    void releaseBuffers() { http1::Bun__RequestParser__releaseBuffers(this); }
     bool hasBufferedPartialRequestHeaders() const { return http1::Bun__RequestParser__hasPartialHead(this); }
     bool hasIncompleteRequestBody() const { return http1::Bun__RequestParser__hasIncompleteBody(this); }
 

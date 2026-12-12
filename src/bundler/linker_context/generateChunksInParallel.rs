@@ -1,4 +1,5 @@
 use crate::mal_prelude::*;
+use bun_sort::{SharedSort, SortByNumber};
 use std::borrow::Cow;
 use std::io::Write as _;
 
@@ -25,6 +26,7 @@ use crate::linker_context::generate_compile_result_for_css_chunk::{
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
+use crate::linker_context::post_process_js_chunk::exports_of_bundle;
 use crate::linker_context::static_route_visitor::StaticRouteVisitor;
 use crate::linker_context::write_output_files_to_disk::write_output_files_to_disk;
 use crate::linker_context_mod::GenerateChunkCtx;
@@ -1225,6 +1227,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         }
     }
 
+    if c.options.is_library {
+        let files = chunks.iter().zip(&mut output_files.output_files);
+        for (chunk, file) in
+            files.filter(|it| it.0.is_entry_point() && it.0.content.is_javascript())
+        {
+            file.exports = exports_of_bundle(c, chunk.entry_point.source_index());
+        }
+    }
+
     // Only `StandaloneModuleGraph::to_bytes` reads these.
     if is_compile {
         let (order, startup_count) = chunk_load_order(
@@ -1252,8 +1263,9 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             .and_then(|table| table.get())
             .expect("an order file is only loaded for --compile --bytecode");
         let encoder = crate::bundle_v2::dispatch::BytecodeLinkEncoderHandle::new(table, order);
-        linked_bytecode_chunks
-            .sort_by_key(|&(chunk_index, _, _)| output_files.output_files[chunk_index].load_order);
+        linked_bytecode_chunks.sort_by_number(|&(chunk_index, _, _)| {
+            output_files.output_files[chunk_index].load_order
+        });
         let is_esm = c.options.output_format == options::Format::Esm;
         // What `IntermediateOutput::code` wrote where a text imports a chunk.
         let mut chunk_paths: Vec<Vec<u8>> = chunks
@@ -1263,7 +1275,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                 cheap_prefix_normalizer(public_path, &chunk.final_rel_path).concat()
             })
             .collect();
-        chunk_paths.sort_unstable();
+        chunk_paths.shared_sort();
         let chunk_paths: Vec<&[u8]> = chunk_paths.iter().map(Vec::as_slice).collect();
         // Everything the link will hold is named in one go: the chunks, then the internal modules.
         let mut named: Vec<crate::bytecode_order::Named<'_>> = linked_bytecode_chunks

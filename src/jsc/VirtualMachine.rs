@@ -13,13 +13,16 @@ use bun_io as Async;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
 
+use crate::bindgen::{JsHeap, JsLocal};
 use crate::bun_string_jsc;
 use crate::counters::Counters;
 use crate::event_loop::EventLoop;
+use crate::generated_bindgen::dom_context::cpp_DomContext;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
+use crate::webcore::DomContext;
 use crate::{
     self as jsc, Exception, JSGlobalObject, JSInternalPromise, JSValue, JsCell, JsResult,
     ResolvedSource, VM, ZigException,
@@ -103,16 +106,13 @@ pub struct InitOptions {
     pub is_main_thread: bool,
     /// The arguments of the program.
     pub argv: &'static [Box<[u8]>],
-    /// Forwarded to `Zig__GlobalObject__create` so the C++ ZigGlobalObject is
-    /// created with its `WebCore::Worker*` already wired. `null` for the
-    /// main-thread / bake paths.
-    pub worker_ptr: *mut c_void,
+    pub worker_kind: Option<crate::web_worker::WorkerKind>,
     /// Debugger script-execution-context id. Main thread = 1, workers receive
     /// `WebWorker::execution_context_id`; `None` lets [`init`] derive it from
     /// `is_main_thread` (matches the previous behaviour for non-worker init).
     pub context_id: Option<i32>,
     /// Forwarded as `mini_mode` to `Zig__GlobalObject__create`. For the
-    /// main-thread path this is `smol`; for workers it is `WebWorker::mini`.
+    /// main-thread path this is `smol`; for workers it is an option of the constructor.
     pub mini_mode: bool,
 }
 
@@ -129,7 +129,7 @@ impl Default for InitOptions {
             eval_mode: false,
             is_main_thread: false,
             argv: &[],
-            worker_ptr: core::ptr::null_mut(),
+            worker_kind: None,
             context_id: None,
             mini_mode: false,
         }
@@ -348,15 +348,15 @@ pub struct VirtualMachine {
     pub module_loader: ModuleLoader::ModuleLoader,
     /// Kept between calls of `Bun.TOML.parse` and its siblings.
     pub text_format_arena: Cell<Option<bun_alloc::Arena>>,
+    pub(crate) structured_clone_scratch: crate::webcore::structured_clone::Scratch,
 
     pub gc_controller: crate::GarbageCollectionController,
     /// The `WebWorker` whose thread this VM runs on (`None` on the main thread).
-    /// The thread holds a ref on it for its whole life.
-    pub worker: Cell<Option<*const c_void>>,
+    worker: OnceCell<std::sync::Arc<crate::web_worker::WebWorker>>,
     /// Workers created on this thread and not yet released by it. Parent-thread
-    /// only: `WebWorker::create` pushes, `release_parent_poll_ref` removes,
+    /// only: the constructor inserts, `WorkerThread::release` removes,
     /// `teardown` takes the rest for `join_child_workers`.
-    pub child_workers: JsCell<Vec<*mut crate::web_worker::WebWorker>>,
+    pub(crate) child_workers: JsCell<crate::web_worker::Children>,
     /// This VM's live pool jobs (`bun_jsc::job`); JS thread only.
     pub(crate) jobs: JsCell<crate::job::JobList>,
     /// The door out of this thread (`bun_jsc::vm_handle`): tickets for work
@@ -460,26 +460,7 @@ unsafe extern "C" {
         promise: JSValue,
     ) -> c_int;
     safe fn Bun__emitHandledPromiseEvent(global: &JSGlobalObject, promise: JSValue) -> bool;
-    /// ModuleGraph.cpp: the context of the innermost `Bun.ModuleGraph` the
-    /// current async context is inside of, or null.
-    // Round-tripped opaquely through C++ (from `Bun__ScriptExecutionContext__create`).
-    #[allow(improper_ctypes)]
-    safe fn Bun__currentGraphContext(
-        global: &JSGlobalObject,
-    ) -> *const crate::ScriptExecutionContext;
-    /// The identifier of the global's `WebCore::ScriptExecutionContext`.
-    safe fn Zig__GlobalObject__contextIdentifier(global: &JSGlobalObject) -> u32;
-    /// ModuleGraph.cpp: make the graph of this `WebCore::ScriptExecutionContext` current;
-    /// returns the async context to restore.
-    /// (Empty: there was nothing to do.)
-    fn Bun__ModuleGraph__enterContext(
-        dom_context: *mut c_void,
-        gone: &mut bool,
-        entered: &mut *const JSGlobalObject,
-    ) -> JSValue;
-    safe fn Bun__ModuleGraph__enterRootContext(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__ModuleGraph__leaveEnteredContexts(global: &JSGlobalObject) -> JSValue;
-    safe fn Bun__ModuleGraph__leaveContext(global: &JSGlobalObject, previous: JSValue);
     /// ModuleGraph.cpp: deliver an uncaught exception to the `onError` of the `Bun.ModuleGraph` in
     /// whose context it was thrown (the `Exception` carries it; a bare value: the context that is
     /// current), or an unhandled rejection whose owner promiseRejectionTracker decided. true:
@@ -561,14 +542,8 @@ pub extern "C" fn Bun__hasStandaloneModuleGraph() -> bool {
 /// `StandaloneGlobalObject::moduleLoaderResolve`: an embedded import specifier names its file directly, so it resolves
 /// without entering the resolver. Returns the graph's own spelling of the key (the same bytes on POSIX; on Windows the
 /// canonical separator form) so every importer lands on one registry entry, or null if `name` is not an embedded file.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__standaloneModuleKey(
-    name: *const u8,
-    len: usize,
-    out_len: &mut usize,
-) -> *const u8 {
-    // SAFETY: `name[..len]` is the caller's live 8-bit string buffer.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+// HOST_EXPORT(Bun__standaloneModuleKey, c)
+pub fn standalone_module_key(name: &[u8], out_len: &mut usize) -> *const u8 {
     if !bun_options_types::standalone_path::is_bun_standalone_file_path(name) {
         return core::ptr::null();
     }
@@ -584,10 +559,8 @@ pub unsafe extern "C" fn Bun__standaloneModuleKey(
 
 /// `StandaloneGlobalObject::moduleLoaderFetch`: an embedded key whose file carries a serialized ES module record, i.e.
 /// one the loader can register ahead of JSC's graph walk (CommonJS, JSON, assets take the normal path).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__standaloneModuleHasModuleInfo(name: *const u8, len: usize) -> bool {
-    // SAFETY: `name[..len]` is the caller's live 8-bit string buffer.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+// HOST_EXPORT(Bun__standaloneModuleHasModuleInfo, c)
+pub fn standalone_module_has_module_info(name: &[u8]) -> bool {
     bun_options_types::standalone_path::is_bun_standalone_file_path(name)
         && standalone_module_graph().is_some_and(|graph| graph.has_module_info(name))
 }
@@ -617,10 +590,8 @@ pub extern "C" fn Bun__standalonePrelinkedModuleGraph(
 }
 
 /// The graph module index of an embedded module key, or `u32::MAX` when it is not a module of the pre-resolved graph.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__standalonePrelinkedModuleIndex(name: *const u8, len: usize) -> u32 {
-    // SAFETY: `name[..len]` is the caller's live 8-bit string buffer.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+// HOST_EXPORT(Bun__standalonePrelinkedModuleIndex, c)
+pub fn standalone_prelinked_module_index(name: &[u8]) -> u32 {
     if !bun_options_types::standalone_path::is_bun_standalone_file_path(name) {
         return u32::MAX;
     }
@@ -821,6 +792,11 @@ impl ExitHandler {
     }
 
     #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn WebWorker__endForExhaustedHeap(vm: &VirtualMachine) {
+        crate::web_worker::end_for_exhausted_heap(vm);
+    }
+
+    #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
         vm.exit_handler.exit_code.set(code);
     }
@@ -975,7 +951,7 @@ impl VirtualMachine {
     ///
     /// This is **not** something callers of `JSValue::call` consult: once
     /// script is forbidden, the native→JS boundary itself
-    /// (`Bun__JSValue__call`, WebCore's `JSEventListener`) turns a call into a
+    /// (`Bun__JSValue__call`, `EventTarget`'s dispatch) turns a call into a
     /// silent no-op and JSC discards microtasks — the same model as Node's
     /// `InternalMakeCallback` and WebCore's `isJSExecutionForbidden`. Read it
     /// only for a *resource* decision that differs during teardown (e.g.
@@ -1035,12 +1011,14 @@ impl VirtualMachine {
         if self.entered_context.get() == Some(self.dead_context.id()) {
             return &self.dead_context;
         }
-        if self.graph_contexts.get().count() == 0 {
+        if !self.has_module_graphs() {
             return &self.root_context;
         }
-        // SAFETY: a graph's context outlives every async context frame that names it, and the
-        // realm's own is `root_context` (every global's context is made with it).
-        unsafe { &*Bun__currentGraphContext(self.global()) }
+        match DomContext::current(JsHeap::from_global(self.global())).native_work() {
+            // SAFETY: a graph's context outlives every async context frame that names it.
+            Some(context) => unsafe { context.0.as_ref() },
+            None => &self.root_context,
+        }
     }
 
     /// The native code that is running continues the script of a `Bun.ModuleGraph` that was
@@ -1086,9 +1064,14 @@ impl VirtualMachine {
         self.graph_context(id).unwrap_or(&self.dead_context)
     }
 
+    #[inline]
+    pub(crate) fn has_module_graphs(&self) -> bool {
+        self.graph_contexts.get().count() != 0
+    }
+
     /// The `Bun.ModuleGraph` context `id` names, until it is freed.
     pub fn graph_context(&self, id: crate::ContextId) -> Option<&crate::ScriptExecutionContext> {
-        if self.graph_contexts.get().count() == 0 || id == self.root_context.id() {
+        if !self.has_module_graphs() || id == self.root_context.id() {
             return None;
         }
         self.graph_contexts.get().get(&id).map(|context| &**context)
@@ -1120,37 +1103,35 @@ impl VirtualMachine {
             previous_entered: self.entered_context.replace(Some(context)),
         };
         if context == self.root_context.id() {
-            if self.graph_contexts.get().count() != 0 && self.script_allowed() {
-                scope.previous = Bun__ModuleGraph__enterRootContext(self.global());
-            }
+            scope.previous = self.leave_module_graphs();
             return scope;
         }
-        let entered = self.graph_contexts.get().get(&context).and_then(|context| {
-            let dom_context = context.dom_context();
-            if dom_context.is_null() || !self.script_allowed() {
-                return None;
-            }
-            let mut gone = false;
-            let mut realm = self.global.get().cast_const();
-            // SAFETY: non-null ⇒ the `WebCore::ScriptExecutionContext` is alive.
-            let previous =
-                unsafe { Bun__ModuleGraph__enterContext(dom_context, &mut gone, &mut realm) };
-            (!gone).then_some((previous, realm))
-        });
+        let entered = (self.graph_contexts.get().get(&context))
+            .filter(|_| self.script_allowed())
+            .map(|it| it.dom_context())
+            .and_then(|it| it.make_current(JsHeap::from_global(self.global())));
         match entered {
-            Some((previous, realm)) => {
-                scope.previous = previous;
-                scope.entered = realm;
+            Some(entered) => {
+                scope.previous = entered.previous.map_or(JSValue::ZERO, JsLocal::to_js);
+                scope.entered = entered.realm.to_js().encoded() as *const JSGlobalObject;
             }
             None => {
                 scope.context = self.dead_context.id();
                 self.entered_context.set(Some(scope.context));
-                if self.graph_contexts.get().count() != 0 && self.script_allowed() {
-                    scope.previous = Bun__ModuleGraph__enterRootContext(self.global());
-                }
+                scope.previous = self.leave_module_graphs();
             }
         }
         scope
+    }
+
+    /// The async context to restore. Empty: nothing to do.
+    #[inline]
+    fn leave_module_graphs(&self) -> JSValue {
+        if !self.has_module_graphs() || !self.script_allowed() {
+            return JSValue::ZERO;
+        }
+        cpp_DomContext::enter_module_graph(JsHeap::from_global(self.global()), None)
+            .map_or(JSValue::ZERO, JsLocal::to_js)
     }
 
     /// With no script on the stack: while the guard lives nothing is entered, as at the top of the event loop.
@@ -1225,19 +1206,19 @@ impl VirtualMachine {
             // SAFETY: registered ⇒ not freed.
             result = result.and(unsafe { self.stop_graph_context(context, reason) });
             // SAFETY: as above.
-            unsafe { context.as_ref() }.stop_dom_objects();
+            let dom_context = unsafe { context.as_ref() }.dom_context();
+            dom_context.stop_active_objects();
             i += 1;
         }
         result
     }
 
-    /// `WebCore::ScriptExecutionContext` for a `Bun.ModuleGraph`: the
-    /// context that owns what the graph's script opens.
-    pub fn create_graph_context(
+    /// The context that owns what the script of a `Bun.ModuleGraph` opens.
+    pub(crate) fn create_graph_context(
         &self,
-        dom_context: *mut c_void,
+        dom_context: crate::WeakDomContext,
         id: crate::ContextId,
-    ) -> NonNull<crate::ScriptExecutionContext> {
+    ) -> GraphContext {
         let owned =
             bun_ptr::AliasableBox::new(crate::ScriptExecutionContext::for_graph(id, dom_context));
         let context = owned.as_non_null();
@@ -1245,7 +1226,7 @@ impl VirtualMachine {
             self.graph_contexts
                 .with_mut(|contexts| contexts.put(id, owned)),
         );
-        context
+        GraphContext(context)
     }
 
     /// Everything the graph's script opened goes (the graph was disposed, or
@@ -1255,7 +1236,7 @@ impl VirtualMachine {
     /// # Safety
     /// `context` came from [`create_graph_context`](Self::create_graph_context)
     /// on this VM and was not freed; JS thread.
-    pub unsafe fn stop_graph_context(
+    unsafe fn stop_graph_context(
         &self,
         context: NonNull<crate::ScriptExecutionContext>,
         reason: crate::StopReason,
@@ -1275,17 +1256,16 @@ impl VirtualMachine {
         result
     }
 
-    /// The `WebCore::ScriptExecutionContext` that owned `context` is gone
+    /// The [`DomContext`] that owned `context` is gone
     /// (possibly from a GC finalizer, where nothing may be closed): free it,
     /// after stopping what it still owns from the event loop.
     ///
     /// # Safety
     /// As [`stop_graph_context`](Self::stop_graph_context); the caller does
     /// not use `context` again.
-    pub unsafe fn release_graph_context(&self, context: NonNull<crate::ScriptExecutionContext>) {
+    unsafe fn release_graph_context(&self, context: NonNull<crate::ScriptExecutionContext>) {
         // SAFETY: fn contract.
         let released = unsafe { context.as_ref() };
-        released.dom_context_released();
         if released.owns_nothing() {
             // SAFETY: fn contract.
             unsafe { self.free_graph_context(released.id()) };
@@ -1306,7 +1286,7 @@ impl VirtualMachine {
 
     /// From here no script runs on this VM: JS entry is refused at the
     /// native→JS boundary (`Bun__JSValue__call`, `EventLoop::run_callback*`,
-    /// WebCore's `JSEventListener`) and JSC discards microtasks. Both the
+    /// `EventTarget`'s dispatch) and JSC discards microtasks. Both the
     /// ordinary teardown (after the stop phase) and a parent-terminated
     /// worker's exit (before it) go through here.
     fn forbid_script(&self) {
@@ -1403,15 +1383,9 @@ impl VirtualMachine {
             .swap(0, core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Safe `&WebWorker` accessor for the optional owning worker. The
-    /// `WebWorker` is a heap allocation owned by C++ that outlives this VM.
     #[inline]
     pub fn worker_ref(&self) -> Option<&crate::web_worker::WebWorker> {
-        // SAFETY: `worker` is a `*const c_void` pointing at a heap `WebWorker`
-        // owned by C++ that outlives this VM (BACKREF — see field decl).
-        self.worker
-            .get()
-            .map(|w| unsafe { &*w.cast::<crate::web_worker::WebWorker>() })
+        self.worker.get().map(|it| &**it)
     }
 
     /// For `print_with_source_map`.
@@ -2206,7 +2180,7 @@ impl VirtualMachine {
             (hooks.disarm_all_timers_for_vm_teardown)();
         }
         self.gc_controller.disabled.set(true);
-        crate::web_worker::join_child_workers(self.child_workers.take());
+        crate::web_worker::join_child_workers(&self.child_workers.take());
         // Children have closed their own; now this VM's sqlite connections
         // checkpoint and close, before finalizers could.
         self.close_sqlite_databases_for_exit();
@@ -2342,6 +2316,30 @@ impl VirtualMachine {
     fn release_queued_work(&self) {
         self.event_loop.release_queued_tasks();
         self.transpiler_store.release_queued_jobs_for_teardown();
+    }
+}
+
+/// The context of a `Bun.ModuleGraph`, which the VM frees once this is dropped.
+pub(crate) struct GraphContext(NonNull<crate::ScriptExecutionContext>);
+
+impl GraphContext {
+    pub(crate) fn id(&self) -> crate::ContextId {
+        // SAFETY: it has not been released.
+        unsafe { self.0.as_ref() }.id()
+    }
+
+    pub(crate) fn stop(&self) {
+        // SAFETY: it has not been released, and `self` stays on the thread of the VM that made it.
+        let _ = unsafe {
+            VirtualMachine::get().stop_graph_context(self.0, crate::StopReason::Disposed)
+        };
+    }
+}
+
+impl Drop for GraphContext {
+    fn drop(&mut self) {
+        // SAFETY: as in `stop`, and this is the last use.
+        unsafe { VirtualMachine::get().release_graph_context(self.0) };
     }
 }
 
@@ -2541,12 +2539,6 @@ pub struct RuntimeHooks {
     pub abort_signal_timeout_clock: fn() -> bun_event_loop::EventLoopTimer::Clock,
     /// Reads the calling thread's `Timer::All`; see `timer_insert`.
     pub timers_left: fn() -> TimersLeft,
-    /// `RareData.defaultClientSslCtx()` — lazy default-trust-store client
-    /// `SSL_CTX*`, shared by every `tls: true` outbound connection that didn't
-    /// supply explicit options. The storage slot lives in `RareData`
-    /// (low-tier) but population reaches `RuntimeState.ssl_ctx_cache`
-    /// (`bun_runtime`, b2-cycle).
-    pub default_client_ssl_ctx: fn(vm: &VirtualMachine) -> *mut uws::SslCtx,
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
     /// digest-keyed weak `SSL_CTX*` cache. Returns a +1 ref or `None` on
     /// BoringSSL rejection (`err` populated). `SSLContextCache` lives in
@@ -2595,7 +2587,7 @@ pub struct RuntimeHooks {
     /// Parse a Worker's `execArgv` for the flags in [`WorkerExecArgvFlags`].
     /// `None` if parsing failed.
     pub parse_worker_exec_argv_flags:
-        fn(exec_argv: &[Option<&bun_core::WTFStringImplStruct>]) -> Option<WorkerExecArgvFlags>,
+        fn(exec_argv: &[bun_core::SharedString]) -> Option<WorkerExecArgvFlags>,
     /// OS-level cron calls and the memory pressure watcher, while the loop and `RareData` are alive.
     pub stop_watches_for_vm_teardown: fn(),
     /// Stops the in-process cron jobs. The reloaded script registers them again.
@@ -2658,13 +2650,6 @@ impl VirtualMachine {
         // SAFETY: the VM outlives everything created on its loop. `_pin` makes the VM `!Unpin`, so the
         // `&mut self` of its `drop` can be aliased.
         unsafe { bun_io::EventLoopCtx::of(this) }
-    }
-
-    /// `RareData.defaultClientSslCtx()` — the VM-wide default-trust-store
-    /// client `SSL_CTX*` (see [`RuntimeHooks::default_client_ssl_ctx`]).
-    pub fn default_client_ssl_ctx(&self) -> *mut uws::SslCtx {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-        (hooks.default_client_ssl_ctx)(self)
     }
 
     /// `RareData.sslCtxCache().getOrCreateOpts()` — a +1 `SSL_CTX` for `opts`
@@ -2730,12 +2715,11 @@ pub fn runtime_hooks() -> Option<&'static RuntimeHooks> {
 
 #[allow(improper_ctypes)] // VirtualMachine is opaque to C++; passed as `void*`
 unsafe extern "C" {
-    // safe: `worker_ptr` is C++'s own pointer handed back; remaining args are by-value scalars.
     safe fn Zig__GlobalObject__create(
         context_id: i32,
         mini_mode: bool,
         eval_mode: bool,
-        worker_ptr: *mut c_void,
+        worker_kind: u8,
     ) -> *mut JSGlobalObject;
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
     // ABI-identical to a non-null `*mut`); remaining args are by-value scalars.
@@ -2896,8 +2880,9 @@ impl VirtualMachine {
             aggressive_garbage_collection: Default::default(),
             module_loader: Default::default(),
             text_format_arena: Cell::new(None),
+            structured_clone_scratch: Default::default(),
             gc_controller: Default::default(),
-            worker: Cell::new(None),
+            worker: OnceCell::new(),
             child_workers: JsCell::default(),
             jobs: JsCell::default(),
             handle: crate::VmHandle::new(this.as_ptr()),
@@ -2957,8 +2942,9 @@ impl VirtualMachine {
                 crate::compiled_program::use_image(graph);
             }
         }
+        let worker_kind = opts.worker_kind.map_or(0, |it| it as u8);
         let global =
-            Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, opts.worker_ptr);
+            Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, worker_kind);
         // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
         bun_core::StackCheck::configure_thread();
         vm.global.0.set(global);
@@ -2966,7 +2952,7 @@ impl VirtualMachine {
         // SAFETY: freshly created; live until teardown or an isolation swap.
         let global_ref = unsafe { &*global };
         vm.root_context.bind(crate::ContextId::from_raw(
-            Zig__GlobalObject__contextIdentifier(global_ref),
+            DomContext::of_realm(JsHeap::from_global(global_ref)).identifier(),
         ));
         let jsc_vm = global_ref.vm().as_mut_ptr();
         vm.jsc_vm.0.set(jsc_vm);
@@ -2983,7 +2969,7 @@ impl VirtualMachine {
         // since on macOS the kqueue registration resolves the platform loop via
         // `loop_ctx → uws_loop()`. No-op off macOS / when `--no-orphans`
         // is not enabled. `init_with_module_graph` / `init_bake` route through
-        // here with their caller's `is_main_thread`; `init_worker` passes
+        // here with their caller's `is_main_thread`; `run_worker` passes
         // `false` so workers never arm the watchdog.
         if opts.is_main_thread {
             bun_io::ParentDeathWatchdog::install_on_event_loop(vm.loop_ctx());
@@ -3119,13 +3105,8 @@ impl VirtualMachine {
                 .and_then(crate::web_worker::WebWorker::exec_argv)
                 .is_some_and(|exec_argv| {
                     use bun_core::WTFStringImplExt as _;
-                    exec_argv.iter().any(|&arg| {
-                        // SAFETY: each entry borrows the C++ `WorkerOptions`
-                        // array, kept alive by the owning `WebCore::Worker`
-                        // for the worker's lifetime (see `WebWorker::argv`).
-                        !arg.is_null()
-                            && is_bootstrap_flag(unsafe { &*arg }.to_owned_slice_z().as_bytes())
-                    })
+                    (exec_argv.iter())
+                        .any(|arg| is_bootstrap_flag(arg.to_owned_slice_z().as_bytes()))
                 });
         if needs_pre_execution && crate::compiled_program::can_load_unused_library_modules() {
             // The C++ side catches and reports any JS exception thrown while
@@ -3177,7 +3158,11 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&JSInternalPromise> {
         match then {
             AfterPreloads::Main => self.load_main_after_preloads(),
-            AfterPreloads::TestFile => self.load_test_file(),
+            AfterPreloads::TestFile => {
+                bun_removable_features::removable_body_behind_value!(Test, {
+                    self.load_test_file()
+                })
+            }
             AfterPreloads::Nothing => {
                 let loaded = crate::JSPromise::resolved_promise(self.global(), JSValue::UNDEFINED);
                 self.set_pending_internal_promise(Some(loaded));
@@ -4059,7 +4044,7 @@ impl VirtualMachine {
             if !self.hot_reload_deferred.get() {
                 break;
             }
-            self.reload();
+            bun_removable_features::removable_body_behind_value!(HotReload, { self.reload() });
             // This reload wasn't started by a task, so run its microtasks here before the loop sleeps.
             self.tick();
         }
@@ -4275,12 +4260,28 @@ impl VirtualMachine {
         Ok(vm)
     }
 
-    /// Note: takes `&WebWorker` (not `&mut`) — the worker thread may only
-    /// hold a shared reference to its `WebWorker` (the parent / main thread
-    /// concurrently observes it; see `web_worker.rs` worker-thread `&self`
-    /// note). All accesses on `worker` here are read-only.
-    pub(crate) fn init_worker(
-        worker: &crate::web_worker::WebWorker,
+    /// Makes the VM of this thread, lends it to `run` with its API lock held, and ends it.
+    /// Returns its exit code.
+    pub(crate) fn run_worker(
+        worker: &std::sync::Arc<crate::web_worker::WebWorker>,
+        mut env_loader: bun_dotenv::Loader,
+        mut opts: Options,
+        run: impl FnOnce(&VirtualMachine),
+    ) -> crate::CrateResult<u8> {
+        opts.env_loader = Some(NonNull::from(&mut env_loader));
+        let log = bun_ast::Log::default();
+        // SAFETY: `exit_and_free` frees the VM and every value that borrows `vm.log` before `log` is dropped.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&log) };
+        let vm = Self::init_worker(worker, log, opts)?;
+        // The lock is destroyed with the `JSC::VM`.
+        let _lock = core::mem::ManuallyDrop::new(vm.jsc_vm().get_api_lock());
+        run(vm);
+        // SAFETY: this thread's VM. Other threads only ever held its handle.
+        Ok(unsafe { Self::exit_and_free(Self::get_mut_ptr()) })
+    }
+
+    fn init_worker(
+        worker: &std::sync::Arc<crate::web_worker::WebWorker>,
         log: &'static bun_ast::Log,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
@@ -4292,20 +4293,16 @@ impl VirtualMachine {
             smol: opts.smol,
             eval_mode: opts.eval,
             is_main_thread: false,
-            // The global is created with the worker's messaging proxy, context id
-            // and `mini` so the C++ ZigGlobalObject is born with its options wired.
-            worker_ptr: worker.messaging_proxy(),
+            worker_kind: Some(worker.options.kind),
             context_id: Some(worker.execution_context_id() as i32),
-            mini_mode: worker.mini(),
+            mini_mode: worker.options.mini,
             ..Default::default()
         };
         // Route through
         // [`init`] (which already wires console / event-loop / global / jsc_vm
         // / RuntimeHooks) and then patch the worker-specific fields.
         let vm = Self::init(log, init_opts)?;
-        vm.worker.set(Some(
-            std::ptr::from_ref::<crate::web_worker::WebWorker>(worker).cast(),
-        ));
+        let _ = vm.worker.set(std::sync::Arc::clone(worker));
         if worker.arm_test_gate() {
             vm.handle.arm_test_gate();
         }
@@ -7164,7 +7161,8 @@ impl Drop for ContextScope<'_> {
         self.vm.entered_context.set(self.previous_entered);
         if !self.previous.is_empty() {
             // SAFETY: the realm entered above; it is reachable from this frame until here.
-            Bun__ModuleGraph__leaveContext(unsafe { &*self.entered }, self.previous);
+            let realm = JsHeap::from_global(unsafe { &*self.entered });
+            cpp_DomContext::leave_module_graph(realm, JsLocal::new(realm, self.previous));
         }
     }
 }

@@ -67,7 +67,7 @@ members = [
   "src/event_loop",
   "src/executable",
   "src/exe_format",
-  "src/sort_by_number",
+  "src/sort",
   "src/trim",
   "src/trim/removable_features",
   "src/highway",
@@ -112,7 +112,7 @@ members = [
   "src/ptr",
   "src/boringssl",
   "src/bun_alloc",
-  "src/mimalloc_sys",
+  "src/malloc",
   "src/semver_jsc",
   "src/standalone_graph",
   "src/uws",
@@ -188,6 +188,10 @@ panic = "abort"
 # `dsymutil` already expects.
 split-debuginfo = "unpacked"
 
+# Everything allocates. Its assertions stay on.
+[profile.dev.package.bun_malloc]
+opt-level = 2
+
 # Release with debuginfo retained for `perf record` / flamegraphs. Same opt
 # level as release; binary is large but profilable.
 [profile.release-profiling]
@@ -230,7 +234,7 @@ warnings = { level = "deny", priority = -1 }
 # (`--cfg=...` + `--check-cfg=cfg(...)`) by scripts/build/rust.ts; register
 # them here so a plain `cargo build` / `cargo check` (without those flags)
 # doesn't warn.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bun_asan)', 'cfg(bun_debug)', 'cfg(bun_fuzzilli)', 'cfg(bun_hardened)', 'cfg(bun_locked_environment)', 'cfg(bun_refuses_execute_only_start)', 'cfg(bun_starts_without_mdwe)', 'cfg(bun_system_icu)', 'cfg(socket_fault_injection)', 'cfg(bun_disallow_code_generation_from_strings)', 'cfg(bun_sema_mimalloc)', 'cfg(mordant)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bun_asan)', 'cfg(bun_debug)', 'cfg(bun_fuzzilli)', 'cfg(bun_hardened)', 'cfg(bun_locked_environment)', 'cfg(bun_hardened_malloc)', 'cfg(bun_refuses_execute_only_start)', 'cfg(bun_starts_without_mdwe)', 'cfg(bun_system_icu)', 'cfg(socket_fault_injection)', 'cfg(bun_disallow_code_generation_from_strings)', 'cfg(bun_sema_mimalloc)', 'cfg(mordant)'] }
 # link.exe unconditionally prints "Creating library X.dll.lib and object
 # X.dll.exp" to stdout when linking each proc-macro DLL on Windows hosts;
 # there is no linker flag to suppress it. The lint already exempts itself
@@ -383,6 +387,8 @@ libc = "0.2"
 rustix = { version = "0.38", default-features = false, features = ["std", "fs", "event", "process", "net"] }
 bitflags = "2"
 thiserror = "2"
+# `rustc-hash`, except that hashing bytes is a call.
+rustc-hash = { package = "bun_hash", path = "src/hash" }
 smallvec = "1"
 itoa = "1"
 encoding_rs = "0.8.35"
@@ -451,7 +457,7 @@ bun_dns_client = { path = "src/dns/client" }
 bun_dotenv = { path = "src/dotenv" }
 bun_event_loop = { path = "src/event_loop" }
 bun_exe_format = { path = "src/exe_format" }
-bun_sort_by_number = { path = "src/sort_by_number" }
+bun_sort = { path = "src/sort" }
 bun_trim = { path = "src/trim" }
 bun_removable_features = { path = "src/trim/removable_features" }
 bun_highway = { path = "src/highway" }
@@ -491,7 +497,7 @@ bun_jsc_macros = { path = "src/jsc_macros" }
 bun_ptr = { path = "src/ptr" }
 bun_boringssl = { path = "src/boringssl" }
 bun_alloc = { path = "src/bun_alloc" }
-bun_mimalloc_sys = { path = "src/mimalloc_sys" }
+bun_malloc = { path = "src/malloc" }
 bun_semver_jsc = { path = "src/semver_jsc" }
 bun_standalone_graph = { path = "src/standalone_graph" }
 bun_uws = { path = "src/uws" }

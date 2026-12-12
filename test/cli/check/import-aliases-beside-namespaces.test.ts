@@ -211,6 +211,23 @@ const forms: [name: string, lines: string[], errors: string][] = [
     ],
     "2,1:2303 4,5:2741",
   ],
+  // The exports of a module or a namespace are searched without the aliases of enum members.
+  ["of an enum member, exported by a module", ["export enum E { A }", "export import a = E.A;", "a;"], "3,1:2304"],
+  [
+    "of an enum member, exported by a namespace",
+    ["namespace N { enum E { A } export import a = E.A; const x = { a }; }", "export {};"],
+    "1,63:18004",
+  ],
+  [
+    "of an enum member, exported beside an outer name",
+    ["const a = 'x';", "namespace N { enum E { A } export import a = E.A; const x: number = a; }", "export {};"],
+    "2,57:2322",
+  ],
+  [
+    "of an enum member, not exported",
+    ["namespace N { enum E { A } import a = E.A; const x: number = a; }", "export {};"],
+    "",
+  ],
 ];
 
 const tsconfig = JSON.stringify({

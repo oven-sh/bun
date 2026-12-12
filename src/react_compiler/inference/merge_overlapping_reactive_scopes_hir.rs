@@ -15,6 +15,7 @@
 //!
 //! Ported from TypeScript `src/HIR/MergeOverlappingReactiveScopesHIR.ts`.
 
+use bun_sort::SortByNumber;
 use std::cmp;
 
 use crate::collections::{IdBitSet, IdMap, sort_slice_by};
@@ -132,13 +133,13 @@ fn collect_scope_info(func: &HirFunction, env: &Environment) -> ScopeInfo {
         .into_iter()
         .map(|(id, scopes)| ScopeStartEntry { id, scopes })
         .collect();
-    scope_starts.sort_unstable_by(|a, b| b.id.cmp(&a.id));
+    scope_starts.sort_by_number(|it| core::cmp::Reverse(it.id.0));
 
     let mut scope_ends: Vec<ScopeEndEntry> = scope_ends_map
         .into_iter()
         .map(|(id, scopes)| ScopeEndEntry { id, scopes })
         .collect();
-    scope_ends.sort_unstable_by(|a, b| b.id.cmp(&a.id));
+    scope_ends.sort_by_number(|it| core::cmp::Reverse(it.id.0));
 
     ScopeInfo {
         scope_starts,

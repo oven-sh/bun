@@ -28,7 +28,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_value::Protected;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    JSGlobalObject, JSObject, JSValue, JsError, JsResult, SerializedFlags, StringJsc as _, Task,
+    JSGlobalObject, JSObject, JSValue, JsError, JsResult, SerializeFor, StringJsc as _, Task,
 };
 #[cfg(not(windows))]
 use bun_sys::CloseOnDrop;
@@ -124,7 +124,7 @@ pub(crate) enum SerializeAndSendResult {
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
 pub enum Mode {
-    /// Uses SerializedScriptValue to send data. Only valid for bun <--> bun communication.
+    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
     /// The first packet sent here is a version packet so that the version of the other end is known.
     Advanced,
     /// Uses JSON messages, one message per line.
@@ -222,13 +222,16 @@ impl From<JsError> for IPCSerializationError {
 }
 
 mod advanced {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+
     use super::*;
+    use crate::removed_feature::throw_for_removed_feature;
 
     const HEADER_LENGTH: usize = size_of::<IPCMessageType>() + size_of::<u32>();
     // HEADER_LENGTH is a 5-byte compile-time constant; narrowing to u32 is provably safe.
     const HEADER_LENGTH_U32: u32 = HEADER_LENGTH as u32;
 
-    /// Returns the longest body the deserializer's `WTF::Vector<uint8_t>` can store without crashing.
+    /// The longest body that is buffered.
     fn max_message_len() -> usize {
         BunString::max_length()
     }
@@ -266,6 +269,16 @@ mod advanced {
         let v = VERSION.to_ne_bytes();
         [IPCMessageType::Version as u8, v[0], v[1], v[2], v[3]]
     };
+
+    fn throw_if_removed(global: &JSGlobalObject) -> JsResult<()> {
+        if is_removed(Feature::ExternalSerializedValues) {
+            return Err(throw_for_removed_feature(
+                global,
+                Feature::ExternalSerializedValues,
+            ));
+        }
+        Ok(())
+    }
 
     pub(super) fn decode_ipc_message(
         data: &[u8],
@@ -321,7 +334,10 @@ mod advanced {
                 }
 
                 let message = &data[HEADER_LENGTH..][..message_len as usize];
-                let deserialized = JSValue::deserialize(message, global)?;
+                throw_if_removed(global)?;
+                let deserialized = removable_body_behind_value!(ExternalSerializedValues, {
+                    JSValue::deserialize(message, global, SerializeFor::AnotherProcess)
+                })?;
 
                 Ok(DecodeIPCMessageResult {
                     bytes_consumed: HEADER_LENGTH_U32 + message_len,
@@ -355,6 +371,7 @@ mod advanced {
         value: JSValue,
         is_internal: IsInternal,
     ) -> Result<usize, IPCSerializationError> {
+        throw_if_removed(global)?;
         // Internal (control) messages never carry user Buffers, and the
         // hardcoded ack/nack packets depend on their bare wire shape.
         let (value, message_type) = match is_internal {
@@ -369,17 +386,11 @@ mod advanced {
             }
         };
 
-        let serialized = value.serialize(
-            global,
-            SerializedFlags {
-                // IPC sends across process.
-                for_cross_process_transfer: true,
-                for_storage: false,
-            },
-        )?;
-        // `serialized` Drops at scope exit (defer serialized.deinit()).
+        let serialized = removable_body_behind_value!(ExternalSerializedValues, {
+            value.serialize(global, SerializeFor::AnotherProcess)
+        })?;
 
-        let size: u32 = u32::try_from(serialized.data().len()).expect("int cast");
+        let size: u32 = u32::try_from(serialized.len()).expect("int cast");
 
         let payload_length: usize = size_of::<IPCMessageType>() + size_of::<u32>() + size as usize;
 
@@ -391,7 +402,7 @@ mod advanced {
 
         writer.write_type_as_bytes_assume_capacity(message_type);
         writer.write_type_as_bytes_assume_capacity(size);
-        writer.write_assume_capacity(serialized.data());
+        writer.write_assume_capacity(&serialized);
 
         Ok(payload_length)
     }

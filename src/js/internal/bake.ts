@@ -38,7 +38,7 @@ Serves the app in the working directory, with hot reloading:
                         export default defineConfig({ plugins: [...] }), with
                         defineConfig from "bun:bake". "bun bake" starts again when it changes.
   app/server.ts         Optional. Its default export holds options of Bun.serve(), as
-                        for \`export default\` in \`bun app.ts\` (a Hono app works). "fetch"
+                        for "export default" in "bun app.ts" (a Hono app works). "fetch"
                         gets the requests that no page and no route matched.
 
 Changes to app/server.ts and the files it imports apply without a restart.
@@ -50,6 +50,7 @@ Options:
   --console # print console logs from browser
   --no-console # don't print console logs from browser
   --check # type check the project first, and again after each change. With errors, do not serve it
+  --runExternalCode # with --check: run the programs from node_modules that contentMappers in tsconfig.json lists
   --no-clear-screen # do not clear the terminal on a reload
 `;
 

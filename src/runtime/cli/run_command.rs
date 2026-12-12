@@ -1465,7 +1465,9 @@ impl Run<'_> {
         let has_type_errors = match unchecked {
             None => false,
             Some(Unchecked::Main(loader)) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 let main = (vm.main()).expect("a file entry point has a path");
                 let has_type_errors = !RunCommand::check_main(ctx, main, loader, vm.argv, watching);
                 if has_type_errors {
@@ -1475,7 +1477,9 @@ impl Run<'_> {
                 has_type_errors
             }
             Some(Unchecked::Project) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
@@ -2183,7 +2187,10 @@ impl RunCommand {
                                     // so for these script names, print the
                                     // entire exe name.
                                     Output::err_generic(
-                                        "\"<b>{}<r>\" exited with code {}",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
                                         (bstr::BStr::new(executable), code),
                                     );
                                     bun_core::note!(
@@ -2195,7 +2202,10 @@ impl RunCommand {
                                 // by SIGINT, which is caused by CTRL + C
                                 else if code > 0 && code != 130 {
                                     Output::err_generic(
-                                        "\"<b>{}<r>\" exited with code {}",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
                                         (bstr::BStr::new(Self::basename_or_bun(executable)), code),
                                     );
                                 } else {
@@ -2600,8 +2610,16 @@ impl RunCommand {
                     None => false,
                 };
             let (check, no_clear_screen) = (take_flag(b"--check"), take_flag(b"--no-clear-screen"));
+            let runs_external_code = take_flag(b"--runExternalCode");
             if check {
                 ctx.runtime_options.check = true;
+            }
+            if runs_external_code {
+                ctx.runs_external_code = crate::cli::check_command::is_allowed_to_run_code(
+                    bun_core::argv().as_slice().get(1..).unwrap_or_default(),
+                    0,
+                );
+                crate::cli::check_command::set_command_runs_external_code(ctx.runs_external_code);
             }
             if no_clear_screen {
                 ctx.debug.no_clear_screen = true;
@@ -2916,7 +2934,7 @@ impl RunCommand {
 
         Output::err(
             err,
-            "Failed to run script \"<b>{}<r>\"",
+            bun_core::pretty_str!(stderr, "Failed to run script \"<b>{}<r>\""),
             (bstr::BStr::new(basename),),
         );
         Global::exit(1);
@@ -3535,7 +3553,7 @@ impl BunXFastPath {
             let _ = ctx.log.print(Output::error_writer());
             Output::err(
                 err,
-                "Failed to run bin \"<b>{}<r>\"",
+                bun_core::pretty_str!(stderr, "Failed to run bin \"<b>{}<r>\""),
                 (bun_core::fmt::utf16(paths::basename(wpath)),),
             );
             Global::exit(1);

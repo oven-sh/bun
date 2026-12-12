@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "dc3a5b4749b39ac2fce71e122719c504b017550e";
+export const WEBKIT_VERSION = "07a0dd2718737dfa13c8d05d404a0d6228ef0b88";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -76,6 +76,7 @@ function prebuiltSuffix(cfg: Config): string {
   if (cfg.hardened) s += "-hardened";
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
+  if (cfg.hardenedMalloc) s += "-hardened-malloc";
   return s;
 }
 
@@ -1107,12 +1108,10 @@ function frameworkHeaders(wk: WebKitBuild, lists: WebKitLists): Record<string, s
       entries[relative(wk.B, join(dir, basename(h)))] = `#include "${h.replaceAll("\\", "/")}"\n`;
     }
   };
-  forward(
-    join(wk.bmallocHeaders, "bmalloc"),
-    [...lists.bmalloc.paths("bmalloc_PUBLIC_HEADERS"), ...lists.bmalloc.paths("bmalloc_PRIVATE_HEADERS")].map(h =>
-      bunMimalloc(wk, h),
-    ),
-  );
+  forward(join(wk.bmallocHeaders, "bmalloc"), [
+    ...lists.bmalloc.paths("bmalloc_PUBLIC_HEADERS"),
+    ...lists.bmalloc.paths("bmalloc_PRIVATE_HEADERS"),
+  ]);
   forward(join(wk.jscHeaders, "JavaScriptCore"), lists.jsc.paths("JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS"));
   forward(join(wk.jscPrivateHeaders, "JavaScriptCore"), lists.jsc.paths("JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS"));
   return entries;
@@ -1127,12 +1126,6 @@ function staleFrameworkHeaders(wk: WebKitBuild, entries: Record<string, string>)
 
 // ─── bmalloc ───
 
-/** bmalloc's lists name WebKit's vendored copy of mimalloc; JSC is linked with bun's (USE_EXTERNAL_MIMALLOC), so that one's headers stand in. */
-function bunMimalloc(wk: WebKitBuild, path: string): string {
-  const vendored = join(wk.BM, "mimalloc", "mimalloc");
-  return path.startsWith(vendored) ? join(depSourceDir(wk.cfg, "mimalloc"), relative(vendored, path)) : path;
-}
-
 function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists): SourceGroup {
   const { cfg, B } = wk;
   return {
@@ -1143,7 +1136,7 @@ function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists):
       ...lists.paths("bmalloc_SOURCES").map(path => (path.endsWith(".c") ? { path, lang: "cxx" as const } : path)),
       ...lists.paths("bmalloc_C_SOURCES"),
     ],
-    includes: [B, ...lists.paths("bmalloc_PRIVATE_INCLUDE_DIRECTORIES").map(dir => bunMimalloc(wk, dir))],
+    includes: [B, ...lists.paths("bmalloc_PRIVATE_INCLUDE_DIRECTORIES")],
     cflags: [
       ...flags.common,
       ...flags.commonDefines,
@@ -2030,14 +2023,18 @@ function forwardingSource(wk: WebKitBuild, program: string, source: string): Mad
 }
 
 /**
- * Where mimalloc overrides `operator new` it reports out of memory through a
- * function bun's runtime defines (deps/mimalloc.ts, MI_NEW_OOM). These programs
- * link the same mimalloc without that runtime.
+ * `operator new` reports out of memory through a function bun's runtime defines
+ * (src/global_allocator). These programs link the same allocator without that runtime.
+ * Where WebKit sorts what it allocates into domains, it refers to the parts of bun that
+ * do so as well (bmalloc/MimallocDomains.cpp): of bun's C++ there is none here.
  */
 function outOfMemoryHook(cfg: Config, program: string): MadeUpSource {
+  const sortsBindings = cfg.hardenedMalloc
+    ? `extern "C" const unsigned char Bun__bindingsSortIntoDomains;\nconst unsigned char Bun__bindingsSortIntoDomains = 1;\n`
+    : "";
   return [
     join(depBuildDir(cfg, "WebKit"), "programs", program, "OutOfMemory.cpp"),
-    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n`,
+    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n${sortsBindings}`,
   ];
 }
 
@@ -2087,7 +2084,7 @@ extern "C" const void* bun_icu_maybe_decompress(const void* item, int32_t* lengt
     ...program,
     sources: [...program.sources, source],
     files: { ...program.files, [source]: text },
-    rustCrates: ["bun_icu_data", "bun_global_allocator"],
+    rustCrates: ["bun_icu_data"],
   };
 }
 
@@ -2187,8 +2184,6 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
 export const webkit: Dependency = {
   name: "WebKit",
   versionMacro: "WEBKIT",
-  // Local mode compiles against the mimalloc bun links (USE_EXTERNAL_MIMALLOC).
-  fetchDeps: ["mimalloc"],
 
   source: cfg => {
     if (cfg.webkit === "prebuilt") {
@@ -2215,7 +2210,7 @@ export const webkit: Dependency = {
 
     // Never fetched: config.ts gives local mode a `localDeps` entry, which
     // redirects this to the checkout like any `--local-deps` dep.
-    return { kind: "github-archive", repo: "oven-sh/WebKit", commit: cfg.webkitVersion };
+    return { kind: "github-archive", repo: "oven-sh/WebKit", commit: cfg.webkitVersion, sha256: "" };
   },
 
   build: cfg => (cfg.webkit === "prebuilt" ? { kind: "none" } : webkitBuildSpec(cfg)),

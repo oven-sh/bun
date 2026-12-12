@@ -64,24 +64,13 @@ const methodTakingObjects = (path: b.BuiltinPath, taken: readonly number[]) => {
 };
 // What the code of the function answers.
 const resultsOfBindingsChangingNothing: Readonly<Record<b.BuiltinPath, b.TableType>> = {
-  "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": b.string,
-  // JSEventTargetNode.cpp: a new list of the functions that the program has registered.
-  "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners": b.instance("Array"),
   "native:NewCppFunction:NodeTLS.cpp:loadExtraCACertificates": b.undefined,
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": b.instance("Array").holding({ element: b.string }).fresh,
-  "native:NewCppFunction:decodeURIComponentSIMD.cpp:jsFunctionDecodeURIComponentSIMD": b.union(b.string, b.undefined),
   "native:NewCppFunction:stringWidth.cpp:jsFunctionBunStringWidth": b.f64,
-};
-// What the host answers for the binding itself, where that is no function: native-bindings.builtins.ts has the parts.
-const answersOfBindingsChangingNothing: Readonly<Record<b.BuiltinPath, b.TableType>> = {
-  "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": b.layoutOf("NodeURLBinding").fresh,
 };
 const bindingTakingObjects = (path: b.BuiltinPath, taken: readonly number[]) => {
   const returns = resultsOfBindingsChangingNothing[path];
-  const call = [takingObjects(taken, returns), otherwiseAnswering(returns)];
-  const getter = answersOfBindingsChangingNothing[path];
-  if (getter === undefined) return b.static(path, call);
-  return b.static(path, { getter, capability: "heap", throws: true, implementation: b.generic, call });
+  return b.static(path, [takingObjects(taken, returns), otherwiseAnswering(returns)]);
 };
 
 const accessorColumns = { capability: "js", throws: true, implementation: b.hostCall } as const;
@@ -274,10 +263,7 @@ export default b.declarations(
     filledWithBytes,
   ),
   // markAsUncloneable and markAsUntransferable put a mark on the object under a private name.
-  binding("native:Cpp:Worker.cpp:createNodeWorkerThreadsBinding", [
-    ...retainedByNativeCode,
-    b.definesName(b.anyKey, b.bool),
-  ]),
+  binding("native:Bindgen:Worker.bind.ts:binding", [...retainedByNativeCode, b.definesName(b.anyKey, b.bool)]),
   // An error that is reported gets its stack, and with it the position before the source map: a string or what Error.prepareStackTrace of the program has answered, and two numbers.
   // No test holds those kinds, so the row says only that native code makes no object for them.
   binding(

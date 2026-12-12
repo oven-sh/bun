@@ -13,6 +13,13 @@
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Threading.h>
+#if OS(WINDOWS)
+#include <wtf/threads/BinarySemaphore.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 extern "C" int32_t bun_stdio_tty[3];
 extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
@@ -225,6 +232,37 @@ static void behindBacklog(int fd, const ScopedLambda<void()>& function)
 extern "C" void Bun__SharedStandardOutput__runBehindBacklog(bool isStderr, void* function, void (*call)(void*))
 {
     behindBacklog(isStderr ? 2 : 1, [&] { call(function); });
+}
+
+// Gives a full stderr one second at most. The process exits next.
+extern "C" void Bun__SharedStandardOutput__writeLastWords(const char* bytes, size_t length)
+{
+    std::span text { bytes, length };
+#if OS(WINDOWS)
+    auto* isWritten = new BinarySemaphore;
+    auto write = [=] {
+        writeToStandardDescriptor(2, text);
+        isWritten->signal();
+    };
+    if (WTF::Thread::tryCreate("Standard output"_s, WTF::move(write)))
+        isWritten->waitFor(1_s);
+#else
+    struct stat status;
+    if (fstat(2, &status))
+        return;
+    if (!S_ISFIFO(status.st_mode) && !S_ISSOCK(status.st_mode)) {
+        // A terminal has no other way to write without waiting.
+        int flags = fcntl(2, F_GETFL);
+        fcntl(2, F_SETFL, flags | O_NONBLOCK);
+        std::ignore = ::write(2, bytes, length);
+        fcntl(2, F_SETFL, flags);
+        return;
+    }
+    auto kind = S_ISSOCK(status.st_mode) ? StandardOutputKind::Socket : StandardOutputKind::Pipe;
+    auto deadline = MonotonicTime::now() + 1_s;
+    for (size_t written = 0; writeWhatFits(2, kind, text, written) == EAGAIN && MonotonicTime::now() < deadline;)
+        WTF::sleep(1_ms);
+#endif
 }
 
 void writeAllToSharedStandardError(std::span<const char> bytes)

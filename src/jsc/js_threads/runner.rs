@@ -7,7 +7,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,8 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__tryIgnoreTimeout(vm: &VM) -> bool;
     safe fn Bun__JSThreads__sleepUntilTerminated(vm: &VM);
     safe fn Bun__JSThreads__trySleepInExit(vm: &VM, seconds: f64) -> bool;
+    fn Bun__SharedStandardOutput__writeLastWords(bytes: *const u8, length: usize);
+    fn Bun__JSThreads__setAlarm(vm: &VM, seconds: f64, ring: Option<Alarm>, group: *const c_void);
     safe fn Bun__JSThreads__defersTermination(vm: &VM) -> bool;
     safe fn Bun__JSThreads__hasAsyncHolds(root: &VM) -> bool;
     safe fn Bun__JSThreads__askRootToUnwind(vm: &VM);
@@ -63,6 +65,8 @@ unsafe extern "C" {
     ) -> CppTask;
 }
 
+type Alarm = unsafe extern "C" fn(*const c_void);
+
 /// What a root and its threads have in common. Made when the root starts its first thread.
 pub struct Group {
     root: Root,
@@ -79,7 +83,9 @@ pub struct Group {
     /// Counts the starts and ends of that thread's writes of a fatal error.
     fatal_writes: AtomicU64,
     offer: Guarded<Offer>,
-    abandoned_offers: AtomicU64,
+    code_if_overdue: AtomicU8,
+    /// The exit code for the main thread's fatal error, or zero.
+    failure_of_root: AtomicU8,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -146,7 +152,8 @@ impl Group {
             exiting: AtomicU64::new(NO_THREAD),
             fatal_writes: AtomicU64::new(0),
             offer: Guarded::new(Offer::None),
-            abandoned_offers: AtomicU64::new(0),
+            code_if_overdue: AtomicU8::new(0),
+            failure_of_root: AtomicU8::new(root.code_of_fatal_error.get()),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
@@ -222,7 +229,7 @@ impl VirtualMachine {
                 return;
             }
         }
-        self.exit_handler.exit_code.set(code);
+        self.store_exit_code(code);
     }
 
     /// The threads that run on during an [`Offer`] can report a failure, but not change one.
@@ -234,9 +241,56 @@ impl VirtualMachine {
         })
     }
 
+    /// Around a handler that may swallow the error. If the main thread prints it, it is fatal.
+    pub(crate) fn report_unhandled_error(&self, global: &JSGlobalObject, error: JSValue) {
+        let is_fatal = !self.is_js_thread() && !self.is_watcher_enabled();
+        let _fatal = is_fatal.then(|| self.is_printing_fatal_error.raise_for_scope());
+        (self.on_unhandled_rejection.get())(self, global, error);
+    }
+
+    /// If it is the main thread's fatal error, a Thread's exit no longer ends with 0.
+    pub fn will_format_error(&self, exit_code: u8) {
+        if !self.is_printing_fatal_error.get() || self.is_js_thread() || !self.is_main_thread.get()
+        {
+            return;
+        }
+        let exit_code = exit_code.max(self.code_of_fatal_error.get());
+        self.code_of_fatal_error.set(exit_code);
+        if let Some(group) = self.js_thread_group() {
+            group.failure_of_root.store(exit_code, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            let exiting = group.exiting.load(Ordering::SeqCst);
+            if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
+                self.keep_failure_of_root();
+            }
+        }
+    }
+
+    /// A Thread cannot turn the main thread's fatal error into success.
+    pub(crate) fn store_exit_code(&self, code: u8) {
+        match self.js_thread_group() {
+            Some(group) if code == 0 && self.is_js_thread() => {
+                (self.exit_handler.exit_code).set(group.failure_of_root.load(Ordering::SeqCst));
+                fence(Ordering::SeqCst);
+                self.keep_failure_of_root();
+            }
+            _ => self.exit_handler.exit_code.set(code),
+        }
+    }
+
+    fn keep_failure_of_root(&self) {
+        if let Some(group) = self.js_thread_group()
+            && let code @ 1.. = group.failure_of_root.load(Ordering::SeqCst)
+            && self.exit_handler.exit_code.get() == 0
+        {
+            self.exit_handler.exit_code.set(code);
+        }
+    }
+
     /// The caller exits next.
-    pub fn print_fatal_error(&self, error: JSValue) {
+    pub fn print_fatal_error(&self, error: JSValue, exit_code: u8) {
         let _fatal = self.is_printing_fatal_error.raise_for_scope();
+        self.will_format_error(exit_code);
         self.run_error_handler(error, None);
     }
 
@@ -299,7 +353,9 @@ impl VirtualMachine {
     fn offer_exit_to_root(&self, group: &Group) -> bool {
         const TIME_TO_FINISH_TASK: Duration = Duration::from_millis(50);
 
-        if Bun__JSThreads__defersTermination(self.jsc_vm()) || !try_plan_to_offer_exit(self) {
+        plan_to_offer_exit(self);
+        let is_planned = *group.offer.lock() == Offer::Planned;
+        if !is_planned || Bun__JSThreads__defersTermination(self.jsc_vm()) {
             return false;
         }
         self.flush_before_exit();
@@ -337,7 +393,7 @@ impl VirtualMachine {
         if !self.script_allowed() {
             return;
         }
-        self.exit_handler.exit_code.set(code);
+        self.store_exit_code(code);
         ExitHandler::dispatch_on_exit(self);
         if Process__hasExitListenersLeft(self.global()) {
             if self.offer_exit_to_root(group) {
@@ -374,49 +430,34 @@ const NO_THREAD: u64 = u64::MAX;
 const PATIENCE_WITH_ROOT: Duration = Duration::from_secs(1);
 
 /// Sets a deadline: a listener can wait for what the exiting or the main thread is in the middle of.
-// HOST_EXPORT(Bun__JSThreads__tryPlanToOfferExit, c)
-pub fn try_plan_to_offer_exit(vm: &VirtualMachine) -> bool {
-    const SECONDS: u64 = 10;
+// HOST_EXPORT(Bun__JSThreads__planToOfferExit, c)
+pub fn plan_to_offer_exit(vm: &VirtualMachine) {
+    const SECONDS: f64 = 10.0;
 
-    fn try_spawn(function: impl FnOnce() + Send + 'static) -> bool {
-        let thread = std::thread::Builder::new().name("JS Exit".into());
-        let run = || {
-            bun_core::output::Source::configure_thread_no_js();
-            function();
-        };
-        thread.stack_size(1024 * 1024).spawn(run).is_ok()
-    }
-
-    let group = vm.js_thread_group().expect("a thread has a group");
-    let mut offer = group.offer.lock();
-    let abandoned = group.abandoned_offers.load(Ordering::SeqCst);
-    let exit_code = u32::from(vm.exit_handler.exit_code.get().max(1));
-    let group = Arc::clone(group);
-    let watch = move || {
-        std::thread::sleep(Duration::from_secs(SECONDS));
-        if group.abandoned_offers.load(Ordering::SeqCst) != abandoned
+    unsafe extern "C" fn give_up(group: *const c_void) {
+        // SAFETY: see below.
+        let group = unsafe { &*group.cast::<Group>() };
+        if *group.offer.lock() == Offer::None
             || group.is_exit_requested.load(Ordering::Acquire)
             || group.is_root_exiting.load(Ordering::Acquire)
         {
             return;
         }
-        // stderr can be full.
-        let (printed, has_printed) = std::sync::mpsc::channel::<()>();
-        try_spawn(|| {
-            bun_core::pretty_errorln!(
-                "<red>error<r>: \"exit\" listeners did not finish in {} seconds",
-                SECONDS
-            );
-            bun_core::Output::flush();
-            drop(printed);
-        });
-        let _ = has_printed.recv_timeout(Duration::from_secs(1));
-        bun_core::Global::exit(exit_code);
-    };
-    if *offer == Offer::None && try_spawn(watch) {
-        *offer = Offer::Planned;
+        let text = b"error: \"exit\" listeners did not finish in 10 seconds\n";
+        // SAFETY: it is static.
+        unsafe { Bun__SharedStandardOutput__writeLastWords(text.as_ptr(), text.len()) };
+        bun_core::Global::exit(u32::from(group.code_if_overdue.load(Ordering::SeqCst)));
     }
-    *offer == Offer::Planned
+
+    let group = vm.js_thread_group().expect("a thread has a group");
+    if *group.offer.lock() != Offer::None {
+        return;
+    }
+    (group.code_if_overdue).store(vm.exit_handler.exit_code.get().max(1), Ordering::SeqCst);
+    let argument = Arc::as_ptr(group).cast();
+    // SAFETY: the root has the group until it has destroyed its `JSC::VM`, which joins the monitor.
+    unsafe { Bun__JSThreads__setAlarm(vm.jsc_vm(), SECONDS, Some(give_up), argument) };
+    *group.offer.lock() = Offer::Planned;
 }
 
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
@@ -467,6 +508,10 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
             group.exiting.store(this, Ordering::Relaxed);
             break;
         }
+    }
+    if vm.is_js_thread() && vm.script_allowed() {
+        fence(Ordering::SeqCst);
+        vm.keep_failure_of_root();
     }
     true
 }
@@ -533,9 +578,9 @@ pub fn did_not_exit(vm: &VirtualMachine) {
         && vm.script_allowed()
         && group.exiting.load(Ordering::Acquire) == Bun__JSThreads__currentID(vm.jsc_vm())
     {
-        if core::mem::replace(&mut *group.offer.lock(), Offer::None) != Offer::None {
-            group.abandoned_offers.fetch_add(1, Ordering::SeqCst);
-        }
+        // SAFETY: nothing is called.
+        unsafe { Bun__JSThreads__setAlarm(vm.jsc_vm(), f64::INFINITY, None, core::ptr::null()) };
+        *group.offer.lock() = Offer::None;
         (group.exiting).store(NO_THREAD, Ordering::Release);
     }
 }
@@ -1010,7 +1055,7 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     if group.root_outlives_errors {
         return vm.run_error_handler(error, None);
     }
-    vm.print_fatal_error(error);
+    vm.print_fatal_error(error, 1);
     if vm.script_allowed() {
         vm.set_exit_code_unless_another_thread_exits(1);
         vm.exit_from_js_thread(1);

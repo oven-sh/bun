@@ -426,9 +426,8 @@ static void dispatchExitInternal(Zig::GlobalObject* globalObject, Process* proce
         if (uint64_t exitingThread = JSC::threadsEnabled() && isSureToExit ? Bun__JSThreads__idIfItMayOfferExit(globalObject) : 0) {
             // The others clean up what this Thread may not use. See offer_exit_to_root().
             auto listeners = emitter.copyListeners(event);
-            auto isOfOtherThread = [&](auto& listener) { return listener->thread() != exitingThread; };
-            if (listeners.containsIf(isOfOtherThread) && Bun__JSThreads__tryPlanToOfferExit(bunVM(globalObject))) {
-                listeners.removeAllMatching(isOfOtherThread);
+            if (listeners.removeAllMatching([&](auto& listener) { return listener->thread() != exitingThread; })) {
+                Bun__JSThreads__planToOfferExit(bunVM(globalObject));
                 process->m_threadThatLeftExitListeners.store(exitingThread);
             }
             emitter.fireCopiedListeners(event, WTF::move(listeners), arguments);

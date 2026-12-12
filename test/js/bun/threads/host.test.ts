@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 
 type Options = {
@@ -594,6 +594,29 @@ describe.each([
     { env },
   );
 
+  for (const [order, source] of Object.entries({
+    "long before": `report(); new Thread(() => process.exit(0)).join();`,
+    before: `new Thread(() => (isReady.wait(), process.exit(0))); report(); isReady.open(); gate().wait();`,
+    during: `new Thread(() => process.on("exit", () => (isExiting.open(), isReady.wait())).exit(0));
+             isExiting.wait(); report(); isReady.open(); gate().wait();`,
+  })) {
+    check(
+      `an error of the main thread ${order} a thread's process.exit(0) fails the process`,
+      `${gate} const isReady = gate(), isExiting = gate(), report = () => reportError(new Error("bo" + "om")); ${source}`,
+      failed([""]),
+      { env },
+    );
+  }
+
+  prints(
+    "a rejection that a matcher takes does not fail a thread's process.exit(0)",
+    `new Thread(() => {}).join();
+     require("bun:test").expect(async () => { throw new Error("a"); }).toThrow();
+     new Thread(() => process.exit(0));`,
+    [""],
+    { env: { ...env } },
+  );
+
   const oneCarrier = { env: { ...env, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
   // The listener leaves the native thread to the other one for many turns.
   const exitsSlowly = `${cleansUp}
@@ -704,6 +727,27 @@ test.concurrent.each([
     });
   },
   60_000,
+);
+
+// The allocator of ASAN aborts at such a limit.
+test.concurrent.skipIf(!isLinux || isASAN)(
+  "a thread exits with just enough memory for the stack of another",
+  async () => {
+    const result = await run(
+      `${gate}
+    const { setrlimit } = require("bun:ffi").dlopen(${JSON.stringify(libcPathForDlopen())}, { setrlimit: { args: ["int", "ptr"], returns: "int" } }).symbols;
+    const { readFileSync, writeSync } = require("node:fs"), hasStarted = gate(), isLimited = gate(), RLIMIT_DATA = 2;
+    process.on("exit", code => writeSync(1, "exit " + code));
+    new Thread(() => (writeSync(1, ""), hasStarted.open(), isLimited.wait(), process.exit(5)));
+    hasStarted.wait();
+    const limit = (BigInt(readFileSync("/proc/self/status", "utf8").match(/VmData:\\s+(\\d+)/)[1]) + 1024n) * 1024n;
+    if (setrlimit(RLIMIT_DATA, new BigUint64Array([limit, limit]))) throw new Error("no limit");
+    isLimited.open();`,
+      { env: { BUN_DESTRUCT_VM_ON_EXIT: "0" } },
+    );
+    // A build with assertions logs each helper thread that it cannot start.
+    expect(result).toMatchObject({ stdout: ["exit 5"], exitCode: 5 });
+  },
 );
 
 describe("uncaught errors", () => {

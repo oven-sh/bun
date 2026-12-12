@@ -480,6 +480,11 @@ extern "C" void Bun__JSThreads__sleepUntilTerminated(VM* vm)
         Bun__JSThreads__trySleepInExit(vm, Seconds::infinity().value());
 }
 
+extern "C" void Bun__JSThreads__setAlarm(VM* vm, double seconds, void (*function)(const void*), const void* argument)
+{
+    vm->group()->scheduler().setAlarm(MonotonicTime::now() + Seconds(seconds), function, argument);
+}
+
 // As under the lock of the built-in modules, which an exit would keep.
 extern "C" bool Bun__JSThreads__defersTermination(VM* vm)
 {

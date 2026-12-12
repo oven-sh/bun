@@ -955,6 +955,7 @@ fn print_exception(
     // the buffered error writer; `defer writer.flush()` becomes a tail call —
     // no early returns below.
     let mut stderr = bun_core::Output::error_writer_buffered();
+    vm_ref.will_format_error(1);
     // Formatting runs getters, in which another Thread can get this native thread and its buffer.
     let mut collected = Vec::new();
     let writer: &mut dyn bun_io::Write = if vm_ref.is_js_thread() {

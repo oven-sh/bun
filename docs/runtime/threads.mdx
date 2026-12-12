@@ -89,15 +89,27 @@ for (const thread of threads) await thread.asyncJoin();
 
 ### Exiting
 
-A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. The thread first runs the `"exit"` listeners that it added itself. The main thread then runs the others, so they can kill its subprocesses and stop its servers. They can't use what belongs to the exiting thread, so add the listener for that on the thread itself. Joining the exiting thread, or taking a `Lock` that it holds, throws. When there are listeners for the main thread, all of this has 10 seconds, after which Bun prints an error and exits with a non-zero code. During that time, other threads can change `process.exitCode` only while it is 0, and an uncaught exception in one of their callbacks sets it to 1.
+A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. The thread first runs the `"exit"` listeners that it added itself. The main thread then runs the others, so they can kill its subprocesses and stop its servers. They can't use what belongs to the exiting thread, so add the listener for that on the thread itself. Joining the exiting thread, or taking a `Lock` that it holds, throws.
 
-If the main thread is still busy or waiting after 50 ms, Bun stops it once it holds no `Lock`, as if it had called `process.exit()` there. No `finally` block runs, and a module that it was evaluating stays unfinished. The other threads keep running until the listeners are done.
+When there are listeners for the main thread, the exit takes these steps:
 
-In these cases the exiting thread runs every listener itself, and a listener gets a `ConcurrentAccessError` from what belongs to another thread:
+| Time             | What happens                                                                                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Up to 50 ms      | The main thread keeps running. It runs the listeners at the next turn of its event loop.                                                                        |
+| After 50 ms      | Bun stops the main thread once it holds no `Lock`, and runs the listeners there. No `finally` block runs, and a module that it was evaluating stays unfinished. |
+| After 1 second   | If Bun couldn't stop the main thread, the exiting thread runs the listeners. It then gives the main thread another second to shut down.                         |
+| After 10 seconds | If the listeners haven't finished, Bun prints an error and exits with a non-zero code. This limit also covers the exiting thread's own listeners.               |
 
-- For a whole second, the main thread holds one `Lock` or another, evaluates a module that another thread waits for, or is in a native call such as `Bun.spawnSync()`. That includes `asyncHold()` calls that overlap or are never released. The main thread keeps running during that second.
-- The thread calls `process.exit()` after a package such as `signal-exit` has replaced `process.reallyExit`.
-- The thread belongs to a `Worker` or to `bun test`.
+Bun can't stop the main thread while it holds a `Lock`, evaluates a module that another thread waits for, or is in a native call such as `Bun.spawnSync()`. That includes `asyncHold()` calls that overlap or are never released.
+
+The other threads keep running until the listeners are done. During these steps they can change `process.exitCode` only while it is 0, and an uncaught exception in one of their callbacks sets it to 1.
+
+A listener that runs on the exiting thread gets a `ConcurrentAccessError` from what belongs to another thread. The exiting thread runs every listener at once in these cases:
+
+- It calls `process.exit()` after a package such as `signal-exit` has replaced `process.reallyExit`.
+- It belongs to a `Worker` or to `bun test`.
+
+A second `process.exit()` waits for the first. Outside of the steps above, it takes over after 5 seconds. Once a thread has started to write its fatal error to `stderr`, a later exit waits for it without a limit. After a fatal error on the main thread, a thread can't set the exit code to 0, and its `process.exit(0)` exits with the code of that error. That exit can cut the message short.
 
 ## Share objects
 

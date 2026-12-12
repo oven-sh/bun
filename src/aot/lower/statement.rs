@@ -8,6 +8,7 @@ use bun_sema::hir::{ExprId, ExprKind, IdList, PatKind, StmtId, StmtKind, UnOp};
 
 pub(in crate::lower) use self::loose_loops::LooseLoop;
 pub(in crate::lower) use self::suspending_loops::{SuspendingArm, SuspendingPart};
+use super::context::TypeofVariable;
 use super::control::BreakTargetKind;
 use super::{FunctionLowering, commonjs, dispose, module, scope};
 use crate::builtins::SourceDialect;
@@ -61,11 +62,22 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             };
             let initializer = self.file.skip_type_syntax(initializer);
             if let ExprKind::Unary {
-                op: UnOp::Typeof, ..
+                op: UnOp::Typeof,
+                operand,
             } = hir[initializer].kind
             {
-                self.typeof_variables
-                    .push(bound.declared_symbol(Decl::Var(decl.pat)));
+                let symbol = bound.declared_symbol(Decl::Var(decl.pat));
+                let operand = scope::find_tested_local(self, operand)
+                    .filter(|&operand| !bound.is_stable_binding(operand));
+                let assigned_operand = operand.map(|operand| {
+                    let value = self.read_local(operand);
+                    (operand, self.builder.value_behind_tests(value))
+                });
+                self.typeof_variables.push(TypeofVariable {
+                    symbol,
+                    assigned_operand,
+                    is_operand_unchanged: false,
+                });
             }
         }
     }

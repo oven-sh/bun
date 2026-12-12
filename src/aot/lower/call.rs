@@ -8,6 +8,8 @@ mod intrinsic;
 mod intrinsic_call;
 mod intrinsic_operation;
 mod prototype_makers;
+#[cfg(test)]
+mod tests;
 mod written_operands;
 
 use bun_sema::atom::known;
@@ -229,9 +231,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let mut written = hir.ids(site.args);
         let list = self.file.skip_type_syntax(written.next()?);
-        let first = match written.next() {
-            Some(first) => parameters::literal_position(hir, first)?,
-            None => 0,
+        let start = match written.next() {
+            Some(start) => Some(parameters::literal_position(hir, start)?),
+            None => None,
         };
         let function = source.function;
         let is_arguments_object = matches!(hir[list].kind, ExprKind::Ident(_))
@@ -251,9 +253,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let rest = self.builder.hidden_rest()?;
         let number_of_parameters = self.builder.function().parameters.len() as u32;
-        let first = first.checked_sub(number_of_parameters)?;
-        let first = self.builder.integer(i64::from(first));
-        Some(Arguments::Values(SmallVec::from_slice(&[rest, first])))
+        let first = start.unwrap_or(0).checked_sub(number_of_parameters)?;
+        let mut values = SmallVec::from_slice(&[rest]);
+        if start.is_some() {
+            values.push(self.builder.integer(i64::from(first)));
+        }
+        Some(Arguments::Values(values))
     }
 
     // `(function () { .. }).call(object, value)`: a new function has no member of its own under this name, so the call enters it.

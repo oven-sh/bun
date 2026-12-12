@@ -3800,13 +3800,12 @@ declare module "bun" {
      * `bun compile` compiles a package from its `.aot.ts` files where the `"aot"`
      * condition in the `"exports"` of its `package.json` names them. Every other tool reads
      * `index.js` and `index.d.ts`. `"compilerOptions"` in the `package.json` says how strict they
-     * are. Without it they are checked as `strict`.
+     * are. Without it they are checked as `strict`. The `.aot.ts` files are experimental.
      *
      * The files are in `outputs` with `kind: "asset"`. They are written to `outdir` if there is one.
      * Can't be used with `compile`.
      *
      * @default false
-     * @experimental
      *
      * @example
      * ```ts

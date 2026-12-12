@@ -92,10 +92,8 @@ const cases: Record<string, [text: string, errors: string[]]> = {
   ],
   // A union has the type of the earlier inference first: the second one of the subtype pass, then the assignable pass.
   "constructors-in-a-union.ts": [
-    `declare class C<S, U> {\n  constructor(o: { w: S } & { w: { k: [unknown, unknown] } }, cb: (s: S) => U, n: number);\n  constructor(o: { w: S }, cb: (s: S) => number, n: unknown);\n  s: S;\n  u: U;\n}\ndeclare function either<A, B>(a: A, b: B): A | B;\nconst r = new C({ w: { k: [[1], [2]] } }, s => s, 0 as any);\nconst e: number = either(r.s, r.u);`,
-    [
-      "(9,7): error TS2322: Type '{ k: number[][]; } | { k: [number[], number[]]; }' is not assignable to type 'number'.",
-    ],
+    `declare class C<S, U> {\n  constructor(o: { w: S } & { w: { kk: [unknown, unknown] } }, cb: (s: S) => U, n: number);\n  constructor(o: { w: S }, cb: (s: S) => number, n: unknown);\n  s: S;\n  u: U;\n}\ndeclare function either<A, B>(a: A, b: B): A | B;\nconst r = new C({ w: { kk: [1, 2] } }, s => s, 0 as any);\nconst e: number = either(r.s, r.u);`,
+    ["(9,7): error TS2322: Type '{ kk: number[]; } | { kk: [number, number]; }' is not assignable to type 'number'."],
   ],
   // Nothing is checked twice here, and tsc reports this one.
   "without-a-mapped-type.ts": [

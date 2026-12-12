@@ -199,16 +199,13 @@ void us_internal_group_maybe_unlink(struct us_socket_group_t *group) {
 void us_internal_socket_group_link_socket(struct us_socket_group_t *group, struct us_socket_t *s) {
     if (us_socket_is_closed(s)) return;
 
-    struct us_socket_t *head = group->head_sockets;
     s->group = group;
-    s->next = head;
+    s->next = group->head_sockets;
     s->prev = 0;
-    group->head_sockets = s;
-    if (head) {
-        head->prev = s;
-    } else if (group->date_header) {
-        us_internal_date_header_hold(group->loop);
+    if (group->head_sockets) {
+        group->head_sockets->prev = s;
     }
+    group->head_sockets = s;
     us_internal_group_touched(group);
     us_internal_enable_sweep_timer(group->loop);
 }
@@ -222,11 +219,7 @@ void us_internal_socket_group_unlink_socket(struct us_socket_group_t *group, str
     struct us_socket_t* prev = s->prev;
     struct us_socket_t* next = s->next;
     if (prev == next) {
-        US_ASSERT(group->head_sockets == s);
         group->head_sockets = 0;
-        if (group->date_header) {
-            us_internal_date_header_release(group->loop);
-        }
     } else {
         if (prev) {
             prev->next = next;

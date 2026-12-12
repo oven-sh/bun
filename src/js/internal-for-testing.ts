@@ -847,14 +847,6 @@ export const socketFaultInjection = {
 /** Runs the uSockets timeout sweep of this thread's loop `count` times. The loop runs one every 4 seconds. */
 export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
 export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
-/**
- * The one-second timer that refreshes the cached `Date` header of this thread's HTTP servers. `holders` counts what
- * keeps it going: HTTP/1 and HTTP/2 server socket groups that have a socket, and HTTP/3 server connections.
- */
-export const dateHeaderTimer: () => { holders: number; armed: boolean } = $bindgen(
-  "Timer.bind.ts",
-  "dateHeaderTimerState",
-);
 
 export const namedPipeInternals = {
   /**

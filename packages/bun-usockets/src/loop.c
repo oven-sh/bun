@@ -73,6 +73,7 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count++;
     if (loop->data.sweep_timer_count == 1) {
         us_internal_restart_sweep_timer(loop);
+        Bun__internal_ensureDateHeaderTimerIsEnabled(loop);
     }
 }
 
@@ -81,17 +82,6 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     if (loop->data.sweep_timer_count == 0) {
         loop->data.sweep_next_tick_ns = -1;
     }
-}
-
-void us_internal_date_header_hold(struct us_loop_t *loop) {
-    if (loop->data.date_header_holders++ == 0) {
-        Bun__internal_ensureDateHeaderTimerIsEnabled(loop);
-    }
-}
-
-/* The embedder's timer reads the count when it fires, and stops then. */
-void us_internal_date_header_release(struct us_loop_t *loop) {
-    loop->data.date_header_holders--;
 }
 
 void us_internal_loop_scratch_did_grow(struct us_loop_t *loop) {

@@ -146,7 +146,7 @@ impl Default for DateHeaderTimer {
 }
 impl DateHeaderTimer {
     /// Refresh the cached `Date:` header and
-    /// reschedule for 1s later iff there are active HTTP server connections.
+    /// reschedule for 1s later iff there are active connections.
     pub(crate) fn run(&self, vm: &VirtualMachine) {
         let loop_ = vm.uws_loop();
         let now = Timespec::now(TimespecMockMode::ForceRealTime);

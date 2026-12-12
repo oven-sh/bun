@@ -46,7 +46,7 @@ struct us_internal_loop_data_t {
     /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
      * timeout — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. The sweep timer is armed while this isn't 0. */
+    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. The sweep timer is armed while this isn't 0. */
     int sweep_timer_count;
     /* Counts the sweeps. us_socket_t.timeout is the count at which that socket's timeout is due. */
     uint32_t sweep_tick;
@@ -62,9 +62,6 @@ struct us_internal_loop_data_t {
      * just calls us_quic_loop_process. */
     struct us_quic_driver_s *quic_head;
     int quic_walk_depth;
-    /* What can write the cached `Date` header: the socket groups with `date_header` set that have a socket, and
-     * the QUIC connections of a server. The embedder refreshes the header once a second while this isn't 0. */
-    int date_header_holders;
     /* µs until a driver wants its next pass, or -1. us_quic_loop_process writes it, and us_loop_run_bun_tick bounds the poll timeout with it right after loop_pre. */
     long long quic_next_tick_us;
     struct us_socket_group_t *iterator;

@@ -2417,7 +2417,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Arc::clone(index);
         }
         if self.was_discarded() {
-            return Arc::clone(&program.no_exporting_modules);
+            return Arc::default();
         }
         if let Some(index) = &self.exporting_modules_built {
             return Arc::clone(index);
@@ -2429,7 +2429,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.add_exports_of_module(&mut ExportingModules::default(), file, stopped_at);
             if self.was_discarded() {
-                return Arc::clone(&program.no_exporting_modules);
+                return Arc::default();
             }
         }
         let mut index = ExportingModules::default();
@@ -2440,7 +2440,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.add_exports_of_module(&mut index, file, position);
                 if self.was_discarded() {
                     (program.exporting_modules_stopped_at).store(position, Relaxed);
-                    return Arc::clone(&program.no_exporting_modules);
+                    return Arc::default();
                 }
                 position += 1;
             }

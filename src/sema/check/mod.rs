@@ -420,8 +420,6 @@ pub struct Program<'s> {
     /// See `Checker::modules_that_export`. The first task that has built one and commits after its file publishes it.
     exporting_modules:
         std::sync::OnceLock<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
-    /// What `exporting_modules` returns to a task that was discarded.
-    no_exporting_modules: std::sync::Arc<errors_declaration_emit::ExportingModules>,
     exporting_modules_stopped_at: std::sync::atomic::AtomicU32,
     #[cfg(any(test, feature = "test_support"))]
     modules_searched_for_exports: std::sync::atomic::AtomicUsize,
@@ -883,7 +881,6 @@ impl<'s> Program<'s> {
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
-            no_exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),
             #[cfg(any(test, feature = "test_support"))]
             modules_searched_for_exports: Default::default(),

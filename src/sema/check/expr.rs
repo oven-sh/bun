@@ -3939,7 +3939,7 @@ impl<'p, 's> Checker<'p, 's> {
         in_const_context: bool,
         lazy_type: TypeId,
     ) -> TypeId {
-        let shape = self.build_object_literal_shape(file, e, in_const_context, false);
+        let mut shape = self.build_object_literal_shape(file, e, in_const_context, false);
         let is_empty_resolved_type = shape.props.is_empty() && shape.index.is_empty();
         if is_empty_resolved_type
             || self.inference_contexts.is_empty()
@@ -3949,6 +3949,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return lazy_type;
         }
+        shape.occurrence = Occurrence::first_in_round(self.round_of_check());
         self.object_literal_with_shape(lazy_type, shape)
     }
 
@@ -4477,7 +4478,7 @@ impl<'p, 's> Checker<'p, 's> {
             object_flags,
         };
         let mut result = TypeId::EMPTY_OBJECT;
-        let mut rank = 0;
+        let mut next = Occurrence::first_in_round(self.round_of_check());
         let mut pending = Shape::new_in(self.arena);
         let mut replaced = ReplacedMembers::default();
         // Start of the members that follow the last spread.
@@ -4490,7 +4491,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if let Some(segment) =
                     self.create_object_literal_segment(file, members, &mut pending, is_const)
                 {
-                    result = self.get_spread_type(result, segment, is_const, &mut rank, None);
+                    result = self.get_spread_type(result, segment, is_const, &mut next, None);
                 }
                 run = p.0 + 1;
                 let spread = self.type_of_expr(file, prop.value);
@@ -4522,7 +4523,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 let is_last = p.0 + 1 == props.start + props.len;
                 let symbol = is_last.then(|| symbol_with(object_flags));
-                result = self.get_spread_type(result, spread, is_const, &mut rank, symbol);
+                result = self.get_spread_type(result, spread, is_const, &mut next, symbol);
                 continue;
             }
             object_flags |= self.precheck_member(file, p);
@@ -4557,7 +4558,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(segment) =
             self.create_object_literal_segment(file, members, &mut pending, is_const)
         {
-            result = self.get_spread_type(result, segment, is_const, &mut rank, Some(symbol));
+            result = self.get_spread_type(result, segment, is_const, &mut next, Some(symbol));
         }
         result = self.with_symbol_of_literal(result, symbol);
         // "remap the raw emptyObjectType fed in at the top into a fresh empty object literal type,
@@ -5494,6 +5495,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         named_members.index = self.index_infos_of_object_literal(file, run, readonly);
         named_members.literal = Literalness::Written;
+        named_members.occurrence = Occurrence::first_in_round(self.round_of_check());
         Some(self.synth(std::mem::replace(named_members, Shape::new_in(self.arena))))
     }
 

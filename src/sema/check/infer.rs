@@ -2617,6 +2617,16 @@ impl<'p, 's> Checker<'p, 's> {
         (!limited.is_never()).then_some(limited)
     }
 
+    /// `inferReverseMappedType` returns nil inside itself, and the workers that are running go on with `unknown`. What
+    /// was resolved on the way here stays resolved, so the next inference from the same source isn't cut off there.
+    #[cold]
+    #[inline(never)]
+    fn note_reverse_mapped_inference_cut_off(&self) {
+        if let Some(&height) = self.reverse_mapped_inferences_from.first() {
+            self.close_cycle_above(height);
+        }
+    }
+
     /// `inferReverseMappedType`
     fn infer_reverse_mapped_type(
         &mut self,
@@ -2663,6 +2673,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.reverse_mapped_inferences_from.pop();
             Some(widened)
         } else {
+            self.note_reverse_mapped_inference_cut_off();
             None
         };
         self.reverse_mapped_source_stack.pop();

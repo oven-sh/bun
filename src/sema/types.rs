@@ -907,10 +907,8 @@ pub struct Shape<'s> {
     /// For a type created by `getSpreadType` or `getRestType`, which create a new type on every
     /// call: the spread's left and right operands, or the destructured type and `never`.
     pub created_from: Option<(TypeId, TypeId)>,
-    /// The number of types `getSpreadType` had created for the same object literal before this
-    /// one. `mapType` iterates over a union of named unions by its origin, which isn't the order
-    /// of `CompareTypes`.
-    pub spread_rank: u32,
+    /// See `Occurrence`.
+    pub occurrence: Occurrence,
     /// The intersection whose properties this has. It has nothing else of the intersection. The
     /// signatures and index signatures are elsewhere (see `structured_members`).
     pub properties_of: Option<TypeId>,
@@ -950,11 +948,63 @@ pub struct StoredShape<'s> {
     pub contains_widening_type: bool,
     pub is_js_literal: bool,
     pub created_from: Option<(TypeId, TypeId)>,
-    pub spread_rank: u32,
+    pub occurrence: Occurrence,
     pub mapper: MapperId,
 }
 
 const _: () = assert!(size_of::<StoredShape<'static>>() == 64);
+
+/// Which of the types that tsgo creates for one object literal, or for the attributes of one JSX element, a type is.
+/// `checkObjectLiteral`, `getSpreadType` and `createJsxAttributesTypeFromAttributesProperty` create a new type on
+/// every call.
+///
+/// - The rank: the number of types `getSpreadType` had created in the same check of the literal before this one.
+///   `mapType` iterates over a union of named unions by its origin, which isn't the order of `CompareTypes`.
+/// - The round: which of the `inferTypeArguments` calls of one `resolveCall` checked the argument, as
+///   `choose_overload` numbers them, and 0 for any other check. Every such call checks the arguments again. So what
+///   is cached for the type of one inference, for its reverse mapped types and for what is instantiated with them, is
+///   not what another inference for the same type parameters finds.
+///
+/// The rank is in the low bits, so a type of round 0 hashes and sorts by its rank alone. The order is that in which
+/// tsgo creates the types of one literal in one `resolveCall`: every type of a round before those of the next.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Occurrence(u32);
+
+impl Occurrence {
+    const RANK_BITS: u32 = 20;
+    const MAX_RANK: u32 = (1 << Self::RANK_BITS) - 1;
+    pub const MAX_ROUND: u16 = (1 << (u32::BITS - Self::RANK_BITS)) - 1;
+
+    /// The first type of a check in `round`. Rounds from `MAX_ROUND` on are one round.
+    #[inline]
+    pub fn first_in_round(round: u16) -> Occurrence {
+        Occurrence(u32::from(round.min(Self::MAX_ROUND)) << Self::RANK_BITS)
+    }
+
+    /// In round 0. Ranks from 2^20 - 1 on are one rank.
+    #[inline]
+    pub fn of_rank(rank: u32) -> Occurrence {
+        Occurrence(rank.min(Self::MAX_RANK))
+    }
+
+    #[inline]
+    pub fn rank(self) -> u32 {
+        self.0 & Self::MAX_RANK
+    }
+
+    #[inline]
+    pub fn round(self) -> u16 {
+        (self.0 >> Self::RANK_BITS) as u16
+    }
+
+    /// The next type of the same check.
+    #[inline]
+    pub fn advance(&mut self) {
+        if self.rank() < Self::MAX_RANK {
+            self.0 += 1;
+        }
+    }
+}
 
 /// What few synthesized types have.
 #[derive(PartialEq, Eq, Hash, Debug, Default)]
@@ -1047,7 +1097,7 @@ impl<'s> StoredShape<'s> {
             contains_widening_type: shape.contains_widening_type,
             is_js_literal: shape.is_js_literal,
             created_from: shape.created_from,
-            spread_rank: shape.spread_rank,
+            occurrence: shape.occurrence,
             mapper: shape.mapper,
         }
     }
@@ -1084,7 +1134,7 @@ impl<'s> StoredShape<'s> {
                     contains_widening_type: false,
                     is_js_literal: false,
                     created_from: None,
-                    spread_rank: 0,
+                    occurrence: Occurrence(0),
                     mapper: MapperId::IDENTITY,
                 }
             )
@@ -1108,7 +1158,7 @@ impl<'s> StoredShape<'s> {
             instantiation_target: self.instantiation_target(),
             default_of: self.default_of(),
             created_from: self.created_from,
-            spread_rank: self.spread_rank,
+            occurrence: self.occurrence,
             properties_of: self.properties_of(),
             single_signature_arguments: self.single_signature_arguments(),
             has_no_instantiable_symbol: self.has_no_instantiable_symbol(),
@@ -1400,7 +1450,7 @@ impl<'s> Shape<'s> {
             instantiation_target: None,
             default_of: None,
             created_from: None,
-            spread_rank: 0,
+            occurrence: Occurrence(0),
             properties_of: None,
             single_signature_arguments: None,
             has_no_instantiable_symbol: false,
@@ -1429,7 +1479,7 @@ impl<'s> Shape<'s> {
             instantiation_target,
             default_of,
             created_from,
-            spread_rank,
+            occurrence,
             properties_of,
             single_signature_arguments,
             has_no_instantiable_symbol,
@@ -1452,7 +1502,7 @@ impl<'s> Shape<'s> {
             && instantiation_target.is_none()
             && default_of.is_none()
             && created_from.is_none()
-            && *spread_rank == 0
+            && *occurrence == Occurrence(0)
             && properties_of.is_none()
             && single_signature_arguments.is_none()
             && pattern_at.is_none()
@@ -5479,7 +5529,7 @@ impl Follow for StoredShape<'_> {
             contains_widening_type,
             is_js_literal,
             created_from,
-            spread_rank,
+            occurrence,
             mapper,
         } = self;
         let none = RestOfShape::default();
@@ -5513,7 +5563,7 @@ impl Follow for StoredShape<'_> {
         instantiation_target.visit(visitor);
         default_of.visit(visitor);
         created_from.visit(visitor);
-        spread_rank.visit(visitor);
+        occurrence.0.visit(visitor);
         properties_of.visit(visitor);
         single_signature_arguments.visit(visitor);
         has_no_instantiable_symbol.visit(visitor);
@@ -5619,6 +5669,7 @@ clone_in_is_copy!(
     SigParam,
     Literalness,
     ConstructedBy,
+    Occurrence,
     InstantiationExpression,
     DeferredTypeArguments,
     InstantiationKey,
@@ -5786,7 +5837,7 @@ clone_in_struct!(StoredShape {
     contains_widening_type,
     is_js_literal,
     created_from,
-    spread_rank,
+    occurrence,
     mapper
 });
 clone_in_struct!(RestOfShape {

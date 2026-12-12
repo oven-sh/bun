@@ -3137,7 +3137,7 @@ impl<'p, 's> Checker<'p, 's> {
                         Some(self.position_in_program_order(file, pos))
                     };
                     some_first(node(x), node(y))
-                        .then_with(|| x.spread_rank.cmp(&y.spread_rank))
+                        .then_with(|| x.occurrence.cmp(&y.occurrence))
                         .then_with(|| types(l, m))
                         .then_with(|| types(r, s))
                 }
@@ -3205,7 +3205,8 @@ impl<'p, 's> Checker<'p, 's> {
                     })
             }
         };
-        // The `checkObjectLiteral` calls for one literal, in the order they return.
+        // The `checkObjectLiteral` calls for one literal, in the order they return. The inferences of one
+        // `resolveCall` for the same type parameters run in the order of their rounds.
         let check_of_literal = |t: TypeId| match *self.data(t) {
             TypeData::Anon {
                 origin:
@@ -3214,13 +3215,14 @@ impl<'p, 's> Checker<'p, 's> {
                 ..
             } => match created_by {
                 // The call for a member contains those for the members after it.
-                ObjectLiteralCheck::ForThisParameter(member) => (0u8, !member.0),
+                ObjectLiteralCheck::ForThisParameter(member) => (0u8, !member.0, 0u16),
                 ObjectLiteralCheck::ForParent | ObjectLiteralCheck::ForAssignmentDeclaration => {
-                    (1, 0)
+                    (1, 0, 0)
                 }
-                ObjectLiteralCheck::ForThis => (2, 0),
+                ObjectLiteralCheck::ForThis => (2, 0, 0),
             },
-            _ => (1, 0),
+            TypeData::Synth(ref shape) => (1, 0, shape.occurrence.round()),
+            _ => (1, 0, 0),
         };
         by_structure
             .then_with(|| check_of_literal(a).cmp(&check_of_literal(b)))

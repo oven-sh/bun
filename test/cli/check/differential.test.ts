@@ -1451,6 +1451,54 @@ for (const noImplicitAny of [true, false]) {
   );
 }
 
+// `chooseOverload` infers for one candidate up to four times: in the subtype pass and in the assignable pass, each time
+// before and after the context-sensitive arguments. Every inference checks the argument again, and an object literal is
+// a new type every time it is checked. The template reads `S[K]` while it is inferred, so the first inference caches
+// what the later ones must not find.
+const templateResults = [
+  "S[K] extends number ? number : never",
+  "S[K] extends number ? never : number",
+  "keyof S[K]",
+  "S[K] extends infer U ? U : never",
+  "S[K] extends 1 ? 1 : never",
+  "S[K] extends string ? never : S[K]",
+  "S[K] extends { readonly a: 1 } ? 1 : never",
+];
+const inferredLiterals = [
+  "{ x: { q: 1, r: () => 1 } }",
+  `{ x: { q: { a: 1 }, r: () => "a" } }`,
+  "{ x: { q: { a: 1 }, r: () => 1 } }",
+  `{ x: { q: 1, r: () => 1 }, y: { q: "s", r: () => 1 } }`,
+];
+// The parameter type, and the argument made from a literal.
+const literalPlaces: [parameter: string, argument: (literal: string) => string][] = [
+  ["M<S>", literal => literal],
+  ["M<S>[]", literal => `[${literal}]`],
+  ["() => M<S>", literal => `() => (${literal})`],
+  ["{ p: M<S> }", literal => `{ p: ${literal} }`],
+  ["M<S>", literal => `{ ...${literal} }`],
+  ["M<S>", literal => `(${literal})`],
+];
+// `P`: the parameter type. `A`: the argument.
+const candidatesThatInferAgain = [
+  "declare function f(x: string): void; declare function f<S>(o: P): M<S>; const r = f(A); const s: string = r;",
+  "declare function f(x: string, cb: (s: string) => void): void; declare function f<S>(o: P, cb: (s: S) => void): M<S>; const r = f(A, s => {}); const s: string = r;",
+  "declare class C<S> { constructor(x: string); constructor(o: P); constructor(o: P, extra?: number); constructor(o: unknown, extra?: string); s: M<S>; } const r = new C(A); const s: string = r.s;",
+  "declare function f<S>(o: P, cb: (s: S) => void): M<S>; const r = f(A, s => {}); const s: string = r;",
+  "declare function f(x: string): void; declare function f<S>(o: P): M<S>; declare function f<S>(o: P, e?: number): [M<S>]; const r = f(A); const s: string = r;",
+  "declare function f(x: { x: unknown }): void; declare function f<S>(o: P): M<S>; const r = f(A); const s: string = r;",
+  "declare function f<S>(o: P): M<S>; declare function f<S>(o: P, e?: number): [M<S>]; const r = f(A); const s: string = r;",
+];
+const literalsInferredFromAgain = [
+  ...product(templateResults, inferredLiterals, literalPlaces, candidatesThatInferAgain),
+].map(([result, literal, [parameter, argument], candidates], index) => {
+  const call = candidates.replace(/\bP\b/g, () => parameter).replace(/\bA\b/g, () => argument(literal));
+  return `namespace N${index} { type M<S> = { [K in keyof S]: { q: S[K]; r: () => ${result} } }; ${call} }`;
+});
+differential("matches tsc on a call that infers from an object literal more than once", async () =>
+  expect(await casesThatDiffer({}, ["export {};"], literalsInferredFromAgain)).toEqual([]),
+);
+
 // `getGenericObjectFlags`: a generic mapped type or tuple is a generic object type but not a generic index type, `keyof
 // T` and a template literal type are the reverse, and each place tests for one, the other, or either.
 differential(

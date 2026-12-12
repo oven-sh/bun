@@ -347,12 +347,13 @@ where
     let property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
         css::Property::parse(property_id, input2, options)
     })?;
-    let important = input
-        .try_parse(|i: &mut css::Parser| -> Result<()> {
-            i.expect_delim(b'!')?;
-            i.expect_ident_matching(b"important")
-        })
-        .is_ok();
+    let important = input.next_byte().is_some()
+        && input
+            .try_parse(|i: &mut css::Parser| -> Result<()> {
+                i.expect_delim(b'!')?;
+                i.expect_ident_matching(b"important")
+            })
+            .is_ok();
     input.expect_exhausted()?;
 
     if let css::PropertyId::Custom(CustomPropertyName::Unknown(_)) = property_id

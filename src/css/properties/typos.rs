@@ -8,6 +8,7 @@ pub(crate) fn maybe_correct_declaration_typo(name: &[u8]) -> Option<&'static str
         return None;
     }
     (KNOWN_DECLARATIONS.iter().copied())
+        .filter(|known| known.len() == name.len() || known.len() == name.len() + 1)
         .find(|known| known.len() > 3 && is_typo_of(&name, known.as_bytes()))
 }
 

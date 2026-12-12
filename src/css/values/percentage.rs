@@ -275,39 +275,20 @@ impl<D> DimensionPercentage<D> {
             (Self::Percentage(a), Self::Percentage(b)) => {
                 return Some(Self::Percentage(Percentage { v: a.v + b.v }));
             }
-            (Self::Calc(this_calc), _) => match this_calc.as_ref() {
-                Calc::Value(v) => return v.add_recursive(other),
-                Calc::Sum { left, right } => {
-                    // With owning Boxes we deep_clone the sum operands. The values
-                    // are only read during this computation, so the clone is
-                    // semantically equivalent (just extra allocation).
-                    let left_calc = Self::Calc(left.deep_clone_boxed());
-                    if let Some(res) = left_calc.add_recursive(other) {
-                        return Some(res.add_impl(Self::Calc(right.deep_clone_boxed())));
-                    }
-
-                    let right_calc = Self::Calc(right.deep_clone_boxed());
-                    if let Some(res) = right_calc.add_recursive(other) {
-                        return Some(Self::Calc(left.deep_clone_boxed()).add_impl(res));
-                    }
-                }
-                _ => {}
-            },
-            (_, Self::Calc(other_calc)) => match other_calc.as_ref() {
-                Calc::Value(v) => return self.add_recursive(v),
-                Calc::Sum { left, right } => {
-                    let left_calc = Self::Calc(left.deep_clone_boxed());
-                    if let Some(res) = self.add_recursive(&left_calc) {
-                        return Some(res.add_impl(Self::Calc(right.deep_clone_boxed())));
-                    }
-
-                    let right_calc = Self::Calc(right.deep_clone_boxed());
-                    if let Some(res) = self.add_recursive(&right_calc) {
-                        return Some(Self::Calc(left.deep_clone_boxed()).add_impl(res));
-                    }
-                }
-                _ => {}
-            },
+            (Self::Calc(calc), _) => {
+                return calc.add_to_term(
+                    &|term| term.add_recursive(other),
+                    Self::add_impl,
+                    Self::Calc,
+                );
+            }
+            (_, Self::Calc(calc)) => {
+                return calc.add_to_term(
+                    &|term| self.add_recursive(term),
+                    Self::add_impl,
+                    Self::Calc,
+                );
+            }
             _ => {}
         }
 

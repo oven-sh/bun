@@ -3612,6 +3612,9 @@ impl<'a, 'bump> Parser<'a, 'bump> {
     /// Check whether the input is exhausted. That is, if `.next()` would
     /// return a token. This ignores whitespace and comments.
     pub(crate) fn expect_exhausted(&mut self) -> CssResult<'bump, ()> {
+        if self.at_start_of.is_none() && self.next_byte().is_none() {
+            return Ok(());
+        }
         let start = self.state();
         let result: CssResult<()> = match self.next() {
             Ok(t) => {
@@ -4089,6 +4092,20 @@ const MAX_ONE_B: u32 = 0x80;
 const MAX_TWO_B: u32 = 0x800;
 const MAX_THREE_B: u32 = 0x10000;
 
+/// How many letters, digits, `_` and `-` are at the start of `bytes`.
+fn ascii_name_len(bytes: &[u8]) -> usize {
+    static IS_IN_NAME: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0u8;
+        while byte.is_ascii() {
+            table[byte as usize] = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+            byte += 1;
+        }
+        table
+    };
+    (bytes.iter().take_while(|&&byte| IS_IN_NAME[byte as usize])).count()
+}
+
 impl<'bump> Tokenizer<'bump> {
     pub(crate) fn init_with_arena(src: &'bump [u8], arena: &'bump Bump) -> Tokenizer<'bump> {
         Tokenizer {
@@ -4525,7 +4542,7 @@ impl<'bump> Tokenizer<'bump> {
         let value = self.consume_name();
         if !self.is_eof() && self.next_byte_unchecked() == b'(' {
             self.advance(1);
-            if strings::eql_case_insensitive_ascii_check_length(value, b"url") {
+            if value.eq_ignore_ascii_case(b"url") {
                 if let Some(tok) = self.consume_unquoted_url() {
                     return tok;
                 }
@@ -4540,12 +4557,13 @@ impl<'bump> Tokenizer<'bump> {
         let mut value_bytes: CopyOnWriteStr;
 
         loop {
+            let rest = self.src.get(self.position..).unwrap_or_default();
+            self.advance(ascii_name_len(rest));
             if self.is_eof() {
                 return self.slice_from(start_pos);
             }
             // todo_stuff.match_byte
             match self.next_byte_unchecked() {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => self.advance(1),
                 b'\\' | 0 => {
                     value_bytes = CopyOnWriteStr::Borrowed(self.slice_from(start_pos));
                     break;
@@ -5660,7 +5678,7 @@ pub mod serializer {
         writer: &mut W,
     ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
+        for (i, &b) in value.iter().enumerate().skip(ascii_name_len(value)) {
             let escaped: Option<&[u8]> = match b {
                 b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-' => continue,
                 // the unicode replacement character
@@ -6013,7 +6031,47 @@ pub fn dtoa_short(buf: &mut [u8; 129], value: f32, precision: u8) -> (&[u8], Opt
     (str, Some(notation))
 }
 
+/// An `f32` keeps any six digits, so these are its shortest ones. Returns where in `buf` they start.
+fn write_short_decimal(buf: &mut [u8; 129], value: f32) -> Option<(usize, Notation)> {
+    let magnitude = value.abs();
+    let (decimals, mut digits) = [1.0, 10.0, 100.0, 1000.0f32]
+        .into_iter()
+        .enumerate()
+        .find_map(|(decimals, scale)| {
+            let digits = (magnitude * scale + 0.5) as u32;
+            (digits < 1_000_000 && digits as f32 / scale == magnitude).then_some((decimals, digits))
+        })?;
+    let mut start = buf.len();
+    let mut prepend = |byte| {
+        start -= 1;
+        buf[start] = byte;
+    };
+    let mut count = 0;
+    while digits > 0 || count <= decimals {
+        prepend(b'0' + (digits % 10) as u8);
+        digits /= 10;
+        count += 1;
+        if count == decimals {
+            prepend(b'.');
+        }
+    }
+    if value.is_sign_negative() {
+        prepend(b'-');
+    }
+    let notation = Notation {
+        decimal_point: decimals > 0,
+        scientific: false,
+    };
+    Some((start, notation))
+}
+
 pub(crate) fn dtoa_short_impl(buf: &mut [u8; 129], value: f32, precision: u8) -> (&[u8], Notation) {
+    if precision >= 6
+        && value.to_bits() != (-0f32).to_bits()
+        && let Some((start, notation)) = write_short_decimal(buf, value)
+    {
+        return (&buf[start..], notation);
+    }
     buf[0] = b'0';
     debug_assert!(value.is_finite());
     // Format the f32, not `value as f64`: `restrict_prec` rounds its shortest round-trip digits.

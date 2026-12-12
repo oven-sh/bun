@@ -1020,6 +1020,26 @@ impl<V: CalcValue> Calc<V> {
         dividend.mul_f32(1.0 / divisor)
     }
 
+    /// This sum, with the first term that `try_add` takes replaced by what it returns.
+    pub(crate) fn add_to_term(
+        &self,
+        try_add: &dyn Fn(&V) -> Option<V>,
+        sum: fn(V, V) -> V,
+        wrap: fn(Box<Self>) -> V,
+    ) -> Option<V> {
+        match self {
+            Calc::Value(term) => try_add(term),
+            Calc::Sum { left, right } => {
+                if let Some(left) = left.add_to_term(try_add, sum, wrap) {
+                    return Some(sum(left, wrap(right.deep_clone_boxed())));
+                }
+                let right = right.add_to_term(try_add, sum, wrap)?;
+                Some(sum(wrap(left.deep_clone_boxed()), right))
+            }
+            _ => None,
+        }
+    }
+
     /// What this sum adds, or else the expression itself.
     fn terms(&self) -> impl Iterator<Item = &Self> {
         let mut pending = crate::SmallList::<&Self, 4>::with_one(self);

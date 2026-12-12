@@ -531,56 +531,12 @@ impl Length {
     }
 
     fn try_add(&self, other: &Length) -> Option<Length> {
-        if let (Self::Value(a), Self::Value(b)) = (self, other) {
-            if let Some(res) = a.try_add(*b) {
-                return Some(Self::Value(res));
-            }
-            return None;
-        }
-
-        if let Self::Calc(c) = self {
-            match &**c {
-                Calc::Value(v) => return v.try_add(other),
-                Calc::Sum { left, right } => {
-                    let a = Self::Calc(left.clone());
-                    if let Some(res) = a.try_add(other) {
-                        return Some(res.add__(Self::Calc(right.clone())));
-                    }
-
-                    let b = Self::Calc(right.clone());
-                    if let Some(res) = b.try_add(other) {
-                        return Some(Self::Calc(left.clone()).add__(res));
-                    }
-
-                    return None;
-                }
-                _ => return None,
-            }
-            // `Box` ownership requires cloning the sub-nodes here (no aliasing
-            // of the same heap node).
-        }
-
-        if let Self::Calc(c) = other {
-            match &**c {
-                Calc::Value(v) => return v.try_add(self),
-                Calc::Sum { left, right } => {
-                    let a = Self::Calc(left.clone());
-                    if let Some(res) = self.try_add(&a) {
-                        return Some(res.add__(Self::Calc(right.clone())));
-                    }
-
-                    let b = Self::Calc(right.clone());
-                    if let Some(res) = self.try_add(&b) {
-                        return Some(Self::Calc(left.clone()).add__(res));
-                    }
-
-                    return None;
-                }
-                _ => return None,
+        match (self, other) {
+            (Self::Value(a), Self::Value(b)) => a.try_add(*b).map(Self::Value),
+            (Self::Calc(calc), other) | (other, Self::Calc(calc)) => {
+                calc.add_to_term(&|term| term.try_add(other), Self::add__, Self::Calc)
             }
         }
-
-        None
     }
 
     fn unwrap_calc(length: Length) -> Length {

@@ -437,6 +437,14 @@ impl<'bump> TokenList<'bump> {
                     }
                 }
                 Token::Function(f) => {
+                    if f.eq_ignore_ascii_case(b"var") {
+                        let var = input.parse_nested_block(|input2| {
+                            let thevar = Variable::parse(input2, options, depth + 1)?;
+                            Ok(TokenOrValue::Var(thevar))
+                        })?;
+                        tokens.push(var);
+                        continue;
+                    }
                     // Attempt to parse embedded color values into hex tokens.
                     if let Some(color) = try_parse_color_token(f, &state, input) {
                         tokens.push(TokenOrValue::Color(color));
@@ -466,12 +474,6 @@ impl<'bump> TokenList<'bump> {
                     if is(b"url") && !input.flags.raw_url_tokens() {
                         input.reset(&state);
                         tokens.push(TokenOrValue::Url(Url::parse(input)?));
-                    } else if is(b"var") {
-                        let var = input.parse_nested_block(|input2| {
-                            let thevar = Variable::parse(input2, options, depth + 1)?;
-                            Ok(TokenOrValue::Var(thevar))
-                        })?;
-                        tokens.push(var);
                     } else if is(b"env") {
                         let env = input.parse_nested_block(|input2| {
                             let env =

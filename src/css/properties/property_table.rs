@@ -634,6 +634,9 @@ impl<'bump> PropertyId<'bump> {
     }
 
     pub(crate) fn from_string(name: &'bump [u8]) -> PropertyId<'bump> {
+        if name.starts_with(b"--") {
+            return PropertyId::Custom(CustomPropertyName::from_str(name));
+        }
         let (prefix, unprefixed) = VendorPrefix::strip_from(name);
         PropertyId::from_name_and_prefix(unprefixed, prefix)
             .unwrap_or_else(|| PropertyId::Custom(CustomPropertyName::from_str(name)))

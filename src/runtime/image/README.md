@@ -27,7 +27,7 @@ JPEG, PNG and WebP are `src/jpeg`, `src/png` and `src/webp`, in Rust, on the ker
 
 1. Add a field to `Pipeline` in `Image.rs` (one slot per op — setters
    overwrite, there is no op list) and a stage in `PipelineTask.applyPipeline`
-   at the right point in the fixed `rotate → flip/flop → resize → modulate`
+   at the right point in the fixed `rotate → flip/flop → extract → resize → modulate`
    order.
 2. Add a method that parses args, writes the slot, returns `this_value`.
 3. Add it to `proto:` in `Image.bind.ts`.

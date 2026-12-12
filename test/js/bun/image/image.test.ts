@@ -417,6 +417,138 @@ describe("Bun.Image", () => {
     });
   });
 
+  describe("extract", () => {
+    // Each pixel encodes its own coordinate, so a wrong offset shows up as a wrong colour.
+    const coordPng = makePng(8, 8, (x, y) => [x * 16, y * 16, 0, 255]);
+
+    test("extracts the exact region, pixel for pixel", async () => {
+      const out = await new Bun.Image(coordPng).extract({ left: 2, top: 3, width: 4, height: 2 }).png().bytes();
+      const { w, h, data } = decodePngRaw(out);
+      expect(w).toBe(4);
+      expect(h).toBe(2);
+      for (let y = 0; y < 2; y++) {
+        for (let x = 0; x < 4; x++) {
+          expect(rgbaAt(data, 4, x, y)).toEqual([(x + 2) * 16, (y + 3) * 16, 0, 255]);
+        }
+      }
+    });
+
+    test("left/top default to 0", async () => {
+      const { w, h, data } = decodePngRaw(await new Bun.Image(coordPng).extract({ width: 2, height: 2 }).png().bytes());
+      expect({ w, h }).toEqual({ w: 2, h: 2 });
+      expect(rgbaAt(data, 2, 0, 0)).toEqual([0, 0, 0, 255]);
+      expect(rgbaAt(data, 2, 1, 1)).toEqual([16, 16, 0, 255]);
+    });
+
+    test("a region flush with the far edge is in bounds", async () => {
+      const { w, h, data } = decodePngRaw(
+        await new Bun.Image(coordPng).extract({ left: 6, top: 6, width: 2, height: 2 }).png().bytes(),
+      );
+      expect({ w, h }).toEqual({ w: 2, h: 2 });
+      expect(rgbaAt(data, 2, 1, 1)).toEqual([7 * 16, 7 * 16, 0, 255]);
+    });
+
+    test("resize() applies to the extracted region", async () => {
+      // The red quadrant stays pure red through a box downscale only if resize runs on the crop.
+      const quads = makePng(8, 8, (x, y) => (x < 4 && y < 4 ? [255, 0, 0, 255] : [0, 0, 255, 255]));
+      const out = await new Bun.Image(quads)
+        .extract({ width: 4, height: 4 })
+        .resize(2, 2, { filter: "box" })
+        .png()
+        .bytes();
+      const { w, h, data } = decodePngRaw(out);
+      expect({ w, h }).toEqual({ w: 2, h: 2 });
+      for (let y = 0; y < 2; y++) {
+        for (let x = 0; x < 2; x++) {
+          expect(rgbaAt(data, 2, x, y)).toEqual([255, 0, 0, 255]);
+        }
+      }
+    });
+
+    test("region addresses the flopped and flipped image", async () => {
+      const flopped = decodePngRaw(await new Bun.Image(coordPng).flop().extract({ width: 3, height: 2 }).png().bytes());
+      const flipped = decodePngRaw(await new Bun.Image(coordPng).flip().extract({ width: 3, height: 2 }).png().bytes());
+      for (let y = 0; y < 2; y++) {
+        for (let x = 0; x < 3; x++) {
+          expect(rgbaAt(flopped.data, 3, x, y)).toEqual([(7 - x) * 16, y * 16, 0, 255]);
+          expect(rgbaAt(flipped.data, 3, x, y)).toEqual([x * 16, (7 - y) * 16, 0, 255]);
+        }
+      }
+    });
+
+    test("call order does not change the result", async () => {
+      const region = { left: 1, top: 2, width: 3, height: 2 };
+      const before = await new Bun.Image(coordPng).extract(region).rotate(90).flop().png().bytes();
+      const after = await new Bun.Image(coordPng).rotate(90).flop().extract(region).png().bytes();
+      expect(Buffer.compare(before, after)).toBe(0);
+    });
+
+    test("region addresses the rotated (upright) image", async () => {
+      // After rotate(90) on cornersPng, dst(0,0) is the source's blue corner.
+      const out = await new Bun.Image(cornersPng).rotate(90).extract({ width: 1, height: 1 }).png().bytes();
+      const { w, h, data } = decodePngRaw(out);
+      expect({ w, h }).toEqual({ w: 1, h: 1 });
+      expect(rgbaAt(data, 1, 0, 0)).toEqual([0, 0, 255, 255]);
+    });
+
+    test("extract from a JPEG source with a queued resize stays coordinate-exact", async () => {
+      // Red/blue split at x=8: a reduced-scale JPEG decode would shift the boundary.
+      const split = makePng(16, 16, x => (x < 8 ? [255, 0, 0, 255] : [0, 0, 255, 255]));
+      const jpeg = await new Bun.Image(split).jpeg({ quality: 95 }).bytes();
+      const out = await new Bun.Image(jpeg)
+        .extract({ left: 8, width: 8, height: 16 })
+        .resize(4, 4, { filter: "box" })
+        .png()
+        .bytes();
+      const { w, h, data } = decodePngRaw(out);
+      expect({ w, h }).toEqual({ w: 4, h: 4 });
+      const [r, , b] = rgbaAt(data, 4, 1, 1);
+      expect(b).toBeGreaterThan(200);
+      expect(r).toBeLessThan(60);
+    });
+
+    test("out-of-bounds region rejects with ERR_IMAGE_BAD_EXTRACT_AREA", async () => {
+      for (const region of [
+        { left: 10, top: 0, width: 10, height: 4 }, // overhangs right edge
+        { left: 0, top: 15, width: 4, height: 4 }, // overhangs bottom edge
+        { width: 17, height: 1 }, // wider than the source
+        { left: 2 ** 32 - 4, width: 8, height: 1 }, // left + width wraps to 4 in u32
+        { width: 2 ** 32 - 1, height: 2 ** 32 - 1 }, // the largest values extract() accepts
+      ]) {
+        const p = new Bun.Image(gradientPng).extract(region).png().bytes();
+        await expect(p).rejects.toThrow(/extract area/);
+        await expect(p).rejects.toMatchObject({ code: "ERR_IMAGE_BAD_EXTRACT_AREA" });
+      }
+    });
+
+    test("whole-image region is the identity", async () => {
+      const out = await new Bun.Image(coordPng).extract({ width: 8, height: 8 }).png().bytes();
+      const { w, h, data } = decodePngRaw(out);
+      expect({ w, h }).toEqual({ w: 8, h: 8 });
+      expect(rgbaAt(data, 8, 7, 7)).toEqual([7 * 16, 7 * 16, 0, 255]);
+    });
+
+    test("invalid arguments throw synchronously", () => {
+      const img = new Bun.Image(gradientPng);
+      // @ts-expect-error missing argument
+      expect(() => img.extract()).toThrow("extract({ left, top, width, height })");
+      // @ts-expect-error width/height required
+      expect(() => img.extract({ left: 0, top: 0 })).toThrow(/width and height/);
+      expect(() => img.extract({ width: 0, height: 4 })).toThrow(/width must be an integer/);
+      expect(() => img.extract({ width: 4, height: NaN })).toThrow(/height must be an integer/);
+      expect(() => img.extract({ width: 1.5, height: 4 })).toThrow(/width must be an integer/);
+      expect(() => img.extract({ width: 2 ** 32, height: 4 })).toThrow("width must be an integer from 1 to 4294967295");
+      expect(() => img.extract({ left: 2 ** 32, width: 4, height: 4 })).toThrow(
+        "left must be an integer from 0 to 4294967295",
+      );
+      // A coerced or clamped origin is a different crop, so strings and negatives throw.
+      // @ts-expect-error left must be a number
+      expect(() => img.extract({ left: "2", width: 4, height: 4 })).toThrow(/left must be an integer/);
+      expect(() => img.extract({ left: -1, width: 4, height: 4 })).toThrow(/left must be an integer/);
+      expect(() => img.extract({ top: 0.5, width: 4, height: 4 })).toThrow(/top must be an integer/);
+    });
+  });
+
   test("path string input reads from disk", async () => {
     using dir = tempDir("bun-image", { "in.png": Buffer.from(gradientPng) });
     const meta = await new Bun.Image(join(String(dir), "in.png")).metadata();
@@ -648,6 +780,15 @@ describe("Bun.Image", () => {
     test("PNG iCCP survives rotate — applyPipeline preserves profile across Decoded swap", async () => {
       const src = pngWithIccp(cornersPng, fakeProfile);
       const out = await new Bun.Image(src).rotate(90).png().bytes();
+      const got = extractPngIccp(out);
+      expect(got).not.toBeNull();
+      expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
+    });
+
+    test("PNG iCCP survives extract — the crop keeps the profile", async () => {
+      const src = pngWithIccp(cornersPng, fakeProfile);
+      const out = await new Bun.Image(src).extract({ left: 1, top: 1, width: 2, height: 2 }).png().bytes();
+      expect(decodePngRaw(out)).toMatchObject({ w: 2, h: 2 });
       const got = extractPngIccp(out);
       expect(got).not.toBeNull();
       expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
@@ -915,6 +1056,37 @@ describe("Bun.Image", () => {
     // And opting out leaves it landscape.
     const raw = await new Bun.Image(withExif, { autoOrient: false }).metadata();
     expect(raw).toEqual({ width: 4, height: 2, format: "jpeg" });
+  });
+
+  test("extract() addresses the EXIF auto-oriented image", async () => {
+    // 16×8 with a red left half and a blue right half. Orientation=6 displays it as 8×16, red on top.
+    const src = makePng(16, 8, x => (x < 8 ? [255, 0, 0, 255] : [0, 0, 255, 255]));
+    const jpg = await new Bun.Image(src).jpeg({ quality: 95 }).bytes();
+    // prettier-ignore
+    const tiff = new Uint8Array([
+      0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, // header
+      0x00, 0x01,                                     // 1 entry
+      0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,                         // next IFD = 0
+    ]);
+    const exif = Buffer.concat([Buffer.from("Exif\0\0"), tiff]);
+    const seglen = exif.length + 2;
+    const app1 = Buffer.concat([Buffer.from([0xff, 0xe1, seglen >> 8, seglen & 255]), exif]);
+    const withExif = Buffer.concat([jpg.subarray(0, 2), app1, jpg.subarray(2)]);
+
+    const top = decodePngRaw(await new Bun.Image(withExif).extract({ width: 8, height: 8 }).png().bytes());
+    const bottom = decodePngRaw(await new Bun.Image(withExif).extract({ top: 8, width: 8, height: 8 }).png().bytes());
+    expect({ w: bottom.w, h: bottom.h }).toEqual({ w: 8, h: 8 });
+    const [tr, , tb] = rgbaAt(top.data, 8, 4, 4);
+    const [br, , bb] = rgbaAt(bottom.data, 8, 4, 4);
+    expect(tr).toBeGreaterThan(200);
+    expect(tb).toBeLessThan(60);
+    expect(bb).toBeGreaterThan(200);
+    expect(br).toBeLessThan(60);
+    // The stored 16×8 pixels have no row 8, so the same region is out of bounds without auto-orient.
+    await expect(
+      new Bun.Image(withExif, { autoOrient: false }).extract({ top: 8, width: 8, height: 8 }).png().bytes(),
+    ).rejects.toMatchObject({ code: "ERR_IMAGE_BAD_EXTRACT_AREA" });
   });
 
   // The decoder skips stray bytes before a marker, so it accepts this file.

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 54ab6b8ebfa69c0f97994a7283cce37d4b3af9af22e33b543cf2345b8ed55bd5.
+// Written against that file with the SHA-256 aa2ed6c492f793d4f45f84c7b2cf1718a9af5887e799e9f93707e37ede385a77.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -294,6 +294,7 @@ declare global {
       [kpendingSession]?: Uint8Array | null;
       [kSNIError]?: unknown;
       [kALPNError]?: unknown;
+      [kQueuedByCallbacks]?: number;
       [khandshakeTimer]?: Timer;
       [kerrorEmitted]?: boolean;
       [kTLSServer]?: NetServer;
@@ -707,6 +708,8 @@ const kended = Symbol("ended");
 const kHungUp = Symbol("kHungUp");
 const kpendingSession = Symbol("pendingSession");
 const kALPNError = Symbol("kALPNError");
+// How much of writableLength came from SNICallback and ALPNCallback.
+const kQueuedByCallbacks = Symbol("kQueuedByCallbacks");
 const kPerfHooksNetConnectContext = Symbol("kPerfHooksNetConnectContext");
 const khandshakeTimer = Symbol("khandshakeTimer");
 const kerrorEmitted = Symbol("kerrorEmitted");
@@ -747,6 +750,7 @@ const kLastBytesSent = Symbol("kLastBytesSent");
 const kSocketClass = Symbol("kSocketClass");
 const kOnAccepted = Symbol("kOnAccepted");
 const kOnSecure = Symbol("kOnSecure");
+const kOnQueuedWrites = Symbol("kOnQueuedWrites");
 const kServerSocket = Symbol("kServerSocket");
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L81-L107
@@ -912,6 +916,8 @@ function attachClientTLS(
     self.destroy(error as Error);
   }
 }
+// The socket whose upgradeTLS() is feeding `initialData`.
+let adoptedByUpgrade: $Node.Socket | undefined;
 function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
   if (self.destroyed) return;
   const handle = connection._handle;
@@ -919,6 +925,7 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
     self.destroy();
     return;
   }
+  const adopter = handle[kAdoptedTLSRaw];
   try {
     // A user 'connection' listener that ran after the wrap may have queued plain writes, which must flush first.
     if (hasUnflushedWrites(connection)) {
@@ -926,9 +933,21 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
       options.initialData = connection.read(connection.readableLength) || undefined;
-      adoptTLSPair(self, connection, handle.upgradeTLS(options));
+      // Stands in for the raw half until upgradeTLS() returns: the handshake callbacks can run under it.
+      handle[kAdoptedTLSRaw] = self;
+      const outer = adoptedByUpgrade;
+      adoptedByUpgrade = self;
+      let pair;
+      try {
+        pair = handle.upgradeTLS(options);
+      } finally {
+        adoptedByUpgrade = outer;
+      }
+      if (self.destroyed) return;
+      adoptTLSPair(self, connection, pair);
     }
   } catch (error) {
+    handle[kAdoptedTLSRaw] = adopter;
     self.destroy(error as Error);
     return;
   }
@@ -957,7 +976,7 @@ function releaseTransport(transport: $Node.Socket) {
 }
 // The wrapped socket reports nothing and closes with the TLS socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L676-L688
 function closeWithTLSSocket(self: $Node.Socket, raw: SocketHandle) {
-  const tlsSocket: $Node.Socket | undefined = raw[kAdoptedTLSRaw];
+  const tlsSocket: $Node.Socket | undefined = raw[kAdoptedTLSRaw] ?? self._handle?.[kAdoptedTLSRaw];
   if (!tlsSocket || tlsSocket[kupgraded] !== self) return false;
   if (self.destroyed) return true;
   tlsSocket[kOwesRawClose] = true;
@@ -1424,8 +1443,10 @@ const SocketHandlers = {
       i += 1 + n;
     }
     let result;
+    const queued = self.writableLength;
     try {
       result = cb.$call(self, { servername: servername ?? false, protocols });
+      self[kQueuedByCallbacks] = (self[kQueuedByCallbacks] ?? 0) + self.writableLength - queued;
     } catch (err) {
       // Node: a throwing ALPNCallback refuses the connection (fatal
       // no_application_protocol alert) and surfaces the thrown error as
@@ -1449,8 +1470,8 @@ const SocketHandlers = {
   pskCallback(socket: $Node.SocketHandle<$Node.TLSSocket>, peerName) {
     const self = socket.data;
     const psk = self[kPsk];
-    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
-    if (self.destroyed || !psk || !self._handle) return;
+    // While upgradeTLS() is feeding `initialData`, the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (self.destroyed || !psk || !self._handle || adoptedByUpgrade === self) return;
     if (self.isServer) self.servername = socket.getServername();
     const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
     // The close of a transport comes later. A client's can be that of an earlier connection.
@@ -1479,9 +1500,11 @@ const SocketHandlers = {
       settled: false,
       suspended: false,
     };
+    const queued = socket?.writableLength ?? 0;
     try {
       // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/tls/wrap.js#L298
       cb.$call(socket, servername, onSNIResolution.bind(null, state));
+      if (socket) socket[kQueuedByCallbacks] = (socket[kQueuedByCallbacks] ?? 0) + socket.writableLength - queued;
     } catch (err) {
       state.settled = true;
       state.failed = toSNIError(err);
@@ -1517,9 +1540,10 @@ const SocketHandlers = {
     }
     if (isOfEarlierConnection(self, socket)) return void socket.close();
     socket[owner_symbol] = self;
+    if (self[kupgraded]?._handle?.[kAdoptedTLSRaw] === self) self._handle = socket;
     // Ahead of `oncomplete`: a 'connect' listener that writes sends the ClientHello, which has to offer the session.
     const session = self[bunTLSConnectOptions]?.session;
-    // On the native socket: an fd upgrade assigns `_handle` after `open`.
+    // On the native socket: a client's fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(typeof session === "string" ? Buffer.from(session, "latin1") : session);
     startPsk(self, socket);
     startNameCheckInHandshake(self, socket);
@@ -1603,6 +1627,9 @@ const SocketHandlers = {
       self.destroy(err);
       return;
     }
+    // Not under attachTLSEngine, which listens for kReadError: a destroyed stream still delivers what it had buffered.
+    const upgraded = self[kupgraded];
+    if (upgraded?.destroyed && upgraded.listenerCount(kReadError) === 0) return void self.destroy();
     self._securePending = false;
     self.secureConnecting = false;
     self._secureEstablished = !!success;
@@ -1661,6 +1688,18 @@ const SocketHandlers = {
     // uncaughtException; Bun's dispatch would route it to this table's error
     // handler instead. https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1107
     try {
+      if (server && hasEarlyWrites(self)) {
+        const onQueuedWrites = server[bunSocketServerOptions]?.[kOnQueuedWrites];
+        if (onQueuedWrites || server.listenerCount("secureConnection") > 0) {
+          onQueuedWrites?.(server, self);
+          self.once("finish", self.destroy);
+          self.resume();
+          // Nothing else may ever end it.
+          armHandshakeDeadline(server, self);
+          self.emit(kSecureConnectDone);
+          return;
+        }
+      }
       if (server) {
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1214-L1232
         if (!self.destroyed && self._releaseControl()) {
@@ -1760,6 +1799,12 @@ function onHandshakeDeadline(socket: $Node.TLSSocket) {
   socket.emit("timeout");
 }
 
+// A tls.Server announces no session that starts behind writes made outside its handshake callbacks.
+function hasEarlyWrites(self: $Node.TLSSocket) {
+  if (!self[kPreHandshakeWrite] || self._controlReleased) return false;
+  return self.writableEnded || self.writableLength > (self[kQueuedByCallbacks] ?? 0);
+}
+
 // 'close' listener: `this` is the socket.
 function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket) {
   socket[kTLSServer] = server;
@@ -1767,6 +1812,10 @@ function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket)
   socket.on("_tlsError", onSocketTLSError);
   socket.on("error", onSocketTLSError);
   socket.on("close", onSocketTLSClose);
+  armHandshakeDeadline(server, socket);
+}
+
+function armHandshakeDeadline(server: $Node.NetServer, socket: $Node.TLSSocket) {
   const handshakeTimeout = server._handshakeTimeout;
   if (!(handshakeTimeout! > 0)) return;
   // Node arms socket.setTimeout() on its TLSSocket. Here the program's own setTimeout() is on the same socket, and bytes that arrive mid-handshake must not put the deadline off.
@@ -3834,12 +3883,14 @@ Object.defineProperty(Server.prototype, "listening", {
 
 // node:http's listener is uWS's. Returns the handler table for the handles it accepts and their first `data`, where open() looks for the listener.
 // The two functions get (server, socket) ahead of 'connection' and of 'secureConnection'.
-Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk) {
+// onQueuedWrites gets them in place of onSecure, for a session that starts behind queued writes.
+Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk, onQueuedWrites) {
   this[bunSocketServerOptions] = {
     [kSocketClass]: SocketClass,
     [kOnAccepted]: onAccepted,
     [kOnSecure]: onSecure,
     [kPsk]: psk,
+    [kOnQueuedWrites]: onQueuedWrites,
   };
   return [serverHandlersFor(this), { _handle: { [owner_symbol]: this, onconnection } }];
 };

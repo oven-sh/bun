@@ -8486,7 +8486,7 @@ describe.concurrent("end(data) larger than the send buffer", () => {
 
   // In its own process: the rule that refuses the sends is process-wide.
   it.skipIf(isWindows || !socketFaultInjection.available())(
-    "write() in data() is refused while close() still sends what the TLS layer holds",
+    "write() in data() is refused while end() still sends what the TLS layer holds",
     async () => {
       await using proc = Bun.spawn({
         cmd: [
@@ -8530,7 +8530,7 @@ describe.concurrent("end(data) larger than the send buffer", () => {
           const [socket, peer] = await Promise.all([opened.promise, peerOpened.promise]);
           socket.write(Buffer.alloc(4 << 20, "a"));
           socketFaultInjection.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: -1, fd: socket.fd });
-          socket.close();
+          socket.end();
           peer.write("x");
           await read.promise;
           socketFaultInjection.clear();

@@ -16,12 +16,10 @@ export const escapePowershell = (code: string) => fmtBinding(code, "escape-power
 export const canonicalizeIP = $bindgen("answer_jsc.bind.ts", "canonicalizeIP");
 
 // Process-wide additions to the public keys no certificate chain may hold (blocked_spkis.cpp). `hash` is the SHA-256 of
-// a DER SubjectPublicKeyInfo.
-export const addBlockedSPKIForTesting: (hash: ArrayBufferView) => void = $newCppFunction(
-  "NodeTLS.cpp",
-  "addBlockedSPKIForTesting",
-  1,
-);
+// a DER SubjectPublicKeyInfo. With the two dates (seconds since the epoch), only server certificates issued after the
+// first or expiring after the second are refused.
+export const addBlockedSPKIForTesting: (hash: ArrayBufferView, lastNotBefore?: number, lastNotAfter?: number) => void =
+  $newCppFunction("NodeTLS.cpp", "addBlockedSPKIForTesting", 1);
 export const clearBlockedSPKIsForTesting: () => void = $newCppFunction("NodeTLS.cpp", "clearBlockedSPKIsForTesting", 0);
 
 /** Lays the one function that runs when the process exits, in front of the listeners of 'exit'. */

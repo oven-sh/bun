@@ -354,7 +354,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
             connected s => s.close(code),
             connecting c => c.close(),
             detached => {},
-            transport t => t.close(),
+            transport t => {
+                // Deliver no data behind a forceful close.
+                if IS_SSL && code != CloseCode::Normal {
+                    t.shutdown_read();
+                }
+                t.close()
+            },
         )
     }
 

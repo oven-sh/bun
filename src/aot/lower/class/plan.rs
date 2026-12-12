@@ -391,6 +391,8 @@ pub(super) fn plan_class(
         transform,
         field_semantics,
         static_field_semantics,
+        names_assigned_functions: configured == FieldSemantics::Assign
+            && !has_only_plain_fields(hir, class, transform),
         constructor: constructor.map(|member| hir[member].func),
         injection_point: InjectionPoint::Start,
         initializer_call: InitializerCall::AtThisBinding,

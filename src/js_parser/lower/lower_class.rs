@@ -39,6 +39,8 @@ struct ClassLoweringInfo {
     decorators: Decorators,
     use_define_for_class_fields: bool,
     use_define_for_static_fields: bool,
+    /// `this.x = () => {}` gives no name by itself.
+    names_assigned_functions: bool,
     /// Without a setter to call, a static field does what an assignment does. It is kept then,
     /// so that the class can still be tree-shaken.
     may_have_static_setters: bool,
@@ -425,6 +427,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             decorators,
             use_define_for_class_fields,
             use_define_for_static_fields,
+            names_assigned_functions: !use_define && !has_only_plain_fields(class),
             may_have_static_setters,
         })
     }
@@ -505,6 +508,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if analysis.kind == ElementKind::Field
             && analysis.may_move_initializer_into_ctor()
             && analysis.decorators != Decorators::Standard
+            && !self.info.names_assigned_functions
             && matches!(value.data, ExprData::EClass(class) if class.ts_decorators.is_empty())
         {
             p.name_to_keep = None;
@@ -908,8 +912,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         if let Some(mut value) = initializer.filter(|_| !analysis.should_omit_field_initializer) {
             // Otherwise the name would depend on `may_have_static_setters`.
-            if analysis.is_static {
-                value = Self::keep_function_name(p, value, key);
+            if analysis.is_static || self.info.names_assigned_functions {
+                value = Self::keep_name_in_output(p, value, key);
             }
             let assign = Expr::assign(member(this(key.loc), key), value);
             self.append_member(p.arena, analysis, assign);
@@ -956,6 +960,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         let key = Self::name_of_key(p, key);
         member(object(&[(key, value)], value.loc), key)
+    }
+
+    /// `bun run` folds `{ key: value }.key` in a function, unless the object has a second property.
+    fn keep_name_in_output(p: &P<'a, '_, TYPESCRIPT>, value: Expr, key: Expr) -> Expr {
+        if p.options.features.commonjs_at_runtime || !value.is_anonymous_named() {
+            return Self::keep_function_name(p, value, key);
+        }
+        let (key, loc) = (Self::name_of_key(p, key), value.loc);
+        let other = (string(p.arena, b"_", loc), number(0, loc));
+        member(object(&[other, (key, value)], loc), key)
     }
 
     fn name_of_key(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> Expr {
@@ -1581,7 +1595,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         let value = match self.name_to_keep {
             None => value,
-            Some(name) => Self::keep_function_name(p, value, string(p.arena, name, loc)),
+            Some(name) => Self::keep_name_in_output(p, value, string(p.arena, name, loc)),
         };
         call(Self::arrow(p, &self.out.temps, value, loc), &[], loc)
     }

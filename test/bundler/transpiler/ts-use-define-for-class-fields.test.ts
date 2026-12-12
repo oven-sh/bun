@@ -248,6 +248,16 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       ["static set 3", "a ", "set 1", "m ", "set 2", "a p", "c p,c", "p", ["p", "c"]],
     ],
     [
+      "fields next to accessors, standard decorators and computed keys name their functions",
+      `const dec = () => {};
+       let k = "g";
+       class A { @dec m() {} a = class { @dec x; }; b = class {}; c = () => {}; #d = () => {}; d = this.#d; }
+       class B { accessor x; e = function () {}; }
+       class C { f = class { @dec m() {} }; [k] = class { @dec x; }; }
+       log.push([A, B, C].flatMap(Class => Object.values(new Class())).map(value => value.name).join(" "));`,
+      ["a b c #d e f g"],
+    ],
+    [
       "an initializer does not see the names of the constructor",
       `class A { a = key("a"); b = typeof Map; constructor(key) { { var Map = key; } this.c = { key, Map }; } }
        log.push(new A(1));`,
@@ -259,6 +269,17 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       "index.ts": `${prelude}\n${code}\nconsole.log(JSON.stringify(log));`,
     });
     expect(await run(String(dir))).toEqual({ stdout: JSON.stringify(expected) + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("false: fields still name their functions when the output is transpiled again", async () => {
+    const tsconfig = { compilerOptions: { useDefineForClassFields: false } };
+    using dir = tempDir("udfcf-twice", {
+      "index.js": new Bun.Transpiler({ loader: "ts", tsconfig }).transformSync(`
+        class A { accessor x; a = () => {}; b = class { [process.pid] = 1; }; }
+        console.log(new A().a.name, new A().b.name);
+      `),
+    });
+    expect(await run(String(dir), "index.js")).toEqual({ stdout: "a b\n", stderr: "", exitCode: 0 });
   });
 
   test.concurrent("false: in node_modules, only plain instance fields are assigned", async () => {

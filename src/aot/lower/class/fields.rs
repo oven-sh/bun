@@ -306,6 +306,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) {
         let target = self.find_field_target(class, member);
         let names_function = semantics == FieldSemantics::Define
+            || self.file.class_plan(class).names_assigned_functions
             || self.file.hir[member].flags.contains(Flags::STATIC)
             || matches!(value, FieldValue::Decorated { .. });
         let function_name = match (names_function, target) {

@@ -107,6 +107,8 @@ pub(in crate::lower) struct ClassPlan {
     pub(in crate::lower) transform: ClassTransform,
     pub(in crate::lower) field_semantics: FieldSemantics,
     pub(in crate::lower) static_field_semantics: FieldSemantics,
+    /// Follows `names_assigned_functions` of the transpiler.
+    pub(in crate::lower) names_assigned_functions: bool,
     pub(in crate::lower) constructor: Option<FnId>,
     pub(in crate::lower) injection_point: InjectionPoint,
     pub(in crate::lower) initializer_call: InitializerCall,

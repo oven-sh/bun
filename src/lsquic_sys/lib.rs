@@ -200,7 +200,8 @@ unsafe extern "C" {
     pub safe fn us_nq_vtable_size() -> usize;
     pub safe fn us_nq_settings_size() -> usize;
     pub fn us_nq_settings_init(s: *mut lsquic_engine_settings, is_server: c_int, is_http: c_int);
-    /// `driver` is the `us_quic_driver_t` that owns the new engine.
+    /// `driver` is the `us_quic_driver_t` that owns the new engine. The engine copies `settings`, but
+    /// it borrows their ORIGIN payload: the `Settings` live until the driver destroys the engine.
     pub fn us_nq_engine_new(
         driver: *mut c_void,
         is_server: c_int,
@@ -253,11 +254,7 @@ unsafe extern "C" {
     fn us_nq_settings_set_max_h3_header_pairs(s: *mut lsquic_engine_settings, v: u16);
     fn us_nq_settings_set_max_h3_header_bytes(s: *mut lsquic_engine_settings, v: c_uint);
     fn us_nq_settings_set_allow_migration(s: *mut lsquic_engine_settings, v: c_int);
-    pub fn us_nq_settings_set_origin_blob(
-        s: *mut lsquic_engine_settings,
-        blob: *const u8,
-        len: usize,
-    );
+    fn us_nq_settings_set_origin_blob(s: *mut lsquic_engine_settings, blob: *const u8, len: usize);
     fn us_nq_settings_set_silent_close(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_cc_algo(s: *mut lsquic_engine_settings, v: c_uint);
 }
@@ -265,6 +262,8 @@ unsafe extern "C" {
 #[derive(PartialEq, Eq)]
 pub struct Settings {
     bytes: Vec<u8>,
+    /// What `es_origin_blob` in `bytes` points at.
+    origin_blob: Box<[u8]>,
 }
 
 impl Settings {
@@ -276,12 +275,13 @@ impl Settings {
     }
 
     /// Pre-encoded HTTP/3 ORIGIN frame payload (RFC 9412) the server sends
-    /// after SETTINGS. NOT copied — the caller must keep `blob` alive for
-    /// the engine's lifetime.
-    pub fn origin_blob(&mut self, blob: &[u8]) {
-        // SAFETY: `self.bytes` is the live settings blob; the caller
-        // guarantees `blob` outlives the engine (it lives on the endpoint).
-        unsafe { us_nq_settings_set_origin_blob(self.raw(), blob.as_ptr(), blob.len()) }
+    /// after SETTINGS. An engine borrows it from its settings: see `us_nq_engine_new`.
+    pub fn origin_blob(&mut self, blob: Box<[u8]>) {
+        self.origin_blob = blob;
+        let (ptr, len) = (self.origin_blob.as_ptr(), self.origin_blob.len());
+        // SAFETY: `self.bytes` is the live settings blob. The payload is on the heap, so it stays
+        // where it is when `self` moves.
+        unsafe { us_nq_settings_set_origin_blob(self.raw(), ptr, len) }
     }
 
     pub fn new(is_server: bool, is_http: bool) -> Self {
@@ -295,7 +295,10 @@ impl Settings {
                 is_http as c_int,
             )
         };
-        Self { bytes }
+        Self {
+            bytes,
+            origin_blob: Box::default(),
+        }
     }
     fn raw(&mut self) -> *mut lsquic_engine_settings {
         self.bytes.as_mut_ptr().cast()

@@ -1332,8 +1332,7 @@ impl QuicSession {
         }
         let cert_ok = {
             if let Some(endpoint) = self.endpoint_ref().filter(|_| ok && self.is_server()) {
-                let verify_client = endpoint.server_verify_client.get();
-                !verify_client
+                !endpoint.verifies_client()
                     || self
                         .hsk_snapshot
                         .get()

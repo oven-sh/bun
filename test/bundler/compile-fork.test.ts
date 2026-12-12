@@ -134,7 +134,12 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
 test.skipIf(!!unsupported).concurrent.each<string[]>([
   ["a path", "main.mjs", `fork("./kid.js")`],
   ["a path from its own folder", "main.mjs", `fork(path.join(import.meta.dirname, "kid.js"))`],
-  ["a path of a module that stays on disk", "main.mjs", `fork(path.join(import.meta.dirname, "kid.js"))`, "--compile-in-place"],
+  [
+    "a path of a module that stays on disk",
+    "main.mjs",
+    `fork(path.join(import.meta.dirname, "kid.js"))`,
+    "--compile-in-place",
+  ],
   ["a URL", "main.mjs", `fork(fileURLToPath(new URL("./kid.js", import.meta.url)))`],
   ["a variable", "main.mjs", `const file = path.resolve(import.meta.dirname, "./kid.js");\nfork(file)`],
   ["a path that require() resolves", "main.cjs", `fork(require.resolve("./kid.js"))`],

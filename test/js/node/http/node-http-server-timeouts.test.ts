@@ -329,13 +329,14 @@ describe("node:http server timeout enforcement", () => {
       expect(await responses(1)).toBe(1);
       idle.write("\r\n");
       expect(await responses(2)).toBe(2);
-      server.headersTimeout = server.requestTimeout = 100;
 
       // The sweep that closes this stalled upload has also checked the idle connection, whose last request is older.
       stalled = net.connect(port, "127.0.0.1");
       stalled.on("error", () => {});
       stalled.resume();
       stalled.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\nab");
+      await once(server, "request");
+      server.headersTimeout = server.requestTimeout = 100;
       await once(stalled, "close");
 
       idle.write("GET /3 HTTP/1.1\r\nHost: a\r\n\r\n");

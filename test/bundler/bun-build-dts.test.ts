@@ -150,6 +150,13 @@ describe.concurrent("bun build --dts", () => {
     expect(readdirSync(join(String(dir), "out"))).toContain("index.aot.ts");
   });
 
+  test("--no-bundle: an entry point that is data gets no declaration file", async () => {
+    using dir = tempDir("build-dts-no-bundle-data", { "a.json": `{ "a": 1 }`, "b.yaml": `a: 1` });
+    const built = await bun(String(dir), "build", "a.json", "b.yaml", "--outdir", "out", "--dts", "--no-bundle");
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["a.js", "b.js"]);
+    expect(built.exitCode).toBe(0);
+  });
+
   test("--no-bundle: a source outside the root directory that the types import gets a declaration file", async () => {
     using dir = tempDir("build-dts-no-bundle", {
       ...project,

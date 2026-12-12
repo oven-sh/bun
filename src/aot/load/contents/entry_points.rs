@@ -507,7 +507,9 @@ impl Mention {
         Some(Mention {
             named: named?,
             because: match start.place {
-                PlaceOfName::Constructor | PlaceOfName::Preload => FoundBecause::StartsWorker,
+                PlaceOfName::Constructor | PlaceOfName::Preload | PlaceOfName::ForkedProcess => {
+                    FoundBecause::StartsWorker
+                }
                 PlaceOfName::Elsewhere => FoundBecause::MayStartWorker,
             },
             started_at: Some((code.file_name(file).to_vec(), start.at.0)),
@@ -539,7 +541,7 @@ fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
         || !names.sought_from_unknown_folders.is_empty()
         || !names.written_arms_of_unknown_names.is_empty()
         || !names.guessed_arms.is_empty()
-        || !names.arms_of_makers_called_first.is_empty()
+        || !names.names_for_held_require.is_empty()
         || !names.followed_names.is_empty()
         || !names.under_parameters.is_empty()
 }
@@ -720,8 +722,8 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let arms = arms.map(|&(name, requires)| (name, requires, false, false));
                 let guessed = contents.names.guessed_arms.iter();
                 let arms = arms.chain(guessed.map(|&name| (name, true, true, false)));
-                let called_first = contents.names.arms_of_makers_called_first.iter();
-                let arms = arms.chain(called_first.map(|&name| (name, true, false, true)));
+                let held = contents.names.names_for_held_require.iter();
+                let arms = arms.chain(held.map(|&name| (name, true, false, true)));
                 let arms = arms.map(|it| (it, false));
                 let followed = contents.names.followed_names.iter();
                 let followed = followed.map(|&(name, requires)| (name, requires, false, true));
@@ -862,6 +864,12 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 named_by: None,
             }));
         }
+        let (forks, starts): (Vec<_>, Vec<_>) =
+            (starts.into_iter()).partition(|it| it.1.place == PlaceOfName::ForkedProcess);
+        if self.forks_run_program() {
+            let forks = forks.into_iter();
+            mentions.extend(forks.filter_map(|(file, start)| Mention::of_start(code, file, start)));
+        }
         if names_worker_constructor {
             let is_elsewhere = |it: &(FileId, &WorkerStart)| it.1.place == PlaceOfName::Elsewhere;
             let (elsewhere, sure): (Vec<_>, Vec<_>) = starts.into_iter().partition(is_elsewhere);
@@ -911,6 +919,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             Named::File { .. } | Named::Url { .. } | Named::Text { .. } => true,
         });
         mentions
+    }
+
+    /// What `bun test` forks is Bun, which reads the file from the disk.
+    fn forks_run_program(&self) -> bool {
+        !self.input.options.load.runs_tests
     }
 
     fn is_strict(&self) -> bool {
@@ -1812,6 +1825,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             let is_asked = |start: &&WorkerStart| match start.place {
                 PlaceOfName::Constructor => true,
                 PlaceOfName::Preload => false,
+                PlaceOfName::ForkedProcess => self.forks_run_program(),
                 PlaceOfName::Elsewhere => starts_out_of_sight,
             };
             for start in starts.filter(is_asked) {

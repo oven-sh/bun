@@ -497,6 +497,28 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
     (walks.into_inner(), codes)
 }
 
+/// How many files `bun check` of the project checks again if its threads take them in the order that `Request::order`
+/// says, and what it reports.
+pub(super) fn rechecks_of_bun_check(
+    files: &[(&str, &str)],
+    threads: usize,
+    order: u32,
+) -> (usize, Vec<String>) {
+    let disk = project_disk(files, threads);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let request = Request {
+        threads,
+        order,
+        ..check_request()
+    };
+    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let texts = report.diagnostics.iter();
+    let texts = texts.map(|it| String::from_utf8_lossy(&it.text).into_owned());
+    (report.tasks_run - report.files_checked, texts.collect())
+}
+
 pub(super) fn from_bun_check<T: Send + Sync>(
     files: &[(&str, &str)],
     read: impl Fn(&Files<'_>) -> T + Sync,

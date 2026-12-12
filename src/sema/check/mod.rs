@@ -137,10 +137,6 @@ pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text};
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
 
-/// A point in the check of a program: the rank of the file that is visited (`Files::rank_of_file`), then a number that
-/// grows with its walk. It's odd where `Checker::note_signatures_resolved` notes a type, and even between two such places.
-type PlaceInCheck = (u32, u32);
-
 /// The state of the checker at a `before_check_in_flow_loop` call.
 #[derive(Copy, Clone)]
 pub(super) struct CheckInFlowLoop {
@@ -223,7 +219,7 @@ macro_rules! buffered_fields {
             awaited_types mapped_prop_types reverse_mapped_cache reverse_mapped_prop_types optional_properties
             intersected_props
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
-            equivalent_base_types type_param_constraints enum_values type_param_defaults
+            equivalent_base_types disputed_synthetic_defaults type_param_constraints enum_values type_param_defaults
             circular_type_param_defaults conditionals
             mapped_param_constraints
             expr_types flows_too_deep calls call_return_types call_diagnostics diagnostics_of_re_resolved_calls
@@ -407,9 +403,6 @@ pub struct Program<'s> {
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
-    /// Where the check of a file that is checked for good first resolved the signatures of a cloned type parameter's
-    /// function type, or first compared the clone with another one: the lowest place. See `Checker::place_created`.
-    clones_created: Guarded<FxHashMap<TypeId, PlaceInCheck>>,
     /// See `Program::order_clones_as_created`.
     orders_clones_as_created: std::sync::atomic::AtomicBool,
     /// For each relation key under which the check of a generator compares two references, where it compares the
@@ -726,6 +719,9 @@ pub struct Program<'s> {
     /// `CachedTypeKindEquivalentBaseType`
     equivalent_base_types:
         ById<TypeId, Option<TypeId>, buffered!(equivalent_base_types), &'s Session>,
+    /// `synthetic_default_import_types` of the modules with `Files::has_disputed_synthetic_default`.
+    disputed_synthetic_defaults:
+        ById<TypeId, bool, buffered!(disputed_synthetic_defaults), &'s Session>,
     /// `constraint_of_type_param` of a type parameter, once it is final.
     type_param_constraints:
         ById<TypeId, Option<TypeId>, buffered!(type_param_constraints), &'s Session>,
@@ -925,7 +921,6 @@ impl<'s> Program<'s> {
             files_reporting_once: Default::default(),
             cycles_met: Default::default(),
             unions_awaited: Default::default(),
-            clones_created: Default::default(),
             orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
             only_checked_file,
@@ -1026,6 +1021,7 @@ impl<'s> Program<'s> {
             constraints: ById::new_in(session),
             plain_global_refs: ById::new_in(session),
             equivalent_base_types: ById::new_in(session),
+            disputed_synthetic_defaults: ById::new_in(session),
             type_param_constraints: ById::new_in(session),
             enum_values: ByNodeIndirect::new_in(&enum_members, session),
             type_param_defaults: ById::new_in(session),
@@ -1061,7 +1057,6 @@ impl<'s> Program<'s> {
         *self.files_reporting_once.get_mut() = Default::default();
         *self.cycles_met.get_mut() = Vec::new();
         *self.unions_awaited.get_mut() = FxHashMap::default();
-        *self.clones_created.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
         *self.circular_constraint_origins_of_transforms.get_mut() = Vec::new();
@@ -1537,6 +1532,7 @@ impl<'s> Program<'s> {
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
             clones_created: Default::default(),
+            sorts_clones_as_met: Default::default(),
             exporting_modules_built: None,
             signatures_resolved_by_walk: 0,
             function_types_resolved_by_walk: Default::default(),
@@ -2864,9 +2860,11 @@ pub struct Checker<'p, 's> {
     unions_awaited: FxHashMap<TypeId, u32>,
     /// What the task adds to `Program::cycles_met` when it commits.
     cycles_met: Vec<(FileId, u64)>,
-    /// What the task adds to `Program::clones_created` with the commit that follows a file. True for a place that
-    /// `place_created` has returned, which never changes after that.
-    clones_created: std::cell::RefCell<FxHashMap<TypeId, (PlaceInCheck, bool)>>,
+    /// The clones of type parameters that the walk of the visited file has met: which of the types that
+    /// `note_signatures_resolved` has noted has them, by number.
+    clones_created: FxHashMap<TypeId, u32>,
+    /// See `members_as_met`.
+    sorts_clones_as_met: std::cell::Cell<bool>,
     /// What the task makes `Program::exporting_modules` with the commit that follows a file. See `exporting_modules`.
     exporting_modules_built: Option<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
     /// The number of types that `note_signatures_resolved` has noted in the walk of the visited file.

@@ -1177,7 +1177,10 @@ const UNREAD_NAME_OF_AN_INDEX: [(&str, &str); 5] = [
         "p/index.mjs",
         "export * from './owner.cjs'; export { w } from './owner.cjs';",
     ),
-    ("p/owner.cjs", "module.exports = { w: 1, z: 2 };"),
+    (
+        "p/owner.cjs",
+        "console.log(); module.exports = { w: 1, z: 2 };",
+    ),
 ];
 
 #[test]
@@ -1189,6 +1192,16 @@ fn unread_import_stays_where_the_link_looks_its_name_up() {
             "p/index.mjs: p/owner.cjs",
             "page.mjs: p/index.mjs"
         ]
+    );
+}
+
+#[test]
+fn unread_import_goes_where_its_name_is_always_there() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    files[4].1 = "module.exports = { w: 1, z: 2 };";
+    assert_eq!(
+        describe_imports(&files),
+        ["main.mjs: page.mjs", "p/index.mjs: p/owner.cjs"]
     );
 }
 

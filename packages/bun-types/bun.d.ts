@@ -3872,9 +3872,10 @@ declare module "bun" {
      * `bun compile` compiles a package from its `.aot.ts` files where the `"aot"`
      * condition in the `"exports"` of its `package.json` names them. Every other tool reads
      * `index.js` and `index.d.ts`. `"compilerOptions"` in the `package.json` says how strict they
-     * are. Without it they are checked as `strict`.
+     * are. Without it they are checked as `strict`. The `.aot.ts` files are experimental.
      *
-     * The files are in `outputs` with `kind: "asset"`. They are written to `outdir` if there is one.
+     * The files are in `outputs` with `kind: "declaration"` or `kind: "aot-source"`.
+     * They are written to `outdir` if there is one.
      * Can't be used with `compile`.
      *
      * @default false
@@ -4209,6 +4210,7 @@ declare module "bun" {
      * ```
      *
      * @default false
+     * @experimental
      */
     trim?: boolean | TrimOptions;
     outfile?: string;
@@ -4246,7 +4248,7 @@ declare module "bun" {
      *
      * @default false
      */
-    allowCodeFromDisk?: boolean;
+    aotAllowCodeFromDisk?: boolean;
     /**
      * Whether the standalone executable loads .env files when it runs
      *
@@ -4292,9 +4294,12 @@ declare module "bun" {
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
      *
+     * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
+     *
      * Equivalent CLI flag: `--aot`
      *
      * @default false
+     * @experimental
      */
     aot?: boolean;
     /**
@@ -4333,7 +4338,7 @@ declare module "bun" {
      *
      * Equivalent CLI flag: `--explain`
      */
-    aotExplain?: AotReport | AotReport[];
+    explain?: AotReport | AotReport[] | false;
     /**
      * With `aot`: add run-time checks, so that a bug in the compiler is harder to turn into a memory
      * bug. Each name costs speed, and none is on unless it is listed here.
@@ -4341,7 +4346,7 @@ declare module "bun" {
      * - `"proof-checks"`: check the type that the compiler has proven of a value again at each read,
      *   and check again what the compiler remembers from earlier code. Objects stay on the heap, not
      *   on the stack. The build also runs the compiler's own verifier.
-     * - `"ignore-told-ranges"`: check every index against the length, where the index is used.
+     * - `"bounds-checks"`: check every index against the length, where the index is used.
      *
      * A check that fails aborts the process.
      *
@@ -4962,7 +4967,7 @@ declare module "bun" {
     path: string;
     loader: Loader;
     hash: string | null;
-    kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode";
+    kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode" | "declaration" | "aot-source";
     sourcemap: BuildArtifact | null;
   }
 

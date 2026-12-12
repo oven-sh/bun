@@ -2564,6 +2564,16 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                             (kind, difference)
                         };
                         let baseline = |kind: Kind| {
+                            // This baseline is that of `tsc --singleThreaded`, whose only checker orders the members of a
+                            // union by what it met in `a.ts`. Otherwise tsc checks `b.ts` with another checker, and prints
+                            // what `bun check` prints, as if it had checked `b.ts` first.
+                            let configured = match (&configured[..], kind) {
+                                (
+                                    "clonedTypeParameterUnionOrder(checkorder=default)",
+                                    Kind::Types,
+                                ) => "clonedTypeParameterUnionOrder(checkorder=reverse)",
+                                (configured, _) => configured,
+                            };
                             setup.read(&format!(
                                 "{}/{configured}.{}",
                                 suite.baselines,

@@ -15,8 +15,7 @@ use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{ENDS_OF_MAIN, subpath_named_after};
 use bun_sema_driver::typed_files::typed_path_beside;
 
-use super::declarations::{declaration_path_beside, is_declaration_file};
-use super::typed_files::is_typed_file;
+use super::declarations::declaration_path_beside;
 use super::{LibraryError, Project, URL_SYNTAX, absolute_path};
 use crate::cli::check_command::{CompilerOptions, declaration_file_beside};
 use crate::cli::compile_command::build::asset_output_file;
@@ -144,10 +143,12 @@ fn subpath_of(bundle: &OutputFile, root_directory: &[u8]) -> Vec<u8> {
 }
 
 fn find_exported_files(root_directory: &[u8], output_files: &[OutputFile]) -> Vec<ExportedFile> {
-    let declarations = output_files.iter().filter(|file| is_declaration_file(file));
-    let declarations: Vec<Vec<u8>> = declarations.map(posix_dest_path).collect();
-    let typed_files = output_files.iter().filter(|file| is_typed_file(file));
-    let typed_files: Vec<Vec<u8>> = typed_files.map(posix_dest_path).collect();
+    let paths_of = |kind: OutputKind| -> Vec<Vec<u8>> {
+        let files = output_files.iter().filter(|file| file.output_kind == kind);
+        files.map(posix_dest_path).collect()
+    };
+    let declarations = paths_of(OutputKind::Declaration);
+    let typed_files = paths_of(OutputKind::AotSource);
     let entry_points = output_files.iter().filter(|file| {
         file.output_kind == OutputKind::EntryPoint && file.loader.is_javascript_like()
     });

@@ -105,12 +105,12 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
         Kind::Js(loader) => {
             let printed = {
                 let _store = StoreScope::enter();
-                let (arena, comments) = (Arena::new(), OnceLock::new());
+                let (arena, beside) = (Arena::new(), BesideAst::default());
                 let source = bun_ast::Source::init_path_string(path, bytes);
-                let mut ast = parse_js(&arena, &source, loader, options, &comments)?;
+                let mut ast = parse_js(&arena, &source, loader, options, &beside)?;
                 let symbols = take_symbols(&mut ast);
                 relayout(&arena, &mut ast, options.relayout)?;
-                print_js(&arena, &ast, symbols, &source, options, comments.get())
+                print_js(&arena, &ast, symbols, &source, options, &beside)
             };
             printed.map(|printed| printed.decode(bytes))
         }
@@ -127,9 +127,9 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
         return normalize(path, bytes, options);
     };
     let _store = StoreScope::enter();
-    let (arena, comments) = (Arena::new(), OnceLock::new());
+    let (arena, beside) = (Arena::new(), BesideAst::default());
     let source = bun_ast::Source::init_path_string(path, bytes);
-    parse_js(&arena, &source, loader, options, &comments).map(|_| Normalized {
+    parse_js(&arena, &source, loader, options, &beside).map(|_| Normalized {
         text: Vec::new(),
         map: Vec::new(),
         imports: Vec::new(),
@@ -360,14 +360,14 @@ impl Renaming {
 struct Input<'t> {
     source: bun_ast::Source<'t>,
     arena: Arena,
-    comments: OnceLock<Vec<bun_ast::Range>>,
+    beside: BesideAst,
 }
 
 impl<'t> Input<'t> {
     fn new(path: &'t [u8], bytes: &'t [u8]) -> Self {
         Input {
             arena: Arena::new(),
-            comments: OnceLock::new(),
+            beside: BesideAst::default(),
             source: bun_ast::Source::init_path_string(path, bytes),
         }
     }
@@ -379,21 +379,29 @@ fn print_with<'a>(
     Input {
         source,
         arena,
-        comments,
+        beside,
     }: &'a Input<'a>,
     loader: bun_ast::Loader,
     options: Options,
     also_apart: bool,
     symbols_for: impl FnOnce(Locals<'a>) -> Option<SymbolsToPrint<'a>>,
 ) -> Option<(Printed, Option<Printed>)> {
-    let mut ast = parse_js(arena, source, loader, options, comments)?;
+    let mut ast = parse_js(arena, source, loader, options, beside)?;
     let locals = Locals::take_from(&mut ast)?;
     let as_parsed = also_apart.then(|| locals.symbols.iter().map(copy_symbol).collect());
     let (symbols, renamed) = symbols_for(locals)?;
     relayout(arena, &mut ast, options.relayout)?;
-    let printed = print_js(arena, &ast, symbols, source, options, comments.get())?;
-    let apart = (as_parsed.filter(|_| renamed))
-        .and_then(|it| print_js(arena, &ast, it, source, options.without_source_map(), None));
+    let printed = print_js(arena, &ast, symbols, source, options, beside)?;
+    let apart = (as_parsed.filter(|_| renamed)).and_then(|it| {
+        print_js(
+            arena,
+            &ast,
+            it,
+            source,
+            options.without_source_map(),
+            beside,
+        )
+    });
     Some((printed, apart))
 }
 
@@ -527,12 +535,18 @@ impl Drop for StoreScope {
     }
 }
 
+#[derive(Default)]
+struct BesideAst {
+    comments: OnceLock<Vec<bun_ast::Range>>,
+    import_attributes: OnceLock<Vec<bun_ast::ImportAttributes>>,
+}
+
 fn parse_js<'a>(
     arena: &'a Arena,
     source: &'a bun_ast::Source<'a>,
     loader: bun_ast::Loader,
     options: Options,
-    comments: &'a OnceLock<Vec<bun_ast::Range>>,
+    beside: &'a BesideAst,
 ) -> Option<Box<bun_ast::Ast<'a>>> {
     let mut opts = bun_js_parser::ParserOptions::init(Default::default(), loader);
     // Print what is there: no dead-code removal, no macro execution, no import trimming.
@@ -543,9 +557,11 @@ fn parse_js<'a>(
     // A call marked `@__PURE__` still runs unless a bundler removes it, so it is not dead code.
     opts.ignore_dce_annotations = true;
     opts.keep_directives = true;
-    opts.comments = (options.relayout && options.source_map).then_some(comments);
+    opts.comments = (options.relayout && options.source_map).then_some(&beside.comments);
+    opts.import_attributes = Some(&beside.import_attributes);
     // Accept the same syntax as the runtime.
     opts.features.top_level_await = true;
+    opts.reject_ambiguous_await = true;
     opts.features.standard_decorators = !loader.is_typescript();
     opts.transform_only = true;
     opts.suppress_warnings_about_weird_code = true;
@@ -625,7 +641,7 @@ fn print_js<'a>(
     symbols: Vec<Symbol>,
     source: &'a bun_ast::Source<'a>,
     options: Options,
-    comments: Option<&Vec<bun_ast::Range>>,
+    beside: &'a BesideAst,
 ) -> Option<Printed> {
     let imports: Vec<Vec<u8>> = ast
         .import_records
@@ -648,6 +664,7 @@ fn print_js<'a>(
         import_meta_ref: ast.import_meta_ref,
         source_map_handler: Some(&chunk),
         internal_source_map: true,
+        import_attributes: beside.import_attributes.get().map_or(&[], |it| it),
         mangled_props: None,
         ..Default::default()
     };
@@ -667,7 +684,12 @@ fn print_js<'a>(
         map: chunk.into_inner(),
         imports,
         hashbang: ast.hashbang.slice().to_vec(),
-        comments: comments.cloned().unwrap_or_default(),
+        comments: (beside
+            .comments
+            .get()
+            .filter(|_| options.source_map)
+            .cloned())
+        .unwrap_or_default(),
     })
 }
 
@@ -711,7 +733,11 @@ impl Printed {
         // The printer leaves the hashbang to its caller. The hashbang decides what runs the file, so it
         // is kept as the first line of the output.
         if !hashbang.is_empty() {
-            text = [&hashbang, b"\n".as_slice(), text.as_slice()].concat();
+            let has_cr = source
+                .get(hashbang.len()..)
+                .is_some_and(|it| it.starts_with(b"\r\n"));
+            let end: &[u8] = if has_cr { b"\r\n" } else { b"\n" };
+            text = [&hashbang, end, text.as_slice()].concat();
             for point in &mut map {
                 point.gen_line += 1;
             }
@@ -1290,7 +1316,8 @@ fn normalize_json(path: &[u8], bytes: &[u8]) -> Option<Normalized> {
     let _store = StoreScope::enter();
     let arena = Arena::new();
     let source = bun_ast::Source::init_path_string(path, bytes);
-    let expr = bun_parsers::json::parse_utf8(&source, &bun_ast::Log::init(), &arena).ok()?;
+    let expr =
+        bun_parsers::json::parse_utf8_impl::<true>(&source, &bun_ast::Log::init(), &arena).ok()?;
     let mut writer = bun_js_printer::BufferWriter::init();
     writer.append_newline = true;
     let mut printer = bun_js_printer::BufferPrinter::init(writer);

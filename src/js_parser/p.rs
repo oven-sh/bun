@@ -246,6 +246,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_import_meta: bool,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
+    /// For `Options::import_attributes`.
+    pub(crate) import_attributes: Vec<bun_ast::ImportAttributes>,
     pub(crate) fn_or_arrow_data_parse: FnOrArrowDataParse,
     pub(crate) fn_or_arrow_data_visit: FnOrArrowDataVisit,
     /// Only with `Features::lists_loads`
@@ -9291,6 +9293,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_import_meta: false,
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,
+            import_attributes: Vec::new(),
             fn_or_arrow_data_parse,
             fn_or_arrow_data_visit: FnOrArrowDataVisit::default(),
             while_loading: Default::default(),

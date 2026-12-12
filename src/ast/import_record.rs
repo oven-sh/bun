@@ -10,6 +10,14 @@ use bun_paths::fs::Path;
 // `bun_ast::import_record::{ImportKind, Index, Loader}` keep resolving.
 pub use crate::{ImportKind, Index, Loader};
 
+/// `with { type: "json" }`, as written.
+pub struct ImportAttributes {
+    /// The start of `ImportRecord::range`.
+    pub path: crate::Loc,
+    pub is_assert: bool,
+    pub pairs: Vec<(Box<[u8]>, Box<[u8]>)>,
+}
+
 pub struct ImportRecord<'a> {
     pub range: Range,
     pub path: Path<'a>,

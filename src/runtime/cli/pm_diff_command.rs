@@ -1255,13 +1255,18 @@ fn is_only_read(path: &[u8], text: &[u8]) -> bool {
 fn reads_crlf_as_lf(path: &[u8], text: &[u8]) -> bool {
     #[rustfmt::skip]
     const ALSO: &[&[u8]] = &[
-        b".bat", b".c", b".cc", b".cmd", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
+        b".c", b".cc", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
         b".hpp", b".htm", b".html", b".jsonc", b".less", b".mdx", b".ps1", b".py", b".scss", b".svelte",
         b".svg", b".toml", b".vue", b".xml", b".yaml", b".yml",
     ];
+    let extension = bun_paths::extension(path).to_ascii_lowercase();
+    // cmd.exe can miss a label after a bare `\n`.
+    let is_all_crlf =
+        || strings::count_char(text, b'\n') == strings::split(text, b"\r\n").count() - 1;
     normalize::kind_for(path).is_some()
         || is_only_read(path, text)
-        || ALSO.contains(&&*bun_paths::extension(path).to_ascii_lowercase())
+        || (ALSO.contains(&&*extension)
+            || matches!(&*extension, b".bat" | b".cmd") && is_all_crlf())
             && !text.starts_with(b"#!")
 }
 
@@ -2447,6 +2452,16 @@ fn collect_notes(
                 &[(BStr::new(c.path)).to_string()],
             ));
         }
+        if is_gyp_entry(c.path) && c.new.is_some() && c.old != c.new {
+            notes.push(note!(
+                colors,
+                "<b>{}<r> {} <d>(node-gyp can run it on install)<r>",
+                &[
+                    BStr::new(c.path).to_string(),
+                    (if c.old.is_none() { "added" } else { "changed" }).to_string(),
+                ],
+            ));
+        }
     }
     let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
     if !invisible.is_empty() {
@@ -2761,6 +2776,25 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
     pairs
 }
 
+/// A package that has one, and no `install` or `preinstall` script, gets `node-gyp rebuild` as its `install` script.
+fn is_gyp_entry(path: &[u8]) -> bool {
+    !strings::contains_char(path, b'/') && bun_paths::extension(path).eq_ignore_ascii_case(b".gyp")
+}
+
+/// What a tool runs that takes the first of two equal keys, and what one runs that takes the last, like npm.
+fn script_readings<'b>(json: &bun_ast::Expr, name: &[u8], bump: &'b Bump) -> [Option<&'b [u8]>; 2] {
+    let last = |of: &bun_ast::Expr, name: &[u8]| {
+        (of.data.e_object()?.properties.slice().iter().rev())
+            .find(|p| p.key.as_ref().and_then(|key| key.as_string(bump)) == Some(name))?
+            .value
+    };
+    [
+        json.get(b"scripts").and_then(|it| it.get(name)),
+        last(json, b"scripts").and_then(|it| last(&it, name)),
+    ]
+    .map(|script| script?.as_string(bump))
+}
+
 fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors: bool) {
     const NAME: &[u8] = b"package.json";
     if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
@@ -2851,28 +2885,48 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"preinstall",
         b"install",
         b"postinstall",
+        b"preprepare",
         b"prepare",
+        b"postprepare",
         b"prepublish",
         b"preuninstall",
         b"postuninstall",
     ];
-    let old_scripts = old.file.get_object(b"scripts");
-    let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
-        match (o, n) {
-            (None, Some(n)) => notes.push(note!(
+        let [old, new] = [&old, &new].map(|side| script_readings(&side.file, key, &bump));
+        let [first, last] = [0, 1].map(|i| match (old[i], new[i]) {
+            (None, Some(n)) => Some(note!(
                 colors,
                 "<b>{}<r> script added: <cyan>{}<r>",
                 &[(BStr::new(key)).to_string(), (BStr::new(n)).to_string()],
             )),
-            (Some(o), Some(n)) if o != n => notes.push(note!(
+            (Some(o), Some(n)) if o != n => Some(note!(
                 colors,
                 "<b>{}<r> script changed: <cyan>{}<r>",
                 &[(BStr::new(key)).to_string(), (BStr::new(n)).to_string()],
             )),
-            _ => {}
+            _ => None,
+        });
+        let last = last.filter(|it| first.as_ref() != Some(it));
+        notes.extend(first.into_iter().chain(last));
+    }
+    if let Some(gyp) = right.files.keys().find(|path| is_gyp_entry(path)) {
+        let [old, new] = [&old, &new].map(|side| {
+            let [install, preinstall] = [&b"install"[..], b"preinstall"]
+                .map(|name| script_readings(&side.file, name, &bump));
+            [0, 1].map(|i| {
+                [install[i], preinstall[i]]
+                    .iter()
+                    .flatten()
+                    .all(|it| it.is_empty())
+            })
+        });
+        if old.into_iter().zip(new).any(|it| it == (false, true)) {
+            notes.push(note!(
+                colors,
+                "no install script any more, so node-gyp runs <b>{}<r> on install",
+                &[BStr::new(gyp).to_string()],
+            ));
         }
     }
     for field in [
@@ -2965,6 +3019,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"libc",
         b"bundleDependencies",
         b"bundledDependencies",
+        b"peerDependenciesMeta",
+        b"gypfile",
     ] {
         // Compare the full values. Only the text shown in a note is truncated.
         let mut is_complete = true;
@@ -3266,7 +3322,9 @@ impl Style {
             return;
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
-        let text = (text.strip_suffix(b"\r").filter(|_| !self.shows_cr)).unwrap_or(text);
+        let text = (text.strip_suffix(b"\r"))
+            .filter(|_| !self.shows_cr && !text.starts_with(b"#!"))
+            .unwrap_or(text);
         // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
         let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));
         let parts = [&text[..lo], &text[lo..hi], &text[hi..]].map(defang);
@@ -3884,11 +3942,18 @@ fn origin_of(norm: &normalize::Normalized) -> Vec<(u32, u32)> {
 /// What the terminal view compares and shows for a text file: line-ending CRs dropped.
 fn view_bytes(bytes: &[u8], style: Style) -> std::borrow::Cow<'_, [u8]> {
     // A missing newline at EOF is the patch's business (`\ No newline…`), not a visible -/+ pair of equal lines.
-    let terminated = bytes.is_empty() || bytes.ends_with(b"\n");
+    // After a backslash, a shell reads it.
+    let terminated =
+        bytes.is_empty() || bytes.ends_with(b"\n") || style.shows_cr && bytes.ends_with(b"\\");
     let drops_cr = !style.shows_cr && strings::contains_char(bytes, b'\r');
     if drops_cr || !terminated {
         let mut v = if drops_cr {
-            strip_cr(bytes)
+            // The kernel hands the `\r` of a `#!` line to the interpreter.
+            let hashbang = bytes
+                .starts_with(b"#!")
+                .then(|| strings::index_of_char_usize(bytes, b'\n'));
+            let (hashbang, rest) = bytes.split_at(hashbang.flatten().unwrap_or(0));
+            [hashbang, &strip_cr(rest)].concat()
         } else {
             bytes.to_vec()
         };
@@ -4002,9 +4067,8 @@ fn render_ops(
                 pos,
             );
             let idx = start + k;
-            if !style.pretty
-                && ((Some(idx) == last_old && old_unterminated)
-                    || (Some(idx) == last_new && new_unterminated))
+            if (Some(idx) == last_old && old_unterminated)
+                || (Some(idx) == last_new && new_unterminated)
             {
                 change.hunks.extend_from_slice(NO_NEWLINE_MARKER);
             }

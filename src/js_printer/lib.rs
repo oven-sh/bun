@@ -1300,6 +1300,8 @@ pub struct Options<'a> {
     pub source_map_handler: Option<SourceMapHandler<'a>>,
     /// `print_ast` hands `source_map_handler` an `InternalSourceMap` whatever the platform.
     pub internal_source_map: bool,
+    /// Sorted by `path`.
+    pub import_attributes: &'a [bun_ast::ImportAttributes],
     pub target: bun_ast::Target,
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
@@ -1383,6 +1385,7 @@ impl<'a> Default for Options<'a> {
             indent: Indentation::default(),
             source_map_handler: None,
             internal_source_map: false,
+            import_attributes: &[],
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
@@ -5538,6 +5541,7 @@ pub(crate) mod __gated_printer {
 
                     let import_record = self.import_record(s.import_record_index as usize);
                     self.print_import_record_path(import_record);
+                    self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
                     if let Some(mi) = self.module_info() {
@@ -5707,6 +5711,7 @@ pub(crate) mod __gated_printer {
 
                     self.print_whitespacer(ws!(b"} from "));
                     self.print_import_record_path(import_record);
+                    self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
                     if self.module_info.is_some() {
@@ -6162,6 +6167,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_import_record_path(record);
+                    self.print_import_attributes(record);
 
                     // backwards compatibility: previously, we always stripped type
                     if self.dialect == Dialect::BunJs {
@@ -6411,6 +6417,27 @@ pub(crate) mod __gated_printer {
             }
             self.prev_stmt_tag = new_tag;
             Ok(())
+        }
+
+        fn print_import_attributes(&mut self, record: &ImportRecord) {
+            let all = self.options.import_attributes;
+            let Ok(index) = all.binary_search_by_key(&record.range.loc.start, |it| it.path.start)
+            else {
+                return;
+            };
+            let attributes = &all[index];
+            self.print(if attributes.is_assert {
+                &b" assert {"[..]
+            } else {
+                b" with {"
+            });
+            for (i, (key, value)) in attributes.pairs.iter().enumerate() {
+                self.print(if i == 0 { &b" "[..] } else { b", " });
+                self.print_clause_alias(key);
+                self.print(b": ");
+                self.print_string_literal_utf8(value, false);
+            }
+            self.print(b" }");
         }
 
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {

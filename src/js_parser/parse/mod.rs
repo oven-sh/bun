@@ -897,6 +897,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             p.lexer.next()?;
+            if p.fn_or_arrow_data_parse.is_top_level {
+                p.check_ambiguous_await();
+            }
 
             let raw2 = p.lexer.raw();
             let mut value = if p.lexer.token == T::TIdentifier && raw2 == b"using" {
@@ -1329,6 +1332,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(G::DeclList::from_arena_slice(&decls))
     }
 
+    /// At the token after a top-level `await`.
+    pub(crate) fn check_ambiguous_await(&mut self) {
+        if !self.options.reject_ambiguous_await {
+            return;
+        }
+        let is_ambiguous = match self.lexer.token {
+            // An operator, or the start of a regular expression or of JSX.
+            T::TSlash | T::TSlashEquals | T::TLessThan => true,
+            // A statement or an expression, which decides what a `/` after its end is.
+            T::TOpenBrace | T::TFunction | T::TClass | T::TAt => self.lexer.has_newline_before,
+            _ => self.lexer.has_newline_before && self.lexer.is_contextual_keyword(b"async"),
+        };
+        if is_ambiguous {
+            self.log().add_range_error(
+                Some(self.source),
+                self.lexer.range(),
+                b"This has another meaning where \"await\" is a name",
+            );
+        }
+    }
+
     pub(crate) fn parse_path(&mut self) -> Result<ParsedPath<'a>, Error> {
         let p = self;
         let text = p.lexer.utf8_string_value()?;
@@ -1356,6 +1380,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.lexer.is_contextual_keyword(b"assert") || p.lexer.token == T::TWith
             )
         {
+            let mut as_written =
+                (p.options.import_attributes.is_some()).then(|| bun_ast::ImportAttributes {
+                    path: path.loc,
+                    is_assert: p.lexer.token != T::TWith,
+                    pairs: Vec::new(),
+                });
             p.lexer.next()?;
             p.lexer.expect(T::TOpenBrace)?;
 
@@ -1398,13 +1428,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     break 'brk None;
                 };
+                let key = match p.lexer.token {
+                    T::TStringLiteral => p.lexer.utf8_string_value()?,
+                    _ => p.lexer.identifier,
+                };
 
                 p.lexer.next()?;
                 p.lexer.expect(T::TColon)?;
 
                 p.lexer.expect(T::TStringLiteral)?;
                 let string_literal_text = p.lexer.utf8_string_value()?;
-                if let Some(attr) = supported_attribute {
+                if let Some(as_written) = &mut as_written {
+                    (as_written.pairs).push((key.into(), string_literal_text.into()));
+                } else if let Some(attr) = supported_attribute {
                     match attr {
                         SupportedAttribute::Type => {
                             let type_attr = string_literal_text;
@@ -1449,6 +1485,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             p.lexer.expect(T::TCloseBrace)?;
+            p.import_attributes.extend(as_written);
         }
 
         Ok(path)

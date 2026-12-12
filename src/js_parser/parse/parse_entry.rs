@@ -130,8 +130,13 @@ pub struct Options<'a> {
     /// has its string value, an escaped spelling of `"use strict"` is dropped, and the prologue
     /// of the file moves to `Ast.directives`.
     pub keep_directives: bool,
+    /// In a script `await` is a name. It is an error if what follows a top-level `await` has other
+    /// tokens there than in a module.
+    pub reject_ambiguous_await: bool,
     /// Gets where the comments are.
     pub comments: Option<&'a std::sync::OnceLock<Vec<bun_ast::Range>>>,
+    /// Gets the import attributes, in the order of the file. The parser then does not act on them.
+    pub import_attributes: Option<&'a std::sync::OnceLock<Vec<bun_ast::ImportAttributes>>>,
     pub preserve_unused_imports_ts: bool,
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
@@ -199,7 +204,7 @@ impl<'a> Options<'a> {
     ///   user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
-    /// - `comments` — nothing is lexed.
+    /// - `comments`, `import_attributes` — nothing is lexed.
     pub fn clone_for_lazy_export(&self) -> Options<'a> {
         let f = &self.features;
         Options {
@@ -208,7 +213,9 @@ impl<'a> Options<'a> {
             keep_names: self.keep_names,
             ignore_dce_annotations: self.ignore_dce_annotations,
             keep_directives: self.keep_directives,
+            reject_ambiguous_await: self.reject_ambiguous_await,
             comments: None,
+            import_attributes: None,
             preserve_unused_imports_ts: self.preserve_unused_imports_ts,
             use_define_for_class_fields: self.use_define_for_class_fields,
             suppress_warnings_about_weird_code: self.suppress_warnings_about_weird_code,
@@ -331,7 +338,9 @@ impl<'a> Options<'a> {
             keep_names: true,
             ignore_dce_annotations: false,
             keep_directives: false,
+            reject_ambiguous_await: false,
             comments: None,
+            import_attributes: None,
             preserve_unused_imports_ts: false,
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
@@ -2562,6 +2571,9 @@ impl<'a, 'log> Parser<'a, 'log> {
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
         if let Some(comments) = p.options.comments {
             let _ = comments.set(core::mem::take(&mut p.lexer.all_comments));
+        }
+        if let Some(attributes) = p.options.import_attributes {
+            let _ = attributes.set(core::mem::take(&mut p.import_attributes));
         }
 
         if reject_import_statements {

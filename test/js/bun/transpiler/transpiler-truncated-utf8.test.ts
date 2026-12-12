@@ -44,3 +44,7 @@ describe.skipIf(!(isLinux || isMacOS))("Bun.Transpiler.transformSync with trunca
     });
   });
 });
+
+test("a statement after a truncated sequence in the last comment is kept", () => {
+  expect(new Bun.Transpiler().transformSync(Buffer.from("f()//\xF0\na", "latin1"))).toBe("f();\na;\n");
+});

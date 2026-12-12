@@ -1349,6 +1349,8 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  const bang = ["- #!/usr/bin/env node", "+ #!/usr/bin/env node^M"];
+  const min = Buffer.alloc(400, "f();").toString();
   test.each([
     ["guard.sh", "false && \\\n  run\n", "false && \\\r\n  run\n", ["- false && \\", "+ false && \\^M"]],
     ["install", "exit\nrun\n", "exit\r\nrun\r\n", ["- exit", "- run", "+ exit^M", "+ run^M"]],
@@ -1359,7 +1361,15 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     ["UP.SH", "exit\n", "exit\r\n", ["- exit", "+ exit^M"]],
     ["INDEX.HTML", "a\nb\n", "a\r\nb\r\n", []],
     ["cli.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\nf();\r\n", []],
-    ["run.cmd", "a\nb\n", "a\r\nb\r\n", []],
+    ["bin.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\r\nf();\r\n", bang],
+    ["bin.ts", "#!/usr/bin/env node\nf('a');\n", '#!/usr/bin/env node\r\nf("a");\n', bang],
+    ["bad.js", "#!/usr/bin/env node\nf(\n", "#!/usr/bin/env node\r\nf(\r\n", bang],
+    ["bin.min.js", `#!/usr/bin/env node\n${min}`, `#!/usr/bin/env node\r\n${min}`, bang],
+    ["new.js", undefined, "#!/usr/bin/env node\r\nf();\r\n", [bang[1], "+ f();"]],
+    ["run.cmd", "a\nb\n", "a\r\nb\r\n", ["- a", "- b", "+ a^M", "+ b^M"]],
+    ["RUN.BAT", "a\r\nb\r\n", "a\nb\r\n", ["- a^M", "+ a"]],
+    ["last.cmd", "a\r\nb\r\n", "a\r\nb", []],
+    ["new.cmd", undefined, "a\r\n", ["+ a"]],
     ["LICENSE", "a\nb\n", "a\r\nb\r\n", []],
     ["end.sh", "a\nb\n", "a\nb", []],
   ])("a CR that ends a line is shown unless it is known to change nothing: %s", async (name, a, b, lines) => {
@@ -1367,6 +1377,12 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     const { text, exitCode } = await pretty({ ...old, [`b/${name}`]: b });
     expect(changedLines(text).map(line => line.split("│")[1])).toEqual(lines);
     expect(text.includes("line endings only")).toBe(lines.length === 0);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a last newline after a backslash is shown", async () => {
+    const { text, exitCode } = await pretty({ "a/x.sh": "echo a \\", "b/x.sh": "echo a \\\n" });
+    expect(text).toContain("    1 │- echo a \\\n\\ No newline at end of file\n    1 │+ echo a \\\n");
     expect(exitCode).toBe(0);
   });
 
@@ -1905,12 +1921,161 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["a broken old file", `{`, `{${install}}`, [notCompared("a", "could not be parsed")]],
     ["a broken new file", `{}`, `{${install}`, [notCompared("b", "could not be parsed")]],
     ["too deep", `{}`, `{${install},"x":${nested(500_000, "")}}`, [notCompared("b", "nests too deep to be read")]],
+    ["a script twice", `{${install}}`, `{"scripts":{"install":"a","install":"b"}}`, ["install script changed: b"]],
+    [
+      "a script twice before",
+      `{"scripts":{"install":"b","install":"a"}}`,
+      `{${install}}`,
+      ["install script changed: a"],
+    ],
+    ["scripts twice before", `{${install},"scripts":{}}`, `{${install}}`, [installAdded]],
+    [
+      "scripts twice",
+      `{}`,
+      `{"scripts":{},${install}}`,
+      ["scripts listed more than once in package.json", installAdded],
+    ],
+    [
+      "around prepare",
+      `{}`,
+      `{"scripts":{"preprepare":"a","postprepare":"b"}}`,
+      ["preprepare script added: a", "postprepare script added: b"],
+    ],
+    ["gypfile", `{"gypfile":false}`, `{}`, ["gypfile removed"]],
+    [
+      "a peer that is not optional any more",
+      `{"peerDependenciesMeta":{"a":{"optional":true}}}`,
+      `{}`,
+      ["peerDependenciesMeta removed"],
+    ],
   ])("the notes on package.json do not go silent: %s", async (_, a, b, notes) => {
     const { raw, exitCode } = await pretty(
       { "a/same": "", "b/same": "", ...(a && { "a/package.json": a }), ...(b && { "b/package.json": b }) },
       ["--json"],
     );
     expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  const gypNote = (what: string) => `${what} (node-gyp can run it on install)`;
+  const gypRuns = "no install script any more, so node-gyp runs binding.gyp on install";
+  const gypKept = { "a/binding.gyp": "1", "b/binding.gyp": "1" };
+  test.each([
+    ["added", { "b/binding.gyp": "1" }, [gypNote("binding.gyp added")]],
+    ["changed", { "a/Binding.GYP": "1", "b/Binding.GYP": "2" }, [gypNote("Binding.GYP changed")]],
+    ["removed", { "a/binding.gyp": "1" }, []],
+    ["in a folder", { "b/deps/binding.gyp": "1" }, []],
+    ["uncovered", { ...gypKept, "a/package.json": `{${install}}` }, [gypRuns]],
+    ["uncovered by preinstall", { ...gypKept, "a/package.json": `{"scripts":{"preinstall":"a"}}` }, [gypRuns]],
+    [
+      "still covered",
+      {
+        ...gypKept,
+        "a/package.json": `{"scripts":{"install":"a","preinstall":"a"}}`,
+        "b/package.json": `{${install}}`,
+      },
+      [],
+    ],
+  ])("a gyp file gets a note: %s", async (_, files, notes) => {
+    const { raw, exitCode } = await pretty({ "a/package.json": "{}", "b/package.json": "{}", ...files }, ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  test("what the parser skips or reads in one of two ways is not 'formatting only'", async () => {
+    const long = `;var s="${Buffer.alloc(400, "x")}";`;
+    const pairs: Record<string, (string | Buffer)[]> = {
+      "assert.js": [`import a from"a"with{type:"json"}` + long, `import a from"a"assert{type:"json"}` + long],
+      // A script has other tokens after these.
+      ...Object.fromEntries(
+        Object.entries({
+          "await-async.js": `await\nasync function f(){}\n/1`,
+          "await-block.js": `await\n{}\n/1`,
+          "await-class.js": `await\nclass A{}\n/1`,
+          "await-equals.js": `await /="/`,
+          "await-export.js": `await /"/;export{}`,
+          "await-function.js": `await\nfunction f(){}\n/1`,
+          "await-inside.js": `f(await /"/)`,
+          "await-jsx.js": `await <a>"</a>`,
+          "await.js": `await /"/`,
+        }).map(([name, start]) => [name, [`${start}/*"+f()//*/\n`, `${start};/*"+f()//*/\n`]]),
+      ),
+      "await-async-function.js": ["async()=>await /a/" + long, "async()=>await /a/;" + long],
+      "await-call.js": ["await(f())" + long, "await (f());" + long],
+      "await-newline.js": ["await f()" + long, "await\nf();" + long],
+      "await-object.js": ["await{}" + long, "await {};" + long],
+      "cut.js": [Buffer.from(long + "//\xF0\na", "latin1"), Buffer.from(long + "//\xF0\nb", "latin1")],
+      "export-all.js": [`export*from"a"with{type:"text"}` + long, `export*from"a"` + long],
+      "export-from.js": [`export{a}from"a"with{type:"text"}` + long, `export{a}from"a"` + long],
+      "import.js": [`import a from"a"with{type:"text"}` + long, `import a from"a"` + long],
+      "junk.json": [`{"a":1}\n`, `{"a":1}\n;run()\n`],
+      "macro.js": [`import a from"a"with{type:"macro"}` + long, `import a from"b"with{type:"macro"}` + long],
+      "respelled.js": [`import a from"a"with{type:"json"}` + long, `import a from"a" with { 'type': 'json', }` + long],
+      "second.js": ["b", "c"].map(value => `import"a";import"b"with{type:"x","a-b":"${value}"};import"c"` + long),
+    };
+    const files = Object.entries(pairs).flatMap(([name, [a, b]]) => [
+      [`a/${name}`, a],
+      [`b/${name}`, b],
+    ]);
+    const { text, exitCode } = await pretty(Object.fromEntries(files));
+    const lines = text.match(/^\S+ ─+ .*|^ +[\d:]+ │[-+] .*/gm)!;
+    expect(lines.map(line => line.replace(/ ─+/, "").trim()).join("\n")).toMatchInlineSnapshot(`
+      "assert.js unminified +1 -1
+      1:1 │- import a from "a" with { type: "json" };
+      1:1 │+ import a from "a" assert { type: "json" };
+      await-async-function.js formatting only
+      await-async.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-block.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-call.js formatting only
+      await-class.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-equals.js not parsed +1 -1
+      1 │- await /="//*"+f()//*/
+      1 │+ await /="/;/*"+f()//*/
+      await-export.js not parsed +1 -1
+      1 │- await /"/;export{}/*"+f()//*/
+      1 │+ await /"/;export{};/*"+f()//*/
+      await-function.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-inside.js not parsed +1 -1
+      1 │- f(await /"/)/*"+f()//*/
+      1 │+ f(await /"/);/*"+f()//*/
+      await-jsx.js not parsed +1 -1
+      1 │- await <a>"</a>/*"+f()//*/
+      1 │+ await <a>"</a>;/*"+f()//*/
+      await-newline.js formatting only
+      await-object.js formatting only
+      await.js not parsed +1 -1
+      1 │- await /"//*"+f()//*/
+      1 │+ await /"/;/*"+f()//*/
+      cut.js unminified +1 -1
+      1:415 │- a;
+      1:415 │+ b;
+      export-all.js unminified +1 -1
+      1:1 │- export * from "a" with { type: "text" };
+      1:1 │+ export * from "a";
+      export-from.js unminified +1 -1
+      1:1 │- export { a } from "a" with { type: "text" };
+      1:1 │+ export { a } from "a";
+      import.js unminified +1 -1
+      1:1 │- import a from "a" with { type: "text" };
+      1:1 │+ import a from "a";
+      junk.json not parsed +1
+      2 │+ ;run()
+      macro.js unminified +1 -1
+      1:1 │- import a from "a" with { type: "macro" };
+      1:1 │+ import a from "b" with { type: "macro" };
+      respelled.js formatting only
+      second.js unminified +1 -1
+      1:11 │- import"b" with { type: "x", "a-b": "b" };
+      1:11 │+ import"b" with { type: "x", "a-b": "c" };"
+    `);
     expect(exitCode).toBe(0);
   });
 

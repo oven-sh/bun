@@ -1136,6 +1136,8 @@ impl<'a> Transpiler<'a> {
                     ignore_dce_annotations: self.options.ignore_dce_annotations,
                     keep_directives: false,
                     comments: None,
+                    import_attributes: None,
+                    reject_ambiguous_await: false,
                     preserve_unused_imports_ts: false,
                     use_define_for_class_fields: this_parse.use_define_for_class_fields,
                     suppress_warnings_about_weird_code: true,

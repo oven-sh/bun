@@ -171,6 +171,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     } else {
                         if p.fn_or_arrow_data_parse.is_top_level {
                             p.top_level_await_keyword = name_range;
+                            p.check_ambiguous_await();
                         }
 
                         if p.fn_or_arrow_data_parse.track_arrow_arg_errors {

@@ -265,8 +265,8 @@ pub mod lexer_step {
         let code_point: CodePoint = if cp_len == 1 {
             first as CodePoint
         } else if avail < cp_len {
-            // truncated multibyte at EOF
-            -1
+            // Not the end yet: the bytes that are left can be a newline and a statement.
+            UNICODE_REPLACEMENT as CodePoint
         } else {
             let mut quad = [0u8; 4];
             // SAFETY: `*current < len` (checked by caller), `cp_len ∈ 2..=4`, and

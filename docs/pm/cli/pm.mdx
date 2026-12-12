@@ -307,7 +307,7 @@ bun pm diff react-dom@18.2.0 18.3.1 '*.min.js'
 
 The summary at the end lists the changes worth a second look:
 
-- new or changed lifecycle scripts, such as `postinstall`, and changes to dependencies, entry points, `engines` and other fields
+- new or changed lifecycle scripts, such as `postinstall`, a new or changed `binding.gyp`, and changes to dependencies, entry points, `engines` and other fields
 - files that start to import Node built-ins such as `child_process`, `fs`, `net`, `http` or `vm`, and new package imports
 - more uses of `eval()`, `new Function()`, `process.env` and network APIs such as `fetch()`
 - files that became executable, or text files that became binary
@@ -325,6 +325,7 @@ Bun compares JavaScript, TypeScript, JSON and CSS by what the code means. It sho
 - Comments, type annotations and changes to control flow are changes.
 - An unchanged line whose meaning changed, such as code that became unreachable, is marked `~`.
 - Minified files are printed one statement per line, so a `.min.js` diff shows only the lines that changed. After the code, Bun lists the JavaScript comments that changed. It shows an inline source map at the end of the file as its size and hash.
+- A file that Bun can't parse, or that reads differently as a script and as a module, is marked `not parsed` and compared as text.
 - Escape sequences, control characters and invisible characters in a package are drawn as symbols such as `␛` and `‹U+202E›`, so a package can't take over your terminal.
 
 `--raw` compares the bytes as written. `-w` only hides spacing that can't change what runs, such as in a `.md` or `.d.ts` file: spacing in a Python, YAML or shell script is still shown. With `--raw`, `-w` hides spacing in every file.

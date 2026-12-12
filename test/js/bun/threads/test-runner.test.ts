@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+import { endOfCompiledTestRun } from "./compiled-test-run";
 
 test.concurrent("the test runner waits for promises that other threads settle", async () => {
   await using proc = Bun.spawn({
@@ -103,8 +104,7 @@ test.concurrent.each(Object.entries(compiledRuns))(
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 1 pass\n 0 fail\n");
-    expect(exitCode).toBe(0);
+    expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(1));
   },
   120_000,
 );
@@ -134,8 +134,7 @@ async function expectCompiledRunToPass(files: Record<string, string>) {
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   const testFiles = Object.keys(files).filter(name => name.endsWith(".test.js"));
-  expect(stderr).toContain(` ${testFiles.length} pass\n 0 fail\n`);
-  expect(exitCode).toBe(0);
+  expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(testFiles.length));
 }
 
 test.concurrent.each([

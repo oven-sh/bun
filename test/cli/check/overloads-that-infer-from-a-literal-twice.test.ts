@@ -91,6 +91,12 @@ const cases: Record<string, [text: string, errors: string[]]> = {
     `type M<S> = ${M};\ndeclare class C<S> {\n${Array.from({ length: 64 }, (_, i) => `  constructor(x: string, e?: "k${i}");`).join("\n")}\n  constructor(o: M<S>);\n  constructor(o: M<S>, extra?: number);\n  constructor(o: unknown, extra?: string);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
     ["(73,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
   ],
+  // A signature with a literal type comes before those of other declarations, so a signature of another type stands
+  // between the two of the class.
+  "constructors-apart.ts": [
+    `type M<S> = ${M};\ninterface Other { other: true }\ndeclare class C<S> {\n  constructor(o: M<S>, kind: "a", z: string);\n  constructor(o: M<S>, n: unknown, z: unknown);\n  s: S;\n}\ndeclare const X: {\n  new (x: string, kind: "z", z: string): Other;\n  new <T extends object>(x: T, n: number, z: number): Other;\n} & typeof C;\nconst r = new X({ x: { q: 1, r: () => 1 } }, 0 as any, 5);\nconst t: { a: 1 } = r;`,
+    ["(13,7): error TS2741: Property 'a' is missing in type 'C<{ x: number; }>' but required in type '{ a: 1; }'."],
+  ],
   // A union has the type of the earlier inference first: the second one of the subtype pass, then the assignable pass.
   "constructors-in-a-union.ts": [
     `declare class C<S, U> {\n  constructor(o: { w: S } & { w: { kk: [unknown, unknown] } }, cb: (s: S) => U, n: number);\n  constructor(o: { w: S }, cb: (s: S) => number, n: unknown);\n  s: S;\n  u: U;\n}\ndeclare function either<A, B>(a: A, b: B): A | B;\nconst r = new C({ w: { kk: [1, 2] } }, s => s, 0 as any);\nconst e: number = either(r.s, r.u);`,

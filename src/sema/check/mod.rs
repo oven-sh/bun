@@ -1109,6 +1109,7 @@ impl<'s> Program<'s> {
             round_of_recheck: 0,
             rounds_set_aside: Vec::new(),
             rounds_of_inferences: Vec::new(),
+            candidates_inferred_for: Vec::new(),
             signature_requests_for_inference: Vec::new(),
             type_only_node: None,
             rechecked_exprs: Default::default(),
@@ -3401,6 +3402,10 @@ pub struct Checker<'p, 's> {
     /// The round of each `inferTypeArguments` call in progress, as `choose_overload` numbers them. FOR STACK: the
     /// round isn't in `Inference`, of which several functions of a deep ring have one in their frames.
     rounds_of_inferences: Vec<u16>,
+    /// For the run of `choose_overload` in progress in each `resolveCall`: the first type parameter of each class
+    /// whose construct signatures are candidates, and for how many of them but one the run has inferred. See
+    /// `count_candidate_inferred_for`.
+    candidates_inferred_for: Vec<(TypeId, u16)>,
     /// The heights of `stack` where `instantiateTypeWithSingleGenericCallSignature` is requesting the signatures of a type.
     signature_requests_for_inference: Vec<usize>,
     /// The flags that the comparisons in progress have set about the reliability of the variance being computed.

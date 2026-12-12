@@ -127,10 +127,10 @@ pub(super) struct CallState<'a> {
     pub(super) candidate_for_argument_arity_error: Option<SigId>,
     pub(super) candidate_for_type_argument_error: Option<SigId>,
     pub(super) run: OverloadRun,
-    /// The first type parameter of the last candidate that `choose_overload` has inferred for in this run, and how
-    /// many candidates in a row before that one have it too. Candidates with the same type parameters follow one
-    /// another: they are the construct signatures of one class.
-    pub(super) inferred_for: (TypeId, u16),
+    /// How many candidates before the one that `choose_overload` infers for, in this run, have its type parameters.
+    pub(super) earlier_candidates: u16,
+    /// Where the entries of this `resolveCall` begin in `Checker::candidates_inferred_for`.
+    pub(super) inferred_base: u32,
 }
 
 /// Which of the `chooseOverload` calls of one `resolveCall`.
@@ -148,7 +148,7 @@ pub(super) enum OverloadRun {
 const ROUND_OF_OVERLOAD_FAILURE: u16 = Occurrence::MAX_ROUND;
 
 /// The round of the first inference in the assignable pass after a subtype pass.
-const ROUND_AFTER_SUBTYPE_PASS: u16 = (Occurrence::MAX_ROUND + 1) / 2;
+const ROUND_AFTER_SUBTYPE_PASS: u16 = Occurrence::MAX_ROUND / 2 + 1;
 
 /// The round of the first inference for the implementation of the overloads.
 const ROUND_OF_IMPLEMENTATION: u16 = ROUND_AFTER_SUBTYPE_PASS - 2;
@@ -162,8 +162,8 @@ const CANDIDATES_WITH_OWN_ROUND: u16 = ROUND_OF_IMPLEMENTATION / 2;
 /// later call has a higher one. A candidate with type parameters of its own begins at 0 in the first run, so its
 /// first inference creates the types that a check without a round creates.
 ///
-/// `earlier_candidates` is `CallState::inferred_for.1`. A run infers a second time, without
-/// `CheckModeSkipContextSensitive`, for each candidate that is applicable with it.
+/// `earlier_candidates` is that of `CallState`. A run infers a second time, without `CheckModeSkipContextSensitive`,
+/// for each candidate that is applicable with it.
 fn round_of_inference(run: OverloadRun, earlier_candidates: u16, is_second_in_run: bool) -> u16 {
     let base = match run {
         OverloadRun::First => 0,
@@ -1920,7 +1920,8 @@ impl<'p, 's> Checker<'p, 's> {
             candidate_for_argument_arity_error: None,
             candidate_for_type_argument_error: None,
             run: OverloadRun::First,
-            inferred_for: (TypeId::NEVER, 0),
+            earlier_candidates: 0,
+            inferred_base: self.candidates_inferred_for.len() as u32,
         };
 
         s.checks_arguments_once = s.is_single_non_generic_candidate
@@ -2050,11 +2051,21 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `chooseOverload`
+    #[inline(always)]
     fn choose_overload(&mut self, s: &mut CallState<'_>, relation: Relation) -> Option<SigId> {
+        let result = self.choose_overload_in_run(s, relation);
+        (self.candidates_inferred_for).truncate(s.inferred_base as usize);
+        result
+    }
+
+    fn choose_overload_in_run(
+        &mut self,
+        s: &mut CallState<'_>,
+        relation: Relation,
+    ) -> Option<SigId> {
         s.candidates_for_argument_error.clear();
         s.candidate_for_argument_arity_error = None;
         s.candidate_for_type_argument_error = None;
-        s.inferred_for = (TypeId::NEVER, 0);
         if s.is_single_non_generic_candidate {
             let candidate = s.candidates[0];
 
@@ -2094,7 +2105,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let mut context =
                         Box::new(Inference::for_params(&type_params, Some(candidate)));
                     context.any_default = self.hir(s.file).is_js;
-                    self.begin_round_of_inference(s, Some(type_params[0]));
+                    self.begin_round_of_inference(s, Some((candidate, type_params[0])));
                     let check_mode = s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
                     let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
                     self.rounds_of_inferences.pop();
@@ -2158,24 +2169,45 @@ impl<'p, 's> Checker<'p, 's> {
         None
     }
 
-    /// Call before an `infer_type_arguments` of `choose_overload`, and pop `rounds_of_inferences` after it.
-    /// `first_type_parameter` is that of the candidate for its first inference in the run, and `None` for its second.
+    /// Call before an `infer_type_arguments` of `choose_overload`, and pop `rounds_of_inferences` after it. `first` is
+    /// the candidate and its first type parameter for its first inference in the run, and `None` for its second.
     /// FOR STACK: every call in a ring of functions has a `choose_overload` on the stack, so this isn't in its frame.
     #[inline(never)]
-    fn begin_round_of_inference(
-        &mut self,
-        s: &mut CallState<'_>,
-        first_type_parameter: Option<TypeId>,
-    ) {
-        if let Some(parameter) = first_type_parameter {
-            s.inferred_for = match s.inferred_for.0 == parameter {
-                true => (parameter, s.inferred_for.1.saturating_add(1)),
-                false => (parameter, 0),
-            };
+    fn begin_round_of_inference(&mut self, s: &mut CallState<'_>, first: Option<(SigId, TypeId)>) {
+        if let Some((candidate, parameter)) = first {
+            s.earlier_candidates = self.count_candidate_inferred_for(s, candidate, parameter);
         }
-        let is_second_in_run = first_type_parameter.is_none();
-        let round = round_of_inference(s.run, s.inferred_for.1, is_second_in_run);
+        let round = round_of_inference(s.run, s.earlier_candidates, first.is_none());
         self.rounds_of_inferences.push(round);
+    }
+
+    /// Returns how many candidates before `candidate`, in this run of `choose_overload`, have `parameter` as their
+    /// first type parameter, and counts `candidate`. Other candidates can stand between two of them: `reorderCandidates`
+    /// moves a signature with a literal type in front of those of other declarations.
+    fn count_candidate_inferred_for(
+        &mut self,
+        s: &CallState<'_>,
+        candidate: SigId,
+        parameter: TypeId,
+    ) -> u16 {
+        // A signature that is declared with type parameters has them to itself. The construct signatures of a class
+        // have those of the class.
+        let origin = self.types().sig_origin(candidate);
+        if matches!(self.types().sig(origin), SigData::Decl { .. }) {
+            return 0;
+        }
+        let inferred_for = &mut self.candidates_inferred_for;
+        let of_this_call = inferred_for.get_mut(s.inferred_base as usize..);
+        match of_this_call.and_then(|entries| entries.iter_mut().find(|it| it.0 == parameter)) {
+            Some(entry) => {
+                entry.1 = entry.1.saturating_add(1);
+                entry.1
+            }
+            None => {
+                inferred_for.push((parameter, 0));
+                0
+            }
+        }
     }
 
     /// `inferTypeArguments`. The mapper is `getInferredTypes(context)`. The caller has pushed the round of the call

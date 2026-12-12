@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 async function spawn(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
@@ -78,8 +79,14 @@ describe.concurrent.each([
 
   test.skipIf(!isLinux || isASAN)("new Thread() throws when its memory cannot be mapped", async () => {
     const limit = Number((await spawn(...cmd, "mapped kilobytes")).stdout) + 400_000;
-    expect(
-      await spawn("sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...cmd, "as many threads as can be mapped"),
-    ).toEqual(prints("RangeError", "true 2"));
+    const within = (limit: number) =>
+      spawn("sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...cmd, "as many threads as can be mapped");
+    const recovers = prints("RangeError", "true 2");
+    if (!hasHardenedMalloc) return expect(await within(limit)).toEqual(recovers);
+
+    // That malloc leaves a sixteenth of the limit unused. This is nearly all the room, so the first thread may be refused.
+    const refusal = expect.stringContaining("RangeError: Cannot start another thread");
+    expect(await within(limit)).toBeOneOf([recovers, { stdout: "", stderr: refusal, exitCode: 1 }]);
+    for (let more = 100_000; more <= 1_200_000; more += 100_000) expect(await within(limit + more)).toEqual(recovers);
   });
 });

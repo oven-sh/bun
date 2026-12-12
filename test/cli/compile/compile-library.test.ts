@@ -1222,6 +1222,50 @@ export * as c from "untyped:./c.glsl";
     },
   );
 
+  test("a re-export does not have the types of a file that its loader makes something else of", async () => {
+    const rows = [
+      ["{ default as a }", "./a.json", "text", "untyped:./a.json"],
+      ["* as b", "./b.js", "text", "untyped:./b.js"],
+      ["*", "./b", "file", "untyped:./b"],
+      ["{ c }", "./c.txt", "toml", "untyped:./c.txt"],
+      ["{ default as d }", "./c.txt", "bytes", "untyped:./c.txt"],
+      ["{ default as e }", "dep/a.json", "text", "untyped:dep/a.json"],
+      ["{ default as f }", "./c.txt", "file", "./_.txt.js"],
+      ["{ g }", "./b", "js", "./b.js"],
+      ["{ h }", "./a.json", "jsonc", "./a.json.cjs"],
+    ];
+    using dir = tempDir("library-re-export-without-pattern", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, module: "preserve", types: [] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { dep: "1" } }),
+      "env.d.ts": `declare module "*.txt" {\n  const text: string;\n  export default text;\n}\n`,
+      "node_modules/dep/a.json": `{}`,
+      "a.json": `{ "h": 1 }`,
+      "b.js": `export const g = 1;`,
+      "c.txt": `c = 1`,
+      "index.js": rows.map(([what, from, type]) => `export ${what} from "${from}" with { type: "${type}" };`).join(""),
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts")).match(/^export .*/gm)).toEqual(
+      rows.map(([what, , , types]) => `export ${what} from "${types}";`),
+    );
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("no type is inferred from the contents of a file that is re-exported as text", async () => {
+    using dir = tempDir("library-inferred-through-re-export", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "a.json": `{ "a": 1 }`,
+      "middle.ts": `export { default as text } from "./a.json" with { type: "text" };
+export * as all from "./a.json" with { type: "text" };
+export { default as json } from "./a.json" with { type: "json" };`,
+      "index.ts": `import { text, all, json } from "./middle";\nexport const a = text, b = all.default, c = json.a;`,
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`export declare const a: any, b: any, c: number;\n`);
+    expect(built.exitCode).toBe(0);
+  });
+
   test("a pattern of a linked package names what it imports by the name of the package", async () => {
     const real = "node_modules/.bun/images@1.0.0/node_modules/images";
     using dir = tempDir("library-pattern-of-linked-package", {

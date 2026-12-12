@@ -396,6 +396,11 @@ extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, doubl
     return ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds });
 }
 
+extern "C" bool Bun__JSThreads__isBeingTerminated(VM* vm)
+{
+    return vm->hasPendingTermination() || vm->groupMember()->isTerminated.load();
+}
+
 extern "C" bool Bun__JSThreads__trySetTimerOfVM(VM* vm, double seconds)
 {
     return ThreadScheduler::trySetTimerOfVM(*vm, Seconds { seconds });

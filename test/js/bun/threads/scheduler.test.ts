@@ -317,6 +317,42 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(result).toEqual(prints("1 1\n"));
   });
 
+  test("the wait of a spawnSync() without pipes", async () => {
+    const result = await runScript(`
+      const url = serveOnThread({ fetch: () => new Response("7") });
+      const child = "process.exit(+(await (await fetch(process.argv[1])).text()))";
+      console.log(...(await all(() => Bun.spawnSync([process.execPath, "-e", child, url], { stdio: ["ignore", "ignore", "ignore"] }).exitCode)));
+      process.exit();`);
+    expect(result).toEqual(prints("7\n"));
+  });
+
+  test.skipIf(isWindows).each(["ignore", "pipe"])("spawnSync() does not spin once terminated: %s", async stdout => {
+    const script = `
+      import fs from "node:fs";
+      import { Worker, isMainThread } from "node:worker_threads";
+      const flags = ["a", "b"].map(name => import.meta.dir + "/" + name);
+      if (isMainThread) {
+        const worker = new Worker(import.meta.path);
+        await poll(() => flags.every(flag => fs.existsSync(flag) && fs.statSync(flag).size));
+        const children = flags.map(flag => parseInt(fs.readFileSync(flag, "utf8")));
+        const ended = worker.terminate();
+        let isIdle = false;
+        for (let tries = 0; tries < 20 && !isIdle; tries++) {
+          const before = process.cpuUsage();
+          await Bun.sleep(100);
+          const { user, system } = process.cpuUsage(before);
+          isIdle = user + system < 25_000;
+        }
+        for (const pid of children) process.kill(pid);
+        await ended;
+        console.log(isIdle);
+      } else all(...flags.map((flag, index) => () => {
+        until(index), go(index + 1), until(2);
+        Bun.spawnSync(["sh", "-c", 'echo $$ > "$0"; exec sleep 20', flag], { stdio: ["ignore", "${stdout}", "ignore"] });
+      }));`;
+    expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000" } })).toEqual(prints("true\n"));
+  });
+
   test.skipIf(isWindows).each(["bytes", "bytes.toString()"])("the wait of Bun.write(pipe, %s)", async data => {
     const result = await runScript(`
       import fs from "node:fs";

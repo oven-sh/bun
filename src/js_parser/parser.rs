@@ -1125,8 +1125,9 @@ impl Default for FnOrArrowDataParse {
 #[derive(Clone, Copy, Default)]
 pub struct FnOrArrowDataVisit {
     pub(crate) is_inside_loop: bool,
-    /// Only up to the first "await" or "yield".
     pub(crate) is_in_loop_head: bool,
+    /// Since the start of the last loop head.
+    pub(crate) has_await_or_yield: bool,
     pub(crate) is_inside_switch: bool,
     pub(crate) is_async_generator: bool,
     /// Since the start of the innermost "try" statement.

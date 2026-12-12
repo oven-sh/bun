@@ -66,6 +66,16 @@ struct PropertyAnalysis {
     should_omit_field_initializer: bool,
 }
 
+/// Where the temporaries of a class are declared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TempsPlace {
+    Statement,
+    /// `((_a) => value)()`
+    Arrow,
+    /// In a statement that runs once for all the classes that the expression makes.
+    Shared,
+}
+
 struct Element {
     prop: Property,
     analysis: PropertyAnalysis,
@@ -97,6 +107,7 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     initializer_names: BumpVec<'a, &'a [u8]>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
+    temps_place: TempsPlace,
 
     out: GeneratedCode<'a>,
     /// Holds what the standard class decorators returned.
@@ -362,6 +373,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             initializer_names: BumpVec::new_in(arena),
             extends_ref: None,
             auto_accessor_count: 0,
+            temps_place: TempsPlace::Statement,
             out: GeneratedCode::new(arena),
             decorated_class_ref: None,
             early_name: None,
@@ -556,6 +568,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {
         let loc = self.class_loc;
+        if self.is_expr {
+            self.temps_place = self.find_temps_place(p, class);
+            // A field that stays a field needs no temporary for its key.
+            self.info.use_define_for_class_fields |=
+                self.temps_place == TempsPlace::Shared && !has_only_plain_fields(class);
+        }
         let mut elements = BumpVec::with_capacity_in(class.properties.len(), p.arena);
         let parameter_fields = self.lower_parameter_fields(p, &mut elements);
         for prop in class.properties.iter() {
@@ -633,6 +651,29 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let properties = replace(&mut self.out.properties, BumpVec::new_in(p.arena));
         class.properties = StoreSlice::from_bump(properties);
         class.should_lower_standard_decorators = false;
+    }
+
+    /// A parameter default, a field initializer or a loop head has no statements of its own. An arrow
+    /// cannot hold `await` or `yield`, and in one the class would lose a name that is only known at run time.
+    #[optimize(size)]
+    fn find_temps_place(&self, p: &P<'a, '_, TYPESCRIPT>, class: &G::Class) -> TempsPlace {
+        let has_own_stmts = p.open_scopes().find_map(|scope| match scope.kind {
+            js_ast::scope::Kind::FunctionArgs => Some(false),
+            // Set for the initializer of a field, not for its key or its decorators.
+            js_ast::scope::Kind::ClassBody => scope.forbid_arguments.then_some(false),
+            _ => scope.kind_stops_hoisting().then_some(true),
+        }) == Some(true);
+        let has_class_decorators =
+            self.info.decorators == Decorators::Standard && !class.ts_decorators.is_empty();
+        if has_own_stmts && !p.fn_or_arrow_data_visit.is_in_loop_head {
+            TempsPlace::Statement
+        } else if (has_own_stmts && p.fn_or_arrow_data_visit.has_await_or_yield)
+            || (matches!(self.name_to_keep, Some([])) && !has_class_decorators)
+        {
+            TempsPlace::Shared
+        } else {
+            TempsPlace::Arrow
+        }
     }
 
     fn element(&self, prop: &Property) -> Element {
@@ -1531,18 +1572,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return value;
         }
 
-        // A parameter default, a field initializer or a loop head has no statements of its own to
-        // declare the temporaries in. Without `await` and `yield`, `((_a) => value)()` can,
-        // unless the class would lose a name that is only known at run time.
-        let has_own_stmts = p.open_scopes().find_map(|scope| match scope.kind {
-            js_ast::scope::Kind::FunctionArgs => Some(false),
-            // Set for the initializer of a field, not for its key or its decorators.
-            js_ast::scope::Kind::ClassBody => scope.forbid_arguments.then_some(false),
-            _ => scope.kind_stops_hoisting().then_some(true),
-        });
-        if (has_own_stmts == Some(true) && !p.fn_or_arrow_data_visit.is_in_loop_head)
-            || (value.is_anonymous_named() && matches!(self.name_to_keep, Some([])))
-        {
+        if self.temps_place != TempsPlace::Arrow {
             let declaration = self.temps_declaration(p);
             if let Some(stmts) = p.nearest_stmt_list_mut() {
                 stmts.extend(declaration);

@@ -161,7 +161,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if let js_ast::ExprData::EAwait(mut e_) = e.data {
             p.await_target = Some(e_.value.data);
             p.visit_expr(&mut e_.value);
-            p.fn_or_arrow_data_visit.is_in_loop_head = false;
+            p.fn_or_arrow_data_visit.has_await_or_yield = true;
             if p.fn_or_arrow_data_visit.is_outside_fn_or_arrow && !p.keep_top_level_await(e.loc) {
                 *e = e_.value;
             }
@@ -173,7 +173,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(val) = e_.value.as_mut() {
                 p.visit_expr(val);
             }
-            p.fn_or_arrow_data_visit.is_in_loop_head = false;
+            p.fn_or_arrow_data_visit.has_await_or_yield = true;
         }
     }
 

@@ -896,6 +896,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(crate) fn visit_loop_head<T>(&mut self, visit: impl FnOnce(&mut Self) -> T) {
         self.fn_or_arrow_data_visit.is_in_loop_head = true;
+        self.fn_or_arrow_data_visit.has_await_or_yield = false;
         visit(self);
         self.fn_or_arrow_data_visit.is_in_loop_head = false;
     }

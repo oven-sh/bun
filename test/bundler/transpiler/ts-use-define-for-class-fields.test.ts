@@ -229,6 +229,17 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       ["0 1 2 3 4 5 6 7 8 A9 A10 B11 B12 13 14 15 C16 Dx"],
     ],
     [
+      "each class that cannot be wrapped in a function keeps its computed keys",
+      `const classes = [];
+       let i = 0;
+       while ((await 0, classes.push(class { [i++] = 1; }) < 2));
+       while (classes.push(class extends Base { [await i++] = 1; constructor() { if (i) super(); } }) < 4);
+       [...(function* () { while (classes.push(class { [(yield, i++)] = 1; }) < 6); })()];
+       classes.push(...["A", "B"].map((k, _, __, o = { [k]: class { [i++] = 1; } }) => o[k]));
+       log.push(classes.map(Class => Class.name + Object.keys(new Class())).join(" "));`,
+      ["0 1 2 3 4 5 A6 B7"],
+    ],
+    [
       "fields next to accessors and standard decorators are assigned",
       `const dec = (_, context) => void context.addInitializer(function () { log.push(context.name + " " + Object.keys(this)); });
        class A extends Base { a = 1; b: any; accessor c = this.p; constructor(public p) { super(); } }

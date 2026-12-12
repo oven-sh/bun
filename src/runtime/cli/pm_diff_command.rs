@@ -2469,7 +2469,7 @@ fn collect_notes(
     let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
     if !invisible.is_empty() {
         invisible.sort_by_number(|c| core::cmp::Reverse(c.gained_invisible));
-        let (shown, more) = short_list(&invisible, colors, |c| {
+        let ShortList { shown, more } = short_list(&invisible, colors, |c| {
             format!("{} (+{})", BStr::new(c.path), c.gained_invisible)
         });
         let note = note!(colors, "invisible characters in <b>{}<r>", &[shown]) + &more;
@@ -2478,15 +2478,24 @@ fn collect_notes(
     notes
 }
 
-/// The names for a note, and what follows the note. Without colors all are named.
-fn short_list<T>(all: &[T], colors: bool, name: impl Fn(&T) -> String) -> (String, String) {
+struct ShortList {
+    shown: String,
+    /// Has markup, so it goes after the note and not into it.
+    more: String,
+}
+
+/// Without colors all are named.
+fn short_list<T>(all: &[T], colors: bool, name: impl Fn(&T) -> String) -> ShortList {
     let (shown, more) = all.split_at(all.len().min(if colors { 6 } else { usize::MAX }));
     let shown: Vec<String> = shown.iter().map(name).collect();
     let more = match more.len() {
         0 => String::new(),
         more => note!(colors, " <d>… and {} more<r>", &[more.to_string()]),
     };
-    (shown.join(", "), more)
+    ShortList {
+        shown: shown.join(", "),
+        more,
+    }
 }
 
 /// `--json`: one document with both labels, per-file status/counts/patch text, the notes as plain strings, and totals.
@@ -2620,7 +2629,8 @@ fn ast_notes(changes: &[FileChange<'_>], notes: &mut Vec<String>, colors: bool) 
     }
     let unchecked: Vec<_> = changes.iter().filter(|c| c.unchecked).collect();
     if !unchecked.is_empty() {
-        let (shown, more) = short_list(&unchecked, colors, |c| BStr::new(c.path).to_string());
+        let ShortList { shown, more } =
+            short_list(&unchecked, colors, |c| BStr::new(c.path).to_string());
         let note = note!(
             colors,
             "not parsed, so imports and calls such as eval() are not checked: <b>{}<r>",

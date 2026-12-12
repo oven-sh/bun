@@ -1992,6 +1992,7 @@
     "aot/what-threads-share-through-host-objects.test.ts",
     "aot/what-threads-share-through-modules.test.ts",
     "aot/what-threads-share-through-prototypes.test.ts",
-    "aot/what-threads-share-through-the-language.test.ts"
+    "aot/what-threads-share-through-the-language.test.ts",
+    "aot/collection-pacing.test.ts"
   ]
 }

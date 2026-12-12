@@ -111,6 +111,47 @@ test.concurrent("a debugger that attaches late pauses the main thread, and the o
   expect([functionName, result.value, await read(proc.stdout, /collected/)]).toEqual(["work", "main", "collected"]);
 });
 
+test("a thread that never waits sweeps a large heap in pieces", async () => {
+  const program = /* js */ `
+    import { fullGC, heapStats } from "bun:jsc";
+    // This counts towards the size of the heap. In a small one, threads give back their blocks earlier.
+    const buffer = new ArrayBuffer(100 << 20);
+    const sizeOfBlocks = () => heapStats().heapCapacity - buffer.byteLength;
+    const state = { isBuilt: false, isDone: false };
+    const build = () => Array.from({ length: 40_000 }, (_, i) => new Array(500).fill(i)).length;
+    const makeGarbage = () => {
+      for (let i = 0; i < 10_000; i++) globalThis.last = [i, i + 1];
+    };
+    const thread = new Thread(() => {
+      build();
+      Atomics.store(state, "isBuilt", true);
+      while (!Atomics.load(state, "isDone")) makeGarbage();
+    });
+    while (!Atomics.load(state, "isBuilt")) makeGarbage();
+    const largest = sizeOfBlocks();
+    fullGC();
+    // Eden gets as large as what the last one has freed.
+    fullGC();
+    console.error("begin");
+    while (sizeOfBlocks() > largest / 2) makeGarbage();
+    console.error("end");
+    Atomics.store(state, "isDone", true);
+    thread.join();
+    console.log(largest > 100 << 20);
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", program],
+    env: { ...bunEnv, BUN_JSC_logGC: "1", BUN_OPTIONS: "" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("true\n");
+  const log = stderr.split(/^.*begin$|^.*end$/m)[1];
+  expect(log).toContain("START");
+  expect(log).not.toContain("Full sweep");
+  expect(exitCode).toBe(0);
+});
+
 test("threads run while a full collection that their allocations have started is marking", async () => {
   // One long list, which more markers do not make shorter.
   const program = /* js */ `
@@ -141,6 +182,39 @@ test("threads run while a full collection that their allocations have started is
   }
   expect(pauses).toContain("...]");
 }, 60_000);
+
+// Without threads, JavaScriptCore stops the program every other millisecond while it marks on fewer than four cores.
+test.concurrent.each([1, 2, 3])("threads on %d cores are not stopped while the markers have work", async cores => {
+  // One long list, which more markers do not make shorter.
+  const program = /* js */ `
+    globalThis.list = null;
+    for (let i = 0; i < 1_000_000; i++) list = { next: list };
+    const state = new Int32Array(1);
+    const thread = new Thread(() => {
+      Atomics.store(state, 0, 1);
+      while (Atomics.load(state, 0) === 1);
+    });
+    while (!Atomics.load(state, 0));
+    Bun.gc(true);
+    console.error("<collections>");
+    for (let i = 0; i < 4; i++) Bun.gc(true);
+    console.error("<collections>");
+    Atomics.store(state, 0, 2);
+    thread.join();
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", program],
+    env: { ...bunEnv, WTF_numberOfProcessorCores: `${cores}`, BUN_JSC_logGC: "1", BUN_JSC_minimumGCPauseMS: "0.01" },
+    stderr: "pipe",
+  });
+  const [log, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  // A pause that finds no work left starts with the constraints, "i#". Any other logs the sizes of the mark stacks.
+  const laterPauses = log.split("<collections>")[1].matchAll(/\.\.\.\].*? b=\d+ (i#|\d+\+\d+)/gs);
+  const starts = Array.from(laterPauses, match => match[1]);
+  expect(starts).not.toBeEmpty();
+  expect(starts.filter(start => start !== "i#")).toEqual([]);
+  expect(exitCode).toBe(0);
+});
 
 describe.each(["bun --useJSThreads", "bun compile"])("marking between pauses in %s", mode => {
   const fixture = join(import.meta.dir, "gc-marking-fixture.ts");

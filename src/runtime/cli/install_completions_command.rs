@@ -196,6 +196,7 @@ impl InstallCompletionsCommand {
 
             let mut resolved: Path;
             let mut completions_dir: &[u8];
+            let mut update_zshrc = true;
             let output_dir = bun_sys::Dir::from_fd('found: {
                 let argv = bun_core::argv();
                 for (i, arg) in argv.iter().enumerate() {
@@ -294,6 +295,17 @@ impl InstallCompletionsCommand {
                             }
                         }
 
+                        if let Some(oh_my_zsh) = env_var::ZSH.get().filter(|root| !root.is_empty())
+                        {
+                            resolved = Path::resolve(&[cwd, oh_my_zsh, b"completions"]);
+                            completions_dir = &resolved;
+                            if let Ok(d) = bun_sys::open_dir_absolute(completions_dir) {
+                                // Oh My Zsh already adds $ZSH/completions to fpath.
+                                update_zshrc = false;
+                                break 'found d;
+                            }
+                        }
+
                         if let Some(home_dir) = env_var::BUN_INSTALL.get() {
                             completions_dir = home_dir;
                             if let Ok(d) = bun_sys::open_dir_absolute(home_dir) {
@@ -370,7 +382,7 @@ impl InstallCompletionsCommand {
 
                 if shell == Shell::Zsh {
                     pretty_errorln!(
-                        "\nzsh tip: one of the directories in $fpath might work. If you use oh-my-zsh, run mkdir $HOME/.oh-my-zsh/completions and then bun completions again.\n",
+                        "\nzsh tip: choose a directory in $fpath. With Oh My Zsh, create $ZSH/completions (usually $HOME/.oh-my-zsh/completions) and run bun completions again.\n",
                     );
                 }
 
@@ -406,7 +418,7 @@ impl InstallCompletionsCommand {
             drop(output_dir);
 
             // Check if they need to load the zsh completions file into their .zshrc
-            if shell == Shell::Zsh {
+            if shell == Shell::Zsh && update_zshrc {
                 let completions_path: &[u8] = &Path::join(&[completions_dir, filename]);
                 let needs_to_tell_them_to_add_completions_file: bool = 'brk: {
                     let dot_zshrc: File = 'zshrc: {

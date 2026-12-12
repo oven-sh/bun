@@ -515,6 +515,23 @@ diffme@1.0.0 → diffme@2.0.0
     });
   });
 
+  test.each([
+    [[], 1],
+    [null, 2],
+  ])("a folder whose `files` is %j is read as `bun pm pack` publishes it", async (files, count) => {
+    using dir = tempDir("pm-diff-empty-files", {
+      "a/package.json": JSON.stringify({ name: "a", version: "1.0.0", files }, null, 2),
+      "a/.npmrc": "",
+      "a/index.js": "",
+      "out/.keep": "",
+    });
+    const a = join(String(dir), "a");
+    const { stdout, stderr, exitCode } = await diff([await pack(a, join(String(dir), "out")), "."], a);
+    expect(stdout).toContain(`No differences (${count} file`);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
   test("a package.json with a comment is read as `bun pm pack` publishes it too", async () => {
     using dir = tempDir("pm-diff-jsonc-workspace", {
       "package.json": `{"name":"ws-root","workspaces":["packages/*"]}`,

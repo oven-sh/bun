@@ -654,15 +654,8 @@ fn read_dir_tree(
             ) {
                 crate::cli::pack_command::drop_shadowed_properties(json);
                 // pack crashes on a malformed `files`; here that just means "not a package we understand": full walk.
-                let files_ok = json.get(b"files").is_none_or(|f| {
-                    f.as_array().is_some_and(|mut a| {
-                        let mut ok = true;
-                        while let Some(e) = a.next() {
-                            ok &= e.as_string(&bump).is_some();
-                        }
-                        ok
-                    })
-                });
+                let files_ok = crate::cli::pack_command::files_field(&json)
+                    .is_none_or(|f| crate::cli::pack_command::files_entries(&f, &bump).is_some());
                 if !files_ok {
                     break 'package;
                 }

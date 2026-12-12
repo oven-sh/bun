@@ -159,8 +159,8 @@ public:
     /* The value of the `Date` header for a response that this turn of `loop` writes. Nothing keeps the text current
      * for a loop that writes none: the first response of a turn that finds it a second old formats it again. */
     std::string_view dateHeader(struct us_loop_t *loop) {
-        /* tick_ns is 0 in a turn that has not read the clock yet. dateDueNs is never 0. */
-        if ((uint64_t) loop->data.tick_ns - 1 >= dateDueNs - 1) [[unlikely]] {
+        /* tick_ns is -1 in a turn that has not read the clock yet, which is past every time as unsigned. */
+        if ((uint64_t) loop->data.tick_ns >= dateDueNs) [[unlikely]] {
             refreshDate(loop);
         }
         return {date, 29};
@@ -169,7 +169,7 @@ public:
 private:
     [[gnu::noinline, gnu::cold]] void refreshDate(struct us_loop_t *loop) {
         uint64_t now = (uint64_t) loop->data.tick_ns;
-        if (!now) {
+        if (loop->data.tick_ns < 0) {
             now = us_internal_monotonic_ns();
             loop->data.tick_ns = (long long) now;
             if (now < dateDueNs) {
@@ -213,8 +213,8 @@ private:
 
     char date[32];
     time_t dateSecond = -1;
-    /* The tick_ns from which `date` is a second behind. 1 until the first format. */
-    uint64_t dateDueNs = 1;
+    /* The tick_ns from which `date` is a second behind. 0 until the first format. */
+    uint64_t dateDueNs = 0;
 
 public:
     /* Good 16k for SSL perf. */

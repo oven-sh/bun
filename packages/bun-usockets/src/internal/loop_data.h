@@ -46,7 +46,7 @@ struct us_internal_loop_data_t {
     /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
      * timeout — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-    /* The monotonic clock as this turn of the loop read it after its wait, or 0 while the turn has no reading.
+    /* The monotonic clock as this turn of the loop read it after its wait, or -1 while the turn has no reading.
      * us_loop_run_bun_tick reads the clock for a turn of a loop that has a socket. In another turn, the first code
      * that needs a reading takes it and stores it here. */
     long long tick_ns;

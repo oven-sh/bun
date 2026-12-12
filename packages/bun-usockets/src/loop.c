@@ -242,7 +242,7 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
     }
     /* A deadline that passed since this reading is due at the next turn, whose poll does not block. */
     long long now = loop->data.tick_ns;
-    if (!now) {
+    if (now < 0) {
         now = loop->data.tick_ns = (long long) us_internal_monotonic_ns();
     }
     if (loop->data.scratch_trim_ns && now >= loop->data.scratch_trim_ns) {
@@ -267,6 +267,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
     loop->data.sweep_next_tick_ns = -1;
+    loop->data.tick_ns = -1;
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
     loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
@@ -718,7 +719,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     /* A loop with a socket reads the clock once a turn, for the sweep. It does so before the dispatch, so that
      * what the turn runs can use the reading (uWS::LoopData::dateHeader). */
-    loop->data.tick_ns = loop->data.sweep_next_tick_ns >= 0 ? (long long) us_internal_monotonic_ns() : 0;
+    loop->data.tick_ns = loop->data.sweep_next_tick_ns >= 0 ? (long long) us_internal_monotonic_ns() : -1;
 
     us_internal_loop_dispatch(loop);
     us_internal_sweep_if_due(loop);

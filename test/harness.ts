@@ -264,7 +264,7 @@ let abiMatchingNode: Promise<string> | undefined;
  * launcher: three processes for each command.
  */
 export function pathWithGit(): string | undefined {
-  if (!isWindows) return bunEnv.PATH;
+  if (!isWindows || !which("git")) return bunEnv.PATH;
   const { stdout } = spawnSync({ cmd: ["git", "--exec-path"], env: bunEnv });
   return stdout.toString().trim() + delimiter + bunEnv.PATH;
 }

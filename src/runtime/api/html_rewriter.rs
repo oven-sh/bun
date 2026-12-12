@@ -542,7 +542,7 @@ impl RewriterPipe {
         sync_only_noun: Option<&'static str>,
     ) -> JsResult<JSValue> {
         // https://github.com/oven-sh/bun/issues/3334
-        let headers = original.clone_init_headers(cx.global())?;
+        let headers = original.clone_init_headers();
 
         let pipe = RefPtr::new(RewriterPipe {
             global: GlobalRef::from(cx.global()),

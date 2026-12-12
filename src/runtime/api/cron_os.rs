@@ -7,10 +7,10 @@ use bstr::BStr;
 use bun_core::{CStringList, EncodedSlice, ZBox, strings};
 use bun_cron::{Registration, Title};
 use bun_io::{BufferedReader, IoEvent, JsKeepAlive, Owner, PollTag, ReadResult, ReaderFlags};
-use bun_jsc::bindgen::JsScope;
-use bun_jsc::bun_string_jsc::to_jsdomurl;
+use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     EncodedSliceJsc as _, EventLoopHandle, GlobalRef, JSGlobalObject, JSPromiseStrong, JSValue,
     JsCell, JsResult,
@@ -41,8 +41,10 @@ pub(crate) fn register(
     let schedule = super::cron::parse_expression(global, schedule)?;
     let script = match path {
         CronPath::Text(text) if text.starts_with(b"file://") => {
-            let url = to_jsdomurl(&bun_core::String::clone_utf8(text), global)?;
-            resolve_script(global, path_of_url(global, url)?.slice())
+            let href = bun_core::String::clone_utf8(text);
+            let url = DOMURL::create(JsHeap::from_global(global), href)
+                .map_err(|error| error.into_js_error(global))?;
+            resolve_script(global, path_of_url(global, url.to_js())?.slice())
         }
         CronPath::Text(text) => resolve_script(global, text),
         CronPath::Url(url) => resolve_script(global, path_of_url(global, url.to_js())?.slice()),

@@ -86,32 +86,37 @@ impl Decoder {
 
 /// A string literal (RFC 7541 §5.2).
 #[derive(Clone, Copy)]
-struct Literal<'a> {
-    bytes: &'a [u8],
-    /// The block as far as the end of `bytes`.
-    context: &'a [u8],
-    is_huffman: bool,
+enum Literal<'a> {
+    Raw(&'a [u8]),
+    Huffman {
+        bytes: &'a [u8],
+        /// The block as far as the end of `bytes`.
+        context: &'a [u8],
+    },
 }
 
 impl<'a> Literal<'a> {
     /// The most that [`Self::decode`] needs.
     #[inline(always)]
     fn room(self) -> usize {
-        if self.is_huffman {
-            huffman::max_decoded_len(self.bytes.len()) + huffman::SLACK
-        } else {
-            0
+        match self {
+            Literal::Raw(_) => 0,
+            Literal::Huffman { bytes, .. } => {
+                huffman::max_decoded_len(bytes.len()) + huffman::SLACK
+            }
         }
     }
 
     /// Takes what it fills off `room`.
     #[inline(always)]
     fn decode(self, room: &mut &'a mut [u8]) -> Result<&'a [u8]> {
-        if !self.is_huffman {
-            return Ok(self.bytes);
+        match self {
+            Literal::Raw(bytes) => Ok(bytes),
+            Literal::Huffman { bytes, context } => {
+                let len = huffman::decode(bytes, context, room)?;
+                Ok(room.split_off_mut(..len).unwrap_or_default())
+            }
         }
-        let len = huffman::decode(self.bytes, self.context, room)?;
-        Ok(room.split_off_mut(..len).unwrap_or_default())
     }
 }
 
@@ -155,12 +160,11 @@ impl<'a> Fields<'a> {
         let &first = self.rest.split_off_first().ok_or(Error::Malformed)?;
         let len = integer::read(first, 7, &mut self.rest)?;
         let bytes = self.rest.split_off(..len).ok_or(Error::Malformed)?;
+        if first < 0x80 {
+            return Ok(Literal::Raw(bytes));
+        }
         let (context, _) = self.block.split_at(self.block.len() - self.rest.len());
-        Ok(Literal {
-            bytes,
-            context,
-            is_huffman: first >= 0x80,
-        })
+        Ok(Literal::Huffman { bytes, context })
     }
 
     #[inline(never)]

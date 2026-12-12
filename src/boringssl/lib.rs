@@ -386,11 +386,6 @@ fn match_dns_name(pattern: &[u8], hostname: &[u8]) -> bool {
     match_hostname(pattern, hostname, MatchOpts::TLS_CHECK)
 }
 
-unsafe extern "C" {
-    /// UTS #46 ToASCII in NodeURL.cpp, with no URL host parse. `Tag::Dead` when `domain` does not convert.
-    safe fn Bun__idnaToASCII(domain: &bun_core::String) -> bun_core::String;
-}
-
 /// Letters, digits, `-`, `_` and `.`. Not in Node.js: a host with any other byte matches nothing, as in rustls and mozilla::pkix. `*.evil.test` would cover "localhost/.evil.test".
 fn is_hostname(host: &[u8]) -> bool {
     host.iter()
@@ -412,8 +407,7 @@ pub fn idna_to_ascii(host: &[u8]) -> Option<Cow<'_, [u8]>> {
     if strings::first_non_ascii(host).is_none() {
         return Some(Cow::Borrowed(host));
     }
-    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(host));
-    (!ascii.is_dead()).then(|| Cow::Owned(ascii.to_owned_slice()))
+    bun_core::idna::utf8_to_ascii(host).map(Cow::Owned)
 }
 
 pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool {

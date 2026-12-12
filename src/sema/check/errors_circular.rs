@@ -1,7 +1,7 @@
 //! Circularity errors: 2313, and 2502 2577 7022 7023 7024. `report_circularity_error` reports 7022 when
 //! `check_circular_resolutions` requests the types.
 //!
-//! In TypeScript 7.0.2's checker.go these are reported when `pushTypeResolution` finds the requested resolution already
+//! In TypeScript 7.1's checker.go these are reported when `pushTypeResolution` finds the requested resolution already
 //! in progress, in `getBaseConstructorTypeOfClass`, `getBaseTypes` and `getResolvedBaseConstraint`. Every entry from
 //! that one to the top of the stack is in the cycle. An entry that only leads into the cycle isn't. Here they're the
 //! cycles that `Checker::enter` found when the types were requested.
@@ -62,9 +62,14 @@ impl Checker<'_, '_> {
     /// `GetDiagnostics` reads a file's diagnostics right after checking it, in program order, so diagnostics that checking
     /// a later file adds to it are never read.
     fn is_checked_before_visited_file(&self, file: FileId) -> bool {
-        let files = self.files();
-        let order = |f: FileId| (!files.module(f).is_lib, files.rank_of_file(f));
+        let order = |f: FileId| self.position_in_check_order(f);
         (self.task.file).is_some_and(|visited| order(file) < order(visited))
+    }
+
+    /// The sort key of `file` in the order in which the files are checked. Library files come first.
+    pub(super) fn position_in_check_order(&self, file: FileId) -> (bool, u32) {
+        let files = self.files();
+        (!files.module(file).is_lib, files.rank_of_file(file))
     }
 
     /// `getResolvedBaseConstraint`: reports 2313 for the key of the mapped type at `mapped`, whose base constraint
@@ -83,7 +88,7 @@ impl Checker<'_, '_> {
         let end = self.end_of_type_node_from(file, constraint, start);
         let mut err = self.new_diagnostic((file, start, end), 2313, &[Arg::Atom(param.name)]);
         let key = self.type_param(file, hir[m].param);
-        if !(self.circular_constraint_origins.iter()).any(|it| it.0 == key) {
+        if self.circular_constraint_origin(key).is_none() {
             let current = self.current_node().or(self.current_source_element);
             let current = current.filter(|_| self.eager.is_empty());
             self.circular_constraint_origins.push((key, current));
@@ -422,6 +427,16 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// What `c.currentNode` was when `param`'s constraint was found to be circular, by this task or by the one that ran
+    /// `transform_before_check`. `None` if neither has found that.
+    pub(super) fn circular_constraint_origin(&self, param: TypeId) -> Option<Option<CurrentNode>> {
+        let found = |origins: &[(TypeId, Option<CurrentNode>)]| {
+            origins.iter().find(|it| it.0 == param).map(|it| it.1)
+        };
+        found(&self.circular_constraint_origins)
+            .or_else(|| found(&self.p.circular_constraint_origins_of_transforms.lock()))
+    }
+
     /// `getResolvedBaseConstraint`: 2751 at what `c.currentNode` was when `param`'s constraint was found to be
     /// circular, unless that node is inside `error_node` (the constraint) or encloses it.
     fn origin_of_circular_constraint(
@@ -430,8 +445,7 @@ impl Checker<'_, '_> {
         file: FileId,
         error_node: TypeNodeId,
     ) -> Option<Reported> {
-        let mut origins = self.circular_constraint_origins.iter();
-        let current = origins.find(|it| it.0 == param)?.1?;
+        let current = self.circular_constraint_origin(param)??;
         let (of, current_node) = self.node_of_current_node(current);
         let hir = self.hir(file);
         let error_node = hir.node(error_node);

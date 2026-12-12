@@ -21,10 +21,10 @@ void SchemaStrings::initializeMemberNames(unsigned first, unsigned count)
         m_memberNames[i] = Identifier::fromString(m_vm, Tables::memberNames[i]);
 }
 
-void SchemaStrings::initializeEnumerationValue(unsigned index)
+JSString* SchemaStrings::initializeEnumerationValue(unsigned index)
 {
     ASSERT(m_vm.currentThreadIsHoldingAPILock());
-    m_enumerationValues[index] = jsString(m_vm, AtomString(Tables::enumerationValues[index]));
+    return m_enumerationValues[index] = jsString(m_vm, AtomString(Tables::enumerationValues[index]));
 }
 
 template<typename Visitor>

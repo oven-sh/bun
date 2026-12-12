@@ -6,12 +6,14 @@ use bun_sema::check::services::{
     Child, NodeRef, Services, SymbolFlags, SymbolOp, SymbolRef, SymbolTable, TypeFlags,
     TypeFormatFlags,
 };
-use bun_sema::check::spans::{compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end};
+use bun_sema::check::spans::{
+    LanguageVariant, compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end,
+};
 use bun_sema::config::find_config_of_package;
 use bun_sema::hir::*;
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, Dialect, ScriptKind};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -204,7 +206,7 @@ impl<'a, 's> Syntax<'a, 's> {
     }
 
     fn token_end(&self, at: u32) -> u32 {
-        token_end(self.text, at as usize, false) as u32
+        token_end(self.text, at as usize, LanguageVariant::Standard) as u32
     }
 
     fn parentheses(&self, expr: ExprId) -> &'a [(ExprId, u32, u32)] {
@@ -801,7 +803,7 @@ impl<'a, 's> Syntax<'a, 's> {
             }
             ExprKind::Template { exprs }
             | ExprKind::Array(exprs)
-            | ExprKind::ImportCall { args: exprs } => file.ids(exprs).collect(),
+            | ExprKind::ImportCall { args: exprs, .. } => file.ids(exprs).collect(),
             ExprKind::Object(properties) => properties
                 .iter()
                 .map(|property| file[property].value)
@@ -3632,7 +3634,9 @@ impl<'a> Transfer<'_, 'a, '_> {
             .filter(|name| !nested.contains(name))
             .collect();
         let imports = file.imports.iter();
-        for import in imports.filter(|import| !import.type_only && !import.is_deferred) {
+        let is_loaded =
+            |import: &&Import| !import.type_only && import.phase == ImportPhase::Evaluation;
+        for import in imports.filter(is_loaded) {
             let named = import.named.iter().map(|specifier| file[specifier].pos);
             let default = import.default.is_some().then_some(import.default_pos);
             let namespace = import.namespace.is_some().then_some(import.namespace_pos);
@@ -4352,8 +4356,14 @@ pub fn module_types(checker: &mut Checker<'_, '_>, file: FileId) -> Option<Modul
     let count = checker.p.files.modules.len();
     let paths: Vec<Option<Box<[u8]>>> = (0..count as u32)
         .map(|other| {
-            is_project_source(checker, FileId(other))
-                .then(|| checker.p.files.module(FileId(other)).file_name().into())
+            is_project_source(checker, FileId(other)).then(|| {
+                checker
+                    .p
+                    .files
+                    .module(FileId(other))
+                    .language_file_name()
+                    .into()
+            })
         })
         .collect();
     let is_source = |file: FileId| paths.get(file.idx()).cloned().flatten();
@@ -4841,7 +4851,7 @@ pub fn build_typed_files(
                 bun_sema::resolve::get_relative_path_from_directory(
                     &folder_of(source),
                     &typed_path,
-                    true,
+                    CaseSensitivity::Sensitive,
                 )
             });
             if let (Some(source), Some(from_source)) = (

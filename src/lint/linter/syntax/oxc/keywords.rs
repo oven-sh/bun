@@ -683,14 +683,23 @@ fn is_in_generator(node: Node) -> bool {
     false
 }
 
-/// The function that has a parameter binding `name`, and true if the name is that parameter's whole pattern.
-fn function_of_parameter<'a>(name: Node<'a>) -> Option<(Func<'a>, bool)> {
-    let mut is_all = true;
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ParameterShape {
+    /// The name is the parameter's whole pattern.
+    Simple,
+    Destructured,
+}
+
+/// The function that has a parameter binding `name`, and that parameter's shape.
+fn function_of_parameter<'a>(name: Node<'a>) -> Option<(Func<'a>, ParameterShape)> {
+    let mut shape = ParameterShape::Simple;
     for above in name.ancestors() {
         match above {
             Node::Param(_) => {}
-            Node::Pat(_) | Node::PatProp(_) | Node::PatElem(_) => is_all = false,
-            Node::Func(func) => return Some((func, is_all)),
+            Node::Pat(_) | Node::PatProp(_) | Node::PatElem(_) => {
+                shape = ParameterShape::Destructured
+            }
+            Node::Func(func) => return Some((func, shape)),
             _ => return None,
         }
     }
@@ -779,7 +788,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                 // Our parser parses an arrow function's head outside the enclosing context, and learns late that the
                 // function is async.
                 let is_keyword_here = match function_of_parameter(node) {
-                    Some((func, false))
+                    Some((func, ParameterShape::Destructured))
                         if !has_own_context(func)
                             && match name == known::r#await {
                                 true => checks.is_in_async(Node::Func(func), raw.pos),
@@ -791,7 +800,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                     {
                         false
                     }
-                    Some((func, true))
+                    Some((func, ParameterShape::Simple))
                         if name == known::r#await
                             && func.kind() == FnKind::Arrow
                             && func.is_async()
@@ -804,8 +813,9 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                             || (func.kind() == FnKind::Arrow || !has_own_context(func))
                                 && checks.is_in_async(Node::Func(func), raw.pos)
                     }
-                    Some((func, is_all)) if name == known::r#yield => {
-                        (func.kind() == FnKind::Arrow || is_all && !has_own_context(func))
+                    Some((func, shape)) if name == known::r#yield => {
+                        (func.kind() == FnKind::Arrow
+                            || shape == ParameterShape::Simple && !has_own_context(func))
                             && is_in_generator(Node::Func(func))
                     }
                     _ => false,

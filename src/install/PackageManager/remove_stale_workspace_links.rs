@@ -1,6 +1,6 @@
 use bun_paths::Path;
 
-use crate::isolated_install::installer::{is_link, remove_link};
+use crate::isolated_install::installer::{Occupant, occupant, remove_link};
 use crate::lockfile::Lockfile;
 use crate::lockfile::package::PackageColumns as _;
 use crate::package_installer::alias_is_safe_install_target;
@@ -38,7 +38,7 @@ fn remove_link_in(package_dir: &[u8], name: &[u8]) {
     path.push(package_dir);
     path.push(b"node_modules");
     // Nothing is removed from a `node_modules` that is a symlink. See `LinkedNodeModules`.
-    if is_link(&path) == Some(true) {
+    if occupant(&path) == Occupant::Link {
         return;
     }
     path.push(name);

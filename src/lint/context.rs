@@ -700,7 +700,7 @@ impl<'a> Report<'a> {
     #[inline(never)]
     fn set_fix_that_keeps_comments(&mut self, fix: Option<Fix>) {
         // With an oxlint config, a fix that drops a comment is as safe as oxlint says.
-        let is_oxlint = self.file.language().is_oxlint;
+        let is_oxlint = self.file.language().is_oxlint();
         let drops_comments = |fix: &Fix| {
             // A rule about comments can change the one it reports.
             let reported = self.diagnostic.as_ref().map(|it| it.span.start);

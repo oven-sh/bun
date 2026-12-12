@@ -3197,7 +3197,15 @@ pub(crate) mod __gated_printer {
                         self.print_symbol(self.options.hmr_ref);
                         self.print(b".importMeta");
                     } else if self.options.import_meta_is_empty {
-                        self.print(b"({})");
+                        self.print(b"(");
+                        // In a cycle of imports, a function can run before the top of its file.
+                        if self.options.import_meta_ref.is_valid() {
+                            self.print_symbol(self.options.import_meta_ref);
+                            self.print_space();
+                            self.print(b"??=");
+                            self.print_space();
+                        }
+                        self.print(b"{})");
                     } else if !self.options.import_meta_ref.is_valid() {
                         // Most of the time, leave it in there
                         if let Some(mi) = self.module_info() {

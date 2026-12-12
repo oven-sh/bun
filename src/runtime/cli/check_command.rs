@@ -106,7 +106,7 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!("--timing           Print load and check times, and the slowest files"),
     clap::param!(
-        "--aot              Also report the errors <b>bun compile<r> would report for these entry points"
+        "--aot              (EXPERIMENTAL) Also report the errors <b>bun compile<r> would report for these entry points"
     ),
     clap::param!(
         "--explain <report>?...  With --aot: list the code that would compile to a slow path and how to fix it, worst first. Other reports: <b>guards<r>, <b>json<r>, <b>trim<r>"

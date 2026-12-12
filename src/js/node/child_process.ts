@@ -27,6 +27,7 @@ var ObjectAssign = Object.assign;
 const ObjectKeys = Object.keys;
 var BufferConcat = Buffer.concat;
 var BufferIsEncoding = Buffer.isEncoding;
+const BufferPrototypeUtf8Slice = Buffer.prototype.utf8Slice;
 
 var kEmptyObject = ObjectCreate(null);
 let signals;
@@ -50,6 +51,8 @@ var ArrayBufferIsView = ArrayBuffer.isView;
 var ObjectHasOwn = Object.hasOwn;
 var StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSplit: (separator: string) => string[] = String.prototype.split;
+const RegExpPrototypeExec = RegExp.prototype.exec;
 var StringPrototypeStartsWith = String.prototype.startsWith;
 var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 
@@ -623,12 +626,50 @@ function bunToBindingStdio(item, index: number): { type: string; fd?: number; in
   return { __proto__: null, type: item ?? "ignore" } as any;
 }
 
-function asksForPermissions(flags: readonly string[]) {
-  for (let i = 0; i < flags.length; i++) if (`${flags[i]}`.startsWith("--permission")) return true;
+// Each with its value.
+function permissionFlags(flags: readonly string[]) {
+  const found: string[] = [];
+  for (let i = 0; i < flags.length; i++) {
+    let flag = `${flags[i]}`;
+    if (RegExpPrototypeExec.$call(/^--(permission|(no[-_])?allow[-_])/, flag) === null) continue;
+    if (i + 1 < flags.length && `${flags[i + 1]}`[0] !== "-") flag += `=${flags[++i]}`;
+    ArrayPrototypePush.$call(found, flag);
+  }
+  return found;
+}
+
+function permissionFlagsIn(variable: string | undefined) {
+  return permissionFlags(StringPrototypeSplit.$call(`${variable}`, " "));
+}
+
+function enforcesPermissions(flags: readonly string[]) {
+  for (let i = 0; i < flags.length; i++)
+    if (StringPrototypeStartsWith.$call(flags[i] + "=", "--permission=")) return true;
   return false;
 }
 
-const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+function isStricter(asked: readonly string[], given: readonly string[]) {
+  if (!enforcesPermissions(asked)) return false;
+  for (let i = 0; i < given.length; i++) if (!ArrayPrototypeIncludes.$call(asked, given[i])) return true;
+  for (let i = 0; i < asked.length; i++) {
+    if (!ArrayPrototypeIncludes.$call(given, asked[i]) && !StringPrototypeStartsWith.$call(asked[i], "--allow"))
+      return true;
+  }
+  return false;
+}
+
+// A module of this executable gets its permissions from the executable and from BUN_OPTIONS, and from nothing else.
+function asksForFewerPermissions(execArgv: readonly string[], env) {
+  const asked = permissionFlags(execArgv);
+  return (
+    isStricter(asked, process.permission ? permissionFlags(process.execArgv) : []) ||
+    isStricter(permissionFlagsIn(env.NODE_OPTIONS), permissionFlagsIn(process.env.NODE_OPTIONS)) ||
+    (enforcesPermissions(asked) &&
+      isStricter(permissionFlagsIn(process.env.BUN_OPTIONS), permissionFlagsIn(env.BUN_OPTIONS)))
+  );
+}
+
+const moduleToForkInExecutable: (path: string, cwd: string | undefined) => string | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "moduleToForkInExecutable",
 );
@@ -785,14 +826,15 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
   }
 
   const env = options.env || process.env;
+  const cwd = options.cwd != null ? getValidatedPath(options.cwd, "options.cwd") : undefined;
   // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
   const ownModule =
     typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
-      ? moduleToForkInExecutable(modulePath)
+      ? moduleToForkInExecutable(modulePath, isUint8Array(cwd) ? BufferPrototypeUtf8Slice.$call(cwd) : cwd)
       : undefined;
   if (ownModule) {
     // An executable reads no options from its command line, so the child would run without the restrictions.
-    if (asksForPermissions(execArgv) && !asksForPermissions(process.execArgv)) {
+    if (asksForFewerPermissions(execArgv, env)) {
       throw $ERR_INVALID_ARG_VALUE("options.execArgv", execArgv, "cannot restrict a module of this executable");
     }
     args = ["--bun-fork=" + ownModule, ...(args as string[])];

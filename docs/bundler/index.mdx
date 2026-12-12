@@ -561,7 +561,7 @@ export {
 };
 ```
 
-This is the `"client"` [output mode](#reactcompileroutputmode). It imports `c` from `react/compiler-runtime`. That module is part of React 19. With React 17 or 18 the import does not resolve, and the build fails with `Could not resolve: "react/compiler-runtime"`. The `"ssr"` output mode has no such import, so it does not need React 19.
+This is the `"client"` [output mode](#reactcompileroutputmode). It imports `c` from `react/compiler-runtime`. That module is part of React 19. React 17 and 18 do not have it. A build that bundles React then fails with `Could not resolve: "react/compiler-runtime"`. A build that keeps React external, like the one above, succeeds, and the import fails when the output is loaded. The `"ssr"` output mode has no such import, so it does not need React 19.
 
 #### Which functions are compiled
 

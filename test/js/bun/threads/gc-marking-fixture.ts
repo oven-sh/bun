@@ -94,6 +94,15 @@ function joinKeysAgain() {
   });
 }
 
+// The collector takes a thread to be allocating if it gets through 64 KB every few milliseconds, which small cells do not in a slow build.
+function allocateLargeLists() {
+  const lists: number[][] = [];
+  return onThreads(index => round => {
+    lists[index] = new Array(10_000).fill(round);
+    return lists[index][9_999] !== round;
+  });
+}
+
 function run() {
   switch (process.argv[2]) {
     case "cells of other threads on a stack":
@@ -104,6 +113,8 @@ function run() {
       return growSharedStorage();
     case "keys that were joined before":
       return joinKeysAgain();
+    case "large lists":
+      return allocateLargeLists();
   }
 }
 

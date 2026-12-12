@@ -194,13 +194,19 @@ describe.each(["bun --useJSThreads", "bun compile"])("marking between pauses in 
     });
   });
 
+  // One that had no cells used to take the shared mark stacks apart while the last pause was reading them.
+  test.concurrent.each([2, 4])("markers beyond %d cores step back while they have no work", async cores => {
+    const options = { BUN_JSC_collectContinuously: "1", BUN_JSC_numberOfGCMarkers: "8" };
+    expect(await runOnCores(names[1], cores, options)).toEqual({ stdout: "[0,0,0,0]\n", stderr: "", exitCode: 0 });
+  });
+
   test.concurrent.each([
     [2, "mark as they allocate", /assists=[0.]*[1-9]/],
     [16, "hand over their roots without marking", /rounds=[1-9]\d* assists=[0.]+ms/],
   ])("on %d cores, four threads %s", async (cores, _, pattern) => {
-    // With this little room, eden does not get so far past its limit that the threads mark for that reason.
-    const options = { BUN_JSC_logGC: "1", BUN_JSC_concurrentGCMaxHeadroom: "2" };
-    const { stdout, stderr, exitCode } = await runOnCores(names[1], cores, options);
+    // These collections start long before eden is full, so the threads do not mark merely because the markers are behind.
+    const options = { BUN_JSC_logGC: "1", BUN_JSC_collectContinuously: "1", BUN_JSC_gcMaxHeapSize: "0" };
+    const { stdout, stderr, exitCode } = await runOnCores("large lists", cores, options);
     expect(stdout).toBe("[0,0,0,0]\n");
     expect(stderr.match(/rounds=\d+ assists=[\d.]+ms/g) ?? []).toContainEqual(expect.stringMatching(pattern));
     expect(exitCode).toBe(0);

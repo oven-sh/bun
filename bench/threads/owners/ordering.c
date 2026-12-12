@@ -89,7 +89,15 @@ static void answer(int signal) { isAsked = 0; }
 
 static void* own(void* unused)
 {
+    static volatile uint8_t cold[1 << 26];
+    for (size_t i = 0; i < sizeof cold; i += 4096)
+        cold[i] = 1;
+    uint32_t random = 1;
     for (uint64_t next = 0;;) {
+        // These miss the cache, which keeps the stores behind them waiting.
+        for (int i = 0; i < 8; i++)
+            cold[(random = random * 1664525 + 1013904223) >> 6] = i;
+        atomic_signal_fence(memory_order_seq_cst);
         atomic_store_explicit(&section, 1, memory_order_relaxed);
         atomic_signal_fence(memory_order_seq_cst);
         if (!atomic_load_explicit(&isTaken, memory_order_relaxed))
@@ -110,6 +118,7 @@ static void* idle(void* unused)
 }
 
 static void nothing(void) { }
+static void anyCall(void) { getppid(); }
 
 static void bySignal(void)
 {
@@ -186,6 +195,7 @@ int main(void)
     pthread_create(&owner, NULL, own, NULL);
     printf("%-46s%10s%10s\n", "taking a cell from a running thread", "ns", "lost");
     timeTakes("no fence (has to lose some)", nothing, nothing);
+    timeTakes("a system call that fences nothing", anyCall, nothing);
 #ifdef __APPLE__
     timeTakes("registers of the owner, once (* on x64)", ofOwner, nothing);
     timeTakes("registers of the owner, twice (* on ARM64)", ofOwner, ofOwner);

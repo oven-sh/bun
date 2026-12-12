@@ -147,6 +147,7 @@
 #include "sqlite/NodeSqlite.h"
 #include "JSStringDecoder.h"
 #include "ModuleGraph.h"
+#include "isBuiltinModule.h"
 #include "JSTextEncoder.h"
 #include "streams/JSTextEncoderStream.h"
 #include "streams/JSTextDecoderStream.h"
@@ -1134,7 +1135,8 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
     if (auto* requireMap = JSC::threadsEnabled() ? dynamicDowncast<JSC::JSMap>(callFrame->argument(2)) : nullptr) [[unlikely]] {
         auto path = keyValue.toPropertyKey(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        claim.acquire(vm, path);
+        auto* owner = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
+        claim.acquire(vm, Bun::moduleClaimKey(vm, owner ? owner->moduleGraph() : nullptr, path));
         RETURN_IF_EXCEPTION(scope, {});
         JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(keyValue));
         RETURN_IF_EXCEPTION(scope, {});
@@ -4343,6 +4345,15 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
         if (result) {
             return result;
         }
+    }
+
+    if (JSC::threadsEnabled() && Bun::currentThreadLoadsOwnModules(vm) && loader == globalObject->moduleLoader() && sourceOrigin.url().protocolIsFile()) [[unlikely]] {
+        String name = moduleNameValue->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        auto* graph = Bun::isBuiltinModule(name) ? nullptr : Bun::threadModuleGraphForLoad(globalObject, sourceOrigin.url().fileSystemPath());
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (graph)
+            loader = graph->loader();
     }
 
     if (JSObject* hook = globalObject->diagnosticsHook(Bun::DiagnosticsHook::ModuleImport)) [[unlikely]] {

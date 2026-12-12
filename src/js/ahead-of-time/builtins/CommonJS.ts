@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2e45bc6688340df94936d37c933ba31366b796fab77410bf3d04797aa42ae7b9.
+// Written against that file with the SHA-256 e113b689f67a7c15b87dc079291f7106cbf6b31da5b2b1bb5be94f5275f1c371.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader

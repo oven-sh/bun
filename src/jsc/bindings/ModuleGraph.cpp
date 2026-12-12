@@ -3,6 +3,7 @@
 #include "ModuleGraph.h"
 #include "ZigGlobalObject.h"
 #include "BunClientData.h"
+#include "BunCompiledModules.h"
 #include "BunProcess.h"
 #include "ErrorCode.h"
 #include "isBuiltinModule.h"
@@ -24,6 +25,9 @@
 #include <JavaScriptCore/JSLexicalEnvironmentInlines.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/JSThread.h>
+#include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/LazyClassStructureInlines.h>
 #include <JavaScriptCore/JSModuleRecord.h>
 #include <JavaScriptCore/ModuleProgramExecutable.h>
@@ -78,7 +82,7 @@ static ModuleGraphState& moduleGraphState(Zig::GlobalObject* globalObject)
 {
     auto& state = globalObject->m_moduleGraphs;
     if (!state) {
-        auto created = makeUnique<ModuleGraphState>(globalObject->vm());
+        auto created = makeUnique<ModuleGraphState>(globalObject->vm().rootVM());
         publicationFence();
         state = WTF::move(created);
     }
@@ -93,6 +97,7 @@ static SymbolTable* overlaySymbolTable(Zig::GlobalObject* globalObject, const Ve
     for (auto& name : sortedNames)
         keyBuilder.append(name.length(), ':', name.string());
     String key = keyBuilder.toString();
+    ModuleLocker moduleLocker;
     auto& shapes = moduleGraphState(globalObject).overlayShapes;
     shape = shapes.ensure(key, [&] { return shapes.size() + 1; }).iterator->value;
     auto& symbolTables = moduleGraphState(globalObject).overlaySymbolTables;
@@ -180,6 +185,60 @@ JSModuleLoader* moduleLoaderOf(JSGlobalObject* globalObject, ThrowScope& scope, 
     throwIfModuleGraphDisposed(globalObject, scope, graph);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return graph ? graph->loader() : globalObject->moduleLoader();
+}
+
+extern "C" bool Bun__hasStandaloneModuleGraph();
+
+bool currentThreadLoadsOwnModules(VM& vm)
+{
+    if (!vm.isThreadVM() || !vm.groupMember()->thread)
+        return false;
+    static bool isEnabled;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* flag = getenv("BUN_FEATURE_FLAG_THREAD_MODULES");
+        isEnabled = flag && flag[0] == '1' && !hasCompiledModules() && !Bun__hasStandaloneModuleGraph();
+    });
+    return isEnabled;
+}
+
+static bool isCalledFromTopLevelOfModule(VM& vm, const String& path)
+{
+    bool isTopLevel = false;
+    StackVisitor::visit(vm.topCallFrame, vm, [&](StackVisitor& visitor) {
+        CodeBlock* code = visitor->codeBlock();
+        if (!code || code->unlinkedCodeBlock()->isBuiltinFunction())
+            return IterationStatus::Continue;
+        isTopLevel = (code->codeType() == ModuleCode || code->source().view().startsWith("(exports, require, module, __filename, __dirname"_s))
+            && code->ownerExecutable()->sourceURL() == path;
+        return IterationStatus::Done;
+    });
+    return isTopLevel;
+}
+
+JSModuleGraph* threadModuleGraphForLoad(Zig::GlobalObject* globalObject, const String& path)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (path.contains("/node_modules/"_s) || path.contains("\\node_modules\\"_s) || isCalledFromTopLevelOfModule(vm, path))
+        return nullptr;
+
+    // The shared require map serves as the ThreadLocal.
+    JSMap* key = globalObject->requireMap();
+    JSWeakMap* locals = vm.groupMember()->thread->locals(vm);
+    if (auto* graph = dynamicDowncast<JSModuleGraph>(locals->get(key)))
+        return graph;
+    JSModuleGraph* graph = callRemovable<Feature::ModuleGraph, RemovedFeatureStub::Abort, JSModuleGraph::createForThread>(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    locals->set(vm, key, graph);
+    return graph;
+}
+
+Identifier moduleClaimKey(VM& vm, JSModuleGraph* graph, const Identifier& path)
+{
+    if (!graph || !graph->isOfThread() || path.isSymbol())
+        return path;
+    return Identifier::fromString(vm, makeString(reinterpret_cast<uintptr_t>(graph), ':', path.string()));
 }
 
 // The graph whose onError is given the errors of `graph`'s code: a graph that was given no onError
@@ -497,7 +556,7 @@ static JSValue enterContext(Zig::GlobalObject* globalObject, JSModuleGraph* grap
 
 ModuleGraphContextScope::ModuleGraphContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
 {
-    if (graph)
+    if (graph && !graph->isOfThread())
         m_previous = enterContext(globalObject, graph);
     if (m_previous)
         m_globalObject = globalObject;
@@ -559,7 +618,7 @@ Structure* JSModuleGraph::createStructure(VM& vm, JSGlobalObject* globalObject, 
     return createClassStructure(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info());
 }
 
-JSModuleGraph::JSModuleGraph(VM& vm, Structure* structure, Ref<WebCore::ScriptExecutionContext>&& context, JSModuleLoader* loader, unsigned overlayShape, JSObject* onError, JSModuleGraph* maker)
+JSModuleGraph::JSModuleGraph(VM& vm, Structure* structure, RefPtr<WebCore::ScriptExecutionContext>&& context, JSModuleLoader* loader, unsigned overlayShape, JSObject* onError, JSModuleGraph* maker)
     : Base(vm, structure)
     , m_context(WTF::move(context))
     , m_loader(loader, WriteBarrierEarlyInit)
@@ -581,10 +640,24 @@ JSModuleGraph* JSModuleGraph::create(VM& vm, Zig::GlobalObject* globalObject, St
     return cell;
 }
 
+JSModuleGraph* JSModuleGraph::createForThread(Zig::GlobalObject* globalObject)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    unsigned overlayShape = 0;
+    JSModuleLoader* loader = createModuleGraphLoader(globalObject, nullptr, overlayShape);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    Structure* structure = globalObject->JSModuleGraphStructure();
+    auto* cell = new (NotNull, allocateCell<JSModuleGraph>(vm)) JSModuleGraph(vm, structure, nullptr, loader, overlayShape, nullptr, nullptr);
+    cell->finishCreation(vm, globalObject);
+    return cell;
+}
+
 void JSModuleGraph::destroy(JSCell* cell)
 {
     auto* graph = static_cast<JSModuleGraph*>(cell);
-    graph->m_context->moduleGraphDestroyed();
+    if (graph->m_context)
+        graph->m_context->moduleGraphDestroyed();
     graph->JSModuleGraph::~JSModuleGraph();
 }
 
@@ -594,6 +667,8 @@ void JSModuleGraph::finishCreation(VM& vm, JSGlobalObject* globalObject)
     ASSERT(inherits(info()));
     m_requireMap.set(vm, this, JSMap::create(vm, globalObject->mapStructure()));
     setOverlaySlot(vm, overlay(), moduleGraphSlotName(vm), this);
+    if (isOfThread())
+        return;
     m_context->setModuleGraph(globalObject, this);
     // The graph's context travels with the async context: the top-level code of the graph's
     // modules runs in it however their evaluation is reached, and run() enters it.

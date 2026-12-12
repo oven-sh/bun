@@ -438,6 +438,8 @@ declare function $requireCommonJS(
 ): JSCommonJSModule | -1;
 /** Only with threads: waits for the thread that is loading this entry of the require map. `undefined` if it has yet to be loaded. */
 declare function $requireCommonJS(id: string, entry: JSCommonJSModule | undefined): JSCommonJSModule | undefined;
+/** With threads: the module that a `require()` of `requirer` loads for on this thread. */
+declare function $requireCommonJS(requirer: JSCommonJSModule): JSCommonJSModule;
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule> & {

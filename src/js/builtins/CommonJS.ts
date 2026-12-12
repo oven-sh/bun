@@ -29,15 +29,16 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // `filename` can be a user getter, so read it once, before the module is added to the require map.
   const parentFilename = this?.filename;
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
+  const parent = USES_THREADS && !id.startsWith("node:") ? $requireCommonJS(this) : this;
   // The global require cache, or the one of the Bun.ModuleGraph this module belongs to.
-  const requireMap: RequireMap = this?.$requireMap || $requireMap;
+  const requireMap: RequireMap = parent?.$requireMap || $requireMap;
   if (id.startsWith("node:")) {
     if (id !== originalId) {
       // A terrible special case where Node.js allows non-prefixed built-ins to
       // read the require cache. Though they never write to it, which is so silly.
       const existing = requireMap.$get(originalId);
       if (existing) {
-        const c = $evaluateCommonJSModule(existing, this);
+        const c = $evaluateCommonJSModule(existing, parent);
         if (c && c.indexOf(existing) === -1) {
           c.push(existing);
         }
@@ -66,7 +67,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
       // we evaluate it "early", we'll get an empty object instead of the module
       // exports.
       //
-      const c = $evaluateCommonJSModule(existing, this);
+      const c = $evaluateCommonJSModule(existing, parent);
       if (c && c.indexOf(existing) === -1) {
         c.push(existing);
       }
@@ -78,7 +79,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // match the native-addon extension against the path portion only.
   const queryIndex = id.indexOf("?");
   if (queryIndex === -1 ? id.endsWith(".node") : id.endsWith(".node", queryIndex)) {
-    return $internalRequire(id, this, requireMap);
+    return $internalRequire(id, parent, requireMap);
   }
 
   if (id === "bun:test") {
@@ -92,12 +93,12 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
   // To handle import/export cycles, we need to create a module object and put
   // it into the map before we import it.
-  const mod = $createCommonJSModule(id, {}, false, this);
+  const mod = $createCommonJSModule(id, {}, false, parent);
   if (USES_THREADS) {
     // Other threads wait for this call to end, so it does all of the rest: see requireCommonJSWithThreads().
     const loaded = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
     if (loaded === -1) return mod.exports;
-    const c = $evaluateCommonJSModule(loaded, this);
+    const c = $evaluateCommonJSModule(loaded, parent);
     if (c && c.indexOf(loaded) === -1) {
       c.push(loaded);
     }
@@ -137,7 +138,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // -1 means we need to lookup the module from the ESM registry.
   if (out === -1) {
     try {
-      out = $requireESM(id, this) as RequiredESMNamespace;
+      out = $requireESM(id, parent) as RequiredESMNamespace;
     } catch (exception) {
       // Since the ESM code is mostly JS, we need to handle exceptions here.
       requireMap.$delete(id);
@@ -170,7 +171,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
     return (mod.exports = moduleExports ?? namespace);
   }
 
-  const c = $evaluateCommonJSModule(mod, this);
+  const c = $evaluateCommonJSModule(mod, parent);
   if (c && c.indexOf(mod) === -1) {
     c.push(mod);
   }

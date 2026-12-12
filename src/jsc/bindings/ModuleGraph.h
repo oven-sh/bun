@@ -39,6 +39,8 @@ public:
     template<typename, JSC::SubspaceAccess mode> static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM&);
     // `maker`: the graph in whose context this one is being made (null: the host's).
     static JSModuleGraph* create(JSC::VM&, Zig::GlobalObject*, JSC::Structure*, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
+    // The modules that one Thread has loaded. It has no context: timers and I/O belong to whoever runs its code.
+    static JSModuleGraph* createForThread(Zig::GlobalObject*);
     static JSC::Structure* createStructure(JSC::VM&, JSC::JSGlobalObject*, JSC::JSValue prototype);
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;
@@ -56,9 +58,10 @@ public:
     JSModuleGraph* maker() const { return m_maker.get(); }
     // Key of the first module import()ed: import.meta.main / require.main. Undefined before.
     JSC::JSValue mainPath() const { return m_mainPath ? JSC::JSValue(m_mainPath.get()) : JSC::jsUndefined(); }
-    bool disposed() const { return m_context->isStopped(); }
+    bool isOfThread() const { return !m_context; }
+    bool disposed() const { return m_context && m_context->isStopped(); }
     // The context that owns what the graph's script opens.
-    WebCore::ScriptExecutionContext& context() const { return m_context.get(); }
+    WebCore::ScriptExecutionContext& context() const { return *m_context; }
 
     // require.cache of the graph's require(): one object, made on first use.
     JSC::JSValue requireCache() const { return m_requireCache.get(); }
@@ -76,10 +79,10 @@ public:
     void clearRequireCache(Zig::GlobalObject*);
 
 private:
-    JSModuleGraph(JSC::VM&, JSC::Structure*, Ref<WebCore::ScriptExecutionContext>&&, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
+    JSModuleGraph(JSC::VM&, JSC::Structure*, RefPtr<WebCore::ScriptExecutionContext>&&, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
     void finishCreation(JSC::VM&, JSC::JSGlobalObject*);
 
-    Ref<WebCore::ScriptExecutionContext> m_context;
+    RefPtr<WebCore::ScriptExecutionContext> m_context;
     JSC::WriteBarrier<JSC::JSModuleLoader> m_loader;
     JSC::WriteBarrier<JSC::JSMap> m_requireMap;
     JSC::WriteBarrier<JSC::Unknown> m_requireCache;
@@ -150,6 +153,14 @@ JSC::JSMap* requireMapOf(Zig::GlobalObject*, JSModuleGraph*);
 void throwIfModuleGraphDisposed(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
 // As above (and returns null).
 JSC::JSModuleLoader* moduleLoaderOf(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
+
+// ── BUN_FEATURE_FLAG_THREAD_MODULES ──────────────────────────────────────────────────
+// scripts/thread-modules.ts has the rule, and applies it to bundled and compiled programs.
+bool currentThreadLoadsOwnModules(JSC::VM&);
+// On such a thread, the graph for the running require() or import() of the shared module at `path`. Null: the shared one.
+JSModuleGraph* threadModuleGraphForLoad(Zig::GlobalObject*, const WTF::String& path);
+// What a ModuleClaim on a CommonJS file goes by, so that the copies of two Threads do not wait for each other.
+JSC::Identifier moduleClaimKey(JSC::VM&, JSModuleGraph*, const JSC::Identifier& path);
 
 // ── bun test --isolate=modules ───────────────────────────────────────────────────────
 // What the runner and module mocks use to load modules: the running test file's graph if there is one, otherwise the global object.

@@ -764,7 +764,14 @@ impl Checker<'_, '_> {
                 // `checkVariableLikeDeclaration` doesn't check the initializer of a binding pattern here.
                 let unvisited_below = is_binding_pattern.then_some(hir[node.pat].pos);
                 let (init, ty) = (node.init, node.ty);
-                self.check_ambient_initializer(file, init, ty, is_const_like, name, unvisited_below);
+                self.check_ambient_initializer(
+                    file,
+                    init,
+                    ty,
+                    is_const_like,
+                    name,
+                    unvisited_below,
+                );
             } else if node.init.is_none() {
                 if is_binding_pattern {
                     return self.early_grammar_error_on_node(file, d, 1182, &[]);

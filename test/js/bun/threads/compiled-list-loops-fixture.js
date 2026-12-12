@@ -219,6 +219,90 @@ function answer(loop, a, b) {
   }
 }
 
+// Each gives the sum of a list of the numbers from 0 to 99.
+const add = (a, b) => a + b;
+const total = opaque(list => {
+  let sum = 0;
+  for (let i = 0; i < list.length; i++) sum += list[i];
+  return sum;
+});
+const throughCall = name => list => {
+  let sum = 0;
+  Array.prototype[name].call(list, x => ((sum += x), name === "every"));
+  return sum;
+};
+const sums = {
+  flatMap: list => total(list.flatMap(x => [x])),
+  flatMapOfInner: list => total([0].flatMap(() => list)),
+  flat: list => total(list.flat()),
+  flatOfInner: list => total([list].flat()),
+  map: list => total(list.map(x => x)),
+  filter: list => total(list.filter(x => x !== -1)),
+  chain: list =>
+    list
+      .filter(x => x !== -1)
+      .map(x => x * 2)
+      .reduce(add, 0) / 2,
+  reduce: list => list.reduce((a, b) => a + b, 0),
+  reduceFromFirst: list => list.reduce(opaque(add)),
+  reduceRight: list => list.reduceRight((a, b) => a + b, 0),
+  reduceRightFromLast: list => list.reduceRight(opaque(add)),
+  forEach: (list, sum = 0) => (list.forEach(x => (sum += x)), sum),
+  some: (list, sum = 0) => (list.some(x => (sum += x) < 0), sum),
+  every: (list, sum = 0) => (list.every(x => (sum += x) >= 0), sum),
+  find: (list, sum = 0) => (list.find(x => (sum += x) < 0), sum),
+  findIndex: (list, sum = 0) => (list.findIndex(x => (sum += x) < 0), sum),
+  findLast: (list, sum = 0) => (list.findLast(x => (sum += x) < 0), sum),
+  findLastIndex: (list, sum = 0) => (list.findLastIndex(x => (sum += x) < 0), sum),
+  indexOf: list => list.indexOf(99) * 50 + list.indexOf(undefined) + 1,
+  lastIndexOf: list => list.lastIndexOf(1) * 4950 + list.lastIndexOf(undefined) + 1,
+  includes: list => list.includes(99) * 4950 + list.includes(undefined),
+  at: list => list.at(-1) * list.at(50),
+  slice: list => total(list.slice()),
+  concat: list => total(list.concat(list)) / 2,
+  join: list => total(list.join().split(",").map(parseFloat)),
+  with: list => total(list.with(0, 0)),
+  toReversed: list => total(list.toReversed()),
+  toSpliced: list => total(list.toSpliced(0, 1)),
+  toSorted: list => total(list.toSorted((a, b) => b - a)),
+  toSortedAsTexts: list => total(list.toSorted()),
+  sortByDifference: list => (Array.isArray(list) ? total(list.sort((a, b) => a - b)) : 0),
+  sortByComparator: list => total(list.sort((a, b) => (a < b ? -1 : 1))),
+  sortAsTexts: list => total(list.sort()),
+  reverse: list => total(list.reverse()),
+  from: list => total(Array.from(list)),
+  fromMapped: list => total(Array.from(list, x => x)),
+  spread: list => total([...list]),
+  apply: list => Math.max.apply(null, list) * 50,
+  destructure: ([first, second, ...rest]) => first + second + total(rest),
+  groupBy: list => total(Object.groupBy(list, () => "all").all),
+  set: list => total([...new Set(list)]),
+  indexed: total,
+  indexedWithCall(list, sum = 0) {
+    for (let i = 0; i < list.length; i++) sum += identity(list[i]);
+    return sum;
+  },
+  backwards(list, sum = 0) {
+    for (let i = list.length; i--;) sum += list[i];
+    return sum;
+  },
+  forOf(list, sum = 0) {
+    for (const x of list) sum += x;
+    return sum;
+  },
+  forOfEntries(list, sum = 0) {
+    for (const [, x] of list.entries()) sum += x;
+    return sum;
+  },
+  forIn(list, sum = 0) {
+    for (const key in list) sum += list[key];
+    return sum;
+  },
+  pushScaled: list => total(pushScaled(list)) / 2.5,
+};
+for (const name of "forEach map filter flatMap some every find findIndex findLast findLastIndex".split(" "))
+  sums[name + "ThroughCall"] = throughCall(name);
+
 const cases = {
   answers() {
     for (const [kind, make] of Object.entries(lists)) {
@@ -332,6 +416,27 @@ const cases = {
       });
     }
   },
+  // A pause of the loop looks `data` up again, for which it may wait for a lock, even that of its own list.
+  lookupInPauseWaitsForWriter() {
+    const length = 10_000;
+    const zeros = integers(length);
+    const ones = holderOf(integers(length, 1));
+    race({
+      make(round) {
+        const list = zeros.slice();
+        // With a store that the compiler can follow, addDigits() would get no burst over lists.
+        return round & 4 ? holderOf(list) : (opaque(list).data = opaque(list));
+      },
+      use: to => addDigits(ones, to, length),
+      disturb(to, round) {
+        for (let i = round % 5; i > 0; i--) to["key" + ((round * i) % 23)] = i;
+        if (round % 7 === 0) delete to["key" + (round % 23)];
+        reshape(to.data, round);
+        if (round % 64 === 0) Bun.gc(false);
+      },
+      check: (to, uses) => to.data.forEach(digit => same(digit, uses)),
+    });
+  },
   loopSeesOtherProperty() {
     const table = holderOf(integers(64, 1));
     race({
@@ -427,6 +532,30 @@ const cases = {
       check: list =>
         list.forEach(x => same(x === 0.5 || x === "text" || x === undefined || (x > 100 && x <= 400), true)),
     });
+  },
+  // These move the elements out of the vector, and change none.
+  sealingHidesNoElement() {
+    const changes = [
+      Object.seal,
+      Object.preventExtensions,
+      list => Object.defineProperty(list, 0, { configurable: false }),
+    ];
+    const wrong = new Set();
+    for (const [name, sumOf] of Object.entries(sums)) {
+      race(
+        {
+          make(round) {
+            const list = (round & 1 ? doubles : integers)(100, 0, 1);
+            if (round & 2) (list.push("text"), list.pop());
+            return list;
+          },
+          use: list => sumOf(list) === 4950 || wrong.add(name),
+          disturb: (list, round) => changes[round % 3](list),
+        },
+        Number(process.env.MILLISECONDS ?? 15),
+      );
+    }
+    same([...wrong].join(), "");
   },
   unshiftsLoseNoElement() {
     const unshiftAndPop = list => {

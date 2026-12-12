@@ -51,6 +51,7 @@ describe.each([
     "readOfOwnerFindsOnlyElements",
     "callbacksGetOnlyElements",
     "loopOverPropertiesLosesNoStore",
+    "lookupInPauseWaitsForWriter",
     "loopSeesOtherProperty",
     "loopSeesOtherFactor",
     "copiesHoldOnlyElements",
@@ -58,6 +59,7 @@ describe.each([
     "storeIsNeverTakenBack",
     "sortOfTextsLosesNoElement",
     "sortOfNumbersStoresOnlyElements",
+    "sealingHidesNoElement",
     "unshiftsLoseNoElement",
   ])("%s", async name => {
     const [parallel, preempted] = await Promise.all([

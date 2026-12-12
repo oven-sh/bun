@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
@@ -70,6 +70,16 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
     "%s",
     passesWith({ BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadTimeSlice: "1000000000" }, 1),
   );
+
+  describe.if(isASAN || isDebug)("waiting as where return addresses are signed", () => {
+    const native = { BUN_JSC_jsThreadsWaitInNativeFrames: "1" };
+    const staying = { ...native, BUN_JSC_useJSThreadMigration: "0", BUN_JSC_jsThreadsKeptApart: "16" };
+    test.concurrent.each(cases)("%s", passesWith(staying, 0, 0));
+    test.concurrent.each(["frames keep their values"])(
+      "none can move: %s",
+      passesWith({ ...native, ...everyWait }, 0, 0),
+    );
+  });
 
   describe.if(threadsCanMove)("under stress", () => {
     test.concurrent.each(cases)("small heap: %s", passesWith(smallHeap, 0));

@@ -1369,6 +1369,8 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     ["lone.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\rf();\n", [bang[0], "- f();", bang[1] + "f();"]],
     ["lone.min.js", `#!/usr/bin/env node\n${min}`, `#!/usr/bin/env node\r${min}`, bang],
     ["ls.min.js", `#!a\n${min}`, `#!a\u2028${min}`, ["- #!a", "+ #!a‹U+2028›"]],
+    ["gone.js", "#!/usr/bin/env node\r\nf();\r\n", undefined, [bang[0] + "^M", "- f();"]],
+    ["later.yml", undefined, "a\r\n#!b\r\n", ["+ a", "+ #!b"]],
     ["new.js", undefined, "#!/usr/bin/env node\r\nf();\r\n", [bang[1], "+ f();"]],
     ["run.cmd", "a\nb\n", "a\r\nb\r\n", ["- a", "- b", "+ a^M", "+ b^M"]],
     ["RUN.BAT", "a\r\nb\r\n", "a\nb\r\n", ["- a^M", "+ a"]],
@@ -1377,8 +1379,12 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     ["LICENSE", "a\nb\n", "a\r\nb\r\n", []],
     ["end.sh", "a\nb\n", "a\nb", []],
   ])("a CR that ends a line is shown unless it is known to change nothing: %s", async (name, a, b, lines) => {
-    const old = a === undefined ? { "a/same": "", "b/same": "" } : { [`a/${name}`]: a };
-    const { text, exitCode } = await pretty({ ...old, [`b/${name}`]: b });
+    const { text, exitCode } = await pretty({
+      "a/same": "",
+      "b/same": "",
+      ...(a && { [`a/${name}`]: a }),
+      ...(b && { [`b/${name}`]: b }),
+    });
     expect(changedLines(text).map(line => line.split("│")[1])).toEqual(lines);
     expect(text.includes("line endings only")).toBe(lines.length === 0);
     expect(exitCode).toBe(0);
@@ -1970,8 +1976,15 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "b/y.json": "(",
     };
     const { raw, exitCode } = await pretty(files, ["--json"]);
-    expect(JSON.parse(raw).notes).toEqual([
-      "x.js is not parsed, so its imports and calls such as eval() are not checked",
+    expect(JSON.parse(raw).notes).toEqual(["not parsed, so imports and calls such as eval() are not checked: x.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the note on files that are not parsed is one line", async () => {
+    const files = Object.fromEntries([..."abcdefgh"].map(name => [`b/${name}.js`, "("]));
+    const { text, exitCode } = await pretty({ "a/same": "", "b/same": "", ...files });
+    expect(text.match(/▲ .*/g)).toEqual([
+      "▲ not parsed, so imports and calls such as eval() are not checked: a.js, b.js, c.js, d.js, e.js, f.js … and 2 more",
     ]);
     expect(exitCode).toBe(0);
   });
@@ -1984,6 +1997,12 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["changed", { "a/Binding.GYP": "1", "b/Binding.GYP": "2" }, [gypNote("Binding.GYP changed")]],
     ["removed", { "a/binding.gyp": "1" }, []],
     ["in a folder", { "b/deps/binding.gyp": "1" }, []],
+    ["with another name", { "b/common.gyp": "1" }, []],
+    [
+      "turned off",
+      { ...gypKept, "a/package.json": `{${install},"gypfile":false}`, "b/package.json": `{"gypfile":false}` },
+      [],
+    ],
     ["uncovered", { ...gypKept, "a/package.json": `{${install}}` }, [gypRuns]],
     ["uncovered by preinstall", { ...gypKept, "a/package.json": `{"scripts":{"preinstall":"a"}}` }, [gypRuns]],
     [

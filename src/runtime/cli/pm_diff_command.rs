@@ -2455,7 +2455,7 @@ fn collect_notes(
                 &[(BStr::new(c.path)).to_string()],
             ));
         }
-        if is_gyp_entry(c.path) && c.new.is_some() && c.old != c.new {
+        if is_binding_gyp(c.path) && c.new.is_some() && c.old != c.new {
             notes.push(note!(
                 colors,
                 "<b>{}<r> {} <d>(node-gyp can run it on install)<r>",
@@ -2469,25 +2469,24 @@ fn collect_notes(
     let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
     if !invisible.is_empty() {
         invisible.sort_by_number(|c| core::cmp::Reverse(c.gained_invisible));
-        let (shown, more) = invisible.split_at(if colors {
-            invisible.len().min(6)
-        } else {
-            invisible.len()
+        let (shown, more) = short_list(&invisible, colors, |c| {
+            format!("{} (+{})", BStr::new(c.path), c.gained_invisible)
         });
-        let shown: Vec<String> = (shown.iter())
-            .map(|c| format!("{} (+{})", BStr::new(c.path), c.gained_invisible))
-            .collect();
-        let mut note = note!(
-            colors,
-            "invisible characters in <b>{}<r>",
-            &[shown.join(", ")]
-        );
-        if !more.is_empty() {
-            note += &note!(colors, " <d>… and {} more<r>", &[more.len().to_string()]);
-        }
+        let note = note!(colors, "invisible characters in <b>{}<r>", &[shown]) + &more;
         notes.push(note);
     }
     notes
+}
+
+/// The names for a note, and what follows the note. Without colors all are named.
+fn short_list<T>(all: &[T], colors: bool, name: impl Fn(&T) -> String) -> (String, String) {
+    let (shown, more) = all.split_at(all.len().min(if colors { 6 } else { usize::MAX }));
+    let shown: Vec<String> = shown.iter().map(name).collect();
+    let more = match more.len() {
+        0 => String::new(),
+        more => note!(colors, " <d>… and {} more<r>", &[more.to_string()]),
+    };
+    (shown.join(", "), more)
 }
 
 /// `--json`: one document with both labels, per-file status/counts/patch text, the notes as plain strings, and totals.
@@ -2619,12 +2618,15 @@ fn ast_notes(changes: &[FileChange<'_>], notes: &mut Vec<String>, colors: bool) 
         };
         notes.push([String::from("new module imports: "), shown.join(", "), more].concat());
     }
-    for c in changes.iter().filter(|c| c.unchecked) {
-        notes.push(note!(
+    let unchecked: Vec<_> = changes.iter().filter(|c| c.unchecked).collect();
+    if !unchecked.is_empty() {
+        let (shown, more) = short_list(&unchecked, colors, |c| BStr::new(c.path).to_string());
+        let note = note!(
             colors,
-            "<b>{}<r> is not parsed, so its imports and calls such as eval() are not checked",
-            &[BStr::new(c.path).to_string()],
-        ));
+            "not parsed, so imports and calls such as eval() are not checked: <b>{}<r>",
+            &[shown],
+        );
+        notes.push(note + &more);
     }
     let mut totals: Vec<(&'static str, usize, &[u8])> = Vec::new();
     for c in changes {
@@ -2786,9 +2788,10 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
     pairs
 }
 
-/// A package that has one, and no `install` or `preinstall` script, gets `node-gyp rebuild` as its `install` script.
-fn is_gyp_entry(path: &[u8]) -> bool {
-    !strings::contains_char(path, b'/') && bun_paths::extension(path).eq_ignore_ascii_case(b".gyp")
+/// A package that has it, and no `install` or `preinstall` script, gets `node-gyp rebuild` as its `install` script.
+fn is_binding_gyp(path: &[u8]) -> bool {
+    // Some file systems ignore case.
+    path.eq_ignore_ascii_case(b"binding.gyp")
 }
 
 /// What a tool runs that takes the first of two equal keys, and what one runs that takes the last, like npm.
@@ -2920,7 +2923,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         let last = last.filter(|it| first.as_ref() != Some(it));
         notes.extend(first.into_iter().chain(last));
     }
-    if let Some(gyp) = right.files.keys().find(|path| is_gyp_entry(path)) {
+    let wants_gyp = new.file.get(b"gypfile").and_then(|it| it.as_bool()) != Some(false);
+    if let Some(gyp) = (right.files.keys()).find(|path| wants_gyp && is_binding_gyp(path)) {
         let [old, new] = [&old, &new].map(|side| {
             let [install, preinstall] = [&b"install"[..], b"preinstall"]
                 .map(|name| script_readings(&side.file, name, &bump));
@@ -3332,8 +3336,14 @@ impl Style {
             return;
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
+        let line_no = if op == Operation::Delete {
+            old_no
+        } else {
+            new_no
+        };
+        let is_hashbang = line_no == 1 && text.starts_with(b"#!");
         let text = (text.strip_suffix(b"\r"))
-            .filter(|_| !self.shows_cr && !text.starts_with(b"#!"))
+            .filter(|_| !self.shows_cr && !is_hashbang)
             .unwrap_or(text);
         // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
         let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));

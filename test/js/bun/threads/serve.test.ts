@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tls, withoutAsanQuarantine } from "harness";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 
 const prelude = `
   import { edenGC, fullGC, heapStats } from "bun:jsc";
@@ -237,5 +238,6 @@ test.concurrent.each([
   `;
   const { received, grown } = await run(body, withoutAsanQuarantine(bunEnv));
   expect(received).toBe(2 ** 30);
-  expect(grown).toBeLessThan(isASAN || isDebug ? 512 : 256);
+  // Nothing is collected while one of the threads has no core. The other then allocates that much in a third of a second.
+  expect(grown, dependsOnLoad).toBeLessThan(isASAN || isDebug ? 512 : 256);
 });

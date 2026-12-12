@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { looksForRaces, mayBeRace } from "./ci-retries.ts";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -818,6 +819,8 @@ const parallelAllowlist = (() => {
 })();
 
 const isParallelAllowlisted = (testPath: string) => {
+  // What fails in a bucket runs again by itself.
+  if (looksForRaces(testPath)) return false;
   const path = testPath.replaceAll("\\", "/");
   const slash = path.lastIndexOf("/");
   return (
@@ -1283,8 +1286,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         break;
       }
 
+      const isRace = mayBeRace(result);
       // A job that is ended at its limit does not say which file hung, so each further try may take less of what is left.
-      const isLastAttempt = attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
+      const isLastAttempt = isRace || attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
       const color = isLastAttempt ? "red" : "yellow";
       const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${error}${getAnsi("reset")}`;
       if (concurrent) {
@@ -1299,7 +1303,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         });
       }
 
-      failure ||= result;
+      if (!failure || isRace) failure = result;
       flaky ||= true;
 
       if (isLastAttempt || isAlwaysFailure(error)) {

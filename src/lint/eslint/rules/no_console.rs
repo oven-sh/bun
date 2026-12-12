@@ -101,7 +101,7 @@ impl Rule for NoConsole {
             return;
         }
         // oxlint doesn't report `console[a]` or `console[0]`.
-        if cx.language().is_oxlint && member.tag() == ExprTag::Index && static_property_name(member).is_none() {
+        if cx.language().is_oxlint() && member.tag() == ExprTag::Index && static_property_name(member).is_none() {
             return;
         }
         let Some(reference) = obj.reference() else {
@@ -112,14 +112,14 @@ impl Rule for NoConsole {
         }
         // For oxlint the span ends with the name, before the `]`.
         let report_span = match member.kind() {
-            ExprKind::Index { index, .. } if cx.language().is_oxlint => member.span().to(index.span()),
+            ExprKind::Index { index, .. } if cx.language().is_oxlint() => member.span().to(index.span()),
             _ => member.span(),
         };
         let report = match self.allowed.is_empty() {
             true => cx.report(report_span, UNEXPECTED),
             false => cx.report(report_span, LIMITED).data("allowed", self.allowed.join(&b", "[..])),
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if let Some((at, text)) = oxlint_replacement(member) {
                 match text {
                     "undefined" => report.suggest_dangerously(REMOVE_METHOD_CALL, |fixer| fixer.replace(at, text)),

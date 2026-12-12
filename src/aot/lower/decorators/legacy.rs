@@ -1,5 +1,7 @@
 use bun_sema::bind::decorator_metadata::is_legacy_decorated_member;
-use bun_sema::hir::{self, ClassId, Flags, FnId, MemberId, MemberKind, ModifierId, Span};
+use bun_sema::hir::{
+    self, ClassId, ClassSide, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
+};
 use smallvec::SmallVec;
 
 use crate::builtins::id::BuiltinId;
@@ -119,8 +121,8 @@ fn decorate_member(
     }
 
     let decorators = lowering.builder.new_array(TypeTable::ANYTHING, &[], &list);
-    let is_static = node.flags.contains(Flags::STATIC);
-    let target = lowering.emit_holder(evaluation.class_object, is_static);
+    let side = ClassSide::of(node.flags);
+    let target = lowering.emit_holder(evaluation.class_object, side);
     let key = emit_key_as_written(lowering, evaluation, member);
     let has_descriptor = is_method_or_accessor
         || (is_auto_accessor(hir, member) && !is_declaration_only(hir, member));

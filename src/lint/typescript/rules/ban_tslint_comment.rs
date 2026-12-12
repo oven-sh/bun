@@ -64,7 +64,7 @@ impl Rule for BanTslintComment {
             }
             // oxlint's message quotes the comment's content. It reports the comment plus the line break right after it,
             // and its fix removes the same range.
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 let has_line_break = cx.text().get(comment.end() as usize) == Some(&b'\n');
                 let full_comment = Span::new(comment.start(), comment.end() + u32::from(has_line_break));
                 cx.report(full_comment, COMMENT_DETECTED)

@@ -173,11 +173,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         Some(self.atom(text.unwrap_or_default()))
     }
 
-    pub(super) fn is_strict_body(&self, body: FnBody) -> bool {
-        self.has_context(ctx::STRICT)
+    pub(super) fn strictness_of_body(&self, body: FnBody) -> Strictness {
+        if self.has_context(ctx::STRICT)
             || self.options.compiles
                 && self.f.rare_syntax & rare::DIRECTIVE_IN_FUNCTION != 0
                 && self.f.has_use_strict_directive(body)
+        {
+            Strictness::BySyntax
+        } else {
+            Strictness::Sloppy
+        }
     }
 
     pub(super) fn is_module_declaration(&self, statement: StmtId) -> bool {
@@ -194,22 +199,25 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if !self.has_top_level_await {
             self.lx.flagged.retain(|&(code, ..)| code != 1127);
         }
-        let is_strict = self.has_context(ctx::STRICT);
-        self.f.is_strict = is_strict;
-        self.f.is_strict_by_syntax = is_strict;
+        self.f.strictness = match self.has_context(ctx::STRICT) {
+            true => Strictness::BySyntax,
+            false => Strictness::Sloppy,
+        };
     }
 
     /// For a file that has been parsed to its end.
     pub(super) fn is_strict_at(&self, pos: u32) -> bool {
         let is_in_function = |function: &Func| match function.body {
-            FnBody::Block(body) if function.is_strict_by_syntax && function.start <= pos => {
+            FnBody::Block(body)
+                if function.strictness == Strictness::BySyntax && function.start <= pos =>
+            {
                 let last = self.f.ids(body).last();
                 (last.and_then(|it| self.f.stmts.get(it.idx()))).is_some_and(|it| pos < it.loc.end)
             }
             _ => false,
         };
         let is_in_member = |member: &Member| (member.start..member.loc.end).contains(&pos);
-        self.f.is_strict_by_syntax
+        self.f.strictness == Strictness::BySyntax
             || self.has_top_level_await
             || self.f.fns.iter().any(is_in_function)
             || self.f.members.iter().any(is_in_member)

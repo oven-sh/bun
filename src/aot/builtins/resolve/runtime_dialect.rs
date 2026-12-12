@@ -29,14 +29,14 @@ impl Resolver<'_, '_> {
         };
         find_intrinsic(input.names, name, position)
             .or_else(|| input.names.get(name).and_then(table::prefixed_global))
-            .or_else(|| self.find_native(name, false))
+            .or_else(|| self.find_native(name, position))
     }
 
-    pub(super) fn find_native(&self, name: Atom, is_member: bool) -> Option<Intrinsic> {
+    pub(super) fn find_native(&self, name: Atom, position: IntrinsicPosition) -> Option<Intrinsic> {
         let global = table::global(self.input.names.get(name)?)?;
         let &(_, is_also_member) = NATIVES.get()?.iter().find(|native| native.0 == global)?;
         let is_one_object = table::entry(global).mutability != Mutability::ChangesOnItsOwn;
-        (is_one_object && (is_also_member || !is_member))
+        (is_one_object && (is_also_member || position != IntrinsicPosition::Member))
             .then(|| Intrinsic::Builtin(table::canonical_id(global)))
     }
 

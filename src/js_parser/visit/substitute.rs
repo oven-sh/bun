@@ -3,7 +3,7 @@
 use super::visit_binary::BinaryExpressionVisitor;
 use crate::lexer::range_of_identifier;
 use crate::p::P;
-use crate::parser::{ExprOut, Ref, TransposeState, UsedAs};
+use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
 use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Source, Stmt, StmtData, flags};
@@ -149,7 +149,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             {
                 let state = TransposeState {
                     // A path that cannot be resolved is left to run time, as it is without minifying
-                    is_then_catch_target: true,
+                    consumer: Consumer::CatchChain,
                     import_options: e.options,
                     import_phase: e.phase_without_record()?,
                     loc: expr.loc,

@@ -17,7 +17,7 @@ use crate::link::LinkedFunctions;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceFile, SourceProvider, WithoutServices,
+    SourceFile, SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::load::{ProjectId, host_platform};
 use crate::report::ModuleOrigin;
@@ -705,7 +705,7 @@ impl SourceProvider for CollidingPluginModule {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(b"export {};"),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 
@@ -896,7 +896,7 @@ impl SourceProvider for AssetPlugin {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(b"export default 1;"),
             loader: self.answers_with,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 

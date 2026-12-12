@@ -84,10 +84,6 @@
 "safe_fn_returns_shared_mut:src/jsc/event_loop.rs" = 2
 "unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 3
 
-[bun_lint]
-"bool_cluster:src/lint/estree/schema.rs" = 1
-"bool_cluster:src/lint/linter/config/flat.rs" = 1
-
 [bun_parsers]
 "generic_body_not_generic:src/parsers/xml.rs" = 1
 "parallel_vecs:src/parsers/xml.rs" = 1

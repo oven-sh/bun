@@ -64,9 +64,9 @@ fn key_position(text: &str) -> (Option<usize>, bool) {
     with_element(text, |hir, jsx| {
         let found = find_key_attribute(hir, jsx);
         let index = found
-            .key
+            .key()
             .and_then(|key| hir[jsx].attrs.iter().position(|attribute| attribute == key));
-        position = (index, found.is_after_spread);
+        position = (index, matches!(found, KeyAttribute::AfterSpread(_)));
     });
     position
 }
@@ -198,8 +198,7 @@ fn other_attributes_are_not_keys() {
 fn key_without_value_is_ignored() {
     with_element("<a {...p} key b />;", |hir, jsx| {
         let found = find_key_attribute(hir, jsx);
-        assert_eq!(found.key, None);
-        assert!(!found.is_after_spread);
+        assert_eq!(found, KeyAttribute::Absent);
         let ignored: Vec<bool> = hir[jsx]
             .attrs
             .iter()

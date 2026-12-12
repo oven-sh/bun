@@ -796,7 +796,7 @@ pub mod bv2_impl {
         }
     }
     use self::api as jsc_api;
-    use self::api::JSBundler::{LoadAnswered, ResolveAnswered};
+    use self::api::JSBundler::{LoadAnswered, PluginHook, ResolveAnswered};
 
     /// CYCLEBREAK(b0) TYPE_ONLY: data-only halves of `jsc::api::JSBundler` and
     /// `jsc::api::BuildArtifact` that the bundler reads/constructs without touching
@@ -879,6 +879,13 @@ pub mod bv2_impl {
                     should_continue_running: *mut i32,
                 ) -> i32;
             }
+            /// Whose filters to ask.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            pub(crate) enum PluginHook {
+                OnResolve,
+                OnLoad,
+            }
+
             impl Plugin {
                 /// `Plugin.drainDeferred` — resolve every onLoad
                 /// `.defer()` promise. The
@@ -926,7 +933,7 @@ pub mod bv2_impl {
                 pub(crate) fn has_any_matches(
                     &self,
                     path: &crate::bun_fs::Path,
-                    is_on_load: bool,
+                    hook: PluginHook,
                 ) -> bool {
                     let mut namespace_string = if path.is_file() {
                         BunString::EMPTY
@@ -938,7 +945,7 @@ pub mod bv2_impl {
                         self,
                         &mut namespace_string,
                         &mut path_string,
-                        is_on_load,
+                        hook == PluginHook::OnLoad,
                     )
                 }
 
@@ -2343,6 +2350,7 @@ pub mod bv2_impl {
         /// each file is in the graph.
         fn type_check(&mut self) -> Result<(), Error> {
             use crate::aot::data_values::write_json_with_type_of;
+            use bun_sema::check::Linkage;
             let Some(type_check) = self.transpiler.options.type_check else {
                 return Ok(());
             };
@@ -2419,17 +2427,22 @@ pub mod bv2_impl {
                 .map(|((source, loader), _)| (source.path.text, source.contents(), *loader));
             let unresolved =
                 bun_ast::ImportRecordFlags::IS_UNUSED | bun_ast::ImportRecordFlags::IS_INTERNAL;
-            let is_bundled: std::collections::BTreeMap<&[u8], bool> = (import_records.iter())
+            let linkages: std::collections::BTreeMap<&[u8], Linkage> = (import_records.iter())
                 .zip(self.graph.input_files.items_source())
                 .filter(|(_, importer)| !importer.path.is_node_module())
                 .flat_map(|(records, _)| records.as_slice())
                 .filter(|record| !record.flags.intersects(unresolved))
-                .map(|record| (record.original_path, record.source_index.is_valid()))
+                .map(|record| match record.source_index.is_valid() {
+                    true => (record.original_path, Linkage::Bundled),
+                    false => (record.original_path, Linkage::External),
+                })
                 .collect();
             let external = &self.transpiler.options.external;
-            let is_external = |specifier: &[u8]| match is_bundled.get(specifier) {
-                Some(is_bundled) => Some(!is_bundled),
-                None => options::is_marked_external(external, specifier).then_some(true),
+            let linkage_of = |specifier: &[u8]| match linkages.get(specifier) {
+                Some(&linkage) => Some(linkage),
+                None => {
+                    options::is_marked_external(external, specifier).then_some(Linkage::External)
+                }
             };
             let checked = options::TypeChecked {
                 cwd: Fs::FileSystem::get().top_level_dir(),
@@ -2442,7 +2455,7 @@ pub mod bv2_impl {
                 completion: self.completion,
                 outdir: &self.transpiler.options.output_dir,
                 root_dir: Some(&self.transpiler.options.root_dir),
-                is_external: &is_external,
+                linkage_of: &linkage_of,
                 declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log()) {
@@ -5439,7 +5452,7 @@ pub mod bv2_impl {
                     import_record.path.text,
                     import_record.path.namespace,
                 );
-                if plugins.has_any_matches(&match_path, false) {
+                if plugins.has_any_matches(&match_path, PluginHook::OnResolve) {
                     // This is where onResolve plugins are enqueued
                     bun_core::scoped_log!(
                         Bundle,
@@ -5495,7 +5508,7 @@ pub mod bv2_impl {
             if let Some(plugins) = self.plugins_ref() {
                 let mut temp_path = Fs::Path::init(entry_point);
                 temp_path.namespace = b"file";
-                if plugins.has_any_matches(&temp_path, false) {
+                if plugins.has_any_matches(&temp_path, PluginHook::OnResolve) {
                     bun_core::scoped_log!(
                         Bundle,
                         "Entry point '{}' plugin match",
@@ -5535,7 +5548,7 @@ pub mod bv2_impl {
 
         fn has_on_load_plugin(&self, path: &Fs::Path<'_>) -> bool {
             self.plugins_ref()
-                .is_some_and(|plugins| plugins.has_any_matches(path, true))
+                .is_some_and(|plugins| plugins.has_any_matches(path, PluginHook::OnLoad))
         }
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
@@ -5550,7 +5563,7 @@ pub mod bv2_impl {
             mut parse: Box<ParseTask<'a>>,
         ) -> Option<Box<ParseTask<'a>>> {
             if let Some(plugins) = self.plugins_ref()
-                && plugins.has_any_matches(&parse.path, true)
+                && plugins.has_any_matches(&parse.path, PluginHook::OnLoad)
             {
                 // This is where onLoad plugins are enqueued
                 bun_core::scoped_log!(
@@ -5961,7 +5974,7 @@ pub mod bv2_impl {
                         // into a non-node module resolver that doesn't support
                         // node's prefix. https://github.com/oven-sh/bun/issues/18545
                         import_record.path.text =
-                            if replacement.node_builtin && !replacement.node_only_prefix {
+                            if replacement.provider == bun_resolve_builtins::Provider::Node {
                                 &replacement.path.as_bytes()[5..]
                             } else {
                                 replacement.path.as_bytes()

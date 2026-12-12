@@ -77,7 +77,7 @@ fn is_constructor_function_expression(func: Func<'_>) -> bool {
 impl<'a> Memo<'a> {
     fn is_reference_from_parameter(&mut self, identifier: Expr<'a>, name: Name<'a>) -> bool {
         // oxlint checks what the identifier itself refers to.
-        if identifier.file().language().is_oxlint {
+        if identifier.file().language().is_oxlint() {
             let declaration = identifier.symbol().and_then(|it| it.declarations().next());
             return matches!(declaration, Some(Declaration::Param(_)));
         }
@@ -113,7 +113,7 @@ impl<'a> Memo<'a> {
 
 fn get_identifier(mut e: Expr<'_>) -> Option<(Expr<'_>, Name<'_>)> {
     // oxlint's `get_inner_expression` looks through all TypeScript-only wrappers.
-    let is_oxlint = e.file().language().is_oxlint;
+    let is_oxlint = e.file().language().is_oxlint();
     loop {
         e = match e.kind() {
             ExprKind::Ident(name) => return Some((e, name)),
@@ -231,7 +231,7 @@ fn check_in_constructor<'a>(
     }
     if memo.has_parameter_property(constructor, right_name)
         && !info.assigned_before_unnecessary.contains(&left_name)
-        && !(e.file().language().is_oxlint
+        && !(e.file().language().is_oxlint()
             && is_written_before(right, e.span().start, constructor, memo))
     {
         info.unnecessary_assignments.push((left_name, e));
@@ -250,7 +250,7 @@ fn is_in_field_initializer<'a>(
     match function {
         None => true,
         // For oxlint it can also be a function expression.
-        Some(function) if function.is_arrow() || function.file().language().is_oxlint => {
+        Some(function) if function.is_arrow() || function.file().language().is_oxlint() => {
             iife_call(function)
                 .is_some_and(|call| field.init() == Some(call) && !call.is_chain_root())
         }
@@ -362,7 +362,7 @@ impl Rule for NoUnnecessaryParameterPropertyAssignment {
                 if !info.assigned_before_constructor.contains(name) {
                     let report = cx.report(*e, UNNECESSARY_ASSIGN);
                     // oxlint suggests removing the statement, if the assignment is one.
-                    if cx.language().is_oxlint
+                    if cx.language().is_oxlint()
                         && !e.is_parenthesized()
                         && let Node::Stmt(statement) = e.parent()
                         && utils::is_expression_statement(statement)

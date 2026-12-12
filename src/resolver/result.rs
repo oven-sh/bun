@@ -299,7 +299,7 @@ pub struct MatchResult {
     pub(crate) dirname_fd: FD,
     pub(crate) file_fd: FD,
     pub(crate) package_json: Option<&'static PackageJSON>,
-    pub(crate) is_external: bool,
+    pub(crate) external_kind: ExternalKind,
 }
 
 impl Default for MatchResult {
@@ -309,7 +309,7 @@ impl Default for MatchResult {
             dirname_fd: FD::INVALID,
             file_fd: FD::INVALID,
             package_json: None,
-            is_external: false,
+            external_kind: ExternalKind::NotExternal,
         }
     }
 }

@@ -21,8 +21,8 @@ use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 
 use super::{FoundInTexts, LeftOpenByText};
 use crate::builtins::{
-    BuiltinId, BuiltinNames, ImportTargets, ResolveInput, ResolvedBuiltins, RuntimeModule,
-    SourceDialect, resolve_file, table,
+    BuiltinId, BuiltinNames, ImportTargets, LanguageMembers, ResolveInput, ResolvedBuiltins,
+    RuntimeModule, SourceDialect, resolve_file, table,
 };
 use crate::load::host_platform;
 use crate::load::runtime_modules::find_module_named;
@@ -604,8 +604,7 @@ impl<'t> Look<'t> {
             dialect: SourceDialect::Program,
             replaced: &[],
             runs_tests: true,
-            holds_language: true,
-            is_text_asked: false,
+            language_members: LanguageMembers::Held,
         });
         let tree = Tree {
             hir: &hir,

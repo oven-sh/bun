@@ -157,6 +157,13 @@ impl<'f> Printer<'f, '_, '_, '_, '_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementList {
+    Block,
+    Case,
+    FunctionBody,
+}
+
 impl Printer<'_, '_, '_, '_, '_> {
     fn open_function(&mut self, start_in_file: u32) -> OpenFunction {
         self.whole.functions_around += 1;
@@ -232,12 +239,12 @@ impl Printer<'_, '_, '_, '_, '_> {
         (sign == Some(&b',')).then_some(second)
     }
 
-    fn statements(&mut self, statements: IdList<StmtId>, keeps_functions: bool) {
+    fn statements(&mut self, statements: IdList<StmtId>, list: StatementList) {
         let mut before = None;
         let mut ends_with_expression = false;
         for statement in self.file.hir.ids(statements) {
             let is_printed_before =
-                !keeps_functions && self.find_block_function(statement).is_some();
+                list == StatementList::Block && self.find_block_function(statement).is_some();
             if !self.is_printed_statement(statement) || is_printed_before {
                 continue;
             }
@@ -399,7 +406,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let Some(function) = self.find_block_function(statement) else {
                 continue;
             };
-            if !hir[function].is_strict {
+            if !hir[function].is_strict() {
                 self.gaps += 1;
             }
             match count {
@@ -417,15 +424,15 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn block(&mut self, statements: IdList<StmtId>) {
-        self.braces(statements, false);
+        self.braces(statements, StatementList::Block);
     }
 
-    fn braces(&mut self, statements: IdList<StmtId>, is_body_of_function: bool) {
+    fn braces(&mut self, statements: IdList<StmtId>, list: StatementList) {
         self.text.push(b'{');
-        if !is_body_of_function {
+        if list == StatementList::Block {
             self.block_functions(statements);
         }
-        self.statements(statements, is_body_of_function);
+        self.statements(statements, list);
         self.closing_brace();
     }
 
@@ -742,12 +749,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                 _ => {
                     let is_sloppy_function = |it| {
                         self.find_block_function(it)
-                            .is_some_and(|it| !hir[it].is_strict)
+                            .is_some_and(|it| !hir[it].is_strict())
                     };
                     if hir.ids(case.body).any(is_sloppy_function) {
                         self.gaps += 1;
                     }
-                    self.statements(case.body, true);
+                    self.statements(case.body, StatementList::Case);
                 }
             }
         }
@@ -953,7 +960,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             .flags
             .contains(Flags::ASYNC | Flags::GENERATOR);
         let around = core::mem::replace(&mut self.whole.is_in_async_generator, is_async_generator);
-        self.braces(statements, true);
+        self.braces(statements, StatementList::FunctionBody);
         self.whole.is_in_async_generator = around;
     }
 
@@ -1063,7 +1070,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let open = self.open_function(hir[member.func].text_start);
             self.word(b"static");
             match hir[member.func].body {
-                FnBody::Block(statements) => self.braces(statements, true),
+                FnBody::Block(statements) => self.braces(statements, StatementList::FunctionBody),
                 FnBody::Expr(_) | FnBody::None => self.gaps += 1,
             }
             self.close_function(open, self.file.find_end_of_function(member.func));

@@ -364,15 +364,22 @@ fn write_string(out: &mut Vec<u8>, text: &[u8]) {
     out.push(b'"');
 }
 
-/// `is_spaced` puts spaces where `serde_json::to_string_pretty` has line breaks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `serde_json::to_string`
+    Compact,
+    /// `serde_json::to_string_pretty`, with spaces for its line breaks.
+    Pretty,
+}
+
 #[optimize(size)]
-fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
+fn write_value(out: &mut Vec<u8>, value: &Json, layout: Layout) {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return;
     }
-    let (open, comma, colon): (&[u8], &[u8], &[u8]) = match is_spaced {
-        true => (b" ", b", ", b": "),
-        false => (b"", b",", b":"),
+    let (open, comma, colon): (&[u8], &[u8], &[u8]) = match layout {
+        Layout::Pretty => (b" ", b", ", b": "),
+        Layout::Compact => (b"", b",", b":"),
     };
     match value {
         Json::Null => out.extend_from_slice(b"null"),
@@ -386,7 +393,7 @@ fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
             out.push(b'[');
             for (at, item) in items.iter().enumerate() {
                 out.extend_from_slice(if at == 0 { open } else { comma });
-                write_value(out, item, is_spaced);
+                write_value(out, item, layout);
             }
             out.extend_from_slice(open);
             out.push(b']');
@@ -397,7 +404,7 @@ fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
                 out.extend_from_slice(if at == 0 { open } else { comma });
                 write_string(out, key);
                 out.extend_from_slice(colon);
-                write_value(out, item, is_spaced);
+                write_value(out, item, layout);
             }
             out.extend_from_slice(open);
             out.push(b'}');
@@ -410,7 +417,7 @@ fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
 #[optimize(size)]
 fn displayed_value(value: &Json) -> Vec<u8> {
     let mut printed = Vec::new();
-    write_value(&mut printed, value, true);
+    write_value(&mut printed, value, Layout::Pretty);
     let Ok(text) = std::str::from_utf8(&printed) else {
         return printed;
     };
@@ -421,7 +428,7 @@ fn displayed_value(value: &Json) -> Vec<u8> {
 /// `value` as serde_json prints it on one line.
 pub(super) fn compact(value: &Json) -> Vec<u8> {
     let mut printed = Vec::new();
-    write_value(&mut printed, value, false);
+    write_value(&mut printed, value, Layout::Compact);
     printed
 }
 

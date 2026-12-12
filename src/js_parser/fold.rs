@@ -26,7 +26,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
         // We only support ascii ropes for now
         return Some(s.rope_len);
     }
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         if !s.data.iter().all(|&b| b < 128) {
             return None;
         }

@@ -174,7 +174,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.jsx_child(child);
             }
         } else {
-            let key = find_key_attribute(hir, jsx).key;
+            let key = find_key_attribute(hir, jsx).key();
             let is_development = callee == JsxCallee::Import(JsxImport::JsxDev);
             match key {
                 Some(key) => {

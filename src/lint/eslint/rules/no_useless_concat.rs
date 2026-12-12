@@ -28,7 +28,7 @@ impl Rule for NoUselessConcat {
             return;
         };
         // oxlint doesn't look through parentheses.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let looks_into = |e: Expr| !(is_oxlint && e.is_parenthesized());
         // `foo + "a" + "b"`
         while let Some((_, inner)) = as_concatenation(left).filter(|_| looks_into(left)) {

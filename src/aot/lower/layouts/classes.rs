@@ -8,7 +8,7 @@ use bun_sema::check::aot::{
     ShapeKind, UnknownParent,
 };
 use bun_sema::hir::{
-    self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
+    self, BinOp, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
 };
 use bun_sema::program::{FileId, Sym};
 use bun_sort::SortByNumber;
@@ -157,7 +157,11 @@ impl FileLowering<'_, '_, '_, '_> {
     ) {
         let hir = self.queries.files().hir(home);
         let mut accessor_keys: SmallVec<[PropertyKeyId; 8]> = SmallVec::new();
-        for entry in shape.members.iter().filter(|entry| !entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Instance)
+        {
             match entry.kind {
                 ObjectMemberKind::Getter
                 | ObjectMemberKind::Setter
@@ -171,11 +175,16 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         accessor_keys.sort_numbers();
         accessor_keys.dedup();
-        let is_field =
-            |entry: &&ClassMember| !entry.is_static && entry.kind == ObjectMemberKind::Field;
+        let is_field = |entry: &&ClassMember| {
+            entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field
+        };
         let is_large =
             shape.members.iter().filter(is_field).count() >= FEWEST_FIELDS_OF_LARGE_CLASS;
-        for entry in shape.members.iter().filter(|entry| !entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Instance)
+        {
             match entry.kind {
                 ObjectMemberKind::Field => {}
                 _ => continue,
@@ -1028,10 +1037,16 @@ impl FileLowering<'_, '_, '_, '_> {
         let names_of_functions: FxHashSet<MemberName> = shape
             .members
             .iter()
-            .filter(|entry| entry.is_static && entry.kind != ObjectMemberKind::Field)
+            .filter(|entry| {
+                entry.side == ClassSide::Static && entry.kind != ObjectMemberKind::Field
+            })
             .map(|entry| entry.name)
             .collect();
-        for entry in shape.members.iter().filter(|entry| entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Static)
+        {
             match entry.kind {
                 ObjectMemberKind::Field if !names_of_functions.contains(&entry.name) => {}
                 _ => continue,
@@ -1176,7 +1191,7 @@ pub(in crate::lower) fn class_position(node: &hir::Class) -> u32 {
 fn count_private_fields(shape: &ClassShape<'_>) -> usize {
     let members = shape.members.iter();
     members
-        .filter(|entry| !entry.is_static && entry.kind == ObjectMemberKind::Field)
+        .filter(|entry| entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field)
         .filter(|entry| match entry.name {
             MemberName::Private(_) => true,
             MemberName::String(_) | MemberName::Symbol(_) => false,

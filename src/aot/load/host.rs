@@ -19,11 +19,11 @@ use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead, CodeRequest,
-    ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp, FinishedFile,
-    FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest, ModuleDetection,
-    ParsedCode, ScriptKind, TransformRequest, TreeChange, is_declaration_file_name, join,
-    parent_directory, to_path, to_path_in,
+    CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
+    CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp,
+    FinishedFile, FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest,
+    ModuleDetection, ParsedCode, ScriptKind, TransformRequest, TreeChange,
+    is_declaration_file_name, join, parent_directory, to_path, to_path_in,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -34,7 +34,7 @@ use bun_sema_driver::host::{
 use bun_sema_parser::{CompileParseOptions, appears_to_be_binary, parse_for_compile};
 use bun_threading::Guarded;
 
-use crate::builtins::{BuiltinNames, Platforms};
+use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
@@ -68,14 +68,16 @@ use crate::load::loaders::{
 use crate::load::made_own_require;
 use crate::load::manual_mocks::find_manual_mocks;
 use crate::load::module_paths::{
-    compute_display_path, compute_program_path, compute_relative_path, count_folders,
+    PathStyle, compute_display_path, compute_program_path, compute_relative_path, count_folders,
     count_levels_above,
 };
 use crate::load::modules_with_queries::{
     ModulesWithQueries, find_worker_constructor, has_vite_suffix,
 };
 use crate::load::objects_created_below::construct_objects_created_below;
-use crate::load::plugin_modules::{DeferredReads, ModuleText, PluginModules, PluginResolution};
+use crate::load::plugin_modules::{
+    DeferredReads, ModuleText, PluginModules, PluginResolution, StoredText,
+};
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
@@ -241,12 +243,12 @@ fn collect_entry_point_paths(
     options: &Options<'_>,
     entry_points: &[Vec<u8>],
 ) -> Vec<Vec<u8>> {
-    let is_case_sensitive = disk.is_case_sensitive();
+    let case_sensitivity = disk.case_sensitivity();
     let mut paths = Vec::with_capacity(2 * entry_points.len());
     for entry_point in entry_points {
         let path = from_argument(&options.code.working_directory, entry_point);
-        paths.push(to_path(&disk.realpath(&path), is_case_sensitive).into_owned());
-        paths.push(to_path(&path, is_case_sensitive).into_owned());
+        paths.push(to_path(&disk.realpath(&path), case_sensitivity).into_owned());
+        paths.push(to_path(&path, case_sensitivity).into_owned());
     }
     paths.shared_sort_unstable();
     paths.dedup();
@@ -563,9 +565,9 @@ impl<'a> LoadHost<'a> {
     }
 
     fn is_same_path(&self, a: &[u8], b: &[u8]) -> bool {
-        match self.disk.is_case_sensitive() {
-            true => a == b,
-            false => a.eq_ignore_ascii_case(b),
+        match self.disk.case_sensitivity() {
+            CaseSensitivity::Sensitive => a == b,
+            CaseSensitivity::Insensitive => a.eq_ignore_ascii_case(b),
         }
     }
 
@@ -768,11 +770,11 @@ impl<'a> LoadHost<'a> {
     }
 
     fn is_among(&self, sorted_paths: &[Vec<u8>], path: &[u8]) -> bool {
-        if sorted_paths.is_empty() || self.disk.is_case_sensitive() {
+        if sorted_paths.is_empty() || self.disk.case_sensitivity() == CaseSensitivity::Sensitive {
             return contains(sorted_paths, path);
         }
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(path, self.disk.is_case_sensitive(), &mut buffer[..]);
+        let path = to_path_in(path, self.disk.case_sensitivity(), &mut buffer[..]);
         contains(sorted_paths, &path)
     }
 
@@ -815,7 +817,7 @@ impl<'a> LoadHost<'a> {
         }
         let file = with_query.map_or(path, |module| &module.file);
         let module = self.plugins.loaded(file)?;
-        module.is_from_plugin.then_some(module.loader)
+        matches!(module.text, StoredText::OfPlugin(_)).then_some(module.loader)
     }
 
     fn loader_in_place_of_typed_file(&self, path: &[u8]) -> Option<Loader> {
@@ -2118,8 +2120,10 @@ impl CodeHost for LoadHost<'_> {
             platform: self.input.platform,
             replaced: &load.replaced_builtins,
             runs_tests: load.runs_tests,
-            holds_language: false,
-            is_text_asked: !self.has_file_that_asks_for_what_unseen_code_finds(),
+            language_members: match self.has_file_that_asks_for_what_unseen_code_finds() {
+                true => LanguageMembers::LeftToUnseenCode,
+                false => LanguageMembers::AskedOfText,
+            },
         };
         let mut answers =
             builtin_uses::finish_application_file(&input, needs_declarations, request, source);
@@ -2144,9 +2148,10 @@ impl CodeHost for LoadHost<'_> {
         let find_path_at_run_time =
             |levels_above_root| self.find_path_at_run_time(request.path, levels_above_root);
         let options = self.input.options;
-        let sees_backslashes = match options.aot.runs_in_place {
-            true => cfg!(windows),
-            false => options.paths.module_prefix.starts_with(b"B:/"),
+        let path_style = match options.aot.runs_in_place {
+            true if cfg!(windows) => PathStyle::Windows,
+            true => PathStyle::Posix,
+            false => PathStyle::of_module_prefix(&options.paths),
         };
         let write_url =
             |text: &[u8], base: Option<&[u8]>| self.input.provider.write_url(text, base);
@@ -2158,7 +2163,7 @@ impl CodeHost for LoadHost<'_> {
             is_file: &is_file,
             is_data: &is_data,
             find_path_at_run_time: &find_path_at_run_time,
-            sees_backslashes: (!is_host_path(request.path)).then_some(sees_backslashes),
+            path_style: (!is_host_path(request.path)).then_some(path_style),
             write_url: &write_url,
         };
         source.contents = scan_file(request, &source.builtins, &scan);

@@ -68,7 +68,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             (ExprData::EString(string), b"charCodeAt") => {
                 let index = usize::try_from(int_arg_or(0)?).unwrap_or(usize::MAX);
                 let string = string.flattened(self.arena);
-                let code = if string.is_utf16 {
+                let code = if string.is_utf16() {
                     string.slice16().get(index).map(|&code| f64::from(code))
                 } else if strings::is_all_ascii(string.slice8()) {
                     string.slice8().get(index).map(|&code| f64::from(code))

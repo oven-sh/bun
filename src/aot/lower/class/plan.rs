@@ -2,8 +2,8 @@ use bun_sema::atom::known;
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    self, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberId, MemberKind, ModifierId,
-    PropKey, Span,
+    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberId, MemberKind,
+    ModifierId, PropKey, Span,
 };
 use bun_sema::program::CompiledModule;
 use smallvec::{SmallVec, smallvec};
@@ -78,9 +78,9 @@ pub(in crate::lower) fn brand_is_of_methods(
     class: ClassId,
 ) -> bool {
     let has_private_method = bound.runtime.is_computed()
-        && bound
-            .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static && !matches!(name.members, PrivateMembers::Field(_)));
+        && bound.private_names_of_class(class).any(|(_, name)| {
+            name.side == ClassSide::Instance && !matches!(name.members, PrivateMembers::Field(_))
+        });
     has_private_method
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -98,7 +98,7 @@ pub(in crate::lower) fn has_instance_brand(
     let has_private_name = bound.runtime.is_computed()
         && bound
             .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static);
+            .any(|(_, name)| name.side == ClassSide::Instance);
     has_private_name
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -548,7 +548,8 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
         ..PrintedForEachObject::default()
     };
     let mut waits_for_field = plan.decorations.iter().any(|decoration| {
-        !decoration.is_static && hir[decoration.member].kind != MemberKind::Property
+        decoration.side == ClassSide::Instance
+            && hir[decoration.member].kind != MemberKind::Property
     });
     for &element in plan.instance_elements.iter().chain(&plan.injected_elements) {
         match element {
@@ -573,7 +574,10 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     printed.makes_constructor = waits_for_field && plan.constructor.is_none();
     printed.stands_at_statement = printed.makes_constructor
         || !printed.fields_given_a_value.is_empty()
-        || plan.decorations.iter().any(|it| !it.is_static);
+        || plan
+            .decorations
+            .iter()
+            .any(|it| it.side == ClassSide::Instance);
     printed
 }
 

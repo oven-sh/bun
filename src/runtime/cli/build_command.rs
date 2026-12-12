@@ -235,9 +235,9 @@ impl BuildCommand {
                 completion: None,
                 outdir: &ctx.bundler_options.outdir,
                 root_dir: None,
-                is_external: &|it| {
+                linkage_of: &|it| {
                     (are_packages_external || options::is_marked_external(external, it))
-                        .then_some(true)
+                        .then_some(bun_sema::check::Linkage::External)
                 },
                 declared_exports: &mut Vec::new(),
             };

@@ -207,6 +207,99 @@ const cases = {
     });
   },
 
+  "the thread that made a RegExp compiles it while others match"() {
+    const sources = ["(?:beta)", "[b]eta", "beta", "be+ta", "b(e)ta"];
+    const box = { patterns: [/beta/, /be+ta/, /beta/g, /be+ta/g], rounds: 0 };
+    const replaced = narrow.replace("beta", "+");
+    inThreads(4, id => {
+      while (box.rounds < 100 * scale) {
+        for (const pattern of box.patterns) {
+          same(narrow.replace(pattern, "+"), replaced, pattern.source);
+          same(narrow.match(pattern)[0], "beta", pattern.source);
+          same("gamma".match(pattern), null, pattern.source);
+        }
+        if (id) continue;
+        const padding = "(?:)".repeat(box.rounds++ >> 1);
+        box.patterns = sources.map(source => new RegExp(source + padding, box.rounds & 1 ? "g" : ""));
+      }
+    });
+  },
+
+  "a RegExp turns out to be plain text after it was copied"() {
+    // A long pattern with a quantifier is not analyzed before its first match.
+    const source = "beta" + "z{0}".repeat(20 + process.argv.length);
+    const box = { pattern: new RegExp(source), step: 0 };
+    const thread = new Thread(() => {
+      same(box.pattern.source, source, "source");
+      for (box.step = 1; box.step < 2;);
+      return narrow.replace(box.pattern, "+");
+    });
+    while (!box.step);
+    same(box.pattern.test(narrow), true, "first match");
+    box.step = 2;
+    same(thread.join(), narrow.replace("beta", "+"), "replaced");
+  },
+
+  "fields leave their slots while JSON is written"() {
+    const padding = Buffer.alloc(1500, "x").toString();
+    const makeAll = () => Array.from({ length: 4 }, () => ({ early: words[0], padding, late: words[6] }));
+    const box = { records: makeAll(), written: 0 };
+    inThreads(2, id => {
+      while (box.written < 5000 * scale) {
+        if (id) {
+          for (const record of JSON.parse(JSON.stringify(box.records)))
+            same("early" in record && !("late" in record), false, "keys that the record never had");
+          box.written++;
+          continue;
+        }
+        const records = (box.records = makeAll());
+        for (let i = 3; i; i--) {
+          delete records[i].early;
+          delete records[i].late;
+        }
+      }
+    });
+  },
+
+  "a replacer changes the fields that come later"() {
+    const box = {};
+    const changes = [
+      [record => (record.second = 5), '{"first":1,"second":5}'],
+      [record => delete record.second, '{"first":1}'],
+      [record => Object.defineProperty(record, "second", { get: () => 7 }), '{"first":1,"second":7}'],
+      [record => Object.defineProperty(record, "second", { value: 8, writable: false }), '{"first":1,"second":8}'],
+      [record => (record[words[0]] = 9), '{"first":1,"second":"b"}'],
+    ];
+    for (const [change, expected] of changes) {
+      box.record = { first: 1, second: words[6] };
+      const replacer = (key, value) => (key === "first" && new Thread(change, box.record).join(), value);
+      same(JSON.stringify(box.record, replacer), expected, "changed record");
+    }
+  },
+
+  "JSON of nested lists and records"() {
+    const box = {};
+    inThreads(2, id => {
+      const point = (x, y) => ({ x, y });
+      const withExtra = Object.assign(point(1, 2), { [words[0]]: [point(3, [])] });
+      const lists = [[], [1, "a"], [0.5], ['"', point(1, 2)], ["世"], [1, , 2], [withExtra, withExtra, point(1, 2)]];
+      for (const list of lists) {
+        const value = (box.value = [point(id, 0), point(1, "s"), "s", point(list, withExtra), point(2, list), list]);
+        const general = JSON.stringify(value, (_, member) => member);
+        same(JSON.stringify(value), general, "nested");
+      }
+      const cycle = (box.value = point(0, []));
+      cycle.y.push(cycle);
+      let error;
+      try {
+        JSON.stringify(cycle);
+      } catch (thrown) {
+        error = thrown;
+      }
+      same(error?.name, "TypeError", "cycle");
+    });
+  },
+
   "threads parse and write JSON"() {
     const shared = { last: { id: 0, name: "n0", tags: [] } };
     inThreads(4, id => {

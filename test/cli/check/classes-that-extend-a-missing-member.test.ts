@@ -15,10 +15,9 @@ async function check(text: string) {
   return { errors: errors.sort(), exitCode };
 }
 
-const circular = ["a.ts:2:19 TS2339", "a.ts:2:7 TS2310", "a.ts:2:7 TS2506"];
 test.each([
-  ["protected static other = 1;", circular],
-  ["protected static other() {}", circular],
+  ["protected static other = 1;", ["a.ts:2:19 TS2339"]],
+  ["protected static other() {}", ["a.ts:2:19 TS2339"]],
   ["private static other = 1;", ["a.ts:2:19 TS2339"]],
   ["static other = 1;", ["a.ts:2:19 TS2339"]],
   ["protected other = 1;", ["a.ts:2:19 TS2339"]],

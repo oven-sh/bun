@@ -9,13 +9,17 @@ description: Run a function on another core, with the same globals, modules and 
 
 <Warning>
   **Threads share the module-level state of your dependencies.** Most packages assume that only one function runs at a
-  time. Called from several threads at once, they can throw, or return a wrong result with no error.
+  time. Called from several threads at once, they can return a wrong result with no error, throw, or never return. Of 69
+  packages that we called from several threads at once, at least 19 failed.
 
+- **@noble/hashes** and **crypto-js** compute in module-level buffers, so they return wrong hashes with no error.
 - **React** keeps the current component and context values in module-level state. When threads render at the same time, hooks throw, and one render gets the context values of another. In a server, that shows one user's data to another.
 - **Zod** reuses one module-level object while it creates schemas and errors, so a failed validation can throw a `TypeError`.
 - **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
+- **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
+- **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
 
-Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. To run them in parallel, use [Workers](/runtime/workers): each has its own copy of every module.
+Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
 
 </Warning>
 
@@ -103,6 +107,8 @@ for (const thread of threads) thread.join();
 ```
 
 Reading, writing, adding or deleting one property is a single step. Anything longer can interleave with other threads: `counter.value++` is a read and then a write, so two threads can both write the same number. Use `Atomics` or a `Lock` for that.
+
+A plain flag doesn't publish other writes. After `result = 42; state.done = true`, another thread can see `state.done` and still read the old `result`. Such code often works on x64 and then fails on ARM64. Set the flag with `Atomics.store()` and read it with `Atomics.load()`, or use a `Lock` or `join()`.
 
 Most npm packages assume one thread. Hold a `Lock` while you use one that keeps state.
 
@@ -222,6 +228,27 @@ Any thread can `import()` and `require()`. A module is evaluated once, and other
 
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
+### Give each thread a copy of a package
+
+Bundle the package into a function, and call the function once on each thread. Each call evaluates the package again, which costs time and memory.
+
+```bash terminal icon="terminal"
+bun build ./node_modules/crypto-js/index.js --target=node --format=cjs --outfile=crypto-js.cjs \
+  --banner='module.exports = function () { var module = { exports: {} }, exports = module.exports;' \
+  --footer='return module.exports; };'
+```
+
+```ts app.ts icon="/icons/typescript.svg"
+import loadCryptoJS from "./crypto-js.cjs";
+
+const thread = new Thread(() => {
+  const CryptoJS = loadCryptoJS();
+  return CryptoJS.SHA256("hello").toString();
+});
+```
+
+The copies still share anything that the package stores on `globalThis` or a built-in prototype.
+
 ## Files, network and processes
 
 Every thread can read files, call `fetch()`, start servers, open sockets and spawn processes. The callbacks and promises of that work run on the thread that started it. On Linux, threads can serve one port over shared state:
@@ -299,7 +326,7 @@ const users = new Thread(() => {
 }).join();
 ```
 
-On macOS, or with SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
+With SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`. On macOS the same applies once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension.
 
 With a shared cache (`cache=shared`), SQLite keeps other connections out while it runs a user function, a hook or an authorizer. On a `Thread`, such a callback can't wait: `join()`, `Atomics.wait()`, `condition.wait()` and `Bun.sleepSync()` throw a `TypeError`, and a wait in WebAssembly traps. `lock.hold()` can throw when another thread has the lock, so prefer `Atomics`. `require()` and `error.stack` wait up to ten seconds for another thread that is loading the same module or reading the same stack, and then throw. An ES module that fails this way stays failed for every thread, so load modules before the query. Other threads may not run until the query returns, so don't spin or do I/O there that depends on them.
 
@@ -342,6 +369,7 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 ## Limits
 
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
+- **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread.
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
 - **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.

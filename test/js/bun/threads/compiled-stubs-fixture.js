@@ -2,6 +2,15 @@
 // Prints the name of each case that has passed. Arguments: [case] [scale].
 const scale = Number(process.argv[3] ?? 1);
 
+// Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
+const fenceWord = new Int32Array(new SharedArrayBuffer(4));
+const isOrdered = process.arch === "x64";
+function keepOrder() {
+  if (isOrdered) return;
+  Atomics.store(fenceWord, 0, 0);
+  Atomics.load(fenceWord, 0);
+}
+
 function same(actual, expected) {
   if (!Object.is(actual, expected)) throw new Error(`expected ${String(expected)}, got ${String(actual)}`);
 }
@@ -671,8 +680,8 @@ const cases = {
       o => {
         meet(o);
         for (let k = 0; k < 40; k++) {
-          if ("x0" in o) same(o.h, 1);
-          if (o.c === 1) same(Object.keys(o)[2], "b");
+          if ("x0" in o) (keepOrder(), same(o.h, 1));
+          if (o.c === 1) (keepOrder(), same(Object.keys(o)[2], "b"));
         }
         o.other = 1;
       },

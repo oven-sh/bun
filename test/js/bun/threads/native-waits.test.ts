@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "native-waits-fixture.js");
@@ -23,7 +23,14 @@ const cases = [
   "SQLite: the busy handler waits for the transaction of another Thread",
   "SQLite: the other Threads run during a query",
   "SQLite: long queries on a shared cache",
+  "SQLite: a shared cache from a URI",
+  "SQLite: a shared cache from an escaped URI",
+  "SQLite: a shared cache that a script attaches",
+  "SQLite: a shared cache that a statement of node:sqlite attaches",
+  "SQLite: a shared cache that a statement of bun:sqlite attaches",
+
   "SQLite: a busy handler that cannot give way waits for a Thread that computes",
+  "SQLite: the first shared cache is opened during the query of another Thread",
   "FFI: a call waits for another Thread",
   "FFI: each Thread calls from one native thread of its own",
   "FFI: a Thread keeps its native thread when more Threads start",
@@ -42,7 +49,13 @@ function testCases(command: () => string[]) {
   ])("%s", (_, env) => {
     for (const name of cases)
       test.concurrent.skipIf(name.startsWith("FFI") && !hasCompiler)(name, async () => {
-        expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+        // Each write to a pipe waits for a helper to get a core, so on a busy machine twenty outlast any usual time slice.
+        const slice = isLinux && name.endsWith("keep the carrier") && { BUN_JSC_jsThreadTimeSlice: "60000000" };
+        expect(await run([...command(), name], { ...env, ...slice })).toEqual({
+          stdout: "ok\n",
+          stderr: "",
+          exitCode: 0,
+        });
       });
   });
 }

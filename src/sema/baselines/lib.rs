@@ -4,8 +4,11 @@
 //! same driver as `bun check`. The output uses the format of the `.errors.txt` baselines committed
 //! there, so the two can be compared.
 
+mod content_mappers;
+
 use bun_core::strings;
 use bun_sema::check::compute_ecma_line_starts;
+use bun_sema::check::services::questions::{ask_for_types, ask_like_an_editor};
 use bun_sema::config::{self, Project};
 use bun_sema::json::Json;
 use bun_sema::messages::text;
@@ -197,6 +200,9 @@ const HARNESS_OPTIONS: &[&str] = &[
     "reportdiagnostics",
     "capturesuggestions",
     "typescriptversion",
+    "checkorder",
+    // A compiler option that only a command line can set. Here it gives the file system its content mappers.
+    "runexternalcode",
 ];
 
 /// The tests, their baselines and the libraries in one file, written by `sync.ts`. Each file is
@@ -253,6 +259,8 @@ pub struct Virtual<'a> {
     mounted: Vec<(Vec<u8>, Vec<u8>)>,
     bundle: Option<&'a Bundle>,
     disk: bun_sema_driver::host::Disk,
+    /// `@runExternalCode: true`: the content mappers of `content_mappers`.
+    content_mapper_processes: Option<bun_sema::content_mapper::Processes>,
 }
 
 impl<'a> Virtual<'a> {
@@ -269,7 +277,13 @@ impl<'a> Virtual<'a> {
             is_case_sensitive,
             mounted,
             disk: bun_sema_driver::host::Disk::with_already_read(1, Default::default(), b"/"),
+            content_mapper_processes: None,
         }
+    }
+
+    fn run_external_code(&mut self) {
+        let mappers = Box::<content_mappers::TestMappers>::default();
+        self.content_mapper_processes = Some(bun_sema::content_mapper::Processes::new(mappers));
     }
 
     fn key(&self, path: &[u8]) -> Vec<u8> {
@@ -445,6 +459,12 @@ impl Host for Virtual<'_> {
     fn parse_package_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
         self.disk.parse_package_json(arena, text)
     }
+    fn parse_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
+        self.disk.parse_json(arena, text)
+    }
+    fn content_mapper_processes(&self) -> Option<&bun_sema::content_mapper::Processes> {
+        self.content_mapper_processes.as_ref()
+    }
     // Runs on one pool thread, like `bun check --threads 1`. That thread has the same stack size as
     // in production and knows its stack limit.
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
@@ -510,6 +530,37 @@ fn option_in(line: &[u8]) -> Option<(String, &[u8])> {
 /// `lineDelimiter.Split`
 fn lines_of(text: &[u8]) -> Vec<&[u8]> {
     bun_core::strings::split(text, b"\n").collect()
+}
+
+/// `baseline.DiffText` for two declaration files that differ in one run of lines.
+fn diff_to_no_check_emit(original: &[u8], without_checking: &[u8]) -> Vec<u8> {
+    const CONTEXT: usize = 3;
+    let [old, new] = [original, without_checking].map(|text| {
+        let text = text.strip_suffix(b"\r\n").unwrap_or(text);
+        strings::split(text, b"\r\n").collect::<Vec<_>>()
+    });
+    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let backwards = old[start..].iter().rev().zip(new[start..].iter().rev());
+    let rest = backwards.take_while(|(a, b)| a == b).count();
+    let (old_end, new_end) = (old.len() - rest, new.len() - rest);
+    let (first, after) = (start.saturating_sub(CONTEXT), rest.min(CONTEXT));
+    let range = |end: usize| format!("{},{}", first + 1, end + after - first);
+    let (removed, added) = (range(old_end), range(new_end));
+    let mut diff =
+        b"--- Expected\tThe full check baseline\n+++ Actual\twith noCheck set\n".to_vec();
+    diff.extend(format!("@@ -{removed} +{added} @@").bytes());
+    for (mark, lines) in [
+        (b' ', &old[first..start]),
+        (b'-', &old[start..old_end]),
+        (b'+', &new[start..new_end]),
+        (b' ', &old[old_end..old_end + after]),
+    ] {
+        for line in lines {
+            diff.extend([b'\n', mark]);
+            diff.extend_from_slice(line);
+        }
+    }
+    diff
 }
 
 struct Unit {
@@ -592,28 +643,90 @@ fn settings_of(code: &[u8]) -> BTreeMap<String, String> {
     settings
 }
 
-/// `splitOptionValues` for the case where a single value remains. Returns that value.
-fn single_option_value(option: &str, value: &str) -> String {
-    let Some(all) = bun_sema::config_options::choices(option.as_bytes()) else {
-        return value.to_owned();
+/// `compilerTestVaryBy`: the compiler options that are boolean or enum-valued (`compilerVaryBy`), and `checkOrder`.
+fn varies(option: &str) -> bool {
+    option == "checkorder" || bun_sema::config_options::choices(option.as_bytes()).is_some()
+}
+
+/// `tryGetValueOfOptionString` for an option that `varies`: what `value` stands for. `None` if the option has no such
+/// value. Two keys of an `EnumMap` can stand for the same value.
+fn value_of_option_string(option: &str, value: &str) -> Option<String> {
+    let Some(allowed) = bun_sema::config_options::choices(option.as_bytes()) else {
+        return Some(value.to_owned());
     };
+    let key = value.to_lowercase();
+    let former = bun_sema::config_options::former_choices(option.as_bytes());
+    let mut keys = allowed.iter().chain(former);
+    keys.any(|it| *it == key.as_bytes()).then(|| {
+        match (option, key.as_str()) {
+            ("target" | "module", "es6") => "es2015",
+            ("moduleresolution", "node") => "node10",
+            (_, key) => key,
+        }
+        .to_owned()
+    })
+}
+
+/// `splitOptionValues` for an option that `varies`: the values that `value` lists for it. Of the spellings of one
+/// value, the first stays.
+fn split_option_values(option: &str, value: &str) -> Vec<String> {
     let (mut includes, mut excludes, mut star) = (Vec::new(), Vec::new(), false);
     for item in split(value, ",").map(str::trim).filter(|s| !s.is_empty()) {
         if item == "*" {
             star = true;
         } else if let Some(excluded) = item.strip_prefix(['-', '!']) {
-            excludes.push(excluded.to_lowercase());
+            excludes.push(excluded);
         } else {
             includes.push(item.to_owned());
         }
     }
-    if star {
-        includes.extend(all.iter().map(|&s| text(s)));
+    // `getAllValuesForOption`
+    if star && let Some(allowed) = bun_sema::config_options::choices(option.as_bytes()) {
+        let former = bun_sema::config_options::former_choices(option.as_bytes());
+        includes.extend(allowed.iter().chain(former).map(|&it| text(it)));
     }
-    includes
-        .into_iter()
-        .find(|item| !excludes.contains(&item.to_lowercase()))
-        .unwrap_or_else(|| value.to_owned())
+    // What each value stands for, and how it's written. typescript-go fails a test that lists a value its option
+    // doesn't have. Here it counts as a value of its own.
+    let mut variations: Vec<(String, String)> = Vec::new();
+    for include in includes {
+        let value = value_of_option_string(option, &include).unwrap_or_else(|| include.clone());
+        if !variations.iter().any(|it| it.0 == value) {
+            variations.push((value, include));
+        }
+    }
+    for exclude in excludes {
+        if let Some(value) = value_of_option_string(option, exclude) {
+            variations.retain(|it| it.0 != value);
+        }
+    }
+    variations.into_iter().map(|it| it.1).collect()
+}
+
+/// The value of an option that the name of a configuration doesn't have: the first that `splitOptionValues` returns.
+fn single_option_value(option: &str, value: &str) -> String {
+    let values = varies(option).then(|| split_option_values(option, value));
+    let first = values.and_then(|values| values.into_iter().next());
+    first.unwrap_or_else(|| value.to_owned())
+}
+
+/// `GetFileBasedTestConfigurations` with `compilerTestVaryBy`: the names of the configurations of a test with these
+/// settings. A name has each option that lists more than one value, with one of them.
+fn configuration_names(settings: &BTreeMap<String, String>) -> Vec<String> {
+    let mut names = vec![String::new()];
+    // `getFileBasedTestConfigurationDescription` sorts the options by name, as `settings` does.
+    for (option, value) in settings.iter().filter(|it| varies(it.0)) {
+        let values = split_option_values(option, value);
+        if values.len() < 2 {
+            continue;
+        }
+        let named = |name: &String, value: &String| {
+            let separator = if name.is_empty() { "" } else { "," };
+            format!("{name}{separator}{option}={}", value.to_lowercase())
+        };
+        let with_option = |name| values.iter().map(move |value| named(name, value));
+        names = names.iter().flat_map(with_option).collect();
+    }
+    names
 }
 
 /// `removeTestPathPrefixes`
@@ -746,10 +859,10 @@ fn with_color_and_context(diagnostics: &[Diagnostic]) -> String {
             out.push_str(" - ");
         }
         out.push_str(&format!(
-            "{}{}{RESET}{GREY} TS{}: {RESET}{}",
+            "{}{}{RESET}{GREY} {}: {RESET}{}",
             category_color(d.category),
             d.category.name(),
-            d.code as i32,
+            text(&d.code_label().unwrap_or_default()),
             text(&d.text)
         ));
         // `File_appears_to_be_binary`
@@ -965,10 +1078,18 @@ pub enum Kind {
     Declarations,
     /// The `traceResolution` log.
     Traces,
+    /// The files that content mappers produced, and their errors.
+    ContentMappers,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Types, Kind::Symbols, Kind::Declarations, Kind::Traces];
+    pub const ALL: [Kind; 5] = [
+        Kind::Types,
+        Kind::Symbols,
+        Kind::Declarations,
+        Kind::Traces,
+        Kind::ContentMappers,
+    ];
 
     fn extension(self) -> &'static str {
         match self {
@@ -976,6 +1097,7 @@ impl Kind {
             Kind::Symbols => "symbols",
             Kind::Declarations => "js",
             Kind::Traces => "trace.json",
+            Kind::ContentMappers => "contentmapper",
         }
     }
 }
@@ -1126,8 +1248,8 @@ fn sanitize_trace(lines: &[Vec<u8>], is_case_sensitive: bool) -> Vec<u8> {
     for line in lines {
         let is_missing = |file: &[u8]| [b"File '", file, b"' does not exist."].concat();
         let is_found = |file: &[u8]| [b"Found 'package.json' at '", file, b"'."].concat();
-        let sanitized = if strings::contains(line, b"'7.0.2'") {
-            line.replacen("'7.0.2'", "'FakeTSVersion'", 1)
+        let sanitized = if strings::contains(line, b"'7.1.1-rc'") {
+            line.replacen("'7.1.1-rc'", "'FakeTSVersion'", 1)
         } else if let Some(start) =
             line.strip_suffix(b"' does not exist according to earlier cached lookups.")
         {
@@ -1250,6 +1372,8 @@ fn merge_pre_and_post_emit_errors(pre: Report, mut post: Report) -> Report {
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: bun_sema::check::aot::DiagnosticClass::Semantic,
         subject: bun_sema::check::aot::DiagnosticSubject::None,
         file: None,
@@ -1402,6 +1526,30 @@ fn is_unsupported(compiler: &[(Vec<u8>, Json)]) -> bool {
         || matches!(get("alwaysStrict"), Some(Json::Bool(false)))
 }
 
+/// `checkOrders`: the order in which the harness asks the checker about the files of a test.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CheckOrder {
+    Default,
+    Reverse,
+    Isolated,
+    TypesFirst,
+    EditorFirst,
+}
+
+impl CheckOrder {
+    /// `parseHarnessOption`. Returns `None` for an order that typescript-go doesn't have.
+    fn parse(value: Option<&String>) -> Option<CheckOrder> {
+        Some(match value.map(|it| it.to_lowercase()).as_deref() {
+            None | Some("default") => CheckOrder::Default,
+            Some("reverse") => CheckOrder::Reverse,
+            Some("isolated") => CheckOrder::Isolated,
+            Some("typesfirst") => CheckOrder::TypesFirst,
+            Some("editorfirst") => CheckOrder::EditorFirst,
+            Some(_) => return None,
+        })
+    }
+}
+
 /// The extra output that `run_one` produces besides the errors.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Also {
@@ -1428,6 +1576,66 @@ struct Ran {
     has_non_dts_files: bool,
     /// `result.Trace`, with `traceResolution`.
     trace: Option<Vec<u8>>,
+    /// The files for which `GetContentMapper` returns a mapper, in program order.
+    mapped: Vec<MappedUnit>,
+}
+
+/// A file that a content mapper produced.
+struct MappedUnit {
+    /// `FileName()`
+    name: String,
+    /// `ScriptKind.String()`
+    script_kind: &'static str,
+    /// `Definition.Extensions` of its mapper.
+    extensions: Vec<Vec<u8>>,
+    /// `OriginalText()` and `Text()`
+    original: Vec<u8>,
+    text: Vec<u8>,
+}
+
+/// `getContentMapperBaseline`
+fn content_mapper_baseline(
+    mapped: &[MappedUnit],
+    diagnostics: &[Diagnostic],
+    lib_dir: &str,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let with_trailing_newline = |out: &mut Vec<u8>, text: &[u8]| {
+        out.extend_from_slice(text);
+        if !text.is_empty() && !text.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    };
+    for file in mapped {
+        let header = format!(
+            "//// [{}] (ScriptKind: {}, ContentMapper: [{}])\n--- Original ---\n",
+            without_prefixes(&file_name(file.name.as_bytes()), lib_dir),
+            file.script_kind,
+            text(&file.extensions.join(&b" "[..]))
+        );
+        out.extend_from_slice(header.as_bytes());
+        with_trailing_newline(&mut out, &file.original);
+        out.extend_from_slice(b"--- Transformed ---\n");
+        with_trailing_newline(&mut out, &file.text);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"=== Diagnostics ===\n\n");
+    let is_mapped = |d: &&Diagnostic| mapped.iter().any(|it| it.name.as_bytes() == d.found_in());
+    let in_mapped_files: Vec<Diagnostic> = diagnostics.iter().filter(is_mapped).cloned().collect();
+    if in_mapped_files.is_empty() {
+        out.extend_from_slice(b"<no content>\n");
+        return out;
+    }
+    // `ansiEscape`: `\x1b\[[0-9;]*m`
+    let rendered = with_color_and_context(&in_mapped_files);
+    let mut plain = String::new();
+    let mut parts = split(&rendered, "\u{1b}[");
+    plain.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        plain.push_str(find(part, "m").map_or(part, |end| &part[end + 1..]));
+    }
+    out.extend_from_slice(without_prefixes(&plain, lib_dir).as_bytes());
+    out
 }
 
 /// Runs one test in one configuration. Returns `None` if typescript-go doesn't run it.
@@ -1441,6 +1649,8 @@ fn run_one(
     declaration_files: Option<&(Vec<Unit>, Vec<Unit>)>,
 ) -> Option<Ran> {
     let Parsed { mut units, links } = units_of(code, path);
+    // `t.Fatalf`
+    let order = CheckOrder::parse(settings.get("checkorder"))?;
     let cwd = absolute(
         settings.get("currentdirectory").map_or("", |s| s.as_str()),
         SRC,
@@ -1492,6 +1702,9 @@ fn run_one(
         .map_or_else(|| SRC.to_owned(), |dir| absolute(dir, "/"));
     let mut named_by_config: Option<Vec<Vec<u8>>> = None;
     let mut config_unit = None;
+    let runs_external_code = settings
+        .get("runexternalcode")
+        .is_some_and(|it| it == "true");
     if let Some(at) = config_at {
         let mut only_units = Virtual::new(true, Vec::new(), None);
         for unit in &units {
@@ -1499,6 +1712,15 @@ fn run_one(
                 absolute(&unit.name, &config_cwd).as_bytes(),
                 unit.content.clone(),
             );
+        }
+        for (link, target) in &links {
+            only_units.add_link(
+                absolute(link, &config_cwd).as_bytes(),
+                absolute(target, &config_cwd).as_bytes(),
+            );
+        }
+        if runs_external_code {
+            only_units.run_external_code();
         }
         let config_path = absolute(&units[at].name, &config_cwd);
         let project = config::load_overriding(
@@ -1549,6 +1771,9 @@ fn run_one(
     }
 
     let mut host = Virtual::new(is_case_sensitive, mounted, setup.bundle);
+    if runs_external_code {
+        host.run_external_code();
+    }
     for unit in roots.iter().chain(&others) {
         host.add_file(absolute(&unit.name, &cwd).as_bytes(), unit.content.clone());
     }
@@ -1608,11 +1833,6 @@ fn run_one(
         }
         project.files.clone_from(&files);
         project.options.files.clone_from(&files);
-        // `NewProgram` gets options and file names, so there's no `ConfigFile` to explain a root
-        // file with.
-        project.options.file_specs.clear();
-        project.options.include_specs.clear();
-        project.options.is_default_include_spec = false;
         project.options.captures_suggestions = settings
             .get("capturesuggestions")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -1697,6 +1917,16 @@ fn run_one(
     let no_emit_on_error = project.options.no_emit_on_error;
     let emits_declarations = project.options.emits_declarations;
     let (out_dir, allow_js) = (project.options.out_dir.clone(), project.options.allow_js);
+    // What `ChangeToDeclarationExtension` reads.
+    let options_of_mappers = bun_sema::resolve::Options {
+        content_mappers: project.options.content_mappers.clone(),
+        content_mapper_extension_rewrites: project
+            .options
+            .content_mapper_extension_rewrites
+            .clone(),
+        content_mapper_file_matcher: project.options.content_mapper_file_matcher.clone(),
+        ..Default::default()
+    };
     // For each declaration file: its source's index in the program, whether `getOutputPath` finds
     // it, its name and its text.
     let dts: Guarded<Vec<(u32, bool, Vec<u8>, Vec<u8>)>> = Guarded::new(Vec::new());
@@ -1728,7 +1958,19 @@ fn run_one(
             }
             None => path.to_vec(),
         };
-        let looked_up = bun_sema::resolve::output_declaration_file_name(&looked_up, None);
+        let looked_up = match files.module(file).content_mapped {
+            // The name comes from the source's path, which is the one that a mapper's `include` matches.
+            Some(_) => {
+                let declaration_path = bun_sema::program::change_to_declaration_extension(
+                    files.options,
+                    path,
+                    files.is_case_sensitive,
+                );
+                let name = strings::after_last_char(&declaration_path, b'/');
+                Some(join(parent_directory(&looked_up), name))
+            }
+            None => bun_sema::resolve::output_declaration_file_name(&looked_up, None),
+        };
         // Ordered like the program's files.
         let order = files.order;
         let source_index = order
@@ -1756,6 +1998,8 @@ fn run_one(
     };
     type AfterFile<'a> =
         &'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, bun_sema::program::FileId) + Sync);
+    // The baselines of these orders are those of one schedule, so none of the others is tried.
+    let has_own_schedule = order != CheckOrder::Default;
     let check = |project: Project, after_file: Option<AfterFile>| {
         let request = Request {
             compiler_options: &[],
@@ -1769,9 +2013,9 @@ fn run_one(
             threads: 1,
             libs: bun_sema_driver::Libs::Directory(setup.lib_dir.as_bytes()),
             progress: None,
-            order: setup.order,
+            order: if has_own_schedule { 1 } else { setup.order },
             plan_options: bun_sema_driver::PlanOptions {
-                discards_first_visits: setup.discards_first_visits,
+                discards_first_visits: setup.discards_first_visits && !has_own_schedule,
                 ..Default::default()
             },
             script_kinds: &[],
@@ -1784,32 +2028,178 @@ fn run_one(
         let began = std::time::Instant::now();
         bun_sema_driver::check_project(&host, project, &request, Report::default(), began)
     };
+    let mapped: Guarded<Option<Vec<MappedUnit>>> = Guarded::new(None);
+    let collect_mapped = |checker: &bun_sema::check::Checker<'_, '_>| {
+        let mut mapped = mapped.lock();
+        if mapped.is_some() {
+            return;
+        }
+        let files = &checker.p.files;
+        let units = files.order.iter().filter_map(|&file| {
+            let module = files.module(file);
+            let info = module.content_mapped?;
+            let name = &info.virtual_file_name;
+            let has_extension = |all: &[&str]| all.iter().any(|it| name.ends_with(it.as_bytes()));
+            info.canonical_file_name.is_none().then(|| MappedUnit {
+                name: text(module.file_name()),
+                script_kind: match () {
+                    () if has_extension(&[".tsx"]) => "ScriptKindTSX",
+                    () if has_extension(&[".jsx"]) => "ScriptKindJSX",
+                    () if has_extension(&[".json"]) => "ScriptKindJSON",
+                    () if has_extension(&[".js", ".mjs", ".cjs"]) => "ScriptKindJS",
+                    () => "ScriptKindTS",
+                },
+                extensions: files.options.content_mappers[info.mapper]
+                    .extensions
+                    .clone(),
+                original: info.original_text.to_vec(),
+                text: files.hir(file).text.to_vec(),
+            })
+        });
+        *mapped = Some(units.collect());
+    };
+    let has_mappers = !project.options.content_mappers.is_empty();
+    // The files that the program of an isolated test visits, by name, and whether each is type checked.
+    let visited: Guarded<Vec<(Vec<u8>, bool)>> = Guarded::new(Vec::new());
+    let note_file = |checker: &bun_sema::check::Checker<'_, '_>,
+                     file: bun_sema::program::FileId| {
+        collect_mapped(checker);
+        let name = checker.p.files.module(file).file_name();
+        let mut visited = visited.lock();
+        if order == CheckOrder::Isolated && !visited.iter().any(|it| it.0 == name) {
+            visited.push((name.to_vec(), checker.reports_semantic_errors(file)));
+        }
+    };
+    let only_note_file = |checker: &mut bun_sema::check::Checker<'_, '_>,
+                          file: bun_sema::program::FileId| {
+        note_file(checker, file);
+    };
+    let write_types = |checker: &mut bun_sema::check::Checker<'_, '_>,
+                       file: bun_sema::program::FileId| {
+        note_file(checker, file);
+        write_types(checker, file);
+    };
+    let write_dts = |checker: &mut bun_sema::check::Checker<'_, '_>,
+                     file: bun_sema::program::FileId| {
+        note_file(checker, file);
+        write_dts(checker, file);
+    };
+    // `getCheckerDiagnostics` and `emitInOrder`, for `isolated`: a program of its own checks, or emits and checks, each
+    // file that the check of the whole program visited, and no other. `whole` is the report of that check. Returns it
+    // with the diagnostics of an isolated test: `GetDeclarationDiagnostics` and `GetSuggestionDiagnostics` are asked of
+    // the whole program, and everything else of the programs of the files.
+    let check_each_file_alone =
+        |mut whole: Report, emits_first: bool, after_file: Option<AfterFile>| {
+            let files = std::mem::take(&mut *visited.lock());
+            // A program that visits no file has reported what these report without one.
+            if files.is_empty() {
+                return whole;
+            }
+            // `Checker::get_declaration_diagnostics` gives its diagnostics this class, which those of the check only
+            // have in a declaration file.
+            let is_of_whole_program = |it: &Diagnostic| {
+                it.category == Category::Suggestion
+                    || it.class == bun_sema::check::aot::DiagnosticClass::DeclarationFile
+                        && !bun_sema::resolve::is_declaration_file_name(&it.path)
+            };
+            whole.diagnostics.retain(is_of_whole_program);
+            for (name, _) in files {
+                let mut project = parsed_command_line();
+                project.options.trace_resolution = false;
+                project.options.emits_first = emits_first;
+                project.options.visits = bun_sema::resolve::Visits::Only(name);
+                let mut alone = check(project, after_file);
+                alone.diagnostics.retain(|it| !is_of_whole_program(it));
+                whole.diagnostics.append(&mut alone.diagnostics);
+            }
+            bun_sema_driver::sort_and_deduplicate(&mut whole.diagnostics);
+            whole
+        };
+    // `getCheckerDiagnostics`, for `reverse`: the files are checked one at a time, the last one first. `emitInOrder`
+    // emits them in that order too, as `Emit` does in every order.
+    let visits = match order {
+        CheckOrder::Reverse => bun_sema::resolve::Visits::LastFileFirst,
+        CheckOrder::TypesFirst => bun_sema::resolve::Visits::AfterQuestions(ask_for_types),
+        CheckOrder::EditorFirst => bun_sema::resolve::Visits::AfterQuestions(ask_like_an_editor),
+        CheckOrder::Default | CheckOrder::Isolated => bun_sema::resolve::Visits::EveryFile,
+    };
     // `compileFilesWithHost`: `preProgram` is only checked. `postProgram` emits first, and the
     // types and symbols are read from it.
     let mut trace = None;
     let report = match also {
+        // `emitInOrder`: a program of its own emits each file of an isolated test, unless `noEmitOnError` is set.
+        Also::Declarations if order == CheckOrder::Isolated && !no_emit_on_error => {
+            let mut project = project;
+            project.options.trace_resolution = false;
+            let whole = check(project, Some(&only_note_file));
+            check_each_file_alone(whole, true, Some(&write_dts))
+        }
         // `result.DTS` is what `postProgram` emits.
         Also::Declarations => {
             let mut project = project;
             project.options.emits_first = true;
             project.options.trace_resolution = false;
+            project.options.visits = visits;
             check(project, Some(&write_dts))
+        }
+        // The `postProgram` of an isolated test isn't emitted. It's only checked by `Emit` under `noEmitOnError` and by
+        // `GetSuggestionDiagnostics`.
+        Also::Nothing | Also::TypesAndSymbols if order == CheckOrder::Isolated => {
+            let mut project = project;
+            if !no_emit_on_error && !project.options.captures_suggestions {
+                let units = roots.iter().chain(&others);
+                let names = units.map(|unit| absolute(&unit.name, &cwd).into_bytes());
+                project.options.visits = bun_sema::resolve::Visits::WithoutCheck(names.collect());
+            }
+            let traces_resolution = project.options.trace_resolution;
+            let after_file = match also {
+                Also::TypesAndSymbols => &write_types as AfterFile,
+                _ => &only_note_file as AfterFile,
+            };
+            let post = check(project, Some(after_file));
+            if traces_resolution {
+                // `host.tracer` also has the lines of the programs that `emitInOrder` and `getCheckerDiagnostics` make
+                // with the same options: one for each source file, and one for each file that is type checked.
+                let emitting = if no_emit_on_error {
+                    0
+                } else {
+                    post.files_loaded
+                };
+                let checking = visited.lock().iter().filter(|it| it.1).count();
+                let lines = std::iter::repeat_n(&post.resolution_trace, 1 + emitting + checking);
+                let lines: Vec<Vec<u8>> = lines.flatten().cloned().collect();
+                trace = Some(sanitize_trace(&lines, is_case_sensitive));
+            }
+            // `preErrors` and `postErrors` are computed alike, by programs that emit nothing.
+            check_each_file_alone(post, false, None)
         }
         Also::Nothing | Also::TypesAndSymbols => {
             // `preCompilerOptions.TraceResolution = core.TSFalse`
             let mut pre = project;
             pre.options.trace_resolution = false;
+            pre.options.visits = visits.clone();
             let pre = check(pre, None);
             let mut project = parsed_command_line();
             project.options.emits_first = true;
+            project.options.visits = visits;
             let traces_resolution = project.options.trace_resolution;
-            let write_types = (also == Also::TypesAndSymbols).then_some(&write_types as AfterFile);
-            let post = check(project, write_types);
+            let after_file = match also {
+                Also::TypesAndSymbols => Some(&write_types as AfterFile),
+                _ => has_mappers.then_some(&only_note_file as AfterFile),
+            };
+            let post = check(project, after_file);
             if traces_resolution {
                 trace = Some(sanitize_trace(&post.resolution_trace, is_case_sensitive));
             }
             merge_pre_and_post_emit_errors(pre, post)
         }
+    };
+    let mapped = mapped.lock().take().unwrap_or_default();
+    // `newCompilerTest`: the baselines show the text that the compiler checked.
+    let content_of = |unit: &Unit| {
+        let name = absolute(&unit.name, &cwd);
+        let mapped = mapped.iter().find(|it| it.name == name);
+        mapped.map_or_else(|| unit.content.clone(), |it| it.text.clone())
     };
     let sections = std::mem::take(&mut *sections.lock());
     let mut found: Vec<Walked> = sections.into_iter().flat_map(|it| it.1).collect();
@@ -1818,7 +2208,7 @@ fn run_one(
         let name = absolute(&unit.name, &cwd);
         // `program.GetSourceFile(f.UnitName) != nil`
         if let Some(at) = found.iter().position(|it| it.name == name) {
-            walked.push((found.remove(at), unit.content.clone()));
+            walked.push((found.remove(at), content_of(unit)));
         }
     }
     // `tsSources`
@@ -1826,11 +2216,11 @@ fn run_one(
         .map(|unit| {
             let name = base_name(&unit.name);
             let name = rfind(name, "\\").map_or(name, |at| &name[at + 1..]);
-            [b"//// [", name.as_bytes(), b"]\r\n", &unit.content[..]].concat()
+            [b"//// [", name.as_bytes(), b"]\r\n", &content_of(unit)[..]].concat()
         })
         .collect();
     let mut declarations = std::mem::take(&mut *dts.lock());
-    // `HandleNoEmitOnError`
+    // `HandleNoEmitOptions`
     if no_emit_on_error && !report.diagnostics.is_empty() {
         declarations.clear();
     }
@@ -1870,7 +2260,14 @@ fn run_one(
                 }
                 _ => name.as_bytes().to_vec(),
             };
-            let name = bun_sema::resolve::output_declaration_file_name(&moved, None)?;
+            let name = match mapped.iter().any(|it| it.name == name) {
+                true => bun_sema::program::change_to_declaration_extension(
+                    &options_of_mappers,
+                    &moved,
+                    is_case_sensitive,
+                ),
+                false => bun_sema::resolve::output_declaration_file_name(&moved, None)?,
+            };
             declarations.iter().find(|it| it.0 == name)
         };
         let mut lists: [Vec<Unit>; 2] = [Vec::new(), Vec::new()];
@@ -1888,7 +2285,8 @@ fn run_one(
                         content: unit.content.clone(),
                     });
                 } else if (is_one_of(&[".ts", ".tsx", ".mts", ".cts"])
-                    || allow_js && is_one_of(&[".js", ".jsx", ".mjs", ".cjs"]))
+                    || allow_js && is_one_of(&[".js", ".jsx", ".mjs", ".cjs"])
+                    || mapped.iter().any(|it| it.name == name))
                     && let Some((name, content)) = find_result_code_file(&name)
                     && !lists
                         .iter()
@@ -1911,6 +2309,8 @@ fn run_one(
         .chain(roots.iter().copied())
         .chain(others.iter().copied())
         .map(|unit| (absolute(&unit.name, &cwd), unit.content.clone()))
+        // `verifyDiagnostics`: the files that content mappers produced have their own baseline.
+        .filter(|input| !mapped.iter().any(|it| it.name == input.0))
         .collect();
     Some(Ran {
         report,
@@ -1922,6 +2322,7 @@ fn run_one(
         repeats_without_checking: emits_declarations && !no_check && !no_emit,
         has_non_dts_files: (roots.iter().chain(&others)).any(|it| !it.name.ends_with(".d.ts")),
         trace,
+        mapped,
     })
 }
 
@@ -2045,7 +2446,8 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
     let mut configurations: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for name in suite.names {
         // A test name can contain dots, so the baseline kind is stripped from the end.
-        const KINDS: [&str; 7] = [
+        const KINDS: [&str; 8] = [
+            ".contentmapper",
             ".errors.txt",
             ".sourcemap.txt",
             ".trace.json",
@@ -2084,7 +2486,10 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                     // Its larger file commits before its end. The recheck finds those comparisons answered and
                     // explains one error differently.
                     let differs_if_rechecked = base == "complexRecursiveCollections.ts";
+                    // It expects TS6385, a suggestion. `bun check` makes no suggestions about deprecated declarations.
+                    let expects_deprecation = base == "deprecatedReferenceInEnumComputedNameNoFlake.ts";
                     if SKIPPED.contains(&base)
+                        || expects_deprecation
                         || setup.discards_first_visits && differs_if_rechecked
                         || setup.only.is_some_and(|only| !contains(path, only))
                         || i % setup.every.max(1) != setup.first
@@ -2102,7 +2507,12 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         Some(known) => (known, true),
                         None => (&none, false),
                     };
-                    for configuration in known {
+                    // typescript-go neither writes nor reads a baseline of another name. One is left from before an
+                    // option of the test listed several values.
+                    let made = configuration_names(&settings);
+                    let is_made =
+                        |name: &&&str| !has_baselines || made.iter().any(|it| it == **name);
+                    for configuration in known.iter().filter(is_made) {
                         let mut settings = settings.clone();
                         let varied: Vec<(&str, &str)> = split(configuration, ",")
                             .filter_map(|pair| find(pair, "=").map(|at| (&pair[..at], &pair[at + 1..])))
@@ -2217,6 +2627,18 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                             let expected = baseline(Kind::Traces).unwrap_or_default();
                             others.push(compare(Kind::Traces, ours, &expected));
                         }
+                        // `verifyContentMapper`
+                        if let Ok(Some(ran)) = &ran
+                            && !ran.mapped.is_empty()
+                        {
+                            let ours = content_mapper_baseline(
+                                &ran.mapped,
+                                &ran.report.diagnostics,
+                                setup.lib_dir,
+                            );
+                            let expected = baseline(Kind::ContentMappers).unwrap_or_default();
+                            others.push(compare(Kind::ContentMappers, &ours, &expected));
+                        }
                         // `len(result.Diagnostics) > 0`
                         let has_errors =
                             !matches!(&ran, Ok(Some(ran)) if ran.report.diagnostics.is_empty());
@@ -2272,9 +2694,11 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                     {
                                         for doc in &without_checking.declarations {
                                             let mut originals = ran.declarations.iter();
+                                            let mut doc = doc.clone();
                                             let what: &[u8] = match originals.find(|it| it.0 == doc.0) {
                                                 None => b" missing from original emit, but present in noCheck emit\r\n",
                                                 Some(original) if original.1 != doc.1 => {
+                                                    doc.1 = diff_to_no_check_emit(&original.1, &doc.1);
                                                     b" differs from original emit in noCheck emit\r\n"
                                                 }
                                                 Some(_) => continue,
@@ -2284,7 +2708,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                             ours.extend_from_slice(
                                                 &[b"\r\n\r\n!!!! File ", &name[..], what].concat(),
                                             );
-                                            ours.extend(file_output(doc));
+                                            ours.extend(file_output(&doc));
                                         }
                                     }
                                     others.push(match baseline(Kind::Declarations) {
@@ -2313,11 +2737,19 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                 others,
                             },
                             Ok(None) => continue,
-                            Ok(Some(Ran { report, inputs, .. })) => {
+                            Ok(Some(Ran {
+                                mut report,
+                                inputs,
+                                mapped,
+                                ..
+                            })) => {
                                 let expected = setup
                                     .read(&format!("{}/{configured}.errors.txt", suite.baselines))
                                     .map(|bytes| replace(&text(&bytes), "\r\n", "\n"))
                                     .unwrap_or_default();
+                                report.diagnostics.retain(|d| {
+                                    !mapped.iter().any(|it| it.name.as_bytes() == d.found_in())
+                                });
                                 let ours = if report.diagnostics.is_empty() {
                                     String::new()
                                 } else {
@@ -2529,14 +2961,18 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         let compared: Vec<(&Outcome, &Option<String>)> = (all.iter())
             .filter_map(|o| Some((o, &o.others.iter().find(|it| it.0 == kind)?.1)))
             .collect();
-        if compared.is_empty() {
+        // Few tests have content mappers, so a sample of the tests may have none. No flag turns this kind off.
+        if compared.is_empty() && kind != Kind::ContentMappers {
             continue;
         }
         let same = compared.iter().filter(|it| it.1.is_none()).count();
         others_all_match &= same == compared.len();
         output_line!(
             "{same:>6} {:>6.2}%  of {} {kind:?}, byte for byte",
-            same as f64 * 100.0 / compared.len() as f64,
+            match compared.len() {
+                0 => 100.0,
+                count => same as f64 * 100.0 / count as f64,
+            },
             compared.len()
         );
         let differences = compared

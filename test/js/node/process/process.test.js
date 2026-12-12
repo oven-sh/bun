@@ -717,6 +717,39 @@ it("process.argv in testing", () => {
 
 describe("process.exitCode", () => {
   it.each([
+    [
+      "a passing test can clear the runner's exit status",
+      `import { test } from "bun:test";
+       test("reset", () => {
+         process.exitCode = 1;
+         process.exitCode = undefined;
+       });`,
+      1,
+    ],
+    [
+      "afterEach can clear the exit code before the next test",
+      `import { afterEach, expect, test } from "bun:test";
+       afterEach(() => { process.exitCode = undefined; });
+       test("command fails", () => { process.exitCode = 2; });
+       test("command succeeds", () => expect(process.exitCode).toBeUndefined());`,
+      2,
+    ],
+  ])("bun test: %s", async (_name, source, count) => {
+    using dir = tempDir("exit-code", { "exitcode.test.js": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "./exitcode.test.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(`${count} pass`);
+    expect(stderr).toContain("0 fail");
+    expect(exitCode).toBe(0);
+  });
+
+  it.each([
     ["natural exit", "process.exitCode = 7;", "", 7, 7],
     ["uncaught exception", "", 'throw new Error("boom");', 1, 1],
     ["beforeExit", 'process.on("beforeExit", () => { process.exitCode = 7; });', "", 7, 7],

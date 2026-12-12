@@ -1,12 +1,13 @@
-use bun_sema::bind::{Binding, BindingInitializer};
+use bun_sema::bind::{Binding, BindingInitializer, BindingKind, Parent, SymbolId};
 use bun_sema::hir::{BinOp, Call, ExprId, ExprKind};
 use smallvec::SmallVec;
 
 use super::assignment_of_literals::Source;
 use crate::builtins::id::BuiltinId;
 use crate::ir::ValueId;
-use crate::lower::FunctionLowering;
 use crate::lower::expression::Tail;
+use crate::lower::object::MOST_VALUES_THAT_WAIT_IN_REGISTERS;
+use crate::lower::{FileLowering, FunctionLowering};
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn lower_assignment_to_new_object(
@@ -20,9 +21,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.emit_locked_builtin(BuiltinId::ObjectAssign);
         let is_tail = matches!(tail, Tail::Yes { .. });
-        if self.has_literal_of_plain_names(&sources[1..]) {
+        if self.has_small_literal_of_plain_names(&sources[1..]) {
             let copied = self.lower_expression(sources[0]);
-            let stored = self.lower_sources_of_assignment(&sources[1..]);
+            let stored =
+                self.lower_sources_of_assignment(&sources[1..], MOST_VALUES_THAT_WAIT_IN_REGISTERS);
             self.set_position(self.file.call_position(site));
             let made = self.emit_copy_and_stores(copied, &stored, is_tail);
             self.set_position(hir[call].pos);
@@ -40,7 +42,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(self.claim_call_result(call, made))
     }
 
-    /// `assign({}, source)` or `assign(assign({}, source), { name })`, where the function may be `Object.assign`.
+    /// `assign({}, source)` or `assign(assign({}, source), { name })`, where the function may be `Object.assign`. Outside loops it is asked of a copy of one source alone.
     pub(super) fn lower_call_that_may_assign(
         &mut self,
         call: ExprId,
@@ -53,9 +55,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if arguments.len() < 2
             || !self.begins_with_new_object(site)
             || !self.names_same_function(site.callee, site.callee)
-            || self.names_written_function(site.callee)
             || arguments.iter().any(is_spread)
         {
+            return None;
+        }
+        let is_in_loop = self.file.is_in_loop(call);
+        if !self.may_name_object_assign(site.callee, is_in_loop) {
             return None;
         }
         let (target, sources) = (arguments[0], &arguments[1..]);
@@ -63,8 +68,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             hir[hir.skip_type_assertions(target)].kind,
             ExprKind::Object(_)
         );
-        let copies_first = self.find_empty_literal_sources(site).is_some();
-        let has_literal = self.has_literal_of_plain_names(&sources[usize::from(copies_first)..]);
+        let copies_first =
+            (is_in_loop || sources.len() == 1) && self.find_empty_literal_sources(site).is_some();
+        let has_literal = is_in_loop
+            && self.has_small_literal_of_plain_names(&sources[usize::from(copies_first)..]);
         if !has_literal && !copies_first {
             return None;
         }
@@ -102,7 +109,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             false => sources,
         };
-        let stored = self.lower_sources_of_assignment(sources);
+        let stored = self.lower_sources_of_assignment(sources, MOST_VALUES_THAT_WAIT_IN_REGISTERS);
         self.set_position(hir[call].pos);
         let function = lowered.callee.function;
         self.guard_builtin(function, BuiltinId::ObjectAssign, lowered.slow_path);
@@ -124,8 +131,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         )
     }
 
-    fn has_literal_of_plain_names(&mut self, sources: &[ExprId]) -> bool {
-        (sources.iter()).any(|&source| self.is_literal_of_plain_names(source))
+    fn has_small_literal_of_plain_names(&mut self, sources: &[ExprId]) -> bool {
+        let most_names = MOST_VALUES_THAT_WAIT_IN_REGISTERS;
+        (sources.iter()).any(|&source| self.is_literal_of_plain_names(source, most_names))
     }
 
     /// Copies a source and stores the others' properties into the copy.
@@ -162,21 +170,26 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    /// Whether nothing is stored into the variable but the function that it is declared with.
-    fn names_written_function(&self, callee: ExprId) -> bool {
+    /// Whether Object.assign is stored into the variable somewhere. What another file holds is guessed in loops alone.
+    fn may_name_object_assign(&self, callee: ExprId, is_in_loop: bool) -> bool {
         let (hir, bound) = (self.file.hir, self.file.bound);
         let callee = self.file.skip_type_syntax(callee);
-        if !matches!(hir[callee].kind, ExprKind::Ident(_)) {
-            return false;
+        match hir[callee].kind {
+            ExprKind::Ident(_) => match bound.binding(callee) {
+                Binding::Symbol(symbol) if bound.binding_kind(symbol) == BindingKind::Import => {
+                    is_in_loop
+                }
+                Binding::Symbol(symbol) => self.file.holds_object_assign(symbol),
+                Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
+            },
+            ExprKind::Dot { .. } => is_in_loop,
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                right,
+                ..
+            } => self.may_name_object_assign(right, is_in_loop),
+            _ => false,
         }
-        let Binding::Symbol(symbol) = bound.binding(callee) else {
-            return false;
-        };
-        let BindingInitializer::Expression(value) = bound.binding_initializer(hir, symbol) else {
-            return false;
-        };
-        bound.is_stable_binding(symbol)
-            && matches!(hir[self.file.skip_type_syntax(value)].kind, ExprKind::Fn(_))
     }
 
     fn names_same_function(&self, one: ExprId, other: ExprId) -> bool {
@@ -239,5 +252,34 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         self.builder.set_tail_position(outer);
         made
+    }
+}
+
+impl FileLowering<'_, '_, '_, '_> {
+    fn holds_object_assign(&self, symbol: SymbolId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        if let BindingInitializer::Expression(value) = bound.binding_initializer(hir, symbol)
+            && self.may_yield_object_assign(value)
+        {
+            return true;
+        }
+        bound.stores_to(symbol).iter().any(|store| {
+            let Parent::Expr(assignment) = bound.parent_of_expr(store.target) else {
+                return false;
+            };
+            matches!(hir[assignment].kind, ExprKind::Assign { value, .. } if self.may_yield_object_assign(value))
+        })
+    }
+
+    fn may_yield_object_assign(&self, value: ExprId) -> bool {
+        let value = self.skip_type_syntax(value);
+        match self.hir[value].kind {
+            ExprKind::Binary {
+                op: BinOp::Or | BinOp::Nullish,
+                left,
+                right,
+            } => self.may_yield_object_assign(left) || self.may_yield_object_assign(right),
+            _ => self.builtins.builtin_of_expression(value) == Some(BuiltinId::ObjectAssign),
+        }
     }
 }

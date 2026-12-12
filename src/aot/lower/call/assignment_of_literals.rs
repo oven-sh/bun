@@ -40,7 +40,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             || arguments.iter().any(is_spread)
             || !sources
                 .iter()
-                .any(|&source| self.is_literal_of_plain_names(source))
+                .any(|&source| self.is_literal_of_plain_names(source, usize::MAX))
         {
             return None;
         }
@@ -48,7 +48,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_locked_builtin(BuiltinId::ObjectAssign);
         let is_object = self.makes_object(target) || self.is_variable_of_literal(target);
         let target = self.lower_expression(target);
-        let sources = self.lower_sources_of_assignment(sources);
+        let sources = self.lower_sources_of_assignment(sources, usize::MAX);
         let outer = self.builder.set_tail_position(false);
         let is_tail = matches!(tail, Tail::Yes { .. });
         self.set_position(self.file.call_position(site));
@@ -67,12 +67,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(super) fn lower_sources_of_assignment(
         &mut self,
         sources: &[ExprId],
+        most_names: usize,
     ) -> SmallVec<[Source; 2]> {
         (sources.iter())
-            .map(|&source| match self.is_literal_of_plain_names(source) {
-                true => self.lower_source_literal(source),
-                false => Source::Value(self.lower_expression(source)),
-            })
+            .map(
+                |&source| match self.is_literal_of_plain_names(source, most_names) {
+                    true => self.lower_source_literal(source),
+                    false => Source::Value(self.lower_expression(source)),
+                },
+            )
             .collect()
     }
 
@@ -174,11 +177,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.read_variable(result)
     }
 
-    pub(super) fn is_literal_of_plain_names(&mut self, source: ExprId) -> bool {
+    pub(super) fn is_literal_of_plain_names(&mut self, source: ExprId, most_names: usize) -> bool {
         let hir = self.file.hir;
         let ExprKind::Object(properties) = hir[hir.skip_type_assertions(source)].kind else {
             return false;
         };
+        if properties.len() > most_names {
+            return false;
+        }
         let mut names: SmallVec<[_; 8]> = SmallVec::new();
         properties.iter().all(|id| {
             let property = hir[id];

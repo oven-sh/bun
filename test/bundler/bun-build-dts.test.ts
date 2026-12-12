@@ -631,6 +631,118 @@ export declare const removed: Removed;
     expect(readFileSync(join(String(dir), "out/a.d.ts"), "utf8")).toBe(`export declare const a: number;\n`);
   });
 
+  // `prop.ValueDeclaration` is the first declaration of the symbol: of accessors with a computed name the one that comes
+  // first, and the member with the plain name if there is one. The property has the comment and the key of that
+  // declaration. A later member of a name has the type of the symbol.
+  test("a property of a literal has the comment and the key of the first declaration of its symbol", async () => {
+    using dir = tempDir("build-dts-accessors", {
+      "tsconfig.json": project["tsconfig.json"],
+      "package.json": project["package.json"],
+      "src/index.ts": `const k = "d" as const;
+const s: unique symbol = Symbol();
+const t: typeof s = s;
+type N = number;
+export const setterFirst = {
+  /** setter doc */
+  set [k](x: N) {},
+  /** getter doc */
+  get [k](): number { return 1; },
+};
+export const getterFirst = {
+  /** getter doc */
+  get [k](): number { return 1; },
+  /** setter doc */
+  set [k](x: N) {},
+};
+export const symbolSetterFirst = {
+  /** setter doc */
+  set [s](x: N) {},
+  /** getter doc */
+  get [t](): number { return 1; },
+};
+export const lateGetterEarlySetter = {
+  /** getter doc */
+  get [k](): N { return 1; },
+  /** setter doc */
+  set d(x: number) {},
+};
+export const lateSetterEarlyGetter = {
+  /** setter doc */
+  set [k](x: N) {},
+  /** getter doc */
+  get d(): number { return 1; },
+};
+const pair = { set [k](x: N) {}, get [k](): number { return 1; } };
+export const laterMember = {
+  a: { get d(): number { return 1; }, set d(x: number) {} },
+  // @ts-ignore
+  a: pair,
+};
+`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(`declare const s: unique symbol;
+type N = number;
+export declare const setterFirst: {
+    /** setter doc */
+    d: N;
+};
+export declare const getterFirst: {
+    /** getter doc */
+    d: number;
+};
+export declare const symbolSetterFirst: {
+    /** setter doc */
+    [s]: N;
+};
+export declare const lateGetterEarlySetter: {
+    /** setter doc */
+    d: number;
+};
+export declare const lateSetterEarlyGetter: {
+    /** getter doc */
+    d: number;
+};
+export declare const laterMember: {
+    a: {
+        get d(): number;
+        set d(x: number);
+    };
+    a: {
+        d: number;
+    };
+};
+export {};
+`);
+  });
+
+  // A getter and a setter of one name are two declarations of one property, so the literal is written from its syntax.
+  test("a literal of a JavaScript file with a getter and a setter of one name", async () => {
+    using dir = tempDir("build-dts-javascript-accessors", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(project["tsconfig.json"]).compilerOptions, allowJs: true, checkJs: true },
+      }),
+      "package.json": project["package.json"],
+      "src/index.js": `export const temperature = {
+  /** @returns {number} */
+  get celsius() { return this._c; },
+  /** @param {number} v */
+  set celsius(v) { this._c = v; },
+  _c: 0,
+};
+`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.js", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(`export declare const temperature: {
+    /** @returns {number} */
+    celsius: number;
+    _c: number;
+};
+`);
+  });
+
   test("a type error fails the build", async () => {
     using dir = tempDir("build-dts-error", {
       ...project,

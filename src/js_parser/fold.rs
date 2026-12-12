@@ -102,6 +102,66 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
+        if !self.options.features.is_library
+            || !self.options.bundle
+            || self.options.output_format != js_parser::options::Format::Cjs
+            || self.is_control_flow_dead
+            || self.is_revisit_for_substitution
+            || self.is_source_runtime()
+        {
+            return;
+        }
+        if !self.import_meta_ref.is_valid() {
+            self.import_meta_ref =
+                self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
+        }
+        self.record_usage(self.import_meta_ref);
+        self.import_metas.push((loc, b""));
+    }
+
+    fn note_property_of_import_meta(&mut self, loc: bun_ast::Loc, name: &'a [u8]) {
+        if matches!(name, b"main" | b"hot") {
+            self.forget_import_meta(loc);
+        } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
+            it.1 = name;
+            if is_inlined_in_commonjs(name) {
+                self.ignore_usage(self.import_meta_ref);
+            }
+        }
+    }
+
+    pub(crate) fn forget_import_meta(&mut self, loc: bun_ast::Loc) {
+        if let Some(index) = self.import_metas.iter().rposition(|it| it.0 == loc) {
+            self.import_metas.remove(index);
+            self.ignore_usage(self.import_meta_ref);
+        }
+    }
+
+    pub(crate) fn warn_about_import_metas(&self) {
+        if !js_ast::Kind::Warn.should_print(self.log().level.get()) {
+            return;
+        }
+        for &(loc, name) in &self.import_metas {
+            let (dot, value) = match name {
+                b"" => ("", "an empty object"),
+                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                _ => (".", "undefined"),
+            };
+            let note = b"Use the \"esm\" output format to keep \"import.meta\"";
+            self.log().add_range_warning_fmt_with_notes(
+                Some(self.source),
+                js_ast::Range { loc, len: 0 },
+                Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
+                format_args!(
+                    "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
+                    bstr::BStr::new(name)
+                ),
+            );
+        }
+    }
+
     // EDot nodes represent a property access. This function may return an
     // expression to replace the property access with. It assumes that the
     // target of the EDot expression has already been visited.
@@ -555,6 +615,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
+                    p.note_property_of_import_meta(target.loc, name);
+
                     if name == b"main" {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
@@ -570,34 +632,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             ),
                             loc,
                         });
-                    }
-
-                    if p.options.features.is_library
-                        && p.options.bundle
-                        && p.options.output_format == js_parser::options::Format::Cjs
-                        && !p.is_control_flow_dead
-                        && !p.is_source_runtime()
-                        && js_ast::Kind::Warn.should_print(p.log().level.get())
-                    {
-                        let value = match name {
-                            b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
-                                "its value on this machine"
-                            }
-                            _ => "undefined",
-                        };
-                        let note = b"Use the \"esm\" output format to keep \"import.meta\"";
-                        p.log().add_range_warning_fmt_with_notes(
-                            Some(p.source),
-                            js_ast::Range {
-                                loc: target.loc,
-                                len: 0,
-                            },
-                            Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
-                            format_args!(
-                                "The \"cjs\" output format replaces \"import.meta.{}\" with {value}",
-                                bstr::BStr::new(name)
-                            ),
-                        );
                     }
 
                     // Inline import.meta properties for Bake
@@ -937,4 +971,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             b"Unexpected \",\" after rest pattern",
         );
     }
+}
+
+fn is_inlined_in_commonjs(property_of_import_meta: &[u8]) -> bool {
+    matches!(
+        property_of_import_meta,
+        b"dir" | b"dirname" | b"file" | b"path" | b"url"
+    )
 }

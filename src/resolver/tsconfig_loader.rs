@@ -28,6 +28,8 @@ pub struct TSConfigLoader<'a> {
     /// What is wrong with the latest "paths" unless a file that is still to come sets "baseUrl".
     pub(crate) warnings_without_base_url: Log,
     pub(crate) follows_extends: bool,
+    /// Only a plain chain is followed. Most packages publish their tsconfig.json by accident.
+    pub(crate) is_of_dependency: bool,
     /// `Resolver::warns_about_tsconfig`
     pub(crate) warns: bool,
     /// The files that are being parsed, each extending the next.
@@ -55,6 +57,7 @@ impl<'a> TSConfigLoader<'a> {
             config_dir: b"",
             warnings_without_base_url: new_log(),
             follows_extends: false,
+            is_of_dependency: false,
             warns: false,
             visited: Vec::new(),
             is_in_package: false,
@@ -109,10 +112,19 @@ impl<'a> TSConfigLoader<'a> {
 
         let file_dir = source.path.source_dir();
         let extends = &*bun_sys::converted_spelling(extends, from_portable_rooted);
-        let in_package = find_base_config_by_name(file_dir, extends);
-        let is_in_package = self.is_in_package || in_package.is_some();
-        // Unlike tsc, Bun also takes a name that is no package's, such as "base.json", for a relative path.
-        let file = in_package.unwrap_or_else(|| find_base_config_by_path(file_dir, extends));
+        let exact_path = (!is_in_array && !source.path.is_node_module())
+            .then(|| resolve_keeping_sep(&[file_dir, extends]));
+        let (file, is_in_package) = if self.is_of_dependency {
+            (Path::from(exact_path.as_ref()?.as_bytes()), false)
+        } else if let Some(file) = find_base_config_by_name(file_dir, extends) {
+            (file, true)
+        } else {
+            // Unlike tsc, Bun also takes a name that is no package's, such as "base.json", for a relative path.
+            (
+                find_base_config_by_path(file_dir, extends),
+                self.is_in_package,
+            )
+        };
         if self.visited.iter().any(|it| **it == *file.as_bytes()) {
             self.warn(
                 source,
@@ -126,9 +138,8 @@ impl<'a> TSConfigLoader<'a> {
                 self.log.append_to(self.callers_log);
                 let was_in_package = core::mem::replace(&mut self.is_in_package, is_in_package);
                 let was_plain_chain = self.is_plain_chain;
-                self.is_plain_chain &= !is_in_array
-                    && !source.path.is_node_module()
-                    && file.as_bytes() == resolve_keeping_sep(&[file_dir, extends]).as_bytes();
+                self.is_plain_chain &=
+                    exact_path.is_some_and(|it| it.as_bytes() == file.as_bytes());
                 let base = self.parse_tsconfig_from_source(&file, &contents);
                 self.is_plain_chain = was_plain_chain;
                 self.is_in_package = was_in_package;

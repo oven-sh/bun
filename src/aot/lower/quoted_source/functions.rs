@@ -272,7 +272,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             || match hir[expression].kind {
                 ExprKind::This | ExprKind::Regex { .. } | ExprKind::Fn(_) => true,
                 ExprKind::Ident(_) => {
-                    matches!(self.file.bound.binding(expression), Binding::Symbol(_))
+                    matches!(self.file.bound.static_binding(expression), Some(Binding::Symbol(_)))
                 }
                 ExprKind::Binary {
                     op: BinOp::Comma,

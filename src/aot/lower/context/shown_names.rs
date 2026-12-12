@@ -1,6 +1,7 @@
 use bun_sort::SortByNumber;
 use std::iter::successors;
 use std::mem::take;
+use std::sync::OnceLock;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
@@ -27,7 +28,10 @@ pub(super) struct ShownNames {
     symbols_of_copied_factories: Option<FxHashMap<u32, SymbolId>>,
     pub(super) written_function_names: Vec<u8>,
     pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
+    hidden_constants: OnceLock<[bool; NAMES_OF_CONSTANTS.len()]>,
 }
+
+const NAMES_OF_CONSTANTS: [Atom; 3] = [known::undefined, known::NaN, known::Infinity];
 
 impl ShownNames {
     pub(super) fn new(
@@ -282,6 +286,21 @@ impl FileLowering<'_, '_, '_, '_> {
         let found = symbols.get(&written).copied().unwrap_or(symbol);
         self.shown_names.symbols_of_copied_factories = written_symbols;
         found
+    }
+
+    /// Whether a variable of the file may hide `undefined`, `NaN` or `Infinity`.
+    pub(in crate::lower) fn may_hide_constant(&self, name: Atom) -> bool {
+        let place_of = |name| NAMES_OF_CONSTANTS.iter().position(|&constant| constant == name);
+        let hidden = self.shown_names.hidden_constants.get_or_init(|| {
+            let mut hidden = [false; NAMES_OF_CONSTANTS.len()];
+            for symbol in self.bound.symbols.iter() {
+                if let Some(place) = place_of(symbol.name) {
+                    hidden[place] = true;
+                }
+            }
+            hidden
+        });
+        place_of(name).is_some_and(|place| hidden[place])
     }
 
     pub(crate) fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {

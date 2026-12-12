@@ -14,8 +14,9 @@ use bun_core::{Global, Output};
 use bun_ptr::CellExt as _;
 use bun_test_schedule::{Free, Next, Phase, Schedule};
 
+use super::channel::Failure;
 use super::frame::{self, Frame};
-use super::worker::{SpawnContext, Worker};
+use super::worker::{EXIT_CODE_OF_FAILED_CHANNEL, SpawnContext, Worker};
 use crate::api::bun::process::Status as SpawnStatus;
 use crate::cli::run_compiled::log_first_time_in_test_run;
 use crate::cli::test::timings::Timings;
@@ -586,6 +587,8 @@ impl<'a> Coordinator<'a> {
         self.flush_captured(slot, phase.file());
         let panicked = is_panic_status(status);
         let is_after_panic = self.stop_reason == Some(StopReason::WorkerPanicked);
+        // Why the coordinator killed the worker. The status of a worker that was killed for it says nothing the user can act on.
+        let failure = self.workers[slot].ipc.failure.get().filter(|_| !panicked);
         match phase {
             // Never retried: a second attempt that passes would hide the crash.
             Phase::Running { file, since_ms } => {
@@ -600,9 +603,7 @@ impl<'a> Coordinator<'a> {
                     if let Some(timings) = &mut self.timings {
                         timings.keep(self.schedule.path(file));
                     }
-                    // The status of a worker that was killed for it says nothing the user can act on.
-                    if self.workers[slot].ipc.corrupt_frame.get() && !panicked {
-                        let cause = "corrupt IPC frame, something wrote to fd 3";
+                    if let Some(cause) = failure {
                         self.print_unfinished(file, format_args!("worker killed: {cause}"));
                     } else {
                         let status = describe_status(status);
@@ -627,19 +628,52 @@ impl<'a> Coordinator<'a> {
             Phase::WaitingForRoom | Phase::Idle => {
                 if panicked && !is_after_panic {
                     self.abort_on_worker_panic(phase, status);
+                } else if let Some(cause @ Failure::Write(_)) = failure
+                    && !is_after_panic
+                {
+                    // The write was the command to shut down, which a worker answers with the lines to repeat and its coverage.
+                    self.break_dots();
+                    bun_core::pretty_error!(
+                        "<r><red>error<r>: test worker {} killed outside a test file: {}\n",
+                        slot + 1,
+                        cause,
+                    );
+                    bun_core::note!(
+                        "what this worker had not reported yet, such as coverage, is missing from the results."
+                    );
+                    Output::flush();
+                    // Every file may have passed already, so the loss is an error of its own.
+                    (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + 1);
                 }
             }
         }
 
         let startup_failures = self.workers[slot].startup_failures;
-        let can_respawn = startup_failures < MAX_STARTUP_FAILURES && self.has_work_to_hand_out();
+        // No code of a test runs before `Ready`, so there the exit code is proof. The next process of the slot could not write either.
+        let cannot_start = phase == Phase::Starting
+            && matches!(status, SpawnStatus::Exited(exit) if exit.code == EXIT_CODE_OF_FAILED_CHANNEL);
+        // Nor could the coordinator write to the next process of a slot. Each one would take a file and be killed for it.
+        let cannot_command = matches!(failure, Some(Failure::Write(_)));
+        let can_respawn = !cannot_start
+            && !cannot_command
+            && startup_failures < MAX_STARTUP_FAILURES
+            && self.has_work_to_hand_out();
 
         if phase == Phase::Starting && self.stop_reason.is_none() {
             // A false `can_respawn` is benign when no work remains; only the
             // cap warrants the red error.
             self.break_dots();
             let desc = describe_status(status);
-            if can_respawn {
+            if cannot_start {
+                bun_core::pretty_error!(
+                    "<r><red>error<r>: test worker {} could not write to its IPC channel during startup ({})\n",
+                    slot + 1,
+                    desc,
+                );
+                bun_core::note!(
+                    "--parallel talks to each worker over a socket pair. If a sandbox denies writes to it, run the tests without --parallel."
+                );
+            } else if can_respawn {
                 bun_core::pretty_error!(
                     "<r><yellow>warn<r>: test worker {} exited during startup ({}), retrying\n",
                     slot + 1,

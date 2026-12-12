@@ -20,6 +20,9 @@ use bun_uws_sys::thunk::ExtSlot;
 use super::channel::Channel;
 use super::frame::{self, Frame};
 
+/// `EX_IOERR`. How a worker that could not write to its channel says so: it has no other way left.
+pub(crate) const EXIT_CODE_OF_FAILED_CHANNEL: u8 = 74;
+
 pub(crate) struct Worker {
     pub(crate) event_loop: bun_jsc::EventLoopHandle,
     pub(crate) idx: u32,

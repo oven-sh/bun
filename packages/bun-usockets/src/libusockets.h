@@ -649,6 +649,8 @@ int us_socket_raw_write(us_socket_r s, const char *data, int length);
  * write instead of retrying forever. A TLS socket reports the failed send of
  * its ciphertext, or EPROTO for a failed SSL_write, once its handshake was reported. */
 int us_socket_write_check_error(us_socket_r s, const char *data, int length, int *fatal_write_error);
+/* us_socket_write_check_error without the bounded retry: any errno outside the would-block class, but for EPROTOTYPE, is fatal at once. */
+int us_socket_write_check_error_no_retry(us_socket_r s, const char *data, int length, int *fatal_write_error);
 
 /* on_timeout fires once, at the first sweep after `seconds` have passed. Takes any number of seconds, and 0 disarms. */
 void us_socket_timeout(us_socket_r s, unsigned int seconds) nonnull_fn_decl;

@@ -21,7 +21,7 @@ use super::aggregate;
 use super::channel::Channel;
 use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
-use super::worker::{SpawnContext, Worker};
+use super::worker::{EXIT_CODE_OF_FAILED_CHANNEL, SpawnContext, Worker};
 use crate::Command;
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
@@ -168,6 +168,8 @@ pub(crate) fn run_as_coordinator(
     let abort_guard = abort_handler::install();
 
     vm.event_loop().ensure_waker();
+    #[cfg(socket_fault_injection)]
+    fail_sends_of_coordinator_for_test(vm);
     crate::cli::run_compiled::log_step_of_test_run(format_args!("the coordinator is set up"));
     vm.run_with_api_lock(|| coord.drive(&abort_guard));
     reporter.timings.set(coord.timings.take());
@@ -478,7 +480,10 @@ impl Commands {
         self.run.clear();
         // The channel holds no reference on the loop, and a loop that nothing holds polls without sleeping.
         let _waits_for_command = bun_io::JsKeepAlive::active();
-        tick_until(vm, || self.read(channel));
+        tick_until(vm, || {
+            channel.retry_writes();
+            self.read(channel)
+        });
         (!self.run.is_empty()).then_some(frame::Reader { p: &self.run })
     }
 }
@@ -536,6 +541,32 @@ impl RunningFile {
             wf.str(&first_loads);
         });
     }
+}
+
+/// Test hook: BUN_TEST_COORDINATOR_SEND_FAULT=`errno[:sends that pass first]`. No test can fail the sends of the coordinator alone.
+#[cfg(socket_fault_injection)]
+fn fail_sends_of_coordinator_for_test(vm: &VirtualMachine) {
+    use bun_uws_sys::fault_inject as fault;
+
+    use bun_core::fmt::parse_int;
+
+    let Some(value) = vm.env_loader().get(b"BUN_TEST_COORDINATOR_SEND_FAULT") else {
+        return;
+    };
+    let (errno, after) = bun_core::strings::split_once_char(value, b':').unwrap_or((value, b"0"));
+    let (Ok(errno_value), Ok(after_n_calls)) = (parse_int(errno, 10), parse_int(after, 10)) else {
+        return;
+    };
+    let rule = fault::UsFaultRule {
+        action: fault::ACTION_ERRNO,
+        errno_value,
+        clamp_bytes: 0,
+        after_n_calls,
+        repeat: -1,
+        target_fd: -1,
+    };
+    // SAFETY: `rule` is read before the call returns.
+    unsafe { fault::us_fault_set(fault::SEND, &rule) };
 }
 
 /// Returns how many files it ran.
@@ -756,10 +787,23 @@ pub(crate) fn run_as_worker(
     worker_flush_aggregates(reporter, vm, &ctx.test_options.coverage, link);
     // Drain backpressure-buffered frames so the coordinator sees repeat_bufs / coverage_file.
     let channel = &link.channel;
-    vm.run_with_api_lock(|| tick_until(vm, || !channel.has_pending_writes() || channel.done.get()));
+    vm.run_with_api_lock(|| {
+        tick_until(vm, || {
+            channel.retry_writes();
+            !channel.has_pending_writes() || channel.done.get()
+        })
+    });
+    let exit_code = match channel.write_error() {
+        Some(error) => {
+            Output::err(error, "test worker could not write to its IPC channel", ());
+            Output::flush();
+            EXIT_CODE_OF_FAILED_CHANNEL
+        }
+        None => 0,
+    };
     // Mirror TestCommand::exec's exit path so BUN_DESTRUCT_VM_ON_EXIT teardown
     // (lastChanceToFinalize) runs; bypassing it leaks JSC-owned native state.
-    vm.exit_handler.exit_code.set(0);
+    vm.exit_handler.exit_code.set(exit_code);
     vm.exit_handler
         .skip_exit_listeners
         .set(test_command::skip_exit_listeners(reporter));

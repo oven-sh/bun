@@ -273,8 +273,7 @@ build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: 'export 
       "data.json": `{ "n": 0 }`,
     },
     plugins: [
-      // The compiler loads a path once, so it tells only one of the two sets of attributes.
-      `build.onLoad({ filter: /data\\.json$/ }, (args: any) => { tell("onLoad", { ...args, with: {} }); return { contents: '{ "n": 1 }' }; });`,
+      `build.onLoad({ filter: /data\\.json$/ }, (args: any) => { tell("onLoad", args); return { contents: '{ "n": 1 }' }; });`,
     ],
   },
 });

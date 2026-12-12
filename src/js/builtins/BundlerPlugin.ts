@@ -744,20 +744,32 @@ export function runOnLoadPlugins(
     // Imports with and without such a type share this load, and any of them can come first.
     const { type, ...withoutType } = attributes;
     const hidesType = type && $bindgen("bundler_plugin.bind.ts", "isRedundantType")(this, internalID, type);
+    // Not enumerable: a callback that copies or logs its argument does not depend on the attributes.
+    const withProperty = {
+      __proto__: null,
+      configurable: true,
+      get: () => {
+        $bindgen("bundler_plugin.bind.ts", "noteAttributesAreRead")(this, internalID);
+        return { ...(hidesType ? withoutType : attributes) };
+      },
+      set(value) {
+        Object.defineProperty(this, "with", { value, writable: true, enumerable: true });
+      },
+    };
 
     for (let [filter, callback] of results) {
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(path)) {
-        var result = this.currentRequest.run(internalID, callback, {
+        const args = {
           path,
           namespace,
           loader: defaultLoader,
           defer: generateDefer,
           side: isServerSide ? "server" : "client",
           suffix,
-          with: { ...(hidesType ? withoutType : attributes) },
           pluginData: this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
-        });
+        };
+        var result = this.currentRequest.run(internalID, callback, Object.defineProperty(args, "with", withProperty));
 
         while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {
           result = $peekPromiseSettledValue(result);

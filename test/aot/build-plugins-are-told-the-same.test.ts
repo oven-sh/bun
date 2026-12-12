@@ -43,7 +43,7 @@ console.log(a, b.b, d.d, e.e, f.f, typeof g, typeof h);`,
           "main.ts ts",
         ].map(
           file =>
-            `onLoad path="<folder>/${file.split(" ")[0]}" namespace="file" loader="${file.split(" ")[1]}" defer=function side="server" suffix="" with={} pluginData=undefined`,
+            `onLoad path="<folder>/${file.split(" ")[0]}" namespace="file" loader="${file.split(" ")[1]}" defer=function side="server" suffix="" pluginData=undefined`,
         ),
         ...[
           "./a import-statement",

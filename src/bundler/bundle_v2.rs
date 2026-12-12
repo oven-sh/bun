@@ -215,34 +215,33 @@ fn is_path_loader(loader: bun_ast::Loader, path_loader: bun_ast::Loader) -> bool
         || (loader.is_javascript_like() && path_loader.is_javascript_like())
 }
 
-/// The variant of a record's module (see `ModuleMap`).
-fn import_record_variant(
+/// Whether an import with this `type` attribute and one without it are the same module.
+pub(crate) fn is_redundant_type(value: &[u8], path_loader: Option<bun_ast::Loader>) -> bool {
+    let own = path_loader.unwrap_or(bun_ast::Loader::File);
+    bun_ast::Loader::from_type_attribute(value)
+        .is_some_and(|it| is_path_loader(own.overridden_by(Some(it)), own))
+}
+
+/// The key loader of a record's module (see `ModuleMap`).
+fn import_record_key_loader(
     import_record: &mut bun_ast::ImportRecord,
     path_loader: bun_ast::Loader,
     target: Target,
     for_dev_server: bool,
-    has_on_load_plugin: impl FnOnce() -> bool,
-) -> Vec<u8> {
+) -> Option<bun_ast::Loader> {
     use bun_ast::Loader;
     let loader = import_record.loader.unwrap_or(path_loader);
     // The dev server's incremental graph is keyed by path alone.
     let bare_path_only = for_dev_server
         // The linker finds a server-side HTML import's manifest and browser entry point by bare path.
         || (loader == Loader::Html && target.is_server_side());
-    if bare_path_only {
-        return Vec::new();
+    if bare_path_only || is_path_loader(loader, path_loader) {
+        return None;
     }
-    if !is_path_loader(loader, path_loader) {
-        import_record
-            .flags
-            .insert(bun_ast::ImportRecordFlags::KEYED_BY_LOADER);
-    }
-    if import_record.attributes.unsupported().next().is_some() && has_on_load_plugin() {
-        import_record
-            .flags
-            .insert(bun_ast::ImportRecordFlags::KEYED_BY_ATTRIBUTES);
-    }
-    crate::PathToSourceIndexMap::variant_of(import_record)
+    import_record
+        .flags
+        .insert(bun_ast::ImportRecordFlags::KEYED_BY_LOADER);
+    Some(loader)
 }
 
 pub struct BakeOptions<'a> {
@@ -311,7 +310,7 @@ impl<'a> BundleV2<'a> {
         target: options::Target,
         loader: options::Loader,
         path: &bun_paths::fs::Path,
-        variant: &[u8],
+        key_loader: Option<options::Loader>,
         source_index: IndexInt,
     ) {
         // Only a plain `.css` file prints the same in every graph; the dev server's IncrementalGraph tracks a stylesheet per importing graph, and a plugin namespace can turn the same path text into anything.
@@ -337,7 +336,7 @@ impl<'a> BundleV2<'a> {
             let row = self
                 .graph
                 .path_to_source_index_map(other)
-                .get_or_put_keyed(path, variant)
+                .get_or_put_keyed(path, key_loader)
                 .expect("oom");
             if !row.found_existing {
                 *row.value_ptr = source_index;
@@ -1300,6 +1299,7 @@ pub mod bv2_impl {
                 /// As `Resolve::messages`.
                 pub messages: Vec<bun_ast::Msg>,
                 pub owner: LoadOwner<'a>,
+                pub reads_attributes: bool,
                 /// Defer may only be called once.
                 pub called_defer: bool,
                 /// The `Graph::defer_epoch` that a `.defer()` falls in: it cannot end while this load is pending.
@@ -1320,18 +1320,15 @@ pub mod bv2_impl {
                     value: LoadValue::Pending,
                     messages: Vec::new(),
                     owner,
+                    reads_attributes: false,
                     called_defer: false,
                     defer_epoch: bv2.graph.defer_epoch,
                     task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                     defer_task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                 }
                 }
-                /// Whether an import with this `type` attribute and one without it are the same module.
                 pub fn is_redundant_type(&self, value: &[u8]) -> bool {
-                    let own = self.path_loader.unwrap_or(Loader::File);
-                    Loader::from_type_attribute(value).is_some_and(|it| {
-                        crate::bundle_v2::is_path_loader(own.overridden_by(Some(it)), own)
-                    })
+                    crate::bundle_v2::is_redundant_type(value, self.path_loader)
                 }
                 /// Hops to the JS thread to call the `onLoad` plugin chain —
                 /// unless the pass is already cancelled: see `Resolve::dispatch`.
@@ -2331,6 +2328,7 @@ pub mod bv2_impl {
             self.graph
                 .entry_points
                 .retain(|entry_point| entry_point.is_valid());
+            self.report_conflicting_attributes();
         }
 
         /// Callers require an entry point, so none after parsing means one was dropped without an error.
@@ -2511,10 +2509,10 @@ pub mod bv2_impl {
                         continue;
                     }
                     // A second entry file of a package replaces the module of the default loader only.
-                    if import_record.flags.intersects(
-                        bun_ast::ImportRecordFlags::KEYED_BY_LOADER
-                            | bun_ast::ImportRecordFlags::KEYED_BY_ATTRIBUTES,
-                    ) {
+                    if import_record
+                        .flags
+                        .contains(bun_ast::ImportRecordFlags::KEYED_BY_LOADER)
+                    {
                         continue;
                     }
                     let secondary_path: &[u8] = &secondary_paths[source_index as usize];
@@ -2532,30 +2530,28 @@ pub mod bv2_impl {
             }
         }
 
-        /// Like esbuild: when one pretty path is in the build under two variants, the modules with a variant become `d.json with { type: 'text' }`.
+        /// Like esbuild: when one pretty path is in the build under two key loaders, the modules with a key loader become `d.json with { type: 'text' }`.
         pub(crate) fn disambiguate_pretty_paths(&mut self) {
-            if !self.graph.has_any_variants {
+            if !self.graph.has_any_key_loaders {
                 return;
             }
             let heap = self.graph.heap;
             let columns = self.graph.input_files.split_mut();
-            let (sources, variants) = (columns.source, &*columns.variant);
+            let (sources, key_loaders) = (columns.source, &*columns.key_loader);
 
-            // Pretty path of a module with a variant → (the first such variant, another variant has this path too).
-            let mut names: bun_collections::StringHashMap<(&[u8], bool)> = Default::default();
-            for (source, variant) in sources.iter().zip(variants) {
-                if variant.is_empty() {
-                    continue;
-                }
+            // Pretty path of a module with a key loader → (the first such loader, another key loader has this path too).
+            let mut names: bun_collections::StringHashMap<(Loader, bool)> = Default::default();
+            for (source, key_loader) in sources.iter().zip(key_loaders) {
+                let Some(loader) = *key_loader else { continue };
                 let name = names.get_or_put(source.path.pretty).expect("oom");
                 if !name.found_existing {
-                    *name.value_ptr = (variant, false);
-                } else if name.value_ptr.0 != *variant {
+                    *name.value_ptr = (loader, false);
+                } else if name.value_ptr.0 != loader {
                     name.value_ptr.1 = true;
                 }
             }
-            for (source, variant) in sources.iter().zip(variants) {
-                if variant.is_empty() {
+            for (source, key_loader) in sources.iter().zip(key_loaders) {
+                if key_loader.is_none() {
                     if let Some(name) = names.get_mut(source.path.pretty) {
                         name.1 = true;
                     }
@@ -2563,10 +2559,8 @@ pub mod bv2_impl {
             }
 
             let targets = self.graph.ast.items_target();
-            for (i, (source, variant)) in sources.iter_mut().zip(variants).enumerate() {
-                if variant.is_empty() {
-                    continue;
-                }
+            for (i, (source, key_loader)) in sources.iter_mut().zip(key_loaders).enumerate() {
+                let Some(loader) = *key_loader else { continue };
                 if !names.get(source.path.pretty).is_some_and(|name| name.1) {
                     continue;
                 }
@@ -2584,9 +2578,9 @@ pub mod bv2_impl {
                 let suffix = source.path.ignored_suffix();
                 let mut pretty: Vec<u8> = source.path.pretty.to_vec();
                 pretty.truncate(pretty.len() - suffix.len());
-                pretty.extend_from_slice(b" with { ");
-                pretty.extend_from_slice(variant);
-                pretty.extend_from_slice(b" }");
+                pretty.extend_from_slice(b" with { type: '");
+                pretty.extend_from_slice(loader.type_attribute().as_bytes());
+                pretty.extend_from_slice(b"' }");
                 pretty.extend_from_slice(suffix);
                 source.path.pretty = heap.alloc_slice_copy(&pretty);
             }
@@ -4402,6 +4396,10 @@ pub mod bv2_impl {
                 unreachable!("`on_load_async` answers a waiter");
             };
             let (source_index, path) = (parse_task.source_index, parse_task.path);
+            if load.reads_attributes {
+                this.graph.input_files.items_flags_mut()[source_index.get() as usize]
+                    .insert(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES);
+            }
             this.graph.plugin_requests -= 1;
             this.answer_taken();
             if load.called_defer && load.defer_epoch == this.graph.defer_epoch {
@@ -5543,12 +5541,10 @@ pub mod bv2_impl {
             plugin_answer: &PluginAnswer<'_, '_>,
             path: &Fs::Path<'_>,
         ) -> bool {
-            !matches!(plugin_answer, PluginAnswer::NotAsked) && self.has_on_load_plugin(path)
-        }
-
-        fn has_on_load_plugin(&self, path: &Fs::Path<'_>) -> bool {
-            self.plugins_ref()
-                .is_some_and(|plugins| plugins.has_any_matches(path, PluginHook::OnLoad))
+            !matches!(plugin_answer, PluginAnswer::NotAsked)
+                && self
+                    .plugins_ref()
+                    .is_some_and(|plugins| plugins.has_any_matches(path, PluginHook::OnLoad))
         }
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
@@ -6083,24 +6079,23 @@ pub mod bv2_impl {
                             .unwrap_or(Loader::File);
                         let import_record_loader = path_loader.overridden_by(import_record.loader);
                         import_record.loader = Some(import_record_loader);
-                        let variant = super::import_record_variant(
+                        let key_loader = super::import_record_key_loader(
                             import_record,
                             path_loader,
                             target,
                             for_dev_server,
-                            || self.has_on_load_plugin(&path_primary),
                         );
 
                         if let Some(id) = self
                             .path_to_source_index_map(target)
-                            .get_keyed(&path_primary, &variant)
+                            .get_keyed(&path_primary, key_loader)
                         {
                             import_record.source_index = Index::init(id);
                             continue;
                         }
 
                         let key_path = path_primary;
-                        let entry = match resolve_queue.entry_ref_keyed(&key_path, &variant) {
+                        let entry = match resolve_queue.entry_ref_keyed(&key_path, key_loader) {
                             EntryRef::Occupied(task) => {
                                 import_record.path = task.path;
                                 continue;
@@ -6523,17 +6518,16 @@ pub mod bv2_impl {
                     html_import = HtmlImport::Manifest;
                 }
 
-                let variant = super::import_record_variant(
+                let key_loader = super::import_record_key_loader(
                     import_record,
                     path_loader,
                     target,
                     for_dev_server,
-                    || self.has_on_load_plugin(path),
                 );
 
                 if let Some(id) = self
                     .path_to_source_index_map(target)
-                    .get_keyed(path, &variant)
+                    .get_keyed(path, key_loader)
                 {
                     if self.dev_server.is_some() && loader != Loader::Html {
                         import_record.path =
@@ -6553,7 +6547,7 @@ pub mod bv2_impl {
                     }
                 }
 
-                let entry = match resolve_queue.entry_ref_keyed(path, &variant) {
+                let entry = match resolve_queue.entry_ref_keyed(path, key_loader) {
                     EntryRef::Occupied(task) => {
                         import_record.path = task.path;
                         continue;
@@ -6629,7 +6623,7 @@ pub mod bv2_impl {
             // borrow to the `build_graphs` field so later `self.graph.*` writes don't overlap.
             let self_ptr = Some(bun_ptr::ParentRef::from_ref_mut(self));
             let dev_server_is_none = self.dev_server.is_none();
-            for (key_namespace, key_text, variant, mut new_task) in resolve_queue.drain() {
+            for (key_namespace, key_text, key_loader, mut new_task) in resolve_queue.drain() {
                 let loader = new_task.loader.unwrap_or_else(|| {
                     new_task
                         .path
@@ -6646,7 +6640,7 @@ pub mod bv2_impl {
                     &mut self.graph.build_graphs[target]
                 };
                 let existing = map
-                    .get_or_put_key(key_namespace, &key_text, variant)
+                    .get_or_put_key(key_namespace, &key_text, key_loader)
                     .expect("oom");
 
                 if !existing.found_existing {
@@ -6660,14 +6654,14 @@ pub mod bv2_impl {
                         } else {
                             bun_alloc::AstAlloc::vec()
                         },
-                        variant: self.graph.heap.alloc_slice_copy(variant),
+                        key_loader,
                         ..Default::default()
                     };
 
                     self.graph.has_any_secondary_paths = self.graph.has_any_secondary_paths
                         || !new_input_file.secondary_path.is_empty();
-                    self.graph.has_any_variants =
-                        self.graph.has_any_variants || !variant.is_empty();
+                    self.graph.has_any_key_loaders =
+                        self.graph.has_any_key_loaders || key_loader.is_some();
 
                     new_input_file.source.index =
                         bun_ast::Index(self.graph.input_files.len() as u32);
@@ -6730,7 +6724,7 @@ pub mod bv2_impl {
     #[derive(Clone, Copy)]
     pub struct PatchImportRecordsCtx<'a> {
         pub(crate) source_path: Fs::Path<'a>,
-        pub(crate) source_variant: &'a [u8],
+        pub(crate) source_key_loader: Option<Loader>,
         pub(crate) loader: Loader,
         pub(crate) target: options::Target,
         pub(crate) redirect_import_record_index: u32,
@@ -6761,9 +6755,13 @@ pub mod bv2_impl {
             // so borrowck sees it as disjoint from `self.graph.input_files` above.
             let path_to_source_index_map = &mut self.graph.build_graphs[ctx.target];
             let mut patch = |i: usize, record: &mut ImportRecord| {
-                let variant = crate::PathToSourceIndexMap::variant_of(record);
+                let key_loader = record.loader.filter(|_| {
+                    record
+                        .flags
+                        .contains(bun_ast::ImportRecordFlags::KEYED_BY_LOADER)
+                });
                 if let Some(source_index) =
-                    path_to_source_index_map.get_keyed(&record.path, &variant)
+                    path_to_source_index_map.get_keyed(&record.path, key_loader)
                     && !record.flags.intersects(
                         bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS
                             | bun_ast::ImportRecordFlags::IS_EXTERNAL,
@@ -6776,10 +6774,19 @@ pub mod bv2_impl {
                     }
 
                     if let Some(compare) = get_redirect_id(ctx.redirect_import_record_index) {
-                        if compare == i as u32 {
+                        // `report_conflicting_attributes` has to find every import of such a file.
+                        let depends_on_attributes = |own: IndexInt| {
+                            self.graph.input_files.items_flags()[own as usize]
+                                .contains(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES)
+                        };
+                        if compare == i as u32
+                            && !path_to_source_index_map
+                                .get_keyed(&ctx.source_path, ctx.source_key_loader)
+                                .is_some_and(depends_on_attributes)
+                        {
                             let _ = path_to_source_index_map.put_keyed(
                                 &ctx.source_path,
-                                ctx.source_variant,
+                                ctx.source_key_loader,
                                 source_index,
                             ); // OOM-only Result
                         }
@@ -6888,7 +6895,7 @@ pub mod bv2_impl {
                     &mut import_records,
                     &PatchImportRecordsCtx {
                         source_path: source.path,
-                        source_variant: self.graph.input_files.items_variant()[idx],
+                        source_key_loader: self.graph.input_files.items_key_loader()[idx],
                         loader,
                         target,
                         redirect_import_record_index: match answered {
@@ -6910,12 +6917,12 @@ pub mod bv2_impl {
                     let row = made.get() as usize;
                     let made_loader = self.graph.input_files.items_loader()[row];
                     let made_path = self.graph.input_files.items_source()[row].path;
-                    let made_variant = self.graph.input_files.items_variant()[row];
+                    let made_key_loader = self.graph.input_files.items_key_loader()[row];
                     self.share_stylesheet_source_index_across_graphs(
                         target,
                         made_loader,
                         &made_path,
-                        made_variant,
+                        made_key_loader,
                         made.get(),
                     );
                 }
@@ -7318,7 +7325,7 @@ pub mod bv2_impl {
                         &PatchImportRecordsCtx {
                             source_path: this.graph.input_files.items_source()[result_source_index]
                                 .path,
-                            source_variant: this.graph.input_files.items_variant()
+                            source_key_loader: this.graph.input_files.items_key_loader()
                                 [result_source_index],
                             loader: result.loader,
                             target: result.ast.target,
@@ -7478,13 +7485,13 @@ pub mod bv2_impl {
                             (server_index, Index::INVALID.get())
                         };
 
-                        let source_variant =
-                            this.graph.input_files.items_variant()[result_source_index];
+                        let source_key_loader =
+                            this.graph.input_files.items_key_loader()[result_source_index];
                         let source_path =
                             this.graph.input_files.items_source()[result_source_index].path;
                         this.graph
                             .path_to_source_index_map(result_ast_target)
-                            .put_keyed(&source_path, source_variant, reference_source_index)
+                            .put_keyed(&source_path, source_key_loader, reference_source_index)
                             .expect("oom");
 
                         this.graph

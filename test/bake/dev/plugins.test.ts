@@ -362,7 +362,6 @@ devTest("onResolve + onLoad virtual file", {
         loader: "ts",
         side: "server",
         suffix: "",
-        with: {},
       },
       "file-on-disk",
     ]);

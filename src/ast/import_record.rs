@@ -139,9 +139,6 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
-        /// The bundler keyed this record's module by its attributes too, because an onLoad plugin reads them.
-        const KEYED_BY_ATTRIBUTES = 1 << 14;
-
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;

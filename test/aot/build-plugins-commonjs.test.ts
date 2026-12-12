@@ -356,7 +356,7 @@ build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => ({ contents:
       stdout: "one.cjs from the plugin\ntwo.cjs from the plugin\n",
       told: ["one", "two"].map(
         name =>
-          `onLoad path="<folder>/mods/${name}.cjs" namespace="file" loader="js" defer=function side="server" suffix="" with={} pluginData=undefined`,
+          `onLoad path="<folder>/mods/${name}.cjs" namespace="file" loader="js" defer=function side="server" suffix="" pluginData=undefined`,
       ),
     },
   },

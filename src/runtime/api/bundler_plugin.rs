@@ -148,6 +148,14 @@ pub(crate) fn is_redundant_type(plugin: JsLocal<'_>, id: u64, value: &[u8]) -> b
     .unwrap_or_default()
 }
 
+pub(crate) fn note_attributes_are_read(plugin: JsLocal<'_>, id: u64) {
+    with_request(plugin, id, |request| {
+        if let Request::Load(load) = request {
+            load.reads_attributes = true;
+        }
+    });
+}
+
 pub(crate) fn suffix(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
     with_request(plugin, id, |request| match request {
         Request::Resolve(_) => Vec::new(),

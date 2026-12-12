@@ -94,8 +94,8 @@ pub struct Graph<'a> {
     /// Helps skip a loop.
     pub(crate) has_any_secondary_paths: bool,
 
-    /// Do any input_files have a variant? Helps skip a loop.
-    pub(crate) has_any_variants: bool,
+    /// Do any input_files have a key_loader? Helps skip a loop.
+    pub(crate) has_any_key_loaders: bool,
 }
 
 /// By source index. The `Vec` ends at the last CSS file; an index past it reads as `None`.
@@ -133,8 +133,8 @@ pub struct InputFile<'a> {
     pub unique_key_for_additional_file: Box<[u8], AstAlloc>,
     pub content_hash_for_additional_file: u64,
     pub flags: InputFileFlags,
-    /// Part of this module's `PathToSourceIndexMap` key. See `ModuleMap`.
-    pub variant: &'a [u8],
+    /// The loader part of this module's `PathToSourceIndexMap` key. See `ModuleMap`.
+    pub key_loader: Option<options::Loader>,
     /// Set if this is the JavaScript stub of a CSS file. See `generate_js_stubs_for_css`.
     pub css_source_index: Option<Index>,
 }
@@ -150,7 +150,7 @@ impl Default for InputFile<'_> {
             unique_key_for_additional_file: AstAlloc::vec().into_boxed_slice(),
             content_hash_for_additional_file: 0,
             flags: InputFileFlags::default(),
-            variant: b"",
+            key_loader: None,
             css_source_index: None,
         }
     }
@@ -169,7 +169,7 @@ bun_collections::multi_array_columns! {
         unique_key_for_additional_file: Box<[u8], AstAlloc>,
         content_hash_for_additional_file: u64,
         flags: InputFileFlags,
-        variant: &'a [u8],
+        key_loader: Option<options::Loader>,
         css_source_index: Option<Index>,
     }
 }
@@ -177,6 +177,8 @@ bun_collections::multi_array_columns! {
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy, PartialEq, Eq)]
     pub struct InputFileFlags: u8 {
+        /// An `onLoad` callback read `args.with`, which is that of whichever import came first.
+        const DEPENDS_ON_ATTRIBUTES = 1 << 0;
         /// Set when a barrel-eligible file has `export * from` this file.
         const IS_EXPORT_STAR_TARGET = 1 << 1;
         /// `source.contents` is what an `onLoad` plugin returned, not what is in the file.
@@ -208,7 +210,7 @@ impl<'a> Graph<'a> {
             kit_referenced_server_data: false,
             kit_referenced_client_data: false,
             has_any_secondary_paths: false,
-            has_any_variants: false,
+            has_any_key_loaders: false,
         }
     }
 }

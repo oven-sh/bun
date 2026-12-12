@@ -1528,28 +1528,58 @@ describe("bundler", () => {
       });
     });
 
-    test("onLoad gets a file once for each set of attributes", async () => {
+    test.each([undefined, { contents: `export default {}` }])(
+      "an unknown attribute makes no second module when onLoad returns %j",
+      async loaded => {
+        const entry = `
+          import a from "./dep.js";
+          import b from "./dep.js" with { x: "1" };
+          import c from "./dep.js" with { type: "cheese" };
+          done(new Set([a, b, c]).size)`;
+        let loads = 0;
+        const { code } = await build({ "entry.js": entry, "dep.js": `export default {}` }, build =>
+          build.onLoad({ filter: /dep\.js$/ }, args => (loads++, JSON.stringify({ ...args }), loaded)),
+        );
+        expect([await new Promise(done => new Function("done", code!)(done)), loads]).toEqual([1, 1]);
+      },
+    );
+
+    test.each([
+      [`{}`, `{ x: "1" }`, undefined, false],
+      [`{ x: "1" }`, `{}`, "", false],
+      [`{ x: "1" }`, `{ x: "2" }`, "", false],
+      [`{ x: "1" }`, `{}`, `module.exports = require("./other.js")`, false],
+      [`{ x: "1", y: "2" }`, `{ y: "2", type: "js", x: "1" }`, "", true],
+    ])("onLoad reads the attributes %s and %s, and returns %j", async (first, second, contents, agree) => {
+      const entry = `import "./dep.js" with ${first}; import "./late.js"`;
+      const files = { "entry.js": entry, "late.js": `import "./dep.js" with ${second}`, "dep.js": "", "other.js": "" };
+      const { success, logs } = await build(files, build => {
+        build.onLoad({ filter: /late\.js$/ }, async ({ defer }) => void (await defer()));
+        build.onLoad({ filter: /dep\.js$/ }, args => (args.with && contents !== undefined ? { contents } : undefined));
+      });
+      const error =
+        /^late.js:1:8 error An onLoad plugin reads the import attributes of ".*dep.js", but they differ between its imports/;
+      expect({ success, logs }).toEqual({ success: agree, logs: agree ? [] : [expect.stringMatching(error)] });
+    });
+
+    test("onLoad gets a file once for each loader and suffix", async () => {
       const entry = `
         import a from "./dep.js";
         import b from "./dep.js" with { type: "js" };
-        import c from "./dep.js" with { x: "1", y: "\\n*/" };
-        import d from "./dep.js" with { y: "\\n*/", x: "1" };
-        import e from "./dep.js" with { type: "cheese" };
-        import f from "./dep.css" with { type: "css" };
-        import g from "./dep.css" with { type: "text" };
-        done([a, a === b, c, c === d, e, f, g])`;
-      const { code } = await build(
-        { "entry.js": entry, "dep.js": "", "dep.css": "" },
-        build =>
-          build.onLoad({ filter: /dep\.\w+$/ }, args => ({ contents: JSON.stringify(args.with), loader: "json" })),
-        { minify: false },
-      );
+        import c from "./dep.js" with { x: "1" };
+        import d from "./dep.css" with { type: "css" };
+        import e from "./dep.css" with { type: "text" };
+        done([a, a === b, c, d, e])`;
+      const { code } = await build({ "entry.js": entry, "dep.js": "", "dep.css": "" }, (build, root) => {
+        build.onResolve({ filter: /dep\.js$/ }, args =>
+          args.with.x ? { path: join(root, "dep.js"), suffix: "?x" } : undefined,
+        );
+        build.onLoad({ filter: /dep\.\w+$/ }, args => ({ contents: JSON.stringify(args.with), loader: "json" }));
+      });
       expect(await new Promise(done => new Function("done", code!)(done))).toEqual([
         {},
         true,
-        { x: "1", y: "\n*/" },
-        true,
-        { type: "cheese" },
+        { x: "1" },
         {},
         { type: "text" },
       ]);
@@ -1606,10 +1636,10 @@ describe("bundler", () => {
     });
 
     test("pluginData outlasts a second load of the file", async () => {
-      const files = { "entry.js": `import "./dep.js"; import "./dep.js" with { a: "b" }`, "dep.js": `` };
+      const files = { "entry.js": `import "./dep.js"; import "./dep.js" with { type: "text" }`, "dep.js": `` };
       const { code } = await build(files, build => {
         build.onLoad({ filter: /dep\.js$/ }, args =>
-          args.with.a ? { contents: "" } : { contents: `import "x"`, pluginData: "data" },
+          args.with.type ? { contents: "" } : { contents: `import "x"`, pluginData: "data" },
         );
         build.onResolve({ filter: /^x$/ }, args => ({ path: args.pluginData, external: true }));
       });

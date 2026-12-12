@@ -73,6 +73,64 @@ fn report_unsupported_attributes(log: &Log, source: &Source, record: &ImportReco
 }
 
 impl BundleV2<'_> {
+    /// The imports of a file share one `onLoad` call, so they have to agree on what it read.
+    #[optimize(size)]
+    pub(crate) fn report_conflicting_attributes(&self) {
+        use bun_ast::ImportAttributes;
+        use bun_resolver::fs::PathResolverExt as _;
+        let depends = |it: &InputFileFlags| it.contains(InputFileFlags::DEPENDS_ON_ATTRIBUTES);
+        let flags = self.graph.input_files.items_flags();
+        if !flags.iter().any(depends) {
+            return;
+        }
+        let sources = self.graph.input_files.items_source();
+        let mut first = vec![None; flags.len()];
+        for entry_point in &self.graph.entry_points {
+            first[entry_point.get() as usize] =
+                Some((None, bun_ast::Range::NONE, ImportAttributes::default()));
+        }
+        for (source, records) in sources.iter().zip(self.graph.ast.items_import_records()) {
+            for record in records.iter() {
+                let file = record.source_index.get() as usize;
+                if !flags.get(file).is_some_and(depends) {
+                    continue;
+                }
+                let path = &sources[file].path;
+                let is_subset = |a: ImportAttributes, b: ImportAttributes| {
+                    a.entries.iter().all(|it| {
+                        let own = path.loader(&self.transpiler.options.loaders);
+                        b.has(it.key, it.value)
+                            || (it.key == b"type"
+                                && crate::bundle_v2::is_redundant_type(it.value, own))
+                    })
+                };
+                let (other, range, attributes) =
+                    *first[file].get_or_insert((Some(source), record.range, record.attributes));
+                if is_subset(attributes, record.attributes)
+                    && is_subset(record.attributes, attributes)
+                {
+                    continue;
+                }
+                let place =
+                    other.map_or("It is also an entry point", |_| "It is also imported here");
+                let advice =
+                    "To load it twice, return a \"suffix\" or a \"namespace\" from onResolve";
+                self.transpiler.log().add_range_error_fmt_with_notes(
+                    Some(source),
+                    record.range,
+                    Box::new([
+                        bun_ast::range_data(other, range, place),
+                        bun_ast::range_data(None, bun_ast::Range::NONE, advice),
+                    ]),
+                    format_args!(
+                        "An onLoad plugin reads the import attributes of {}, but they differ between its imports",
+                        bun_core::fmt::quote(path.pretty)
+                    ),
+                );
+            }
+        }
+    }
+
     pub(crate) fn validate_imports(&self, reachable: &[Index]) -> Result<(), crate::Error> {
         let log = self.transpiler.log();
         let format = self.transpiler.options.output_format;

@@ -12,9 +12,22 @@ async function runWith(env: Record<string, string>, ...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+// Validate rejects a test of an object's header that does not also ask whether its fields move without a stop.
+const validatedAndShared = ["--aot-check=Validate", "--aot-testing=ShareEverything"];
+
+test("streams and await with typed fields that hold other types", async () => {
+  using dir = tempDir("threads-compiled-declared-types-library", {});
+  const executable = join(String(dir), isWindows ? "program.exe" : "program");
+  const source = join(import.meta.dir, "compiled-declared-types-library-fixture.ts");
+  expect(await run(bunExe(), "compile", ...validatedAndShared, source, "--outfile", executable)).toMatchObject({
+    exitCode: 0,
+  });
+  expect(await run(executable)).toEqual({ stdout: "7 7,7,8 8,8\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 describe.each([
   ["as analyzed", []],
-  ["with everything shared", ["--aot-testing=ShareEverything"]],
+  ["with everything shared", validatedAndShared],
 ])("%s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;
@@ -30,7 +43,7 @@ describe.each([
   async function countStops(name: string) {
     const { stdout, stderr, exitCode } = await runWith({ BUN_JSC_logGC: "1" }, executable, name);
     expect({ stdout, exitCode }).toEqual({ stdout: name + "\n", exitCode: 0 });
-    return stderr.split("one stopped the others").length - 1;
+    return stderr.split("the other class").at(-1)!.split("one stopped the others").length - 1;
   }
 
   // Otherwise the races below would pass for want of typed slots.
@@ -39,7 +52,16 @@ describe.each([
   });
 
   test("values of other types stop the other threads only at first", async () => {
-    expect(await countStops("breaksManyTypes")).toBeLessThan(200);
+    const numberOfLayouts = 4;
+    expect(await countStops("breaksManyTypes")).toBeLessThan(200 * numberOfLayouts);
+  });
+
+  test("also in the layouts that the compiler derives", async () => {
+    expect(await countStops("breaksTypesOfFactories")).toBeWithin(64, 400);
+  });
+
+  test("that is counted for each class, so the others keep their code", async () => {
+    expect(await countStops("breaksOneClassFirst")).toBe(5);
   });
 
   test.each([
@@ -68,6 +90,8 @@ describe.each([
     "stringifies",
     "loadsAtomically",
     "stores",
+    "storesInHeir",
+    "storesInOnlyLayout",
     "storesOptionalField",
     "storesSeveral",
     "storesInLoop",

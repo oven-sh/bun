@@ -1491,6 +1491,24 @@ describe("bundler", () => {
     minifySyntax: true,
     dce: true,
   });
+  for (const minifySyntax of [false, true]) {
+    itBundled(`dce/FileWithImportsAndOnlyDeadExportsIsCommonJS${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./case"
+          import b from "./catch"
+          switch (PLATFORM) { case "win32": require("./missing") }
+          console.log(JSON.stringify([a, b]))
+        `,
+        "/case.js": `import "./empty"; switch (PLATFORM) { case "win32": module.exports = 1 }`,
+        "/catch.js": `import "./empty"; try {} catch { factory(exports) }`,
+        "/empty.js": ``,
+      },
+      define: { PLATFORM: '"linux"' },
+      minifySyntax,
+      run: { stdout: "[{},{}]" },
+    });
+  }
   itBundled("dce/FileWithImportsAndDeadModuleUseIsESM", {
     files: {
       "/entry.js": /* js */ `

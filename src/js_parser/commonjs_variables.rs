@@ -2,6 +2,7 @@
 
 use bun_ast::symbol::Kind;
 use bun_ast::{Expr, ExprData, OpCode, Range, Ref};
+use bun_core::strings;
 
 use crate::p::P;
 
@@ -15,6 +16,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         self.exports_ref = self.declare_common_js_symbol(kind, b"exports")?;
         self.module_ref = self.declare_common_js_symbol(kind, b"module")?;
+        self.may_be_commonjs_with_imports = self.options.bundle
+            && self.has_es_module_syntax
+            && kind == Kind::Hoisted
+            && (strings::contains(self.source.contents(), b"exports")
+                || strings::contains(self.source.contents(), b"module"));
 
         // After "var exports = {}" or "var module = {}", "exports" is not "module.exports"
         if self.is_redeclared(b"exports", self.exports_ref)

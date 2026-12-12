@@ -490,6 +490,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+    /// Uses of `module` are overcounted in a dead clause, and a file that is wrongly taken
+    /// for CommonJS cannot import one with top-level `await`. So this one has no dead clauses.
+    pub(crate) may_be_commonjs_with_imports: bool,
     /// Visiting an export that `replace_exports` deletes. Its uses are not counted (the code is
     /// dead), but recorded in `used_by_deleted_exports`.
     pub(crate) in_deleted_export: bool,
@@ -8458,6 +8461,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             export_default_alias_of_import: Ref::NONE,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            may_be_commonjs_with_imports: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),
             track_scope_uses,

@@ -2207,7 +2207,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let has_return = p.fn_or_arrow_data_visit.has_return;
         p.fn_or_arrow_data_visit.has_return |= old_has_return;
-        if !(p.should_mangle() && p.mangle_try(stmts, data, has_return)) {
+        if !(p.should_mangle()
+            && p.should_find_dead_clauses()
+            && p.mangle_try(stmts, data, has_return))
+        {
             stmts.push(*stmt);
         }
         Ok(())

@@ -629,6 +629,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Whether a "case" or "catch" that cannot run is dead code, so that a bundle leaves out what it imports.
     pub(crate) fn should_find_dead_clauses(&self) -> bool {
+        if self.may_be_commonjs_with_imports {
+            return false;
+        }
         self.should_mangle()
             || (self.options.bundle
                 && !self.options.features.is_library
@@ -756,6 +759,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let is_constant = |value: Expr| value.unwrap_inlined().is_primitive_literal();
         if is_constant(s.test) {
+            if !self.should_find_dead_clauses() {
+                return false;
+            }
             self.remove_dead_cases(s);
         }
 

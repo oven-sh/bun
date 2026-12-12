@@ -76,6 +76,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/methods-written-over-node-module-read-createrequire.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/mocked-file-that-imports-a-missing-file.test.ts": {
     "default": 5000,
     "asan": 14000

@@ -643,6 +643,9 @@ impl Checker<'_, '_> {
         self.report_assigned_names_never_checked(file);
         self.call_deferred_diagnostics(logged);
         self.report_unresolved_identifiers();
+        self.check_holes(file);
+        self.check_qualifiers(file);
+        self.check_conditions(file);
         self.remove_diagnostics_in_dead_code(file, &dead_code);
         self.report_early_errors(file);
         // `GetDeclarationDiagnostics`: no comment directive suppresses these, and plain JavaScript gets them too. A

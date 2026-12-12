@@ -90,6 +90,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         {
             return word;
         }
+        let ty = self.type_in_type_context();
+        if self.token() == T::Identifier && !self.newline_before() && self.has_qualifiers() {
+            self.qualifiers(ty);
+        }
+        ty
+    }
+
+    /// The same without the qualifiers behind the type.
+    pub(super) fn unqualified_type(&mut self) -> TypeNodeId {
+        if self.is_too_deep() {
+            return TypeNodeId::NONE;
+        }
+        self.type_in_type_context()
+    }
+
+    fn type_in_type_context(&mut self) -> TypeNodeId {
         let saved = self.enter_context(ctx::TYPE, self.cleared_in_types);
         let ty = self.type_in_context();
         self.context = saved;
@@ -149,7 +165,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
         let yes = self.ty();
         self.expect(T::Colon);
-        let no = self.ty();
+        // A qualifier behind it belongs to the whole type.
+        let no = self.unqualified_type();
         self.context = saved;
         let kind = TypeNodeKind::Cond {
             check,
@@ -757,8 +774,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::OpenBrace => {
                 let first = self.lx.first_byte_of_next();
                 let can_be_mapped = matches!(first, 0 | b'+' | b'-' | b'r' | b'[');
-                return match can_be_mapped && self.look_ahead(Self::is_start_of_mapped_type) {
-                    true => self.mapped_type(),
+                if can_be_mapped && self.look_ahead(Self::is_start_of_mapped_type) {
+                    return self.mapped_type();
+                }
+                return match self.is_start_of_condition() {
+                    true => self.condition_type(),
                     false => self.type_literal(),
                 };
             }
@@ -1133,7 +1153,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let start = self.pos();
         let name = self.entity_name();
         let args = self.type_arguments_of_type_reference(true);
-        self.finish_type(TypeNodeKind::Ref { name, args }, start)
+        let ty = self.finish_type(TypeNodeKind::Ref { name, args }, start);
+        if args.len() == 2 && name.len() == 1 && self.has_qualifiers() {
+            self.rejection_type(ty, start, args);
+        }
+        ty
     }
 
     /// `isListElement(PCHeritageClauseElement)`

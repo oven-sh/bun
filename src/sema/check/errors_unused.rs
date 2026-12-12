@@ -228,6 +228,7 @@ impl Checker<'_, '_> {
         };
         self.note_identifiers(file, &mut u);
         u.note_exports();
+        u.note_qualifiers();
         let reported = self.reported.len();
         self.report_unused_declarations(&u, &renamed);
         if self.reported.len() == reported {
@@ -1232,6 +1233,27 @@ impl Unused<'_, '_> {
             {
                 for item in export.items.iter() {
                     self.note_name(bound.export_scope[i], hir[item].local, SymFlags::all());
+                }
+            }
+        }
+    }
+
+    /// `T when feature()`, `{ x | isValid(x) }`
+    fn note_qualifiers(&mut self) {
+        let (hir, bound) = (self.hir, self.bound);
+        for it in hir.qualifiers.iter() {
+            let text = &hir.text[it.operand.0 as usize..it.operand.1 as usize];
+            let mut names = names_in(text).into_iter();
+            let own = match it.kind {
+                QualifierKind::When | QualifierKind::Refines => None,
+                // `{ x | x > 0 }` declares `x`. `F(x)` refers to a value in the parentheses only.
+                QualifierKind::That | QualifierKind::Needs | QualifierKind::Gives => names.next(),
+                _ => continue,
+            };
+            for name in names.filter(|it| Some(*it) != own) {
+                if let Some(name) = self.atoms.lookup(name) {
+                    let scope = bound.type_scope[it.ty.idx()];
+                    self.note_name(scope, name, SymFlags::VALUE);
                 }
             }
         }
@@ -2321,4 +2343,43 @@ impl Checker<'_, '_> {
             }
         }
     }
+}
+
+/// The words of an expression that aren't in a string or a comment, other than names of properties.
+fn names_in(text: &[u8]) -> Vec<&[u8]> {
+    let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(&first) = rest.first() {
+        let length = match rest {
+            [b'"' | b'\'', ..] => {
+                let mut at = 1;
+                while at < rest.len() && rest[at] != first {
+                    at += if rest[at] == b'\\' { 2 } else { 1 };
+                }
+                // In a template, a quote can be alone.
+                if at < rest.len() { at + 1 } else { 1 }
+            }
+            [b'/', b'/', ..] => {
+                let end = bun_core::strings::index_of_char_usize(rest, b'\n');
+                end.unwrap_or(rest.len())
+            }
+            [b'/', b'*', ..] => {
+                let end = bun_core::strings::index_of(&rest[2..], b"*/");
+                end.map_or(rest.len(), |it| it + 4)
+            }
+            _ => match rest.iter().take_while(|it| is_part(it)).count() {
+                0 => 1,
+                length => {
+                    let before = &text[..text.len() - rest.len()];
+                    if !before.ends_with(b".") || before.ends_with(b"...") {
+                        names.push(&rest[..length]);
+                    }
+                    length
+                }
+            },
+        };
+        rest = rest.get(length..).unwrap_or_default();
+    }
+    names
 }

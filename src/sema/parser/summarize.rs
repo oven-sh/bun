@@ -580,6 +580,27 @@ pub fn summarize_head<'s>(
         return None;
     }
     let head = crate::head::find_head(text)?;
+    // The program asks for them before it parses the rest.
+    if crate::head::may_have_qualifiers(text) {
+        let has_qualifiers = with_summary_in_place(
+            Dialect::default(),
+            (arena, atoms.session()),
+            path,
+            script_kind,
+            text,
+            atoms,
+            experimental_decorators,
+            every_file_is_a_module,
+            false,
+            |file, _| match file {
+                Summary::InPlace(it) => !(it.qualifiers.is_empty() && it.origins.is_empty()),
+                Summary::InArena(it) => !(it.qualifiers.is_empty() && it.origins.is_empty()),
+            },
+        );
+        if has_qualifiers {
+            return None;
+        }
+    }
     let is_before_typescript_7_1 = false;
     let flags = [
         experimental_decorators,

@@ -26,6 +26,7 @@ use bun_lint::linter::{
     Details, LintMessage, LintOptions, LintResult, MAX_AUTOFIX_PASSES, ResolvedConfig, RuleId,
     apply_fixes, breaks_syntax,
 };
+use bun_sema::hir::{Qualifier, QualifierKind};
 use bun_sema::json::Json;
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{inside, is_same_path, to_file_name_lower_case};
@@ -456,6 +457,10 @@ fn check_and_lint_in(
         });
         let language = language.flatten();
         let started = context.timing.now();
+        let hir = checker.hir(file);
+        // The rules don't know about qualifiers, so their fixes would remove them.
+        let is_qualifier = |it: &Qualifier| it.kind != QualifierKind::Rejects;
+        let has_qualifiers = !hir.origins.is_empty() || hir.qualifiers.iter().any(is_qualifier);
         let linted = bun_lint::types::with_file_and_modules(
             checker,
             file,
@@ -480,6 +485,12 @@ fn check_and_lint_in(
                 }
                 if config.language.is_oxlint {
                     crate::lint::unused_directives_as_oxlint(&mut result, false);
+                }
+                if has_qualifiers {
+                    for message in &mut result.messages {
+                        message.fix = None;
+                        message.suggestions.clear();
+                    }
                 }
                 context.promote_suggestions(&mut result);
                 // After the first pass, only files that were fixed are linted.

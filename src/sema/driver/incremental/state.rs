@@ -27,6 +27,7 @@ pub(super) const SEARCHES_PROGRAM: u32 = 1 << 5;
 pub(super) const SHARES_ERRORS: u32 = 1 << 6;
 /// The pass that has just ended should have checked it too. Never saved.
 pub(super) const IS_PENDING: u32 = 1 << 7;
+pub(super) const HAS_QUALIFIERS: u32 = 1 << 8;
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -108,10 +109,12 @@ impl File<'_> {
 
     pub(super) fn set_surface(&mut self, surface: &Surface) {
         self.set(DECLARES_GLOBALS, surface.declares_globals);
+        self.set(HAS_QUALIFIERS, surface.has_qualifiers);
         self.set(IS_UNPARSED, surface.detail == Detail::Imports);
         let mut out = Writer::default();
         out.number(surface.detail as usize);
         out.number(usize::from(surface.declares_globals));
+        out.number(usize::from(surface.has_qualifiers));
         for hash in [
             surface.frame,
             surface.specifiers,
@@ -422,6 +425,7 @@ impl<'a> Reader<'a> {
         let surface = Surface {
             detail: *[Detail::Opaque, Detail::Imports, Detail::Parts].get(self.number()?)?,
             declares_globals: self.number()? != 0,
+            has_qualifiers: self.number()? != 0,
             frame: self.value()?,
             specifiers: self.value()?,
             names: self.value()?,

@@ -293,6 +293,8 @@ As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` o
 | An export, or a declaration that it refers to                            | That file, and the files that depend on the export |
 | A global declaration, a module augmentation, an option, or Bun's version | Every file                                         |
 
+If a file of the program has a [qualifier](#qualifiers), Bun checks every file again after any change.
+
 Pass `--timing` to see how many files Bun checked. Pass `--force` to check all of them.
 
 TypeScript's result for some recursive types depends on which file uses them first. For those, an incremental check can report different errors than a full check, as `tsc --incremental` can. Pass `--force` to get the errors of a full check.
@@ -490,6 +492,153 @@ bun compile --define 'process.env.NODE_ENV="production"' ./server.ts
 It checks each file with the `tsconfig.json` that the build uses for it, so it takes neither `-b` nor [compiler options as flags](#compiler-options-as-flags). `-p` is the build's `--tsconfig-override`.
 
 With `--explain`, it also lists [the code that compiled to a slow path](/compiler/explain). `--explain=guards` lists [every type guard that can fail at run time](/compiler/debugging).
+
+## Qualifiers
+
+TypeScript describes what a value is. A qualifier describes where a value comes from, what has to happen first, and what a function can throw. Write qualifiers after a type, on the same line. `bun check` and `bun compile` check them, and `bun compile` removes them from the program.
+
+<Warning>
+  Only `bun check` and `bun compile` read this syntax. `tsc`, your editor, `bun run`, `bun test`, `bun build`, `bun
+  lint`, `bun fmt`, and `bun compile --no-aot` report a syntax error. The declaration files of a referenced project
+  don't have qualifiers.
+</Warning>
+
+| Qualifier  | On                     | Meaning                                                           |
+| ---------- | ---------------------- | ----------------------------------------------------------------- |
+| `by P`     | Any type               | `P` is the least trusted origin that can have chosen the value    |
+| `throws E` | A return type          | The function throws an `E`. `throws never` means it doesn't throw |
+| `needs F`  | A return type          | Something has to give `F` before the call                         |
+| `gives F`  | A return type          | `F` holds once the function has returned                          |
+| `when C`   | The type of a variable | The variable exists only where a condition has established `C`    |
+| `refines`  | A return type          | The result allows no more than [another function](#conditions)    |
+
+### Origins
+
+Declare the origins of your program once, from the most to the least trusted. Separate origins that are trusted equally with `|`.
+
+```ts app.ts icon="/icons/typescript.svg"
+origin host > user > repo | model | guest
+
+declare function readPath(): string by repo;
+declare function git(options: { cwd: string by user }): void;
+
+git({ cwd: readPath() });
+```
+
+```txt
+app.ts(6,12): error TS100800: 'string by repo' is not assignable to 'string by user'.
+```
+
+Bun follows origins through assignments, templates, methods, and your own functions. A value that is made from several others takes the least trusted origin. Bun doesn't check a value that has no origin. It doesn't follow a value from the method that stores it in a field to the method that reads the field: write the origin in the field's type.
+
+These checks find mistakes. They aren't a security boundary: no error doesn't prove that a value is trusted. Bun follows a value through common code, and gives up on long chains of properties, unusual ways to pass arguments, and code without types.
+
+To raise an origin, write a type predicate:
+
+```ts app.ts icon="/icons/typescript.svg"
+declare function isTrusted(path: string by repo): path is string by user;
+
+const cwd = readPath();
+if (isTrusted(cwd)) git({ cwd });
+```
+
+For a function that makes a value safe, write an overload that says so:
+
+```ts app.ts icon="/icons/typescript.svg"
+function redact(url: string by repo): string by user;
+function redact(url: any) {
+  return url.replace(/:[^:@/]*@/, ":***@");
+}
+```
+
+`by` after `void` applies to the call itself. The conditions that decide about the call need that origin too.
+
+A value `by guest` is opaque. Reading a property, spreading, converting, or awaiting it is an error. Comparing it with `===` and passing it to a parameter that is `by guest` are allowed.
+
+### Thrown values
+
+In a program with an `origin` declaration, and in each file that has another qualifier, the type `Promise` takes a second type argument: what the promise rejects with. A `catch` gets the origin of what its `try` block throws.
+
+```ts app.ts icon="/icons/typescript.svg"
+declare function run(code: string): Promise<string, unknown by guest>;
+declare function setTimer(callback: () => void throws never): void;
+```
+
+### Preconditions
+
+A function that calls a function with `needs` has the same need, unless `gives` comes first on every path. Bun reports the needs that reach the top level of a file.
+
+```ts app.ts icon="/icons/typescript.svg"
+declare function configure(): void gives Config;
+declare function send(): void needs Config;
+
+send();
+```
+
+```txt
+app.ts(4,1): error TS100803: 'send' needs 'Config', and nothing gives it before this call: send.
+```
+
+### Conditions
+
+Write `{ name | condition }` in an intersection to say what is true of a value. `bun check` proves the condition for every call. If the condition is false, the error shows a call that breaks it.
+
+```ts app.ts icon="/icons/typescript.svg"
+type Index = number & { n | Number.isInteger(n) && n >= 0 };
+
+function half(n: Index): Index {
+  return n >> 1;
+}
+
+function largest(all: number[]): number & { r | all.every(x => !(x > r)) } {
+  let best = -Infinity;
+  for (const x of all) if (x > best) best = x;
+  return best;
+}
+```
+
+```txt
+app.ts(3,26): error TS100811: 'Number.isInteger(n) && n >= 0' is false for half(2147483648), which returns -1073741824.
+```
+
+A condition can be on a parameter, on a result, or on a variable. A condition on a result can use the parameters, but not rest parameters or destructured ones. The function needs a name, because Bun checks the condition where the function is called. The result of an overloaded function can't have a condition. A type predicate such as `n is Index` has to establish the condition.
+
+`refines` compares the result with that of another function:
+
+```ts app.ts icon="/icons/typescript.svg"
+function canEdit(p: Path): boolean {
+  return !p.isConfig && p.dir === "work";
+}
+
+function canRead(p: Path): boolean refines canEdit on grant {
+  return p.dir === "work";
+}
+```
+
+```txt
+app.ts(5,28): error TS100811: 'refines canEdit on grant' is false for canRead({ dir: "work", isConfig: true }), which returns true.
+```
+
+| After `on` | Meaning                                                         |
+| ---------- | --------------------------------------------------------------- |
+| `grant`    | If this function returns `true` or `"allow"`, so does the other |
+| `deny`     | If the other function returns `"deny"`, so does this one        |
+| `value`    | Both functions return the same                                  |
+
+Bun reports a condition that it can neither prove nor break as `Can't prove`. Make the condition weaker, add a check to the code, or add a condition to a parameter. Conditions can use numbers, strings, booleans, arrays, the functions of `Math` and `Number`, and your own functions. They need the `strictNullChecks` option.
+
+A proof holds for a call that returns. It doesn't show that a loop ends. Bun takes the types as given, and takes what a `declare function` says about its result as given. A condition on an object or an array is checked where the value is assigned, not where its contents change later.
+
+Like the checks of origins, proofs find mistakes. They aren't a security boundary.
+
+### Two more options
+
+These options work in any project. They are off by default, and `tsc` rejects a `tsconfig.json` that sets them.
+
+| Option                      | Reports                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `noUncheckedSpreads`        | A spread of a record into a type with an index signature that doesn't accept its values           |
+| `noAnyFromConditionalTypes` | A reference to a conditional type whose false branch is `any`, if its type arguments aren't `any` |
 
 ## If `package.json` has a `check` script
 

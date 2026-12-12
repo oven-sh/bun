@@ -107,6 +107,8 @@ pub fn mark_reachable(uses: &[Use], is_marked: &mut [bool]) {
 pub struct Surface {
     pub detail: Detail,
     pub declares_globals: bool,
+    /// What a qualifier says is checked against the bodies of the functions in every file.
+    pub has_qualifiers: bool,
     /// Hash of what every part depends on.
     pub frame: u64,
     /// Hash of what the load resolves for the file.
@@ -198,6 +200,9 @@ impl Surface {
             surface.aliases = surface.frame;
         }
         surface.specifiers = hash_of(&(frame, specifiers));
+        let mut qualifiers = hir.qualifiers.iter();
+        surface.has_qualifiers =
+            !hir.origins.is_empty() || qualifiers.any(|it| it.kind != hir::QualifierKind::Rejects);
         surface.declares_globals = !is_module
             || !bound.global_augmentations.is_empty()
             || !bound.umd_globals.is_empty()

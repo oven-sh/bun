@@ -72,6 +72,58 @@ fn may_declare_a_private_name(text: &[u8]) -> bool {
     class.is_some_and(|end| strings::contains_char(&text[end..], b'#'))
 }
 
+/// False only if `text` has no `T by P` or the like, no `{ x | .. }` and no `origin` declaration.
+pub(crate) fn may_have_qualifiers(text: &[u8]) -> bool {
+    const WORDS: [&[u8]; 6] = [b"by", b"throws", b"needs", b"gives", b"when", b"refines"];
+    let is_qualifier = |word: &[u8], end: usize| {
+        is_end_of_word(text, end, word) && {
+            // A qualifier is on the line where its type ends.
+            let line = last_line(&text[..end - word.len()]).trim_ascii();
+            !line.is_empty() && !ends_in_comment(line)
+        }
+    };
+    let is_condition = |end: usize| {
+        let (before, may_skip) = before_blanks(&text[..end - 1]);
+        let is_part = |byte: &u8| is_in_ascii_name(*byte) || *byte >= 0x80;
+        let name = before.iter().rev().take_while(|it| is_part(it)).count();
+        let (brace, may_skip_more) = before_blanks(&before[..before.len() - name]);
+        !matches!(text.get(end), Some(b'|' | b'='))
+            && (may_skip || may_skip_more || name > 0 && brace.ends_with(b"{"))
+    };
+    WORDS
+        .iter()
+        .any(|word| ends_of(text, word).any(|end| is_qualifier(word, end)))
+        || ends_of(text, b"|").any(is_condition)
+        || crate::parser::may_declare_origins(text)
+}
+
+/// Returns `text` without the blanks at its end, and whether what is left may end with a comment.
+fn before_blanks(text: &[u8]) -> (&[u8], bool) {
+    let trimmed = text.trim_ascii_end();
+    let is_line_comment = || {
+        strings::index_of_any(&text[trimmed.len()..], b"\r\n").is_some()
+            && strings::contains(last_line(trimmed), b"//")
+    };
+    (trimmed, trimmed.ends_with(b"*/") || is_line_comment())
+}
+
+fn last_line(text: &[u8]) -> &[u8] {
+    let end = strings::last_index_of_any(text, b"\r\n");
+    &text[end.map_or(0, |at| at + 1)..]
+}
+
+/// `line` is trimmed. False if that isn't certain.
+fn ends_in_comment(line: &[u8]) -> bool {
+    if let Some(comment) = line.strip_prefix(b"*") {
+        // `* method(): T throws E`, `* (a as T by P)`
+        return strings::index_of_any(comment, b":</").is_none()
+            && !strings::contains(comment, b"as")
+            && !strings::contains(comment, b"satisfies");
+    }
+    strings::index_of_any(line, b"/\"'`{")
+        .is_some_and(|at| line[at..].starts_with(b"//") && !strings::contains_char(line, b'{'))
+}
+
 pub(crate) struct Head {
     /// Every statement of the head starts before this position.
     pub(crate) last_word: usize,

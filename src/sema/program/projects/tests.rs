@@ -204,6 +204,11 @@ fn checks_of(options: &Options) -> Vec<(&'static str, bool)> {
             "noUncheckedSideEffectImports",
             options.no_unchecked_side_effect_imports,
         ),
+        ("noUncheckedSpreads", options.no_unchecked_spreads),
+        (
+            "noAnyFromConditionalTypes",
+            options.no_any_from_conditional_types,
+        ),
         ("isolatedModules", options.isolated_modules),
         (
             "isolatedModules is reported",
@@ -256,6 +261,8 @@ fn program_with_every_check() -> Options {
         no_unused_locals: true,
         no_unused_parameters: true,
         no_unchecked_side_effect_imports: true,
+        no_unchecked_spreads: true,
+        no_any_from_conditional_types: true,
         isolated_modules: true,
         isolated_modules_reported: true,
         verbatim_module_syntax: true,

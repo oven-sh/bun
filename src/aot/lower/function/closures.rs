@@ -121,7 +121,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         let func = self.file.hir[function];
         let has_own_name = match func.kind {
-            FnKind::Decl | FnKind::Expr => func.name.is_some(),
+            FnKind::Decl | FnKind::Expr => self.file.shows_own_name(function),
             _ => false,
         };
         let inferred_name = name.filter(|_| !has_own_name);

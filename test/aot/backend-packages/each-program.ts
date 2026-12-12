@@ -6,7 +6,7 @@ import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { cpSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { run as runCommand } from "../harness/run";
+import { removedAtTheEnd, run as runCommand } from "../harness/run";
 import { beforeAll, describe, test } from "../supported";
 
 type Form = "in place" | "as one file";
@@ -109,6 +109,7 @@ export function testPrograms(folder: string, programs: Record<string, Program> =
               ? { ...bunEnv, BUN_JSC_validateExceptionChecks: undefined }
               : bunEnv;
             const executable = join(String(dir), `${name}-${form.replaceAll(" ", "-")}`);
+            await using _ = removedAtTheEnd(executable);
             const [plain, built] = await withProject(() =>
               Promise.all([
                 run([bunExe(), "run", `./${name}.ts`], env),

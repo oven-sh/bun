@@ -17523,12 +17523,15 @@ describe.concurrent("a root package.json that asks for another bun", () => {
   });
 
   // They aren't one of the five commands. `dedupe` installs, and `outdated` shares an exit with `bun update`.
+  // The last two load the lockfile and stop before they install, so there is nothing that an older bun gets wrong.
   it.each([
     [["dedupe"], { lock: true }, 0],
     [["link"], { lock: true }, 0],
     [["outdated"], { lock: true }, 0],
     [["outdated"], {}, 1],
     [["outdated"], { files: { "bun.lock": "{ not a lockfile" } }, 1],
+    [["update", "zz*"], { lock: true }, 1],
+    [["update", "--dev"], { lock: true }, 0],
   ] as [string[], Setup, number][])("bun %j with %j doesn't check", async (cmd, setup, exitCode) => {
     const pin = { packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
     const plain = await outcome({}, cmd, setup);

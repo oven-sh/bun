@@ -450,6 +450,8 @@ warn: engines.bun in /home/me/app/package.json is "^1.6.0", which this bun (1.5.
 
 The warning never changes the exit code, even with `--frozen-lockfile`. `--ignore-engines` and `--silent` turn it off. Bun compares its version without the `-canary` suffix, so a canary build of 1.6.0 satisfies `bun@1.6.0`. Bun does not check the `engines` of dependencies.
 
+Bun checks before it installs, and when it cannot read the lockfile. A command that reads the lockfile and then has nothing to install prints no warning, such as `bun update` with a pattern that matches no package.
+
 The check needs Bun v1.5.0 or newer. An older Bun does not read these fields and prints nothing.
 
 ## CI/CD

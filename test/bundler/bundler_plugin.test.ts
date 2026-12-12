@@ -1,6 +1,6 @@
 import type { BuildConfig, BunPlugin, OnResolveCallback } from "bun";
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isASAN, isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { writeFileSync } from "node:fs";
 import path, { dirname, join, resolve } from "node:path";
@@ -720,6 +720,43 @@ describe("bundler", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "from a\n", stderr: "", exitCode: 0 });
+  });
+  test.concurrent.each([
+    ["out", { outdir: "out" }],
+    ["aot", { compile: { outfile: "./app", aot: true } }],
+  ])("a resolveDir from onLoad is where its imports find in-memory files (%s)", async (kind, options) => {
+    using dir = tempDir("plugin-load-resolve-dir-files", {
+      "src/a.ts": "this text is not read",
+      "build.js": `
+        const { join } = require("path");
+        const at = path => join(import.meta.dir, path);
+        await Bun.build({
+          entrypoints: ["./src/a.ts"],
+          target: "bun",
+          files: {
+            [at("lib/b.ts")]: 'export const b = "in resolveDir";',
+            [at("src/b.ts")]: 'export const b = "next to the file";',
+            [at("lib/only.ts")]: 'export const only = "only there";',
+          },
+          plugins: [{
+            name: "resolveDir",
+            setup(build) {
+              build.onLoad({ filter: /a\\.ts$/ }, () => ({
+                contents: 'import { b } from "./b.ts"; import { only } from "./only.ts"; console.log(b, only);',
+                loader: "ts",
+                resolveDir: at("lib"),
+              }));
+            },
+          }],
+          ...${JSON.stringify(options)},
+        });
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("");
+    const cmd = kind === "aot" ? [join(String(dir), isWindows ? "app.exe" : "app")] : [bunExe(), "out/a.js"];
+    await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "in resolveDir only there\n", stderr: "", exitCode: 0 });
   });
   test("a resolveDir from onLoad that is not a string fails the build", async () => {
     const { success, logs } = await Bun.build({

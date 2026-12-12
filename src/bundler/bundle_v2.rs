@@ -1024,14 +1024,15 @@ pub mod bv2_impl {
                 }
                 /// Returns a `resolver::Result` for a file in the map, or `None` if
                 /// not found. Handles direct key matches and relative specifiers
-                /// joined against `dirname(source_file)` (with Windows
-                /// drive-letter / separator normalization).
+                /// joined against `resolve_dir`, or `dirname(source_file)` without one
+                /// (with Windows drive-letter / separator normalization).
                 ///
                 /// The result borrows a copy of the matched key in `arena`, not the map's key storage.
                 pub(crate) fn resolve<'b>(
                     &self,
                     arena: &'b bun_alloc::Arena,
                     source_file: &[u8],
+                    resolve_dir: Option<&[u8]>,
                     specifier: &[u8],
                     kind: ImportKind,
                 ) -> Option<bun_resolver::Result<'b>> {
@@ -1049,13 +1050,17 @@ pub mod bv2_impl {
                     if specifier.is_empty() || bun_paths::portable::is_absolute(specifier) {
                         return None;
                     }
+                    let (from, to_dir): (&[u8], &[u8]) = match resolve_dir {
+                        Some(dir) => (dir, b""),
+                        None => (source_file, b".."),
+                    };
                     // A key keeps the root it was written with: `/a` on Windows, `C:/a` on POSIX.
-                    let base = match bun_paths::portable::is_absolute(source_file) {
+                    let base = match bun_paths::portable::is_absolute(from) {
                         true => b"",
                         false => bun_resolver::fs::FileSystem::get().top_level_dir(),
                     };
                     let specifier = bun_resolver::path_of_specifier(specifier, kind);
-                    let parts = [base, source_file, b"..", &specifier];
+                    let parts = [base, from, to_dir, &specifier];
                     let mut joined = bun_paths::Path::resolve(&parts);
                     joined.copy_trailing_sep_from(&specifier);
                     let (key, _) = self.get_key_value(&joined)?;
@@ -2966,9 +2971,13 @@ pub mod bv2_impl {
         ) -> Result<EntryPointModule, Error> {
             // Check FileMap first for in-memory entry points
             if let Some(file_map) = self.file_map {
-                if let Some(file_map_result) =
-                    file_map.resolve(self.arena(), b"", entry_point, ImportKind::EntryPointBuild)
-                {
+                if let Some(file_map_result) = file_map.resolve(
+                    self.arena(),
+                    b"",
+                    None,
+                    entry_point,
+                    ImportKind::EntryPointBuild,
+                ) {
                     let target = match file_map_result.path_const() {
                         Some(path) => self.target_of_entry_point(path),
                         None => self.transpiler.options.target,
@@ -5906,6 +5915,7 @@ pub mod bv2_impl {
                     if let Some(_file_map_result) = file_map.resolve(
                         heap,
                         source.path.text,
+                        plugin_resolve_dir,
                         import_record.path.text,
                         import_record.kind,
                     ) {

@@ -1964,6 +1964,80 @@ describe("node v26 stream semantics", () => {
   });
 });
 
+describe("finished() on a stream that is `closed` while its end waits in the buffer (nodejs/node#67553)", () => {
+  // Like an Http2Stream, whose `closed` and 'aborted' tell of the protocol and come before the stream's own 'close'.
+  function ofProtocol(Type = Readable) {
+    const stream = new Type({ read() {}, write: (_chunk, _encoding, next) => next(), autoDestroy: false });
+    stream.aborted = false;
+    Object.defineProperty(stream, "closed", { value: false, writable: true });
+    return stream;
+  }
+  function closedWithEndBuffered(Type) {
+    const stream = ofProtocol(Type);
+    stream.push("body");
+    stream.push(null);
+    stream.closed = true;
+    return stream;
+  }
+  const settled = (stream, options = {}) =>
+    new Promise(resolve => finished(stream, options, error => resolve(error ? error.code : "no error")));
+  // finished() calls back in the next tick when it needs no event of the stream.
+  const withoutAnEvent = result =>
+    Promise.race([result, new Promise(resolve => setImmediate(resolve, "waits for an event"))]);
+
+  it("waits for 'end' when the writable side has finished", async () => {
+    const stream = closedWithEndBuffered(Duplex);
+    stream.end();
+    await new Promise(resolve => stream.once("finish", resolve));
+    const result = settled(stream);
+    expect(await withoutAnEvent(result)).toBe("waits for an event");
+    stream.resume();
+    expect(await result).toBe("no error");
+    expect(await finishedP(closedWithEndBuffered().resume())).toBeUndefined();
+  });
+
+  it("doesn't wait for the end of a side that it was not asked about", async () => {
+    expect(await withoutAnEvent(settled(closedWithEndBuffered(), { readable: false }))).toBe("no error");
+  });
+
+  it("doesn't wait for an 'end' that was emitted", async () => {
+    const stream = closedWithEndBuffered();
+    await new Promise(resolve => stream.once("end", resolve).resume());
+    expect(await withoutAnEvent(settled(stream))).toBe("no error");
+  });
+
+  it("doesn't wait for the 'end' of a stream that was destroyed or has an error", async () => {
+    const destroyed = new Readable({ read() {} });
+    destroyed.push("body");
+    destroyed.push(null);
+    await new Promise(resolve => destroyed.once("close", resolve).destroy());
+    expect(await withoutAnEvent(settled(destroyed))).toBe("ERR_STREAM_PREMATURE_CLOSE");
+
+    const errored = closedWithEndBuffered().on("error", () => {});
+    errored.push("more");
+    expect(await withoutAnEvent(settled(errored))).toBe("ERR_STREAM_PUSH_AFTER_EOF");
+  });
+
+  it("doesn't wait after 'aborted' for an end that has nothing in front of it", async () => {
+    for (const Type of [Readable, Duplex]) {
+      const stream = ofProtocol(Type);
+      const result = settled(stream, { writable: false });
+      stream.push(null);
+      stream.aborted = true;
+      stream.emit("aborted");
+      expect(await withoutAnEvent(result)).toBe("no error");
+    }
+  });
+
+  it("takes its 'aborted' listener off", () => {
+    const stream = ofProtocol();
+    const cleanup = finished(stream, () => {});
+    expect(stream.listenerCount("aborted")).toBe(1);
+    cleanup();
+    expect(stream.listenerCount("aborted")).toBe(0);
+  });
+});
+
 describe("fromList string chunk boundary (nodejs/node#61884)", () => {
   it("read(n) with setEncoding does not over-read when n equals the buffered array length", () => {
     const r = new Readable({ read() {} });

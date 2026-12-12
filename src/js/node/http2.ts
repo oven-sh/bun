@@ -1993,7 +1993,7 @@ function validateWindowSize(windowSize) {
 hideFromStack(validateWindowSize);
 
 function pushToStream(stream, data) {
-  // close() ends the readable before it sets Closed, and an in-process transport can deliver DATA in between.
+  // close() can end the readable before it sets Closed, and an in-process transport can deliver DATA in between.
   if (data && (stream[bunHTTP2StreamStatus] & StreamState.Closed || stream._readableState.ended)) return;
 
   // Node's onStreamRead (lib/internal/stream_base_commons.js): push() returning false
@@ -2328,6 +2328,9 @@ function runPendingWrite(this: Http2Stream) {
 }
 function readNothing(this: Http2Stream) {
   this.read(0);
+}
+function endReadableOfClosedStream(stream: Http2Stream) {
+  if (!stream.destroyed) stream.push(null);
 }
 function ignoreError() {}
 // Per-request AbortSignal handler: node destroys the stream with an AbortError when the signal
@@ -2665,10 +2668,11 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       this.rstCode = code;
       // Before the readable ends, or that listener takes a body that was cut short for whole.
       const endWritable = abortIfWritableOpen(this);
-      if (this.pending || code === NGHTTP2_NO_ERROR || code === NGHTTP2_CANCEL) {
-        // For other rstCodes _destroy ends the readable so 'end' is suppressed.
-        this.push(null);
-      }
+      // Like node, only a pending stream ends its readable here. The reset below, or _destroy(), ends any other: until
+      // then a finished() or `for await` that starts after close() must not take a body that was cut short for whole.
+      if (this.pending) this.push(null);
+      // This reset waits for 'finish', and the peer's window can hold a write back forever. Node resets at once.
+      else if (code === NGHTTP2_NO_ERROR && !this.writableFinished) setImmediate(endReadableOfClosedStream, this);
       if (endWritable) {
         // Set first: with nothing left to write, end() calls _final() before it returns.
         if (!this.pending) this[bunHTTP2StreamStatus] |= StreamState.RstPending;

@@ -48,8 +48,7 @@ template<> JSString* convertEnumerationToJS(JSGlobalObject& lexicalGlobalObject,
     return jsEmptyString(lexicalGlobalObject.vm());
 }
 
-template<bool allowBuffer>
-static std::optional<BufferEncodingType> parseEnumerationAllowBufferInternal(JSGlobalObject& lexicalGlobalObject, JSValue arg)
+template<> std::optional<BufferEncodingType> parseEnumeration<BufferEncodingType>(JSGlobalObject& lexicalGlobalObject, JSValue arg)
 {
     if (!arg.isString()) [[unlikely]] {
         return std::nullopt;
@@ -60,23 +59,7 @@ static std::optional<BufferEncodingType> parseEnumerationAllowBufferInternal(JSG
         return std::nullopt;
     }
     const auto& view = str->view(&lexicalGlobalObject);
-    if constexpr (allowBuffer) {
-        if (WTF::equalIgnoringASCIICase(view, "buffer"_s)) {
-            return BufferEncodingType::buffer;
-        }
-    }
-
     return parseEnumerationFromView<BufferEncodingType>(view);
-}
-
-std::optional<BufferEncodingType> parseEnumerationAllowBuffer(JSGlobalObject& lexicalGlobalObject, JSValue arg)
-{
-    return parseEnumerationAllowBufferInternal<true>(lexicalGlobalObject, arg);
-}
-
-template<> std::optional<BufferEncodingType> parseEnumeration<BufferEncodingType>(JSGlobalObject& lexicalGlobalObject, JSValue arg)
-{
-    return parseEnumerationAllowBufferInternal<false>(lexicalGlobalObject, arg);
 }
 
 template<> std::optional<BufferEncodingType> parseEnumerationFromString<BufferEncodingType>(const String& encoding)

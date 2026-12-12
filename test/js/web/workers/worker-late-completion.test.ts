@@ -83,12 +83,12 @@ const ROWS: Row[] = [
   {
     name: "crypto.pbkdf2",
     worker: `require("node:crypto").pbkdf2("p", "s", 1000, 32, "sha256", () => {});`,
-    ticket: "PBKDF2.rs",
+    ticket: "crypto/task.rs",
   },
   {
     name: "crypto.scrypt",
     worker: `require("node:crypto").scrypt("p", "s", 32, () => {});`,
-    ticket: "node_crypto_binding.rs",
+    ticket: "crypto/task.rs",
   },
   {
     name: "crypto.randomFill",
@@ -98,17 +98,12 @@ const ROWS: Row[] = [
   {
     name: "crypto.generateKeyPair",
     worker: `require("node:crypto").generateKeyPair("ec", { namedCurve: "P-256" }, () => {});`,
-    ticket: "node_crypto_binding.rs",
+    ticket: "crypto/task.rs",
   },
   {
-    // WebCrypto's work queue: a C++ closure on the pool, carried (with a
-    // ticket) by ConcurrentCppTask; its *result* comes back by context id —
-    // WebCore's postTaskTo(), a weak post — and because the ticket kept the
-    // worker draining rather than closed, that post is delivered and its
-    // promise/callback refs are released on the worker's thread.
     name: "crypto.subtle.digest",
     worker: `crypto.subtle.digest("SHA-256", Buffer.alloc(65536));`,
-    weak: "CppTask",
+    ticket: "SubtleCrypto.rs",
   },
   {
     name: "Bun.password.hash",
@@ -269,7 +264,7 @@ describe.skipIf(!isDebug && !isASAN)("work that comes back after its worker bega
       const lines = stderr.split("\n").filter(l => l.startsWith("[vm] "));
       const seen =
         "ticket" in row && row.ticket
-          ? lines.some(l => l.startsWith("[vm] late completion from ") && l.includes(row.ticket))
+          ? lines.some(l => l.startsWith("[vm] late completion from ") && l.replaceAll("\\", "/").includes(row.ticket))
           : lines.some(l => l.startsWith(`[vm] late post: ${row.weak} (`));
       expect({
         exitCode,

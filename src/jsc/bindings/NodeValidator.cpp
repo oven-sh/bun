@@ -347,11 +347,9 @@ extern "C" void Bun__validateArray(JSC::JSGlobalObject* globalObject, JSC::Encod
     scope.release();
 }
 
-extern "C" void Bun__validateObject(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name)
+extern "C" bool JSC__isArray(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
 {
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    V::validateObject(scope, defaultGlobalObject(globalObject), JSValue::decode(value), ASCIILiteral::fromLiteralUnsafe(name));
-    scope.release();
+    return JSC::isArray(globalObject, JSValue::decode(value));
 }
 
 extern "C" void Bun__throwInvalidArgType(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name, const char* expected)

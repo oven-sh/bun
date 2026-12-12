@@ -905,7 +905,7 @@ describe("crypto.KeyObjects", () => {
         type: "pkcs8",
         passphrase: "super-secret",
       });
-    }).toThrow("The property 'options.cipher' is invalid. Received undefined");
+    }).toThrow("The property 'options.cipher' is required when a passphrase is specified. Received undefined");
   });
 
   test("secret export buffer format (default)", async () => {

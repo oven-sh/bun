@@ -460,8 +460,6 @@ pub(super) fn negotiated_alpn(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
 }
 
 unsafe extern "C" {
-    /// `X509_V_ERR_*` -> node's code name; see ncrypto.cpp.
-    safe fn Bun__X509__validationErrorCode(err: i32) -> bun_core::CStrRef<'static>;
     /// openssl.cpp: the signature algorithms every other TLS context of Bun accepts from a peer.
     fn us_ssl_ctx_set_verify_signature_algorithms(ctx: *mut ssl::SSL_CTX) -> c_int;
 }
@@ -473,8 +471,7 @@ pub(super) const X509_V_ERR_UNSPECIFIED: i32 = 1;
 /// The `(code name, reason)` pair node reports as
 /// `validationErrorCode` / `validationErrorReason`.
 pub(super) fn validation_error_strings(code: i32) -> (&'static str, &'static str) {
-    let name = Bun__X509__validationErrorCode(code).to_cstr();
-    let name = name.to_str().unwrap_or("UNSPECIFIED");
+    let name = bun_crypto::x509::validation_error_code(code);
     let reason = ssl::X509_verify_cert_error_string(code as _).to_cstr();
     (name, reason.to_str().unwrap_or(""))
 }

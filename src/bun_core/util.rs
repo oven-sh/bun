@@ -3224,8 +3224,83 @@ impl Drop for SensitiveCString {
     }
 }
 
+/// Bytes that are zeroed before they are freed. The allocation never moves, so no copy is left behind.
+#[derive(Default)]
+pub struct SensitiveBytes(Vec<u8>);
+
+impl SensitiveBytes {
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, bun_alloc::AllocError> {
+        (Vec::try_with_capacity(capacity).map(Self)).map_err(|_| bun_alloc::AllocError)
+    }
+
+    pub fn try_copy<'a>(
+        bytes: impl Into<crate::RacyBytes<'a>>,
+    ) -> Result<Self, bun_alloc::AllocError> {
+        let bytes = bytes.into();
+        let mut copy = Self::try_with_capacity(bytes.len())?;
+        bytes.try_append_to(&mut copy.0)?;
+        Ok(copy)
+    }
+
+    /// [`append_with`](crate::vec::append_with)
+    pub fn append_with<R>(
+        &mut self,
+        max: usize,
+        fill: impl FnOnce(crate::vec::BorrowedCursor<'_, u8>) -> R,
+    ) -> R {
+        crate::vec::append_with(&mut self.0, max, fill)
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.0.len() {
+            secure_zero(&mut self.0[len..]);
+            self.0.truncate(len);
+        }
+    }
+
+    /// Gives back the room that is not used, if that is most of it and there is memory for a copy.
+    pub fn shrink(&mut self) {
+        if self.0.len() < self.0.capacity() / 2
+            && let Ok(copy) = Self::try_copy(&self.0[..])
+        {
+            *self = copy;
+        }
+    }
+
+    /// For a new owner, which does not zero them.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl From<Vec<u8>> for SensitiveBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl core::ops::Deref for SensitiveBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for SensitiveBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for SensitiveBytes {
+    fn drop(&mut self) {
+        self.0.clear();
+        secure_zero_uninit(self.0.spare_capacity_mut());
+    }
+}
+
 /// Optimization-resistant memory zeroing — re-exported from `bun_alloc`.
-pub use bun_alloc::secure_zero;
+pub use bun_alloc::{secure_zero, secure_zero_uninit};
 
 // ── argv ──────────────────────────────────────────────────────────────────
 // `bun.argv` — process argv as a slice of NUL-terminated byte strings.

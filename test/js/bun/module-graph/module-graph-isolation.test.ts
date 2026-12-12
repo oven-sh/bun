@@ -152,6 +152,24 @@ const dir = String(
         await Promise.all(Array.from({ length: count }, () => crypto.subtle.unwrapKey("jwk", notAJwk, key, { name: "AES-GCM", iv }, { name: "AES-GCM" }, true, ["encrypt"]).catch(() => rejected++)));
         return rejected;
       }
+      // What settles without a turn of the event loop, either way.
+      export async function settlesAtOnce() {
+        const { subtle } = crypto, zeros = new Uint8Array(16);
+        const key = await subtle.importKey("raw", zeros, "AES-KW", true, ["wrapKey"]);
+        const calls = {
+          importKey: () => subtle.importKey("raw", zeros, "AES-GCM", true, ["encrypt"]),
+          exportKey: () => subtle.exportKey("raw", key),
+          generateKey: () => subtle.generateKey("Ed25519", true, ["sign"]),
+          wrapKey: () => subtle.wrapKey("raw", key, key, "AES-KW"),
+          badKey: () => subtle.importKey("raw", zeros.subarray(1), "AES-GCM", true, ["encrypt"]),
+          badName: () => subtle.digest("nope", zeros),
+          badArgument: () => subtle.exportKey("raw", 1),
+          badReceiver: () => subtle.digest.call(1, "SHA-256", zeros),
+        };
+        return heard => {
+          for (const [name, call] of Object.entries(calls)) queueMicrotask(() => call().catch(() => {}).then(() => heard.push(name)));
+        };
+      }
       export const digests = count => {
         const data = new Uint8Array(8 << 20);
         for (let i = 0; i < count; i++) { const held = new FormData(); crypto.subtle.digest("SHA-256", data).then(() => held); }
@@ -1258,6 +1276,21 @@ const dir = String(
       const data = new Uint8Array(64);
       const digests = await Promise.all(Array.from({ length: 2000 }, () => crypto.subtle.digest("SHA-256", data)));
       console.log(JSON.stringify({ rejectedInTheGraph, settledInTheHost: digests.length }));
+    `,
+    "subtle-called-by-a-disposed-graph.mjs": `
+      const graph = new Bun.ModuleGraph();
+      const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
+      const start = await graph.run(() => app.settlesAtOnce());
+      const [alive, disposed, host] = [[], [], []];
+      const turn = () => new Promise(resolve => setImmediate(resolve));
+      graph.run(() => start(alive));
+      await turn();
+      graph.run(() => start(disposed));
+      graph.dispose();
+      await turn();
+      start(host);
+      await turn();
+      console.log(JSON.stringify({ alive: alive.length, disposed, host: host.length }));
     `,
     "subtle-of-a-disposed-graph.mjs": `
       import { heapStats } from "bun:jsc";
@@ -3969,6 +4002,12 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
     // (If they do, the host's await never finishes and the process exits with nothing printed.)
     expect(await runsFixture("subtle-after-a-disposed-graph.mjs")).toEqual({
       stdout: `{"rejectedInTheGraph":200,"settledInTheHost":2000}`,
+      exitCode: 0,
+    });
+  });
+  test("crypto.subtle operations that its leftover microtasks start stay pending", async () => {
+    expect(await runsFixture("subtle-called-by-a-disposed-graph.mjs")).toEqual({
+      stdout: `{"alive":8,"disposed":[],"host":8}`,
       exitCode: 0,
     });
   });

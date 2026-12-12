@@ -136,7 +136,8 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/runtime/api/` - Bun-specific JS-visible APIs (`BunObject.rs`, `JSBundler.rs`, `Glob`, `Archive`, …)
 - `src/runtime/server/` - `Bun.serve` HTTP/WebSocket server
 - `src/runtime/node/` - Node.js compatibility layer (fs, path, process, Buffer, …)
-- `src/runtime/crypto/` - WebCrypto + `node:crypto` (`EVP.rs`, `HMAC.rs`, `CryptoHasher.rs`, …)
+- `src/runtime/crypto/` - `Bun.CryptoHasher` and `Bun.password`
+- `src/crypto/` - keys, signatures, ciphers, certificates and the algorithms of WebCrypto, without JavaScript; `src/runtime/node/crypto/` (`node:crypto`) and `src/jsc/webcore/SubtleCrypto.rs` (`crypto.subtle`) bind it
 - `src/runtime/webcore/` - Web API implementations (`fetch.rs`, `streams.rs`, `Blob.rs`, `Response.rs`, `Request.rs`, `WebSocket.rs`, …)
 - `src/event_loop/` - Event loop and task management
 - `src/iocp/` - The completion port that a Windows event loop waits on (sockets, pipes, processes, timers)

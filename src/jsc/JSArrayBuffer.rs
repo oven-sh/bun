@@ -6,8 +6,8 @@ use bun_core::strings::{self, CodeUnits, EncodeIntoResult};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 use crate::array_buffer::Bun__allocUint8ArrayForCopy;
-use crate::bindgen::{BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
-use crate::{JSGlobalObject, JSStringView, JSType, JsResult};
+use crate::bindgen::{self, BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
+use crate::{JSGlobalObject, JSStringView, JSType, JSValue, JsResult};
 
 bun_opaque::opaque_handle! {
     /// An `ArrayBuffer` or a `SharedArrayBuffer`.
@@ -129,6 +129,11 @@ unsafe extern "C" {
         capacity: usize,
     ) -> usize;
     fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
+    safe fn Bun__createUninitializedBuffer(
+        global: &JSGlobalObject,
+        length: usize,
+        start: &mut *mut u8,
+    ) -> JSValue;
     fn JSC__JSArrayBufferView__bytes(view: View<'_>, length: &mut usize) -> *mut u8;
     fn JSC__JSArrayBuffer__adoptAsShared<'a>(
         default_realm: &JsHeap<'a>,
@@ -284,6 +289,27 @@ impl<'a> JsLocal<'a, FreshIfFillable<'_>> {
     }
 }
 
+/// The bytes of a buffer, which stay where they are while the heap is borrowed.
+pub struct BorrowedBytes<'h, 'a> {
+    owner: JsLocal<'a, BufferSource>,
+    bytes: RacyBytes<'h>,
+}
+
+impl BorrowedBytes<'_, '_> {
+    #[inline]
+    pub fn racy(&self) -> RacyBytes<'_> {
+        self.bytes
+    }
+}
+
+impl Drop for BorrowedBytes<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.owner.keep_alive();
+        core::hint::black_box(self.bytes);
+    }
+}
+
 /// For bytes that another thread can write meanwhile.
 impl<'a> JsLocal<'a, BufferSource> {
     #[inline]
@@ -295,6 +321,21 @@ impl<'a> JsLocal<'a, BufferSource> {
         self.keep_alive();
         core::hint::black_box(bytes);
         result
+    }
+
+    #[inline]
+    pub fn borrow_bytes<'h>(self, _: &'h JsHeap<'a>) -> BorrowedBytes<'h, 'a> {
+        let mut bytes = RacyBytes::from(&[][..]);
+        // SAFETY: as in `with_racy_bytes`. The result holds `self`.
+        unsafe { JSC__BufferSource__contents(self, &mut bytes) };
+        BorrowedBytes { owner: self, bytes }
+    }
+
+    pub fn is_detached(self) -> bool {
+        match self.downcast::<JSArrayBufferView>() {
+            Some(view) => view.is_detached(),
+            None => (self.downcast::<JSArrayBuffer>()).is_some_and(|it| it.is_detached()),
+        }
     }
 
     /// As many as fit. Returns how many.
@@ -424,6 +465,49 @@ impl<'a> JsHeap<'a> {
         assert!(bytes.len() == length);
         array.keep_alive();
         Ok(array)
+    }
+
+    /// A `Buffer` of what `fill` writes, unless it returns `false`. Its bytes never move, so they leave no copy behind.
+    #[inline]
+    pub fn create_buffer_with(
+        &self,
+        room: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
+    ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
+        let mut start = core::ptr::null_mut();
+        // SAFETY: it only allocates or throws. The buffer has `room` bytes, and is only returned if all are written.
+        let (buffer, bytes) = unsafe {
+            let global = self.global();
+            let buffer = crate::call_zero_is_throw(global, || {
+                Bun__createUninitializedBuffer(global, room, &mut start)
+            })?;
+            let bytes = bun_core::ffi::slice_mut(start.cast::<MaybeUninit<u8>>(), room);
+            (JsLocal::from_extern(buffer, self), bytes)
+        };
+        let mut bytes = BorrowedBuf::from(bytes);
+        let result = match fill(bytes.unfilled()) {
+            true if bytes.len() == room => Some(buffer),
+            true => {
+                let shorter = self.create_buffer_for_secret(bytes.filled());
+                bun_core::secure_zero(bytes.filled_mut());
+                Some(shorter?)
+            }
+            false => None,
+        };
+        buffer.keep_alive();
+        Ok(result)
+    }
+
+    /// As [`create_buffer`](Self::create_buffer), whose first `subarray()` moves the bytes, out of the reach of a later `fill(0)`.
+    pub fn create_buffer_for_secret(
+        &self,
+        bytes: &[u8],
+    ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+        let buffer = self.create_buffer_with(bytes.len(), |mut to| {
+            to.append(bytes);
+            true
+        });
+        Ok(buffer?.unwrap())
     }
 
     /// Without an `ArrayBuffer`. Aborts if `kind` is that of a `DataView`.

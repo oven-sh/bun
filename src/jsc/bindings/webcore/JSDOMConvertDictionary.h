@@ -42,14 +42,4 @@ template<typename T> struct Converter<IDLDictionary<T>> : DefaultConverter<IDLDi
     }
 };
 
-template<typename T> struct JSConverter<IDLDictionary<T>> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const T& dictionary)
-    {
-        return convertDictionaryToJS(lexicalGlobalObject, globalObject, dictionary);
-    }
-};
-
 } // namespace WebCore

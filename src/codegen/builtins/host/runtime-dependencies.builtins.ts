@@ -459,7 +459,14 @@ const eventTargetSources = [
   ...workerConstructors,
 ];
 
-const nodeCryptoBinding = ["native:Cpp:node_crypto_binding.cpp:createNodeCryptoBinding"];
+const usersOfCryptoKeys = [
+  "native:Bindgen:node_crypto_binding.bind.ts:crypto",
+  "%KeyObject%.from",
+  "%Hmac%",
+  "%Cipher%",
+  "%Sign%.prototype.sign",
+  "%Verify%.prototype.verify",
+];
 
 // The run time warns of a promise that is rejected without a handler, and of one that gets its handler afterwards, only where `--unhandled-rejections` is set. No text can name this entry: the build names it for the option.
 const warningsOfRejections = "%WarningsOfRejections%";
@@ -664,16 +671,7 @@ const nativeCalls = [
         onBehalfOf: environmentObjects,
       },
       { file: inBindings("ProcessBindingUV.cpp"), caller: "jsErrname", onBehalfOf: ["process.binding"] },
-      {
-        file: inBindings("node/crypto/JSKeyObjectConstructor.cpp"),
-        caller: "jsKeyObjectConstructor_from",
-        onBehalfOf: nodeCryptoBinding,
-      },
-      {
-        file: inBindings("node/crypto/KeyObject.cpp"),
-        caller: "emitCryptoKeyDeprecationWarning",
-        onBehalfOf: nodeCryptoBinding,
-      },
+      { file: "src/jsc/webcore/GlobalScope.rs", caller: "warn_of", onBehalfOf: usersOfCryptoKeys },
       {
         file: "src/jsc/webcore/EventTarget.rs",
         caller: "warn_of_missing_listener",

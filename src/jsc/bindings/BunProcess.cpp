@@ -72,7 +72,7 @@
 #include "wtf/text/OrdinalNumber.h"
 #include "NodeValidator.h"
 #include "NodeModuleModule.h"
-#include "JSX509Certificate.h"
+#include "GeneratedX509Certificate.h"
 
 #include "AsyncContextFrame.h"
 #include "ErrorCode.h"
@@ -4758,6 +4758,11 @@ inline JSValue processBindingConfig(Zig::GlobalObject* globalObject, JSC::VM& vm
     putDirectNamed(vm, config, "noBrowserGlobals"_s, jsBoolean(false));
     putDirectNamed(vm, config, "bits"_s, jsNumber(64));
     return config;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsIsX509Certificate, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(jsBoolean(callFrame->argument(0).inherits<Bun::Bindgen::Generated::JSX509Certificate>()));
 }
 
 JSValue createCryptoX509Object(JSGlobalObject* globalObject)

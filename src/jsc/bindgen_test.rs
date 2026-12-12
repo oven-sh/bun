@@ -934,6 +934,18 @@ impl TestShape {
     pub(crate) fn inspect_custom(&self) -> String {
         format!("a square of {}", self.side)
     }
+
+    pub(crate) fn triangle(side: u32) -> Self {
+        Self { sides: 3, side }
+    }
+
+    pub(crate) fn get_side(&self) -> u32 {
+        self.side
+    }
+
+    pub(crate) fn get_receiver<'a>(this: JsLocal<'a>, _: &JsHeap<'a>) -> JsLocal<'a> {
+        this
+    }
 }
 
 pub(crate) fn make_shape<'a>(heap: &JsHeap<'a>, sides: u32) -> JsWrapper<'a, TestShape> {

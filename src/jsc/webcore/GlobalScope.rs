@@ -10,11 +10,18 @@ use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
 use crate::js_object::Writable;
-use crate::{JSObject, Stopped, WeakDomContext};
+use crate::{JSObject, JSValue, JsResult, Stopped, WeakDomContext};
 
 #[derive(Default)]
 pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
+    has_warned_of: [Cell<bool>; 2],
+}
+
+#[derive(Clone, Copy)]
+pub enum Deprecation {
+    CryptoKeyInNodeCrypto,
+    KeyObjectFromNonExtractableKey,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -43,6 +50,28 @@ impl GlobalScope {
             heap.set_global_scope_object(this.as_value());
             this
         })
+    }
+
+    /// Once for each realm.
+    #[cold]
+    pub fn warn_of(cx: &mut JsScope<'_>, deprecation: Deprecation) -> JsResult<()> {
+        let this = Self::of(cx.heap.default_realm()).payload_guard();
+        if this.has_warned_of[deprecation as usize].replace(true) {
+            return Ok(());
+        }
+        let (code, message) = match deprecation {
+            Deprecation::CryptoKeyInNodeCrypto => (
+                "DEP0203",
+                "Passing a CryptoKey to node:crypto functions is deprecated.",
+            ),
+            Deprecation::KeyObjectFromNonExtractableKey => (
+                "DEP0204",
+                "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated.",
+            ),
+        };
+        let [message, kind, code] = [message, "DeprecationWarning", code]
+            .map(|it| cx.heap.create_latin1_string(it.as_bytes()).to_js());
+        (cx.global()).emit_warning(message, kind, code, JSValue::UNDEFINED)
     }
 
     // ── events ──

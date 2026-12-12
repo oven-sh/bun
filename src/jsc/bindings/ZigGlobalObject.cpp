@@ -75,6 +75,7 @@
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
 #include "GeneratedCrypto.h"
+#include "GeneratedSubtleCrypto.h"
 #include "GeneratedHtmlRewriter.h"
 #include "GeneratedPrompt.h"
 #include "GeneratedResolveMessage.h"
@@ -110,11 +111,9 @@
 #include "JSCommonJSExtensions.h"
 #include "streams/JSCountQueuingStrategy.h"
 #include "JSDOMConvertBase.h"
-#include "JSDOMConvertUnion.h"
 #include "GeneratedDOMException.h"
 #include "GeneratedEvent.h"
 #include "GeneratedEventTarget.h"
-#include "JSDOMGuardedObject.h"
 #include "JSDOMFile.h"
 #include "GeneratedFormData.h"
 #include "JSDOMOperation.h"
@@ -167,8 +166,6 @@
 #include "streams/BunStreamConsumers.h"
 #include "streams/WebStreamsInternals.h"
 #include "WebCoreJSBuiltins.h"
-#include "webcrypto/JSCryptoKey.h"
-#include "webcrypto/JSSubtleCrypto.h"
 #include "ZigSourceProvider.h"
 #include "UtilInspect.h"
 #include "Base64Helpers.h"
@@ -179,20 +176,6 @@
 #include "SharedEnvStore.h"
 #include "NodeModuleModule.h"
 #include <JavaScriptCore/JSCBytecodeCacheVersion.h>
-#include "JSX509Certificate.h"
-#include "JSSign.h"
-#include "JSVerify.h"
-#include "JSHmac.h"
-#include "JSHash.h"
-#include "JSDiffieHellman.h"
-#include "JSDiffieHellmanGroup.h"
-#include "JSECDH.h"
-#include "JSCipher.h"
-#include "JSKeyObject.h"
-#include "JSSecretKeyObject.h"
-#include "JSAsymmetricKeyObjectPrototype.h"
-#include "JSPublicKeyObject.h"
-#include "JSPrivateKeyObject.h"
 #include "JSS3File.h"
 #include "S3Error.h"
 #include "ProcessBindingBuffer.h"
@@ -1690,7 +1673,6 @@ JSC_DEFINE_CUSTOM_GETTER(AbortSignal_getter,
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ByteLengthQueuingStrategy)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CountQueuingStrategy)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DecompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableByteStreamController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream)
@@ -1698,7 +1680,6 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBReader)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBRequest)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultReader)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(SubtleCrypto);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextDecoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStream)
@@ -2069,31 +2050,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateUninitializedArrayBuffer,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSArrayBuffer::create(globalObject->vm(), globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(arrayBuffer))));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
-{
-    // Node brand-checks the receiver: Crypto.prototype.subtle on anything but
-    // the crypto global throws ERR_INVALID_THIS. Resolve through
-    // defaultGlobalObject so vm-context lexical globals still find the singleton.
-    auto* global = defaultGlobalObject(lexicalGlobalObject);
-    if (JSValue::decode(thisValue) != global->cryptoObject()) [[unlikely]] {
-        auto& vm = JSC::getVM(lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type Crypto"_s);
-    }
-    return JSValue::encode(global->subtleCrypto());
-}
-
 extern "C" JSC::EncodedJSValue ExpectMatcherUtils_createSigleton(JSC::JSGlobalObject* lexicalGlobalObject);
-
-// Do nothing.
-// This is consistent with Node.js
-// This makes libraries polyfilling `globalThis.crypto.subtle` not throw.
-JSC_DEFINE_CUSTOM_SETTER(setterSubtleCrypto,
-    (JSC::JSGlobalObject*, JSC::EncodedJSValue,
-        JSC::EncodedJSValue, JSC::PropertyName))
-{
-    return true;
-}
 
 JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetUserAgent, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
@@ -2435,73 +2392,8 @@ void GlobalObject::finishCreation(VM& vm)
              Bun::initJSDirentClassStructure(init);
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSX509CertificateClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
-             setupX509CertificateClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSWebViewClassStructure), [](LazyClassStructure::Initializer& init) {
              Bun::setupJSWebViewClassStructure(init);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSSignClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             setupJSSignClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSVerifyClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             setupJSVerifyClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSDiffieHellmanClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             Bun::setupDiffieHellmanClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSDiffieHellmanGroupClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             Bun::setupDiffieHellmanGroupClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSECDHClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             Bun::setupECDHClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSHmacClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             setupJSHmacClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSHashClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             setupJSHashClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSCipherClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeCrypto, Abort, void)
-             setupCipherClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSKeyObjectClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
-             setupKeyObjectClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSSecretKeyObjectClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
-             setupSecretKeyObjectClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSPublicKeyObjectClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
-             setupPublicKeyObjectClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSPrivateKeyObjectClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
-             setupPrivateKeyObjectClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSConnectionsListClassStructure), [](LazyClassStructure::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(HttpParser, Abort, void)
@@ -2792,30 +2684,12 @@ void GlobalObject::finishCreation(VM& vm)
     };
 
     static const LazyPropertyInit<JSObject> lazyObjectInits[] = {
-        { OBJECT_OFFSETOF(GlobalObject, m_JSAsymmetricKeyObjectPrototype), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
-             setupAsymmetricKeyObjectPrototype(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSDOMFileConstructor), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              JSObject* fileConstructor = Bun::createJSDOMFileConstructor(init.vm, init.owner);
              init.set(fileConstructor);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_cryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             JSC::JSGlobalObject* globalObject = init.owner;
-             JSObject* crypto = JSValue::decode(CryptoObject__create(globalObject)).getObject();
-             // Node defines `subtle` on Crypto.prototype with a brand check, not on
-             // the instance; the getter above enforces the brand.
-             JSObject* prototype = crypto->getPrototypeDirect().getObject();
-             // A program compiled ahead of time counts `subtle` among what the prototype has, and may have made it immutable before this first read of `crypto`.
-             AllowLazyMaterializationOfImmutableProperties allowMaterialization(init.vm);
-             prototype->putDirectCustomAccessor(
-                 init.vm,
-                 Identifier::fromString(init.vm, "subtle"_s),
-                 JSC::CustomGetterSetter::create(init.vm, getterSubtleCrypto, setterSubtleCrypto),
-                 PropertyAttribute::DontDelete | PropertyAttribute::CustomAccessor);
-
-             init.set(crypto);
+             init.set(JSValue::decode(CryptoObject__create(init.owner)).getObject());
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_lazyTestModuleObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, Abort, void)
@@ -2871,10 +2745,6 @@ void GlobalObject::finishCreation(VM& vm)
              // As for `process` below: require("bun") comes to the object without the name.
              if (init.vm.hasCompiledCode()) [[unlikely]]
                  JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "Bun"_s).impl(), bunObject);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_subtleCryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             auto& global = *static_cast<Zig::GlobalObject*>(init.owner);
-             init.set(toJSNewlyCreated(init.owner, &global, SubtleCrypto::create(global.scriptExecutionContext())).getObject());
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_performanceObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              init.set(asObject(Bun::Bindgen::Generated::JSPerformance::createForRealm(init.owner)));
@@ -3703,14 +3573,6 @@ void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     for (auto& structure : thisObject->m_domStructures)
         visitor.append(structure);
 
-    {
-        // The GC thread has to grab the GC lock even though it is not mutating the containers.
-        Locker locker { thisObject->m_gcLock };
-
-        for (auto& guarded : thisObject->m_guardedObjects)
-            guarded->visitAggregate(visitor);
-    }
-
     // The LazyProperty / LazyClassStructure / WriteBarrier members (the vast
     // majority) are visited from an offset table by one loop; the handful of
     // other member types keep an explicit call.
@@ -3837,32 +3699,6 @@ template void GlobalObject::visitOutputConstraints(JSCell*, SlotVisitor&);
 // {
 //     uncheckedDowncast<Zig::GlobalObject>(cell)->Zig::GlobalObject::~Zig::GlobalObject();
 // }
-
-// template<typename Visitor>
-// void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
-// {
-//     Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(cell);
-//     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
-//     Base::visitChildren(thisObject, visitor);
-
-//     {
-//         // The GC thread has to grab the GC lock even though it is not mutating the containers.
-//         Locker locker { thisObject->m_gcLock };
-
-//         for (auto& structure : thisObject->m_structures.values())
-//             visitor.append(structure);
-
-//         for (auto& guarded : thisObject->m_guardedObjects)
-//             guarded->visitAggregate(visitor);
-//     }
-
-//     for (auto& constructor : thisObject->constructors().array())
-//         visitor.append(constructor);
-
-//     thisObject->m_builtinInternalFunctions.visit(visitor);
-// }
-
-// DEFINE_VISIT_CHILDREN(Zig::GlobalObject);
 
 void GlobalObject::clearModuleRegistry()
 {
@@ -5024,14 +4860,6 @@ void GlobalObject::prepareForDestruction()
     context->prepareForDestruction(this);
 }
 
-void GlobalObject::clearDOMGuardedObjects()
-{
-    // No lock: clear() takes the GC lock itself when it removes the entry (JSDOMGlobalObject).
-    auto guardedObjectsCopy = m_guardedObjects;
-    for (auto& guarded : guardedObjectsCopy)
-        guarded->clear();
-}
-
 void GlobalObject::forbidExecution()
 {
     auto& vm = this->vm();
@@ -5164,9 +4992,6 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
     Ref<WTF::RunLoop> runLoop = vm.runLoop();
 
     Bun__InspectorConnection__disconnectAllOnExit(globalObject);
-    // Deferred promises (DOMGuardedObject) hold JSC::Weak handles, which are cleared with the heap
-    // alive — WebCore's ~WorkerOrWorkletScriptController does the same right before its VM goes.
-    globalObject->clearDOMGuardedObjects();
     gcUnprotect(globalObject);
     globalObject = nullptr;
 
@@ -5190,8 +5015,6 @@ extern "C" void WebWorker__teardownJSCVM(Zig::GlobalObject* globalObject)
     Ref context = *globalObject->scriptExecutionContext();
 
     vm.deleteAllCode(JSC::DeleteAllCodeEffort::PreventCollectionAndDeleteAllCode);
-    // See Zig__GlobalObject__destructOnExit.
-    globalObject->clearDOMGuardedObjects();
     gcUnprotect(globalObject);
     globalObject = nullptr;
 

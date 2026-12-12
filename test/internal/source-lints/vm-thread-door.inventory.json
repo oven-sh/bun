@@ -4,12 +4,6 @@
       "Shared"
     ]
   },
-  "src/jsc/CppTask.rs": {
-    "WorkPool::schedule*": 1,
-    "owned_task!": [
-      "ConcurrentCppTask"
-    ]
-  },
   "src/jsc/Debugger.rs": {
     "thread spawn": 1
   },
@@ -185,11 +179,6 @@
   },
   "src/runtime/node/memory_pressure.rs": {
     "thread spawn": 1
-  },
-  "src/runtime/node/node_crypto_binding.rs": {
-    "unsafe impl Send": [
-      "OwnedCtx"
-    ]
   },
   "src/runtime/node/node_fs.rs": {
     "WorkPool::schedule*": 3,

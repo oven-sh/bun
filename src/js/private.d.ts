@@ -2700,40 +2700,9 @@ interface Worker extends EventTarget {
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
 }
 
-// node:crypto. src/jsc/bindings/node/crypto/*.cpp (JSSign, JSVerify, JSHash, JSHmac, JSCipher ..)
+// node:crypto
 declare namespace $Node {
   type CryptoData = string | AnyView;
-
-  interface NativeSign {
-    init(algorithm: string): void;
-    /** Answers `self`. */
-    update<T>(self: T, data: CryptoData, encoding?: string): T;
-    sign(options: unknown, encoding?: string): Buffer | string;
-  }
-  interface NativeVerify {
-    init(algorithm: string): void;
-    update<T>(self: T, data: CryptoData, encoding?: string): T;
-    verify(options: unknown, signature: CryptoData, signatureEncoding?: string): boolean;
-  }
-  interface NativeHash {
-    /** `throwIfFinalized` false: a chunk that comes after `digest()` is dropped, and the answer is `undefined`. */
-    update<T>(self: T, data: CryptoData, encoding?: string): T;
-    update<T>(self: T, data: CryptoData, encoding: string | undefined, throwIfFinalized: false): T | undefined;
-    digest(outputEncoding?: string | null, finalize?: boolean): Buffer | string;
-  }
-  interface NativeHmac {
-    update<T>(self: T, data: CryptoData, encoding?: string): T;
-    update<T>(self: T, data: CryptoData, encoding: string | undefined, throwIfFinalized: false): T | undefined;
-    digest(outputEncoding?: string | null): Buffer | string;
-  }
-  interface NativeCipher {
-    update(data: CryptoData, inputEncoding?: string): Buffer;
-    final(): Buffer;
-    setAutoPadding(autoPadding?: boolean): void;
-    getAuthTag(): Buffer;
-    setAuthTag(tag: CryptoData, encoding?: string): void;
-    setAAD(data: CryptoData, options?: { plaintextLength?: number; encoding?: string }): void;
-  }
 }
 
 // The native handles of `node:quic`: src/runtime/node/quic/quic.bind.ts, endpoint.rs, session.rs, stream.rs

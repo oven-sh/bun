@@ -820,6 +820,19 @@ pub fn secure_zero(bytes: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// As [`secure_zero`], for room of which it is not known how much has been written.
+#[inline]
+pub fn secure_zero_uninit<T>(room: &mut [core::mem::MaybeUninit<T>]) {
+    // A `memset` of nothing is slow at an address that is not mapped.
+    if room.is_empty() {
+        return;
+    }
+    // SAFETY: any bytes make a `MaybeUninit`.
+    unsafe { room.as_mut_ptr().write_bytes(0, room.len()) };
+    core::hint::black_box(room.as_mut_ptr());
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Memory is typically not decommitted immediately when freed. Sensitive
 /// information kept in memory can be read until the OS decommits it or the
 /// allocator reuses it. Zero it before dropping.

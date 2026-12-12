@@ -424,11 +424,11 @@ describe("TLS certificate name matching: fetch() / checkServerIdentity / checkHo
   const dn = (cn: string) => seq(set(seq(oid("550403"), tlv(0x0c, Buffer.from(cn)))));
 
   type San = ["dns" | "ip" | "email" | "uri", string];
-  function makeCert(cn: string, sans: San[]) {
+  function makeCert(cn: string, sans: San[], hasExtension = sans.length > 0) {
     const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     const subject = dn(cn);
     let exts = Buffer.alloc(0);
-    if (sans.length) {
+    if (hasExtension) {
       const enc: Record<San[0], (v: string) => Buffer> = {
         dns: v => tlv(0x82, Buffer.from(v)),
         ip: v => tlv(0x87, Buffer.from(v.split(".").map(Number))),
@@ -1074,6 +1074,25 @@ describe("TLS certificate name matching: fetch() / checkServerIdentity / checkHo
         checkHost: checkHostMatch,
         fetch: csiMatch ? { ok: true } : { ok: false, code: "ERR_TLS_CERT_ALTNAME_INVALID" },
       });
+    });
+
+    // As of v26.12.1.
+    it("an extension without names", async () => {
+      const m = makeCert("empty.a.test", [], true);
+      expect({ csi: csi(m.x509, "empty.a.test"), fetch: await fetchOk(m, "empty.a.test") }).toEqual({
+        csi: false,
+        fetch: { ok: false, code: "ERR_TLS_CERT_ALTNAME_INVALID" },
+      });
+
+      using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, tls: m, socket: { data() {} } });
+      const reason = Promise.withResolvers<string | undefined>();
+      using _ = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: listener.port,
+        tls: { ca: m.cert, serverName: "empty.a.test" },
+        socket: { data() {}, handshake: socket => reason.resolve(socket.getAuthorizationError()?.message), error() {} },
+      });
+      expect(await reason.promise).toEndWith("Host: empty.a.test. is not in the cert's altnames: DNS:");
     });
   });
 

@@ -1,4 +1,5 @@
 // Instances of the host's classes that have no public constructor: what a server, a connection, a child process or a handler is given.
+import { createPrivateKey, createPublicKey, createSecretKey, X509Certificate } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { join } from "node:path";
@@ -365,6 +366,18 @@ const openers: (Open & { className?: string })[] = [
   constructBinding("native:Bindgen:MIMEType.bind.ts:MIMEType", "text/plain;a=b"),
   constructBinding("native:Bindgen:MIMEType.bind.ts:MIMEParams"),
   realm => ({ value: new (bindingOf(realm, "native:Bindgen:SecureContext.bind.ts:SecureContext"))({}), close: noop }),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:Hash", "sha256"),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:Hmac", "sha256", "key"),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:Sign", "sha256"),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:Verify", "sha256"),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:Cipher", false, "aes-128-gcm", "0123456789abcdef", "0123456789ab"),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:DiffieHellman", "17", "hex", 5),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:DiffieHellmanGroup", "modp5"),
+  constructBinding("native:Bindgen:node_crypto_binding.bind.ts:ECDH", "prime256v1"),
+  () => ({ value: createSecretKey("0123456789abcdef", "latin1"), close: noop }),
+  () => ({ value: createPublicKey(readKey("agent1-key.pem")), close: noop }),
+  () => ({ value: createPrivateKey(readKey("agent1-key.pem")), close: noop }),
+  () => ({ value: new X509Certificate(readKey("agent1-cert.pem")), close: noop }),
   openRewriterValue((rewriter, handler) => rewriter.on("p", { element: handler })),
   openRewriterValue((rewriter, handler) => rewriter.on("p", { comments: handler })),
   openRewriterValue((rewriter, handler) => rewriter.on("p", { text: handler })),
@@ -380,6 +393,7 @@ const openers: (Open & { className?: string })[] = [
   () => ({ value: jestOf().expectTypeOf({ a: 1 }), close: noop }),
   () => ({ value: jestOf().test.skip, close: noop }),
   () => ({ value: crypto, close: noop }),
+  () => ({ value: crypto.subtle, close: noop }),
   () => ({ value: new Bun.Transpiler(), close: noop }),
   () => ({ value: new Bun.Glob("*.txt"), close: noop }),
   () => ({ value: new Bun.ArrayBufferSink(), close: noop }),

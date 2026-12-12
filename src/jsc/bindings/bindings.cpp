@@ -147,8 +147,8 @@
 #include "JavaScriptCore/AOTMembersLeftOut.h"
 #include "GeneratedDOMURL.h"
 #include "GeneratedFetchHeaders.h"
-#include "JSCryptoKey.h"
-#include "JSKeyObject.h"
+#include "GeneratedKeyObject.h"
+#include "GeneratedSubtleCrypto.h"
 
 #include <string_view>
 #include <bun-usockets/src/internal/internal.h>
@@ -160,7 +160,6 @@
 
 #include "wtf/text/AtomString.h"
 #include "wtf/Scope.h"
-#include "JSDOMPromiseDeferred.h"
 #include "JavaScriptCore/TestRunnerUtils.h"
 #include "JavaScriptCore/DateInstance.h"
 #include "JavaScriptCore/RegExpObject.h"
@@ -1694,17 +1693,12 @@ static std::optional<bool> temporalObjectsDequal(JSC::JSObject* o1, JSC::JSObjec
 // either. Own properties are still compared afterwards, like node does.
 static bool keyObjectsDequal(JSC::JSObject* o1, JSC::JSObject* o2)
 {
-    auto* key1 = dynamicDowncast<Bun::JSKeyObject>(o1);
-    auto* key2 = dynamicDowncast<Bun::JSKeyObject>(o2);
-    if (key1 || key2)
-        return key1 && key2 && key1->handle().equals(key2->handle()).value_or(false);
-
-    auto* cryptoKey1 = dynamicDowncast<JSCryptoKey>(o1);
-    auto* cryptoKey2 = dynamicDowncast<JSCryptoKey>(o2);
-    if (cryptoKey1 || cryptoKey2)
-        return cryptoKey1 && cryptoKey2 && Bun::KeyObject::cryptoKeysEqual(cryptoKey1->wrapped(), cryptoKey2->wrapped());
-
-    return true;
+    using namespace Bun::Bindgen::Generated;
+    if (auto* key = dynamicDowncast<JSKeyObject>(o1))
+        return key->isSameKeyAs(o2);
+    if (auto* key = dynamicDowncast<JSCryptoKey>(o1))
+        return key->isSameKeyAs(o2);
+    return !o2->inherits<JSKeyObject>() && !o2->inherits<JSCryptoKey>();
 }
 
 // The per-type comparisons (Map, Set, Date, typed arrays, ...) are compiled once
@@ -4221,6 +4215,11 @@ JSC::JSPromise* JSC__JSPromise__resolvedPromise(JSC::JSGlobalObject* globalObjec
 [[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__setHandled(JSC::JSPromise* promise)
 {
     promise->markAsHandled();
+}
+
+[[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__fulfill(JSC::JSPromise* promise, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+{
+    promise->fulfill(JSC::getVM(globalObject), JSC::JSValue::decode(value));
 }
 
 [[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__pipeFrom(JSC::JSPromise* promise, JSC::JSGlobalObject* globalObject, JSC::JSPromise* from)

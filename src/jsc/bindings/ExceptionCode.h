@@ -75,7 +75,6 @@ enum ExceptionCode : uint8_t {
 
     // Node errors
     InvalidThisError,
-    CryptoOperationFailedError,
 };
 
 } // namespace WebCore
@@ -122,8 +121,7 @@ template<> struct EnumTraits<WebCore::ExceptionCode> {
         WebCore::ExceptionCode::JSSyntaxError,
         WebCore::ExceptionCode::StackOverflowError,
         WebCore::ExceptionCode::ExistingExceptionError,
-        WebCore::ExceptionCode::InvalidThisError,
-        WebCore::ExceptionCode::CryptoOperationFailedError>;
+        WebCore::ExceptionCode::InvalidThisError>;
 };
 
 } // namespace WTF

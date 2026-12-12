@@ -1,14 +1,9 @@
 //! `tls.checkServerIdentity(hostname, cert)` for the SQL drivers and the Redis client.
 
 use crate::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine, bun_string_jsc};
-use bun_boringssl_sys::{SSL, X509};
+use bun_boringssl_sys::SSL;
 use bun_jsc::ErrorCode;
 use bun_uws::AnySocket;
-
-unsafe extern "C" {
-    // Also declared in `bun_runtime::api::bun::x509`, which is above this crate.
-    safe fn Bun__X509__toJSLegacyEncoding(cert: &X509, global: &JSGlobalObject) -> JSValue;
-}
 
 pub fn callback_of(global: &JSGlobalObject, tls: JSValue) -> JsResult<Option<JSValue>> {
     if !tls.is_object() {
@@ -54,7 +49,7 @@ fn verdict(
     let Some(cert) = ssl.and_then(SSL::peer_leaf_certificate) else {
         return Ok(Some(no_verdict(global)));
     };
-    let cert = bun_jsc::from_js_host_call(global, || Bun__X509__toJSLegacyEncoding(cert, global))?;
+    let cert = global.create_legacy_certificate(cert)?;
     let hostname = bun_string_jsc::create_utf8_for_js(global, hostname)?;
     let result = callback.call(global, JSValue::UNDEFINED, &[hostname, cert])?;
     if callback.call_may_have_been_dropped(global) {

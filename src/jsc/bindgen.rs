@@ -7,6 +7,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_core::Environment;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 use crate::js_value::Iteration;
 use crate::virtual_machine::VirtualMachine;
@@ -221,6 +222,37 @@ impl<'a> JsHeap<'a> {
             .ok_or_else(|| self.memory_allocation_failed())
     }
 
+    /// As [`try_create_latin1_string`](Self::try_create_latin1_string). Aborts unless `fill` writes `length` characters.
+    #[inline]
+    pub fn try_create_latin1_string_with(
+        &self,
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>),
+    ) -> Result<'a, JsLocal<'a, JSString>> {
+        let fill = |room: &mut [core::mem::MaybeUninit<u8>]| {
+            let mut characters = BorrowedBuf::from(room);
+            fill(characters.unfilled());
+            assert!(characters.len() == length);
+        };
+        if length < 2 {
+            let mut room = [core::mem::MaybeUninit::new(0)];
+            fill(&mut room[..length]);
+            // SAFETY: it has been initialized from the start.
+            let character = unsafe { room[0].assume_init() };
+            return Ok(self.create_latin1_string(&[character][..length]));
+        }
+        if length > bun_core::String::max_length() {
+            return Err(self.string_too_long());
+        }
+        // SAFETY: there is room for `length` characters, and `fill` has written them all if it returns.
+        let string = unsafe {
+            JSString::try_create_latin1_with(self.global_object(), length, |start| {
+                fill(bun_core::ffi::slice_mut(start.cast(), length));
+            })
+        };
+        (string.map(JsLocal::from_raw)).ok_or_else(|| self.memory_allocation_failed())
+    }
+
     #[inline]
     pub fn create_string(&self, string: bun_core::String) -> Result<'a, JsLocal<'a, JSString>> {
         JsLocal::from_js_result(crate::StringJsc::into_js(string, self.global_object()))
@@ -246,7 +278,7 @@ impl<'a> JsHeap<'a> {
 
     /// At most [`JSString::MAX_LENGTH`] characters. `None` when they cannot be allocated.
     #[inline]
-    fn try_copy_latin1(&self, latin1: &[u8]) -> Option<JsLocal<'a, JSString>> {
+    pub(crate) fn try_copy_latin1(&self, latin1: &[u8]) -> Option<JsLocal<'a, JSString>> {
         let global = self.global_object();
         Some(JsLocal::from_raw(match *latin1 {
             [] => JSValue::js_empty_string(global),
@@ -379,6 +411,25 @@ impl<'a> JsHeap<'a> {
         JsLocal::from_js_result(JSValue::create_buffer_from_box(self.global_object(), bytes))
     }
 
+    /// As [`create_buffer_from_box`](Self::create_buffer_from_box), with the capacity to spare.
+    #[inline]
+    pub fn create_buffer_from_vec(&self, bytes: Vec<u8>) -> Result<'a, JsLocal<'a, BufferSource>> {
+        JsLocal::from_js_result(JSValue::create_buffer(self.global_object(), bytes))
+    }
+
+    /// An `ArrayBuffer` that takes over the allocation of `bytes`.
+    #[inline]
+    pub fn create_array_buffer_from_vec(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<'a, JsLocal<'a, BufferSource>> {
+        JsLocal::from_js_result(ArrayBuffer::from_default_allocator(
+            self.global_object(),
+            crate::JSType::ArrayBuffer,
+            bytes,
+        ))
+    }
+
     /// An `Error` for the body to return. It is thrown after that.
     #[cold]
     pub fn error(&self, args: core::fmt::Arguments<'_>) -> Error<'a> {
@@ -389,6 +440,17 @@ impl<'a> JsHeap<'a> {
     #[cold]
     pub fn type_error(&self, args: core::fmt::Arguments<'_>) -> Error<'a> {
         Error::unthrown(self.global_object().create_type_error_instance(args))
+    }
+
+    /// As [`error`](Self::error), for a message that can hold an unpaired surrogate.
+    #[cold]
+    pub fn error_of_parts<const N: usize>(
+        &self,
+        parts: [bun_core::EncodedSlice<'_>; N],
+    ) -> Error<'a> {
+        Error::with_message_of_parts(&parts, |message| {
+            crate::StringJsc::to_error_instance(message, self.global_object())
+        })
     }
 
     /// As [`type_error`](Self::type_error), for a message that can hold an unpaired surrogate.
@@ -653,6 +715,19 @@ impl<'a> Error<'a> {
                 JSValue::ZERO
             }
         }
+    }
+
+    /// What `catch` gets. It does not get a termination.
+    #[cold]
+    pub fn into_value(self, cx: &mut JsScope<'a>) -> crate::JsResult<JsLocal<'a>> {
+        let global = cx.global();
+        let value = match self.0 {
+            ErrorState::Pending(JsError::Terminated) => return Err(JsError::Terminated),
+            _ if global.has_pending_termination_exception() => return Err(JsError::Thrown),
+            ErrorState::Pending(error) => global.take_error(error),
+            ErrorState::ToThrow(value) => value,
+        };
+        Ok(JsLocal::from_raw(value))
     }
 
     /// Throws it now, for a caller that is not a generated thunk.
@@ -995,6 +1070,29 @@ impl<'a> JsLocal<'a, JSString> {
             return Ok(crate::JSStringView { cell, owner, view });
         }
         cell.view(heap.global_object()).map_err(Error::pending)
+    }
+
+    /// What `find` has under this name, in a table whose names are ASCII and have fewer than 64 characters.
+    #[inline]
+    pub fn look_up<T>(self, heap: &JsHeap<'a>, find: impl FnOnce(&[u8]) -> T) -> Result<'a, T> {
+        const LONGER_THAN_ANY: usize = 64;
+        let copy;
+        let name = match self.flat_latin1() {
+            Some(name) => name.characters(),
+            None => {
+                copy = self.start_as_utf8(heap, LONGER_THAN_ANY)?;
+                &copy
+            }
+        };
+        let found = find(&name[..name.len().min(LONGER_THAN_ANY)]);
+        self.keep_alive();
+        Ok(found)
+    }
+
+    #[cold]
+    fn start_as_utf8(self, heap: &JsHeap<'a>, units: usize) -> Result<'a, Vec<u8>> {
+        let text = self.view(heap)?;
+        Ok(text.to_encoded_slice().trunc(units).to_utf8().to_vec())
     }
 
     /// How many of the first characters were written to `characters`: all that fit. Nothing is resolved.

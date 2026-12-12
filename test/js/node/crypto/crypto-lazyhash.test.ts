@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Hash, createHash, createHmac } from "crypto";
+import { once } from "events";
 import { Transform } from "stream";
 
 describe("LazyHash quirks", () => {
@@ -15,12 +16,14 @@ describe("LazyHash quirks", () => {
 test.each([
   ["Hash", () => createHash("sha256")],
   ["Hmac", () => createHmac("sha256", "key")],
-])("%s drops a chunk written after digest()", async (_, make) => {
+])("%s fails on a chunk written after digest()", async (_, make) => {
   const hash = make();
   hash.update("x");
   hash.digest();
+  const emitted = once(hash, "error");
   const { promise, resolve } = Promise.withResolvers();
-  expect(hash.write("late", resolve)).toBe(true);
-  expect(await promise).toBeNil();
+  hash.write("late", resolve);
+  expect(await promise).toMatchObject({ code: "ERR_CRYPTO_HASH_UPDATE_FAILED", message: "Hash update failed" });
+  expect(await emitted).toEqual([await promise]);
   expect(() => hash.update("late")).toThrow(expect.objectContaining({ code: "ERR_CRYPTO_HASH_FINALIZED" }));
 });

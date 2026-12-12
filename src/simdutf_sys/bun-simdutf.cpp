@@ -56,6 +56,11 @@ SIMDUTFResult simdutf__convert_utf16le_to_utf8_with_errors(const char16_t* buf,
     return { res.error, res.count };
 }
 
+void simdutf__to_well_formed_utf16le(const char16_t* input, size_t length, char16_t* output)
+{
+    simdutf::to_well_formed_utf16le(input, length, output);
+}
+
 size_t simdutf__utf8_length_from_utf16le(const char16_t* input, size_t length)
 {
     return simdutf::utf8_length_from_utf16le(input, length);

@@ -525,6 +525,16 @@ export const TestSquare = b.class({
     "@@inspectCustom": { returns: b.string.utf8 },
   },
 });
+/** A constructor that returns the struct of the base, `inheritsToStringTag`, and the `invalidThis` of a getter. */
+export const TestTriangle = b.class({
+  extends: TestShape,
+  inheritsToStringTag: true,
+  construct: { args: { side: b.u32 }, rustName: "triangle" },
+  proto: {
+    side: { getter: b.u32, invalidThis: "throwAsNode" },
+    receiver: { getter: b.any, capability: "heap", invalidThis: "accept" },
+  },
+});
 export const makeShape = b.fn({ args: { sides: b.u32 }, returns: TestShape, capability: "heap" });
 export const makeSquare = b.fn({ args: { side: b.u32 }, returns: TestSquare, capability: "heap" });
 /** Made with the global object alone. */

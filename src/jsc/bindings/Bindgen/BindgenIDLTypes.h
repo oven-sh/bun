@@ -14,8 +14,7 @@ struct MimallocMalloc;
 
 namespace Bun::Bindgen {
 
-// Like `IDLAny`, but always stored as a raw `JSValue`. This should only be
-// used in contexts where the `JSValue` will be stored on the stack.
+// A raw `JSValue`, for where it is stored on the stack.
 struct IDLRawAny : WebCore::IDLType<JSC::JSValue> {
     // Storage in a sequence is explicitly unsupported, as this would create a
     // `Vector<JSValue>`, whose contents are invisible to the GC.

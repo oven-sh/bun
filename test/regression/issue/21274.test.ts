@@ -6,7 +6,7 @@ test("#21274", () => {
   const buff = Buffer.from(base64cert, "base64");
   const cert = new X509Certificate(buff);
 
-  expect(cert.subject).toBeUndefined();
+  expect(cert.subject).toBe("");
   expect(cert.subjectAltName).toEqual(
     "DNS:*.lifecycle-prober-prod-89308e4e-9927-4280-9e14-3330f6900396.asia-northeast1.managedkafka.gmk-lifecycle-prober-prod-1.cloud.goog",
   );

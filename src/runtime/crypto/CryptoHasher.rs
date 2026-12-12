@@ -116,112 +116,7 @@ pub(crate) enum CryptoHasher {
     Zig(CryptoHasherZig),
 }
 
-// HOST_EXPORT(Bun__CryptoHasherExtern__getByName, c)
-pub(crate) fn get_by_name(name: &[u8]) -> Option<Box<crate::crypto::crypto_hasher::CryptoHasher>> {
-    if let Some(inner) = CryptoHasherZig::init(name) {
-        return Some(Box::new(CryptoHasher::Zig(inner)));
-    }
-
-    let algorithm = evp::lookup_ignore_case(name)?;
-
-    match algorithm {
-        evp::Algorithm::Ripemd160
-        | evp::Algorithm::Blake2b256
-        | evp::Algorithm::Blake2b512
-        | evp::Algorithm::Sha512_224 => {
-            if let Some(md) = algorithm.md() {
-                return Some(Box::new(CryptoHasher::Evp(ApartBox::new(EVP::init(
-                    algorithm, md,
-                )))));
-            }
-        }
-        _ => {
-            return None;
-        }
-    }
-
-    None
-}
-
 impl CryptoHasher {
-    // ── Extern: For using only CryptoHasherZig in c++ ──────────────────────
-
-    #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn Bun__CryptoHasherExtern__getFromOther(
-        other_handle: &CryptoHasher,
-    ) -> Option<Box<CryptoHasher>> {
-        match other_handle {
-            CryptoHasher::Zig(other) => Some(Box::new(CryptoHasher::Zig(other.copy()))),
-            CryptoHasher::Evp(other) => {
-                let evp = match other.copy() {
-                    Ok(e) => e,
-                    Err(_) => return None,
-                };
-                Some(Box::new(CryptoHasher::Evp(ApartBox::new(evp))))
-            }
-            _ => None,
-        }
-    }
-
-    /// C++ gives back a `Box` it got from `getByName` / `getFromOther`, never null.
-    #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn Bun__CryptoHasherExtern__destroy(handle: Box<CryptoHasher>) {
-        drop(handle);
-    }
-
-    #[bun_uws::uws_callback(export = "Bun__CryptoHasherExtern__update")]
-    pub(crate) fn extern_update(&mut self, input: &[u8]) -> bool {
-        match self {
-            CryptoHasher::Zig(zig) => {
-                zig.update(input);
-                true
-            }
-            CryptoHasher::Evp(evp) => {
-                evp.update(input);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    #[bun_uws::uws_callback(export = "Bun__CryptoHasherExtern__digest")]
-    pub(crate) fn extern_digest(&mut self, digest_buf: &mut [u8]) -> u32 {
-        let buf_len = digest_buf.len();
-        match self {
-            CryptoHasher::Zig(zig) => {
-                let res = zig.final_with_len(digest_buf, buf_len);
-                u32::try_from(res.len()).expect("int cast")
-            }
-            CryptoHasher::Evp(evp) => {
-                let res = evp.r#final(digest_buf);
-                u32::try_from(res.len()).expect("int cast")
-            }
-            _ => 0,
-        }
-    }
-
-    #[bun_uws::uws_callback(export = "Bun__CryptoHasherExtern__getDigestSize", no_catch)]
-    pub(crate) fn extern_digest_size(&self) -> u32 {
-        match self {
-            CryptoHasher::Zig(inner) => inner.digest_length as u32,
-            CryptoHasher::Evp(inner) => inner.size() as u32,
-            _ => 0,
-        }
-    }
-
-    #[bun_uws::uws_callback(export = "Bun__CryptoHasherExtern__isXof", no_catch)]
-    pub(crate) fn extern_is_xof(&self) -> bool {
-        match self {
-            CryptoHasher::Zig(inner) => matches!(
-                inner.algorithm,
-                evp::Algorithm::Shake128 | evp::Algorithm::Shake256
-            ),
-            _ => false,
-        }
-    }
-
-    // ── JS ─────────────────────────────────────────────────────────────────
-
     #[cold]
     fn hmac_consumed<'a>(heap: &JsHeap<'a>) -> bindgen::Error<'a> {
         heap.error(format_args!(
@@ -575,7 +470,14 @@ impl CryptoHasherZig {
         None
     }
 
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn is_xof(&self) -> bool {
+        matches!(
+            self.algorithm,
+            evp::Algorithm::Shake128 | evp::Algorithm::Shake256
+        )
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         macro_rules! arm {
             ($ty:ty, $self:expr, $bytes:expr) => {
                 if $self.algorithm == <$ty as ZigHashAlgo>::ALGORITHM {
@@ -592,7 +494,7 @@ impl CryptoHasherZig {
         unreachable!();
     }
 
-    fn copy(&self) -> CryptoHasherZig {
+    pub(crate) fn copy(&self) -> CryptoHasherZig {
         macro_rules! arm {
             ($ty:ty, $self:expr) => {
                 if $self.algorithm == <$ty as ZigHashAlgo>::ALGORITHM {
@@ -612,7 +514,7 @@ impl CryptoHasherZig {
         unreachable!();
     }
 
-    fn final_with_len<'a>(
+    pub(crate) fn final_with_len<'a>(
         &mut self,
         output_digest_slice: &'a mut [u8],
         res_len: usize,

@@ -1,5 +1,5 @@
 #![feature(adt_const_params, allocator_ext, ascii_char)]
-#![feature(core_io, core_io_borrowed_buf, vec_split_at_spare)]
+#![feature(core_io, core_io_borrowed_buf, try_with_capacity, vec_split_at_spare)]
 #![feature(thread_local)] // bare `__thread` slot for `thread_id::current()` cache
 #![allow(non_snake_case)]
 // bun_core is the T0 foundation crate that bun_threading, bun_sys, and
@@ -1466,18 +1466,31 @@ pub(crate) mod strings_impl {
     }
 
     /// All of `utf16`. Unpaired surrogates become U+FFFD. Aborts if `to` has no room.
+    #[inline]
     pub fn write_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, utf16: WithUtf8Len<'_, u16>) {
-        if simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
+        if !simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
         {
-            return;
+            write_ill_formed_utf16_as_utf8(to, utf16.slice());
         }
-        let (mut rest, mut bytes) = (utf16.slice(), [0; 4]);
+    }
+
+    #[cold]
+    fn write_ill_formed_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, mut rest: &[u16]) {
+        let mut room = [core::mem::MaybeUninit::uninit(); 2048];
+        let used = rest.len().min(room.len());
         while !rest.is_empty() {
-            let (code_point, units) = decode_utf16_with_fffd(rest);
-            let length = encode_wtf8_rune(&mut bytes, code_point);
-            to.append(&bytes[..length]);
-            rest = &rest[units as usize..];
+            let mut units = rest.len().min(room.len());
+            if units < rest.len() && crate::strings::u16_is_lead(rest[units - 1]) {
+                units -= 1;
+            }
+            let mut piece = BorrowedBuf::from(&mut room[..]);
+            simdutf::convert::utf16::to::well_formed_le(&rest[..units], piece.unfilled());
+            let piece = WithUtf8Len::utf16_worst_case(piece.filled(), to.capacity())
+                .unwrap_or_else(|| WithUtf8Len::utf16(piece.filled()));
+            simdutf::convert::utf16::to::utf8::with_errors::le(piece, to.reborrow());
+            rest = &rest[units..];
         }
+        bun_alloc::secure_zero_uninit(&mut room[..used]);
     }
 
     fn copy_utf16_into_utf8_with_utf8_len(

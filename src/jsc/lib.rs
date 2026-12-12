@@ -50,8 +50,7 @@ pub mod error;
 pub use error::{Error as CrateError, Result as CrateResult};
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
-#[path = "CryptoKey.rs"]
-pub mod crypto_key;
+mod crypto_error;
 #[path = "CustomGetterSetter.rs"]
 mod custom_getter_setter;
 #[path = "ErrorCode.rs"]
@@ -1241,7 +1240,7 @@ pub mod event_loop;
 pub use self::event_loop as EventLoop;
 pub mod job;
 pub use self::event_loop::{
-    ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
+    ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
     GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,
     WorkPoolTask,
 };
@@ -1260,8 +1259,10 @@ pub use self::array_buffer::JSTypedArrayBytesDeallocator;
 // inseparable from `bun_runtime` (streams/fetch). Code that needs to downcast
 // a `JSValue` to `Request`/`Response` lives in `bun_runtime`.
 // ──────────────────────────────────────────────────────────────────────────
+mod legacy_certificate;
 #[path = "node_path.rs"]
 pub mod node_path;
+mod node_validators;
 #[path = "webcore_types.rs"]
 pub mod webcore_types;
 

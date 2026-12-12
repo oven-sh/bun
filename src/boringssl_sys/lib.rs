@@ -1,8 +1,22 @@
 #![feature(core_io_borrowed_buf)]
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![warn(unused_must_use)]
+mod bio;
+mod bn;
 pub mod boringssl;
-pub use boringssl::*;
+mod cipher;
+mod dh;
+mod digest;
+mod ec;
+mod err;
+mod output;
+mod pkey;
+mod rsa;
+mod x509;
+pub use {
+    bio::*, bn::*, boringssl::*, cipher::*, dh::*, digest::*, ec::*, err::*, pkey::*, rsa::*,
+    x509::*,
+};
 
 use core::ptr::{NonNull, null, null_mut};
 
@@ -48,19 +62,8 @@ pub fn pbkdf2_hmac(
     digest: &EVP_MD,
     out: &mut [u8],
 ) -> bool {
-    // SAFETY: each pointer is valid for the length next to it.
-    unsafe {
-        boringssl::PKCS5_PBKDF2_HMAC(
-            password.as_ptr(),
-            password.len(),
-            salt.as_ptr(),
-            salt.len(),
-            iterations,
-            digest,
-            out.len(),
-            out.as_mut_ptr(),
-        ) > 0
-    }
+    let mut out = bun_core::vec::BorrowedBuf::from(out);
+    digest.pbkdf2(password, salt, iterations, out.unfilled())
 }
 
 /// Encrypts each block on its own, for a mode of operation that BoringSSL does not have.

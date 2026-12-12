@@ -131,13 +131,6 @@ export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
     taken: [],
     refused: [],
   },
-  "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": {
-    functions: 1,
-    sets: 316,
-    returned: 5,
-    taken: [0],
-    refused: [],
-  },
   "native:NewCppFunction:stringWidth.cpp:jsFunctionBunStringWidth": {
     functions: 1,
     sets: 342,

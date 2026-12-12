@@ -2,7 +2,8 @@
 #include "GeneratedResolveMessage.h"
 #include "GeneratedDOMURL.h"
 #include "JSDOMWrapper.h"
-#include "node/crypto/JSKeyObject.h"
+#include "GeneratedKeyObject.h"
+#include "GeneratedSubtleCrypto.h"
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/BigIntObject.h>
@@ -19,8 +20,6 @@
 #include "_NativeModule.h"
 
 #include "napi_external.h"
-#include "webcrypto/JSCryptoKey.h"
-#include "webcrypto/JSJsonWebKey.h"
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AggregateError.h>
 #include <JavaScriptCore/AsyncFunctionPrototype.h>
@@ -32,7 +31,6 @@
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SymbolObject.h>
-#include "JSKeyObject.h"
 
 #include "NodeUtilTypesModule.h"
 
@@ -725,35 +723,22 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsKeyObject = actual.isCell() && actual.asCell()->inherits<Bun::JSKeyObject>();
-    const bool expectedIsKeyObject = expected.isCell() && expected.asCell()->inherits<Bun::JSKeyObject>();
+    const bool actualIsKeyObject = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSKeyObject>();
+    const bool expectedIsKeyObject = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSKeyObject>();
     if (actualIsKeyObject || expectedIsKeyObject) {
         if (!actualIsKeyObject || !expectedIsKeyObject)
             return false;
-        // KeyObject.prototype.equals, called like the JS implementation did.
-        JSC::JSObject* actualObject = actual.getObject();
-        JSValue equalsFunction = actualObject->get(globalObject, JSC::Identifier::fromString(vm, "equals"_s));
-        RETURN_IF_EXCEPTION(scope, false);
-        auto callData = JSC::getCallData(equalsFunction);
-        if (callData.type == JSC::CallData::Type::None)
-            return false;
-        JSC::MarkedArgumentBuffer args;
-        args.append(expected);
-        JSValue result = JSC::call(globalObject, equalsFunction, callData, actual, args);
-        RETURN_IF_EXCEPTION(scope, false);
-        if (!result.toBoolean(globalObject))
+        if (!uncheckedDowncast<Bun::Bindgen::Generated::JSKeyObject>(actual.asCell())->isSameKeyAs(expected))
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<WebCore::JSCryptoKey>();
-    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<WebCore::JSCryptoKey>();
+    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSCryptoKey>();
+    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSCryptoKey>();
     if (actualIsCryptoKey || expectedIsCryptoKey) {
         if (!actualIsCryptoKey || !expectedIsCryptoKey)
             return false;
-        auto& actualKey = uncheckedDowncast<WebCore::JSCryptoKey>(actual.asCell())->wrapped();
-        auto& expectedKey = uncheckedDowncast<WebCore::JSCryptoKey>(expected.asCell())->wrapped();
-        if (!Bun::KeyObject::cryptoKeysEqual(actualKey, expectedKey))
+        if (!uncheckedDowncast<Bun::Bindgen::Generated::JSCryptoKey>(actual.asCell())->isSameKeyAs(expected))
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
@@ -1254,14 +1239,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsKeyObject,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<Bun::JSKeyObject>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::Bindgen::Generated::JSKeyObject>()));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsCryptoKey,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSCryptoKey>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::Bindgen::Generated::JSCryptoKey>()));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsEventTarget,
     (JSC::JSGlobalObject * globalObject,

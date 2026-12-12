@@ -211,7 +211,8 @@ A loop that can take long calls `heap.check_termination()?`: a `node:vm` timeout
 
 A function that returns a promise reports an error by rejecting one. With `rejects: true`, what the body
 throws and what the conversion of an argument throws become the reason of a rejected promise
-(`JSPromise::rejectedPromiseWithCaughtException`), so the body returns `Err` like any other.
+(`JSPromise::rejectedPromiseWithCaughtException`), so the body returns `Err` like any other. The promise of a method of a
+`webIDL` class stays pending if the context of the script has stopped, like that of a disposed `Bun.ModuleGraph`.
 
 ### Too few arguments: `requiredArguments`
 
@@ -760,13 +761,14 @@ is collected, make the class [`refCounted`](#refcounted).
 | `internalFields` | JS values the object holds                                                                                                     |
 | `proto`          | properties of the prototype                                                                                                    |
 | `static`         | properties of the constructor: native functions, constants and accessors without `cache`                                       |
-| `own`            | accessors that are properties of each instance, like WebIDL's `[LegacyUnforgeable]`                                            |
+| `own`            | accessors that are properties of each instance, like WebIDL's `[LegacyUnforgeable]`; `configurable` defaults to `false`        |
 | `ownClocks`      | [functions that read a clock](#ownclocks), which are properties of each instance                                               |
 | `calledFromCpp`  | [member functions of `JSName`](#calls-between-c-and-rust) that are defined in Rust                                             |
 | `calledFromRust` | [member functions of `JSName`](#calls-between-c-and-rust) that hand-written C++ defines                                        |
 
 `--trim` removes a class with the feature that it belongs to. With `outlivesFeature: true` it removes the constructor, and the
-methods of the prototype that the table of built-ins gives a feature, because code that stays makes instances.
+methods of the prototype that the table of built-ins gives a feature, because code that stays makes instances. With
+`outlivesFeature: "names"` it removes every function, and the instances and their getters stay.
 
 Code that has the global object and no capability makes one with `payload.to_js(global)`, which returns a
 `JSValue`, or `payload.into_js_wrapper(global)`, which returns the `JsWrapper`.
@@ -820,6 +822,7 @@ An accessor of `static` ignores its receiver, so a subclass inherits it. `config
 constant override the class's, and so do `enumerable` on an `internalField` and all three attributes on a function. With
 `looksLikeData: true`, a getter of `static` is a data property to JavaScript, whose value is what the getter returns at
 each read. With `ignoresAssignment: true`, assigning to a getter without a setter does nothing in strict mode either.
+With `ignoresAssignment: "asSuccess"`, a getter of `proto` gets a setter that does nothing, so `Reflect.set()` returns `true`.
 
 `{ function: createObjectURL }` in `static` is a function that a `b.fn` declares. It can be of a crate that depends on the
 crate of the class.
@@ -833,10 +836,10 @@ writable, configurable and not enumerable, like the built-in ones, whatever the 
 names itself with `$overriddenName`. `"@@inspectCustom"` is `Symbol.for("nodejs.util.inspect.custom")`.
 
 A native function throws `ERR_INVALID_THIS` when `this` is not an instance. With `invalidThis: "undefined"` it returns
-`undefined` instead, as some of Node's methods do. `"throwAsNode"` throws with Node's message in a [`webIDL`](#webidl)
-class. With `"accept"` nothing is checked, and Rust gets `this: JsLocal<'a>` in the place of the receiver. An accessor
-throws the engine's `TypeError`. With `invalidThis: "throwAsFunction"` it throws what a function of the class does, and
-with `"undefined"` a getter without a setter returns `undefined`.
+`undefined` instead, as some of Node's methods do. `"throwAsNode"` throws with Node's message. With `"accept"` nothing is
+checked, and Rust gets `this: JsLocal<'a>` in the place of the receiver. An accessor throws the engine's `TypeError`. With
+`invalidThis: "throwAsFunction"` it throws what a function of the class does, and the other three are as for a function.
+`"undefined"` and `"accept"` are for a getter without a setter.
 
 Before any of that, the Rust function that `standInForThis` names is asked for an instance to use instead:
 `fn(&JsHeap<'a>, JsLocal<'a>) -> Option<JsWrapper<'a, Self>>`. It is how `addEventListener` works on the global object.
@@ -889,9 +892,10 @@ One class inherits from another as one WebIDL interface does:
 `js_RecordableHistogram::create(heap, payload)` makes an instance, and `create_wrapper(global, payload)` does for code
 that has no capability. `payload.into_js(heap)` makes an instance of the base.
 
-The base has `final: false`. The subclass declares `proto`, `construct: "illegal"`, `final`,
-`rustTraits` and the three attributes, which it does not inherit. The rest is the base's: how it is created and
-collected, its internal fields, which no member of the subclass names, and the memory it reports.
+The base has `final: false`. The subclass declares `proto`, `construct`, `final`, `rustTraits` and the three attributes,
+which it does not inherit. The rest is the base's: how it is collected, its internal fields, which no member of the
+subclass names, and the memory it reports. `construct` is `"illegal"`, or names with `rustName` a function that returns the
+struct. With `inheritsToStringTag: true` the prototype has no `Symbol.toStringTag` of its own.
 
 The subclass of a `refCounted` base, which extends nothing itself, can add `internalFields`, as `BunRequest` does to
 `Request`. It is final then. `create` takes a `RefPtr` to the struct, an instance is a

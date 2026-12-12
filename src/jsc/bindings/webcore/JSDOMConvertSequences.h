@@ -457,30 +457,4 @@ struct Converter<IDLSequence<T, VectorType>> : DefaultConverter<IDLSequence<T, V
     }
 };
 
-template<typename T> struct JSConverter<IDLSequence<T>> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    template<typename U, size_t inlineCapacity>
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const Vector<U, inlineCapacity>& vector)
-    {
-        auto& vm = JSC::getVM(&lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        JSC::MarkedArgumentBuffer list;
-        list.ensureCapacity(vector.size());
-        for (auto& element : vector) {
-            auto jsValue = toJS<T>(lexicalGlobalObject, globalObject, element);
-            RETURN_IF_EXCEPTION(scope, {});
-            list.append(jsValue);
-        }
-        if (list.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(&lexicalGlobalObject, scope);
-            return {};
-        }
-        auto* array = JSC::constructArray(&globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), list);
-        RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, array);
-    }
-};
-
 } // namespace WebCore

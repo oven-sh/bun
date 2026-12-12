@@ -25,20 +25,16 @@
 
 #pragma once
 
-#include "JSDOMConvertAny.h"
 #include "JSDOMConvertBoolean.h"
 #include "JSDOMConvertBufferSource.h"
 #include "JSDOMConvertDictionary.h"
 #include "JSDOMConvertEnumeration.h"
 #include "JSDOMConvertEventListener.h"
 #include "JSDOMConvertInterface.h"
-#include "JSDOMConvertNull.h"
 #include "JSDOMConvertNullable.h"
 #include "JSDOMConvertNumbers.h"
-#include "JSDOMConvertObject.h"
 #include "JSDOMConvertOptional.h"
 #include "JSDOMConvertSequences.h"
 #include "JSDOMConvertStrings.h"
-#include "JSDOMConvertUnion.h"
 
-#include "JSDOMConvertBufferSource+JSBuffer.h"
+#include "JSBuffer.h"

@@ -113,9 +113,6 @@ pub(crate) mod bun_ssl_context_cache;
 #[path = "api/bun/SecureContext.rs"]
 pub(crate) mod bun_secure_context;
 
-#[path = "api/bun/x509.rs"]
-pub(crate) mod bun_x509;
-
 pub(crate) mod bun {
     pub(crate) use super::bun_process as process;
     pub(crate) use super::bun_ssl_context_cache as ssl_context_cache;

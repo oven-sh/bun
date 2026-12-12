@@ -2,6 +2,7 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 use core::sync::atomic::{Ordering, compiler_fence};
 
+use crate::vec::BorrowedCursor;
 use crate::{AllocError, AnyBitPattern, Unaligned};
 
 /// Bytes that can change at any time: a mapped file, or a buffer that another thread fills. They can only be copied.
@@ -85,6 +86,21 @@ impl RacyBytes<'_> {
             unsafe { core::ptr::copy_nonoverlapping(self.start, to.as_mut_ptr(), count) };
         }
         // What reads the copy must not become a read of the source.
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    /// As many as fit.
+    #[inline]
+    pub fn append_to(self, mut to: BorrowedCursor<'_, u8>) {
+        let count = self.length.min(to.capacity());
+        if count != 0 {
+            // SAFETY: both have `count` bytes, which this initializes.
+            unsafe {
+                let end = to.as_mut().as_mut_ptr().cast();
+                core::ptr::copy_nonoverlapping(self.start, end, count);
+                to.advance(count);
+            }
+        }
         compiler_fence(Ordering::SeqCst);
     }
 

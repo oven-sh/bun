@@ -885,9 +885,10 @@ impl<'s> Checker<'_, 's> {
             && hir.is_in_ambient_or_type_node(hir.node(name))
     }
 
-    /// Records that the check of `e`'s parent returns before it checks `e`.
+    /// Records that the check of `e`'s parent returns before it checks `e`. A query checks the parent in another
+    /// file, and the list is the checked file's.
     pub(super) fn leave_unvisited(&mut self, file: FileId, e: ExprId) {
-        if e.is_some() && !self.is_checking_in_flow_loop {
+        if e.is_some() && !self.is_checking_in_flow_loop && self.task.file == Some(file) {
             let start = self.start_of(file, e);
             self.unvisited_exprs.push((start, e));
         }
@@ -938,7 +939,7 @@ impl<'s> Checker<'_, 's> {
                         self.grammar_error_at((file, prop.key_pos, end), 18064, &[]);
                     }
                     if is_bodiless && self.is_renamed_binding_element(file, p) {
-                        if !self.is_checking_in_flow_loop {
+                        if !self.is_checking_in_flow_loop && self.task.file == Some(file) {
                             self.renamed_binding_elements_in_types.push(p);
                             if let PropKey::Computed(key) = prop.key {
                                 self.unvisited_exprs.push((prop.key_pos, key));

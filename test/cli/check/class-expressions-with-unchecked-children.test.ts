@@ -303,6 +303,28 @@ export const made = new c();
     },
     errors: [],
   },
+  {
+    // The check of `b.ts` asks for the class, and leaves the element of `a.ts` unvisited. That is a record for `a.ts`.
+    name: "the errors of a file that asks for the class of another file stay",
+    files: {
+      "a.ts": `import { made } from "./b";
+declare const a: any;
+export const n = [1, 2, 3];
+export const c = class X implements (a) {};
+export const again = made;
+`,
+      "b.ts": `import { c } from "./a";
+export const made = new c();
+declare function sql(s: TemplateStringsArray): string;
+export const bad: number = "x";
+export const q = sql\`select 1\`;
+`,
+    },
+    errors: [
+      "a.ts(4,37): error TS2500: A class can only implement an identifier/qualified-name with optional type arguments.",
+      "b.ts(4,14): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
+  },
 ];
 
 test.concurrent.each(cases)("$name", async ({ options, order, files, errors }) => {

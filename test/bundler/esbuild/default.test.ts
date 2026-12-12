@@ -3689,6 +3689,16 @@ describe.concurrent("bundler", () => {
       runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
       run: { file: "/test.js", stdout: "true\n1 1" },
     });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}AsFunction`, {
+      files: {
+        "/entry.js": `require("./hoisted.js"); require("./global.cjs");`,
+        "/hoisted.js": `console.log(await(1)); function await(x) { return x + 1; }`,
+        "/global.cjs": `globalThis.await = x => x + 2; console.log(await(1));`,
+      },
+      format,
+      runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
+      run: { file: "/test.js", stdout: "2\n3" },
+    });
   }
   itBundled("default/TopLevelAwaitForbiddenRequireDeadBranch", {
     files: {

@@ -1,0 +1,111 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
+
+const fixture = join(import.meta.dir, "compiled-list-loops-fixture.js");
+
+const preemptedOnOneVM = {
+  ON_THREAD: "1",
+  BUN_JSC_jsThreadCarriers: "1",
+  BUN_JSC_jsThreadSpareCarriers: "0",
+  BUN_JSC_jsThreadTimeSlice: "50",
+  BUN_JSC_useJSThreadInlineJoin: "0",
+};
+
+const run = (...cmd: string[]) => runWith({}, ...cmd);
+
+async function runWith(env: Record<string, string>, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("%s", (_, flags) => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled-list-loops", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test("gives the answers of the interpreter", async () => {
+    const [compiled, interpreted] = await Promise.all([
+      run(executable, "answers"),
+      run(bunExe(), "--useJSThreads", fixture, "answers"),
+    ]);
+    expect(interpreted).toEqual({ stdout: expect.stringContaining("answers"), stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(interpreted);
+  });
+
+  test.each([
+    "storesToDoublesAreKept",
+    "pushesAreKept",
+    "readBehindLengthFindsOnlyElements",
+    "readOfOwnerFindsOnlyElements",
+    "callbacksGetOnlyElements",
+    "loopOverPropertiesLosesNoStore",
+    "unrolledLoopOverPropertiesSeesGrowth",
+    "unrolledLoopOverPropertiesSeesOtherKind",
+    "lookupInPauseWaitsForWriter",
+    "loopSeesOtherProperty",
+    "loopSeesOtherFactor",
+    "copiesHoldOnlyElements",
+    "publishedLiteralLosesNoStore",
+    "storeIsNeverTakenBack",
+    "sortOfTextsLosesNoElement",
+    "sortOfNumbersStoresOnlyElements",
+    "sealingHidesNoElement",
+    "unshiftsLoseNoElement",
+  ])("%s", async name => {
+    const [parallel, preempted] = await Promise.all([
+      run(executable, name),
+      runWith(preemptedOnOneVM, executable, name),
+    ]);
+    const passed = { stdout: name + "\n", stderr: "", exitCode: 0 };
+    expect({ parallel, preempted }).toEqual({ parallel: passed, preempted: passed });
+  });
+});
+
+test("a call of a method that is assigned to a prototype is compiled once", async () => {
+  const source = (calls: number) => `
+    function Counter() {
+      this.count = 0;
+    }
+    function install(step) {
+      Counter.prototype.add = function (n) {
+        return (this.count += n * step);
+      };
+    }
+    install(2);
+    install(1);
+    Counter.prototype.addAll = function () {
+      ${Array.from({ length: calls }, (_, i) => `if (this.count >= 0) this.add(${i + 1});`).join("\n")}
+      return this.count;
+    };
+    globalThis.Counter = Counter;
+    function count() {
+      const counter = new Counter();
+      for (let i = 0; i < 100; i++) counter.addAll();
+      return counter.count;
+    }
+    console.log(new Thread(count).join());
+  `;
+  using dir = tempDir("threads-assigned-methods", { "1.js": source(1), "20.js": source(20) });
+  const [few, many] = await Promise.all(
+    [1, 20].map(async calls => {
+      const executable = join(String(dir), `${calls}.exe`);
+      const flags = ["--aot-testing=ShareEverything", "--outfile", executable];
+      expect(await run(bunExe(), "compile", ...flags, join(String(dir), `${calls}.js`))).toMatchObject({ exitCode: 0 });
+      expect(await run(executable)).toEqual({ stdout: `${50 * calls * (calls + 1)}\n`, stderr: "", exitCode: 0 });
+      return Bun.file(executable).size;
+    }),
+  );
+  expect(many - few).toBeLessThan(256 * 1024);
+}, 120_000);

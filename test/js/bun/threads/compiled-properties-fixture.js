@@ -1,0 +1,568 @@
+// Reads, stores and tests of properties through the stubs for shared objects.
+// Prints the name of the case if it has passed, or a table to compare with the interpreter's. Argument: the case.
+const hide = new WeakRef([value => value]).deref()[process.argv.length ? 0 : "x"];
+const { hasOwnProperty } = Object.prototype;
+
+const get = hide((object, key) => object[key]);
+const put = hide((object, key, value) => void (object[key] = value));
+const isIn = hide((object, key) => key in object);
+const isOwn = hide((object, key) => hasOwnProperty.call(object, key));
+const remove = hide((object, key) => delete object[key]);
+
+// Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
+const fenceWord = new Int32Array(new SharedArrayBuffer(4));
+const isOrdered = process.arch === "x64";
+function keepOrder() {
+  if (isOrdered) return;
+  Atomics.store(fenceWord, 0, 0);
+  Atomics.load(fenceWord, 0);
+}
+
+function check(actual, expected) {
+  if (actual !== expected) throw new Error(`${typeof actual === "object" ? "an object" : actual}, not ${expected}`);
+}
+
+function race(...steps) {
+  const box = { isDone: false };
+  const repeat = step => {
+    try {
+      for (let i = 0, end = performance.now() + 500; !box.isDone && (i & 15 || performance.now() < end); i++)
+        step(i, box);
+    } finally {
+      box.isDone = true;
+    }
+  };
+  for (const thread of steps.map(step => new Thread(repeat, step))) thread.join();
+}
+
+// One thread makes an object and uses it, until another has changed it.
+function meet(make, use, change, after = () => {}) {
+  const table = hide({ object: null });
+  race(
+    (round, box) => {
+      const object = make(round);
+      table.object = object;
+      let turns = 0;
+      do use(object, ++turns);
+      while (table.object && !box.isDone);
+      if (table.object) return;
+      keepOrder();
+      after(object, turns);
+    },
+    round => {
+      const { object } = table;
+      if (!object) return;
+      change(object, round);
+      keepOrder();
+      table.object = null;
+    },
+  );
+}
+
+const names = Object.keys(Object.fromEntries(Array.from({ length: 300 }, (_, i) => ["k" + i, i])));
+const symbol = Symbol("s");
+const fill = (object, keys) => (keys.forEach(key => put(object, key, String(key))), object);
+const parsed = () => JSON.parse('{"x":"x","y":"y"}');
+const literal = () => hide({ x: "x", y: "y" });
+
+function Point(hasY) {
+  this.x = "x";
+  if (hasY) this.y = "y";
+}
+Point.prototype.above = "above";
+
+function Guarded(hasY) {
+  this.x = "x";
+  if (hasY) this.y = "y";
+}
+Object.defineProperty(hide(Guarded).prototype, hide("y"), {
+  get() {
+    return "got " + this.x;
+  },
+  set(value) {
+    this.x = "set " + value;
+  },
+});
+
+class Instance {
+  x = 1;
+  get y() {
+    return this.x + 1;
+  }
+}
+
+const receivers = {
+  parsed,
+  literal,
+  empty: () => ({}),
+  withStorage: () => fill(parsed(), names.slice(0, 20)),
+  withExtraProperties: () => fill(literal(), [...names.slice(0, 20), symbol, undefined, "", "1x"]),
+  dictionary: () => fill(parsed(), names.slice(0, 140)),
+  literalAsDictionary: () => fill(literal(), names.slice(0, 140)),
+  afterDeletion: (object = fill(parsed(), names.slice(0, 140))) => (remove(object, "k1"), object),
+  withoutPrototype: () => fill(Object.create(null), ["x", "__proto__", -1]),
+  heir: () => Object.create(fill(parsed(), [1, 100000])),
+  heirOfLiteral: () => Object.create(fill(literal(), [1, "k1"])),
+  heirOfString: () => Object.create(new String("text")),
+  heirOfProxy: () => Object.create(new Proxy({}, { get: () => "trap", has: () => true })),
+  literalHeir: () => ({ __proto__: fill(parsed(), [1]), x: "own" }),
+  point: () => new Point(true),
+  pointWithEmptySlot: () => new Point(false),
+  guarded: () => new Guarded(true),
+  instance: () => new Instance(),
+  frozen: () => Object.freeze(fill(literal(), [1, "k1"])),
+  sealed: () => Object.seal(new Point(false)),
+  notExtensible: () => Object.preventExtensions(fill(literal(), [1])),
+  withElements: () => fill(parsed(), [1, 3]),
+  withSparseElements: () => fill(parsed(), [1, 100000]),
+  literalWithElements: () => fill(literal(), [1, 3]),
+  literalWithSparseElements: () => fill(literal(), [1, 100000]),
+  withDoubles: () => JSON.parse('{"0":0.5,"3":2}'),
+  withGetters: () => Object.defineProperties(parsed(), { 1: { get: () => "got" }, k1: { get: () => "got" } }),
+  array: () => ["a", "b", , "d"],
+  doubles: () => [0.5, 1, , 2.5],
+  holes: () => new Array(3),
+  frozenArray: () => Object.freeze(["a", "b"]),
+  arrayWithNames: () => fill(["a"], ["x", -1]),
+  arrayWithOtherPrototype: () => Object.setPrototypeOf(["a", , "c"], fill(parsed(), [1, 3])),
+  arguments() {
+    return arguments.length ? arguments : receivers.arguments("a", "b");
+  },
+  view: () => new Uint8Array(2),
+  map: () => new Map([[1, 2]]),
+  set: () => new Set(),
+  regExp: () => /a/,
+  closure: () => (a, b) => a + b,
+  closureWithNames: () => fill(a => a, ["x", 1]),
+  stringObject: () => new String("ab"),
+  string: () => "ab",
+  number: () => 1.5,
+  boolean: () => true,
+  nothing: () => undefined,
+};
+
+const text = hide("a longer text with k19 and toString in it");
+const keys = [
+  ..."x y above k1 k19 missing length size valueOf __proto__ 1 2 01 1x 100000".split(" ").map(key => () => key),
+  ...["", 0, 1, 2, 5, -1, 1.5, 100000, undefined, null, symbol].map(key => () => key),
+  () => text.slice(19, 22),
+  () => text.slice(27, 35),
+  () => text.slice(2, 13),
+  () => text.slice(19, 21) + text[21],
+  () => text[20] + "00000",
+];
+
+const accessesByName = [
+  object => object.x,
+  object => object.y,
+  object => object.k19,
+  object => object.above,
+  object => object.missing,
+  object => object.length,
+  object => object.size,
+  object => object.name,
+  object => (object.y ? "truthy" : "falsy"),
+  object => "length" in object,
+  object => ((object.x = 1.5), object.x),
+  object => ((object.y = "new"), (object.y = null), object.x + object.y),
+  object => ((object.k19 = symbol), object.k19),
+  object => ((object.added = 1), (object.above = 2), Object.keys(object).slice(-4).join()),
+];
+
+function outcome(access, ...operands) {
+  try {
+    const value = access(...operands);
+    return value === Object(value) ? typeof value : String(value);
+  } catch (error) {
+    return error.name;
+  }
+}
+
+// Often enough for each cache to be filled and then used.
+function outcomes(count, access) {
+  const seen = new Set();
+  for (let i = 0; i < count && !(i > 3 && seen.has("TypeError")); i++) seen.add(outcome(access));
+  return [...seen].join("|");
+}
+
+function table(describe) {
+  const rows = () => Object.entries(receivers).map(([name, make]) => `${name}: ${describe(make).join("; ")}`);
+  console.log(new Thread(rows).join().join("\n"));
+}
+
+const kinds = [
+  parsed,
+  literal,
+  () => fill(parsed(), names.slice(0, 12)),
+  () => fill(literal(), names.slice(0, 12)),
+  () => new Point(true),
+];
+const anyKind = round => kinds[round % kinds.length]();
+const withK11 = fill(parsed(), ["k11"]);
+
+class Published {
+  static newest = null;
+  constructor(delay) {
+    if (delay < 0) return;
+    Published.newest = this;
+    for (let i = 0; i < delay; i++) hide(i);
+    this.first = delay;
+    this.second = null;
+    this.third = true;
+    this.fourth = null;
+    this.fifth = delay;
+    this.sixth = false;
+  }
+}
+
+// The reader learns of the change by a plain read, with no poll in between. A search of this takes time and has none.
+const longText = "a".repeat(1 << 20);
+function seesChangeOfPrototype(makeHeir, change, use) {
+  meet(
+    () => {
+      const prototype = parsed();
+      const pair = hide({ prototype, heir: makeHeir(prototype), isChanged: false });
+      for (let i = 0; i < 1000; i++) use(pair, longText.length);
+      return pair;
+    },
+    use,
+    pair => {
+      change(pair.prototype);
+      pair.isChanged = true;
+    },
+    use,
+  );
+}
+
+const cases = {
+  readsUnderKeys() {
+    table(make => {
+      const object = make();
+      return keys.map(key => [get, isIn, isOwn].map(access => outcomes(70, () => access(object, key()))));
+    });
+  },
+
+  storesUnderKeys() {
+    table(make =>
+      keys.map(key => {
+        let object;
+        let turns = 0;
+        return outcomes(24, () => {
+          if (!(turns++ & 3)) object = make();
+          put(object, key(), 7);
+          const stored = outcome(get, object, key());
+          if (turns & 1) return stored;
+          return [stored, remove(object, key()), outcome(get, object, key()), isIn(object, key())].join();
+        });
+      }),
+    );
+  },
+
+  accessesByName() {
+    table(make =>
+      accessesByName.map(access => {
+        let object;
+        let turns = 0;
+        return outcomes(600, () => access(turns++ & 15 ? object : (object = make())));
+      }),
+    );
+  },
+
+  restrictedObjects() {
+    const accesses = [get, isIn, isOwn, put];
+    for (const name of ["parsed", "literal", "dictionary", "withElements", "literalWithElements", "array"]) {
+      const restricted = receivers[name]();
+      Thread[hide("restrict")](restricted);
+      new Thread(() => {
+        for (const key of ["x", "missing", 1, 2, "1", text.slice(1, 30)]) {
+          for (const access of accesses) {
+            outcomes(40, () => access(receivers[name](), key));
+            check(
+              outcomes(4, () => access(restricted, key)),
+              "ConcurrentAccessError",
+            );
+          }
+        }
+      }).join();
+    }
+  },
+
+  valueBecomesAccessor() {
+    const descriptor = { get: () => "k11" };
+    const readByName = hide(object => {
+      for (let i = 0; i < 4; i++) check(object.k11, "k11");
+    });
+    meet(
+      round => fill(anyKind(round), ["k11"]),
+      (object, turns) => (turns & 4 ? check(get(object, "k11"), "k11") : readByName(object)),
+      object => Object.defineProperty(object, "k11", descriptor),
+    );
+  },
+
+  // No structure comes twice, so nothing is cached.
+  valueBecomesAccessorInUnknownStructure() {
+    const some = names.slice(0, 24);
+    meet(
+      round => fill(anyKind(round & 1), ["only" + round, ...some]),
+      (object, turns) => check(get(object, some[turns % 24]), some[turns % 24]),
+      object => some.forEach(key => Object.defineProperty(object, key, { get: () => key })),
+    );
+  },
+
+  accessorBecomesValue() {
+    const getter = { get: () => "k11", configurable: true };
+    const other = { get: () => "other" };
+    meet(
+      () => Object.defineProperty(Object.setPrototypeOf(parsed(), withK11), "k11", getter),
+      (object, turns) => check(turns & 7 ? object.k11 : get(object, "k11"), "k11"),
+      (object, round) => {
+        if (round & 4) return Object.defineProperty(object, "k11", { value: "k11" });
+        remove(object, "k11");
+        Object.defineProperty(object, "other", other);
+      },
+    );
+  },
+
+  fieldIsDeletedWhileRead() {
+    const record = { comes: hide("text"), stays: 1 };
+    race(
+      () => {
+        delete record.comes;
+        record.comes = "text";
+      },
+      () => {
+        for (let i = 0; i < 100; i++) {
+          const value = hide(record.comes);
+          if (value !== undefined) check(value, "text");
+        }
+      },
+    );
+  },
+
+  fieldIsFrozenWhileStored() {
+    const table = { counter: null, last: 0 };
+    function count(counter, box) {
+      for (let i = 1; !box.isDone; i++) counter.count = i;
+    }
+    race(
+      (round, box) => {
+        const counter = { count: hide(0) };
+        table.counter = counter;
+        try {
+          count(counter, box);
+        } catch {}
+        while (table.counter && !box.isDone);
+        if (table.counter) return;
+        keepOrder();
+        check(counter.count, table.last);
+      },
+      () => {
+        const { counter } = table;
+        if (!counter) return;
+        table.last = Object.freeze(counter).count;
+        keepOrder();
+        table.counter = null;
+      },
+    );
+  },
+
+  publishedObjectGetsFieldsInOrder() {
+    const countKeys = hide(object => {
+      let count = 0;
+      for (const key in object) count++;
+      return count;
+    });
+    const withoutFields = new Published(-1);
+    race(
+      (round, box) => {
+        new Published(1000);
+        while (Published.newest && !box.isDone);
+      },
+      () => {
+        check(countKeys(withoutFields), 0);
+        const object = Published.newest;
+        if (!object) return;
+        while (object.third === undefined);
+        keepOrder();
+        check(countKeys(object) >= 2, true);
+        Published.newest = null;
+      },
+    );
+  },
+
+  publishedObjectGetsFieldFromOtherThread() {
+    const table = hide({ changed: null });
+    race(
+      (round, box) => {
+        const object = new Published(round & 1023);
+        while (table.changed !== object && !box.isDone);
+        if (table.changed === object) check(Object.keys(object).length, 7);
+      },
+      () => {
+        const object = Published.newest;
+        if (!object || table.changed === object) return;
+        object.late = 1;
+        table.changed = object;
+      },
+    );
+  },
+
+  bothAddToClosure() {
+    let delay;
+    meet(
+      round => ((delay = 1 + (round % 61)), hide(() => round)),
+      (closure, turns) => void (turns === delay && (closure.own = "own")),
+      closure => put(closure, "foreign", "foreign"),
+      (closure, turns) => {
+        check(typeof closure(), "number");
+        check(closure.foreign, "foreign");
+        check(closure.own, turns < delay ? undefined : "own");
+      },
+    );
+  },
+
+  dictionaryGrows() {
+    meet(
+      round => fill(anyKind(round & 1), names.slice(0, 140)),
+      (object, turns) => {
+        check(get(object, names[turns % 140]), names[turns % 140]);
+        check(isIn(object, "missing"), false);
+      },
+      object => {
+        remove(object, "y");
+        fill(object, names.slice(140));
+      },
+    );
+  },
+
+  absentKeyAppearsAbove() {
+    const key = hide("y2");
+    seesChangeOfPrototype(
+      prototype => Object.create(prototype),
+      prototype => put(prototype, key, 1),
+      (pair, start) => {
+        if (longText.includes("b", start)) return;
+        const { isChanged, heir } = pair;
+        const value = heir[key];
+        if (isChanged) check(value, 1);
+      },
+    );
+  },
+
+  absentNameAppearsAbove() {
+    seesChangeOfPrototype(
+      prototype => Object.create(prototype),
+      prototype => put(prototype, "y2", 1),
+      (pair, start) => {
+        if (longText.includes("b", start)) return;
+        const { isChanged, heir } = pair;
+        const value = heir.y2;
+        if (isChanged) check(value, 1);
+      },
+    );
+  },
+
+  setterAppearsAbove() {
+    seesChangeOfPrototype(
+      () => null,
+      prototype => Object.defineProperty(prototype, "y2", { set() {} }),
+      (pair, start) => {
+        const heir = hide(Object.create(pair.prototype));
+        if (longText.includes("b", start)) return;
+        const { isChanged } = pair;
+        heir.y2 = 1;
+        if (isChanged) check(isOwn(heir, "y2"), false);
+      },
+    );
+  },
+
+  storesWhileStorageGrows() {
+    const added = names.slice(12, 40);
+    meet(
+      (round, object = kinds[2 + (round & 1)]()) => (put(object, "k11", 0), object),
+      (object, turns) => {
+        check(object.k11, turns - 1);
+        if (turns & 1) object.k11 = turns;
+        else put(object, "k11", turns);
+      },
+      object => fill(object, added),
+    );
+  },
+
+  // The parser gives an object no owner, so the first store of its maker meets the lock of the other thread.
+  bothAddProperties() {
+    const own = names.slice(0, 8);
+    const foreign = names.slice(8, 16);
+    let delay;
+    meet(
+      round => ((delay = 1 + (round % 61)), round & 1 ? parsed() : new Point(false)),
+      (object, turns) => {
+        if (turns !== delay) return;
+        object.y = "y";
+        fill(object, own);
+      },
+      object => fill(object, foreign),
+      (object, turns) => {
+        if (turns < delay) return;
+        check(Object.keys(object).length, 18);
+        for (const key of Object.keys(object)) check(object[key], key);
+      },
+    );
+  },
+
+  elementsOfLiteralGrow() {
+    const added = Array.from({ length: 60 }, (_, i) => 2 + i);
+    meet(
+      (round, object = literal()) => (put(object, 1, 0), object),
+      (object, turns) => {
+        check(get(object, 1), turns - 1);
+        put(object, 1, turns);
+      },
+      object => fill(object, added),
+      object => added.forEach(key => check(get(object, key), String(key))),
+    );
+  },
+
+  elementsAreOverwrittenWhileJoined() {
+    const words = ["a", "b".repeat(40), "\u1234\u1234", "1"];
+    const values = [...words, 1, { toString: () => "a" }];
+    const lists = [3, 12, 60].map(length => Array.from({ length }, () => words[0]));
+    const numbers = Array.from({ length: 12 }, (_, i) => (i ? 1 : undefined));
+    const cyclic = hide([1]);
+    cyclic.push(cyclic);
+    const withOwnIterator = Object.assign([1, 2], { [Symbol.iterator]: () => [3].values() });
+    const read = round => {
+      const list = lists[round % 3];
+      for (const word of list.join(":").split(":")) check(words.includes(word), true);
+      for (const value of new Set(list)) check(values.includes(value), true);
+      check(new Uint8Array(numbers).lastIndexOf(0), 0);
+      check(cyclic.join(":"), "1:");
+      check(new Set(withOwnIterator).size, 1);
+    };
+    // A loop like this one holds the list under a shared lock.
+    const overwrite = list => {
+      for (let i = 0; i < 6000; i++) list[2] = values[i % 6];
+    };
+    race(read, read, read, round => {
+      overwrite(lists[round % 3]);
+      numbers[11] = round & 1 ? "1" : 1;
+    });
+  },
+
+  sparseElementsAreRehashed() {
+    const added = Array.from({ length: 100 }, (_, i) => 200000 + 1000 * i);
+    meet(
+      round => fill(anyKind(round & 1), [100000]),
+      object => {
+        check(get(object, 100000), "100000");
+        check(isIn(object, 100000), true);
+        check(isOwn(object, 100001), false);
+      },
+      object => fill(object, added),
+    );
+  },
+};
+
+cases[process.argv[2]]();
+console.log(process.argv[2]);
+export {};

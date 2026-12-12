@@ -35,8 +35,10 @@ const find = (map, key) => map.get(key) ?? 0;
 
 function useOwnTables(atEnd) {
   const keys = Array.from({ length: 9000 }, (_, i) => "k" + i);
+  // On a slow machine six writes that meet are enough to stripe the common table.
+  const lock = new Lock();
   onThreads(index => {
-    bump(common, "k" + find(common, "k" + index));
+    lock.hold(() => bump(common, "k" + find(common, "k" + index)));
     const map = new Map();
     for (const key of keys) map.set(key, 0);
     for (let round = 0; round < 4; round++) {

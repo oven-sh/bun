@@ -52,11 +52,13 @@ if (name === "unfinishedCopyLeavesNoField") {
       source.declined = i & 3 ? "text" : (undefined as any);
       for (let k = i & 511; k && !state.isDone; k--);
       delete (source as any).option;
+      source.declined = "later";
     },
     i => {
       // @ts-expect-error The source may not have it.
       const copy = { option: "default", own: i, ...source };
       if (copy.option !== "set" && copy.option !== "default") throw new Error("the default is lost");
+      if (copy.option === "set" && copy.declined === "later") throw new Error("the copy is of two moments");
       if (copy.declined === "") throw new Error("wrong value");
       kept[i & 1] = copy;
     },

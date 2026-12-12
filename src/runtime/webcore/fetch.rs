@@ -1031,7 +1031,8 @@ fn fetch_impl(
                 crate::webcore::node_types::PathLike::owned(temp_file_path.to_vec()),
             );
 
-            let file_blob = Blob::find_or_create_file_from_path(&mut pathlike, global_this, true);
+            let file_blob =
+                Blob::find_or_create_file_from_path(&mut pathlike, global_this, true, true);
             if let Some(err) = file_url_unreadable_error(&file_blob, global_this) {
                 return Ok(JSPromise::rejected_promise(global_this, err).to_js());
             }

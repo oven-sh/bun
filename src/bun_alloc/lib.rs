@@ -1675,6 +1675,13 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         let _key = Self::key_hash(denormalized_key);
         self.index.remove(&_key).is_some()
     }
+
+    /// Forgets every entry, as [`Self::remove`] of each does: the values stay where they are, so
+    /// what was handed out before stays valid.
+    pub fn forget_all(&mut self) {
+        let _guard = self.mutex.lock();
+        self.index.clear();
+    }
 }
 
 /// Pointer-sized index value: `None` is `NOT_FOUND`, `Some(None)` is `UNASSIGNED`.
@@ -1746,6 +1753,12 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
     pub fn remove(&self, denormalized_key: &[u8]) -> bool {
         let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
         self.0.lock().index.remove(&hash).is_some()
+    }
+
+    /// Forgets every entry, as [`Self::remove`] of each does: the values stay where they are, so
+    /// what was handed out before stays valid.
+    pub fn forget_all(&self) {
+        self.0.lock().index.clear();
     }
 }
 

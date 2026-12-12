@@ -3442,6 +3442,7 @@ pub mod formatter {
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
         ) -> JsResult<()> {
+            jsc::test_input_recorder::will_read_target_of(value);
             let mut target = value.get_proxy_internal_field(jsc::ProxyField::Target);
             // Proxy does not allow non-objects here.
             debug_assert!(target.is_cell());
@@ -3453,6 +3454,7 @@ pub mod formatter {
                 if !matches!(tag.tag.tag(), Tag::Proxy) {
                     return self.format::<C>(tag, writer_, target, self.global_this);
                 }
+                jsc::test_input_recorder::will_read_target_of(target);
                 target = target.get_proxy_internal_field(jsc::ProxyField::Target);
             }
         }

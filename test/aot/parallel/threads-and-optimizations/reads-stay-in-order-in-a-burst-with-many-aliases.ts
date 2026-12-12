@@ -33,7 +33,7 @@ const writer = new Thread(() => {
 });
 while (!Atomics.load(word, 6000));
 let back = 0;
-for (let round = 0; round < 20_000; round++) back += stepsBack(list, [list, list][word[0]], (round % 1000 ? 4 : 5000) + (word[0] & 1), word[1] & 7);
+for (let round = 0; round < 60_000; round++) back += stepsBack(list, [list, list][word[0]], (round % 3000 ? 2 : 5000) + (word[0] & 1), word[1] & 7);
 Atomics.store(word, 7000, 1);
 writer.join();
 console.log(back);

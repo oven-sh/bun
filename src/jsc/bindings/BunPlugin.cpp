@@ -603,6 +603,8 @@ public:
     bool replacesRequiredDataFile { false };
     bool isDisplacedByTestMock { false };
     bool isOfHook { false };
+    // For the mock of a preload: only require() had loaded the module when the test file ended, so require() keeps finding the original while import() gets the mock.
+    bool keepsRequiredOriginal { false };
     unsigned laidInTestFile { 0 };
     // Restored when the test file's mock ended. `bun test` keeps it displaced until the end of the test file.
     bool wasRestoredByTestMock { false };
@@ -3301,6 +3303,10 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
                 if (defaultValue && !defaultValue.isUndefined())
                     answer = defaultValue;
             }
+        }
+        if (mock->keepsRequiredOriginal && JSC::AOT::hasIntactOriginal(globalObject, *loaded.compiledModule)) {
+            answer = JSC::AOT::moduleExports(globalObject, *loaded.compiledModule);
+            RETURN_IF_EXCEPTION(scope, );
         }
         // The end of the mock restores what the require() has loaded.
         if (mock->replacesRequiredDataFile && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule)) {
@@ -8449,7 +8455,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
             JSC::AOT::didEvictLibraryEntry(globalObject, *compiled);
         bool wasInstalledOverCompiledModule = compiled && JSC::AOT::hasStartedLoading(globalObject, *compiled) && !JSC::AOT::isEvicted(globalObject, *compiled);
         // Nothing requested the preload mock, and the module has run since. The eviction below empties its key in `bun test`, so the factory waits for the next test file.
-        bool waitsOverEvaluatedModule = wasInstalledOverCompiledModule && mock->state == JSModuleMock::State::NotCalled && !retainedCompiledFiles.contains(specifier) && JSC::AOT::tryKeepOriginalIntact(globalObject, *compiled, false, std::nullopt, !mock->importsOriginal);
+        // An import finds the key empty in `bun test` unless an import loaded the module.
+        bool isOnlyRequired = compiled && !JSC::AOT::isESModule(*compiled) && !JSC::AOT::isDataFile(*compiled) && !JSC::AOT::wasLoadedByImport(globalObject, *compiled) && Bun::canRequireOriginalOfModuleMock(globalObject, mock);
+        bool isKeyRetained = retainedCompiledFiles.contains(specifier) && !isOnlyRequired;
+        bool waitsOverEvaluatedModule = wasInstalledOverCompiledModule && mock->state == JSModuleMock::State::NotCalled && !isKeyRetained && JSC::AOT::tryKeepOriginalIntact(globalObject, *compiled, false, std::nullopt, !mock->importsOriginal);
+        mock->keepsRequiredOriginal = waitsOverEvaluatedModule && retainedCompiledFiles.contains(specifier);
         if (scope.exception()) [[unlikely]]
             (void)scope.tryClearException();
         auto wait = [&](JSC::AOT::ModuleID variant) {

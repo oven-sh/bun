@@ -88,6 +88,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/an-async-mock-of-a-package-that-was-only-required.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/an-import-of-a-data-file-that-had-begun-before-its-mock.test.ts": {
     "default": 5000,
     "asan": 14000

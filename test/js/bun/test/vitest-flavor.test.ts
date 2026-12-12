@@ -3438,7 +3438,13 @@ describe.concurrent("exports", () => {
         import * as all from "vitest";
         import { assert as ofPackage } from "wrap";
         import { assert as ofNested } from "nested";
-        test("test", () => console.log([assert(), all.assert(), ofPackage(), ofNested()].join(", ")));
+        import { join } from "node:path";
+        test("test", () => {
+          console.log([assert(), all.assert(), ofPackage(), ofNested()].join(", "));
+          // A folder can stand for the importing file.
+          const ofFolder = Bun.resolveSync("bun:test/vitest-with-chai", join(import.meta.dir, "node_modules", "nested"));
+          console.log(decodeURIComponent(ofFolder).endsWith(join("nested", "node_modules", "chai", "index.js")));
+        });
       `,
     });
     symlinkSync(join(String(dir), store, "vitest"), join(String(dir), "node_modules", "vitest"), "junction");
@@ -3452,7 +3458,7 @@ describe.concurrent("exports", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("(pass) test");
     expect(stdout).toContain(
-      "the project's assert, the project's assert, the project's assert, the package's assert\n",
+      "the project's assert, the project's assert, the project's assert, the package's assert\ntrue\n",
     );
     expect(exitCode).toBe(0);
   });

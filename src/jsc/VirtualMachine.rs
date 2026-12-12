@@ -4640,14 +4640,25 @@ impl VirtualMachine {
     /// The key of what [`bun_ast::import_record::VITEST_WITH_CHAI`] names for the importing module `source`: "vitest"
     /// with the `assert` and `should` of the chai that `import { assert } from "vitest"` finds from `source`, or
     /// "bun:test/vitest" when it finds none. A missing chai is not an error here: the file may not read the two names.
-    fn resolve_vitest_with_chai(&self, source: &bun_core::String) -> bun_core::String {
+    fn resolve_vitest_with_chai(
+        &self,
+        source: &bun_core::String,
+        is_a_file_path: bool,
+    ) -> bun_core::String {
         let source = source.to_utf8();
+        let source = normalize_source(source.slice());
         let _log = self.log.set_for_scope(bun_ast::Log::default());
         let mut chai = ResolveFunctionResult::default();
-        // Chai is not installed for a file that may never read it.
-        let global_cache = bun_resolver::GlobalCache::disable;
-        let source = normalize_source(source.slice());
-        match self._resolve(&mut chai, b"chai", source, true, true, global_cache) {
+        // The names are imported, also where `require.resolve()` asks. Chai is not installed for a file that may never read it.
+        let (is_esm, global_cache) = (true, bun_resolver::GlobalCache::disable);
+        match self._resolve(
+            &mut chai,
+            b"chai",
+            source,
+            is_esm,
+            is_a_file_path,
+            global_cache,
+        ) {
             Ok(()) => bun_core::String::clone_latin1(&bun_resolve_builtins::vitest_with_chai::key(
                 chai.path,
             )),
@@ -4796,7 +4807,7 @@ impl VirtualMachine {
             if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
                 specifier.clone()
             } else if hardcoded.is_vitest_with_chai() {
-                jsc_vm.resolve_vitest_with_chai(source)
+                jsc_vm.resolve_vitest_with_chai(source, IS_A_FILE_PATH)
             } else {
                 bun_core::String::static_(hardcoded.path.as_bytes())
             }

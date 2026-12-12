@@ -47,7 +47,7 @@ struct us_internal_loop_data_t {
      * timeout — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
     /* The monotonic clock as this turn of the loop read it after its wait, or 0 while the turn has no reading.
-     * us_loop_run_bun_tick reads the clock for a turn that has a deadline to check. In another turn, the first code
+     * us_loop_run_bun_tick reads the clock for a turn of a loop that has a socket. In another turn, the first code
      * that needs a reading takes it and stores it here. */
     long long tick_ns;
     /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. The sweep timer is armed while this isn't 0. */

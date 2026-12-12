@@ -716,9 +716,9 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     if (released_heap_access)
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);
 
-    /* Every turn with a deadline reads the clock once. It does so before the dispatch, so that what the turn
-     * runs can use the reading (uWS::LoopData::dateHeader). */
-    loop->data.tick_ns = us_internal_next_tick_ns(loop) >= 0 ? (long long) us_internal_monotonic_ns() : 0;
+    /* A loop with a socket reads the clock once a turn, for the sweep. It does so before the dispatch, so that
+     * what the turn runs can use the reading (uWS::LoopData::dateHeader). */
+    loop->data.tick_ns = loop->data.sweep_next_tick_ns >= 0 ? (long long) us_internal_monotonic_ns() : 0;
 
     us_internal_loop_dispatch(loop);
     us_internal_sweep_if_due(loop);

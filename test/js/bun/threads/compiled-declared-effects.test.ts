@@ -1,0 +1,51 @@
+import { expect, test } from "bun:test";
+import { bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
+import { run } from "./schedules";
+
+// Nothing here races. What an operation does only in a program with threads has to stay within the effects that it declares.
+async function compileAndRun(text: string, ...flags: string[]) {
+  using dir = tempDir("threads-compiled-declared-effects", { "main.mjs": "new Thread(() => {}).join();" + text });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), ...flags, "--outfile", executable]);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  return await run([executable]);
+}
+
+test.concurrent.each([
+  ["as usual", []],
+  ["with its effects checked", ["--aot-testing=CheckEffectsAtRunTime"]],
+])(
+  "a frozen array keeps its storage when it becomes a prototype, compiled %s",
+  async (_, flags) => {
+    const text = `
+      function frozen() { const list = []; for (let i = 1; i < 7 + process.argv.length; i++) list.push(i); return Object.freeze(list); }
+      let heir;
+      function byLiteral(list) { let sum = 0; for (let i = 0; i < list.length; i++) { sum += list[i]; heir = { __proto__: list }; } return sum; }
+      function byCall(list) { let sum = 0; for (let i = 0; i < list.length; i++) { sum += list[i]; heir = Object.create(list); } return sum; }
+      for (let i = 0; i < 2; i++) console.log(byLiteral(frozen()), byCall(frozen()), heir[7]);`;
+    expect(await compileAndRun(text, ...flags)).toEqual({ stdout: "36 36 8\n".repeat(2), stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "the shared heirs of a frozen array cannot be given its elements",
+  async () => {
+    const text = `
+      const list = Object.freeze(Array.from({ length: 3 }, (_, i) => i + 1));
+      const heirs = [Object.create(list), { __proto__: list }, Object.setPrototypeOf([9], list), Object.setPrototypeOf([9, , 9], list), Object.create(Object.create(list))];
+      class Stamp extends function (object) { return object; } { #mark = 1; }
+      const check = () => heirs.map(heir => { let refused = 0; for (let i = 0; i < 100; i++) try { heir[5] = i; heir[1] = i; } catch { refused++; } return [refused, heir[1], heir[5]].join(); });
+      const answers = [check(), new Thread(check).join()];
+      // This moves the elements after all.
+      new Stamp(list);
+      console.log([...new Set([...answers, check()].flat())].join(" "), Object.isFrozen(list), list.join());`;
+    expect(await compileAndRun(text, "--aot-testing=ShareEverything")).toEqual({
+      stdout: "100,2,99 true 1,2,3\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);

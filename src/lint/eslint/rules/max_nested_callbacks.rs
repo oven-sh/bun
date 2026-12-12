@@ -52,7 +52,7 @@ impl MaxNestedCallbacks {
     /// True if the function expression `e` is an argument of a call.
     fn is_callback(&self, e: Expr) -> bool {
         // For oxlint a callee counts too, as does a function wrapped in `as T` and the like.
-        if e.file().language().is_oxlint {
+        if e.file().language().is_oxlint() {
             return matches!(iter_outer_expressions(e).next(), Some(Node::Expr(it)) if it.tag() == ExprTag::Call);
         }
         let Node::Expr(parent) = e.parent() else {
@@ -122,9 +122,9 @@ impl Rule for MaxNestedCallbacks {
         }
         if depth > max {
             // oxlint reports the whole function.
-            let report_span = match cx.language().is_oxlint {
-                true => func.estree_span(),
-                false => ast_utils::get_function_head_loc(func),
+            let report_span = match cx.language().tool() {
+                Tool::Oxlint => func.estree_span(),
+                Tool::Eslint => ast_utils::get_function_head_loc(func),
             };
             cx.report(report_span, EXCEED).data("num", depth).data("max", max);
         }

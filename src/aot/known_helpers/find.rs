@@ -176,7 +176,6 @@ struct Definition {
 
 struct Finder<'a, 's> {
     file: &'a FindInput<'a, 's>,
-    is_es_module: bool,
     matched: FxHashMap<FnId, Matched<'a>>,
     bindings: FxHashMap<SymbolId, BindingValues>,
     end_of_head: OnceCell<u32>,
@@ -265,7 +264,6 @@ pub(super) fn find_in_file(
 pub(super) fn find(input: &FindInput<'_, '_>, table: &Table, candidates: &[FnId]) -> FileHelpers {
     let mut finder = Finder {
         file: input,
-        is_es_module: input.module_format == ModuleFormat::Esm,
         matched: FxHashMap::default(),
         bindings: FxHashMap::default(),
         end_of_head: OnceCell::new(),
@@ -582,7 +580,7 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn is_undefined_this(&self, expression: ExprId) -> bool {
-        self.is_es_module
+        self.file.module_format == ModuleFormat::Esm
             && matches!(self.file.hir[expression].kind, ExprKind::This)
             && is_in_statement_of_file(self.file.bound, expression)
     }
@@ -600,7 +598,9 @@ impl<'a, 's> Finder<'a, 's> {
 
     fn may_start_early(&self) -> bool {
         *self.may_start_early.get_or_init(|| {
-            self.is_es_module && self.exports_function_declaration() && (self.file.is_held_early)()
+            self.file.module_format == ModuleFormat::Esm
+                && self.exports_function_declaration()
+                && (self.file.is_held_early)()
         })
     }
 
@@ -668,7 +668,7 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn reads_untouched_exports(&self, this: ExprId, member: ExprId) -> bool {
-        if self.is_es_module {
+        if self.file.module_format == ModuleFormat::Esm {
             return false;
         }
         let (hir, quiet) = (self.file.hir, self.quiet());

@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 use super::fragment::{FileMarks, KeyFinders};
 use super::layouts::KnownOrders;
 use super::types::TypeMemo;
+use crate::builtins::SourceDialect;
 use crate::ir::{
     BuilderScratch, FunctionKey, LayoutKey, PropertyKeyId, PropertyKeyTable, StringId, StringTable,
     TypeTable, VariableKey,
@@ -209,7 +210,7 @@ pub(crate) struct TaskState {
     pub(in crate::lower) orders: KnownOrders,
     /// What the builder of the function before has left for the next one.
     pub(in crate::lower) scratch: Option<BuilderScratch>,
-    is_of_program: Option<bool>,
+    memo_dialect: Option<SourceDialect>,
     pub(in crate::lower) atoms: FxHashMap<Atom, StringId>,
     pub(in crate::lower) atom_keys: FxHashMap<Atom, PropertyKeyId>,
     pub(in crate::lower) visit: u32,
@@ -227,7 +228,7 @@ impl TaskState {
             memo: TypeMemo::default(),
             orders: KnownOrders::default(),
             scratch: None,
-            is_of_program: None,
+            memo_dialect: None,
             atoms: FxHashMap::default(),
             atom_keys: FxHashMap::default(),
             visit: 0,
@@ -235,9 +236,9 @@ impl TaskState {
         }
     }
 
-    pub(in crate::lower) fn begin_file_of(&mut self, is_of_program: bool) {
-        let filled_by = self.is_of_program.replace(is_of_program);
-        if filled_by.is_some_and(|filled_by| filled_by != is_of_program) {
+    pub(in crate::lower) fn begin_file_of(&mut self, dialect: SourceDialect) {
+        let filled_by = self.memo_dialect.replace(dialect);
+        if filled_by.is_some_and(|filled_by| filled_by != dialect) {
             self.memo = TypeMemo::default();
         }
     }
@@ -270,7 +271,7 @@ impl TaskState {
             memo: self.memo.hand_on(),
             orders: self.orders.hand_on(),
             scratch: self.scratch,
-            is_of_program: None,
+            memo_dialect: None,
             atoms: self.atoms,
             atom_keys: self.atom_keys,
             visit: self.visit,

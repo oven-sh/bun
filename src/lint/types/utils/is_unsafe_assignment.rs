@@ -2,6 +2,7 @@
 
 use super::{has_room_on_the_stack, is_type_any_type, is_type_unknown_type};
 use crate::ast::{Expr, ExprKind};
+use crate::language::Tool;
 use crate::types::Type;
 use crate::types::tsutils::is_type_reference;
 use smallvec::SmallVec;
@@ -45,9 +46,9 @@ fn is_unsafe_assignment_worker<'a>(
     }
     // Only a pair of type references is compared further, so no other pair needs to be remembered. tsgolint skips a
     // deferred one, which is what an alias of a tuple, an array or an instantiation is: `type A = Set<string>`.
-    let compares_type_arguments = |it: Type<'a>| match it.file().language().is_oxlint {
-        true => it.is_non_deferred_type_reference(),
-        false => is_type_reference(it),
+    let compares_type_arguments = |it: Type<'a>| match it.file().language().tool() {
+        Tool::Oxlint => it.is_non_deferred_type_reference(),
+        Tool::Eslint => is_type_reference(it),
     };
     if !has_room_on_the_stack()
         || !compares_type_arguments(ty)

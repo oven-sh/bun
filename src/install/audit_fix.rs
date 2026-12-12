@@ -684,13 +684,11 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
     advisory_still_present.toggle_all();
 
     for inst in instances {
-        let mut expired = false;
         let scope = manager.options.scope_for_package_name(&inst.name);
-        let Some(manifest) = manager.manifests.by_name_allow_expired(
+        let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
             cache_ctx,
             scope,
             &inst.name,
-            Some(&mut expired),
             min_age.is_some(),
         ) else {
             for &a in &inst.advisories {

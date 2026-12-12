@@ -1,15 +1,17 @@
 //! Computes expression types.
 
-use super::call::{AllowMembers, SignatureKind};
+use super::call::AllowMembers;
 use super::errors::{both_are_bigint_like, can_be_equal, can_be_ordered, may_be_added};
 use super::errors_operators::{
     check_instance_of_expression, check_satisfies, is_literal_expression_of_object,
     language_version,
 };
 use super::infer::Inference;
+use super::services::SignatureKind;
 use super::shape::{Access, Found, FoundProperty, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
+use crate::check::errors_jsx::JsxFactory;
 use crate::util::SharedSort;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
@@ -234,7 +236,10 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         self.signature_requests_for_inference.push(self.stack.len());
         let call_signature = self.single_signature(ty, SignatureKind::Call, AllowMembers::Yes);
-        let construct = call_signature.is_none();
+        let kind = match call_signature {
+            Some(_) => SignatureKind::Call,
+            None => SignatureKind::Construct,
+        };
         let signature = call_signature
             .or_else(|| self.single_signature(ty, SignatureKind::Construct, AllowMembers::Yes));
         self.signature_requests_for_inference.pop();
@@ -251,11 +256,6 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         };
         let non_null = self.non_nullable(contextual_type);
-        let kind = if construct {
-            SignatureKind::Construct
-        } else {
-            SignatureKind::Call
-        };
         let Some(contextual_signature) = self.single_signature(non_null, kind, AllowMembers::No)
         else {
             return ty;
@@ -336,7 +336,7 @@ impl<'p, 's> Checker<'p, 's> {
         });
         self.expression_without_query = outer_expression;
         match instantiated {
-            Some(instantiated) => self.type_of_signature(instantiated, construct),
+            Some(instantiated) => self.type_of_signature(instantiated, kind),
             None => ty,
         }
     }
@@ -743,11 +743,14 @@ impl<'p, 's> Checker<'p, 's> {
                     self.keep_type_of_returned_expression_in_cycle(file, e, ty);
                 }
                 let (is_final, may_be_nested) = match self.frames.last() {
-                    Some(it) => (!it.has_read_members_in_place, it.next_of_class != 0),
+                    Some(it) => (
+                        it.in_place_members == InPlaceMembers::Unread,
+                        it.next_of_class != 0,
+                    ),
                     None => (true, true),
                 };
-                let is_checked_again =
-                    (self.frames.last()).is_some_and(|it| it.is_checked_again_by_next_pass);
+                let is_checked_again = (self.frames.last())
+                    .is_some_and(|it| it.in_place_members == InPlaceMembers::ReadAndCheckedAgain);
                 let left = self.leave(Query::Expr(file, e));
                 if let Err(open) = left {
                     cold_path();
@@ -2160,7 +2163,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin:
                     Origin::Namespace {
                         module,
-                        with_default: false,
+                        default: SyntheticDefault::Absent,
                         ..
                     },
                 ..
@@ -2359,7 +2362,7 @@ impl<'p, 's> Checker<'p, 's> {
             None => {
                 if e.is_some_and(|e| self.is_assignment_target(access_node.0, e))
                     && let Some((mapped_file, node, _)) = self.mapped_origin(obj)
-                    && self.mapped_decl(mapped_file, node).readonly == MappedModifier::Add
+                    && self.mapped_decl(mapped_file, node).readonly() == MappedModifier::Add
                 {
                     self.error_at(access_node, 2542, &[Arg::Type(obj)]);
                 }
@@ -2690,7 +2693,7 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     let source = self.global_ref_checked(known::AbstractModuleSource, &[]);
                     let node = self.span_of_expr(file, e);
-                    return self.create_promise_return_type(node, true, source);
+                    return self.create_promise_return_type(node, PromiseSite::ImportCall, source);
                 }
                 self.type_of_import_call(file, e, specifier)
             }
@@ -2769,7 +2772,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // An unresolved module is an error, so the result is compatible with anything.
         let Some(module) = module else {
-            return self.create_promise_return_type(node, true, TypeId::ANY);
+            return self.create_promise_return_type(node, PromiseSite::ImportCall, TypeId::ANY);
         };
         // The value of `export =`, if the module has one.
         let value = self.resolve_external_module_symbol(module);
@@ -2819,7 +2822,7 @@ impl<'p, 's> Checker<'p, 's> {
                 });
             }
         }
-        self.create_promise_return_type(node, true, ty)
+        self.create_promise_return_type(node, PromiseSite::ImportCall, ty)
     }
 
     /// `resolveExternalModule` for the specifier `spec` of an `import()` of `file`, resolved in `mode`. `options` is the
@@ -3340,13 +3343,13 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `GetThisContainer(e, false, false)`. Returns `e`'s nearest enclosing non-arrow function, or
-    /// the class whose field initializer contains `e` and whether that field is static. Returns
+    /// the class whose field initializer contains `e` and the side of that field. Returns
     /// `None` for any other container.
     pub(super) fn this_container(
         &self,
         file: FileId,
         e: ExprId,
-    ) -> Option<Result<FnId, (ClassId, bool)>> {
+    ) -> Option<Result<FnId, (ClassId, ClassSide)>> {
         let hir = self.hir(file);
         let mut inside = e;
         while let Some(function) = self.function_directly_around(file, inside) {
@@ -3358,12 +3361,15 @@ impl<'p, 's> Checker<'p, 's> {
         Self::function_or_class_of(hir, hir.get_this_container(hir.node(inside), false, false))
     }
 
-    fn function_or_class_of(hir: &File, container: Node) -> Option<Result<FnId, (ClassId, bool)>> {
+    fn function_or_class_of(
+        hir: &File,
+        container: Node,
+    ) -> Option<Result<FnId, (ClassId, ClassSide)>> {
         match hir.function_of(container).some() {
             Some(function) => Some(Ok(function)),
             None if hir.kind(container) == Kind::PropertyDeclaration => Some(Err((
                 hir.class_of(hir.parent(container)),
-                hir.is_static(container),
+                hir.class_side(container),
             ))),
             None => None,
         }
@@ -3374,7 +3380,7 @@ impl<'p, 's> Checker<'p, 's> {
         &self,
         file: FileId,
         parent: Parent,
-    ) -> Option<Result<FnId, (ClassId, bool)>> {
+    ) -> Option<Result<FnId, (ClassId, ClassSide)>> {
         let hir = self.hir(file);
         let container = match parent {
             Parent::Expr(e) => hir.get_this_container(hir.node(e), false, false),
@@ -4610,8 +4616,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: OriginKey::None,
                 is_enum: false,
                 stored_under: None,
-                is_array_literal: true,
-                is_array_pattern: false,
+                array_clone: ArrayClone::OfLiteral,
                 has_other_instantiation: false,
             },
         )
@@ -5059,7 +5064,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ret,
                     this: None,
                     of: ArenaBox::empty(),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 });
                 let return_only_type = self.synth(Shape {
                     call: vec_from_iter_in([return_only_signature], self.arena),
@@ -5149,7 +5154,7 @@ impl<'p, 's> Checker<'p, 's> {
         // whatever is resolving this expression's type.
         let symbol = bound.symbol_of_function(hir, func);
         if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
-            self.late_bound_members(self.files().sym(file, symbol), true);
+            self.late_bound_members(self.files().sym(file, symbol), ClassSide::Static);
         }
         // This creates the signature.
         if hir.is_js {
@@ -5491,7 +5496,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.read_this_parameter_of_instantiation(context, &mut read);
         }
         let params = self.sig_params_assigned_to(context, file, func);
-        let rest = params.last().filter(|p| p.rest);
+        let rest = params.last().filter(|p| p.is_rest());
         for (i, p) in hir[func].params.iter().enumerate() {
             if hir[p].ty.is_some() {
                 continue;
@@ -6397,9 +6402,10 @@ impl<'p, 's> Checker<'p, 's> {
             };
         }
         let ty = self.type_of_literal_prop_uncached(file, p);
-        let is_final = !(self.frames.last()).is_some_and(|it| it.has_read_members_in_place);
-        let is_checked_again =
-            (self.frames.last()).is_some_and(|it| it.is_checked_again_by_next_pass);
+        let is_final =
+            (self.frames.last()).is_none_or(|it| it.in_place_members == InPlaceMembers::Unread);
+        let is_checked_again = (self.frames.last())
+            .is_some_and(|it| it.in_place_members == InPlaceMembers::ReadAndCheckedAgain);
         let left = self.leave(Query::LiteralProp(file, p));
         // `getTypeOfAccessors`: `if links.resolvedType == nil`. When two visits of an accessor nest, the inner one assigns.
         let is_accessor = matches!(self.hir(file)[p].kind, PropKind::Getter | PropKind::Setter);
@@ -6870,7 +6876,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let r = self.type_of_expr(file, right);
                 if !is_assignment {
                     self.precheck_with(|c| {
-                        c.check_testing_known_truthy_left_operand(file, e, true, left);
+                        c.check_testing_known_truthy_left_operand(file, e, BinOp::And, left);
                     });
                 }
                 // Without strictNullChecks, the falsy part is taken from the right side's base
@@ -6896,7 +6902,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let r = self.type_of_expr(file, right);
                 if !is_assignment {
                     self.precheck_with(|c| {
-                        c.check_testing_known_truthy_left_operand(file, e, false, left);
+                        c.check_testing_known_truthy_left_operand(file, e, BinOp::Or, left);
                     });
                 }
                 let truthy = self.remove_definitely_falsy(l);
@@ -6915,7 +6921,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let r = self.type_of_expr(file, right);
                 if !is_assignment {
                     self.precheck_with(|c| {
-                        c.check_testing_known_truthy_left_operand(file, e, false, left);
+                        c.check_testing_known_truthy_left_operand(file, e, BinOp::Nullish, left);
                     });
                 }
                 let present = self.non_nullable(l);
@@ -7112,12 +7118,16 @@ impl<'p, 's> Checker<'p, 's> {
         {
             Some(module) => files.module_export(module, known::JSX),
             None => {
-                let is_opening_fragment = hir.kind(location) == Kind::JsxOpeningFragment;
+                let factory = if hir.kind(location) == Kind::JsxOpeningFragment {
+                    JsxFactory::Fragment
+                } else {
+                    JsxFactory::Element
+                };
                 let name = super::errors_jsx::jsx_namespace(
                     self.module_options(file),
                     self.atoms(),
                     hir,
-                    is_opening_fragment,
+                    factory,
                 );
                 let scope = match hir.data(location.row()) {
                     NodeData::Expr(element) => self.bound(file).expr_scope.get(&element).copied(),

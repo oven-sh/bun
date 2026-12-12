@@ -248,7 +248,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--aot" type="boolean">
   Compile JavaScript and TypeScript to machine code at build time. Requires <code>--compile</code>.{" "}
-  <code>--format</code> has no effect with it, and it cannot be combined with <code>--bytecode</code>
+  <code>--format</code> has no effect with it, and it cannot be combined with <code>--bytecode</code>. Experimental
 </ParamField>
 
 <ParamField path="--explain" type="string">
@@ -288,7 +288,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--aot-harden" type="string">
   With <code>--aot</code>: make a bug in the compiler harder to turn into a memory bug. Takes a list of{" "}
-  <code>proof-checks</code> and <code>ignore-told-ranges</code>. The executable runs slower
+  <code>proof-checks</code> and <code>bounds-checks</code>. The executable runs slower
 </ParamField>
 
 <ParamField path="--compile-in-place" type="boolean">
@@ -303,7 +303,8 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--trim" type="boolean">
-  Remove the Bun and Node.js APIs your code never calls from the executable. Requires <code>--compile</code>
+  Remove the Bun and Node.js APIs your code never calls from the executable. Requires <code>--compile</code>.
+  Experimental
 </ParamField>
 
 <ParamField path="--trim-locales" type="string">

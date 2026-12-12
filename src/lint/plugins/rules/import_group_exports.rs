@@ -51,7 +51,7 @@ impl Rule for GroupExports {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_export = if cx.language().is_oxlint {
+        let is_export = if cx.language().is_oxlint() {
             is_commonjs_export
         } else {
             has_exporting_accessor_chain
@@ -69,7 +69,7 @@ impl Rule for GroupExports {
         // Exports with a source, grouped by source in first-seen order. `source_index` maps each source to its index.
         let mut source_records: [Vec<(Name<'a>, Spans)>; 2] = [Vec::new(), Vec::new()];
         let mut source_index: FxHashMap<(usize, Name<'a>), usize> = FxHashMap::default();
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         for stmt in module_items(cx.file()) {
             match stmt.kind() {
                 StmtKind::ExportNamed(export) => {

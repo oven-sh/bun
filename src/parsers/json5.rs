@@ -18,6 +18,15 @@ use bun_ast::{Loc, Log, Source};
 use bun_core::lexer as identifier;
 use bun_core::strings;
 
+/// Whose rules say where a `//` comment ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// At `\n`, `\r`, U+2028 or U+2029.
+    Json5,
+    /// Only at `\n` or `\r`, as in Microsoft's `jsonc-parser`.
+    Jsonc,
+}
+
 pub struct JSON5Parser<'a> {
     source: &'a [u8],
     pos: usize,
@@ -26,8 +35,7 @@ pub struct JSON5Parser<'a> {
     token: Token<'a>,
     /// Set for [`SourceTokens`]: comments become tokens, and a string without escapes is a slice of the source.
     as_written: bool,
-    /// [`SourceTokens::new`]
-    is_jsonc: bool,
+    dialect: Dialect,
     /// [`SourceTokens::not_in_json`]
     not_in_json: Option<usize>,
 }
@@ -111,9 +119,8 @@ pub struct SourceToken<'a> {
 pub struct SourceTokens<'a>(JSON5Parser<'a>);
 
 impl<'a> SourceTokens<'a> {
-    /// With `is_jsonc`, only `\n` and `\r` end a `//` comment, as in Microsoft's `jsonc-parser`. In JSON5, U+2028 and
-    /// U+2029 end one too. Returns `None` if the text is too long.
-    pub fn new(text: &'a [u8], bump: &'a Bump, is_jsonc: bool) -> Option<SourceTokens<'a>> {
+    /// Returns `None` if the text is too long.
+    pub fn new(text: &'a [u8], bump: &'a Bump, dialect: Dialect) -> Option<SourceTokens<'a>> {
         i32::try_from(text.len()).ok()?;
         Some(SourceTokens(JSON5Parser {
             source: text,
@@ -125,7 +132,7 @@ impl<'a> SourceTokens<'a> {
                 data: TokenData::Eof,
             },
             as_written: true,
-            is_jsonc,
+            dialect,
             not_in_json: None,
         }))
     }
@@ -373,7 +380,7 @@ impl<'a> JSON5Parser<'a> {
                 data: TokenData::Eof,
             },
             as_written: false,
-            is_jsonc: false,
+            dialect: Dialect::Json5,
             not_in_json: None,
         };
         match parser.parse_root() {
@@ -1123,7 +1130,7 @@ impl<'a> JSON5Parser<'a> {
             }
             // Check for U+2028/U+2029 line terminators
             if cc == 0xE2
-                && !self.is_jsonc
+                && self.dialect == Dialect::Json5
                 && self.pos + 2 < self.source.len()
                 && self.source[self.pos + 1] == 0x80
                 && (self.source[self.pos + 2] == 0xA8 || self.source[self.pos + 2] == 0xA9)

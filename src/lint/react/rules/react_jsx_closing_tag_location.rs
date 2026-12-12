@@ -3,9 +3,16 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+/// The `location` option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Location {
+    TagAligned,
+    LineAligned,
+}
+
 /// Enforce closing tag location for multiline JSX.
 pub struct JsxClosingTagLocation {
-    is_line_aligned: bool,
+    alignment: Location,
 }
 
 const ON_OWN_LINE: &Message =
@@ -22,7 +29,9 @@ impl Rule for JsxClosingTagLocation {
 
     fn new(options: &Options) -> Self {
         let location = options.str(0).or_else(|| options.object(0).str("location"));
-        JsxClosingTagLocation { is_line_aligned: location == Some("line-aligned") }
+        JsxClosingTagLocation {
+            alignment: if location == Some("line-aligned") { Location::LineAligned } else { Location::TagAligned },
+        }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -34,7 +43,7 @@ impl Rule for JsxClosingTagLocation {
             return;
         }
         let opening = file.position(opening);
-        let indentation = if self.is_line_aligned {
+        let indentation = if self.alignment == Location::LineAligned {
             let line = file.line_text(opening.line);
             let blank = line.len() - strings::trim_js_whitespace_start(line).len();
             strings::wtf8_len_utf16(line.get(..blank).unwrap_or_default())
@@ -46,10 +55,10 @@ impl Rule for JsxClosingTagLocation {
             return;
         }
         let is_first_in_line = is_node_first_in_line(file, closing);
-        let message = match (is_first_in_line, self.is_line_aligned) {
+        let message = match (is_first_in_line, self.alignment) {
             (false, _) => ON_OWN_LINE,
-            (true, false) => MATCH_INDENT,
-            (true, true) => ALIGN_WITH_OPENING,
+            (true, Location::TagAligned) => MATCH_INDENT,
+            (true, Location::LineAligned) => ALIGN_WITH_OPENING,
         };
         cx.report(closing, message).fix(|fixer| {
             let indent = std::iter::repeat_n(b' ', indentation as usize);

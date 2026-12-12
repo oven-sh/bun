@@ -1084,11 +1084,18 @@ impl ShellInterpreter {
 
         let [stdout_writer, stderr_writer] = [stdout, stderr].map(|file| {
             let flags = io_writer::Flags {
-                pollable: is_pollable(file.fd()),
-                // A socket that is taken for a pipe would be written by a helper thread.
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                is_socket: bun_core::js_threads::enabled()
-                    && bun_sys::fstat(file.fd()).is_ok_and(|it| bun_sys::S::ISSOCK(it.st_mode)),
+                polling: match is_pollable(file.fd()) {
+                    // A socket that is taken for a pipe would be written by a helper thread.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    true if bun_core::js_threads::enabled()
+                        && bun_sys::fstat(file.fd())
+                            .is_ok_and(|it| bun_sys::S::ISSOCK(it.st_mode)) =>
+                    {
+                        io_writer::Polling::Socket
+                    }
+                    true => io_writer::Polling::Fifo,
+                    false => io_writer::Polling::Off,
+                },
                 ..Default::default()
             };
             // `Bun.$` reads stdout/stderr back after completion. The mini path does not capture.

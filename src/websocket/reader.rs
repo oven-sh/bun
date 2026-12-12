@@ -118,7 +118,6 @@ pub struct Reader {
     partial_head_len: u8,
     /// Of the frame whose head was read.
     opcode: Opcode,
-    is_final: bool,
     mask: u32,
     remaining: u32,
     unfinished_message: Option<Opcode>,
@@ -133,7 +132,6 @@ impl Reader {
             partial_head: [0; MAX_HEAD_LEN - 1],
             partial_head_len: 0,
             opcode: Opcode::Continue,
-            is_final: true,
             mask: 0,
             remaining: 0,
             unfinished_message: None,
@@ -298,7 +296,6 @@ impl Reader {
             }
             self.unfinished_message = (!header.final_()).then_some(self.opcode);
         }
-        self.is_final = header.final_();
         self.mask = u32::from_le_bytes(*mask);
         self.remaining = len as u32;
         Ok(Some(bytes.len() - rest.len()))
@@ -310,7 +307,7 @@ impl Reader {
         payload: &'a [u8],
         max_len: u32,
     ) -> Result<Option<Cow<'a, [u8]>>, Failure> {
-        let is_complete = self.remaining == 0 && self.is_final;
+        let is_complete = self.remaining == 0 && self.unfinished_message.is_none();
         if self.buffer.is_empty() {
             if is_complete {
                 return Ok(Some(Cow::Borrowed(payload)));

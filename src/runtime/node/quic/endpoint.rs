@@ -13,10 +13,12 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
-use bun_lsquic_sys::{self as lsquic, PathAddr};
+use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
 use bun_ptr::OptionCellExt as _;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 use bun_uws::quic::PassPoint;
+use bun_uws_sys::udp::SocketBuffer;
 
 use crate::socket::socket_address::sockaddr;
 use crate::socket::udp_socket::get_us_error;
@@ -145,10 +147,14 @@ impl BindConfig {
         };
         let mut applied: c_int = 0;
         if self.receive_buffer_size > 0 {
-            check(socket.buffer_size(true, self.receive_buffer_size, &mut applied))?;
+            check(socket.buffer_size(
+                SocketBuffer::Receive,
+                self.receive_buffer_size,
+                &mut applied,
+            ))?;
         }
         if self.send_buffer_size > 0 {
-            check(socket.buffer_size(false, self.send_buffer_size, &mut applied))?;
+            check(socket.buffer_size(SocketBuffer::Send, self.send_buffer_size, &mut applied))?;
         }
         if self.ttl > 0 {
             check(socket.set_unicast_ttl(self.ttl))?;
@@ -566,7 +572,7 @@ pub(super) fn read_u64_option(
 pub(super) struct Engine {
     /// Owned by the endpoint's driver. Empty once the endpoint's `engines` doesn't have this.
     raw: lsquic::EngineCell,
-    pub(super) is_server: bool,
+    pub(super) role: TlsRole,
     /// lsquic frames this engine's streams as HTTP/3.
     pub(super) is_http: bool,
     settings: lsquic::Settings,
@@ -1154,7 +1160,8 @@ impl QuicEndpoint {
         if self.engines.get().len() <= IDLE_ENGINES_KEPT {
             return;
         }
-        let idle = |engine: &Rc<Engine>| !engine.is_server && engine.raw.conn_count() == 0;
+        let idle =
+            |engine: &Rc<Engine>| engine.role == TlsRole::Client && engine.raw.conn_count() == 0;
         let idle_count = self.engines.get().iter().filter(|e| idle(e)).count();
         let mut excess = idle_count.saturating_sub(IDLE_ENGINES_KEPT);
         let driver = self.driver();
@@ -1172,7 +1179,11 @@ impl QuicEndpoint {
     }
 
     fn server_engine(&self) -> Option<Rc<Engine>> {
-        self.engines.get().iter().find(|e| e.is_server).cloned()
+        self.engines
+            .get()
+            .iter()
+            .find(|e| e.role == TlsRole::Server)
+            .cloned()
     }
 
     /// Returns the engine that has a connection with this ID.
@@ -1241,7 +1252,7 @@ impl QuicEndpoint {
             return false;
         };
         session.push_event(session::SessionEvent::PeerClose {
-            app_error: false,
+            kind: ErrorKind::Transport,
             code: CRYPTO_ERROR_HANDSHAKE_FAILURE,
             reason: b"handshake failed".to_vec(),
         });
@@ -1330,7 +1341,7 @@ impl QuicEndpoint {
         let Some(session) = session else {
             if self.closing.get() {
                 // A code-0 close wouldn't make the client of a closing endpoint reject.
-                new_conn.abort_error(false, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
+                new_conn.abort_error(ErrorKind::Transport, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
             } else {
                 // Node's dead server goes silent: no CONNECTION_CLOSE.
                 new_conn.abort_silent();
@@ -1344,7 +1355,7 @@ impl QuicEndpoint {
             session.bind_conn(new_conn);
             if refused {
                 self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
-                new_conn.abort_error(false, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
+                new_conn.abort_error(ErrorKind::Transport, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
             } else {
                 // lsquic only promotes a server conn once its handshake is done, and never calls `on_hsk_done` for it.
                 session.note_handshake_ok(new_conn);
@@ -1378,7 +1389,7 @@ impl QuicEndpoint {
     /// Returns the engine for sessions with these options. Creates it unless an earlier session's engine has the same settings.
     fn engine_for(
         &self,
-        is_server: bool,
+        role: TlsRole,
         config: &TlsConfig,
         options: JSValue,
         global: &JSGlobalObject,
@@ -1394,7 +1405,7 @@ impl QuicEndpoint {
                 )
                 .throw());
         };
-        let mut settings = lsquic::Settings::new(is_server, is_http);
+        let mut settings = lsquic::Settings::new(role == TlsRole::Server, is_http);
         // Node always advertises datagram support.
         settings.datagrams(1);
         // Delayed ACKs send ACK_FREQUENCY, and an lsquic server closes the connection on one in a 0-RTT packet.
@@ -1404,7 +1415,7 @@ impl QuicEndpoint {
         // RFC 9000 sec 10.3: stateless reset.
         settings.send_prst(!self.disable_stateless_reset.get() as c_int);
         settings.honor_prst(1);
-        if is_server {
+        if role == TlsRole::Server {
             let burst = self.stateless_reset_burst.get();
             if burst > 0 {
                 settings.sreset_burst(burst as c_uint);
@@ -1440,9 +1451,8 @@ impl QuicEndpoint {
         }
         // The arrays in the options are the caller's, so reading them can run script.
         self.check_open(global)?;
-        let same = |e: &&Rc<Engine>| {
-            e.is_server == is_server && e.is_http == is_http && e.settings == settings
-        };
+        let same =
+            |e: &&Rc<Engine>| e.role == role && e.is_http == is_http && e.settings == settings;
         if let Some(engine) = self.engines.get().iter().find(same) {
             return Ok(Rc::clone(engine));
         }
@@ -1452,7 +1462,7 @@ impl QuicEndpoint {
         let raw = unsafe {
             lsquic::us_nq_engine_new(
                 self.driver().as_mut_ptr().cast(),
-                is_server as c_int,
+                (role == TlsRole::Server) as c_int,
                 is_http as c_int,
                 self.vtable_ptr.cast_mut(),
                 settings.as_ptr(),
@@ -1464,7 +1474,7 @@ impl QuicEndpoint {
         let engine = Rc::new(Engine {
             // SAFETY: `free_idle_engines` and `release_native` take it before the driver destroys it.
             raw: unsafe { lsquic::EngineCell::new(raw) },
-            is_server,
+            role,
             is_http,
             settings,
         });
@@ -1604,7 +1614,7 @@ impl QuicEndpoint {
                     self.origin_blob.with_mut(|b| *b = blob);
                 }
             }
-            let mut config = TlsConfig::from_js(global, tls, true)?;
+            let mut config = TlsConfig::from_js(global, tls, TlsRole::Server)?;
             if config.alpn.is_empty() {
                 // Node's default ALPN is `h3`.
                 config.alpn = b"\x02h3".to_vec();
@@ -1621,7 +1631,7 @@ impl QuicEndpoint {
             unsafe { self.driver().set_ssl_ctx(server_tls.raw()) };
             self.server_tls.set(Some(server_tls));
             self.server_verify_client.set(config.verify_client);
-            self.engine_for(true, &config, options, global)?;
+            self.engine_for(TlsRole::Server, &config, options, global)?;
         }
         // SAFETY: state buffer is live.
         self.with_state(|s| s.listening = 1);
@@ -1660,10 +1670,10 @@ impl QuicEndpoint {
             );
         }
         let tls = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
-        let config = TlsConfig::from_js(global, tls, false)?;
+        let config = TlsConfig::from_js(global, tls, TlsRole::Client)?;
         // Only needed for the `connect` call below: the conn's SSL takes its own reference to the SSL_CTX.
         let tls = TlsContext::new(global, &config)?;
-        let engine = self.engine_for(false, &config, options, global)?;
+        let engine = self.engine_for(TlsRole::Client, &config, options, global)?;
         // Read before the session exists: `QuicSession::create` self-roots, and
         // the conn that follows holds it as its ctx, so a throw after either
         // point has to unwind state that a plain `?` here avoids creating.
@@ -1880,7 +1890,7 @@ impl QuicEndpoint {
             if !value.is_object() {
                 continue;
             }
-            let mut config = TlsConfig::from_js(global, value, true)?;
+            let mut config = TlsConfig::from_js(global, value, TlsRole::Server)?;
             if config.alpn.is_empty() {
                 config.alpn = alpn.to_vec();
             }

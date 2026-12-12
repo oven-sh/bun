@@ -270,7 +270,7 @@ handler({ ...account }); // [!code --]
 handler({ balance: account.balance }); // [!code ++]
 ```
 
-`console.log()`, `structuredClone()`, `throw` and storing the object in an outside object expose it too. If the report can't find the line, the entry is a note. Look for calls that receive one of these objects.
+`structuredClone()`, `throw` and storing the object in an outside object expose it too. So does `console.log()` when printing may call code, such as a `Symbol.toStringTag` getter. If the report can't find the line, the entry is a note. Look for calls that receive one of these objects.
 
 A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
 

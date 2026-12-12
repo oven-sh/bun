@@ -711,26 +711,26 @@ console.log(total);
       ["total = saved.price", "total = Number(saved.price)"],
     ],
   },
-  "an object is printed": {
+  "an object is cloned": {
     source: `${words}class Parser {
   stack: number[] = [];
 }
 const parser = new Parser();
 for (const word of words) parser.stack.push(word.length);
-console.log(parser);
+structuredClone(parser);
 `,
     why: "exposed-object",
     line: 7,
     uses: [3, 6],
     level: "warn",
-    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+    fix: [["structuredClone(parser)", "structuredClone(parser.stack.length)"]],
   },
-  "an object is printed by a function of the program": {
+  "an object is cloned by a function of the program": {
     source: `${words}class Parser {
   stack: number[] = [];
 }
 function log(label: string, value: unknown) {
-  console.log(label, value);
+  console.log(label, structuredClone(value));
 }
 const parser = new Parser();
 for (const word of words) parser.stack.push(word.length);
@@ -743,7 +743,7 @@ log("parser", parser);
     level: "warn",
     fix: [[`log("parser", parser)`, `log("parser", parser.stack.length)`]],
   },
-  "an object literal with a method is printed": {
+  "an object literal with a method is cloned": {
     source: `${words}const parser = {
   stack: [] as number[],
   read(texts: string[]) {
@@ -751,13 +751,13 @@ log("parser", parser);
   },
 };
 parser.read(words);
-console.log(parser);
+structuredClone(parser);
 `,
     why: "exposed-object",
     line: 9,
     uses: [5],
     level: "warn",
-    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+    fix: [["structuredClone(parser)", "structuredClone(parser.stack.length)"]],
   },
   "two calls get objects of one class": {
     source: `${itemClass}const items = [new Item(1), new Item(2)];
@@ -1137,7 +1137,7 @@ for (const word of words) parser.stack.push(word.length);
 class Holder {
   held: unknown = parser;
 }
-console.log(new Holder());
+structuredClone(new Holder());
 `,
     },
   },
@@ -1272,7 +1272,7 @@ console.log(total);
     entry: "node_modules/reads-config/index.js:2 changed-shape",
     fix: [["mark(items[0]!)", "mark({ id: items[0]!.price })"]],
   },
-  "a class in another file whose object is printed": {
+  "a class in another file whose object is cloned": {
     files: {
       "parser.ts": `export class Parser {
   stack: number[] = [];
@@ -1284,20 +1284,20 @@ console.log(total);
       "main.ts": `import { Parser } from "./parser";
 ${words}const parser = new Parser();
 parser.read(words);
-console.log(parser);
+structuredClone(parser);
 `,
     },
     entry: "main.ts:5 exposed-object",
-    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+    fix: [["structuredClone(parser)", "structuredClone(parser.stack.length)"]],
   },
-  "a logger in another file that prints an object": {
+  "a logger in another file that clones an object": {
     files: {
       "logger.ts": `class Logger {
   info(...values: unknown[]) {
     this.print(values);
   }
   print(values: unknown[]) {
-    console.log(...values);
+    console.log(structuredClone(values));
   }
 }
 export const logger = new Logger();
@@ -1751,6 +1751,27 @@ describe.concurrent("--explain", () => {
       });
       const inFunction = causes.filter(cause => cause.file === "cli.ts");
       expect([...new Set(inFunction.map(cause => cause.runs))]).toEqual([runs]);
+    }),
+  );
+
+  test.each<[string, Record<string, string>]>([
+    ["by itself", { "main.ts": origins["an object is cloned"]!.source }],
+    ["by a function", { "main.ts": origins["an object is cloned by a function of the program"]!.source }],
+    ["with a method", { "main.ts": origins["an object literal with a method is cloned"]!.source }],
+    ["in a holder", withoutWarning["an object that is given away at a line that isn't known"]!.files],
+    ["of a class in another file", fixedInMain["a class in another file whose object is cloned"]!.files],
+    ["by a logger", fixedInMain["a logger in another file that clones an object"]!.files],
+  ])("an object that is only printed is not exposed: %s", (_, files) =>
+    slot(async () => {
+      const printing = (text: string) =>
+        text
+          .replace("structuredClone(values)", "...values")
+          .replace("structuredClone(value)", "value")
+          .replace("structuredClone(", "console.log(");
+      const { causes } = await explain(
+        Object.fromEntries(Object.entries(files).map(([name, text]) => [name, printing(text)])),
+      );
+      expect(causes.map(cause => cause.why)).not.toContain("exposed-object");
     }),
   );
 

@@ -1305,6 +1305,7 @@ dependencies = [
  "bun_hash",
  "bun_lint",
  "bun_lint_oxlint",
+ "bun_lint_react_compiler",
  "bun_semver",
  "bun_sort",
  "bun_text_diff",

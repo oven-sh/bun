@@ -4,10 +4,10 @@ use std::mem::take;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, Bound, Decl, FunctionFlags, PrivateNameId, ScopeId, ScopeKind, SymbolId,
+    Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
 };
 use bun_sema::fold::{TreeNode, push_children};
-use bun_sema::hir::{ExprId, ExprKind, File};
+use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
 use bun_sema::program::FileId;
 use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
@@ -219,18 +219,31 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     /// The minifier of a build without AOT leaves out the name of a function or class expression that nothing reads. The
-    /// function or class is then named like one that is written without a name.
+    /// function or class is then named like one that is written without a name. A build with an external source map keeps
+    /// the short name, by which the map finds the written one, unless the key of an object literal gives a name.
     pub(in crate::lower) fn leaves_out_own_name(&self, value: ExprId, own_name: Binding) -> bool {
         let options = &self.inputs.options;
         let minifies_syntax =
             options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
         let may_leave_out = minifies_syntax
             && !options.obfuscates
-            && self.shown_names.short_function_names.is_some();
+            && self.shown_names.short_function_names.is_some()
+            && (!options.lists_names_in_map || self.is_value_of_key(value));
         may_leave_out
             && self
                 .find_shortened_symbol(own_name)
                 .is_some_and(|own_name| !self.reads_own_name(value, own_name))
+    }
+
+    fn is_value_of_key(&self, value: ExprId) -> bool {
+        let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
+            return false;
+        };
+        let property = &self.hir[property];
+        match (property.kind, property.key) {
+            (PropKind::Init, PropKey::Name(key)) => key != known::__proto__,
+            _ => false,
+        }
     }
 
     fn find_position_of_declaration(&self, symbol: SymbolId) -> Option<u32> {

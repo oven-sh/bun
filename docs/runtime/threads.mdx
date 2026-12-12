@@ -193,6 +193,23 @@ In a compiled executable these can pause too, even on an object that only one th
 - Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
 - Changing the prototype of an array or of another prototype
 - `Thread.restrict()`
+- Storing a value of [the wrong type](#values-of-the-wrong-type) in a TypeScript field
+
+### Values of the wrong type
+
+A compiled executable uses the declared types of fields to make objects smaller and reads faster. Storing a value of another type, through a cast or from untyped code, still works. But it can pause the other threads, once for each field of each object.
+
+```ts
+class Task {
+  owner: User = nobody;
+}
+
+task.owner = "alice" as any; // can pause every thread
+```
+
+After about 64 of these pauses in quick succession, or a steady rate of more than ten a second, Bun stops pausing for them. From then on, every thread uses slower code for the typed fields of all objects that might be shared. Results don't change, but the slowdown lasts until the process exits, and Bun prints no warning. The TypeScript compiler on 8 threads takes about 25% longer in this mode.
+
+With `BUN_JSC_logGC=1`, the sign is a run of about 64 `one stopped the others` lines that then ends. To avoid it, declare the field with every type it can hold, such as `User | string`, or as `unknown`.
 
 ## Keep something to one thread
 

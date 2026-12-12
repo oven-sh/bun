@@ -70,6 +70,7 @@ struct PosixPipeWriter {
     /// Set once `pwritev2(RWF_NOWAIT)` said this fd's file type does not support it, so we stop asking.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     rwf_unsupported: Cell<bool>,
+    lets_other_threads_run: Cell<bool>,
     closed_without_reporting: Cell<bool>,
 }
 
@@ -80,6 +81,7 @@ impl Default for PosixPipeWriter {
             handle: PipeHandle::closed(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             rwf_unsupported: Cell::new(false),
+            lets_other_threads_run: Cell::new(false),
             closed_without_reporting: Cell::new(false),
         }
     }
@@ -91,6 +93,13 @@ impl PosixPipeWriter {
         self.handle
             .with_poll(FilePoll::file_type)
             .unwrap_or(FileType::File)
+    }
+
+    fn call<R: Send>(&self, write: impl Fn() -> R + Sync) -> R {
+        if self.lets_other_threads_run.get() {
+            return bun_core::js_threads::run_write(write);
+        }
+        write()
     }
 
     /// A short write is `Pending` or `Done`, never `Wrote`.
@@ -126,7 +135,7 @@ impl PosixPipeWriter {
         }
         let mut offset: usize = 0;
         while offset < buf.len() {
-            match sys::write_nowait(fd, &buf[offset..]) {
+            match self.call(|| sys::write_nowait(fd, &buf[offset..])) {
                 Ok(None) if offset == 0 => return None,
                 Ok(None) => return Some(WriteResult::Pending(offset)),
                 Ok(Some(0)) => return Some(WriteResult::Done(offset)),
@@ -151,7 +160,7 @@ impl PosixPipeWriter {
         let mut offset: usize = 0;
 
         while offset < buf.len() {
-            match write_fn(fd, &buf[offset..]) {
+            match self.call(|| write_fn(fd, &buf[offset..])) {
                 sys::Result::Err(err) => {
                     if err.is_retry() {
                         return WriteResult::Pending(offset);
@@ -402,6 +411,11 @@ impl PosixStreamingWriter {
         self.force_sync.set(value);
     }
 
+    /// During a write. They can detach what was passed to it, so the caller must not read that afterwards.
+    pub fn set_lets_other_threads_run(&self, value: bool) {
+        self.base.lets_other_threads_run.set(value);
+    }
+
     pub fn set_poll_flag(&self, flag: FilePollFlag) {
         self.base.handle.set_poll_flag(flag);
     }
@@ -585,6 +599,15 @@ impl PosixStreamingWriter {
             self.outgoing.write(buf);
 
             return self.try_write_newly_buffered_data(handler);
+        }
+
+        if self.base.lets_other_threads_run.get() {
+            self.outgoing.write(buf);
+            let rc = self.try_write_newly_buffered_data(handler);
+            if matches!(rc, WriteResult::Err(_)) {
+                self.outgoing.reset();
+            }
+            return rc;
         }
 
         let rc = self.base.try_write(self.force_sync.get(), buf);

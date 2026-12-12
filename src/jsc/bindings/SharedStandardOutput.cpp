@@ -5,14 +5,16 @@
 #include "BindingsOfThread.h"
 #include "EventLoopTask.h"
 #include "helpers.h"
+#include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
-#include <wtf/Scope.h>
 #include <wtf/Threading.h>
 
+extern "C" int32_t bun_stdio_tty[3];
 extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
 extern "C" void Bun__ConsoleObject__unlockStream(bool isStderr);
 extern "C" void Bun__VmHandle__postTaskTo(const BunVmHandleRef*, const void* addressee, WebCore::EventLoopTask*);
@@ -65,6 +67,8 @@ public:
         return backlogs.get()[fd == 2];
     }
 
+    JSC::ThreadScheduler::Lane lane;
+
     bool isEmpty()
     {
         Locker locker { m_lock };
@@ -92,14 +96,33 @@ public:
     void append(int fd, StandardOutputKind kind, Ref<QueuedOutput>&& output)
     {
         Locker locker { m_lock };
-        m_isAwaitedByOthers = !m_queue.isEmpty() && (m_isAwaitedByOthers || m_queue.last()->writer != output->writer || m_queue.last()->addressee != output->addressee);
+        m_isAwaitedByOthers = !m_queue.isEmpty() && (m_isAwaitedByOthers || !output->writer || m_queue.last()->writer != output->writer || m_queue.last()->addressee != output->addressee);
         m_queue.append(WTF::move(output));
         if (!std::exchange(m_hasThread, true))
             WTF::Thread::create("Standard output"_s, [this, fd, kind] { run(fd, kind); })->detach();
         m_didChange.notifyAll();
     }
 
+    void setWriter(int fd, QueuedOutput& output, JSC::VM& vm)
+    {
+        const void* addressee = Bun__VmHandle__addressee(WebCore::clientData(vm)->bunVM);
+        Locker locker { m_lock };
+        output.writer = WebCore::clientData(vm)->vmHandle;
+        output.addressee = addressee;
+        m_didChange.notifyAll();
+        tellWriterIfDone(fd, output);
+    }
+
 private:
+    static void tellWriterIfDone(int fd, QueuedOutput& output)
+    {
+        if (!output.writer || !output.isDone)
+            return;
+        Bun__VmHandle__postTaskTo(output.writer.get(), output.addressee, new WebCore::EventLoopTask([fd](WebCore::ScriptExecutionContext&) {
+            settleQueuedOutput(*JSC::VMGroup::currentVM(), fd);
+        }));
+    }
+
     void run(int fd, StandardOutputKind kind)
     {
         for (;;) {
@@ -113,21 +136,19 @@ private:
                 if (int error = writeWhatFits(fd, kind, bytes.span(), output->written); error != EAGAIN)
                     output->error = error;
             }
-            {
-                Locker locker { m_lock };
-                m_queue.removeFirst();
-                m_didChange.notifyAll();
-            }
+            Locker locker { m_lock };
+            m_queue.removeFirst();
+            m_didChange.notifyAll();
             output->isDone = true;
-            Bun__VmHandle__postTaskTo(output->writer.get(), output->addressee, new WebCore::EventLoopTask([fd](WebCore::ScriptExecutionContext&) {
-                settleQueuedOutput(*JSC::VMGroup::currentVM(), fd);
-            }));
+            tellWriterIfDone(fd, output);
         }
     }
 
     void waitForTurnOfWriter(QueuedOutput& output)
     {
         Locker locker { m_lock };
+        while (!output.writer && !m_isAwaitedByOthers)
+            m_didChange.wait(m_lock);
         if (m_isAwaitedByOthers)
             return;
         m_hasWriterTurned = false;
@@ -156,18 +177,59 @@ private:
     bool m_isAwaitedByOthers { false };
 };
 
-extern "C" void Bun__SharedStandardOutput__waitForBacklog(bool isStderr)
+static bool tryWriteElsewhere(JSC::VM& vm, JSC::ThreadScheduler::Lane* lane, const ScopedLambda<void()>& function)
 {
-    OutputBacklog::of(isStderr ? 2 : 1).waitUntilEmpty();
+    // The console prints what it has formatted before an exception.
+    std::optional<JSC::SuspendExceptionScope> suspended;
+    if (vm.exceptionForInspection() && !vm.hasPendingTerminationException())
+        suspended.emplace(vm);
+    return JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) && JSC::ThreadScheduler::tryRunElsewhere(vm, function, patienceWithBriefCall, lane);
+}
+
+static JSC::VM* sharedVM()
+{
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    return vm && vm->isThreadVM() && vm->groupMember()->thread && vm->group()->isRunning(*vm) && JSC::ThreadScheduler::hasOtherThreads(*vm) ? vm : nullptr;
+}
+
+extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
+{
+    auto write = [&] { call(function); };
+    JSC::VM* vm = sharedVM();
+    if (!vm || !tryWriteElsewhere(*vm, nullptr, write))
+        JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, write);
+}
+
+// The function may be called on another native thread, while the other Threads of this VM run, or not at all if they are terminated.
+static void withLockOfStream(int fd, const ScopedLambda<void()>& function)
+{
+    auto locked = [&] {
+        Bun__ConsoleObject__lockStream(fd == 2);
+        function();
+        Bun__ConsoleObject__unlockStream(fd == 2);
+    };
+    JSC::VM* vm = sharedVM();
+    bool mayKeepOthersWaiting = vm && (bun_stdio_tty[fd] || kindOfStandardOutput(*vm, fd) != StandardOutputKind::Synchronous);
+    if (!mayKeepOthersWaiting || !tryWriteElsewhere(*vm, &OutputBacklog::of(fd).lane, locked))
+        JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, locked);
+}
+
+static void behindBacklog(int fd, const ScopedLambda<void()>& function)
+{
+    withLockOfStream(fd, [&] {
+        OutputBacklog::of(fd).waitUntilEmpty();
+        function();
+    });
+}
+
+extern "C" void Bun__SharedStandardOutput__runBehindBacklog(bool isStderr, void* function, void (*call)(void*))
+{
+    behindBacklog(isStderr ? 2 : 1, [&] { call(function); });
 }
 
 void writeAllToSharedStandardError(std::span<const char> bytes)
 {
-    JSC::BlockingScope blocking;
-    Bun__ConsoleObject__lockStream(true);
-    auto unlock = makeScopeExit([] { Bun__ConsoleObject__unlockStream(true); });
-    OutputBacklog::of(2).waitUntilEmpty();
-    writeToStandardDescriptor(2, bytes);
+    behindBacklog(2, [&] { writeToStandardDescriptor(2, bytes); });
 }
 
 JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int fd, StandardOutputKind kind, std::span<const char> data)
@@ -183,37 +245,44 @@ JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int 
         return fail(ENOMEM);
 
     auto& backlog = OutputBacklog::of(fd);
-    auto& unsettled = BindingsOfThread::ofEventLoop(vm).unsettledOutput[fd == 2];
+    // A Thread without an event loop can have another one after the write.
+    auto unsettled = [&]() -> auto& { return BindingsOfThread::ofEventLoop(vm).unsettledOutput[fd == 2]; };
+    RefPtr<QueuedOutput> previous;
+    JSC::JSPromise* promiseOfPrevious = nullptr;
     // `bun test --isolate` and ShadowRealm give a thread more than one realm.
-    UnsettledOutput* previous = !unsettled.isEmpty() && unsettled.last().promise->realm() == globalObject ? &unsettled.last() : nullptr;
+    if (auto& all = unsettled(); !all.isEmpty() && all.last().promise->realm() == globalObject) {
+        previous = all.last().output.ptr();
+        promiseOfPrevious = all.last().promise.get();
+    }
     RefPtr<QueuedOutput> queued;
-    int error;
-    {
-        JSC::BlockingScope blocking;
-        Bun__ConsoleObject__lockStream(fd == 2);
-        auto unlock = makeScopeExit([&] { Bun__ConsoleObject__unlockStream(fd == 2); });
+    int error = 0;
+    withLockOfStream(fd, [&] {
         size_t written = 0;
         error = backlog.isEmpty() ? writeWhatFits(fd, kind, bytes.span(), written) : EAGAIN;
-        if (error == EAGAIN && !(previous && backlog.tryExtend(previous->output, bytes.subspan(written)))) {
+        if (error == EAGAIN && !(previous && backlog.tryExtend(*previous, bytes.subspan(written)))) {
             queued = adoptRef(new QueuedOutput);
             queued->bytes = WTF::move(bytes);
             queued->written = written;
-            queued->writer = WebCore::clientData(vm)->vmHandle;
-            queued->addressee = Bun__VmHandle__addressee(WebCore::clientData(vm)->bunVM);
+            if (previous) {
+                queued->writer = previous->writer;
+                queued->addressee = previous->addressee;
+            }
             backlog.append(fd, kind, *queued);
         }
-    }
+    });
 
     if (queued) {
+        if (!previous)
+            backlog.setWriter(fd, *queued, vm);
         Bun__VmHandle__refKeepAliveOf(queued->writer.get(), queued->addressee, 1);
         auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-        unsettled.append({ queued.releaseNonNull(), JSC::Strong<JSC::JSPromise>(vm, promise) });
+        unsettled().append({ queued.releaseNonNull(), JSC::Strong<JSC::JSPromise>(vm, promise) });
         return promise;
     }
     if (error && error != EAGAIN)
         return fail(error);
     // Also for bytes that have been written: callbacks come in the order of their writes.
-    return previous ? JSC::JSValue(previous->promise.get()) : JSC::jsNumber(data.size());
+    return previous ? JSC::JSValue(promiseOfPrevious) : JSC::jsNumber(data.size());
 }
 
 }

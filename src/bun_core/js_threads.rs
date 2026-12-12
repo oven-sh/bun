@@ -41,6 +41,16 @@ pub struct BlockingHooks {
     pub enter: fn() -> u64,
     pub leave: fn(u64),
     pub visit_seat: fn(SeatId, &mut dyn FnMut()),
+    pub run_write: fn(&mut (dyn FnMut() + Send)),
+}
+
+/// For a write to a pipe or a terminal, whose reader may be waiting for another thread.
+/// It lets other threads run, like a call to JavaScript.
+#[cold]
+pub fn run_write<R: Send>(f: impl Fn() -> R + Sync) -> R {
+    let mut result = None;
+    (BLOCKING.get().expect("threads are enabled").run_write)(&mut || result = Some(f()));
+    result.expect("it is called")
 }
 
 /// For `bun_jsc::initialize`.

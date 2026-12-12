@@ -169,20 +169,16 @@ impl Message<'_> {
     }
 }
 
-unsafe extern "C" {
-    /// Waits for what `process.stdout` or `process.stderr` has queued, which may start in the middle of a line.
-    safe fn Bun__SharedStandardOutput__waitForBacklog(use_stderr: bool);
-}
-
 impl Drop for Message<'_> {
     fn drop(&mut self) {
         if !self.collected.is_empty() {
-            js_threads::blocking(|| {
-                let _lock = ConsoleStreamLock::acquire(self.use_stderr);
-                Bun__SharedStandardOutput__waitForBacklog(self.use_stderr);
-                let _ = self.stream.write_all(&self.collected);
-                let _ = self.stream.flush();
-            });
+            // SAFETY: `stream` is only used under the lock of its descriptor.
+            unsafe {
+                js_threads::with_standard_stream(self.use_stderr, &mut || {
+                    let _ = self.stream.write_all(&self.collected);
+                    let _ = self.stream.flush();
+                });
+            }
         }
     }
 }
@@ -542,6 +538,14 @@ fn print_message(
     let is_stderr = stream == Destination::Stderr;
 
     if message_type == MessageType::Clear {
+        if js_threads::shares_vm() {
+            let is_stderr = Output::enable_ansi_colors_stderr();
+            if is_stderr || Output::enable_ansi_colors_stdout() {
+                // SAFETY: each native thread has its own unbuffered writers.
+                unsafe { js_threads::with_standard_stream(is_stderr, &mut Output::reset_terminal) };
+            }
+            return Ok(());
+        }
         js_threads::blocking(|| {
             let _lock = ConsoleStreamLock::acquire(is_stderr);
             Output::reset_terminal();

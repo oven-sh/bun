@@ -544,7 +544,7 @@ pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> 
 
 /// What the running Thread has in the `VirtualMachine` that it shares with others.
 struct StateSetAside {
-    flags: [bool; 6],
+    flags: [bool; 7],
     entered_context: Option<ContextId>,
     entered_event_loop_count: isize,
     shell_depth: Option<usize>,
@@ -554,9 +554,10 @@ struct StateSetAside {
 }
 
 impl StateSetAside {
-    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 6] {
+    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 7] {
         [
             &vm.is_inside_deferred_task_queue,
+            &vm.deferred_task_called_js,
             &vm.suppress_microtask_drain,
             &vm.is_handling_uncaught_exception,
             &vm.is_in_on_resolve,

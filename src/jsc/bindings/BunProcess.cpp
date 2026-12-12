@@ -3381,7 +3381,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
-static StandardOutputKind kindOfStandardOutput(JSC::VM& vm, int fd)
+StandardOutputKind kindOfStandardOutput(JSC::VM& vm, int fd)
 {
     BunProcessStdinFdType type = Bun__Process__getStdinFdType(Bun::vm(vm), fd);
     if (type == BunProcessStdinFdType::file)

@@ -48,6 +48,8 @@ describe.each([
     "absentKeyAppearsAbove",
     "absentNameAppearsAbove",
     "setterAppearsAbove",
+    "linkChangesAboveInstance",
+    "instanceChangesPrototypeWhileTested",
     "storesWhileStorageGrows",
     "bothAddProperties",
     "elementsOfLiteralGrow",

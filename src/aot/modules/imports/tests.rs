@@ -1420,6 +1420,80 @@ fn import_helper_of_typescript_leaves_a_holder_only_where_the_module_has_the_mar
     );
 }
 
+#[test]
+fn import_helper_that_answers_a_marked_module_leaves_a_holder() {
+    const STAR: &str = "function __importStar(mod) { if (mod && mod.__esModule) return mod; return { ...mod, default: mod }; }";
+    const DEFAULT: &str =
+        "function __importDefault(mod) { return mod && mod.__esModule ? mod : { default: mod }; }";
+    let holds = |files: &[(&str, &str)]| {
+        with_marked_module(files, |program| {
+            let exports = View::Exports(program.module("c.cjs"));
+            program.holder("main.cjs", "held") == Some(exports)
+        })
+    };
+    for (name, helper) in [("__importStar", STAR), ("__importDefault", DEFAULT)] {
+        let read = "(require('./c.cjs')); console.log(held.x);";
+        let own = format!("{helper} const held = {name}{read}");
+        assert!(holds(&[("main.cjs", &own)]), "{own}");
+        let of_library = format!(
+            "const library_1 = require('./library.cjs'); const held = library_1.{name}{read}"
+        );
+        let of_comma = of_library.replace(
+            &format!("library_1.{name}"),
+            &format!("(0, library_1.{name})"),
+        );
+        let library = format!("exports.{name} = {name}; {helper}");
+        for main in [&of_library, &of_comma] {
+            assert!(
+                holds(&[("main.cjs", main), ("library.cjs", &library)]),
+                "{main}"
+            );
+        }
+        let hoisted = format!("exports.{name} = void 0; {library}");
+        assert!(holds(&[
+            ("main.cjs", &of_library),
+            ("library.cjs", &hoisted)
+        ]));
+        for changed in [
+            library.replace("mod && mod.__esModule", "globalThis.x && mod.__esModule"),
+            library.replace("(mod)", "(...mod)"),
+            library.replace("(mod)", "(mod = {})"),
+            library.replace("function ", "async function "),
+            format!("{library} {name} = null;"),
+            format!("{library} if (globalThis.x) exports.{name} = null;"),
+            format!("{library} globalThis.x = exports;"),
+        ] {
+            assert!(
+                !holds(&[("main.cjs", &of_library), ("library.cjs", &changed)]),
+                "{changed}"
+            );
+        }
+        for replaced in [
+            format!("require('./library.cjs').{name} = null; {of_library}"),
+            format!(
+                "Object.defineProperty(require('./library.cjs'), '{name}', {{}}); {of_library}"
+            ),
+        ] {
+            assert!(
+                !holds(&[("main.cjs", &replaced), ("library.cjs", &library)]),
+                "{replaced}"
+            );
+        }
+    }
+}
+
+fn with_marked_module<R>(
+    files: &[(&str, &str)],
+    check: impl FnOnce(&BoundProgram<'_, '_, '_>) -> R,
+) -> R {
+    let marked = "Object.defineProperty(exports, '__esModule', { value: true }); exports.x = 1;";
+    let mut files = files.to_vec();
+    files.push(("c.cjs", marked));
+    let mut answer = None;
+    with_program(&files, |program| answer = Some(check(program)));
+    answer.expect("the program was not bound")
+}
+
 const TWO_FUNCTIONS: &str = "export function x() {} export function y() {}";
 
 #[test]

@@ -366,6 +366,8 @@ fn bind_scanned_modules(
     };
     let is_required_by_star =
         |file: FileId, required: ExprId| texts.is_required_by_star(file, required);
+    let find_function_exported =
+        |module: ModuleRef, name: Atom| texts.find_function_exported(input.files, module, name);
     let is_holder_in_erased_getter =
         |file: FileId, holder: ExprId| texts.is_holder_in_erased_getter(file, holder);
     let (found_in_commonjs, mut imports) = run_steps_beside(
@@ -384,6 +386,7 @@ fn bind_scanned_modules(
                 &find_marker,
                 &is_required_by_star,
                 &is_holder_in_erased_getter,
+                &find_function_exported,
                 &evicted,
             )
         },

@@ -47,7 +47,7 @@ use bun_sema::hir::{
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
-use bun_sema::program::{FileId, Sym};
+use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
@@ -3343,6 +3343,47 @@ impl CommonJsTexts {
         let number = self.index.find(ModuleRef::File(file));
         let text = number.map(|number| &self.modules[number]);
         text.is_some_and(|text| text.has_names && text.holders_in_erased_getters.contains(&holder))
+    }
+
+    /// The only function that the statements of `module` export under `name`, once they have run.
+    pub(super) fn find_function_exported(
+        &self,
+        files: &Files<'_>,
+        module: ModuleRef,
+        name: Atom,
+    ) -> Option<(FileId, FnId)> {
+        let text = &self.modules[self.index.find(module)?];
+        if !text.has_names
+            || text.is_half
+            || text.is_replaced_late
+            || text.alias_of(name).is_some()
+            || text.fixed_getter_of(name).is_some()
+        {
+            return None;
+        }
+        let (hir, bound) = (files.hir(text.file), files.bound(text.file));
+        let mut function = None;
+        for creation in text.creations_of(name) {
+            let value = hir.skip_type_assertions(creation.value_node.some()?);
+            let found = match hir[value].kind {
+                ExprKind::Unary { op: UnOp::Void, .. } => continue,
+                ExprKind::Fn(function) => function,
+                ExprKind::Ident(_) => match bound.binding(value) {
+                    Binding::Symbol(symbol) if bound.is_stable_binding(symbol) => {
+                        match bound.binding_initializer(hir, symbol) {
+                            BindingInitializer::Function(function) => function,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if !creation.is_in_order() || function.replace(found).is_some() {
+                return None;
+            }
+        }
+        Some((text.file, function?))
     }
 
     pub(super) fn is_required_by_star(&self, file: FileId, required: ExprId) -> bool {

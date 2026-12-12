@@ -28,9 +28,9 @@ use crate::known_helpers::KnownHelpers;
 use crate::load::runtime_modules::find_module_named;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{BindingKind, Bound, Decl, SymFlags, SymbolId};
+use bun_sema::bind::{Binding, BindingKind, Bound, CommonJsVariable, Decl, SymFlags, SymbolId};
 use bun_sema::file_analysis::FileAnalysis;
-use bun_sema::hir::{self, ExprId, ImportId, PatId};
+use bun_sema::hir::{self, ExprId, ExprKind, FnId, ImportId, MemberKey, PatId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxImport};
 use bun_sema::program::{FileId, FileRole, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -102,6 +102,8 @@ pub(super) struct FileImports {
 pub(super) type FindMarker<'a> = &'a (dyn Fn(ModuleRef) -> Option<bool> + Sync);
 pub(super) type IsRequiredByStar<'a> = &'a (dyn Fn(FileId, ExprId) -> bool + Sync);
 pub(super) type IsHolderInErasedGetter<'a> = &'a (dyn Fn(FileId, ExprId) -> bool + Sync);
+pub(super) type FindFunctionExported<'a> =
+    &'a (dyn Fn(ModuleRef, Atom) -> Option<(FileId, FnId)> + Sync);
 
 pub(super) fn bind_imports(
     input: &BindInput<'_, '_>,
@@ -113,6 +115,7 @@ pub(super) fn bind_imports(
     marker: FindMarker<'_>,
     is_required_by_star: IsRequiredByStar<'_>,
     is_holder_in_erased_getter: IsHolderInErasedGetter<'_>,
+    find_function_exported: FindFunctionExported<'_>,
     evicted: &EvictedModules,
 ) -> Vec<FileImports> {
     let context = BindContext {
@@ -131,6 +134,7 @@ pub(super) fn bind_imports(
         marker,
         is_required_by_star,
         is_holder_in_erased_getter,
+        find_function_exported,
         runs_tests: input.runs_tests,
         typescript_drops_absent_exports: input.typescript_drops_absent_exports,
         evicted,
@@ -141,6 +145,7 @@ pub(super) fn bind_imports(
         mocked_file_names: OnceLock::new(),
         defaults_spied_on: OnceLock::new(),
         names_spied_on: OnceLock::new(),
+        names_stored_on_objects: OnceLock::new(),
     };
     let compiled_files = modules.compiled_files.iter();
     let mut slots: Vec<(FileId, Option<FileImports>)> =
@@ -235,6 +240,7 @@ pub(super) struct BindContext<'a, 's> {
     pub(super) marker: FindMarker<'a>,
     pub(super) is_required_by_star: IsRequiredByStar<'a>,
     pub(super) is_holder_in_erased_getter: IsHolderInErasedGetter<'a>,
+    pub(super) find_function_exported: FindFunctionExported<'a>,
     pub(super) runs_tests: bool,
     typescript_drops_absent_exports: bool,
     pub(super) evicted: &'a EvictedModules,
@@ -245,6 +251,7 @@ pub(super) struct BindContext<'a, 's> {
     mocked_file_names: OnceLock<FxHashSet<Atom>>,
     defaults_spied_on: OnceLock<FxHashSet<ModuleRef>>,
     pub(super) names_spied_on: OnceLock<(bool, FxHashSet<Atom>)>,
+    names_stored_on_objects: OnceLock<FxHashSet<Atom>>,
 }
 
 #[derive(Default)]
@@ -336,6 +343,45 @@ pub(super) fn find_names_spied_on(context: &BindContext<'_, '_>) -> (bool, FxHas
     let in_texts = context.input.run.exports_spied_in_text.iter();
     names.extend(in_texts.map(|it| it.1));
     (is_any_name, names)
+}
+
+/// Whether `object.name = value` or `define(object, "name", value)` stands anywhere, but for the stores of a file
+/// into its own exports.
+pub(super) fn may_be_stored_on_object(context: &BindContext<'_, '_>, name: Atom) -> bool {
+    let files = context.files;
+    let find_names = || {
+        let mut names = FxHashSet::default();
+        for &file in &context.modules.compiled_files {
+            let (hir, bound) = (files.hir(file), files.bound(file));
+            let mut add_stored = |target: ExprId| {
+                let target = hir.skip_type_assertions(target);
+                let Some((object, MemberKey::Name(name))) = hir.member_key(target) else {
+                    return;
+                };
+                let is_of_exports = matches!(hir[object].kind, ExprKind::Ident(_))
+                    && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Exports);
+                if !is_of_exports {
+                    names.insert(name);
+                }
+            };
+            for expression in hir.exprs.iter() {
+                if let ExprKind::Assign { target, .. } = expression.kind {
+                    add_stored(target);
+                }
+            }
+            for expression in hir.exprs.iter() {
+                if let ExprKind::Call(call) = expression.kind
+                    && let Some(key) = hir.ids(hir[call].args).nth(1)
+                    && let ExprKind::String(text) = hir[hir.skip_type_assertions(key)].kind
+                {
+                    names.insert(text);
+                }
+            }
+        }
+        names
+    };
+    let names = (context.names_stored_on_objects).get_or_init(find_names);
+    names.contains(&name)
 }
 
 fn find_defaults_spied_on(context: &BindContext<'_, '_>) -> FxHashSet<ModuleRef> {

@@ -190,3 +190,44 @@ test("an object created below the prototype of a constructor function is as in p
   expect(plain.exitCode).toBe(0);
   expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
 });
+
+test("a copy of the receiver below a built-in class is as in plain Bun", async () => {
+  using folder = tempDir("copies-below-a-built-in-class-", {
+    "base.mjs": `export class Base extends Error {}\nexport class Plain { x = 1; }\n`,
+    "app.mjs": `import { Base, Plain } from "./base.mjs";
+class Problem extends Error {
+  code = 1;
+  copy() { return Object.create(Object.getPrototypeOf(this)); }
+}
+class Missing extends Problem {}
+class Imported extends Base {
+  copy() { return Object.create(Object.getPrototypeOf(this)); }
+}
+class OfPlain extends Plain {
+  copy() { return Object.create(Object.getPrototypeOf(this)); }
+}
+class Rows extends Array {
+  copy() { return Object.create(Reflect.getPrototypeOf(this)); }
+}
+class Table extends Map {}
+Table.prototype.copy = function () { return Object.create(Object.getPrototypeOf(this)); };
+class Hidden { #x = 1; static has(object) { return #x in object; } }
+class Shown extends Hidden {
+  copy() { return Object.create(Object.getPrototypeOf(this)); }
+}
+for (const object of [new Problem("a"), new Missing("b"), new Imported("c"), new OfPlain(), new Rows(), new Table(), new Shown()]) {
+  const made = object.copy();
+  console.log(made instanceof object.constructor, Object.keys(made).join(), made.code, made.x, Array.isArray(made), Hidden.has(made));
+  made.code = 2;
+  console.log(made.code, Object.keys(made).join(), Object.prototype.toString.call(made));
+}
+`,
+  });
+  const cwd = String(folder);
+  const executable = join(cwd, isWindows ? "app.exe" : "app");
+  const built = await run([bunExe(), "build", "--compile", "--aot", "app.mjs", "--outfile", executable], cwd, bunEnv);
+  expect({ stderr: built.stderr, exitCode: built.exitCode }).toMatchObject({ exitCode: 0 });
+  const [plain, compiled] = await Promise.all([run([bunExe(), "app.mjs"], cwd), run([executable], cwd)]);
+  expect(plain.exitCode).toBe(0);
+  expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
+});

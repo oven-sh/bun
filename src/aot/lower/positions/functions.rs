@@ -141,13 +141,49 @@ impl FileLowering<'_, '_, '_, '_> {
         function: FnId,
     ) -> Option<LayoutId> {
         if let Some((class, _)) = self.find_class_member(function) {
+            return match self.makes_plain_objects(class) {
+                true => find_layout_of_receiver(self, function),
+                false => None,
+            };
+        }
+        let source = FunctionRef {
+            file: self.file,
+            function,
+        };
+        let constructor = find_constructor_whose_prototype_holds(self, function)
+            .or_else(|| self.queries.find_constructor_of_prototype_function(source))?;
+        let is_function = match self.bound.binding_initializer(self.hir, constructor) {
+            BindingInitializer::Function(_) => true,
+            BindingInitializer::Expression(value) => {
+                matches!(self.hir[value].kind, ExprKind::Fn(_))
+            }
+            _ => false,
+        };
+        match is_function {
+            true => find_allocated_layout(self, constructor),
+            false => None,
+        }
+    }
+
+    /// Whether the instances have no more than properties: no private names, and no built-in class above.
+    fn makes_plain_objects(&mut self, class: ClassId) -> bool {
+        let mut class = class;
+        for _ in 0..16 {
             let hir = self.hir;
             let mut keys = (hir[class].members.iter()).map(|it| hir.runtime_member_key(it));
             if keys.any(|key| matches!(key, PropKey::Private(_))) {
-                return None;
+                return false;
+            }
+            if hir[class].extends.is_none() {
+                return true;
+            }
+            let file = self.file;
+            match self.find_base_class(ClassRef { file, class }) {
+                Some(base) if base.file == file => class = base.class,
+                Some(_) | None => return false,
             }
         }
-        find_layout_of_receiver(self, function)
+        false
     }
 
     fn is_receiver_tested(&self, function: FnId) -> bool {
@@ -309,6 +345,14 @@ fn find_layout_whose_prototype_holds(
     file: &mut FileLowering<'_, '_, '_, '_>,
     function: FnId,
 ) -> Option<LayoutId> {
+    let constructor = find_constructor_whose_prototype_holds(file, function)?;
+    find_allocated_layout(file, constructor)
+}
+
+fn find_constructor_whose_prototype_holds(
+    file: &FileLowering<'_, '_, '_, '_>,
+    function: FnId,
+) -> Option<SymbolId> {
     let (hir, bound) = (file.hir, file.bound);
     if hir[function].kind != FnKind::Expr {
         return None;
@@ -355,7 +399,7 @@ fn find_layout_whose_prototype_holds(
     let Binding::Symbol(symbol) = bound.binding(obj) else {
         return None;
     };
-    find_allocated_layout(file, symbol)
+    Some(symbol)
 }
 
 fn find_allocated_layout(

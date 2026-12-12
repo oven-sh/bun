@@ -440,6 +440,27 @@ test.concurrent(
 );
 
 test.concurrent(
+  "a sum takes the integer that the test of its slot has loaded",
+  async () => {
+    const result = await compileAndRun(`
+    function Base(size) { this.size = size; }
+    new Thread(() => { Base.prototype.area = function () { return this.size + 1; }; }).join();
+    function Square(size) { Base.call(this, size); }
+    new Thread(() => { Square.prototype = new Base(0); }).join();
+    function turn(i) {
+      globalThis.unknown?.();
+      return new Base(i & 7).area() + new Square(i & 3).area();
+    }
+    let sum = 0;
+    new Thread(() => { for (let i = 0; i < 8; i++) sum += turn(i); }).join();
+    console.log(sum);
+  `);
+    expect(result).toEqual({ stdout: "56\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "a thread that has no property caches yet asks instanceof and then changes a prototype",
   async () => {
     const result = await compileAndRun(`

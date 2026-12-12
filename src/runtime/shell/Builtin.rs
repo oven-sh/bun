@@ -15,7 +15,7 @@ use crate::shell::builtins::{
     yes,
 };
 use crate::shell::interpreter::{
-    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
+    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, open_stream,
 };
 use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
@@ -363,7 +363,7 @@ impl Builtin {
 
                 let redirfd: bun_sys::File = if redirect.stdin() {
                     let flags = redirect.to_flags();
-                    let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
+                    let opened = open_stream(cwd_fd, path, flags, perm).or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
                         open_embedded_shell_operand(cwd, path.as_bytes(), flags, error)
                     });
@@ -398,7 +398,7 @@ impl Builtin {
                             (),
                             |_| {},
                             is_pollable_from_mode,
-                            shell_openat,
+                            open_stream,
                         )
                     });
                     match result {

@@ -36,6 +36,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-prototype-that-a-helper-lets-out-is-changed-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-spy-on-a-built-in-module-is-read-by-what-is-first-imported-after-a-reset.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -143,6 +147,10 @@
   "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
     "default": 1200,
     "asan": 4800
+  },
+  "aot/what-an-await-or-a-yield-cuts-in-two-runs-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts": {
     "default": 2000,

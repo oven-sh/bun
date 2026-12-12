@@ -301,6 +301,8 @@ pub(crate) struct Bound {
     owner: AtomicU16,
     /// Not about the binding. It is here so that a `Group` has 64 bytes.
     pub(crate) is_a_home: AtomicBool,
+    /// Nor is this: whether a released span may have used one of the group's records. A huge block only uses its first.
+    pub(crate) has_records: AtomicBool,
     /// The first of the groups that make up a cell of more than 64 slices, or else this one.
     head: AtomicU32,
     /// How many of its owner's groups were bound before.

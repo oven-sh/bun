@@ -52,7 +52,8 @@ takes it back if it frees in it.
 The scavenger's thread purges slices that stay free, within `purge_delay`. A thread that is about to block calls
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`). Sweeps skip the orphans that are already swept, and the threads that have not woken
-since their last sweep. So a remote free in such a page always moves or posts it.
+since their last sweep. So a remote free in such a page always moves or posts it. After a thread ends, or sweeps itself and leaves
+recent pages, the scavenger sweeps the main heap's orphans by itself.
 
 On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
@@ -62,7 +63,10 @@ Mapping over part of an arena is no substitute: the old pages stay in their VM o
 `MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
 
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
-zeros. The records of heaps and threads are only kept for reuse.
+zeros. So do the records of destroyed heaps (`heap_pool.rs`). Those of threads and of further shards are only kept for reuse.
+
+Without domains, arenas are never unmapped. Once they cover 64 GiB, a block of 32 MiB or more that fits in none gets a mapping of its own.
+No block grows in place there or under the profiler, so `realloc` gives a huge one up to an eighth of room.
 
 ## Running out of address space
 
@@ -71,7 +75,8 @@ more after a collection. Once no arena fits, the first block of 64 KiB to 16 MiB
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
 buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a
-commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena.
+commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena. 1 MiB of those is
+committed from the start.
 
 ## Domains
 
@@ -98,6 +103,8 @@ divided into groups of 4 MiB, and a group belongs to one heap and size for good.
 
 No fast path takes one. `thread::fork` has all of them in the order in which they nest. The first allocation of
 the process registers its handlers, so no other thread may `fork` during that one.
+
+macOS copies one mapping at a time while the other threads run, so there the child of a busy process must not allocate or free.
 
 ## `unsafe`
 

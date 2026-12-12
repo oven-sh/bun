@@ -562,6 +562,16 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     }
 }
 
+/// On macOS, a discarded page that is written again does not count as the process's memory until this is called.
+/// It charges the pages that are mapped, touched or not.
+pub(crate) fn reuse(_start: usize, _size: usize) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe {
+        advise(_start, _size, libc::MADV_FREE_REUSE)
+    };
+}
+
 /// Unless `at_once`, the system takes the memory when it needs it.
 pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
     // SAFETY: the caller can do without the contents.

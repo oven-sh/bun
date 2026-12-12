@@ -1,7 +1,7 @@
 //! The pages that one thread has of one heap. Only that thread touches them, so nothing here locks.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::Ordering::SeqCst;
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::arena::{self, Contents, Span};
@@ -96,6 +96,20 @@ impl Shard {
 
     pub(crate) fn current_pages(&self) -> impl Iterator<Item = &'static Page> {
         bits::ones(self.active.get()).filter_map(|class| self.cursor(class).page.get_relaxed())
+    }
+
+    /// For a shard without pages.
+    pub(crate) fn move_totals_to(&self, other: &Shard) {
+        fn blocks_and_bytes(shard: &Shard) -> impl Iterator<Item = &AtomicU64> {
+            let blocks = shard.cursors[..CLASSES].iter().map(|it| &it.offered);
+            blocks.chain(&shard.large_bytes_allocated)
+        }
+        for (from, to) in blocks_and_bytes(self).zip(blocks_and_bytes(other)) {
+            to.fetch_add(from.swap(0, Relaxed), Relaxed);
+        }
+        for (from, to) in self.pages_created.iter().zip(&other.pages_created) {
+            to.fetch_add(from.swap(0, Relaxed), Relaxed);
+        }
     }
 
     #[inline]

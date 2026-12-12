@@ -1026,6 +1026,14 @@ mod system {
             check(prepare, |(allocate, blocks)| {
                 // Uses up the room for records.
                 _ = (0..2000).all(|_| mi_heap_new().is_some());
+                // Those come in batches, and an arena's are small.
+                _ = (0..2000).all(|index| {
+                    let start = ptr::without_provenance_mut((1 << 45) + index * MIB);
+                    // SAFETY: nothing touches the slices of an arena that no heap has.
+                    unsafe {
+                        mi_manage_os_memory_ex(start, MIB, true, true, true, -1, true, &mut None)
+                    }
+                });
                 purge(&blocks);
                 (0..11_000).map(allocate).all(|p| !p.is_null())
             });

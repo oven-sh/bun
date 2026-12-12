@@ -352,6 +352,8 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     Purged::Undefined
 }
 
+pub(crate) fn reuse(_start: usize, _size: usize) {}
+
 pub(crate) unsafe fn purge(start: usize, size: usize, decommit: bool) -> Purged {
     // SAFETY: the caller can do without the contents.
     unsafe {
@@ -390,8 +392,10 @@ pub(crate) fn spawn_scavenger() -> bool {
         unsafe { SetThreadDescription(CURRENT_THREAD, name.as_ptr()) };
         crate::scavenger::run()
     }
+    /// At first. The executable's default is 2 MiB.
+    const COMMITTED_STACK: usize = 64 << 10;
     let _error = keep_last_error();
-    let thread = CreateThread(None, 0, main, 0, 0, None);
+    let thread = CreateThread(None, COMMITTED_STACK, main, 0, 0, None);
     if thread != 0 {
         // SAFETY: the handle was just made.
         unsafe { CloseHandle(thread) };
@@ -487,6 +491,40 @@ impl Drop for File {
         // SAFETY: the handle is this value's.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// The executable's line, as Linux has it in `/proc/self/maps`. It is loaded at a random address.
+pub(crate) fn write_mapping(to: &mut dyn core::fmt::Write) -> core::fmt::Result {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Module {
+        start: usize,
+        size: u32,
+        entry_point: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetModuleInformation(process: Handle, of: Handle, out: &mut Module, size: u32)
+        -> i32;
+        fn GetModuleFileNameW(module: Handle, path: *mut u16, capacity: u32) -> u32;
+    }
+    let _error = keep_last_error();
+    let (mut module, mut path) = (Module::default(), [0; 400]);
+    // SAFETY: both have those sizes.
+    let length = unsafe {
+        let (handle, size) = (GetModuleHandleA(ptr::null()), size_of::<Module>() as u32);
+        if K32GetModuleInformation(CURRENT_PROCESS, handle, &mut module, size) == 0 {
+            return Err(core::fmt::Error);
+        }
+        GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) as usize
+    };
+    if !(1..path.len()).contains(&length) {
+        return Err(core::fmt::Error);
+    }
+    let end = module.start + module.size as usize;
+    write!(to, "{:x}-{end:x} r-xp 00000000 00:00 0 ", module.start)?;
+    let path = char::decode_utf16(path.into_iter().take(length)).flatten();
+    path.chain(['\n']).try_for_each(|it| to.write_char(it))
 }
 
 pub(crate) fn backtrace(frames: &mut [usize]) -> usize {

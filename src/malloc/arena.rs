@@ -11,7 +11,7 @@ use crate::lock::Lock;
 use crate::meta::{self, Record};
 use crate::options::Opt;
 use crate::page::Page;
-use crate::{bitmap, bits, map, os, report, scavenger, stats};
+use crate::{bitmap, bits, heap_pool, map, os, report, scavenger, stats};
 
 /// A page's record has 32 bits for the number of its slice.
 pub(crate) const ADDRESS_LIMIT: usize = SLICE << 32;
@@ -23,6 +23,11 @@ const FALLBACK_SIZE: usize = 128 << 20;
 /// Leaves room to set `LAST_RESORT` aside.
 const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
 const LARGEST_STEP: usize = 16 << 30;
+/// From this size on, a mapping of its own costs a block little.
+const VAST_BLOCK: usize = 8 * GROUP;
+/// Vast blocks add no arenas beyond this. Those stay for good, and a resizable `ArrayBuffer` claims its whole maximum.
+const ENOUGH_ARENAS: usize = 4 * LARGEST_STEP;
+const TRANSPARENT_HUGE_PAGE: usize = 2 << 20;
 const COMMIT_AHEAD: usize = 7;
 pub(crate) const LIGHT_UNITS: u64 = 0b1111;
 
@@ -370,8 +375,14 @@ impl Group {
     /// The free granules that have unpurged slices, all of which are `aged`.
     fn due(&self, aged: u64, granule: usize) -> u64 {
         let (free, unpurged) = (self.available(Want::Any), self.unpurged());
-        bits::whole_groups(free & (aged | !unpurged), granule)
-            & bits::touched_groups(unpurged, granule)
+        let due = bits::whole_groups(free & (aged | !unpurged), granule)
+            & bits::touched_groups(unpurged, granule);
+        if !Opt::AllowThp.is_on() {
+            return due;
+        }
+        // The rest of a huge page became resident with them, and is never dirty unless it is used.
+        let clean = bits::whole_groups(free & !unpurged, granule);
+        due | (clean & bits::touched_groups(due, TRANSPARENT_HUGE_PAGE / SLICE))
     }
 }
 
@@ -916,6 +927,9 @@ impl Arena {
                 let own = (word.cast_signed() >> part.offset.min(63)).cast_unsigned();
                 (own << part.mask.trailing_zeros()) & part.mask
             };
+            if part.offset == 0 || span.slices <= 64 {
+                group.bound.has_records.set(true);
+            }
             set_bits(&group.dirty, place(contents.resident));
             group.charge(part.mask);
             match contents.is_light {
@@ -955,7 +969,8 @@ impl Arena {
     fn purge_taken(&self, index: usize, mask: u64) {
         let group = &self.groups[index];
         // A few bitmaps free no system page, and their next thread would compete with their last for cache lines.
-        let takes_bitmaps = bits::count(mask) >= 16 || Opt::PurgeDelay.get() == 0;
+        let takes_bitmaps = group.bound.has_records.get()
+            && (bits::count(mask) >= 16 || Opt::PurgeDelay.get() == 0);
         for run in bits::runs(mask) {
             let start = self.start + index * GROUP + run.start * SLICE;
             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
@@ -991,8 +1006,11 @@ impl Arena {
         let (start, records) = map::records_in_system_page(self.start + slice * SLICE)?;
         let (index, count) = (self.index_of(start), records.len());
         let is_clean = |it: Part| self.groups[it.group].dirty.get() & it.mask == 0;
-        let is_unused = index + count <= self.slices && parts(index, count).all(is_clean);
-        (is_unused && self.try_take(index, count)).then(|| {
+        let has_records = |it: Part| self.groups[it.group].bound.has_records.get();
+        let is_due = index + count <= self.slices
+            && parts(index, count).all(is_clean)
+            && parts(index, count).any(has_records);
+        (is_due && self.try_take(index, count)).then(|| {
             if records.iter().all(Page::give_back_bitmap) {
                 meta::discard(records);
             }
@@ -1109,7 +1127,7 @@ pub(crate) fn purge(everything: bool) {
         return;
     }
     let granule = match Opt::MinimalPurgeSize.amount() {
-        0 if Opt::AllowThp.get() == 2 => 2 << 20,
+        0 if Opt::AllowThp.get() == 2 => TRANSPARENT_HUGE_PAGE,
         size => size.clamp(SLICE, GROUP).next_power_of_two(),
     };
     stats::ARENA_PURGES.fetch_add(1, Relaxed);
@@ -1126,6 +1144,7 @@ pub(crate) fn purge(everything: bool) {
             }
         }
     }
+    heap_pool::purge();
     let _guard = PURGE_LOCK.lock();
     bitmap::purge();
 }
@@ -1176,6 +1195,13 @@ fn search_again_or_grow(source: Source, slices: usize) -> Option<Taken> {
     let step = Opt::ArenaReserve.amount().min(ADDRESS_LIMIT);
     let is_told_not_to = (step == 0 && !domain::ENABLED) || Opt::DisallowOsAlloc.is_on();
     if matches!(source, Source::Arena(_)) || is_told_not_to {
+        return None;
+    }
+    let shared = all()
+        .filter(|it| !it.is_exclusive)
+        .map(|it| it.slices * SLICE);
+    // With domains, no block gets a mapping of its own instead.
+    if !domain::ENABLED && slices * SLICE >= VAST_BLOCK && shared.sum::<usize>() >= ENOUGH_ARENAS {
         return None;
     }
     let needed = (slices + 1) * SLICE;

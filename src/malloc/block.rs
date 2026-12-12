@@ -7,12 +7,13 @@ use crate::arena::{self, Contents};
 use crate::cell::Plain;
 use crate::class::{self, MAX_SLAB_BLOCK, SLABS, SLICE, Slab};
 use crate::heap::{Heap, MAIN};
+use crate::options::Opt;
 use crate::page::{Found, Kind, Page};
 use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, domain, free, huge, meta, os, sample};
+use crate::{bits, domain, free, huge, meta, os, profile, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -319,6 +320,8 @@ unsafe fn resize(shard: &'static Shard, address: usize, found: Found, size: usiz
     let most_slack = (found.size / 2).min(u32::MAX as usize);
     let block_size = match found.kind {
         _ if (found.size - most_slack..=found.size).contains(&wanted) => Some(found.size),
+        // The profiler only samples new blocks.
+        _ if wanted > found.size && profile::is_on() => None,
         Kind::Slab(_) => None,
         Kind::Runs(runs) => runs.resize(shard, found, wanted),
         Kind::Huge => huge::resize(shard, found.page, wanted).map(|(block_size, cut_off)| {
@@ -410,10 +413,40 @@ unsafe fn reallocate_slowly(
                 .is_some_and(|shard| resize(shard, address, found, size));
         if stays {
             at(address)
+        } else if (class::MAX_RUN_BLOCK + 1..size).contains(&old_size)
+            && let Some(new) = allocate_with_room(heap, address, old_size, size, align)
+        {
+            ptr::copy_nonoverlapping(at::<u8>(address), new.cast(), old_size);
+            free(block);
+            new
         } else {
             relocate(block, size, heap, align, old_size)
         }
     }
+}
+
+/// For a block that grows in small steps and can never do so in place. It would be copied for every slice.
+#[cold]
+fn allocate_with_room(
+    heap: Target,
+    old: usize,
+    old_size: usize,
+    size: usize,
+    align: usize,
+) -> Option<*mut c_void> {
+    /// Windows commits it, and a trailer has 32 bits for the slack.
+    const MOST_ROOM: usize = if cfg!(windows) { 4 << 20 } else { 1 << 30 };
+    let may_be_guarded = sample::RATE.get() != 0 && size <= Opt::GuardedMax.amount();
+    let wants_room = profile::is_on() || (!may_be_guarded && arena::containing(old).is_none());
+    let with_room = old_size + (old_size / 8).min(MOST_ROOM);
+    let new = (wants_room && size < with_room)
+        .then(|| allocate_slowly(with_room, false, heap, align, |_, _, _, _| ptr::null_mut()))
+        .filter(|it| !it.is_null())?;
+    if IS_CHECKED {
+        // SAFETY: the block was just allocated, for more than `size` bytes.
+        unsafe { Trailer::write(new.addr(), Page::find_block(new.addr()).size, size) };
+    }
+    Some(new)
 }
 
 #[inline(never)]

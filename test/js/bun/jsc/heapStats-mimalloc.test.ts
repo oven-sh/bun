@@ -664,6 +664,32 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBeGreaterThan(128);
   });
 
+  // On Windows, JavaScriptCore reserves these by itself.
+  test.skipIf(isWindows)("gives back the address space of large resizable buffers", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { heapStats } from "bun:jsc";
+        const reserved = () => heapStats().mimalloc.reserved.current / 2 ** 30;
+        const buffers = Array.from({ length: 200 }, () => new ArrayBuffer(1, { maxByteLength: 2 ** 30 }));
+        const before = reserved();
+        for (const buffer of buffers) buffer.transferToFixedLength(0);
+        Bun.gc(true);
+        console.log(JSON.stringify({ before, after: reserved() }));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const { before, after } = JSON.parse(stdout);
+    expect(before).toBeGreaterThan(200);
+    expect(after).toBeLessThan(100);
+    expect(exitCode).toBe(0);
+  });
+
   // A page that is filled with blocks of one of these sizes has a gap left that is a little too short for another.
   test.each([44, 52, 176, 208])("reuses the gaps between buffers of %d KiB", async kibibytes => {
     await using proc = Bun.spawn({

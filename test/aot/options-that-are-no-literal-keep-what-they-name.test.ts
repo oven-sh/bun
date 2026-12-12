@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { describe, test } from "./supported";
 
-const env = { ...bunEnv, NO_COLOR: "1" };
+const env = { ...bunEnv, NO_COLOR: "1", NODE_ENV: "production" };
 const tls = `{ key: "a", cert: "b" }`;
 const app = `class App { port = 0; fetch = () => new Response("first"); }`;
 const literal = `{ port: 0, fetch() { return new Response("first"); } }`;

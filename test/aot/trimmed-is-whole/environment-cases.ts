@@ -4,6 +4,7 @@ const preloaded = { "pre.ts": `console.log("preloaded", typeof HTMLRewriter, Bun
 const shows: Program[] = ["hello", "tells"];
 // Each list of flags is a build of its own, so these are small.
 const builtOtherwise: Program[] = ["hello", "prints"];
+const readsDotEnv = ["--compile-autoload-dotenv"];
 
 const valuesOfOptions: Record<string, string[]> = {
   "--env-file": ["<run>/other.env"],
@@ -184,7 +185,7 @@ export const cases: Case[] = [
     programs: ["hello", "serve", "tells"],
   },
 
-  { name: ".env", files: { ".env": "FROM_DOT_ENV=dot env\n" }, programs: shows },
+  { name: ".env", files: { ".env": "FROM_DOT_ENV=dot env\n" }, build: readsDotEnv, programs: shows },
   {
     name: ".env.local, .env.production, .env.development",
     files: {
@@ -192,22 +193,35 @@ export const cases: Case[] = [
       ".env.production": "FROM_DOT_ENV=production\n",
       ".env.development": "FROM_DOT_ENV=development\n",
     },
+    build: readsDotEnv,
     programs: shows,
   },
   {
     name: ".env with NODE_ENV=production",
     env: { NODE_ENV: "production" },
     files: { ".env.production": "FROM_DOT_ENV=production\n" },
+    build: readsDotEnv,
     programs: shows,
   },
   {
     name: ".env that expands and quotes",
     files: { ".env": "BASE=base\nFROM_DOT_ENV=\"${BASE} and 'more'\"\n" },
+    build: readsDotEnv,
     programs: shows,
   },
-  { name: ".env that sets BUN_OPTIONS", files: { ".env": "BUN_OPTIONS=--console-depth=0\n" }, programs: shows },
-  { name: ".env that sets TZ", files: { ".env": "TZ=Asia/Tokyo\n" }, programs: shows },
-  { name: ".env that sets NO_COLOR and FORCE_COLOR", files: { ".env": "FORCE_COLOR=1\n" }, programs: shows },
+  {
+    name: ".env that sets BUN_OPTIONS",
+    files: { ".env": "BUN_OPTIONS=--console-depth=0\n" },
+    build: readsDotEnv,
+    programs: shows,
+  },
+  { name: ".env that sets TZ", files: { ".env": "TZ=Asia/Tokyo\n" }, build: readsDotEnv, programs: shows },
+  {
+    name: ".env that sets NO_COLOR and FORCE_COLOR",
+    files: { ".env": "FORCE_COLOR=1\n" },
+    build: readsDotEnv,
+    programs: shows,
+  },
   {
     name: ".env, built without it",
     build: ["--no-compile-autoload-dotenv"],

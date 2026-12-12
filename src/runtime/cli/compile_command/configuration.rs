@@ -529,6 +529,8 @@ fn finish(
         unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
     }
 
+    let runs_in_place = (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place);
+    this_transpiler.options.env.defaults_to_production = !runs_in_place;
     this_transpiler.configure_defines()?;
     this_transpiler.configure_from_tsconfig();
 
@@ -544,7 +546,7 @@ fn finish(
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);
 
-    if (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place) {
+    if runs_in_place {
         let preserves_symlinks = match this_transpiler.env().get(b"NODE_PRESERVE_SYMLINKS") {
             Some(value) => value == b"1",
             None => ctx.args.preserve_symlinks == Some(true),
@@ -552,7 +554,7 @@ fn finish(
         this_transpiler.resolver.opts.preserve_symlinks = preserves_symlinks;
     }
 
-    if ctx.bundler_options.production {
+    if ctx.bundler_options.production || (this_transpiler.options.production && !runs_in_place) {
         this_transpiler.options.jsx.development = false;
         this_transpiler.resolver.opts.jsx.development = false;
     }

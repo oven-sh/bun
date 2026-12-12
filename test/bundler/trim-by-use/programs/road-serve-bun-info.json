@@ -1,1 +1,1 @@
-{ "features": ["BunInfo"] }
+{ "features": ["BunInfo"], "env": { "NODE_ENV": "development" } }

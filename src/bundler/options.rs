@@ -2005,6 +2005,9 @@ pub struct Env {
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
+
+    /// Production holds where the process, `--env-file` and `--define` name no `NODE_ENV`.
+    pub defaults_to_production: bool,
 }
 
 impl Default for Env {
@@ -2014,6 +2017,7 @@ impl Default for Env {
             prefix: Box::default(),
             files: Box::default(),
             disable_default_env_files: false,
+            defaults_to_production: false,
         }
     }
 }

@@ -312,25 +312,28 @@ impl<'a> Transpiler<'a> {
             self.options.env.prefix = Box::from(b"BUN_".as_slice());
         }
 
+        let defined_node_env = (self.options.transform_options.define.as_ref()).and_then(|m| {
+            let key = options::default_user_defines::node_env::KEY;
+            Some(&*m.values[m.keys.iter().rposition(|k| &**k == key)?])
+        });
+        let defines_node_env = defined_node_env.is_some();
+
+        let mut is_production = self.options.env.defaults_to_production
+            && matches!(
+                defined_node_env,
+                None | Some(b"\"production\"" | b"'production'")
+            )
+            && self.default_to_production()?;
+
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut is_production = env_loader.is_production();
+        is_production |= env_loader.is_production();
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
         // and `force_node_env` stays `Unspecified` (tsconfig jsx stays in control).
-        let had_explicit_node_env = env_loader.get_node_env().is_some()
-            || self
-                .options
-                .transform_options
-                .define
-                .as_ref()
-                .is_some_and(|m| {
-                    m.keys
-                        .iter()
-                        .any(|k| &**k == options::default_user_defines::node_env::KEY)
-                });
+        let had_explicit_node_env = env_loader.get_node_env().is_some() || defines_node_env;
 
         // `parse_env_json` needs a thread-local AST store to build
         // `E::String` nodes in. That work
@@ -372,6 +375,26 @@ impl<'a> Transpiler<'a> {
             self.resolver.opts.set_production(true);
         }
         Ok(())
+    }
+
+    /// The mode chooses among the `.env` files, so they don't choose the mode. A file of `--env-file` can.
+    fn default_to_production(&mut self) -> crate::Result<bool> {
+        use bun_options_types::schema::api::DotEnvBehavior;
+        let env = self.env_mut();
+        env.load_process()?;
+        let env_files: Vec<&[u8]> = self.options.env.files.iter().map(|f| &**f).collect();
+        let (no_entries, suffix) = (Vec::new(), dot_env::DotEnvFileSuffix::Production);
+        env.load(&dot_env::DirEntryKeys(no_entries), &env_files, suffix, true)?;
+        if env.given_node_env().is_some() {
+            return Ok(false);
+        }
+        // Only for a build. The children of an executable would inherit the variable.
+        if self.options.env.behavior != DotEnvBehavior::LoadAllWithoutInlining {
+            env.set_production()?;
+        }
+        self.options.set_production(true);
+        self.resolver.opts.set_production(true);
+        Ok(true)
     }
 
     /// The resolver
@@ -473,7 +496,7 @@ impl<'a> Transpiler<'a> {
         match self.options.env.behavior {
             DotEnvBehavior::prefix
             | DotEnvBehavior::load_all
-            | DotEnvBehavior::load_all_without_inlining => {
+            | DotEnvBehavior::load_all_without_inlining => 'load: {
                 // Process always has highest priority. Load process env vars
                 // unconditionally before attempting directory traversal, so
                 // that inherited environment variables are always available
@@ -490,6 +513,13 @@ impl<'a> Transpiler<'a> {
                     // (conditional-export `"production"` matching) stays in
                     // sync, instead of the partial single-field write.
                     self.resolver.opts.set_production(true);
+                }
+
+                if skip_default_env
+                    && self.options.env.files.is_empty()
+                    && !self.resolver.opts.load_tsconfig_json
+                {
+                    break 'load;
                 }
 
                 // Load the project root for .env file discovery. If the cwd

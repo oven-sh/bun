@@ -100,7 +100,8 @@ describe.concurrent("compile/aot/a JSX runtime that is not installed", () => {
             bunEnv,
           );
           if (build.exitCode !== 0) {
-            expect(build.stderr).toContain(`Could not resolve: "react/jsx-dev-runtime"`);
+            const runtime = flags.includes("--aot") ? "jsx-runtime" : "jsx-dev-runtime";
+            expect(build.stderr).toContain(`Could not resolve: "react/${runtime}"`);
             return stops;
           }
           return (await run([executable], cwd, bunEnv)).stdout.split("\n");

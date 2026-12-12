@@ -1,12 +1,12 @@
 // Nothing that depends on the machine, the environment or the moment of the run may be computed when a program is built: time zone, locale, environment
 // variables, working directory, arguments, colors, file mode mask, clock. The cases of the fixture are built in one environment: those that set the time zone
 // in one program, those that only read in another. The executable and plain Bun then run it in another environment and must agree.
-// `process.env.NODE_ENV` written out is not among the cases: the bundler replaces it at every build, with --aot and without.
+// `process.env.NODE_ENV` written out is not among the cases: the bundler replaces it at every build, with --aot and without. The last suite says by what.
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { basename, join } from "path";
-import { built, spawned, told, unsupported } from "./harness/commands";
+import { built, slot, spawned, told, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
 
 const lines = readFileSync(join(import.meta.dir, "built-in-one-environment-run-in-another.fixture.mjs"), "utf8").split(
@@ -90,5 +90,125 @@ describe.concurrent("compile/aot/built in one environment, run in another", () =
       expect(told(compiled)).toEqual(told(plain));
     },
     600_000,
+  );
+});
+
+describe.concurrent("compile/aot/what an executable is where nobody says", () => {
+  if (unsupported) return void test.skip(unsupported, () => {});
+  const files = {
+    "build/main.jsx": `function named() {}
+console.log(process.env.NODE_ENV, <a />, named.name, process.env.PUBLIC_MODE, Bun.env.FROM_FILE ?? "no .env");
+console.log({ a: { b: { c: 1 } } });
+`,
+    "build/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve", "jsxImportSource": "tiny" } }`,
+    "build/node_modules/tiny/package.json": `{ "name": "tiny", "type": "module", "exports": { "./*": "./*.js" } }`,
+    "build/node_modules/tiny/jsx-runtime.js": `export const jsx = () => "jsx";`,
+    "build/node_modules/tiny/jsx-dev-runtime.js": `export const jsxDEV = () => "jsxDEV";`,
+    "build/.env": "NODE_ENV=development\nBUN_ENV=development\n",
+    "build/.env.development": "PUBLIC_MODE=development\n",
+    "build/.env.production": "PUBLIC_MODE=production\n",
+    "build/names-it.env": "NODE_ENV=staging\n",
+    "build/api.ts": `process.chdir("node_modules");
+await Bun.build({ entrypoints: ["../main.jsx"], ...JSON.parse(process.argv[2]) });`,
+    "run/.env": "FROM_FILE=.env\n",
+    "run/named.env": "FROM_FILE=named.env\n",
+    "run/bunfig.toml": "[console]\ndepth = 1\n",
+  };
+  const withBunfig = "{\n  a: {\n    b: [Object ...],\n  },\n}\n";
+  const withoutBunfig = "{\n  a: {\n    b: {\n      c: 1,\n    },\n  },\n}\n";
+  const shipped = "production jsx named undefined no .env\n" + withoutBunfig;
+  const development = "development jsxDEV named undefined no .env\n" + withoutBunfig;
+  const asPlainCompile = "development jsxDEV named undefined .env\n" + withBunfig;
+  const readsBoth = "production jsx named undefined .env\n" + withBunfig;
+  const inlines = shipped.replace("undefined", "production");
+
+  async function printed(env: Record<string, string>, command: (executable: string) => string[]) {
+    using dir = tempDir("aot-defaults", files);
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    built(await spawned([bunExe(), ...command(executable)], join(String(dir), "build"), { ...bunEnv, ...env }));
+    const { stdout, exitCode } = await spawned([executable], join(String(dir), "run"), { ...bunEnv, NO_COLOR: "1" });
+    return { stdout: stdout.replaceAll("\r\n", "\n"), exitCode };
+  }
+
+  test.each([
+    [{}, [], shipped],
+    [{ NODE_ENV: "" }, [], shipped],
+    [{ NODE_ENV: "production" }, [], shipped],
+    [{ NODE_ENV: "production", BUN_ENV: "" }, [], shipped],
+    [{ NODE_ENV: "development" }, [], development],
+    [{ BUN_ENV: "development" }, [], development],
+    [{}, ['--define=process.env.NODE_ENV="development"'], development],
+    [{}, ["--env=PUBLIC_*"], inlines],
+    [{}, ["--env=PUBLIC_*", '--define=process.env.NODE_ENV="production"'], inlines],
+    [{ NODE_ENV: "production" }, ["--env=PUBLIC_*"], inlines],
+    [{ NODE_ENV: "" }, ["--env=inline"], inlines],
+    [{}, ["--env-file=names-it.env"], development.replace("development", "staging")],
+    [{}, ["--compile-exec-argv=--env-file=named.env"], shipped.replace("no .env", "named.env")],
+    [{}, ["--compile-autoload-dotenv"], shipped.replace("no .env", ".env")],
+    [{}, ["--compile-autoload-dotenv", "--compile-autoload-bunfig"], readsBoth],
+    [{}, ["--compile-in-place"], asPlainCompile],
+    [{}, ["--no-aot"], asPlainCompile],
+  ])("%j bun compile %j", (env, flags, stdout) =>
+    slot(async () => {
+      const command = (executable: string) => ["compile", ...flags, "main.jsx", "--outfile", executable];
+      expect(await printed(env, command)).toEqual({ stdout, exitCode: 0 });
+    }),
+  );
+
+  test.each([
+    [{}, { compile: { aot: true } }, shipped],
+    [{}, { compile: { aot: true }, env: "PUBLIC_*" }, inlines],
+    [{ NODE_ENV: "development" }, { compile: { aot: true } }, development],
+    [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
+    [{}, { compile: {} }, asPlainCompile],
+  ])("%j Bun.build(%j)", (env, { compile, ...others }, stdout) =>
+    slot(async () => {
+      const command = (outfile: string) => ["api.ts", JSON.stringify({ ...others, compile: { ...compile, outfile } })];
+      expect(await printed(env, command)).toEqual({ stdout, exitCode: 0 });
+    }),
+  );
+
+  test("code that is loaded from disk reads NODE_ENV when it runs", () =>
+    slot(async () => {
+      using dir = tempDir("aot-defaults-from-disk", {
+        "main.js": `Bun.env.NODE_ENV = "set by the program";\nawait import(process.argv[2]);\n`,
+        "from-disk.js": `console.log(process.env.NODE_ENV);\n`,
+      });
+      const executable = join(String(dir), isWindows ? "program.exe" : "program");
+      const command = [bunExe(), "compile", "--aot-allow-code-from-disk", "main.js", "--outfile", executable];
+      built(await spawned(command, String(dir), bunEnv));
+      const { stdout } = await spawned([executable, join(String(dir), "from-disk.js")], String(dir), bunEnv);
+      expect(stdout.trim()).toBe("set by the program");
+    }));
+
+  const onBothThreads = (line: string) => [line, line];
+  const hides = onBothThreads("Something went wrong! .env.production");
+  const shows = onBothThreads("the error page .env.development");
+  test.each([
+    [{}, { unset: hides, development: shows, production: hides }],
+    [{ NODE_ENV: "development" }, { unset: shows, development: shows, production: hides }],
+  ])("%j at the build: a server whose handler throws, by NODE_ENV at the run", (env, expected) =>
+    slot(async () => {
+      using dir = tempDir("aot-defaults-server", {
+        "build/main.js": `if (Bun.isMainThread) new Worker(new URL("./main.js", import.meta.url));
+using server = Bun.serve({ port: 0, fetch() { throw new Error("private"); } });
+const text = await (await fetch(server.url)).text();
+console.log(text.includes("private") ? "the error page" : text, Bun.env.FROM_FILE);
+`,
+        "run/.env": "NODE_ENV=development\n",
+        "run/.env.development": "FROM_FILE=.env.development\n",
+        "run/.env.production": "FROM_FILE=.env.production\n",
+      });
+      const executable = join(String(dir), isWindows ? "program.exe" : "program");
+      const command = [bunExe(), "compile", "--compile-autoload-dotenv", "main.js", "--outfile", executable];
+      built(await spawned(command, join(String(dir), "build"), { ...bunEnv, ...env }));
+      const under = async (NODE_ENV?: string) =>
+        (await spawned([executable], join(String(dir), "run"), { ...bunEnv, NODE_ENV })).stdout.trim().split(/\r?\n/);
+      expect({
+        unset: await under(),
+        development: await under("development"),
+        production: await under("production"),
+      }).toEqual(expected);
+    }),
   );
 });

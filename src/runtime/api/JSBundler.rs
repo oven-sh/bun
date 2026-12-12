@@ -514,6 +514,8 @@ pub(crate) mod js_bundler {
         obfuscates: bool,
         admits_inspector: bool,
         allows_code_from_disk: bool,
+        autoload_dotenv: Option<bool>,
+        autoload_bunfig: Option<bool>,
         removes_unused: bool,
         allow: Vec<Vec<u8>>,
         remove: Vec<Vec<u8>>,
@@ -542,6 +544,8 @@ pub(crate) mod js_bundler {
                     "allowCodeFromDisk",
                 )?
                 .is_some_and(JSValue::to_boolean),
+                autoload_dotenv: compile.get_boolean_loose(global_this, "autoloadDotenv")?,
+                autoload_bunfig: compile.get_boolean_loose(global_this, "autoloadBunfig")?,
                 ..Default::default()
             };
 
@@ -809,20 +813,6 @@ pub(crate) mod js_bundler {
                 }
             }
 
-            if let Some(autoload_dotenv) =
-                object.get_boolean_loose(global_this, "autoloadDotenv")?
-            {
-                this.autoload_dotenv = autoload_dotenv;
-            }
-
-            let mut is_autoload_bunfig_written = false;
-            if let Some(autoload_bunfig) =
-                object.get_boolean_loose(global_this, "autoloadBunfig")?
-            {
-                this.autoload_bunfig = autoload_bunfig;
-                is_autoload_bunfig_written = true;
-            }
-
             if let Some(autoload_tsconfig) =
                 object.get_boolean_loose(global_this, "autoloadTsconfig")?
             {
@@ -837,9 +827,6 @@ pub(crate) mod js_bundler {
 
             let raw = RawCompileFlags::from_js(global_this, object)?;
             prepend_code_generation_flag(global_this, object, &mut this.exec_argv)?;
-            if raw.removes_unused && !is_autoload_bunfig_written {
-                this.autoload_bunfig = false;
-            }
 
             // `false` is "no order file", as in `compile: { bytecodeOrder: haveProfile && path }`.
             if let Some(bytecode_order) = object.get(global_this, "bytecodeOrder")?
@@ -1698,6 +1685,10 @@ pub(crate) mod js_bundler {
                 let flags = raw.compile_flags(compile, this.source_map, this.check.is_some());
                 let settings = compile_options::resolve(&flags)
                     .map_err(|error| throw_option_error(global_this, error))?;
+                compile.autoload_dotenv =
+                    (raw.autoload_dotenv).unwrap_or_else(|| settings.reads_dotenv_by_default());
+                compile.autoload_bunfig =
+                    (raw.autoload_bunfig).unwrap_or_else(|| settings.reads_bunfig_by_default());
                 compile.aot = settings.aot;
                 compile.trim = settings.trim;
             }

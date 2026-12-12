@@ -158,6 +158,7 @@ buildBothWays("compile/aot/options of Bun.build: resolving and output", {
       "node_modules/custom/runtime.js": `export function jsx(type, props) { return { custom: type, ...props }; } export const jsxs = jsx, jsxDEV = jsx, Fragment = "f";`,
     },
     options: `entrypoints: ["./main.tsx"], jsx: { runtime: "automatic", importSource: "custom" }`,
+    env: { NODE_ENV: "development" },
     plugins: [tellEverything],
   },
   "several entry points": {

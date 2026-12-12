@@ -70,6 +70,12 @@ impl DirEntryProbe for DirEntryKeys {
     }
 }
 
+impl DirEntryProbe for bun_sys::Dir {
+    fn has_comptime_query(&self, query_lower: &'static [u8]) -> bool {
+        bun_sys::exists_at(self.fd, &bun_paths::Path::from(query_lower))
+    }
+}
+
 /// Canonical definition; re-exported as
 /// `bun_options_types::schema::api::DotEnvBehavior` for higher tiers.
 #[repr(u32)]
@@ -141,6 +147,9 @@ pub struct Loader {
     // allocator dropped — global mimalloc (see PORTING.md §Allocators)
     pub(crate) default_files_loaded: EnumSet<DefaultEnvFile>,
 
+    /// The variables that nothing but `default_files_loaded` set.
+    keys_of_default_files: Map,
+
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
 
@@ -156,6 +165,8 @@ pub struct Loader {
     // Local POD mirror of `bun_s3_signing::S3Credentials` — see type doc above.
     aws_credentials: Option<S3Credentials>,
 }
+
+const NODE_ENV_KEYS: [&[u8]; 2] = [b"BUN_ENV", b"NODE_ENV"];
 
 static DID_LOAD_CCACHE_PATH: AtomicBool = AtomicBool::new(false);
 // Overwritten on every `load_node_js_config` call. NOT set-once despite the
@@ -209,9 +220,42 @@ impl Loader {
     }
 
     /// `BUN_ENV` with fallback to `NODE_ENV` — Bun's env precedence for
-    /// production/test detection.
+    /// production/test detection. An empty one is not set, and one from a `.env` file comes last.
     pub fn get_node_env(&self) -> Option<&[u8]> {
-        self.get(b"BUN_ENV").or_else(|| self.get(b"NODE_ENV"))
+        (self.given_node_env()).or_else(|| self.first_value_of(NODE_ENV_KEYS.into_iter()))
+    }
+
+    /// The same, where the process or an `--env-file` sets it.
+    pub fn given_node_env(&self) -> Option<&[u8]> {
+        let is_given = |key: &&[u8]| self.keys_of_default_files.get(key).is_none();
+        self.first_value_of(NODE_ENV_KEYS.into_iter().filter(is_given))
+    }
+
+    fn first_value_of(&self, mut keys: impl Iterator<Item = &'static [u8]>) -> Option<&[u8]> {
+        keys.find_map(|key| self.get(key).filter(|value| !value.is_empty()))
+    }
+
+    /// As if the process had set `NODE_ENV=production`. `Bun.build` starts with the `.env` files of its
+    /// script's mode, so they are chosen again.
+    pub fn set_production(&mut self) -> crate::Result<()> {
+        let keys = core::mem::replace(&mut self.keys_of_default_files, Map::init());
+        let started_in = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
+        let dir = (!self.default_files_loaded.is_empty())
+            .then(|| bun_sys::Dir::open(started_in).ok())
+            .flatten();
+        if dir.is_some() {
+            keys.map.keys().iter().for_each(|key| self.map.remove(key));
+            self.default_files_loaded = EnumSet::empty();
+        }
+        for key in NODE_ENV_KEYS {
+            self.map.put(key, b"production")?;
+        }
+        match dir {
+            Some(dir) => {
+                self.load_default_files(DotEnvFileSuffix::Production, &dir, dir.fd, &mut Vec::new())
+            }
+            None => Ok(()),
+        }
     }
 
     pub fn is_production(&self) -> bool {
@@ -525,6 +569,7 @@ impl Loader {
         Loader {
             map,
             default_files_loaded: EnumSet::empty(),
+            keys_of_default_files: Map::init(),
             custom_files_loaded: StringSet::new(),
             quiet: false,
             quiet_loaded_files: false,
@@ -539,6 +584,7 @@ impl Loader {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: EnumSet::empty(),
+            keys_of_default_files: self.keys_of_default_files.clone_with_allocator()?,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: false,
             quiet_loaded_files: false,
@@ -554,6 +600,7 @@ impl Loader {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: self.default_files_loaded,
+            keys_of_default_files: self.keys_of_default_files.clone_with_allocator()?,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
@@ -628,7 +675,11 @@ impl Loader {
             // See https://github.com/oven-sh/bun/issues/9635#issuecomment-2021350123
             // for more details on how this edge case works.
             if !skip_default_env {
-                self.load_default_files(suffix, dir, &mut value_buffer)?;
+                let known = self.map.map.count();
+                self.load_default_files(suffix, dir, bun_sys::Fd::cwd(), &mut value_buffer)?;
+                for key in &self.map.map.keys()[known..] {
+                    self.keys_of_default_files.put(key, b"")?;
+                }
             }
         }
 
@@ -673,10 +724,9 @@ impl Loader {
         &mut self,
         suffix: DotEnvFileSuffix,
         dir: &D,
+        dir_handle: bun_sys::Fd,
         value_buffer: &mut Vec<u8>,
     ) -> crate::Result<()> {
-        let dir_handle = bun_sys::Fd::cwd();
-
         match suffix {
             DotEnvFileSuffix::Development => self.try_load_default(
                 dir,

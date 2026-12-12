@@ -4142,7 +4142,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-dotenv`, `--no-compile-autoload-dotenv`
      *
-     * @default true
+     * @default true, or false with `aot`
      */
     autoloadDotenv?: boolean;
     /**
@@ -4150,7 +4150,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-bunfig`, `--no-compile-autoload-bunfig`
      *
-     * @default true, or false with `trim`
+     * @default true, or false with `aot` or `trim`
      */
     autoloadBunfig?: boolean;
     /**
@@ -4181,6 +4181,9 @@ declare module "bun" {
      *
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
+     *
+     * `process.env.NODE_ENV` is `"production"` unless Bun was started with another value or `define`
+     * sets one. A `.env` file doesn't count.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *

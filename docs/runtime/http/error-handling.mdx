@@ -3,7 +3,7 @@ title: Error Handling
 description: Learn how to handle errors in Bun's development server
 ---
 
-`Bun.serve()` runs in development mode by default. It is turned off when `NODE_ENV=production` is set or when you pass `development: false`.
+`Bun.serve()` runs in development mode by default. It is turned off when `NODE_ENV=production` is set, when you pass `development: false`, and by default in executables built with [`bun compile`](/compiler/compatibility#build-time-constants).
 
 ```ts title="server.ts" icon="/icons/typescript.svg"
 Bun.serve({

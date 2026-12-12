@@ -1,4 +1,4 @@
-// An executable built with --aot runs only what was compiled into it, so it leaves the `preload` of the bunfig.toml in its working directory alone.
+// An executable built with --aot runs only what was compiled into it, so where it reads the bunfig.toml in its working directory it leaves the `preload` alone.
 // That file may be there for `bun`, and whoever starts the executable has not named it: the executable says nothing of it.
 // A file that --config names is named for this very process: the executable says, once, on stderr, that it ignores the preload in it, and goes on.
 import { expect } from "bun:test";
@@ -43,7 +43,7 @@ async function build(folder: string, name: string, flags: string[]) {
 
 test("--aot ignores the preload of the bunfig.toml that lies where it is started, and says nothing", async () => {
   using folder = tempDir("bunfig-preload-ignored", files);
-  const executable = await build(String(folder), "compiled", ["--aot"]);
+  const executable = await build(String(folder), "compiled", ["--aot", "--compile-autoload-bunfig"]);
   const runIn = (name: string) => spawned([executable], join(String(folder), name));
   for (const name of ["preload", "missing", "both", "plugins", "other", "build"])
     expect(await runIn(name)).toEqual({ stdout: withoutPreload, stderr: "", exitCode: 0 });
@@ -72,7 +72,11 @@ test("--aot --no-compile-autoload-bunfig reads no bunfig.toml and says nothing",
 
 test("--aot --compile-inspector runs the preload, as the warning says", async () => {
   using folder = tempDir("bunfig-preload-with-inspector", files);
-  const executable = await build(String(folder), "compiled", ["--aot", "--compile-inspector"]);
+  const executable = await build(String(folder), "compiled", [
+    "--aot",
+    "--compile-autoload-bunfig",
+    "--compile-inspector",
+  ]);
   expect(await spawned([executable], join(String(folder), "preload"))).toEqual({
     stdout: withPreload,
     stderr: "",

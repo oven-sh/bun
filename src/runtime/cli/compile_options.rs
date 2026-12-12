@@ -665,8 +665,14 @@ fn resolve_trim<'a>(flags: &CompileFlags<'a>) -> Result<TrimRequest, OptionError
 }
 
 impl CompileSettings {
-    pub(crate) fn trim_request(&self) -> &TrimRequest {
-        self.aot.as_ref().map_or(&self.trim, |aot| &aot.trim)
+    /// A program that is compiled in place starts as it does under `bun run`.
+    pub(crate) fn reads_dotenv_by_default(&self) -> bool {
+        self.aot.as_ref().is_none_or(|aot| aot.runs_in_place)
+    }
+
+    pub(crate) fn reads_bunfig_by_default(&self) -> bool {
+        let trim = self.aot.as_ref().map_or(&self.trim, |aot| &aot.trim);
+        self.reads_dotenv_by_default() && !trim.removes_unused
     }
 }
 
@@ -1062,8 +1068,11 @@ pub(crate) fn parse_build_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Co
         Err(error) => exit_with_error(&error, origin),
     };
     let options = &mut ctx.bundler_options;
-    if settings.trim_request().removes_unused && !args.flag(b"--compile-autoload-bunfig") {
+    if !settings.reads_bunfig_by_default() && !args.flag(b"--compile-autoload-bunfig") {
         options.compile_autoload_bunfig = false;
+    }
+    if !settings.reads_dotenv_by_default() && !args.flag(b"--compile-autoload-dotenv") {
+        options.compile_autoload_dotenv = false;
     }
     options.aot = settings.aot;
     options.trim = settings.trim;

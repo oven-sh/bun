@@ -1084,6 +1084,8 @@ impl JSBundleCompletionTask {
         }
 
         transpiler.configure_from_tsconfig();
+        transpiler.options.env.defaults_to_production =
+            (config.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
         transpiler.configure_defines()?;
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.

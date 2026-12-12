@@ -1,3 +1,4 @@
+// Env of the build: NODE_ENV=development
 // jsxDEV's sixth argument is the `this` of the function that holds the element, and no `this` is written there.
 // A call through a namespace hands the namespace over whole, with the names that nothing else reads.
 import * as parts from "./parts";

@@ -45,7 +45,7 @@ async function run(cmd: string[], cwd: string) {
   await using child = Bun.spawn({
     cmd,
     cwd,
-    env: bunEnv,
+    env: { ...bunEnv, NODE_ENV: "development" },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 90_000,

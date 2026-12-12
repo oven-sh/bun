@@ -1,5 +1,5 @@
 import { afterAll, expect } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { cpSync, mkdirSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { moreBuildFlags, slot } from "../harness/commands";
@@ -43,6 +43,7 @@ export function testPrograms(group: string) {
           const built = await run(
             [bunExe(), "build", "--compile", "--aot", ...moreBuildFlags, file, "--outfile", executable],
             project,
+            { ...bunEnv, NODE_ENV: "development" },
           );
           expect({ output: built.exitCode === 0 ? "" : built.stdout + built.stderr, exitCode: built.exitCode }).toEqual(
             {

@@ -10,8 +10,8 @@ use crate::ir::{
 };
 use crate::load::ProgramFile;
 use crate::lower::{
-    AppendedText, CheckerTypeId, FamilyFacts, Fragment, ModuleFragment, NameOfHeir, ObjectTypeKey,
-    SaidTypes, SharedTables, TableLengths,
+    AppendedText, CheckerTypeId, FamilyFacts, Fragment, LayoutAtPlace, ModuleFragment, NameOfHeir,
+    ObjectTypeKey, SaidTypes, SharedTables, TableLengths,
 };
 use bun_sema::check::aot::TypeIdentity;
 use bun_sema::erasure::PackedTypeRanges;
@@ -44,6 +44,7 @@ pub struct LinkUnit {
     pub(super) layouts_named_by_code: Vec<LayoutId>,
     pub(super) allocated_layouts: Vec<LayoutId>,
     pub(super) names_of_heirs: Vec<NameOfHeir>,
+    pub(super) layouts_at_places: Vec<LayoutAtPlace>,
     pub(super) written_keys: Vec<PropertyKeyId>,
     pub(super) read_keys: Vec<PropertyKeyId>,
     pub(super) keys_laid_by_descriptors: Vec<PropertyKeyId>,
@@ -156,6 +157,7 @@ impl LinkUnit {
             layouts_named_by_code: trimmed(fragment.layouts_named_by_code),
             allocated_layouts: trimmed(fragment.allocated_layouts),
             names_of_heirs: trimmed(fragment.names_of_heirs),
+            layouts_at_places: trimmed(fragment.layouts_at_places),
             written_keys: trimmed(fragment.written_keys),
             read_keys: trimmed(fragment.read_keys),
             keys_laid_by_descriptors: trimmed(fragment.keys_laid_by_descriptors),

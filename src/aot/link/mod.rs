@@ -3,6 +3,7 @@ mod definitions;
 mod entries;
 mod fields_of_base_functions;
 mod grouped;
+mod layouts_at_places;
 mod linked_functions;
 mod literal_slots;
 mod merge_property_keys;
@@ -28,6 +29,7 @@ mod unused_records;
 
 pub use beside::Beside;
 pub(crate) use beside::{run_beside, run_one_after_the_other, run_steps_beside};
+pub use layouts_at_places::LayoutAtPlace;
 pub use linked_functions::{FunctionsOfUnit, LinkedFunctions};
 pub use numbering::TableIds;
 pub use program_keys::{
@@ -87,6 +89,7 @@ pub struct Linked {
     pub program: Program,
     pub functions: LinkedFunctions,
     pub modules: Vec<ProgramModule>,
+    pub layouts_at_places: Vec<LayoutAtPlace>,
     pub leftovers: Leftovers,
     #[cfg(test)]
     pub(crate) keys: ProgramKeys,
@@ -433,6 +436,7 @@ pub fn link(input: LinkInput<'_, '_>) -> Result<Linked, Vec<LinkError>> {
     }
     #[cfg(test)]
     let keys = ProgramKeys::new(&functions, &layouts, &numbering);
+    let layouts_at_places = layouts_at_places::collect_layouts_at_places(&units, &numbering);
     let linked_functions = LinkedFunctions::new(
         core::mem::take(&mut numbering.tables),
         program_tables.functions,
@@ -467,6 +471,7 @@ pub fn link(input: LinkInput<'_, '_>) -> Result<Linked, Vec<LinkError>> {
         program,
         functions: linked_functions,
         modules: modules.modules,
+        layouts_at_places,
         leftovers: Box::new((
             units,
             tables,

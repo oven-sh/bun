@@ -5,6 +5,7 @@ mod dictionaries;
 mod namespace_literals;
 mod object_types;
 mod own_fields;
+mod places;
 mod reached;
 
 use bun_sort::SortByNumber;
@@ -241,6 +242,9 @@ impl FileLowering<'_, '_, '_, '_> {
             }
         }
         self.define_object_types();
+        if self.inputs.options.lists_layouts_at_places {
+            self.note_layouts_at_places();
+        }
     }
 
     fn find_layouts_of_objects(&self) -> FxHashSet<LayoutId> {

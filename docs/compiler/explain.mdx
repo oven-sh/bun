@@ -272,6 +272,8 @@ handler({ balance: account.balance }); // [!code ++]
 
 `console.log()`, `structuredClone()`, `throw` and storing the object in an outside object expose it too. If the report can't find the line, the entry is a note. Look for calls that receive one of these objects.
 
+The report finds the line by the type of the objects that the slow code reads. It can't find it if they have no type there, like a parameter in a `.js` file or a value that is `any`. It also can't if the code reads them through another type than the one that is passed on, like `Pick<User, "id">`.
+
 A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
 
 ```ts

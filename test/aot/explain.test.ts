@@ -3,7 +3,7 @@
 // what is built. The wording of single entries is tested beside the code that writes it: src/aot/report.
 import { expect } from "bun:test";
 import { mkdirSync, readFileSync, symlinkSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithBunTypes } from "harness";
+import { bunEnv, bunExe, isWindows, tempDirWithBunTypes } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 import { slot, spawned, withoutDebugInformation } from "./harness/commands";
@@ -711,6 +711,122 @@ console.log(total);
       ["total = saved.price", "total = Number(saved.price)"],
     ],
   },
+  "parsed data is cast to one of two interfaces that have a field of one name": {
+    source: `interface User {
+  name: string;
+  age: number;
+}
+interface Pet {
+  age: number;
+  legs: number;
+}
+const users: User[] = [];
+for (let i = 0; i < 100; i++) users.push({ name: "a", age: i });
+const saved = JSON.parse(String(process.argv)) as User;
+const pet = JSON.parse(String(process.argv)) as Pet;
+let total = pet.legs + saved.age;
+for (const user of users) total += user.age;
+console.log(total);
+`,
+    why: "exposed-object",
+    line: 11,
+    uses: [14],
+    level: "warn",
+    fix: [
+      [" as User", ""],
+      ["+ saved.age", "+ Number(saved.age)"],
+    ],
+  },
+  "parsed data is cast to an interface that has the fields of another one": {
+    source: `interface Price {
+  price: number;
+  size: number;
+}
+interface Saved {
+  price: number;
+  size: number;
+}
+const saved = JSON.parse(String(process.argv)) as Saved;
+const prices: Price[] = [];
+for (let i = 0; i < 100; i++) prices.push({ price: i, size: i + (process.argv.length & 1) });
+let total = Number(saved.size);
+for (const one of prices) total += one.price;
+console.log(total);
+`,
+    why: "exposed-object",
+    line: 9,
+    uses: [13],
+    level: "warn",
+    fix: [[" as Saved", ""]],
+  },
+  "an object is printed, and parsed data is cast to a type that has a field of its fields' names": {
+    source: `interface User {
+  name: string;
+  age: number;
+}
+const saved = JSON.parse(String(process.argv)) as User;
+const pets = [{ age: 0, legs: 4 }];
+for (let i = 1; i < 100; i++) pets.push({ age: i, legs: 4 });
+const all: unknown[] = [pets[0]];
+console.log(all);
+let total = saved.age;
+for (const pet of pets) total += pet.age;
+console.log(total);
+`,
+    why: "exposed-object",
+    line: 9,
+    uses: [11],
+    level: "warn",
+  },
+  "an object is printed, and so is a field of parsed data with the name of a field that holds such objects": {
+    source: `${words}class Parser {
+  stack: number[] = [];
+}
+class Holder {
+  parser: Parser = new Parser();
+}
+const settings = JSON.parse('{"parser": "acorn"}');
+console.log(settings.parser);
+const parser = new Parser();
+for (const word of words) parser.stack.push(word.length);
+console.log(parser);
+console.log(new Holder().parser.stack.length);
+`,
+    why: "exposed-object",
+    line: 12,
+    uses: [3, 11],
+    level: "warn",
+    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+  },
+  "parsed data is cast to a type, and to a generic alias of another type": {
+    source: `interface User {
+  name: string;
+  age: number;
+}
+interface Item {
+  sku: string;
+  price: number;
+}
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+function rename(item: Mutable<Item>, sku: string) {
+  item.sku = sku;
+}
+const items: Item[] = [];
+for (let i = 0; i < 100; i++) items.push({ sku: "a", price: i });
+rename(items[0]!, "b");
+const draft = JSON.parse(String(process.argv)) as Mutable<User>;
+console.log(typeof draft);
+const stored = JSON.parse(String(process.argv)) as Item;
+console.log(typeof stored);
+let total = 0;
+for (const item of items) total += item.price;
+console.log(total);
+`,
+    why: "exposed-object",
+    line: 18,
+    uses: [11, 21],
+    level: "warn",
+  },
   "an object is printed": {
     source: `${words}class Parser {
   stack: number[] = [];
@@ -900,8 +1016,154 @@ require_inner();
 `,
 };
 
+// The objects that `Transform` reads `step` of are its own, and so is what it does with them.
+const readsFieldOfOwnObjects = `export class Step {
+  constructor(n) {
+    this.n = n;
+  }
+  invert() {
+    return new Step(-this.n);
+  }
+}
+export class Transform {
+  constructor(doc) {
+    this.doc = doc;
+    this.steps = [];
+  }
+  add(from, to) {
+    let matched = [], step = 0;
+    this.doc.between(from, to, pos => {
+      let found;
+      for (let j = 0; j < matched.length; j++) {
+        let m = matched[j];
+        if (m.step == step - 1 && m.from < pos) found = m;
+      }
+      if (found) {
+        found.to = pos;
+        found.step = step;
+      } else matched.push({ from: pos, to: pos, step });
+      step += pos % 2;
+    });
+    matched.forEach(m => this.steps.push(new Step(m.to - m.from)));
+    return this;
+  }
+}
+`;
+const hasFieldOfThatName = (transform: string) => `import { Transform, type Step } from "${transform}";
+interface Done {
+  readonly step: Step;
+  readonly inverted: Step;
+}
+function doneOf(tr: Transform): Done[] {
+  return tr.steps.map(step => ({ step, inverted: step.invert() }));
+}
+const doc = JSON.parse('{"size": 1}');
+doc.between = (from: number, to: number, f: (pos: number) => void) => {
+  for (let pos = from; pos < to; pos++) f(pos);
+};
+let count = 0;
+for (let i = 0; i < 100; i++) {
+  const tr = new Transform(doc).add(1, 6 + (process.argv.length & 1));
+  for (const one of doneOf(tr)) count += one.step.n + one.inverted.n;
+}
+console.log(count);
+`;
+
 // The reader can do nothing about these, or has done what there is to do.
 const withoutWarning: Record<string, { files: Files; hasNote: boolean }> = {
+  "a package reads a field of its own objects, and a type of the program has a field of that name": {
+    hasNote: true,
+    files: {
+      "main.ts": hasFieldOfThatName("steps"),
+      "node_modules/steps/package.json": JSON.stringify({
+        name: "steps",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+      }),
+      "node_modules/steps/index.js": readsFieldOfOwnObjects,
+    },
+  },
+  "a file reads a field of its own objects, and a type of another file has a field of that name": {
+    hasNote: true,
+    files: { "main.ts": hasFieldOfThatName("./steps.js"), "steps.js": readsFieldOfOwnObjects },
+  },
+  "a package reads its objects through a type that has the fields of a type of the program": {
+    hasNote: true,
+    files: {
+      "main.ts": `import { run } from "aged";
+interface Years {
+  age: number;
+}
+const saved = JSON.parse(String(process.argv)) as Years;
+console.log(Number(saved.age) + run());
+`,
+      "node_modules/aged/package.json": JSON.stringify({
+        name: "aged",
+        version: "1.0.0",
+        type: "module",
+        main: "index.ts",
+      }),
+      "node_modules/aged/index.ts": `interface User {
+  name: string;
+  age: number;
+}
+interface Aged {
+  age: number;
+}
+export const zero: Aged = { age: process.argv.length };
+function sum(list: Aged[]) {
+  let total = 0;
+  for (const item of list) total += item.age;
+  return total;
+}
+export function run(): number {
+  const users: User[] = [];
+  for (let i = 0; i < 100; i++) users.push({ name: "a", age: i });
+  console.log(users[0]);
+  return sum(users);
+}
+`,
+    },
+  },
+  // Neither the engine nor a type says which objects the function reads, so the line that prints them isn't named.
+  "object literals are printed, and a function without types reads them": {
+    hasNote: true,
+    files: {
+      "main.ts": `import { sum } from "./users.js";\nconsole.log(sum());\n`,
+      "users.js": `const users = [
+  { id: 1, name: "a" },
+  { id: 2, name: "b" },
+];
+function idOf(user) {
+  return user.id;
+}
+console.log(users[0]);
+export function sum() {
+  let total = 0;
+  for (let round = 0; round < 100; round++) for (const user of users) total += idOf(user);
+  return total;
+}
+`,
+    },
+  },
+  "object literals have a field with the name of a field of a type that parsed data is cast to": {
+    hasNote: true,
+    files: {
+      "main.ts": `interface User {
+  name: string;
+  age: number;
+}
+const saved = JSON.parse(String(process.argv)) as User;
+const pets = [];
+for (let i = 0; i < 100; i++) pets.push({ age: i, legs: 4 });
+console.log(pets[0]);
+let total = saved.age;
+for (const pet of pets) total += pet.age;
+console.log(total);
+`,
+    },
+  },
   "one pass by index over a list that is parsed with types": {
     hasNote: false,
     files: {
@@ -1272,6 +1534,82 @@ console.log(total);
     entry: "node_modules/reads-config/index.js:2 changed-shape",
     fix: [["mark(items[0]!)", "mark({ id: items[0]!.price })"]],
   },
+  "parsed data is cast to an interface of a file that has only types": {
+    files: {
+      "types.ts": `export interface User {\n  name: string;\n  age: number;\n}\n`,
+      "main.ts": `import type { User } from "./types";
+const users: User[] = [];
+for (let i = 0; i < 100; i++) users.push({ name: "a", age: i });
+const saved = JSON.parse(String(process.argv)) as User;
+let total = saved.age;
+for (const user of users) total += user.age;
+console.log(total);
+`,
+    },
+    entry: "main.ts:4 exposed-object",
+    fix: [
+      [" as User", ""],
+      ["total = saved.age", "total = Number(saved.age)"],
+    ],
+  },
+  "parsed data is cast to an interface that another file exports from a third one under another name": {
+    files: {
+      "user.ts": `export interface User {
+  name: string;
+  age: number;
+}
+export const first: User = { name: "a", age: 0 };
+`,
+      "types.ts": `export { first, type User as Account } from "./user";\n`,
+      "main.ts": `import { first, type Account } from "./types";
+const accounts: Account[] = [first];
+for (let i = 0; i < 100; i++) accounts.push({ name: "a", age: i });
+const saved = JSON.parse(String(process.argv)) as Account;
+let total = saved.age;
+for (const account of accounts) total += account.age;
+console.log(total);
+`,
+    },
+    entry: "main.ts:4 exposed-object",
+    fix: [
+      [" as Account", ""],
+      ["total = saved.age", "total = Number(saved.age)"],
+    ],
+  },
+  "an object of a class of a package without types is printed, and another package has a class of that name": {
+    files: {
+      "node_modules/has-parser/package.json": JSON.stringify({
+        name: "has-parser",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+      }),
+      "node_modules/has-parser/index.js": `export class Parser {\n  stack = [];\n}\n`,
+      "node_modules/counts-depth/package.json": JSON.stringify({
+        name: "counts-depth",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+      }),
+      "node_modules/counts-depth/index.js": `class Parser {
+  constructor() {
+    this.depth = 0;
+  }
+}
+export function depth() {
+  return new Parser().depth;
+}
+`,
+      "main.ts": `import { Parser } from "has-parser";
+import { depth } from "counts-depth";
+${words}const parser = new Parser();
+for (const word of words) parser.stack.push(word.length);
+console.log(parser, depth());
+`,
+    },
+    entry: "main.ts:6 exposed-object",
+    fix: [["console.log(parser, depth())", "console.log(parser.stack.length, depth())"]],
+  },
   "a class in another file whose object is printed": {
     files: {
       "parser.ts": `export class Parser {
@@ -1452,6 +1790,40 @@ class Stream {
 hand(Stream, State);
 const made = () => new Stream();
 hand("a proxy of a stream", () => { const proxy = new Proxy(made(), {}); return proxy.size + " " + proxy.push("a") + " " + proxy.size; });
+`;
+
+// The report reads the types that the check leaves at these places: a name of a type that is imported under another
+// name, what \`new\` makes, and the objects of member accesses.
+const typedBesideEscaping: Files = {
+  "escaping.js": escaping,
+  "types.ts": `export interface Row {\n  size: number;\n}\n`,
+  "program.ts": `import "./escaping.js";
+import type { Row as Line } from "./types";
+class Sum {
+  total = 0;
+}
+const lines: Line[] = [];
+for (const word of process.argv) lines.push({ size: word.length });
+const saved = JSON.parse(String(process.argv.length)) as Line;
+const sum = new Sum(), other = new Sum;
+for (let i = 0; i < lines.length; i++) sum.total += lines[i]!.size + Number(saved?.size ?? 0);
+console.log(sum, other.total);
+`,
+};
+
+// Each function and each class is lowered by itself, and the trunk of the file takes what the parts have noted.
+const printedInParts = `class Parser {
+  stack = [];
+}
+function fill(parser, words) {
+  for (const word of words) parser.stack.push(word.length);
+}
+function print(parser) {
+  console.log(parser);
+}
+const parser = new Parser();
+fill(parser, [...process.argv].map(String));
+print(parser);
 `;
 
 // One entry for each set of reports that the engine can be asked for.
@@ -1773,6 +2145,23 @@ describe.concurrent("--explain", () => {
     }),
   );
 
+  test(
+    "a file that is lowered in parts has the report of one that is lowered whole",
+    () =>
+      slot(async () => {
+        const build = (...flags: string[]) =>
+          run(
+            { "program.js": printedInParts },
+            ...["build", "--compile", "--aot", "--aot-testing=NoExecutable", ...flags, ...textAndJSON],
+            ...["./program.js", "--outfile", "program"],
+          );
+        const whole = await build();
+        expect(whole.causes.filter(cause => cause.level === "warn").map(sectionOf)).toEqual(["exposed-object"]);
+        expect((await build("--aot-testing=LowersInParts")).causes).toEqual(whole.causes);
+      }),
+    buildTimeout,
+  );
+
   test("the texts that a file evaluates are no part of its last statement", () =>
     slot(async () => {
       const { causes } = await explain(evaluatesTexts);
@@ -1838,6 +2227,22 @@ describe.concurrent("--explain", () => {
         inDependencies: all(report.numbers.dependencyAccesses),
         causes: report.causes.map(cause => `${cause.level} ${lineOf(cause)}`),
       }).toEqual({ inDependencies: 0, causes: ["warn packages/prices/index.ts:5"] });
+    }));
+
+  test("a cast in a package of the workspace gets its warning", () =>
+    slot(async () => {
+      const cast = origins["parsed data is cast to one of two interfaces that have a field of one name"]!;
+      using dir = tempDirWithBunTypes("aot-explain-workspace-cast", {
+        ...workspace,
+        "packages/prices/index.ts": cast.source,
+      });
+      symlinkSync(join(String(dir), "packages", "prices"), join(String(dir), "node_modules", "prices"), "junction");
+      const report = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+      expectCountsToAgree(report);
+      const warnings = report.causes.filter(cause => cause.level === "warn");
+      expect(warnings.map(cause => `${lineOf(cause)} ${sectionOf(cause)}`)).toEqual([
+        `packages/prices/index.ts:${cast.line} exposed-object`,
+      ]);
     }));
 
   test("a package that is linked from the cache of bun install is not, and is called by its name", () =>
@@ -2057,7 +2462,7 @@ console.log(total);
   test(
     "asking for a report changes no byte of the executable",
     async () => {
-      using dir = tempDir("aot-explain-bytes", { "program.js": escaping });
+      using dir = tempDirWithBunTypes("aot-explain-bytes", typedBesideEscaping);
       const root = String(dir);
       const templateFlags = withoutDebugInformation();
       const names = Object.keys(reportFlags);
@@ -2068,7 +2473,7 @@ console.log(total);
             const executable = join(root, name, isWindows ? "program.exe" : "program");
             mkdirSync(join(root, name));
             const flags = [...templateFlags, ...reportFlags[name]!, "--outfile", executable];
-            const built = await spawned([bunExe(), "compile", "./program.js", ...flags], root, env);
+            const built = await spawned([bunExe(), "compile", "./program.ts", ...flags], root, env);
             return built.exitCode === 0 && !built.signal
               ? new Bun.CryptoHasher("sha256").update(await Bun.file(executable).bytes()).digest("hex")
               : `exit code ${built.exitCode} ${built.signal ?? ""} ${built.stderr.slice(0, 600)}`;

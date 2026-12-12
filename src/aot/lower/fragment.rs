@@ -51,6 +51,19 @@ pub struct AppendedText {
     pub call_at: u32,
 }
 
+/// A layout of the objects that the text at a place of the file stands for: the name of a class or of a type, an object
+/// literal, what `new` calls, or an expression whose member is read.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct LayoutAtPlace {
+    pub at: u32,
+    pub layout: LayoutId,
+    /// The objects are in a list or the like that the text stands for.
+    pub is_of_contents: bool,
+}
+bun_sort::number_key! {
+    LayoutAtPlace: (u32, LayoutId, bool), |it| (it.at, it.layout, it.is_of_contents);
+}
+
 /// A name that the code of a class uses off its instances, which the class it extends may have.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NameOfHeir {
@@ -75,6 +88,8 @@ pub struct Fragment {
     pub layouts_named_by_code: Vec<LayoutId>,
     pub allocated_layouts: Vec<LayoutId>,
     pub names_of_heirs: Vec<NameOfHeir>,
+    /// Only if the report asks for them.
+    pub layouts_at_places: Vec<LayoutAtPlace>,
     pub written_keys: Vec<PropertyKeyId>,
     pub read_keys: Vec<PropertyKeyId>,
     pub keys_laid_by_descriptors: Vec<PropertyKeyId>,
@@ -289,6 +304,7 @@ pub(crate) struct FragmentBuilder {
     marks: FileMarks,
     allocated_layouts: Vec<LayoutId>,
     names_of_heirs: Vec<NameOfHeir>,
+    layouts_at_places: Vec<LayoutAtPlace>,
     written_keys: Vec<PropertyKeyId>,
     read_keys: Vec<PropertyKeyId>,
     keys_laid_by_descriptors: Vec<PropertyKeyId>,
@@ -350,6 +366,7 @@ impl FragmentBuilder {
             marks: take(&mut state.marks),
             allocated_layouts: Vec::new(),
             names_of_heirs: Vec::new(),
+            layouts_at_places: Vec::new(),
             written_keys: Vec::new(),
             read_keys: Vec::new(),
             keys_laid_by_descriptors: Vec::new(),
@@ -549,6 +566,10 @@ impl FragmentBuilder {
 
     pub(crate) fn note_name_of_heir(&mut self, name: NameOfHeir) {
         self.names_of_heirs.push(name);
+    }
+
+    pub(crate) fn note_layout_at_place(&mut self, place: LayoutAtPlace) {
+        self.layouts_at_places.push(place);
     }
 
     pub(crate) fn allocated_layouts(&self) -> &[LayoutId] {
@@ -809,6 +830,12 @@ impl FragmentBuilder {
                 ..name
             });
         }
+        for place in part.layouts_at_places {
+            self.note_layout_at_place(LayoutAtPlace {
+                layout: layout_of(place.layout),
+                ..place
+            });
+        }
         for key in part.written_keys {
             self.note_write(key_of(key));
         }
@@ -907,6 +934,8 @@ impl FragmentBuilder {
         self.allocated_layouts.sort_numbers();
         self.names_of_heirs.sort_numbers();
         self.names_of_heirs.dedup();
+        self.layouts_at_places.sort_numbers();
+        self.layouts_at_places.dedup();
         self.written_keys.sort_numbers();
         for key in &self.read_keys {
             self.marks.keys_read[key.index() / 64] = 0;
@@ -954,6 +983,7 @@ impl FragmentBuilder {
             layouts_named_by_code: self.layouts_named_in_file,
             allocated_layouts: self.allocated_layouts,
             names_of_heirs: self.names_of_heirs,
+            layouts_at_places: self.layouts_at_places,
             written_keys: self.written_keys,
             read_keys: self.read_keys,
             keys_laid_by_descriptors: self.keys_laid_by_descriptors,

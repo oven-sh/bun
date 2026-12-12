@@ -40,7 +40,8 @@ const FUNCTIONS: [(u32, u32, &[u8]); 3] = [
     (1, RUNTIME, b"readFile"),
     (BODY_OF_PROGRAM, PROGRAM, b""),
 ];
-const LAYOUTS: [(u32, &[u8]); 2] = [(0, b"Item"), (1, b"Order")];
+pub(super) const LAYOUT_WITHOUT_NAME: u32 = 2;
+const LAYOUTS: [(u32, &[u8]); 3] = [(0, b"Item"), (1, b"Order"), (LAYOUT_WITHOUT_NAME, b"")];
 
 pub(super) fn location(module: u32, position: u32) -> SourceLocation {
     SourceLocation { module, position }
@@ -88,6 +89,42 @@ fn texts() -> SourceTexts {
     let outlines = unlinked_outlines_of(&[PROGRAM_TEXT, DEPENDENCY_TEXT], &[]);
     texts.set_outlines(outlines, &run_serially);
     texts
+}
+
+/// The name of each class, interface and type alias that a text declares, where it is, and whether it's a class.
+pub(super) fn declared_types(text: &[u8]) -> Vec<(&[u8], u32, bool)> {
+    let mut words = words_of(text).peekable();
+    let mut declared = Vec::new();
+    while let Some((_, keyword)) = words.next() {
+        let is_class = keyword == b"class";
+        if (is_class || matches!(keyword, b"interface" | b"type"))
+            && let Some(&(at, name)) = words.peek()
+        {
+            declared.push((name, at, is_class));
+        }
+    }
+    declared
+}
+
+/// The check of a file leaves the type that a name stands for. Here each word that is the name of a type stands for it.
+/// The places come with the index of the type in `declared`.
+pub(super) fn types_named_in<'a>(
+    text: &'a [u8],
+    declared: &'a [(&'a [u8], u32, bool)],
+) -> impl Iterator<Item = (u32, usize)> + 'a {
+    words_of(text).filter_map(|(at, word)| Some((at, declared.iter().position(|it| it.0 == word)?)))
+}
+
+fn words_of(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let is_in_word =
+        |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
+    let mut rest = 0;
+    core::iter::from_fn(move || {
+        let start = rest + text[rest..].iter().position(is_in_word)?;
+        let len = text[start..].iter().take_while(|it| is_in_word(it)).count();
+        rest = start + len;
+        Some((start as u32, &text[start..rest]))
+    })
 }
 
 /// A place has a `$` at the start of its name, or a `^` in front of it, which isn't part of the text.

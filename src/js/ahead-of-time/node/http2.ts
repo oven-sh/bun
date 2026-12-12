@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 21e4675d47c09070ace2220458b427de6f67c42ad5b502580dd19b2dae137cb0.
+// Written against that file with the SHA-256 f4a3b0f7b1baece5b282757c4aae8455e34cba2a3bd00f4afc249d0af1207520.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2361,6 +2361,10 @@ function abortIfWritableOpen(stream: Http2Stream) {
   if ((stream[bunHTTP2StreamStatus] & StreamState.Closed) === 0) emitAbortedOnce(stream);
   return true;
 }
+// close() waits for 'finish', which a writable that a late chunk errored never emits.
+function destroyIfErrored(stream: Http2Stream) {
+  if (stream._writableState.errored) scheduleDestroyIfNotDestroyed(stream);
+}
 function endWritableForUser(stream: Http2Stream) {
   if (stream.destroyed) return;
   stream[bunHTTP2StreamStatus] |= StreamState.EndedForUser;
@@ -2753,6 +2757,8 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       }
       this.rstCode = code;
       markStreamClosed(this);
+      // An errored writable never emits 'finish'.
+      const isWritableOver = this.writableFinished || !!this._writableState.errored;
       if (this.pending) {
         // Like node, only close() after end(body) still sends the request. Its reset waits for 'finish'.
         const resetsNow = endWritable || code !== NGHTTP2_NO_ERROR || this.writableLength === 0;
@@ -2761,7 +2767,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         // No id yet (the HEADERS frame is still queued behind connect/concurrency limits): the
         // RST_STREAM has to be sent after the HEADERS frame, once the id is assigned.
         this.once("ready", sendRstOnReady.bind(this, session, code));
-      } else if (this.writableFinished || code) {
+      } else if (isWritableOver || code) {
         this[bunHTTP2StreamStatus] |= StreamState.RstPending;
         setImmediate(rstNextTick, session, this.#id, code);
       } else {
@@ -2769,7 +2775,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       }
       // node destroys the stream once both halves have finished; without this a stream closed
       // while idle never emits 'close'.
-      if (this.writableFinished) {
+      if (isWritableOver) {
         scheduleDestroyIfNotDestroyed(this);
       } else {
         this.once("finish", scheduleDestroyIfNotDestroyed.bind(null, this));
@@ -2996,7 +3002,9 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
       return false;
     }
-    return super.write(chunk, encoding, callback);
+    const result = super.write(chunk, encoding, callback);
+    if ((status & StreamState.Closed) !== 0) destroyIfErrored(this);
+    return result;
   }
 
   end(chunk?, encoding?, callback?: () => void) {
@@ -3012,7 +3020,16 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     }
 
     if ((status & StreamState.EndedCalled) !== 0) {
-      // The writable is already ending, so this only queues the callback and never reaches _final.
+      // The writable is already ending, so this queues the callback and never reaches _final. A chunk fails as it does in write().
+      if (chunk != null) {
+        if ((status & StreamState.EndedForUser) === 0 || this.listenerCount("error") !== 0) {
+          super.end(chunk, encoding, callback);
+          if ((status & StreamState.Closed) !== 0) destroyIfErrored(this);
+          return this;
+        }
+        if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
+        return this;
+      }
       return super.end(undefined, undefined as unknown as BufferEncoding, callback);
     }
     this[bunHTTP2StreamStatus] = status | StreamState.EndedCalled;

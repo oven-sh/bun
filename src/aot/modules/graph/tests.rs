@@ -36,8 +36,7 @@ fn export(name: Atom, binding: ExportBinding) -> ModuleExport {
     ModuleExport {
         name,
         binding,
-        is_from_star_export: false,
-        can_be_ambiguous: false,
+        origin: ExportOrigin::Own,
         is_read_from_object: true,
     }
 }
@@ -250,8 +249,7 @@ fn possibly_ambiguous_export_is_unknown() {
     let atoms = Interner::new_in(&session);
     let [ambiguous, single] = [b"a", b"b"].map(|name| atoms.intern(name));
     let star_export = |name, id, can_be_ambiguous| ModuleExport {
-        is_from_star_export: true,
-        can_be_ambiguous,
+        origin: ExportOrigin::Star { can_be_ambiguous },
         ..export(name, variable(1, id))
     };
     let file = FileRow {

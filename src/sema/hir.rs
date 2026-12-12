@@ -2044,6 +2044,16 @@ pub enum FnBody {
     Expr(ExprId),
 }
 
+/// What makes code strict mode code. `File::set_strict` and `File::reset_strict` change it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum Strictness {
+    #[default]
+    Sloppy,
+    ByModuleFormat,
+    /// A `"use strict"` directive of the code, of a function around it or of the file, a class around it, or a module declaration in the file.
+    BySyntax,
+}
+
 /// Anything with parameters and a return type.
 #[derive(Copy, Clone, Debug)]
 pub struct Func {
@@ -2067,13 +2077,15 @@ pub struct Func {
     pub start: u32,
     /// Position of the first token of the ECMAScript production: `async` if written, else `function`, `get`, `set`, `*` or the key.
     pub text_start: u32,
-    /// Its code is strict mode code. `File::set_strict` and `File::reset_strict` change it.
-    pub is_strict: bool,
-    /// The same as far as the file's own syntax says: a `"use strict"` directive of it, of a function around it or of the file, a class around it, or a module declaration in the file.
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 impl Func {
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strictness != Strictness::Sloppy
+    }
+
     /// The type annotation of the `this` parameter.
     #[inline]
     pub fn this_ty<S: Storage>(&self, hir: &FileIn<S>) -> TypeNodeId {
@@ -3276,10 +3288,7 @@ pub struct FileIn<S: Storage> {
     pub export_star_attributes: S::Few<(StmtId, ExprId)>,
     /// The position of each BigInt literal that is the name of a property, a class member or a binding element, and the name of the property at run time: `1` for `1n`, `16` for `0x10n`.
     pub bigint_names: S::Few<(u32, Atom)>,
-    /// The code of the file is strict mode code. `set_strict` and `reset_strict` change it.
-    pub is_strict: bool,
-    /// The same as far as the file's own syntax says: a `"use strict"` directive or a module declaration.
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 /// The HIR of a file that has been loaded.
@@ -3669,7 +3678,7 @@ impl<S: Storage> FileIn<S> {
                 let ExprKind::Fn(function) = self[root].kind else {
                     return None;
                 };
-                let code = match (it.is_script, self[function].is_strict) {
+                let code = match (it.is_script, self[function].is_strict()) {
                     (false, _) => GlobalCode::Function,
                     (true, false) => GlobalCode::Script,
                     (true, true) => GlobalCode::StrictScript,
@@ -4108,8 +4117,7 @@ macro_rules! file_in_storage {
             jsx_attribute_texts: $few!($this.jsx_attribute_texts),
             export_star_attributes: $few!($this.export_star_attributes),
             bigint_names: $few!($this.bigint_names),
-            is_strict: $this.is_strict,
-            is_strict_by_syntax: $this.is_strict_by_syntax,
+            strictness: $this.strictness,
             // Last in the block, next to the binder's, so that `Files::trim_bodies` frees whole pages.
             exprs: $long!($this.exprs).into(),
             stmts: $long!($this.stmts).into(),
@@ -4267,8 +4275,7 @@ impl FileBuilder {
             jsx_attribute_texts,
             export_star_attributes,
             bigint_names,
-            is_strict,
-            is_strict_by_syntax,
+            strictness,
         } = self;
         exprs.clear();
         stmts.clear();
@@ -4381,8 +4388,7 @@ impl FileBuilder {
         jsx_attribute_texts.clear();
         export_star_attributes.clear();
         bigint_names.clear();
-        *is_strict = Default::default();
-        *is_strict_by_syntax = Default::default();
+        *strictness = Default::default();
     }
 
     /// Returns the file with every list at its final size in `arena`, which belongs to `session`. Also returns the long

@@ -884,8 +884,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor: open,
             start: start.pos,
             text_start: start.pos,
-            is_strict: true,
-            is_strict_by_syntax: true,
+            strictness: Strictness::BySyntax,
         });
         if self.reads_jsdoc() {
             self.static_block_jsdoc(start);

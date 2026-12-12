@@ -1625,7 +1625,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             index += 1;
             let (hir, bound) = (files.hir(file), files.bound(file));
             let written = hir[function];
-            if !written.is_strict || written.flags.intersects(Flags::ASYNC | Flags::GENERATOR) {
+            if !written.is_strict() || written.flags.intersects(Flags::ASYNC | Flags::GENERATOR) {
                 continue;
             }
             let mut ends: SmallVec<[ExprId; 8]> = match written.body {

@@ -450,14 +450,14 @@ fn append_texts<'s>(
     calls: &[EvaluatingCall],
     found: Vec<(CallId, Vec<Rc<[u8]>>)>,
 ) -> TreeChange {
-    let is_strict_file = hir.is_strict || is_module;
+    let is_strict_file = hir.is_strict() || is_module;
     let classes = find_ranges_of_classes(hir);
     let strict_evals: FxHashSet<CallId> = calls
         .iter()
         .filter(|it| {
             let innermost = it.functions.last();
             is_strict_file
-                || innermost.is_some_and(|&function| hir[function].is_strict)
+                || innermost.is_some_and(|&function| hir[function].is_strict())
                 || is_within(&classes, hir[hir[it.call].callee].pos)
         })
         .filter(|it| it.kind == EvaluatingKind::DirectEval)

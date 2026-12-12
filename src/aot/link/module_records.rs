@@ -28,8 +28,7 @@ use crate::load::{PerProject, ProgramFile, ProjectId, SourceKind};
 use crate::lower::{KeptBetweenWays, find_file_that_asks_mock};
 use crate::module_keys::{has_form_suffix, type_attribute_of};
 use crate::modules::{
-    self, ExportBinding, ExportLookup, ImportBinding, Interop, ModuleFailureKind, ModuleGraph,
-    ModuleKind, ModuleRef, RequestForm, Shape, Spelling, SyntheticExportRule, compare_code_units,
+    self, AskingExport, ExportBinding, ExportLookup, ExportOrigin, ImportBinding, Interop, ModuleFailureKind, ModuleGraph, ModuleKind, ModuleRef, RequestForm, Shape, Spelling, SyntheticExportRule, compare_code_units,
 };
 use bun_ast::Loader;
 use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
@@ -697,7 +696,7 @@ fn exports_name_itself(
 ) -> bool {
     let (exports, name) = (graph.exports(file), atoms.bytes(name));
     let place = exports.binary_search_by(|it| compare_code_units(atoms.bytes(it.name), name));
-    place.is_ok_and(|place| !exports[place].is_from_star_export)
+    place.is_ok_and(|place| exports[place].origin == ExportOrigin::Own)
 }
 
 fn find_file_that_entry_comes_from(
@@ -1023,7 +1022,7 @@ fn list_names_left_to_run(input: &RecordInput<'_, '_>) -> NamesLeftToRun {
                 _ => continue,
             };
             let asked = (export.name, comes_from);
-            if export.is_from_star_export
+            if export.origin != ExportOrigin::Own
                 && mock_may_answer_ahead_of_declaration(
                     graph,
                     input.atoms,
@@ -1609,10 +1608,20 @@ impl RecordBuilder<'_, '_, '_> {
                 module: input.id_of(project, exporter_of(required)),
                 name: self.intern_atom(required.name),
                 may_be_absent: required.is_found_unless_mocked,
-                export_name: (required.asked_by).map(|it| self.intern_atom(it.export_name)),
-                specifier: (required.asked_by).map(|it| self.intern_atom(it.specifier)),
-                drops_export_if_absent: required.drops_export_if_absent,
-                is_requested_by_star_export: required.is_requested_by_star_export,
+                export_name: (required.asked_by)
+                    .map(|it| self.intern_atom(it.statement().export_name)),
+                specifier: (required.asked_by).map(|it| self.intern_atom(it.statement().specifier)),
+                drops_export_if_absent: matches!(
+                    required.asked_by,
+                    Some(AskingExport::Named {
+                        drops_if_absent: true,
+                        ..
+                    })
+                ),
+                is_requested_by_star_export: matches!(
+                    required.asked_by,
+                    Some(AskingExport::Star(_))
+                ),
             })
             .collect();
         let default_of = |export: modules::SyntheticExportId| {
@@ -1620,7 +1629,7 @@ impl RecordBuilder<'_, '_, '_> {
             (export.name == known::default).then_some(export.module)
         };
         let written = graph.exports(file).iter();
-        let handed_on = written.filter(|export| !export.is_from_star_export);
+        let handed_on = written.filter(|export| export.origin == ExportOrigin::Own);
         let handed_on = handed_on.filter_map(|export| match export.binding {
             ExportBinding::Synthetic(id) => Some((default_of(id)?, Some(export.name))),
             ExportBinding::Indirect { module, name } if name == known::default => {
@@ -1700,7 +1709,7 @@ impl RecordBuilder<'_, '_, '_> {
         };
         let unbound = generated::ModuleExport {
             name: self.intern_atom(export.name),
-            is_from_star_export: export.is_from_star_export,
+            is_from_star_export: export.origin != ExportOrigin::Own,
             ..generated::ModuleExport::default()
         };
         let graph = input.projects.get(project).graph;

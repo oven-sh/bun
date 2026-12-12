@@ -1,14 +1,12 @@
 use bun_sema::atom::known;
-use bun_sema::hir::{ClassId, MemberId, PropKey};
+use bun_sema::hir::{ClassId, ClassSide, MemberId, PropKey};
 use smallvec::SmallVec;
 
 use super::{DecoratedKind, Decoration, DecorationGroup, StandardDecorationResult};
 use crate::builtins::id::BuiltinId;
 use crate::ir::{BlockId, ClassSlot, PropertyKeyId, TypeTable, ValueId};
 use crate::lower::FunctionLowering;
-use crate::lower::class::{
-    self, AccessorFunction, ClassEvaluation, ClassPlan, MemberSide, find_member_value,
-};
+use crate::lower::class::{self, AccessorFunction, ClassEvaluation, ClassPlan, find_member_value};
 use crate::lower::layouts;
 use crate::lower::member::PropertyName;
 
@@ -179,7 +177,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let kind = self.file.intern_bytes(kind);
         let kind = self.builder.string(kind);
-        let is_static = self.builder.boolean(decoration.side == MemberSide::Static);
+        let is_static = self.builder.boolean(decoration.side == ClassSide::Static);
         let is_private = self.builder.boolean(decoration.is_private);
         let arguments = [kind, name, is_static, is_private];
         let element = self.emit_builtin_call(BuiltinId::CompilerHelpersCreateElement, &arguments);
@@ -261,8 +259,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         (self.emit_name_value(name), None)
     }
 
-    pub(super) fn emit_holder(&mut self, class_object: ValueId, side: MemberSide) -> ValueId {
-        if side == MemberSide::Static {
+    pub(super) fn emit_holder(&mut self, class_object: ValueId, side: ClassSide) -> ValueId {
+        if side == ClassSide::Static {
             return class_object;
         }
         let prototype = self.file.name_key(known::prototype);
@@ -288,7 +286,7 @@ fn find_method_initializers(
     context: &DecorationContext<'_>,
     decoration: Decoration,
 ) -> ValueId {
-    if decoration.side == MemberSide::Static {
+    if decoration.side == ClassSide::Static {
         return context
             .static_method_initializers
             .expect("a decorated static method has a list of initializers");

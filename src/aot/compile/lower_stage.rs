@@ -43,9 +43,9 @@ use bun_sema::messages;
 use bun_sema::program::{FileId, FileRole, Files};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::{
-    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
-    RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
-    run_on_threads_while,
+    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, IncompleteBecause,
+    PartsOfVisit, RoleDecision, TextLocator, decide_roles, keep_verified_roles,
+    run_on_one_thread_while, run_on_threads_while,
 };
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
@@ -1427,12 +1427,12 @@ fn incomplete_record_of(files: &Files<'_>, file: FileId) -> Incomplete {
     let hir = files.hir(file);
     Incomplete {
         path: files.module(file).file_name().to_vec(),
-        is_nested_too_deeply: hir.ran_out_of_stack,
-        deepest_nesting: match hir.ran_out_of_stack {
-            true => 0,
-            false => hir.deepest_nesting(),
+        because: match hir.ran_out_of_stack {
+            true => IncompleteBecause::NestedTooDeeply { at: None },
+            false => IncompleteBecause::OutOfStack {
+                deepest_nesting: hir.deepest_nesting(),
+            },
         },
-        nested_too_deeply_at: None,
     }
 }
 

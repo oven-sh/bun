@@ -182,8 +182,7 @@ impl Writer<'_, '_> {
             anchor: self.pos,
             start: self.pos,
             text_start: self.pos,
-            is_strict: self.file.is_strict,
-            is_strict_by_syntax: self.file.is_strict_by_syntax,
+            strictness: self.file.strictness,
         });
         let written = FunctionWrittenByLoader {
             function,

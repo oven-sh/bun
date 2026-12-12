@@ -593,7 +593,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             drop_parsed_file(state, index);
         }
         let sure = found.named_by.iter();
-        let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out));
+        let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out()));
         let sure: FxHashSet<&[u8]> = sure.map(|(path, _)| &path[..]).collect();
         let named: FxHashSet<&[u8]> = found.named_by.iter().map(|it| &it.0[..]).collect();
         let is_guess = |path: &[u8]| named.contains(path) && !sure.contains(path);

@@ -14,6 +14,7 @@ use super::FileContents;
 use super::load_names::{find_modules_spelled_as_keys_in_data, find_modules_spelled_in_data};
 use crate::builtins::table::{self, ExportLookup};
 use crate::builtins::{BuiltinId, BuiltinNames, ResolvedBuiltins};
+use crate::load::module_paths::PathStyle;
 use crate::load::runtime_modules::RuntimeModules;
 
 pub(crate) struct ScanInput<'a> {
@@ -24,7 +25,7 @@ pub(crate) struct ScanInput<'a> {
     pub is_file: &'a dyn Fn(&[u8]) -> bool,
     pub is_data: &'a dyn Fn(&[u8]) -> bool,
     pub find_path_at_run_time: &'a dyn Fn(Option<usize>) -> Result<Vec<u8>, Range<usize>>,
-    pub sees_backslashes: Option<bool>,
+    pub path_style: Option<PathStyle>,
     pub write_url: &'a dyn Fn(&[u8], Option<&[u8]>) -> Option<Vec<u8>>,
 }
 

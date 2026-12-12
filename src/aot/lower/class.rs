@@ -24,13 +24,6 @@ use super::decorators::Decoration;
 use super::member::PropertyName;
 use crate::ir::{LayoutId, PropertyKeyId, StringId, ValueId};
 
-/// The side of a class that a member belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MemberSide {
-    Instance,
-    Static,
-}
-
 pub(in crate::lower) use self::accessors::{AccessorFunction, declare_accessor_function};
 pub(in crate::lower) use self::constructor::declare_constructor_of_class;
 pub(crate) use self::fields::static_field_position;

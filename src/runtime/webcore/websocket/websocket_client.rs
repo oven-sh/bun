@@ -75,7 +75,6 @@ pub(super) struct ConnectedOptions {
     pub ws_mode: bool,
     /// Only with `ws_mode`: don't validate UTF-8 in text messages and close reasons.
     pub skip_utf8_validation: bool,
-    /// Act as the server side: expect masked frames and send unmasked ones.
     pub role: Role,
 }
 
@@ -1569,7 +1568,7 @@ impl<const SSL: bool> Client<SSL> {
         ws
     }
 
-    /// Create a client (or the server side, with `options.is_server`) that reads and writes
+    /// Create a client (or the server side, by `options.role`) that reads and writes
     /// through a JS stream. The stream keeps the process alive, so this takes no keep-alive ref.
     pub(super) fn init_over_stream(
         owner: &WebSocket,

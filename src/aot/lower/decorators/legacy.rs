@@ -1,15 +1,17 @@
 use bun_sema::bind::decorator_metadata::{
     is_field_moved_by_legacy_decorators, is_legacy_decorated_member,
 };
-use bun_sema::hir::{self, ClassId, Flags, FnId, MemberId, MemberKind, ModifierId, Span};
+use bun_sema::hir::{
+    self, ClassId, ClassSide, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
+};
 use smallvec::SmallVec;
 
 use crate::builtins::id::BuiltinId;
 use crate::ir::{TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::class::{
-    ClassElement, ClassEvaluation, ClassPlan, FieldValue, MemberSide, decorators_of,
-    find_member_value, has_decorators,
+    ClassElement, ClassEvaluation, ClassPlan, FieldValue, decorators_of, find_member_value,
+    has_decorators,
 };
 
 type DecoratorList = SmallVec<[ValueId; 8]>;
@@ -150,9 +152,9 @@ fn decorate_member(
 
     let decorators = lowering.builder.new_array(TypeTable::ANYTHING, &[], &list);
     let side = if node.flags.contains(Flags::STATIC) {
-        MemberSide::Static
+        ClassSide::Static
     } else {
-        MemberSide::Instance
+        ClassSide::Instance
     };
     let target = lowering.emit_holder(evaluation.class_object, side);
     let key = emit_key_as_written(lowering, evaluation, member);

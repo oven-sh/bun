@@ -379,9 +379,9 @@ pub fn has_simple_parameter_list(hir: &File<'_>, function: FnId) -> bool {
 
 pub fn has_mapped_arguments(hir: &File<'_>, unit: CodeUnit) -> bool {
     match unit {
-        CodeUnit::File => !hir.is_strict,
+        CodeUnit::File => !hir.is_strict(),
         CodeUnit::Function(function) => {
-            !hir[function].is_strict && has_simple_parameter_list(hir, function)
+            !hir[function].is_strict() && has_simple_parameter_list(hir, function)
         }
         CodeUnit::FieldInitializer(_) => false,
     }

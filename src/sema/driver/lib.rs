@@ -1960,23 +1960,29 @@ pub struct TaskOutput {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Incomplete {
     pub path: Vec<u8>,
-    /// `hir::File::ran_out_of_stack`: the stack was too small for the tree. Otherwise it was too small for a checker
-    /// query, which was abandoned.
-    pub is_nested_too_deeply: bool,
-    /// `hir::File::deepest_nesting`, where the tree is whole.
-    pub deepest_nesting: u32,
-    pub nested_too_deeply_at: Option<(u32, u32)>,
+    pub because: IncompleteBecause,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncompleteBecause {
+    /// The stack was too small for a checker query, which was abandoned.
+    OutOfStack {
+        /// `hir::File::deepest_nesting`
+        deepest_nesting: u32,
+    },
+    /// `hir::File::ran_out_of_stack`: the stack was too small for the tree.
+    NestedTooDeeply { at: Option<(u32, u32)> },
 }
 
 impl Incomplete {
     /// Returns the message about the file, which is displayed as `path`.
     pub fn message(&self, path: &[u8]) -> Vec<u8> {
-        let (before, after): (&[u8], &[u8]) = match self.is_nested_too_deeply {
-            true => (
+        let (before, after): (&[u8], &[u8]) = match self.because {
+            IncompleteBecause::NestedTooDeeply { .. } => (
                 b"the code in ",
                 b" is nested too deeply: errors in this file may be missing.",
             ),
-            false => (
+            IncompleteBecause::OutOfStack { .. } => (
                 b"ran out of stack in ",
                 b". This is a bug in Bun: errors in this file may be missing.",
             ),
@@ -6113,19 +6119,21 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let hir = program.files.hir(file);
             incomplete.lock().push(Incomplete {
                 path: program.files.modules[file.idx()].file_name().to_vec(),
-                is_nested_too_deeply: hir.ran_out_of_stack,
-                deepest_nesting: match hir.ran_out_of_stack {
-                    true => 0,
-                    false => hir.deepest_nesting(),
+                because: match hir.ran_out_of_stack {
+                    true => IncompleteBecause::NestedTooDeeply {
+                        at: (hir.text.get(..hir.error_pos as usize))
+                            .filter(|before| !before.is_empty())
+                            .map(|before| {
+                                let lines = strings::count_char(before, b'\n');
+                                let line_start = strings::last_index_of_char(before, b'\n')
+                                    .map_or(0, |at| at + 1);
+                                (lines as u32 + 1, (before.len() - line_start) as u32 + 1)
+                            }),
+                    },
+                    false => IncompleteBecause::OutOfStack {
+                        deepest_nesting: hir.deepest_nesting(),
+                    },
                 },
-                nested_too_deeply_at: (hir.text.get(..hir.error_pos as usize))
-                    .filter(|before| hir.ran_out_of_stack && !before.is_empty())
-                    .map(|before| {
-                        let lines = strings::count_char(before, b'\n');
-                        let line_start =
-                            strings::last_index_of_char(before, b'\n').map_or(0, |at| at + 1);
-                        (lines as u32 + 1, (before.len() - line_start) as u32 + 1)
-                    }),
             });
         }
         unfinished.lock().extend(outcome.checked);
@@ -7452,7 +7460,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             if !syntactic.is_empty() {
                 report.diagnostics.truncate(always_reported);
                 per_file_lists = syntactic;
-                incomplete.lock().retain(|it| it.is_nested_too_deeply);
+                (incomplete.lock())
+                    .retain(|it| matches!(it.because, IncompleteBecause::NestedTooDeeply { .. }));
                 report.files_not_checked = std::mem::take(&mut report.files_checked);
                 break 'stages;
             }

@@ -5,9 +5,8 @@ use bun_sema::hir::{
     BinOp, ExprFlags, ExprId, ExprKind, IdList, PropId, Span, UnOp, find_transpiled_mark,
 };
 
-use super::UpdateValue;
 use super::logical::LogicalOperator;
-use super::{ResultUsage, UpdateStep};
+use super::{ResultUsage, UpdateStep, UpdateValue};
 use crate::ir::ValueId;
 use crate::lower::member::{KeyConversion, Reference};
 use crate::lower::scope::{BindingForm, IdentifierTarget};

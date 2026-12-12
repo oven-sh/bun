@@ -378,7 +378,7 @@ impl Finder<'_, '_> {
             return false;
         }
         // In a sloppy file `require` then lives in the arguments object, and a direct eval, which counts as a use, may declare any name. A body reaches neither.
-        if (record.kind == FnKind::Arrow || !hir.is_strict) && bound.file_uses_arguments() {
+        if (record.kind == FnKind::Arrow || !hir.is_strict()) && bound.file_uses_arguments() {
             return false;
         }
         match kind {

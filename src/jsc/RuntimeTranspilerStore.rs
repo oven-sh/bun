@@ -748,7 +748,9 @@ impl TranspilerJob {
                 },
             ) {
                 // The `module.import` tracing channel publishes it as it is written.
-                if replacement.node_builtin && import_record.kind == bun_ast::ImportKind::Dynamic {
+                if replacement.is_node_builtin()
+                    && import_record.kind == bun_ast::ImportKind::Dynamic
+                {
                     continue;
                 }
                 import_record.path.text = replacement.path.as_bytes();

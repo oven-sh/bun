@@ -379,7 +379,7 @@ fields! {
     Pat { kind; pos, end }
     Func {
         type_params, params, this_param, ret, body;
-        kind, flags, name, name_pos, anchor, start, text_start, is_strict, is_strict_by_syntax
+        kind, flags, name, name_pos, anchor, start, text_start, strictness
     }
     Class {
         type_params, extends, extends_args, other_extends, implements, other_implements, members, modifiers;
@@ -775,8 +775,7 @@ impl Stretch {
             jsx_pragmas: _,
             bases: _,
             lazy: _,
-            is_strict: _,
-            is_strict_by_syntax: _,
+            strictness: _,
             has_module_syntax,
             has_errors,
             ran_out_of_stack,

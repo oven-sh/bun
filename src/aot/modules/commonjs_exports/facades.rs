@@ -1,7 +1,9 @@
 use super::{CommonJsExports, CommonJsImport, CommonJsInput, Target};
 use crate::ir::for_each_mut;
 use crate::ir::generated::ModuleRequestKind;
-use crate::modules::bindings::{ExportBinding, ImportBinding, ModuleExport, SyntheticExportId};
+use crate::modules::bindings::{
+    ExportBinding, ExportOrigin, ImportBinding, ModuleExport, SyntheticExportId,
+};
 use crate::modules::exports::ExportTables;
 use crate::modules::failures::{FailureOrder, ModuleFailureId, NumberedFailures};
 use crate::modules::graph::{FindExportUse, retain_used_exports};
@@ -465,8 +467,7 @@ impl Facades {
         Some(ModuleExport {
             name,
             binding,
-            is_from_star_export: false,
-            can_be_ambiguous: false,
+            origin: ExportOrigin::Own,
             is_read_from_object: true,
         })
     }

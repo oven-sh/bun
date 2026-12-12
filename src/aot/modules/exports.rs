@@ -8,7 +8,7 @@ pub(super) use entries::collect_export_entries;
 
 use self::asked::{AskedNames, Stars};
 use self::commonjs::{CommonJsNames, resolve_commonjs_names};
-use super::bindings::{ExportBinding, ModuleExport, RequiredName};
+use super::bindings::{ExportBinding, ExportOrigin, ModuleExport, RequiredName};
 use super::commonjs_exports::{CommonJsImport, CommonJsTexts};
 use super::compare_code_units;
 use super::failures::{FailureOrder, ModuleFailureKind, PendingFailure};
@@ -1891,12 +1891,15 @@ pub(super) fn finish_exports(
             }
             _ => return None,
         };
-        let is_from_star_export = position >= own_count;
         Some(ModuleExport {
             name: exported_name,
             binding,
-            is_from_star_export,
-            can_be_ambiguous: is_from_star_export && resolved.can_be_ambiguous(),
+            origin: match position < own_count {
+                true => ExportOrigin::Own,
+                false => ExportOrigin::Star {
+                    can_be_ambiguous: resolved.can_be_ambiguous(),
+                },
+            },
             is_read_from_object: true,
         })
     };

@@ -9,7 +9,7 @@ use bun_url::whatwg::Parsed;
 use bun_websocket::deflate::Params;
 use bun_websocket::frame::Opcode;
 
-use super::client::{Client, ConnectedOptions, Deflate, Frame};
+use super::client::{Client, ConnectedOptions, Deflate, Frame, Role};
 use super::options::Options;
 use super::payload::{Accept, Payload};
 use super::request::without_credentials;
@@ -17,7 +17,6 @@ use super::{Connection, Flags, Handlers, Object, Route, State, WebSocket, WebSoc
 use crate::generated_bindgen::web_socket::{
     DeflateParams, WsAddressFamily, WsClientOptions, WsRemoteAddress, WsStreamOptions,
 };
-use crate::webcore::websocket::client::Role;
 
 impl From<&DeflateParams> for Params {
     fn from(deflate: &DeflateParams) -> Self {

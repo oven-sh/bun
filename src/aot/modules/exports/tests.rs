@@ -6,7 +6,7 @@ use crate::modules::module_set::collect_modules;
 use crate::modules::order::compute_order;
 use crate::modules::requests::scan_files;
 use crate::modules::testing::{describe_module, file_named, with_graph};
-use crate::modules::{BindInput, ExportLookup, ExportStatement, ModuleFailure};
+use crate::modules::{AskingExport, BindInput, ExportLookup, ExportStatement, ModuleFailure};
 use bstr::BString;
 use bun_core::strings;
 use bun_sema::bind::SymbolId;
@@ -824,7 +824,8 @@ fn json_keys_are_static_exports() {
         assert!(!graph.has_dynamic_names(data));
         assert!(!graph.has_dynamic_names(barrel));
         for export in graph.exports(barrel) {
-            assert!(export.is_from_star_export && !export.can_be_ambiguous);
+            let can_be_ambiguous = false;
+            assert_eq!(export.origin, ExportOrigin::Star { can_be_ambiguous });
             let own_entry = graph.find_export(ModuleRef::File(data), export.name, atoms);
             assert_eq!(own_entry, ExportLookup::Found(export.binding));
             assert!(matches!(
@@ -914,14 +915,16 @@ fn named_re_export_of_uncompiled_code_is_indirect() {
         let expected = ModuleExport {
             name: y,
             binding: ExportBinding::Indirect { module, name: x },
-            is_from_star_export: false,
-            can_be_ambiguous: false,
+            origin: ExportOrigin::Own,
             is_read_from_object: true,
         };
         assert_eq!(graph.exports(barrel), [expected]);
-        let asked_by = Some(ExportStatement {
-            export_name: y,
-            specifier: input.files.atoms.intern(UNCOMPILED_MODULE.as_bytes()),
+        let asked_by = Some(AskingExport::Named {
+            statement: ExportStatement {
+                export_name: y,
+                specifier: input.files.atoms.intern(UNCOMPILED_MODULE.as_bytes()),
+            },
+            drops_if_absent: false,
         });
         let required = RequiredName {
             asked_by,

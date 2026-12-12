@@ -17,10 +17,8 @@ use crate::lower::{CheckerTypeId, FileLowering, expression};
 pub(super) enum Construct {
     Flow,
     Assertion,
-    CallResult {
-        declaration: Option<FunctionRef>,
-        is_instantiated: bool,
-    },
+    CallResult(Option<FunctionRef>),
+    InstantiatedCallResult,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -271,14 +269,8 @@ impl FileLowering<'_, '_, '_, '_> {
         match construct {
             Construct::Flow => IllTypedCause::None,
             Construct::Assertion => IllTypedCause::Assertion,
-            Construct::CallResult {
-                is_instantiated: true,
-                ..
-            } => IllTypedCause::FromLooseType,
-            Construct::CallResult {
-                declaration,
-                is_instantiated: false,
-            } => self.classify_call_result(declaration),
+            Construct::InstantiatedCallResult => IllTypedCause::FromLooseType,
+            Construct::CallResult(declaration) => self.classify_call_result(declaration),
         }
     }
 }

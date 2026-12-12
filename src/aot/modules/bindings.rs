@@ -104,11 +104,16 @@ pub enum ExportBinding {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ExportOrigin {
+    Own,
+    Star { can_be_ambiguous: bool },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ModuleExport {
     pub name: Atom,
     pub binding: ExportBinding,
-    pub is_from_star_export: bool,
-    pub can_be_ambiguous: bool,
+    pub origin: ExportOrigin,
     pub is_read_from_object: bool,
 }
 
@@ -141,13 +146,28 @@ pub struct ExportStatement {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum AskingExport {
+    Named {
+        statement: ExportStatement,
+        drops_if_absent: bool,
+    },
+    Star(ExportStatement),
+}
+
+impl AskingExport {
+    pub fn statement(self) -> ExportStatement {
+        match self {
+            AskingExport::Named { statement, .. } | AskingExport::Star(statement) => statement,
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct RequiredName {
     pub module: ModuleRef,
     pub name: Atom,
-    pub asked_by: Option<ExportStatement>,
+    pub asked_by: Option<AskingExport>,
     pub is_found_unless_mocked: bool,
-    pub drops_export_if_absent: bool,
-    pub is_requested_by_star_export: bool,
 }
 
 impl RequiredName {
@@ -157,8 +177,6 @@ impl RequiredName {
             name,
             asked_by: None,
             is_found_unless_mocked: false,
-            drops_export_if_absent: false,
-            is_requested_by_star_export: false,
         }
     }
 }

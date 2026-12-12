@@ -387,7 +387,7 @@ pub use socket_owner::{
     AnySocketCell, SocketCell, SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
     register_vtable,
 };
-pub use us_socket::{CloseCode, QueuedInput, UsIoVec, us_socket_t};
+pub use us_socket::{CloseCode, QueuedInput, SniAnswer, UsIoVec, us_socket_t};
 pub use web_socket::{AnyWebSocket, WebSocketBehavior, WebSocketUpgradeContext};
 
 /// Legacy aliases for `App<SSL>` / `Response<SSL>`.

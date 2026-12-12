@@ -405,7 +405,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let Some(function) = self.find_block_function(statement) else {
                 continue;
             };
-            if !hir[function].is_strict {
+            if !hir[function].is_strict() {
                 self.gaps += 1;
             }
             match count {

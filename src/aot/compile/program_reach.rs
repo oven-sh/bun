@@ -43,10 +43,10 @@ use crate::load::sources::{ParsedSource, SourceKind, may_evaluate_text, parsed_s
 use crate::lower::LeftOutDeclarations;
 use crate::module_keys::is_code;
 use crate::modules::{
-    Candidates, ExportBinding, ExportLookup, ExportUse, ImportBinding, KnownMemberValues,
-    KnownObjects, Member, ModuleExport, ModuleGraph, ModuleKind, ModuleRef, ModuleRequest,
-    RequiredName, Shape, Site, SiteAnswer, SyntheticExportId, Validity, View, directory_of,
-    is_enum,
+    Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse, ImportBinding,
+    KnownMemberValues, KnownObjects, Member, ModuleExport, ModuleGraph, ModuleKind, ModuleRef,
+    ModuleRequest, RequiredName, Shape, Site, SiteAnswer, SyntheticExportId, Validity, View,
+    directory_of, is_enum,
 };
 use crate::options::RemovableOptions;
 use crate::statistics::{Stage, StepClock};
@@ -181,6 +181,7 @@ fn is_loader_function(builtin: BuiltinId) -> bool {
 #[derive(Copy, Clone)]
 enum Part {
     Bodies,
+    ClassBodies { may_test_instances_itself: bool },
     Declarator(VarDeclId),
     Class(ClassId),
     Statement(StmtId),
@@ -214,8 +215,6 @@ struct Unit {
     part: Part,
     region_around: u32,
     class_checks: Option<(ClassId, ClassChecks)>,
-    is_class: bool,
-    may_test_instances_itself: bool,
 }
 
 #[derive(Default)]
@@ -270,7 +269,13 @@ impl FileUnits {
         {
             None => Some(0),
             Some(Part::InnerModule(index)) => Some(index as usize),
-            Some(Part::Bodies | Part::Declarator(_) | Part::Class(_) | Part::Statement(_)) => None,
+            Some(
+                Part::Bodies
+                | Part::ClassBodies { .. }
+                | Part::Declarator(_)
+                | Part::Class(_)
+                | Part::Statement(_),
+            ) => None,
         }
     }
 }
@@ -454,8 +459,6 @@ impl<'a, 's> FileScan<'a, 's> {
             part,
             region_around: self.region,
             class_checks: None,
-            is_class: false,
-            may_test_instances_itself: false,
         });
         unit
     }
@@ -770,10 +773,10 @@ impl<'a, 's> FileScan<'a, 's> {
             self.units.unit_of_inner_name.insert(inner_name, unit);
         }
         self.units.unit_of_class.insert(class, unit);
-        self.add_unit(Part::Bodies, functions);
-        self.units.units[unit as usize].is_class = true;
-        self.units.units[unit as usize].may_test_instances_itself =
-            may_test_instances_itself(hir, class);
+        let part = Part::ClassBodies {
+            may_test_instances_itself: may_test_instances_itself(hir, class),
+        };
+        self.add_unit(part, functions);
         self.pieces.extend(pieces);
     }
 
@@ -959,7 +962,7 @@ impl<'a, 's> FileScan<'a, 's> {
                 Part::Declarator(_) | Part::Class(_) | Part::Statement(_) => {
                     self.units.class_expressions_in_parts.push((unit, class));
                 }
-                Part::Bodies | Part::InnerModule(_) => {}
+                Part::Bodies | Part::ClassBodies { .. } | Part::InnerModule(_) => {}
             }
         }
     }
@@ -1332,11 +1335,15 @@ impl<'a, 's> FileScan<'a, 's> {
                     Some(_) => self.find_unit_of_reference(symbol)?,
                     None => self.units.find_unit(self.hir, self.bound, symbol)?,
                 };
-                let unit_named = &self.units.units[unit as usize];
-                let is_only_compared = unit_named.is_class
-                    && reference.is_some_and(|reference| {
-                        self.is_only_compared(reference, || unit_named.may_test_instances_itself)
-                    });
+                let is_only_compared = match (self.units.units[unit as usize].part, reference) {
+                    (
+                        Part::ClassBodies {
+                            may_test_instances_itself,
+                        },
+                        Some(reference),
+                    ) => self.is_only_compared(reference, || may_test_instances_itself),
+                    _ => false,
+                };
                 (!is_only_compared).then_some(Interest::Unit(unit))
             }
             binding => {
@@ -2723,7 +2730,7 @@ impl<'a, 's> Walk<'a, 's> {
             .graph
             .exports(file)
             .iter()
-            .filter(|it| !it.is_from_star_export);
+            .filter(|it| it.origin == ExportOrigin::Own);
         own_exports.clone().any(|export| match export.binding {
             ExportBinding::Variable(defined) => comes_from_target(defined),
             ExportBinding::Namespace { module, .. } | ExportBinding::Indirect { module, .. } => {
@@ -3514,7 +3521,7 @@ impl Reacher<'_, '_, '_> {
             ImportBinding::Local => walk.files[file.idx()].as_ref().and_then(|units| {
                 let unit = units.find_unit(files.hir(file), files.bound(file), id)?;
                 let unit = &units.units[unit as usize];
-                unit.is_class.then_some(unit.region_around)
+                matches!(unit.part, Part::ClassBodies { .. }).then_some(unit.region_around)
             }),
             _ => None,
         };
@@ -4284,7 +4291,7 @@ fn find_who_hands_on_what(
             if matches!(item, ExportedItem::Variable(defined) if defined.file == file) {
                 continue;
             }
-            let is_by_star = export.is_from_star_export;
+            let is_by_star = export.origin != ExportOrigin::Own;
             let behind = match export.binding {
                 ExportBinding::Synthetic(shown) => {
                     let shown = input.graph.synthetic_export(shown);
@@ -4385,7 +4392,7 @@ fn find_barrels(input: &ProgramReachInput<'_, '_>, files: &[Option<FileUnits>]) 
         let mut own_exports = graph
             .exports(file)
             .iter()
-            .filter(|it| !it.is_from_star_export);
+            .filter(|it| it.origin == ExportOrigin::Own);
         !graph.requests(file).is_empty()
             && !graph.exports(file).is_empty()
             && own_exports.all(|export| match export.binding {
@@ -4714,7 +4721,7 @@ pub(crate) fn find_left_out_code_seeding_last(
                 }
             }
             match unit.part {
-                Part::Bodies | Part::InnerModule(_) => {}
+                Part::Bodies | Part::ClassBodies { .. } | Part::InnerModule(_) => {}
                 Part::Declarator(declarator) => declarations.leave_out_declarator(file, declarator),
                 Part::Class(class) => declarations.leave_out_class(file, class),
                 Part::Statement(statement) => {

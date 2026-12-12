@@ -3,7 +3,7 @@
 use bun_core::handle_oom;
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
 
-use crate::webcore::websocket::client::Role;
+use super::client::Role;
 pub(crate) use bun_websocket::deflate::Params;
 use bun_websocket::deflate::{
     InflateError, MIN_RAW_DEFLATE_WINDOW_BITS, deflate_message, inflate_message,

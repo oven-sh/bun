@@ -5795,7 +5795,7 @@ pub mod bv2_impl {
                         // into a non-node module resolver that doesn't support
                         // node's prefix. https://github.com/oven-sh/bun/issues/18545
                         import_record.path.text =
-                            if replacement.node_builtin && !replacement.node_only_prefix {
+                            if replacement.provider == bun_resolve_builtins::Provider::Node {
                                 &replacement.path.as_bytes()[5..]
                             } else {
                                 replacement.path.as_bytes()

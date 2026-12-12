@@ -4,6 +4,7 @@ use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
     CallId, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData, ReplacedEvaluation,
+    Strictness,
 };
 use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
@@ -36,9 +37,8 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let own_scope = bound.fns[function.idx()].scope;
         // `Function` doesn't take over that the code around the call is strict.
-        let is_strict = hir[function].is_strict;
-        is_strict == hir[function].is_strict_by_syntax
-            && is_strict == bound.is_strict_scope(own_scope)
+        hir[function].strictness != Strictness::ByModuleFormat
+            && hir[function].is_strict() == bound.is_strict_scope(own_scope)
             && !self.declares_builtin(evaluation, own_scope)
             && self.names_only_globals(evaluation, root, own_scope)
     }

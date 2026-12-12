@@ -13,7 +13,9 @@ use bun_sema::check::aot::{FunctionRef, Queries, QueryStatistics};
 use bun_sema::check::shared_indexes::SharedIndexes;
 use bun_sema::erasure::ReplacedText;
 use bun_sema::fold::Constant;
-use bun_sema::hir::{self, ClassId, ExprId, Flags, FnId, FnKind, MemberKind, PatId, PropKey};
+use bun_sema::hir::{
+    self, ClassId, ClassSide, ExprId, Flags, FnId, FnKind, MemberKind, PatId, PropKey,
+};
 use bun_sema::program::{FileId, FileRole, ReadingTask};
 use bun_sema_driver::PartsOfVisit;
 use bun_threading::Guarded;
@@ -33,7 +35,6 @@ use crate::diagnostics::DiagnosticBuffer;
 use crate::ir::generated::{Function, FunctionFlags, FunctionKind};
 use crate::ir::{FunctionId, FunctionKey, LayoutId, for_each_mut};
 use crate::link::TableIds;
-use crate::lower::class::MemberSide;
 use crate::modules::ModuleKind;
 use crate::statistics::logs_stages;
 
@@ -585,11 +586,11 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
                 return;
             }
             FunctionKey::InstanceInitializer(class) => {
-                class::declare_initializer(self, class.class, MemberSide::Instance);
+                class::declare_initializer(self, class.class, ClassSide::Instance);
                 return;
             }
             FunctionKey::StaticInitializer(class) => {
-                class::declare_initializer(self, class.class, MemberSide::Static);
+                class::declare_initializer(self, class.class, ClassSide::Static);
                 return;
             }
             _ => unreachable!("no other function is lowered in another part"),

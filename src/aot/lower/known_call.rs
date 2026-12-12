@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::call::{Arguments, Callee};
 use super::captures::Capture;
-use super::expression::Tail;
+use super::expression::{Tail, UpdateStep, UpdateValue};
 use super::function::EntryArguments;
 use super::member::PropertyName;
 use super::scope::{BindingForm, BindingRef, Storage};
@@ -31,8 +31,6 @@ use crate::known_helpers::{
     resolve_reference,
 };
 use crate::load::sources::parsed_source;
-use crate::lower::expression::UpdateStep;
-use crate::lower::expression::UpdateValue;
 use crate::modules::parent_of_pattern;
 
 #[derive(Copy, Clone)]

@@ -1,6 +1,5 @@
 use super::{
-    BindInput, ExportBinding, ImportPhase, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest,
-    RequestForm, bind_modules,
+    BindInput, ExportBinding, ExportOrigin, ImportPhase, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest, RequestForm, bind_modules,
 };
 use crate::compile::testing::{
     default_settings, with_bind_input, with_bind_input_of_test_files, with_runtime_bind_input,
@@ -153,11 +152,11 @@ fn describe_export(
     let name = atom_text(input, export.name);
     let binding = describe_binding(graph, input, export.binding);
     let mut line = format!("export {name} = {binding}");
-    if export.is_from_star_export {
+    if let ExportOrigin::Star { can_be_ambiguous } = export.origin {
         line.push_str(" star");
-    }
-    if export.can_be_ambiguous {
-        line.push_str(" can-be-ambiguous");
+        if can_be_ambiguous {
+            line.push_str(" can-be-ambiguous");
+        }
     }
     line
 }

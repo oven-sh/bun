@@ -35,7 +35,7 @@ fn assert_same(shared: &Parsed, alone: &Parsed) {
     );
     values!(
         kind check_directive has_module_syntax has_errors ran_out_of_stack may_bind_a_parameter_twice rare_syntax
-        has_parse_diagnostics syntax_errors error_pos source_len body is_strict is_strict_by_syntax
+        has_parse_diagnostics syntax_errors error_pos source_len body strictness
     );
     let rest = |parsed: &Parsed| {
         let type_arguments = parsed.file.exprs.iter().filter_map(|it| match it.kind {

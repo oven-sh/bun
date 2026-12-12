@@ -186,7 +186,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         *self.are_guesses_out.lock() = true;
         (self.host).note_guesses_left_out(file_whose_loader_decides_its_kind);
         for loads in self.loads_that_name_entry_points.lock().values_mut() {
-            loads.retain(|load| !load.is_some_and(|load| load.may_be_left_out));
+            loads.retain(|load| !load.is_some_and(|load| load.may_be_left_out()));
         }
         for path in self.take_guesses_held_back() {
             self.leave_out_guess_that_never_entered(&path);
@@ -253,7 +253,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     }
 
     pub(super) fn note_load_that_names(&self, path: &[u8], load: Option<NamingLoad>) -> bool {
-        if load.is_some_and(|load| load.may_be_left_out) && *self.are_guesses_out.lock() {
+        if load.is_some_and(|load| load.may_be_left_out()) && *self.are_guesses_out.lock() {
             return false;
         }
         let request = (self.resolver).loader_request(path, CodeImportKind::EntryPoint, None, None);
@@ -270,8 +270,9 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     }
 
     pub(super) fn is_mere_guess(&self, key: LoadKey<'_>) -> bool {
-        self.loads_that_alone_name(key)
-            .is_some_and(|loads| !loads.is_empty() && loads.iter().all(|load| load.may_be_left_out))
+        self.loads_that_alone_name(key).is_some_and(|loads| {
+            !loads.is_empty() && loads.iter().all(|load| load.may_be_left_out())
+        })
     }
 
     pub(super) fn loads_that_alone_name(&self, key: LoadKey<'_>) -> Option<Vec<NamingLoad>> {

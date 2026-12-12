@@ -395,7 +395,7 @@ fn create_wrapped_header(file: &mut FileLowering<'_, '_, '_, '_>) -> Function {
     header.flags |= file.scopes.entry_flags(FunctionKey::ModuleBody(file.file));
     header.flags |= FunctionFlags::HAS_THIS;
     header.syntax |= FunctionSyntax::IS_WRAPPED_MODULE_BODY;
-    if !file.hir.is_strict {
+    if !file.hir.is_strict() {
         header.flags |= FunctionFlags::IS_SLOPPY;
     }
     header.length = WRAPPER_PARAMETERS.len() as u32;

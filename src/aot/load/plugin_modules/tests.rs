@@ -84,7 +84,7 @@ fn plugin_source(text: &'static [u8]) -> Loaded {
     Loaded::Source {
         contents: Cow::Borrowed(text),
         loader: Loader::Json,
-        is_from_plugin: true,
+        origin: SourceOrigin::Plugin,
     }
 }
 
@@ -363,7 +363,7 @@ fn plugin_module_is_loaded_once() {
 
     let loaded = plugins.loaded(path).unwrap();
     assert_eq!(loaded.loader, Loader::Json);
-    assert!(loaded.is_from_plugin);
+    assert!(matches!(loaded.text, StoredText::OfPlugin(_)));
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn plain_file_is_read_again() {
 
     let loaded = plugins.loaded(path).unwrap();
     assert_eq!(loaded.loader, Loader::Ts);
-    assert!(!loaded.is_from_plugin);
+    assert!(!matches!(loaded.text, StoredText::OfPlugin(_)));
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn plain_file_gone_on_later_read_is_missing() {
             Ok(Loaded::Source {
                 contents: Cow::Borrowed(b"let a"),
                 loader: request.default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
             })
         },
         ..TestProvider::default()
@@ -576,7 +576,7 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
     let code = Loaded::Source {
         contents: Cow::Borrowed(b"export default 1;"),
         loader: Loader::Js,
-        is_from_plugin: true,
+        origin: SourceOrigin::Plugin,
     };
     *provider.deferred_answers.lock() = vec![answer_for_file(asset, Ok(code))];
     let read = plugins.read(asset, Loader::File);
@@ -594,7 +594,7 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
     );
     let loaded = plugins.loaded(asset).unwrap();
     assert_eq!(loaded.loader, Loader::Js);
-    assert!(loaded.is_from_plugin);
+    assert!(matches!(loaded.text, StoredText::OfPlugin(_)));
     assert_eq!(provider.load_count.load(Relaxed), 2);
     assert!(take_messages(&messages).is_empty());
 }

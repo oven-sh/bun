@@ -10,8 +10,8 @@ use crate::ir::{BlockId, Edge, TypeTable, ValueId, VariableKey};
 use crate::lower::FunctionLowering;
 use crate::lower::member::PropertyName;
 use crate::modules::{
-    ExportBinding, ImportBinding, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest,
-    SyntheticExport,
+    ExportBinding, ExportOrigin, ImportBinding, ModuleExport, ModuleGraph, ModuleRef,
+    ModuleRequest, SyntheticExport,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -25,6 +25,14 @@ pub(super) enum AskedBy {
     Statement,
     Name,
     Star,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum NamespaceAsked {
+    AsImported,
+    BehindItsMock,
+    /// Of a built-in module, through a star of this file.
+    ThroughStarOf(FileId),
 }
 
 #[derive(Copy, Clone)]
@@ -41,8 +49,7 @@ pub(super) enum Step {
     ModuleWithoutTable {
         module: ModuleRef,
         name: Atom,
-        is_behind_its_mock: bool,
-        holder_of_star_to_built_in: Option<FileId>,
+        asked: NamespaceAsked,
     },
     FileItself {
         file: FileId,
@@ -411,8 +418,10 @@ impl<'a> WayToDeclaration<'a> {
                 self.steps.push(Step::ModuleWithoutTable {
                     module: ModuleRef::File(file),
                     name,
-                    is_behind_its_mock: is_station,
-                    holder_of_star_to_built_in: None,
+                    asked: match is_station {
+                        true => NamespaceAsked::BehindItsMock,
+                        false => NamespaceAsked::AsImported,
+                    },
                 });
                 false
             }
@@ -491,33 +500,37 @@ impl<'a> WayToDeclaration<'a> {
             return self.ask(next, name, AskedBy::Name);
         }
         let export = self.find_listed(file, name);
-        match export.map(|export| (export.binding, export.is_from_star_export)) {
+        match export.map(|export| (export.binding, export.origin)) {
             Some((
                 ExportBinding::Indirect {
                     module,
                     name: listed,
                 },
-                is_from_star,
+                origin,
             )) => match module {
-                _ if is_from_star => self.ask_stars_as_written(file, name),
+                _ if origin != ExportOrigin::Own => self.ask_stars_as_written(file, name),
                 ModuleRef::File(next) => self.ask(next, listed, AskedBy::Name),
                 _ => false,
             },
-            Some((ExportBinding::Variable(symbol), is_from_star)) if symbol.file != file => {
-                if is_from_star && let Some(is_found) = self.ask_stars_that_bring(file, name) {
+            Some((ExportBinding::Variable(symbol), origin)) if symbol.file != file => {
+                if origin != ExportOrigin::Own
+                    && let Some(is_found) = self.ask_stars_that_bring(file, name)
+                {
                     return is_found;
                 }
-                let asked_by = match is_from_star {
-                    true => AskedBy::Star,
-                    false => AskedBy::Name,
+                let asked_by = match origin {
+                    ExportOrigin::Star { .. } => AskedBy::Star,
+                    ExportOrigin::Own => AskedBy::Name,
                 };
                 match self.find_declared(symbol, name) {
                     Some(declared) => self.ask(symbol.file, declared.name, asked_by),
                     None => false,
                 }
             }
-            Some((ExportBinding::Synthetic(handed_on), is_from_star)) => {
-                if is_from_star && let Some(is_found) = self.ask_stars_that_bring(file, name) {
+            Some((ExportBinding::Synthetic(handed_on), origin)) => {
+                if origin != ExportOrigin::Own
+                    && let Some(is_found) = self.ask_stars_that_bring(file, name)
+                {
                     return is_found;
                 }
                 match *modules.synthetic_export(handed_on) {
@@ -610,8 +623,7 @@ impl<'a> WayToDeclaration<'a> {
                     self.steps.push(Step::ModuleWithoutTable {
                         module,
                         name,
-                        is_behind_its_mock: false,
-                        holder_of_star_to_built_in: Some(holder),
+                        asked: NamespaceAsked::ThroughStarOf(holder),
                     });
                 }
                 false
@@ -713,7 +725,7 @@ fn has_declaration(steps: &[Step]) -> bool {
             step,
             Step::Declaration
                 | Step::ModuleWithoutTable {
-                    is_behind_its_mock: true,
+                    asked: NamespaceAsked::BehindItsMock,
                     ..
                 }
         )
@@ -932,8 +944,7 @@ pub(super) fn emit_behind_stations(
             Step::ModuleWithoutTable {
                 module: ModuleRef::Runtime(module),
                 name,
-                holder_of_star_to_built_in: Some(_),
-                ..
+                asked: NamespaceAsked::ThroughStarOf(_),
             } if runtime_station == Some((module, name))
         )
     });
@@ -1017,18 +1028,19 @@ pub(super) fn emit_behind_stations(
             Step::ModuleWithoutTable {
                 module,
                 name,
-                is_behind_its_mock,
-                holder_of_star_to_built_in,
-            } if is_way_left || !is_behind_its_mock => {
-                Some((module, name, is_behind_its_mock, holder_of_star_to_built_in))
+                asked,
+            } if is_way_left || asked != NamespaceAsked::BehindItsMock => {
+                Some((module, name, asked))
             }
-            Step::FileItself { file, name, .. } => Some((ModuleRef::File(file), name, true, None)),
+            Step::FileItself { file, name, .. } => {
+                Some((ModuleRef::File(file), name, NamespaceAsked::BehindItsMock))
+            }
             Step::OtherDeclaration { file, name } => {
-                Some((ModuleRef::File(file), name, false, None))
+                Some((ModuleRef::File(file), name, NamespaceAsked::AsImported))
             }
             _ => None,
         };
-        if let Some((module, name, is_behind_its_mock, holder_of_star_to_built_in)) = asked_of_run {
+        if let Some((module, name, asked)) = asked_of_run {
             let requested_module = module;
             let linked_file = match module {
                 ModuleRef::File(file) if reads_links && modules.has_instances(file) => Some(file),
@@ -1037,30 +1049,32 @@ pub(super) fn emit_behind_stations(
             let module = modules.facade(module).unwrap_or(module);
             let module = lowering.file.fragment.declare_module(module);
             let phase = ImportPhase::Evaluation;
-            let object = match holder_of_star_to_built_in {
-                Some(holder)
+            let object = match asked {
+                NamespaceAsked::ThroughStarOf(holder)
                     if let Some((built_in, path)) =
                         find_linked_built_in(holder, requested_module) =>
                 {
                     lowering.emit_built_in_namespace(&path, built_in)
                 }
-                Some(holder) => {
+                NamespaceAsked::ThroughStarOf(holder) => {
                     let holder = (lowering.file.fragment).declare_module(ModuleRef::File(holder));
                     let reader = reader_through(holder);
                     lowering.builder.namespace_seen_by(module, holder, reader)
                 }
-                None => match linked_file.and_then(find_path_to_holder) {
-                    Some(path) => {
-                        let target = *path.last().expect("a path has a last file");
-                        lowering.emit_linked_namespace(target, phase, &path)
+                NamespaceAsked::AsImported | NamespaceAsked::BehindItsMock => {
+                    match linked_file.and_then(find_path_to_holder) {
+                        Some(path) => {
+                            let target = *path.last().expect("a path has a last file");
+                            lowering.emit_linked_namespace(target, phase, &path)
+                        }
+                        None => (lowering.builder).module_namespace(
+                            module,
+                            phase,
+                            asked == NamespaceAsked::BehindItsMock,
+                            false,
+                        ),
                     }
-                    None => (lowering.builder).module_namespace(
-                        module,
-                        phase,
-                        is_behind_its_mock,
-                        false,
-                    ),
-                },
+                }
             };
             let key = lowering.file.name_key(name);
             let has = lowering.emit_has(object, PropertyName::Constant(key));

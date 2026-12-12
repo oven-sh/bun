@@ -3,10 +3,9 @@ mod metadata;
 mod plan;
 mod standard;
 
-use bun_sema::hir::MemberId;
+use bun_sema::hir::{ClassSide, MemberId};
 
 use crate::ir::ValueId;
-use crate::lower::class::MemberSide;
 
 pub(in crate::lower) use self::legacy::{has_legacy_decorators, move_decorated_fields};
 pub(in crate::lower) use self::plan::{InitializerLists, plan_decorations};
@@ -38,7 +37,7 @@ pub(in crate::lower) struct ValueInitializers {
 pub(in crate::lower) struct Decoration {
     pub(in crate::lower) member: MemberId,
     pub(in crate::lower) kind: DecoratedKind,
-    pub(in crate::lower) side: MemberSide,
+    pub(in crate::lower) side: ClassSide,
     pub(in crate::lower) is_private: bool,
     pub(in crate::lower) initializers: Option<ValueInitializers>,
 }
@@ -47,14 +46,14 @@ impl Decoration {
     pub(in crate::lower) fn group(self) -> DecorationGroup {
         use DecoratedKind::{Accessor, Field, Getter, Method, Setter};
         match (self.kind, self.side) {
-            (Method | Getter | Setter | Accessor, MemberSide::Static) => {
+            (Method | Getter | Setter | Accessor, ClassSide::Static) => {
                 DecorationGroup::StaticMethod
             }
-            (Method | Getter | Setter | Accessor, MemberSide::Instance) => {
+            (Method | Getter | Setter | Accessor, ClassSide::Instance) => {
                 DecorationGroup::InstanceMethod
             }
-            (Field, MemberSide::Static) => DecorationGroup::StaticField,
-            (Field, MemberSide::Instance) => DecorationGroup::InstanceField,
+            (Field, ClassSide::Static) => DecorationGroup::StaticField,
+            (Field, ClassSide::Instance) => DecorationGroup::InstanceField,
         }
     }
 }

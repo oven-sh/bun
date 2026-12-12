@@ -1,11 +1,9 @@
-use bun_sema::hir::{self, ClassId, Flags, MemberId, MemberKind, PropKey};
+use bun_sema::hir::{self, ClassId, ClassSide, Flags, MemberId, MemberKind, PropKey};
 use bun_sema::util::SharedSort;
 use rustc_hash::FxHashMap;
 
 use super::{DecoratedKind, Decoration, DecorationGroup, ValueInitializers};
-use crate::lower::class::{
-    ClassPlan, MemberSide, has_decorators, is_auto_accessor, runtime_members,
-};
+use crate::lower::class::{ClassPlan, has_decorators, is_auto_accessor, runtime_members};
 
 pub(in crate::lower) type InitializerLists = FxHashMap<MemberId, ValueInitializers>;
 
@@ -67,9 +65,9 @@ fn create_decoration(hir: &hir::File<'_>, member: MemberId) -> Option<Decoration
         member,
         kind,
         side: if node.flags.contains(Flags::STATIC) {
-            MemberSide::Static
+            ClassSide::Static
         } else {
-            MemberSide::Instance
+            ClassSide::Instance
         },
         is_private,
         initializers: None,

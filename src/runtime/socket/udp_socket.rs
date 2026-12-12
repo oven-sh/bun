@@ -1553,15 +1553,11 @@ pub(crate) fn buffer_size(this: &UDPSocket, size: i32, is_recv: bool) -> bun_sys
     };
 
     let mut value: c_int = 0;
-    let res = socket.buffer_size(
-        if is_recv {
-            SocketBuffer::Receive
-        } else {
-            SocketBuffer::Send
-        },
-        size,
-        &mut value,
-    );
+    let buffer = match is_recv {
+        true => SocketBuffer::Receive,
+        false => SocketBuffer::Send,
+    };
+    let res = socket.buffer_size(buffer, size, &mut value);
     if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
         return Err(err);
     }

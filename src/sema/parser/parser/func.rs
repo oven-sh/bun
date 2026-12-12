@@ -210,7 +210,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         {
             self.js_error_at_type(ret, 8010);
         }
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind,
             flags,
@@ -224,8 +224,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -1077,7 +1076,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.options.is_javascript {
             self.js_error_at_type(ret, 8010);
         }
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Arrow,
             flags,
@@ -1091,8 +1090,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -1188,7 +1186,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.note_parameters(Span::EMPTY, Span::new(param.0, 1));
         }
         let (body, open) = self.arrow_function_body(flags, allow_return_type);
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Arrow,
             flags,
@@ -1202,8 +1200,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));

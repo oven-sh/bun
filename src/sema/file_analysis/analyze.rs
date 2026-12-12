@@ -2,7 +2,7 @@ use super::{AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, has_live
 use crate::atom::Interner;
 use crate::bind::{BindOptions, Bound, bind_below_defines};
 use crate::fold::{FoldError, FoldInputs, FoldResult, fold_file};
-use crate::hir::{File, FileKind};
+use crate::hir::{File, FileKind, Strictness};
 use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites};
 use crate::module_format::{
     EsmSyntax, FormatDecision, ModuleFormat, decide_module_format, file_esm_syntax,
@@ -41,7 +41,7 @@ pub(super) fn run<'s>(
     let decision = decide_format(hir, &bound, &folded, &scan);
     let format = decision.formats.get(file.declared_module_type);
     let has_sloppy_functions = hir.makes_sloppy_functions();
-    if format == ModuleFormat::Esm && !hir.is_strict_by_syntax {
+    if format == ModuleFormat::Esm && hir.strictness != Strictness::BySyntax {
         hir.set_strict();
         if has_sloppy_functions || bound.runtime.depends_on_sloppy_mode() {
             drop(bound);

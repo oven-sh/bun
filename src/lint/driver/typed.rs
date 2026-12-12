@@ -31,7 +31,9 @@ use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{CaseSensitivity, inside, is_same_path, to_file_name_lower_case};
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{AlreadyRead, Provided, as_read, from_native, is_bundled, to_native};
-use bun_sema_driver::{Category, Diagnostic, Libs, RejectedProgram, WithoutInclude};
+use bun_sema_driver::{
+    Category, Diagnostic, IncompleteBecause, Libs, RejectedProgram, WithoutInclude,
+};
 use bun_threading::Guarded;
 use std::sync::{Arc, OnceLock};
 
@@ -605,9 +607,9 @@ fn check_and_lint_in(
     }
     for it in incomplete {
         if let Some(at) = by_path.get(&it.path, case_sensitivity) {
-            let why = match it.is_nested_too_deeply {
-                true => NotTypeCheckedBecause::NestedTooDeeply,
-                false => NotTypeCheckedBecause::OutOfStack,
+            let why = match it.because {
+                IncompleteBecause::NestedTooDeeply { .. } => NotTypeCheckedBecause::NestedTooDeeply,
+                IncompleteBecause::OutOfStack { .. } => NotTypeCheckedBecause::OutOfStack,
             };
             note_not_type_checked(context, files[indices[at]].path, why);
         }

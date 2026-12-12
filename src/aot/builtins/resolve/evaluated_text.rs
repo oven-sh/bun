@@ -64,7 +64,9 @@ impl Resolver<'_, '_> {
         let form = evaluated_text_form(callee.path.id)?;
         let is_direct_eval =
             input.bound.eval_scope(expr).is_some() || input.hir.is_settled_eval(call);
-        if is_direct_eval || (form == EvaluatedTextForm::Script && invocation == SignatureKind::Construct) {
+        if is_direct_eval
+            || (form == EvaluatedTextForm::Script && invocation == SignatureKind::Construct)
+        {
             return None;
         }
         let texts = self.constant_texts(form, call)?;

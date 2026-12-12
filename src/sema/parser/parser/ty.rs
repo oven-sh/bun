@@ -321,8 +321,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         if self.is_odd_function((kind, flags), parameters, &FnBody::None) {
             self.check_function_like_oxc(func, 0);
@@ -2256,8 +2255,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor: bracket,
             start: start.pos,
             text_start: start.pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         Member {
             kind: MemberKind::IndexSignature,
@@ -2321,8 +2319,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         if self.is_odd_function((kind, flags), parameters, &FnBody::None) {
             self.check_function_like_oxc(func, 0);
@@ -2467,11 +2464,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let saved = self.enter_context(0, ctx::TYPE);
         let (body, open) = self.function_block(0, Prologue::Directives);
         self.context = saved;
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         if let Some(accessor) = self.f.fns.get_mut(func.idx()) {
             accessor.body = body;
-            accessor.is_strict = is_strict;
-            accessor.is_strict_by_syntax = is_strict;
+            accessor.strictness = strictness;
         }
         self.f.body_starts.push((func, open));
         let at = (open, self.prev_end());

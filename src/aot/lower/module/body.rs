@@ -89,7 +89,7 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let key = FunctionKey::ModuleBody(self.file);
         let mut header = function::create_header(self, key, function_kind, 0);
-        if !self.hir.is_strict {
+        if !self.hir.is_strict() {
             header.flags |= FunctionFlags::IS_SLOPPY;
         }
         if self.inputs.modules.has_top_level_await(self.file) {

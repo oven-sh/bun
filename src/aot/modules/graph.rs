@@ -3,9 +3,7 @@ mod tests;
 
 use super::ModuleRef;
 use super::bindings::{
-    AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportUse, Holder,
-    ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer,
-    SpelledModule, StarExport, SyntheticExport, SyntheticExportId,
+    AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse, Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer, SpelledModule, StarExport, SyntheticExport, SyntheticExportId,
 };
 use super::commonjs_exports::CommonJsExports;
 use super::compare_code_units;
@@ -711,8 +709,14 @@ impl ModuleGraph {
             self.assert_lists_export_if_it_has_it(row.file, name);
         }
         match position.map(|position| exports[position]) {
-            Ok(export) if export.can_be_ambiguous => ExportLookup::Unknown,
-            Ok(export) => ExportLookup::Found(export.binding),
+            Ok(export) => match export.origin {
+                ExportOrigin::Star {
+                    can_be_ambiguous: true,
+                } => ExportLookup::Unknown,
+                ExportOrigin::Star { .. } | ExportOrigin::Own => {
+                    ExportLookup::Found(export.binding)
+                }
+            },
             Err(_) if name == known::__esModule => ExportLookup::Unknown,
             Err(_) if row.has_dynamic_names && name != known::default => ExportLookup::Unknown,
             Err(_) => ExportLookup::Absent,
@@ -724,7 +728,7 @@ impl ModuleGraph {
         let name_bytes = atoms.bytes(name);
         let position = exports
             .binary_search_by(|export| compare_code_units(atoms.bytes(export.name), name_bytes));
-        position.is_ok_and(|position| exports[position].is_from_star_export)
+        position.is_ok_and(|position| exports[position].origin != ExportOrigin::Own)
     }
 
     pub fn lists_export(&self, module: ModuleRef, name: Atom, atoms: &Interner<'_>) -> bool {

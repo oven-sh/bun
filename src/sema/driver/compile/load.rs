@@ -146,7 +146,7 @@ pub fn load_program<'s>(
         EntryPoints::WrittenAndFound(_, find) => {
             let found = find(code);
             let sure = found.named_by.iter();
-            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out));
+            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out()));
             let sure: FxHashSet<&[u8]> = sure.map(|(path, _)| &path[..]).collect();
             let named: FxHashSet<&[u8]> = found.named_by.iter().map(|it| &it.0[..]).collect();
             let mut paths = found_entry_paths.lock();

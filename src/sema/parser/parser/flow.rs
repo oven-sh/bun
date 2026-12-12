@@ -264,8 +264,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         self.finish_type(TypeNodeKind::Fn(func), start)
     }
@@ -942,8 +941,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         })
     }
 
@@ -1148,8 +1146,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor: bracket,
             start: start.pos,
             text_start: start.pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
     }
 
@@ -1557,8 +1554,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start: start.pos,
             text_start: start.pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         let modifiers = self.take_modifiers(base);
         self.add_stmt(StmtKind::Fn(func), start, modifiers)
@@ -1675,7 +1671,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
         };
         let retained_flags = Flags::AMBIENT | Flags::EXPORT | Flags::DEFAULT | Flags::ASYNC;
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Decl,
             flags: flags & retained_flags,
@@ -1689,8 +1685,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start: start.pos,
             text_start: start.pos,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -1791,8 +1786,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         self.finish_type(TypeNodeKind::Fn(func), start)
     }

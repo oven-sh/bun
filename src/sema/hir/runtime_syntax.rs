@@ -2,7 +2,7 @@ use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
     Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
     PatKind, PatPropId, Prop, PropId, PropKey, PropKind, Span, Stmt, StmtId, StmtKind, Storage,
-    VarDeclId, has_body, is_nested_namespace,
+    Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
 use bun_core::strings;
@@ -206,12 +206,31 @@ impl<S: Storage> FileIn<S> {
         self.is_script_for_project && matches!(name, ModuleName::String(_))
     }
 
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strictness != Strictness::Sloppy
+    }
+
     pub fn set_strict_by_syntax(&mut self) {
-        self.is_strict = true;
-        self.is_strict_by_syntax = true;
+        self.strictness = Strictness::BySyntax;
         for function in self.fns.iter_mut() {
-            function.is_strict = true;
-            function.is_strict_by_syntax = true;
+            function.strictness = Strictness::BySyntax;
+        }
+    }
+}
+
+impl Strictness {
+    fn in_module(self) -> Strictness {
+        match self {
+            Strictness::Sloppy | Strictness::ByModuleFormat => Strictness::ByModuleFormat,
+            Strictness::BySyntax => Strictness::BySyntax,
+        }
+    }
+
+    fn as_written(self) -> Strictness {
+        match self {
+            Strictness::Sloppy | Strictness::ByModuleFormat => Strictness::Sloppy,
+            Strictness::BySyntax => Strictness::BySyntax,
         }
     }
 }
@@ -225,7 +244,7 @@ impl File<'_> {
     }
 
     pub fn set_strict(&mut self) {
-        self.is_strict = true;
+        self.strictness = self.strictness.in_module();
         let evaluations = &self.known_evaluations[..];
         let is_made_by_function = |start: u32| {
             let count = evaluations.partition_point(|it| it.start <= start);
@@ -233,14 +252,16 @@ impl File<'_> {
             evaluation.is_some_and(|it| it.is_in_global_scope && start < it.end)
         };
         for function in self.fns.iter_mut() {
-            function.is_strict |= !is_made_by_function(function.start);
+            if !is_made_by_function(function.start) {
+                function.strictness = function.strictness.in_module();
+            }
         }
     }
 
     pub fn reset_strict(&mut self) {
-        self.is_strict = self.is_strict_by_syntax;
+        self.strictness = self.strictness.as_written();
         for function in self.fns.iter_mut() {
-            function.is_strict = function.is_strict_by_syntax;
+            function.strictness = function.strictness.as_written();
         }
     }
 }

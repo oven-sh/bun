@@ -60,7 +60,7 @@ fn function_strictness(text: &str) -> Vec<bool> {
     };
     let (file, _) = parsed(text, options);
     for function in &file.fns {
-        assert_eq!(function.is_strict, function.is_strict_by_syntax, "{text}");
+        assert_ne!(function.strictness, Strictness::ByModuleFormat, "{text}");
     }
-    file.fns.iter().map(|it| it.is_strict).collect()
+    file.fns.iter().map(|it| it.is_strict()).collect()
 }

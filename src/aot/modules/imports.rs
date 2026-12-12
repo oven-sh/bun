@@ -2,7 +2,8 @@
 mod tests;
 
 use super::bindings::{
-    AccessedModule, AnswerMember, ExportStatement, Holder, ImportBinding, RequiredName,
+    AccessedModule, AnswerMember, AskingExport, ExportStatement, Holder, ImportBinding,
+    RequiredName,
 };
 use super::commonjs_exports::collect_seen_namespaces;
 use super::deferred_exports::mirrors_an_object;
@@ -1396,7 +1397,7 @@ impl<'a, 's> FileBinder<'a, 's> {
         let (module, name) = (required_name.module, required_name.name);
         let is_new_statement = (required_name.asked_by).is_some_and(|it| {
             self.statements_listed
-                .insert((module, name, it.export_name))
+                .insert((module, name, it.statement().export_name))
         });
         if is_first || is_new_statement {
             self.imports.required_names.push(required_name);
@@ -1547,9 +1548,8 @@ impl<'a, 's> FileBinder<'a, 's> {
                     continue;
                 };
                 self.add_required_name(RequiredName {
-                    asked_by: Some(asked_by),
+                    asked_by: Some(AskingExport::Star(asked_by)),
                     is_found_unless_mocked: true,
-                    is_requested_by_star_export: true,
                     ..RequiredName::new(ModuleRef::File(named), export_name)
                 });
             }
@@ -1579,12 +1579,13 @@ impl<'a, 's> FileBinder<'a, 's> {
         export_name: Atom,
         required_name: RequiredName,
     ) {
-        let asked_by = self.find_export_statement(position, export_name);
+        let statement = self.find_export_statement(position, export_name);
         self.add_required_name(RequiredName {
-            asked_by,
-            drops_export_if_absent: asked_by.is_some()
-                && required_name.name != known::default
-                && self.drops_absent_exports(),
+            asked_by: statement.map(|statement| AskingExport::Named {
+                statement,
+                drops_if_absent: required_name.name != known::default
+                    && self.drops_absent_exports(),
+            }),
             ..required_name
         });
     }

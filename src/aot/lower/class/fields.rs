@@ -1,15 +1,14 @@
 use bun_sema::bind::{CodeUnit, PrivateNameId};
 use bun_sema::check::aot::ClassMemberSource;
-use bun_sema::hir::{ClassId, Flags, MemberId, ParamId, PatKind, PropKey};
+use bun_sema::hir::{ClassId, ClassSide, Flags, MemberId, ParamId, PatKind, PropKey};
 use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{ClassElement, FieldValue, MemberSide, is_auto_accessor, is_derived_class};
+use super::{ClassElement, FieldSemantics, FieldValue, is_auto_accessor, is_derived_class};
 use crate::ir::generated::{Field, FieldFlags, FunctionFlags, FunctionKind, OperandKind};
 use crate::ir::{ClassSlot, DeclaredType, FunctionId, FunctionKey, LayoutId, TypeTable, ValueId};
 use crate::known_helpers::StateOwner;
-use crate::lower::class::FieldSemantics;
 use crate::lower::member::{GivenName, PropertyName};
 use crate::lower::scope::{BindingRef, ScopeSlot};
 use crate::lower::{FileLowering, FunctionLowering, function, layouts};
@@ -124,12 +123,12 @@ impl FileLowering<'_, '_, '_, '_> {
         &mut self,
         function: FunctionId,
         class: ClassId,
-        side: MemberSide,
+        side: ClassSide,
     ) {
         let plan = self.class_plan(class);
         let elements = match side {
-            MemberSide::Static => &plan.static_elements,
-            MemberSide::Instance => &plan.instance_elements,
+            ClassSide::Static => &plan.static_elements,
+            ClassSide::Instance => &plan.instance_elements,
         };
         let mut lowering = FunctionLowering::begin(self, function);
         let this = lowering.builder.this_value();
@@ -173,23 +172,23 @@ pub(in crate::lower) fn is_called_by_evaluated_text(
 pub(in crate::lower) fn declare_initializer(
     file: &mut FileLowering<'_, '_, '_, '_>,
     class: ClassId,
-    side: MemberSide,
+    side: ClassSide,
 ) -> FunctionId {
     let reference = file.own_class(class);
     let key = match side {
-        MemberSide::Static => FunctionKey::StaticInitializer(reference),
-        MemberSide::Instance => FunctionKey::InstanceInitializer(reference),
+        ClassSide::Static => FunctionKey::StaticInitializer(reference),
+        ClassSide::Instance => FunctionKey::InstanceInitializer(reference),
     };
     file.declare_function(key, |file| {
         let (kind, this_type) = match side {
-            MemberSide::Static => {
+            ClassSide::Static => {
                 let this_type = DeclaredType::from_compiler(TypeTable::FUNCTION);
                 (FunctionKind::Initializer, this_type)
             }
-            MemberSide::Instance if is_called_by_evaluated_text(file, class) => {
+            ClassSide::Instance if is_called_by_evaluated_text(file, class) => {
                 (FunctionKind::Method, DeclaredType::untyped())
             }
-            MemberSide::Instance => {
+            ClassSide::Instance => {
                 let this_type = file.class_this_type(reference, None);
                 (FunctionKind::Initializer, this_type)
             }

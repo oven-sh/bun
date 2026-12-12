@@ -1302,7 +1302,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             let local_name = self.temp_var_name(local_name);
             let ref_ = self.new_symbol(js_ast::symbol::Kind::Other, local_name);
             VecExt::append(&mut self.module_scope_mut().generated, ref_);
-            self.is_import_item.insert(ref_, ());
+            self.is_import_item.insert(ref_);
             if self.options.features.hot_module_reloading {
                 self.symbols[ref_.inner_index() as usize].namespace_alias =
                     Some(bun_alloc::ast_box(G::NamespaceAlias {

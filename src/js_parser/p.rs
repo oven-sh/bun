@@ -28,8 +28,9 @@ use crate::{
     FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit, FoundLabel, ImportItemForNamespaceMap,
     InvalidLoc, JSXImport, JSXTransformType, Jest, LOC_MODULE_SCOPE as loc_module_scope, LocList,
     MacroState, ParseStatementOptions, ParsedPath, PrependTempRefsOpts, ReactRefresh, Ref, RefMap,
-    RefRefMap, RuntimeImports, StrictModeFeature, StringBoolMap, ThenCatchChain, TransposeState,
-    UsedAs, WrapMode, fs, is_eval_or_arguments, options, statement_cares_about_scope,
+    RefRefMap, RuntimeImports, StrictModeFeature, StringBoolMap, SymbolSet, ThenCatchChain,
+    TransposeState, UsedAs, WrapMode, fs, is_eval_or_arguments, options,
+    statement_cares_about_scope,
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
@@ -265,9 +266,6 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_called_runtime: bool,
 
-    /// The current part's symbol uses, built from `part_uses` when the part
-    /// is done (`take_symbol_uses`); empty while visiting.
-    pub(crate) symbol_uses: SymbolUseMap,
     /// The current part's uses in first-use order. By symbol inner index,
     /// `part_use_slot[i]` says whether symbol `i` has a live entry in
     /// `part_uses` this part and where: one dense lookup per reference
@@ -465,7 +463,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) esm_export_keyword: bun_ast::Range,
     pub(crate) enclosing_class_keyword: bun_ast::Range,
     pub(crate) import_items_for_namespace: HashMap<Ref, ImportItemForNamespaceMap>,
-    pub(crate) is_import_item: RefMap,
+    pub(crate) is_import_item: SymbolSet,
+    /// Has the keys of `const_values`, and those that were taken out again.
+    pub(crate) may_have_const_value: SymbolSet,
     /// See `Ast::export_default_alias_of_import`.
     pub(crate) export_default_alias_of_import: Ref,
     pub(crate) named_imports: bun_ast::ast_result::NamedImports,
@@ -1024,7 +1024,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if exported.contains_key(&item.local) {
                     continue;
                 }
-                self.is_import_item.insert(item.local, ());
+                self.is_import_item.insert(item.local);
                 // A name the importee does not export reads `undefined`, as it
                 // does off a namespace object, rather than failing the build.
                 self.symbols[item.local.inner_index() as usize].import_item_status =
@@ -1064,7 +1064,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         // A destructure of `ns` already holds the name with its own local.
         match self.import_items_for_namespace.get(&ns)?.get(name) {
-            Some(existing) if !self.is_import_item.contains_key(&existing.ref_) => None,
+            Some(existing) if !self.is_import_item.contains(existing.ref_) => None,
             _ => Some(record),
         }
     }
@@ -1789,13 +1789,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         list
     }
 
-    fn compute_character_frequency(&mut self) -> Option<js_ast::CharFreq> {
+    fn compute_character_frequency(&self, renamed: &js_ast::CharFreq) -> Option<js_ast::CharFreq> {
         if !self.options.features.minify_identifiers || self.is_source_runtime() {
             return None;
         }
 
         // Add everything in the file to the histogram
-        let mut freq = js_ast::CharFreq { freqs: [0i32; 64] };
+        let mut freq = *renamed;
 
         freq.scan(&self.source.contents, 1);
 
@@ -1808,37 +1808,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         for record in self.import_records.items() {
             freq.scan(record.path.text, -1);
         }
-
-        fn visit(
-            symbols: &[js_ast::Symbol],
-            char_freq: &mut js_ast::CharFreq,
-            scope: &js_ast::Scope,
-        ) {
-            for (_, member) in scope.members.iter() {
-                let symbol: &Symbol = &symbols[member.ref_.inner_index() as usize];
-                if symbol.slot_namespace() != js_ast::symbol::SlotNamespace::MustNotBeRenamed {
-                    char_freq.scan(
-                        symbol.original_name,
-                        -(i32::try_from(symbol.use_count_estimate).expect("int cast")),
-                    );
-                }
-            }
-
-            if let Some(r#ref) = scope.label_ref.to_nullable() {
-                let symbol = &symbols[r#ref.inner_index() as usize];
-                if symbol.slot_namespace() != js_ast::symbol::SlotNamespace::MustNotBeRenamed {
-                    char_freq.scan(
-                        symbol.original_name,
-                        -(i32::try_from(symbol.use_count_estimate).expect("int cast")) - 1,
-                    );
-                }
-            }
-
-            for child in scope.children() {
-                visit(symbols, char_freq, child);
-            }
-        }
-        visit(self.symbols.as_slice(), &mut freq, self.module_scope());
 
         // TODO: mangledProps
 
@@ -2007,8 +1976,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// The current part's uses as a map; starts the next part.
     pub(crate) fn take_symbol_uses(&mut self) -> Result<SymbolUseMap, bun_alloc::AllocError> {
-        let mut map = core::mem::take(&mut self.symbol_uses);
-        map.clear_retaining_capacity();
+        let mut map = SymbolUseMap::default();
         map.ensure_total_capacity(self.part_uses.len())?;
         let generation = u64::from(self.part_generation) << 32;
         for (at, &(ref_, use_)) in self.part_uses.iter().enumerate() {
@@ -2138,7 +2106,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Expr {
         let ref_ = ident.ref_;
 
-        if self.options.features.inlining {
+        if self.options.features.inlining && self.may_have_const_value.contains(ref_) {
             if let Some(replacement) = self.const_values.get(&ref_)
                 && !ident.must_keep_due_to_with_stmt()
                 && !used_as.is_assigned_or_deleted()
@@ -2233,7 +2201,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Substitute an EImportIdentifier now if this is an import item
-        if self.is_import_item.contains_key(&ref_) {
+        if self.is_import_item.contains(ref_) {
             self.note_import_use(ref_, used_as);
             return self.new_expr(E::ImportIdentifier::new(ref_), loc);
         }
@@ -2469,7 +2437,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            self.is_import_item.insert(ref_, ());
+            self.is_import_item.insert(ref_);
             self.named_imports.put(
                 ref_,
                 js_ast::NamedImport {
@@ -2602,7 +2570,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ref_: entry.r#ref,
                     is_top_level: true,
                 });
-                self.is_import_item.insert(entry.r#ref, ());
+                self.is_import_item.insert(entry.r#ref);
                 self.named_imports.put(
                     entry.r#ref,
                     js_ast::NamedImport {
@@ -3510,7 +3478,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(name_loc) = stmt.default_name {
                 let name = self.load_name_from_ref(name_loc.ref_);
                 let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, name_loc.loc, name)?;
-                self.is_import_item.insert(r#ref, ());
+                self.is_import_item.insert(r#ref);
                 self.macro_.refs.put(
                     r#ref,
                     crate::parser::MacroRefData {
@@ -3538,7 +3506,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let name = self.load_name_from_ref(item.name.ref_);
                 let r#ref =
                     self.declare_symbol(js_ast::symbol::Kind::Other, item.name.loc, name)?;
-                self.is_import_item.insert(r#ref, ());
+                self.is_import_item.insert(r#ref);
                 // `ClauseItem.alias` is an arena-owned `StoreStr` valid for 'a.
                 self.macro_.refs.put(
                     r#ref,
@@ -3652,7 +3620,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Even though we allocate ahead of time here
         // we cannot use putAssumeCapacity because a symbol can have existing links
         // those may write to this hash table, so this estimate may be innaccurate
-        self.is_import_item.reserve(count_excluding_namespace);
         let mut remap_count: u32 = 0;
         // Link the default item to the namespace
         if let Some(name_loc) = &mut stmt.default_name {
@@ -3661,7 +3628,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let r#ref =
                     self.declare_symbol(js_ast::symbol::Kind::Import, name_loc.loc, name)?;
                 name_loc.ref_ = r#ref;
-                self.is_import_item.insert(r#ref, ());
+                self.is_import_item.insert(r#ref);
 
                 // ensure every e_import_identifier holds the namespace
                 if self.options.features.hot_module_reloading {
@@ -3733,7 +3700,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let r#ref = self.declare_symbol(js_ast::symbol::Kind::Import, item.name.loc, name)?;
             item.name.ref_ = r#ref;
 
-            self.is_import_item.insert(r#ref, ());
+            self.is_import_item.insert(r#ref);
             // `ClauseItem.alias` is an arena-owned `StoreStr` valid for 'a.
             let alias: &'a [u8] = item.alias.slice();
             self.check_for_non_bmp_code_point(item.alias_loc, alias);
@@ -5939,7 +5906,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let new_ref =
                     self.declare_generated_symbol(js_ast::symbol::Kind::Other, symbol_name);
                 let loc_ref = LocRef { loc, ref_: new_ref };
-                self.is_import_item.insert(new_ref, ());
+                self.is_import_item.insert(new_ref);
                 self.jsx_imports.set(kind, loc_ref);
                 new_ref
             }
@@ -6575,7 +6542,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Says that the use of `ref_` that was just recorded is in a type annotation.
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
-        if self.is_import_item.contains_key(&ref_) {
+        if self.is_import_item.contains(ref_) {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
@@ -6657,7 +6624,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             M::MIdentifier(ref_) => {
                 self.record_usage(ref_);
                 self.note_metadata_use(ref_);
-                let e = if self.is_import_item.contains_key(&ref_) {
+                let e = if self.is_import_item.contains(ref_) {
                     self.note_import_use(ref_, UsedAs::Value);
                     self.new_expr(
                         E::ImportIdentifier {
@@ -6722,7 +6689,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     i -= 1;
                 }
 
-                if self.is_import_item.contains_key(&refs[0]) {
+                if self.is_import_item.contains(refs[0]) {
                     self.record_usage(refs[0]);
                     self.note_metadata_use(refs[0]);
                     *current_expr = self.new_expr(
@@ -8017,11 +7984,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // the symbol renaming pass that will happen later in the linker. It's done
         // now in the parser because we want it to be done in parallel per file and
         // we're already executing code in parallel here
+        let mut freq = js_ast::CharFreq::default();
         let nested_scope_slot_counts = if self.options.features.minify_identifiers {
-            renamer::assign_nested_scope_slots(arena, self.current_scope, &mut self.symbols)
+            renamer::assign_nested_scope_slots(self.current_scope, &mut self.symbols, &mut freq)
         } else {
             js_ast::SlotCounts::default()
         };
+        let char_freq = self
+            .compute_character_frequency(&freq)
+            .map(bun_alloc::ast_box);
 
         let ts_enums = self.compute_ts_enums_map(arena)?;
         let const_values = self.exported_const_values()?;
@@ -8029,7 +8000,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.unmark_mutated_functions();
         }
 
-        let char_freq = self.compute_character_frequency().map(bun_alloc::ast_box);
         let scope_uses = self.take_scope_uses();
 
         // Scope is not `Clone` (Vec/HashMap members), so move it out and leave
@@ -8280,14 +8250,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         mut lexer: js_lexer::Lexer<'a, 'log>,
         mut opts: ParserOptions<'a>,
     ) -> Self {
-        // Pre-size the parser's per-file name/ref-keyed symbol maps so the
-        // common case never re-hashes while it grows. Profiling the runtime
-        // transpiler showed
-        // `hashbrown` `make_hash` / `reserve_rehash` churn from the module
-        // scope's member map and the visit-pass `symbol_uses` map being created
-        // at zero capacity and reserved one identifier reference at a time. A
-        // `source.len() / 16` hint (≈ one symbol per 16 source bytes) covers
-        // the vast majority of real files in a single allocation.
+        // One symbol per 16 source bytes covers the vast majority of real files in a single allocation.
         let estimated_symbol_count = source.contents.len() / 16;
 
         let scope = arena.alloc(Scope::new(
@@ -8295,7 +8258,10 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             loc_module_scope,
             js_ast::StrictModeKind::SloppyMode,
         ));
-        scope.members.reserve(estimated_symbol_count);
+        // Few of them are top-level, and in a sparse table each one costs a page fault.
+        scope
+            .members
+            .reserve((estimated_symbol_count / 16).min(256));
 
         // Only enable during bundling, when not bundling CJS
         let commonjs_named_exports_deoptimized = if opts.bundle {
@@ -8352,9 +8318,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         } else {
             fn_or_arrow_data_parse.await_is_undecided = opts.bundle;
         }
-
-        let mut symbol_uses = SymbolUseMap::default();
-        let _ = symbol_uses.ensure_total_capacity(estimated_symbol_count);
 
         // JSX transform mode — was the `<J: JsxT>` const-generic parameter,
         // now a runtime field (matches `Parser::parse`'s own `if jsx.parse`
@@ -8434,7 +8397,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,
-            symbol_uses,
             part_uses: Vec::new(),
             part_use_slot: Vec::new(),
             part_generation: 1,
@@ -8492,6 +8454,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             enclosing_class_keyword: bun_ast::Range::NONE,
             import_items_for_namespace: Default::default(),
             is_import_item: Default::default(),
+            may_have_const_value: Default::default(),
             export_default_alias_of_import: Ref::NONE,
             is_control_flow_dead: false,
             is_in_dead_clause: false,

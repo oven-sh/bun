@@ -29,8 +29,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &[u8],
         used_as: UsedAs,
     ) -> Option<&'a DotDefine> {
-        (self.define.dots_for(name).iter())
-            .find(|define| self.is_dot_or_index_define_match(expr, define, used_as))
+        let defines = self.define.dots_for(name);
+        if defines.is_empty() {
+            return None;
+        }
+        (defines.iter()).find(|define| self.is_dot_or_index_define_match(expr, define, used_as))
     }
 
     fn is_dot_or_index_define_match(

@@ -1497,7 +1497,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     // written.
                     let is_item = local.is_valid()
                         && !is_require_marker
-                        && (p.is_import_item.contains_key(&local)
+                        && (p.is_import_item.contains(local)
                             || p.dynamic_import_destructured_locals.contains_key(&local))
                         && !p.symbols[ns_ref.inner_index() as usize].has_been_assigned_to()
                         && p.dynamic_import_namespace_locals
@@ -2522,7 +2522,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     ref_: item.name.ref_,
                                     is_top_level: true,
                                 })?;
-                                p.is_import_item.insert(item.name.ref_, ());
+                                p.is_import_item.insert(item.name.ref_);
                                 p.named_imports.put(
                                     item.name.ref_,
                                     js_ast::NamedImport {

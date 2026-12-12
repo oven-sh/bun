@@ -175,16 +175,23 @@ pub use defines::{Define, DefineData};
 // the full `NumberRenamer`/`MinifyRenamer` machinery stays in `bun_js_printer`
 // (it depends on the printer's name-buffer and reserved-names tables).
 pub mod renamer {
-    use bun_ast::SlotCounts;
     use bun_ast::scope::Scope;
     use bun_ast::symbol::{INVALID_NESTED_SCOPE_SLOT, SlotNamespace, Symbol};
+    use bun_ast::{CharFreq, SlotCounts};
     use bun_collections::VecExt;
     use bun_sort::SortByNumber;
 
+    fn subtract_name(freq: &mut CharFreq, symbol: &Symbol, count: u32) {
+        if symbol.slot_namespace() != SlotNamespace::MustNotBeRenamed {
+            freq.scan(symbol.original_name, -count.cast_signed());
+        }
+    }
+
+    /// Also subtracts the names that will be minified from `freq`, to walk the scopes only once.
     pub(crate) fn assign_nested_scope_slots(
-        _arena: &bun_alloc::Arena,
         module_scope: &Scope,
         symbols: &mut [Symbol],
+        freq: &mut CharFreq,
     ) -> SlotCounts {
         let mut slot_counts = SlotCounts::default();
         let mut sorted_members: Vec<u32> = Vec::new();
@@ -196,7 +203,9 @@ pub mod renamer {
         // level symbol.
         const VALID_SLOT: u32 = 0;
         for member in module_scope.members.values() {
-            symbols[member.ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
+            let symbol = &mut symbols[member.ref_.inner_index() as usize];
+            symbol.nested_scope_slot = VALID_SLOT;
+            subtract_name(freq, symbol, symbol.use_count_estimate);
         }
         for ref_ in module_scope.generated.slice() {
             symbols[ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
@@ -207,6 +216,7 @@ pub mod renamer {
                 &mut sorted_members,
                 child,
                 symbols,
+                freq,
                 SlotCounts::default(),
             ));
         }
@@ -228,6 +238,7 @@ pub mod renamer {
         sorted_members: &mut Vec<u32>,
         scope: &Scope,
         symbols: &mut [Symbol],
+        freq: &mut CharFreq,
         slot_to_copy: SlotCounts,
     ) -> SlotCounts {
         let mut slot = slot_to_copy;
@@ -246,6 +257,7 @@ pub mod renamer {
             // scopes and we want to use the slot from the parent scope, not child scopes.
             for &inner_index in sorted_members.iter() {
                 let symbol = &mut symbols[inner_index as usize];
+                subtract_name(freq, symbol, symbol.use_count_estimate);
                 let ns = symbol.slot_namespace();
                 if ns != SlotNamespace::MustNotBeRenamed && symbol.nested_scope_slot().is_none() {
                     symbol.nested_scope_slot = slot.slots[ns];
@@ -266,6 +278,7 @@ pub mod renamer {
         // Labels are always declared in a nested scope, so we don't need to check.
         if let Some(ref_) = scope.label_ref.to_nullable() {
             let symbol = &mut symbols[ref_.inner_index() as usize];
+            subtract_name(freq, symbol, symbol.use_count_estimate + 1);
             let ns = SlotNamespace::Label;
             symbol.nested_scope_slot = slot.slots[ns];
             slot.slots[ns] += 1;
@@ -279,6 +292,7 @@ pub mod renamer {
                 sorted_members,
                 child,
                 symbols,
+                freq,
                 slot,
             ));
         }

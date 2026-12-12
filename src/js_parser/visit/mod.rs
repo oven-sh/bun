@@ -643,6 +643,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbol = &self.symbols[ref_.inner_index() as usize];
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value).expect("oom");
+            self.may_have_const_value.insert(ref_);
         }
     }
 
@@ -1455,9 +1456,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // filler value.
             stmts.clear();
             stmts.reserve(visited_count + before.len() + after.len());
-            stmts.extend_from_slice(&before);
-            stmts.extend_from_slice(&visited[..visited_count]);
-            stmts.extend_from_slice(&after);
+            for list in [&before[..], &visited[..visited_count], &after[..]] {
+                if !list.is_empty() {
+                    stmts.extend_from_slice(list);
+                }
+            }
 
             // manual restore for the block-level `defer`s
             p.nearest_stmt_list = prev_nearest_stmt_list;

@@ -130,7 +130,7 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
                     loc: bun_ast::Loc::EMPTY,
                     ref_: new_ref,
                 };
-                p.is_import_item.insert(new_ref, ());
+                p.is_import_item.insert(new_ref);
                 p.jsx_imports.set(kind, loc_ref);
                 new_ref
             }
@@ -159,7 +159,7 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
         let name = p.arena.alloc_slice_copy(name);
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Import, name);
         VecExt::append(&mut p.module_scope_mut().generated, ref_);
-        p.is_import_item.insert(ref_, ());
+        p.is_import_item.insert(ref_);
         ref_
     }
 

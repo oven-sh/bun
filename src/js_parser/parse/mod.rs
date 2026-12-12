@@ -77,6 +77,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.parse_annotated_expr(level, errors, flags, expr);
         }
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
+
+        // About half of all expressions end here
+        let token = self.lexer.token;
+        if matches!(
+            token,
+            T::TCloseParen | T::TCloseBracket | T::TCloseBrace | T::TSemicolon
+        ) | ((token == T::TComma) & level.gte(Level::Comma))
+        {
+            return Ok(());
+        }
         self.parse_suffix(expr, level, errors, flags)
     }
 

@@ -287,7 +287,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         .unwrap()
                                         .put(name, new_item)
                                         .expect("unreachable");
-                                    p.is_import_item.insert(new_ref, ());
+                                    p.is_import_item.insert(new_ref);
 
                                     let symbol = &mut p.symbols[new_ref.inner_index() as usize];
 

@@ -1027,6 +1027,26 @@ pub(crate) type StringBoolMap = StringHashMap<bool>;
 pub(crate) type RefMap = HashMap<Ref, ()>;
 pub(crate) type RefRefMap = HashMap<Ref, Ref>;
 
+/// Symbols of this file, for a set that every identifier is looked up in.
+#[derive(Default)]
+pub(crate) struct SymbolSet(Vec<bool>);
+
+impl SymbolSet {
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, ref_: Ref) {
+        let index = ref_.inner_index() as usize;
+        if index >= self.0.len() {
+            self.0.resize(index + 1, false);
+        }
+        self.0[index] = true;
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, ref_: Ref) -> bool {
+        self.0.get(ref_.inner_index() as usize) == Some(&true) && ref_.is_symbol()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct ParenExprOpts {
     pub(crate) is_async: bool,

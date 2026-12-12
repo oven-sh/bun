@@ -439,7 +439,9 @@ impl EntryPoint {
             checker.is_module_at(&from_native(it))
                 || !self.is_value && !checker.has_exports_at(&from_native(&self.source))
         });
-        hand_written.unwrap_or(&self.source) == path
+        // A content mapper can make a source of data.
+        let source = (!self.is_value).then_some(&self.source);
+        hand_written.or(source).is_some_and(|it| it == path)
     }
 }
 

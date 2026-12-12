@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::super::print::{ANY_LENGTH, IGNORE_ERRORS, to_valid_utf8};
 use super::*;
 use crate::atom::Interner;
+use crate::program::{ImportAttribute, ImportAttributes};
 use crate::resolve::{join, mangle_scoped, output_declaration_file_name, split_package_name};
 use crate::util::FxHashSet;
 
@@ -200,7 +201,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub fn resolve_declared_import(
         &self,
         (file, owner): (FileId, FileId),
-        specifier: &[u8],
+        (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
         kind: SpecifierKind,
         specified_mode: ResolutionMode,
         is_external: Option<bool>,
@@ -219,6 +220,15 @@ impl<'p, 's> Checker<'p, 's> {
             true => DeclaredImport::Unresolved,
             false => DeclaredImport::Package(None),
         };
+        // The bundler picks no loader for a package that it leaves out.
+        let is_left_out = is_external == Some(true) && !is_relative(specifier);
+        let attributes = (attributes.iter())
+            .filter(|_| !is_left_out || kind == SpecifierKind::SideEffect)
+            .filter_map(|(name, value)| {
+                let (name, value) = (files.atoms.lookup(name)?, files.atoms.lookup(value));
+                Some(ImportAttribute { name, value })
+            });
+        let attributes: ImportAttributes = attributes.collect();
         let is_external = !is_local
             && is_external == Some(true)
             && self.subpath_of_own_package(owner, specifier).is_none();
@@ -241,6 +251,15 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => DeclaredImport::Ambient(module, name),
             })
         };
+        // `declare module "*" with { type: "text" }` comes before the file.
+        if !attributes.is_empty()
+            && kind != SpecifierKind::SideEffect
+            && let Some(module) = files.module_of_specifier_with(file, atom, mode, &attributes)
+            && !files.attributes_of_module(module).is_empty()
+            && let Some(ambient) = as_ambient(module)
+        {
+            return ambient;
+        }
         if let Some(ambient) = files.try_find_ambient_module(atom) {
             // `import("*.txt")` names the pattern itself.
             return as_ambient(ambient).unwrap_or(without_file);
@@ -270,7 +289,7 @@ impl<'p, 's> Checker<'p, 's> {
         let of_own_package = (self.file_of_own_package(file, specifier))
             .filter(|_| target.is_none_or(|it| self.file_text(it).is_some()));
         let Some(target) = of_own_package.or(target) else {
-            let module = files.module_of_specifier_as(file, atom, mode);
+            let module = files.module_of_specifier_with(file, atom, mode, &attributes);
             return module.and_then(as_ambient).unwrap_or(without_file);
         };
         if is_external {
@@ -358,6 +377,16 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if `module` is what a pattern declares, and what `declare module "./a.txt"` adds for that name.
     pub fn is_augmented_match(&self, module: Sym) -> bool {
         self.files().decls_of(module).len() > self.ambient_blocks(module).count()
+    }
+
+    /// `{ type: "css" }` for `declare module "*" with { type: "css" }`
+    pub fn attributes_of_pattern(&self, module: Sym) -> &'p [u8] {
+        let attributes = self.files().attributes_type_literal_of_module(module);
+        let text = attributes.and_then(|(file, node)| {
+            let hir = self.hir(file);
+            hir.text.get(hir[node].pos as usize..hir[node].end as usize)
+        });
+        text.unwrap_or_default()
     }
 
     /// A declaration file for a `DeclaredImport::Json` or a `DeclaredImport::Ambient`, in parts. The specifiers of a part

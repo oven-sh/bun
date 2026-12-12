@@ -1068,6 +1068,76 @@ export = twice;
         "index.d.ts": `export { text as a } from "./a.js";\nexport { text as b } from "./b.js";\n`,
       },
     ],
+    ...[
+      ["esm", ` with { type: "json" }`, "cts", "cjs"],
+      ["cjs", "", "ts", "js"],
+    ].map(([format, ofJson, types, code]): Case => [
+      `--format=${format}: import attributes choose the types, and stay where they still say how to load a file`,
+      [`--format=${format}`, "--target=bun", "src/index.ts"],
+      {
+        "package.json": JSON.stringify({
+          name: "shapes",
+          version: "1.0.0",
+          dependencies: { names: "1.0.0" },
+          imports: { "#a": "names/a.json" },
+        }),
+        "src/index.ts": `import json from "./a.json" with { type: "json" };
+import text from "./a.json" with { type: "text" };
+import database from "./a.json" with { type: "sqlite" };
+import installed from "names/a.json" with { type: "json" };
+import aliased from "#a" with { type: "json" };
+import type installedText from "names/a.json" with { type: "text" };
+import type { Name } from "names" with { "resolution-mode": "require" };
+import "names/b.glsl" with { type: "text" };
+import { path } from "./path";
+export { json, text, database, installed, aliased, type installedText, type Name };
+export type Json = typeof import("./a.json", { with: { type: "json" } });
+export const inferred = path();
+`,
+        "src/path.ts": `import file from "./a.json" with { type: "file" };\nexport const path = () => file;\n`,
+        "src/a.json": `{ "a": 1 }`,
+        "src/env.d.ts": `declare module "*.json";
+declare module "*" with { type: "text" } {\n  const text: string;\n  export default text;\n}
+declare module "*" with { type: "sqlite" } {\n  const database: object;\n  export default database;\n}
+declare module "*" with { type: "file" } {\n  export interface Path extends String {}\n  const path: Path;\n  export default path;\n}\n`,
+        "node_modules/names/package.json": JSON.stringify({ name: "names", version: "1.0.0" }),
+        "node_modules/names/index.d.ts": `export type Name = string;\n`,
+        "node_modules/names/a.json": `{ "a": 1 }`,
+      },
+      {
+        "_.d.ts": `export interface Path extends String {}\ndeclare const path: Path;\nexport default path;\n`,
+        "_-2.d.ts": `declare const database: object;\nexport default database;\n`,
+        "_-3.d.ts": `declare const text: string;\nexport default text;\n`,
+        [`a.json.d.${types}`]: `declare const value: {\n    a: number;\n};\nexport = value;\n`,
+        "index.d.ts": `import json from "./a.json.${code}";
+import text from "./_-3.js";
+import database from "./_-2.js";
+import installed from "names/a.json"${ofJson};
+import aliased from "names/a.json"${ofJson};
+import type installedText from "names/a.json" with { type: "text" };
+import type { Name } from "names" with { "resolution-mode": "require" };
+export { json, text, database, installed, aliased, type installedText, type Name };
+export type Json = typeof import("./a.json.${code}");
+export declare const inferred: import("./_.js").Path;
+`,
+        "path.d.ts": `export declare const path: () => import("./_.js").Path;\n`,
+      },
+    ]),
+    [
+      "--format=cjs: an import is untyped if the pattern that its attributes choose can't be written to one file",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "src/index.ts": `import a from "./a.json" with { type: "text" };\nexport { a };\n`,
+        "src/a.json": `1`,
+        "src/env.d.ts": [`const a: string;\n  export default a;`, `const a: 2;\n  export { a as b };`]
+          .map(block => `declare module "*" with { type: "text" } {\n  ${block}\n}\n`)
+          .join(""),
+      },
+      {
+        "_untyped.d.ts": `declare module "untyped:*";\n`,
+        "index.d.ts": `/// <reference path="./_untyped.d.ts" />\nimport a from "untyped:./a.json";\nexport { a };\n`,
+      },
+    ],
     [
       "the files of a referenced project are written once",
       ["src/index.ts", "core/src/index.ts"],

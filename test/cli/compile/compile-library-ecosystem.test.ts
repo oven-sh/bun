@@ -674,6 +674,15 @@ const exportedWith: Record<string, [source: string, ...ones: string[]]> = {
   "script-beside-data.yaml": [`a: 1`, "WHOLE.a"],
   "source-beside-data.yaml": [`a: 1`, "WHOLE.a"],
   "star-of-source-beside-data.ts": [`export * from "./source-beside-data.yaml.js";`, "ns.b"],
+  "import-attributes.ts": [
+    `import json from "./inner/one.json" with { type: "json" };
+import text from "./inner/one.json" with { type: "text" };
+export { json, text };
+export { default as again } from "./inner/one.json" with { type: "text" };`,
+    "ns.json",
+    "ns.text.length",
+    "ns.again",
+  ],
   "import-meta.ts": [
     `Object.assign(import.meta, { a: 1 });\nexport const a = (import.meta as object as { a: number }).a;`,
     "ns.a",
@@ -741,6 +750,8 @@ const forms = {
 exports.a = A.read(new A());
 exports.b = new (class {\n  #b = 1;\n})();`,
   "library/src/inner/cycle.ts": `import { read } from "../import-meta-in-cycle";\nexport const a: number = read();`,
+  "library/src/inner/one.json": `1`,
+  "library/src/inner/text.d.ts": `declare module "*" with { type: "text" } {\n  const text: string;\n  export = text;\n}`,
   "library/src/inner/star.ts": `export * from "commonjs";`,
   "library/src/inner/stem.ts": `export const a = 1;`,
   "library/src/inner/stem.mts": `export const b = 1;`,

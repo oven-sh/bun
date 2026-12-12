@@ -133,7 +133,10 @@ pub(crate) fn add_declaration_files(
         .collect();
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
-        let mut text = write_imports(text, imports, &|it| written_import(it, path, &paths));
+        let is_commonjs =
+            path.ends_with(b".d.cts") || format == Some(Format::Cjs) && !path.ends_with(b".d.mts");
+        let write = |it: &Import| written_import(it, path, &paths);
+        let mut text = write_imports(text, imports, is_commonjs, &write);
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
         let is_marked = file.declarations.declares_globals || is_beside_bundle;
         if let Some(outdir) = outdir.filter(|_| is_marked) {

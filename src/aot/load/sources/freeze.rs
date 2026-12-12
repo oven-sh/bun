@@ -145,6 +145,7 @@ pub(crate) fn freeze_sources(
         files_left_on_disk: Vec::new(),
         replaces_promise: OnceLock::new(),
         holds_source_paths: Default::default(),
+        platform: input.options.aot.platform,
     };
     let linkable_files = || file_ids(file_count).filter(|&file| is_linkable(files, file));
     if !are_all_different(linkable_files().map(|file| sources.public_path(file))) {

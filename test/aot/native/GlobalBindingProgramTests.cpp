@@ -63,9 +63,9 @@ static void testWorkerHasItsOwnRecords(LoadedProgram& program)
     AOT_TEST_CHECK(first.runtime.bindings.globalBindings && second->runtime.bindings.globalBindings);
     AOT_TEST_CHECK(first.runtime.bindings.globalBindings != second->runtime.bindings.globalBindings);
     for (Instance* instance : { &first, second }) {
-        AOT_TEST_CHECK(instance->runtime.bindings.globalBindings == instance->tableAt<GlobalBinding>(InstanceLayout::offsetOfGlobalBindings(tables.instanceSizes)));
-        AOT_TEST_CHECK(instance->prefix().builtinCells == instance->tableAt<JSCell*>(InstanceLayout::offsetOfBuiltinCells));
-        AOT_TEST_CHECK(instance->builtins.hostValues == instance->tableAt<EncodedJSValue>(InstanceLayout::offsetOfBuiltinValues));
+        AOT_TEST_CHECK(instance->runtime.bindings.globalBindings == instance->tableAt<GlobalBinding>(instancePagesOfThisRuntime.offsetOfGlobalBindings(tables.instanceSizes)));
+        AOT_TEST_CHECK(instance->prefix().builtinCells == instance->tableAt<JSCell*>(instancePagesOfThisRuntime.offsetOfBuiltinCells()));
+        AOT_TEST_CHECK(instance->builtins.hostValues == instance->tableAt<EncodedJSValue>(instancePagesOfThisRuntime.offsetOfBuiltinValues()));
     }
 
     uint32_t number = recordOf(program, "shared"_s, true);

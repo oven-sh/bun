@@ -394,7 +394,7 @@ pub fn compile(
     let request = EngineRequest {
         options: options.aot,
         identity: options.executable_identity,
-        image_form: options.image_form,
+        target_runtime: options.target_runtime,
         thread_count: options.thread_count(),
         lists_inlined_strings: options.lists_modules,
     };
@@ -501,6 +501,8 @@ impl<'a> Build<'a> {
                 Some(TargetPlatform::Darwin) => Platforms::DARWIN,
                 Some(TargetPlatform::Linux) => Platforms::LINUX,
                 Some(TargetPlatform::Windows) => Platforms::WINDOWS,
+                Some(TargetPlatform::FreeBsd) => Platforms::FREEBSD,
+                Some(TargetPlatform::Android) => Platforms::ANDROID,
             },
             limits,
             diagnostics: Diagnostics::new(),
@@ -662,6 +664,7 @@ impl<'a> Build<'a> {
         } else {
             order_names::put_listed_names(order_files, &output.texts)
         };
+        let target_runtime = self.options.target_runtime;
         let clock = &mut self.clock;
         let provider = self.provider;
         let paths = PathsOfProgram {
@@ -678,8 +681,13 @@ impl<'a> Build<'a> {
             || {
                 clock.stop();
                 let entered = Instant::now();
-                let engine =
-                    engine::compile(bytes, engine_options, &mut output.texts, &order_files);
+                let engine = engine::compile(
+                    bytes,
+                    engine_options,
+                    &mut output.texts,
+                    &order_files,
+                    target_runtime,
+                );
                 (engine, entered.elapsed())
             },
         );

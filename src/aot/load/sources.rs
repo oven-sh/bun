@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use bun_ast::{Loader, Location};
 use bun_builtin_sources::{Manifest, VIRTUAL_ROOT};
+use bun_options_types::aot_options::{TargetPlatform, spell_for_target};
 use bun_paths::is_absolute;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{CallId, ExprId, ExprKind, File, PropKey, UnOp};
@@ -24,7 +25,7 @@ use crate::builtins::{Resolved, ResolvedBuiltins, RuntimeFunction, RuntimeModule
 use crate::diagnostics::{FileDiagnostic, LoadMessages};
 use crate::load::contents::FileContents;
 use crate::load::contents::load_names::NamedModule;
-use crate::load::module_paths::compute_display_path;
+use crate::load::module_paths::{compute_display_path, with_separators_of_host};
 #[cfg(test)]
 use crate::load::project::ProjectId;
 use crate::lower;
@@ -284,6 +285,7 @@ pub struct Sources {
     files_left_on_disk: Vec<FileId>,
     replaces_promise: OnceLock<bool>,
     holds_source_paths: Arc<AtomicBool>,
+    platform: Option<TargetPlatform>,
 }
 
 impl Sources {
@@ -390,7 +392,7 @@ impl Sources {
     pub fn source_path(&self, file: FileId) -> Option<Vec<u8>> {
         let path = self.find_source_path(file)?;
         self.holds_source_paths.store(true, Ordering::Relaxed);
-        Some(path)
+        Some(spell_for_target(self.platform, &path).into_owned())
     }
 
     pub(crate) fn find_files_left_on_disk(
@@ -401,6 +403,7 @@ impl Sources {
         let (true, Some(root)) = (self.hides_source_paths, &self.root_of_executable) else {
             return;
         };
+        let root = with_separators_of_host(root, root.starts_with(b"B:/"));
         let path_of = |file: FileId| files.module(file).path.text;
         // Their `__filename` is their path in the executable. Data is loaded by either path, and `fs` reads it by the one on the disk alone.
         let mut loaded_as_code = FxHashSet::default();
@@ -423,7 +426,7 @@ impl Sources {
             let is_module = has_ending && (is_code(loader) || loader == Loader::Json);
             !is_module
                 && !loaded_as_code.contains(path_of(file))
-                && !bun_paths::to_portable(&entry.public_path).starts_with(root)
+                && !entry.public_path.starts_with(&root)
                 && !may_be_embedded(&entry.diagnostic_path)
                 && !self.entry_points.iter().any(|it| it.file == file)
         });

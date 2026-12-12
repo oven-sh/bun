@@ -20,14 +20,15 @@ pub mod testing;
 use crate::bundle_v2::{BundleV2, FileMap, JSBundlerPlugin, dispatch};
 use crate::{EventLoop, OutputFile, Transpiler};
 use bun_aot::BuildFailed;
-use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetImageForm};
+use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetRuntime};
 use bun_aot::module_list::ModuleList;
 use bun_aot::report::SourceTexts;
 use bun_aot::statistics::{Stage, Statistics};
 use bun_ast::Log;
 use bun_options_types::aot_options::AotOptions;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
+    BuildPaths, BuildPathsWithSlashes, FurtherPackageName, PackageName, PathAlias,
+    add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
@@ -53,7 +54,7 @@ pub struct AotBuildRequest<'r, 'a> {
     pub assets: &'r [Box<[u8]>],
     pub options: &'r AotOptions,
     pub executable_identity: ExecutableIdentity,
-    pub image_form: Option<TargetImageForm>,
+    pub target_runtime: TargetRuntime<'r>,
     pub module_prefix: &'r [u8],
     /// The absolute path of the executable that the build writes.
     pub outfile: Option<&'r [u8]>,
@@ -120,7 +121,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         options: aot,
         executable_identity,
-        image_form,
+        target_runtime,
         module_prefix,
         outfile,
         replaced_file,
@@ -143,7 +144,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         aot,
         executable_identity,
-        image_form,
+        target_runtime,
         module_prefix,
         typescript_libs,
         file_map,
@@ -233,11 +234,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
             let written = compilation.names_of_worker_files.iter();
-            let written: Vec<BuildPaths<'_>> = written
-                .map(|it| paths(&it.source_path, &it.public_path))
-                .collect();
+            let written = written.map(|it| paths(&it.source_path, &it.public_path));
+            let written = BuildPathsWithSlashes::new(module_prefix, written);
             let names = found_beside_engine.of_entry_points_and_folders;
-            let names = add_written_names(names, &written, &entry_points);
+            let names = add_written_names(names, &written.to_vec(), &entry_points);
             (names, found_beside_engine.path_aliases)
         }
         Ok(_) | Err(_) => (Vec::new(), Vec::new()),

@@ -1,4 +1,5 @@
 use bun_core::strings;
+use bun_options_types::aot_options::spell_for_target;
 use bun_sema::atom::{Atom, number_to_string};
 use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, SymbolId};
 use bun_sema::fold::{Constant, FoldedValue};
@@ -371,16 +372,17 @@ impl ContentsScan<'_, '_> {
             return None;
         }
         let file = source_path_of(path);
-        match variable {
-            CommonJsVariable::Filename => Some(file),
+        let on_this_machine = match variable {
+            CommonJsVariable::Filename => file,
             CommonJsVariable::Dirname => {
                 let folder = find_folder(&with_separators_of_program(&file))?.to_vec();
-                Some(bun_paths::to_native(&folder).into_owned())
+                bun_paths::to_native(&folder).into_owned()
             }
             CommonJsVariable::Require | CommonJsVariable::Module | CommonJsVariable::Exports => {
-                None
+                return None;
             }
-        }
+        };
+        Some(spell_for_target(self.input.platform, &on_this_machine).into_owned())
     }
 
     fn find_builtin_named(&self, expression: ExprId) -> Option<BuiltinId> {

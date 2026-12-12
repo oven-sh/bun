@@ -626,7 +626,7 @@ pub(crate) mod js_bundler {
                     .chain(with_key("order", &self.order))
                     .chain(with_key("record-order", &self.record_order))
                     .collect(),
-                is_cross_compile: !compile.compile_target.is_this_bun(),
+                target: compile.compile_target,
                 exec_argv: &compile.exec_argv.list,
             }
         }
@@ -1686,7 +1686,9 @@ pub(crate) mod js_bundler {
                         }
                         ensure_compiler(global_this)?;
                         this.format = options::Format::Esm;
-                        compile.compile_target = CompileTarget::default();
+                        if compile.compile_target.is_this_bun() {
+                            compile.compile_target = CompileTarget::default();
+                        }
                     } else if compile.executable_path.list.is_empty()
                         && compile.compile_target.is_default()
                     {

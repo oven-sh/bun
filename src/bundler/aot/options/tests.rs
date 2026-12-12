@@ -67,7 +67,7 @@ fn convert<R>(
         assets: &[],
         aot: &aot,
         executable_identity: ExecutableIdentity([0; 16]),
-        image_form: None,
+        target_runtime: Default::default(),
         module_prefix: b"/$bunfs/root/",
         typescript_libs: Libs::Directory(b"/project"),
         file_map: case.file_map,

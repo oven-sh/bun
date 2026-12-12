@@ -17,6 +17,7 @@ use crate::section::{SectionError, find_known_section};
 const MAGIC: &[u8; 8] = b"BUNBLTNS";
 const FORMAT_VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 48;
+pub const OFFSET_OF_PORTABLE_SOURCE_STAMP: usize = 44;
 const RECORD_SIZE: usize = 6 * 4;
 
 #[derive(Debug, thiserror::Error, strum::IntoStaticStr, PartialEq, Eq)]

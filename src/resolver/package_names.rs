@@ -2,6 +2,7 @@
 
 use bun_sort::SharedSort;
 use core::ops::DerefMut;
+use std::borrow::Cow;
 
 use bun_ast::{ImportKind, Log};
 use bun_core::scoped::SetForScope;
@@ -10,7 +11,7 @@ use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
     ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
-    public_path_from_root,
+    public_path_from_root, public_path_with_slashes,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -20,6 +21,26 @@ use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
 pub struct BuildPaths<'a> {
     pub source_path: &'a [u8],
     pub public_path: &'a [u8],
+}
+
+pub struct BuildPathsWithSlashes<'a>(Vec<(&'a [u8], Cow<'a, [u8]>)>);
+
+impl<'a> BuildPathsWithSlashes<'a> {
+    pub fn new(public_root: &[u8], paths: impl Iterator<Item = BuildPaths<'a>>) -> Self {
+        let respelled = paths.map(|it| {
+            let public_path = public_path_with_slashes(public_root, it.public_path);
+            (it.source_path, public_path)
+        });
+        Self(respelled.collect())
+    }
+
+    pub fn to_vec(&self) -> Vec<BuildPaths<'_>> {
+        let paths = self.0.iter().map(|(source_path, public_path)| BuildPaths {
+            source_path,
+            public_path,
+        });
+        paths.collect()
+    }
 }
 
 /// `compiled_program::CompiledPackageName`, with positions in the list of entry points that was asked about.
@@ -944,5 +965,16 @@ mod tests {
             above(b"/work/shared/lib", b"/$bunfs/_.._/_.._/shared/lib"),
             outside
         );
+    }
+
+    #[test]
+    fn only_the_public_path_gets_slashes() {
+        let paths = |public_path| BuildPaths {
+            source_path: b"C:\\app\\a.js",
+            public_path,
+        };
+        let written = [paths(b"B:\\~BUN\\root\\a.js")];
+        let respelled = BuildPathsWithSlashes::new(b"B:/~BUN/root/", written.into_iter());
+        assert_eq!(respelled.to_vec(), [paths(b"B:/~BUN/root/a.js")]);
     }
 }

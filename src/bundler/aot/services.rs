@@ -20,7 +20,7 @@ use bun_resolver::compiled_program::{RefusedData, encode_refused_data};
 use bun_resolver::options::{ExternalModules, Packages};
 use bun_resolver::package_json::Status;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, RefusedName,
+    BuildPaths, BuildPathsWithSlashes, FurtherPackageName, PackageName, PathAlias, RefusedName,
 };
 use bun_resolver::{DataURL, GlobalCache, Resolver, ResultUnion};
 use bun_sema::atom::Interner;
@@ -643,18 +643,19 @@ impl SourceProvider for BundlerServices {
             source_path,
             public_path,
         };
+        // The resolver goes by the separators of this machine, among which is the slash.
+        let prefix = &self.context.module_prefix;
         let entry_points = paths.entry_points.iter();
-        let entry_points: Vec<BuildPaths<'_>> = entry_points
-            .map(|it| pair(&it.source_path, &it.public_path))
-            .collect();
+        let entry_points = entry_points.map(|it| pair(&it.source_path, &it.public_path));
+        let entry_points = BuildPathsWithSlashes::new(prefix, entry_points);
         let folders = paths.folders.iter();
-        let folders: Vec<BuildPaths<'_>> = folders
-            .map(|it| pair(&it.source_path, &it.public_path))
-            .collect();
+        let folders = folders.map(|it| pair(&it.source_path, &it.public_path));
+        let folders = BuildPathsWithSlashes::new(prefix, folders);
         let files = paths.program_files.iter();
-        let files: Vec<BuildPaths<'_>> = files
-            .map(|it| pair(&it.source_path, &it.public_path))
-            .collect();
+        let files = files.map(|it| pair(&it.source_path, &it.public_path));
+        let files = BuildPathsWithSlashes::new(prefix, files);
+        let (entry_points, folders, files) =
+            (entry_points.to_vec(), folders.to_vec(), files.to_vec());
         // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
         // The compiler has its own log, so no other thread uses `resolver.log`.
         let resolver = unsafe {
@@ -676,6 +677,9 @@ impl SourceProvider for BundlerServices {
                     resolver.find_names_that_lead_outside(&files, &entry_points);
             }
             if wanted.loads_code_from_disk && !files.is_empty() {
+                let files: Vec<BuildPaths<'_>> = (paths.program_files.iter())
+                    .map(|it| pair(&it.source_path, &it.public_path))
+                    .collect();
                 let root = pair(&wanted.root_directory, &self.context.module_prefix);
                 names.further = resolver.find_further_package_names(&files, root);
             }

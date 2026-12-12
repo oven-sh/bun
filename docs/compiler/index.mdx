@@ -20,13 +20,13 @@ Hello world!
 
 ## Two ways to compile
 
-|                         | `bun build --compile`         | `bun compile`             |
-| ----------------------- | ----------------------------- | ------------------------- |
-| The executable contains | Your bundled JavaScript       | Machine code              |
-| It runs                 | With the JIT, like `bun run`  | Without a JIT             |
-| TypeScript types        | Removed, never checked        | Checked, then used        |
-| Builds for              | Any platform, with `--target` | The platform you build on |
-| Status                  | Stable                        | Experimental              |
+|                         | `bun build --compile`         | `bun compile`      |
+| ----------------------- | ----------------------------- | ------------------ |
+| The executable contains | Your bundled JavaScript       | Machine code       |
+| It runs                 | With the JIT, like `bun run`  | Without a JIT      |
+| TypeScript types        | Removed, never checked        | Checked, then used |
+| Builds for              | Any platform, with `--target` | Any platform, too  |
+| Status                  | Stable                        | Experimental       |
 
 `bun build --compile` runs nearly everything that `bun run` runs. `bun compile` is short for `bun build --compile --aot`. Your program starts faster and a large application uses less memory, but [a few things differ from `bun run`](/compiler/compatibility).
 

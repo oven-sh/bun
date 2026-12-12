@@ -13,12 +13,24 @@ const IDENTITY: ExecutableIdentity = ExecutableIdentity(*b"0123456789abcdef");
 const THREAD_COUNT: NonZeroUsize = NonZeroUsize::new(7).unwrap();
 const TEXT: &[u8] = b"text";
 const REFUSAL: &[u8] = b"the engine knows no such word";
+const DESCRIPTION_OF_X86_64: &[u8] = b"x86-64";
+const WORD_OF_X86_64: &[u8] = b"cpu=nehalem";
 
-pub(super) fn fake_initialize_options(options: &mut CompileOptions) {
-    *options = CompileOptions {
+/// SAFETY: `options` is valid for writes, and `target_runtime` for reads.
+pub(super) unsafe fn fake_initialize_options(
+    options: *mut CompileOptions,
+    target_runtime: BunAOTBytes,
+) {
+    let mut record = CompileOptions {
         size: size_of::<CompileOptions>() as u32,
         ..zeroed()
     };
+    // SAFETY: the caller's promise.
+    if unsafe { target_runtime.as_slice::<u8>() } == DESCRIPTION_OF_X86_64 {
+        record.target.architecture = Architecture::X86_64;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { options.write(record) };
 }
 
 /// SAFETY: `options` is valid for reads and writes, `word` for reads, and `message` for writes of `capacity` bytes.
@@ -34,6 +46,9 @@ pub(super) unsafe fn fake_apply_option_word(
         record.checks |= CheckSet::VALIDATE;
         return 0;
     }
+    if text == WORD_OF_X86_64 && record.target.architecture == Architecture::X86_64 {
+        return 0;
+    }
     // SAFETY: the caller's promise, and no more than `capacity` bytes are written.
     unsafe { message.copy_from_nonoverlapping(REFUSAL.as_ptr(), REFUSAL.len().min(capacity)) };
     REFUSAL.len()
@@ -47,7 +62,7 @@ fn request_for(options: &AotOptions, thread_count: NonZeroUsize) -> EngineReques
     EngineRequest {
         options,
         identity: IDENTITY,
-        image_form: None,
+        target_runtime: TargetRuntime::default(),
         thread_count,
         lists_inlined_strings: false,
     }
@@ -295,22 +310,6 @@ fn engine_defaults_are_preserved() {
 }
 
 #[test]
-fn image_form_of_the_target_replaces_the_default() {
-    let options = AotOptions::default();
-    let mut request = request_for(&options, THREAD_COUNT);
-    let mut record: CompileOptions = zeroed();
-    record.target.image_form = ImageForm::PositionIndependent;
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::PositionIndependent);
-    request.image_form = Some(TargetImageForm::Absolute);
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::Absolute);
-    request.image_form = Some(TargetImageForm::PositionIndependent);
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::PositionIndependent);
-}
-
-#[test]
 fn heap_size_replaces_default_reference_width() {
     let huge_heap = AotOptions {
         heap: HeapSize::Huge,
@@ -343,7 +342,7 @@ fn metafile_lists_inlined_strings() {
     let options = AotOptions::default();
     let mut request = request_for(&options, NonZeroUsize::MIN);
     request.lists_inlined_strings = true;
-    let mut record = default_record();
+    let mut record = default_record(TargetRuntime::default());
     fill_record(&mut record, &request);
     assert_eq!(record.reports, ReportSet::INLINED_STRINGS);
 }
@@ -420,15 +419,38 @@ fn rejected_word_is_an_error() {
 
 #[test]
 fn word_is_checked_after_earlier_words() {
-    assert_eq!(check_option_word(&[], b"check=Validate"), Ok(()));
+    assert_eq!(check_option_word(&[], b"check=Validate", None), Ok(()));
     assert_eq!(
-        check_option_word(&boxed_words(&[b"check=Validate"]), b"check=Valid"),
+        check_option_word(&boxed_words(&[b"check=Validate"]), b"check=Valid", None),
         Err(refusal_of(b"check=Valid"))
     );
     assert_eq!(
-        check_option_word(&boxed_words(&[b"check=Valid"]), b"check=Validate"),
+        check_option_word(&boxed_words(&[b"check=Valid"]), b"check=Validate", None),
         Err(refusal_of(b"check=Valid"))
     );
+}
+
+#[test]
+fn word_is_checked_for_the_processor_of_the_target() {
+    let check = |architecture| check_option_word(&[], WORD_OF_X86_64, Some(architecture));
+    assert_eq!(check(TargetArchitecture::X64), Ok(()));
+    assert_eq!(
+        check(TargetArchitecture::Arm64),
+        Err(refusal_of(WORD_OF_X86_64))
+    );
+}
+
+#[test]
+fn description_of_the_target_decides_the_defaults() {
+    let options = AotOptions::default();
+    let mut request = request_for(&options, THREAD_COUNT);
+    let architecture_of = |request: &EngineRequest<'_>| {
+        let engine_options = EngineOptions::new(request).unwrap();
+        engine_options.record.target.architecture
+    };
+    assert_eq!(architecture_of(&request), Architecture::ARM64);
+    request.target_runtime = TargetRuntime(DESCRIPTION_OF_X86_64);
+    assert_eq!(architecture_of(&request), Architecture::X86_64);
 }
 
 #[test]

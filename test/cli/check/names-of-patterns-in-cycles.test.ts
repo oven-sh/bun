@@ -17,7 +17,7 @@ const circularReturn = (name: string) =>
 const circularName = (name: string) =>
   `error TS7022: '${name}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.`;
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1. TypeScript 7.0.2 reports the same, and TS7022 for `b` of the array pattern.
 test.concurrent.each<[string, string, string[]]>([
   [
     "two names of an object pattern",
@@ -34,6 +34,9 @@ export const save = async () => {
       `a.ts(3,15): ${circularName("name")}`,
     ],
   ],
+  // TypeScript 7.1 checks what `first` returns before it resolves the return type of `first`, so the cycle starts at
+  // `second`. `first` gets its return type while `a` is resolved, and `b` finds it. In 7.0.2 the cycle starts at
+  // `first`, which is still being resolved when `b` asks for its return type, so `b` has TS7022 too.
   [
     "two names of an array pattern",
     `export function first() {
@@ -48,7 +51,6 @@ export function second() {
       `a.ts(1,17): ${circularReturn("first")}`,
       `a.ts(4,17): ${circularReturn("second")}`,
       `a.ts(5,10): ${circularName("a")}`,
-      `a.ts(5,13): ${circularName("b")}`,
     ],
   ],
   [

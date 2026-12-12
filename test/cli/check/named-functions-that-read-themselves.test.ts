@@ -1,4 +1,5 @@
-// The return type of a function that reads a property of its own name is circular (TS7023), except where it is an argument: its context has asked for the type already.
+// A function that reads a property of its own name gets TS2339 for the missing property, and its return type is
+// inferred all the same: the message, which prints the function's type, waits until the file has been checked.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -7,7 +8,10 @@ const tsconfig = JSON.stringify({
   compilerOptions: { strict: true, noEmit: true, target: "esnext", module: "esnext", lib: ["esnext"], types: [] },
 });
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1. 7.0.2 prints the message where the property is read, in the middle of the
+// inference of the return type, so it also has TS7023 in the last three cases: at the function's name, or at the
+// variable's for the function without one. It has none where the function is an argument, whose context has asked for
+// the type already.
 test.concurrent.each<[string, string, string[]]>([
   [
     "an argument",
@@ -27,19 +31,19 @@ export const run = () => [call(function item(n) { return item.id + ""; }, 1)];
     "a variable",
     `export const item = function () { return item.id + ""; };
 `,
-    ["(1,14) TS7023", "(1,47) TS2339"],
+    ["(1,47) TS2339"],
   ],
   [
     "a property",
     `export const box = { item: function item(n: number) { return item.id + ""; } };
 `,
-    ["(1,37) TS7023", "(1,67) TS2339"],
+    ["(1,67) TS2339"],
   ],
   [
     "a function declaration",
     `export function item() { return item.id + ""; }
 `,
-    ["(1,17) TS7023", "(1,38) TS2339"],
+    ["(1,38) TS2339"],
   ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-named-functions-that-read-themselves", { "tsconfig.json": tsconfig, "main.ts": program });

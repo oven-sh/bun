@@ -1,6 +1,6 @@
 //! A block that has a page to itself: more than 512 KiB, aligned to more than a slice, or sampled.
 
-use crate::arena::{self, Claim, Contents, Span};
+use crate::arena::{self, Claim, Contents, Source, Span};
 use crate::cell::Plain;
 use crate::class::{self, HUGE, MAX_RUN_BLOCK, SLICE, UNIT};
 use crate::page::Page;
@@ -64,19 +64,27 @@ pub(crate) fn allocate(
     }
     let size = class::good_size(size);
     let slices = size.div_ceil(SLICE);
-    let only = shard.heap().arena.get();
+    let source = shard.heap().source(HUGE, slices)?;
+    let slices = match source {
+        Source::Cells(cells) => cells.slices,
+        _ => slices,
+    };
     os::tls::get().read_inbox();
     let claim = match align {
-        ..=SLICE => arena::claim(only, slices, slices, size <= UNIT)?,
-        _ => arena::claim_aligned(only, slices, align)?,
+        ..=SLICE => arena::claim(source, slices, slices, size <= UNIT)?,
+        _ => arena::claim_aligned(source, slices, align)?,
     };
+    let is_ordinary = matches!(source, Source::Shared | Source::Domain(_));
     // The block begins less than a unit into the claim.
-    let claim = match zero && only.is_none() && slices > 1 && !cfg!(bun_asan) {
+    let claim = match zero && is_ordinary && slices > 1 && !cfg!(bun_asan) {
         true => arena::zeroed(claim, size + UNIT, align)?,
         false => claim,
     };
     // Buffers that all start on a system page compete for the same cache sets.
-    let colors = ((claim.span.size() - size) / COLOR + 1).min(UNIT / COLOR);
+    let colors = match source {
+        Source::Cells(_) => 1,
+        _ => ((claim.span.size() - size) / COLOR + 1).min(UNIT / COLOR),
+    };
     let offset = (shard.pages_created[HUGE].get() as usize % colors * COLOR) & !(align - 1);
     let usable = match size {
         ..=MAX_RUN_BLOCK => size,

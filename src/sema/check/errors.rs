@@ -5,7 +5,7 @@
 //! reported. A false negative is better than a false positive.
 
 use super::aot::{DiagnosticClass, DiagnosticSubject};
-use super::enclosing_declaration::Enclosing;
+use super::enclosing_declaration::{Enclosing, EnclosingModuleSpecifier};
 use super::errors_aliases::Directives;
 use super::errors_names_and_exports::fully_qualified_name;
 use super::errors_operators::has_empty_object_intersection;
@@ -16,6 +16,7 @@ use crate::bind::{
     ClassOwner, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
     ScopeKind,
 };
+use crate::content_mapper::Fidelity;
 use crate::program::SymbolTable;
 use crate::util::{PositionSet, SharedSort};
 use bun_core::current_work;
@@ -92,12 +93,40 @@ impl Checked {
     }
 }
 
+/// `ReportsUnnecessary`
+fn reports_unnecessary(code: u32) -> bool {
+    matches!(
+        code,
+        2695 | 6133 | 6138 | 6192 | 6196 | 6198 | 6199 | 7027 | 7028
+    )
+}
+
 impl Program<'_> {
     /// The files that `Requested::All` left without `GetDeclarationDiagnostics`, in program order.
     pub fn take_declarations_left(&self) -> Vec<FileId> {
         let mut left = std::mem::take(&mut *self.declarations_left.lock());
-        left.shared_sort_unstable_by_key(|&file| self.files.rank_of_file(file));
+        left.shared_sort_unstable_by_key(|&file| self.files.index_in_program(file));
         left
+    }
+
+    /// See `Checker::note_search_of_program`.
+    pub fn has_searched_program(&self, file: FileId) -> bool {
+        self.files_that_search_program.lock().contains(&file)
+    }
+
+    /// See `Checker::note_effect_on_errors_of`. In no order.
+    pub fn take_files_that_share_errors(&self) -> Vec<FileId> {
+        self.files_that_share_errors.lock().drain().collect()
+    }
+
+    /// See `Checker::note_reported_once`. In no order.
+    pub fn take_files_reporting_once(&self) -> Vec<FileId> {
+        self.files_reporting_once.lock().drain().collect()
+    }
+
+    /// The file and a hash of each circularity error that a committed task has met, even if it isn't reported. In no order.
+    pub fn take_cycles_met(&self) -> Vec<(FileId, u64)> {
+        std::mem::take(&mut *self.cycles_met.lock())
     }
 
     /// Call when a task commits. The first file in program order that got to a name decides.
@@ -122,6 +151,29 @@ impl Program<'_> {
         for (union, rank) in unions.drain() {
             let first = awaited.entry(union).or_insert(rank);
             *first = rank.min(*first);
+        }
+    }
+
+    /// Call before the first task. `orders`: every file is checked in full, in the order of `Files::rank_of_file`, by
+    /// this program alone. Then its tasks order the clones of a type parameter as tsgo creates them, see
+    /// `Checker::place_created`. Otherwise by what they are, which needs no file to be checked.
+    pub fn order_clones_as_created(&self, orders: bool) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.orders_clones_as_created.store(orders, ordering);
+    }
+
+    /// Adds the places that a task has noted for cloned type parameters, with the commit that follows a file.
+    pub(super) fn note_clones_created(&self, clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>) {
+        if clones.is_empty() {
+            return;
+        }
+        let mut created = self.clones_created.lock();
+        for (clone, (place, _)) in clones.drain() {
+            // Only the task that created it has a task-local one.
+            if !clone.is_local() {
+                let first = created.entry(clone).or_insert(place);
+                *first = place.min(*first);
+            }
         }
     }
 
@@ -156,9 +208,7 @@ impl Program<'_> {
             // Diagnostics for nodes `checkSourceFile` never reaches aren't reported, whichever task evaluated them.
             let is_checked = |d: &Reported| {
                 let mut never_checked = checked.never_checked.iter();
-                d.by_emit
-                    || d.by_another_node
-                    || !never_checked.any(|&(from, to)| (from..to).contains(&d.start))
+                d.by_another_node || !never_checked.any(|&(from, to)| (from..to).contains(&d.start))
             };
             out.extend(self.take_buffer(file).into_iter().filter(is_checked));
             // The check of a file in between may have reported it before the first one committed.
@@ -195,6 +245,36 @@ impl Program<'_> {
             });
             let expected = checked.expected_errors.into_iter();
             out.extend(expected.filter(|unused| used.binary_search(&unused.start).is_err()));
+            if let Some(mapped) = self.files.module(file).content_mapped {
+                // `applyContentMapperDiagnosticDirectives`
+                let mut is_used = vec![false; mapped.directives.len()];
+                out.retain(|d| {
+                    let mut directives = mapped.directives.iter();
+                    let suppressing = directives
+                        .position(|it| (it.virtual_start..it.virtual_end).contains(&d.start));
+                    if let Some(at) = suppressing {
+                        is_used[at] = true;
+                    }
+                    suppressing.is_none()
+                });
+                let unused = mapped.directives.iter().zip(is_used);
+                let unused = unused
+                    .filter(|it| !it.1)
+                    .filter_map(|it| it.0.if_unused.as_ref());
+                out.extend(unused.map(|d| Reported {
+                    end: d.end,
+                    ..Reported::external(file, d)
+                }));
+                // `filterAndSortDiagnostics`: generated code that nobody wrote isn't reported as unused.
+                if let Some(span_map) = &mapped.span_map {
+                    out.retain(|d| {
+                        d.is_external
+                            || !reports_unnecessary(d.code)
+                            || span_map.virtual_to_original_span(d.start, d.end).fidelity
+                                != Fidelity::None
+                    });
+                }
+            }
             out.extend(checked.include);
         }
         // No comment directive suppresses `GetSyntacticDiagnostics` or `GetDeclarationDiagnostics`.
@@ -261,6 +341,19 @@ impl PartialEq for Container {
     }
 }
 
+/// See `Checker::module_member_of_alias_declaration`.
+#[derive(Copy, Clone)]
+pub(super) struct ModuleMember {
+    module: Sym,
+    name: Atom,
+    /// Where the name starts in the file of the declaration: `node.PropertyNameOrName()`.
+    start: u32,
+    /// The importing file, and the syntax its specifier is emitted as (`getEmitSyntaxForModuleSpecifierExpression`).
+    usage: (FileId, ResolutionMode),
+    /// The importing file and `GetModeForUsageLocation` of its specifier, for `error_no_module_member_symbol`.
+    node: (FileId, Option<ResolutionMode>),
+}
+
 /// See `Checker::forget_nodes_of_leaf`.
 #[derive(Default)]
 pub(super) struct CheckedLeaves {
@@ -293,7 +386,6 @@ impl Checker<'_, '_> {
         let is_kept = |file: FileId| !leaves.contains(file.idx());
         self.discriminated.retain(|key, _| is_kept(key.0));
         self.conditional_roots.retain(|key, _| is_kept(key.0));
-        self.non_existent_properties.retain(|key, _| is_kept(key.0));
         self.rechecked_exprs.retain(|key, _| is_kept(key.0));
         self.rechecked_members.retain(|key, _| is_kept(key.0));
         self.late_bound_members.retain(|key, _| is_kept(key.0.file));
@@ -316,7 +408,6 @@ impl Checker<'_, '_> {
     fn entries_by_node(&self) -> usize {
         self.discriminated.len()
             + self.conditional_roots.len()
-            + self.non_existent_properties.len()
             + self.rechecked_exprs.len()
             + self.rechecked_members.len()
             + self.late_bound_members.len()
@@ -334,8 +425,22 @@ impl Checker<'_, '_> {
         self.is_type_checked = true;
     }
 
+    /// Begins a visit of `file` that only calls `infer_ahead`, while another task checks that file.
+    pub fn begin_ahead_of(&mut self, file: FileId) {
+        self.begin_stack_of_file();
+        self.begin_visit(file);
+        self.is_ahead = true;
+        self.set_first_in_order(false, false);
+        self.set_first_in_round(false);
+        self.wait_for_evaluations(true);
+    }
+
     fn begin_visit(&mut self, file: FileId) {
         self.references_of_declared_aliases.clear();
+        self.member_types_asked.clear();
+        self.iterations_asked.clear();
+        self.generators_compared.clear();
+        self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file
             && self.files().module(previous).is_leaf
@@ -357,7 +462,6 @@ impl Checker<'_, '_> {
         self.forget_rejected();
         self.forget_unwound();
         self.side_effect_free.get_mut().clear();
-        self.context_sensitive_functions.get_mut().clear();
         self.task.work_trap.set(WORK_TRAP_DISARMED);
         self.limits_in_earlier_files += self.limits + self.instantiation_limit_hits;
         self.limits = 0;
@@ -376,6 +480,8 @@ impl Checker<'_, '_> {
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
+        self.signatures_resolved_by_walk = 0;
+        self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
         self.aliases_of_properties.0 = FileId(u32::MAX);
@@ -415,10 +521,33 @@ impl Checker<'_, '_> {
         // `GetSyntacticDiagnostics` and `getBindAndCheckDiagnosticsWithChecker` are separate. Only the second depends
         // on whether the file is checked.
         self.report_hir_diagnostics(file, &[DiagnosticKind::Parse, DiagnosticKind::Js]);
+        // `ParseResult` and `parseContentMappedFile` add these to the file's parse errors.
+        if let Some(mapped) = self.files().module(file).content_mapped {
+            let external = mapped.diagnostics.iter();
+            let external = external.map(|d| Reported::external(file, d));
+            let failure = mapped.error.iter();
+            let failure = failure.map(|problem| Reported::at_start_of_file(file, problem));
+            self.reported.extend(external.chain(failure));
+        }
+        // `getContentMapperModuleFormatDiagnostic`. It isn't one of the file's parse errors, so grammar errors are
+        // still reported.
+        if let Some(problem) = self.files().module_format_problem(file) {
+            let problem = Reported::at_start_of_file(file, problem);
+            self.reported.push(problem);
+        }
         self.get_additional_js_syntactic_diagnostics(file);
         // `getBindAndCheckDiagnostics` doesn't report anything for a JSON file.
         let is_json = hir.kind == FileKind::Json;
         let is_checked = match self.expected {
+            #[cfg(feature = "baselines")]
+            _ if matches!(
+                self.files().options.visits,
+                crate::resolve::Visits::WithoutCheck(_)
+            ) =>
+            {
+                self.leave_unchecked();
+                false
+            }
             Requested::All => true,
             // In such a file the types depend on what was checked earlier, and the lint rules don't query in file
             // order.
@@ -432,6 +561,15 @@ impl Checker<'_, '_> {
             if self.expected == Requested::All {
                 self.emit_resolver_links = Default::default();
                 if !self.files().is_earlier_output(file) {
+                    // `emitJSFile` comes before `emitDeclarationFile`, also for a file that isn't checked.
+                    if self.emits_first() {
+                        // Any other unchecked file is only visited first if no file is checked.
+                        if !is_json {
+                            self.ask_before_check();
+                        }
+                        self.run_script_transformers(file);
+                        self.reported.clear();
+                    }
                     declaration = self.get_declaration_diagnostics(file);
                 }
             }
@@ -451,20 +589,13 @@ impl Checker<'_, '_> {
         }
         self.report_hir_diagnostics(file, &[DiagnosticKind::Checker]);
         self.emit_resolver_links = Default::default();
-        if self.emits_first() {
-            let from = self.reported.len();
-            self.is_emitting = true;
-            self.mark_linked_references_recursively(file);
-            self.mark_property_aliases_referenced(file);
-            self.inline_const_enums(file);
-            self.is_emitting = false;
-            for d in self.reported.iter_mut().skip(from) {
-                d.by_emit = true;
-            }
-        }
-        self.check_required_global_types(Some(file));
         self.save_deferred_diagnostics = true;
         let logged = self.task.diagnostics.len();
+        self.ask_before_check();
+        if self.emits_first() {
+            self.run_script_transformers(file);
+        }
+        self.check_required_global_types(Some(file));
         self.check_source_file(file);
         // The file will be rechecked, so skip the remaining passes.
         if self.task.was_discarded() {
@@ -478,7 +609,6 @@ impl Checker<'_, '_> {
         self.report_unresolved_identifiers();
         self.check_property_accesses(file);
         self.check_calls(file);
-        self.check_unused(file);
         self.check_grammar(file);
         self.check_duplicates(file);
         self.check_jsx(file);
@@ -500,19 +630,18 @@ impl Checker<'_, '_> {
         self.check_enums_and_names(file);
         self.report_unresolved_identifiers();
         self.check_external_emit_helpers(file);
+        self.resolve_names_in_dead_code(file);
+        // `checkUnusedIdentifiers` comes last in `checkSourceFile`: every pass above resolves nodes, which marks symbols.
+        self.check_unused(file);
         // Removes the diagnostics reported for misplaced decorators.
         self.report_decorators(file);
         self.check_strict_mode_statements(file);
         let dead_code = self.never_check_dead_code(file);
-        // `checkWithStatement`, `checkReturnStatement`, `checkExportAssignment`: removes diagnostics in the nodes they
+        // `checkWithStatement`, `checkDecorators`, `checkForOfStatement`: removes diagnostics in the nodes they
         // never check, whichever check reported them.
         self.remove_diagnostics_in_unchecked_ranges(file);
         self.report_assigned_names_never_checked(file);
-        // `MarkLinkedReferencesRecursively` visits those nodes too.
-        if self.p.files.options.emits_first && self.elides_imports(file) {
-            self.mark_identifier_aliases_referenced(file, true);
-        }
-        self.produce_type_not_iterable_errors(logged);
+        self.call_deferred_diagnostics(logged);
         self.report_unresolved_identifiers();
         self.remove_diagnostics_in_dead_code(file, &dead_code);
         self.report_early_errors(file);
@@ -522,17 +651,15 @@ impl Checker<'_, '_> {
         let (semantic, in_other_files): (Vec<_>, Vec<_>) = reported.partition(|d| d.file == file);
         self.reported = in_other_files;
         self.log_reported_from(0);
-        let emits_later = !self.emits_first();
-        self.is_type_checked = emits_later;
-        let declaration = if emits_later && self.is_declaration_left(file) {
+        self.is_type_checked = true;
+        let declaration = if self.is_declaration_left(file) {
             Vec::new()
         } else {
-            self.is_printing_declarations = emits_later;
+            self.is_printing_declarations = true;
             let declaration = self.get_declaration_diagnostics(file);
             self.is_printing_declarations = false;
             declaration
         };
-        self.is_type_checked = true;
         let mut directives = Directives::default();
         let semantic = semantic.into_iter();
         let mut semantic: Vec<Reported> =
@@ -588,10 +715,49 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// What is printed for `file` depends on files that its imports don't lead to. An incremental check has to know.
+    #[cold]
+    pub(super) fn note_search_of_program(&self, file: FileId) {
+        if !self.discard_if_ahead() {
+            self.p.files_that_search_program.lock().insert(file);
+        }
+    }
+
+    /// The check in progress adds an error to `file`, or takes one away. If that's a later file, its own check may not, so an
+    /// incremental check has to check the two together.
+    pub(super) fn note_effect_on_errors_of(&self, file: FileId) {
+        if let Some(current) = self.task.file
+            && current != file
+            && file.idx() < self.files().modules.len()
+            && self.is_checked_no_later_than(current, file)
+            && self.reports_semantic_errors(file)
+            && !self.discard_if_ahead()
+        {
+            self.p
+                .files_that_share_errors
+                .lock()
+                .extend([current, file]);
+        }
+    }
+
+    /// An error that `is_reported_once` was reported in `file`, whether a directive suppresses it or not. An incremental check has
+    /// to know where such errors go.
+    pub(super) fn note_reported_once(&self, code: u32, file: FileId) {
+        if crate::check::is_reported_once(code)
+            && file.idx() < self.files().modules.len()
+            && !self.discard_if_ahead()
+        {
+            self.p.files_reporting_once.lock().insert(file);
+        }
+    }
+
     /// True if `file`'s declaration transformer waits until every file is checked.
     fn is_declaration_left(&self, file: FileId) -> bool {
         let files = self.files();
-        if !files.options.emits_declarations || !files.components.imports_later_file(file) {
+        // In another order than that of the program, a file is checked before what it imports.
+        let imports_later_file =
+            !files.is_checked_in_program_order() || files.components.imports_later_file(file);
+        if !files.options.emits_declarations || !imports_later_file {
             return false;
         }
         let mut left = self.p.declarations_left.lock();
@@ -802,20 +968,40 @@ impl Checker<'_, '_> {
             }
         }
         let index = self.exprs_by_kind(file);
+        // `checkDynamicImportExtensionRewriting`: a specifier that's computed when the program runs can't be rewritten
+        // if which mapper reads a file depends on an `include`.
+        let options = &self.files().options;
+        let reports_computed_specifiers = options.rewrite_relative_import_extensions
+            && !options.disable_dynamic_import_extension_rewriting
+            && crate::content_mapper::has_filtered_extension_rewrite(
+                &options.content_mapper_extension_rewrites,
+            );
+        let is_computed = |specifier: ExprId| {
+            !matches!(hir[specifier].kind, ExprKind::Missing)
+                && !is_string_literal_like(hir, specifier)
+        };
         // `checkImportCallExpression`
         for &e in index.of(ExprTag::ImportCall) {
-            let ExprKind::ImportCall { args, .. } = hir[e].kind else {
+            let ExprKind::ImportCall { args, phase } = hir[e].kind else {
                 continue;
             };
             if self.bound(file).is_unchecked(e.idx()) || self.is_never_checked(hir[e].pos) {
                 continue;
             }
+            let argument = hir.id_at(args, 0);
+            if reports_computed_specifiers && is_computed(argument) {
+                let start = self.start_inside_parentheses(file, e);
+                self.error_at(
+                    (file, start, self.end_inside_parentheses(file, e)),
+                    18133,
+                    &[],
+                );
+            }
             if let Some(options) = hir.ids(args).nth(1) {
                 self.check_import_call_options(file, options);
             }
-            let argument = hir.id_at(args, 0);
             // `resolveExternalModuleNameWorker`
-            if is_string_literal_like(hir, argument) {
+            if phase != ImportPhase::Source && is_string_literal_like(hir, argument) {
                 let specifier_use = SpecifierUse {
                     spec: crate::bind::string_literal_text(hir, argument),
                     pos: hir[argument].pos,
@@ -825,9 +1011,24 @@ impl Checker<'_, '_> {
                 let site = SpecifierSite {
                     is_emittable: true,
                     is_ambient,
+                    import_call_options: hir.ids(args).nth(1),
                     ..Default::default()
                 };
                 self.resolve_external_module(file, specifier_use, site);
+            }
+        }
+        // `checkCallExpression`: the same for `require(path)` in JavaScript.
+        if hir.is_js && reports_computed_specifiers {
+            for &call in index.of(ExprTag::Call) {
+                let is_computed = crate::bind::require_argument(hir, call).is_some_and(is_computed);
+                if is_computed
+                    && !self.bound(file).is_unchecked(call.idx())
+                    && !self.is_never_checked(hir[call].pos)
+                {
+                    let start = self.start_inside_parentheses(file, call);
+                    let end = self.end_inside_parentheses(file, call);
+                    self.error_at((file, start, end), 18133, &[]);
+                }
             }
         }
         // `checkAliasSymbol` for the names that `const a = require("m")` declares, and
@@ -874,7 +1075,12 @@ impl Checker<'_, '_> {
 
     /// `resolveExternalModuleName` for `argument`, the argument of `require(spec)`. Returns true if the module is
     /// found.
-    fn resolve_required_module(&mut self, file: FileId, argument: ExprId, spec: Atom) -> bool {
+    pub(super) fn resolve_required_module(
+        &mut self,
+        file: FileId,
+        argument: ExprId,
+        spec: Atom,
+    ) -> bool {
         let specifier_use = SpecifierUse {
             spec,
             pos: self.hir(file)[argument].pos,
@@ -930,38 +1136,21 @@ impl Checker<'_, '_> {
     /// The errors `getTargetOfAliasDeclaration` reports for `decl`, the declaration in `file` of the alias `sym`, if
     /// its module resolves: `getTargetOfModuleDefault`, `getExternalModuleMember`.
     pub(super) fn check_target_of_alias_declaration(&mut self, file: FileId, sym: Sym, decl: Decl) {
-        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let files = self.files();
         if files.declaration_of_alias_symbol(sym) != Some((file, decl)) {
             return;
         }
-        let member = match decl {
-            Decl::ImportDefault(i) => {
-                let mode = files.mode_of_import(file, hir[i].mode);
-                Some((hir[i].spec, mode, known::default))
-            }
-            _ => files.external_module_member_of(file, decl),
-        };
-        let Some((spec, mode, name)) = member.filter(|it| it.2.is_some()) else {
+        let Some(member) = self.module_member_of_alias_declaration(file, decl) else {
             return;
         };
-        let Some(module) = files.module_of_specifier_as(file, spec, mode) else {
-            return;
-        };
-        // `node.PropertyNameOrName()`, and the specifier's `getEmitSyntaxForModuleSpecifierExpression`.
-        let (start, usage) = match decl {
-            Decl::ImportSpec(s) => (hir[s].imported_pos, files.emit_syntax_of_import(file)),
-            Decl::ExportSpec(s) => (hir[s].local_pos, files.emit_syntax_of_import(file)),
-            Decl::Require(pat) => match bound.pat_parent[pat.idx()] {
-                PatParent::Prop(_, p) => (hir[p].key_pos, ResolutionMode::Require),
-                PatParent::Elem(..) => (hir[pat].pos, ResolutionMode::Require),
-                _ => return,
-            },
-            _ => (0, files.emit_syntax_of_import(file)),
-        };
-        let usage = (file, usage);
+        let ModuleMember {
+            module,
+            name,
+            start,
+            usage,
+            ..
+        } = member;
         let target = files.module_value(module);
-        // `TryGetModuleSpecifierFromDeclaration(node)`: nil for a binding element.
-        let node = (file, (!matches!(decl, Decl::Require(_))).then_some(mode));
         // This applies in a binding pattern too: `symbolFromModule == nil && nameText == InternalSymbolNameDefault`.
         if name == known::default {
             if self.module_has_default(usage, module) {
@@ -969,7 +1158,7 @@ impl Checker<'_, '_> {
             }
             match decl {
                 Decl::ImportDefault(i) => self.report_non_default_export(file, i, module),
-                _ => self.error_no_module_member_symbol(module, target, node, name, start),
+                _ => self.error_no_module_member_symbol(module, target, member.node, name, start),
             }
         } else if !matches!(decl, Decl::Require(_))
             && files.is_only_importable_as_default(usage, module)
@@ -980,8 +1169,81 @@ impl Checker<'_, '_> {
         } else if files.alias_links(sym).immediate_target.is_none()
             && self.symbol_from_variable(sym).is_none()
         {
-            self.error_no_module_member_symbol(module, target, node, name, start);
+            self.error_no_module_member_symbol(module, target, member.node, name, start);
         }
+    }
+
+    /// What `getTargetOfModuleDefault` or `getExternalModuleMember` looks up for `decl`, an alias declaration of
+    /// `file`, if its module resolves.
+    fn module_member_of_alias_declaration(&self, file: FileId, decl: Decl) -> Option<ModuleMember> {
+        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let member = match decl {
+            Decl::ImportDefault(i) => {
+                let mode = files.mode_of_import(file, hir[i].mode);
+                Some((hir[i].spec, mode, known::default))
+            }
+            _ => files.external_module_member_of(file, decl),
+        };
+        let (_, mode, name) = member.filter(|it| it.2.is_some())?;
+        let module = files.module_of_alias_declaration(file, decl)?;
+        // `node.PropertyNameOrName()`, and the specifier's `getEmitSyntaxForModuleSpecifierExpression`.
+        let (start, usage) = match decl {
+            Decl::ImportSpec(s) => (hir[s].imported_pos, files.emit_syntax_of_import(file)),
+            Decl::ExportSpec(s) => (hir[s].local_pos, files.emit_syntax_of_import(file)),
+            Decl::Require(pat) => match bound.pat_parent[pat.idx()] {
+                PatParent::Prop(_, p) => (hir[p].key_pos, ResolutionMode::Require),
+                PatParent::Elem(..) => (hir[pat].pos, ResolutionMode::Require),
+                _ => return None,
+            },
+            _ => (0, files.emit_syntax_of_import(file)),
+        };
+        Some(ModuleMember {
+            module,
+            name,
+            start,
+            usage: (file, usage),
+            // `TryGetModuleSpecifierFromDeclaration(node)`: nil for a binding element.
+            node: (file, (!matches!(decl, Decl::Require(_))).then_some(mode)),
+        })
+    }
+
+    /// What `getExternalModuleMember` looks up for `alias`, which the tables have no target for, if it calls
+    /// `errorNoModuleMemberSymbol` and `resolve_exports_for_missing_member` hasn't run for `alias` yet. With the file
+    /// of the declaration.
+    pub(super) fn missing_module_member_of(&self, alias: Sym) -> Option<(FileId, ModuleMember)> {
+        let files = self.files();
+        let (file, decl) = files.declaration_of_alias_symbol(alias)?;
+        // A leaf's HIR is freed after its task.
+        if files.options.no_check
+            || matches!(decl, Decl::ImportDefault(_))
+            || self.task.file != Some(file) && files.module(file).is_leaf
+            || self.aliases_without_module_member.contains(&alias)
+        {
+            return None;
+        }
+        let member = self.module_member_of_alias_declaration(file, decl)?;
+        let is_binding_element = matches!(decl, Decl::Require(_));
+        // `getTargetOfModuleDefault` looks up a `default` that isn't in a binding pattern, and a module that has only
+        // a default gets 1544.
+        let is_looked_up = is_binding_element
+            || member.name != known::default
+                && !files.is_only_importable_as_default(member.usage, member.module);
+        is_looked_up.then_some((file, member))
+    }
+
+    /// `errorNoModuleMemberSymbol` for `alias`, where `getExternalModuleMember` finds nothing for `member`: the
+    /// aliases that it resolves, which is when `resolveAlias(alias)` runs first. `check_target_of_alias_declaration`
+    /// reports the error.
+    pub(super) fn resolve_exports_for_missing_member(
+        &mut self,
+        alias: Sym,
+        file: FileId,
+        member: ModuleMember,
+    ) {
+        self.aliases_without_module_member.insert(alias);
+        let target = self.files().module_value(member.module);
+        let (module, name, start) = (member.module, member.name, member.start);
+        let _ = self.missing_module_member_error(file, module, target, name, start);
     }
 
     /// `reportNonDefaultExport`
@@ -1016,10 +1278,13 @@ impl Checker<'_, '_> {
             return;
         }
         let (code, other) = self.missing_module_member_error(from, module, target, name, start);
-        self.enclosing_module_specifier_mode = specifier_mode;
+        self.enclosing_module_specifier = specifier_mode.map(|mode| EnclosingModuleSpecifier {
+            mode,
+            attributes: None,
+        });
         let containing_location = Some(Enclosing::at_scope(from, ScopeId(0)));
         let module_name = fully_qualified_name(self, module, containing_location);
-        self.enclosing_module_specifier_mode = None;
+        self.enclosing_module_specifier = None;
         // `DeclarationNameToString`: a string literal name keeps its quotes.
         let name_text = match self.hir(from).text.get(start as usize) {
             Some(b'"' | b'\'') => word_at(self, from, start),
@@ -1082,9 +1347,9 @@ impl Checker<'_, '_> {
                     _ => continue,
                 };
                 for s in hir.ids(body) {
-                    if let StmtKind::ExportStar { spec, alias, .. } = hir[s].kind
+                    if let StmtKind::ExportStar { alias, .. } = hir[s].kind
                         && alias.is_none()
-                        && let Some(target) = files.module_of_specifier(part.file, spec)
+                        && let Some(target) = files.module_of_export(part.file, s)
                         && files.export(target, known::default).is_some()
                     {
                         return Some((part.file, hir[s].start, self.end_of_stmt(part.file, s)));
@@ -1228,6 +1493,7 @@ impl Checker<'_, '_> {
                 let mut alternates = module.untyped_import_alternates.iter();
                 let alternate = alternates.find(|a| (a.0, a.1) == (spec, mode));
                 let alternate = alternate.map(|a| atoms.bytes(a.2));
+                self.note_search_of_program(at.0);
                 let hint = self.module_not_found_hint(text, atoms.bytes(package), alternate);
                 Reported::new(at, hint.code, hint.args)
             });
@@ -1635,6 +1901,71 @@ impl Checker<'_, '_> {
         // Inside two messages, the errors of the aliases would be discarded.
         if self.serialization_level < MAX_SERIALIZATION_LEVEL {
             self.resolve_aliases_in_reach(file, e, name);
+            self.resolve_global_aliases_in_reach(file, e, name);
+        }
+    }
+
+    /// The scope of the identifier `e` of `file`, which `resolveName` finds nothing for, if `onFailedToResolveSymbol`
+    /// gets to `getSuggestedSymbolForNonexistentSymbol`, as far as the symbol tables tell.
+    fn scope_searched_for_suggestion(
+        &self,
+        file: FileId,
+        e: ExprId,
+        name: Atom,
+    ) -> Option<ScopeId> {
+        let (files, bound) = (self.files(), self.bound(file));
+        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
+        if !files.failed_lookups_of(file, e).is_empty()
+            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
+        {
+            return None;
+        }
+        let i = bound.free_idents.binary_search_by_key(&e, |ident| ident.0);
+        let scope = bound.free_idents[i.ok()?].1;
+        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
+        // suggestion for a name that has another meaning.
+        let is_searched = !super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
+            && files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_none()
+            // `checkAndReportErrorForInvalidInitializer`
+            && files
+                .resolve(file, scope, name, SymFlags::VALUE, true)
+                .is_ok();
+        is_searched.then_some(scope)
+    }
+
+    /// `getSuggestionForSymbolNameLookup(globals, ..)` for the identifier `e`: `tryResolveAlias` on each alias among
+    /// the globals that hasn't the meaning by itself. It gets there if no table before `globals` has a suggestion.
+    /// The tables have the targets of all but `Files::global_aliases_resolved_by_types`. The suggestion itself is
+    /// for `report_unresolved_identifiers` to find.
+    fn resolve_global_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let files = self.files();
+        let aliases = files.global_aliases_resolved_by_types;
+        if aliases.is_empty() {
+            return;
+        }
+        let Some(scope) = self.scope_searched_for_suggestion(file, e, name) else {
+            return;
+        };
+        if self.is_prefix_known_to_be_missing(file, e, name) {
+            return;
+        }
+        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        let suggested = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, self.atoms().bytes(name)),
+            meaning,
+            &mut &mut *self,
+            SuggestionGlobals::Skipped(None),
+        );
+        if !matches!(suggested, Ok(None)) {
+            return;
+        }
+        for &alias in aliases {
+            if !files.flags(alias).intersects(meaning) {
+                let _ = self.try_resolve_alias_ex(alias, false);
+            }
         }
     }
 
@@ -1642,11 +1973,7 @@ impl Checker<'_, '_> {
     /// that checks `e` is in progress. If the target of one of them depends on that query, it's circular.
     fn resolve_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
         let (files, bound) = (self.files(), self.bound(file));
-        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
-        if self.stack.is_empty()
-            || !files.failed_lookups_of(file, e).is_empty()
-            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
-        {
+        if self.stack.is_empty() {
             return;
         }
         if self.aliases_of_properties.0 != file {
@@ -1657,25 +1984,13 @@ impl Checker<'_, '_> {
             };
             self.aliases_of_properties = (file, until, first_marks);
         }
-        let Ok(i) = bound.free_idents.binary_search_by_key(&e, |ident| ident.0) else {
-            return;
-        };
-        let scope = bound.free_idents[i].1;
-        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
-        // suggestion for a name that has another meaning.
         let pos = self.hir(file)[e].pos;
-        if pos >= self.aliases_of_properties.1
-            || super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
-            || files
-                .resolve_name(file, scope, name, SymFlags::all())
-                .is_some()
-            // `checkAndReportErrorForInvalidInitializer`
-            || files
-                .resolve(file, scope, name, SymFlags::VALUE, true)
-                .is_err()
-        {
+        if pos >= self.aliases_of_properties.1 {
             return;
         }
+        let Some(scope) = self.scope_searched_for_suggestion(file, e, name) else {
+            return;
+        };
         // The check of an earlier file resolves the aliases. The file's own check doesn't resolve the ones in reach of a
         // name that it has marked.
         let mut marked = Vec::new();
@@ -1858,7 +2173,8 @@ impl Checker<'_, '_> {
         let first = missing.iter().filter_map(|it| it.1).min();
         if first.is_some() {
             let until = files.rank_of_file(file) as usize;
-            let is_imported = (files.order.iter().take(until.saturating_add(1))).any(|&other| {
+            let mut checked = files.visit_order().iter().take(until.saturating_add(1));
+            let is_imported = checked.any(|&other| {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
                     true => !is_only_alias(),
@@ -2118,16 +2434,20 @@ impl Checker<'_, '_> {
             .is_some_and(|it| it.1)
     }
 
-    /// Records how the check of an earlier file gets to an error at `pos` in `file`: a misplaced `export =` of a name that
-    /// isn't found, or an error in a JSDoc type that `checkSourceFile` doesn't reach. tsc drops the error if it gets there
-    /// two messages deep, and the check of `file` then doesn't report it.
+    /// Records that the check of an earlier file gets to an error at `pos` in `file`. If the first one to get there
+    /// discards it, the check of `file` doesn't report it either. See `Program::errors_met_by_earlier_files`.
     #[cold]
-    pub(super) fn note_error_met_in_later_file(&mut self, file: FileId, pos: u32) {
+    pub(super) fn note_error_met_in_later_file(
+        &mut self,
+        file: FileId,
+        pos: u32,
+        is_discarded: bool,
+    ) {
         let ranks = |f: FileId| self.p.files.rank_of_file(f);
         let Some(rank) = self.task.file.map(ranks).filter(|&rank| rank < ranks(file)) else {
             return;
         };
-        let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
+        self.note_effect_on_errors_of(file);
         if self.errors_met_in_later_files.contains_key(&(file, pos)) {
             return;
         }
@@ -2196,6 +2516,9 @@ impl Checker<'_, '_> {
 
     /// `getResolvedSymbol`, where `resolveName` finds nothing: `name`, the identifier `e`, doesn't resolve to a value.
     fn report_unresolved_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
+        if self.task.file == Some(file) && self.is_never_checked(self.hir(file)[e].pos) {
+            return;
+        }
         let from = self.reported.len();
         self.report_unresolved_identifier_if(file, e, name, true);
         let at = (file, self.hir(file)[e].pos);
@@ -2228,26 +2551,8 @@ impl Checker<'_, '_> {
         if name == known::r#await && hir.has_diagnostic(hir[e].pos, 1308) {
             return;
         }
-        let other = SymFlags::TYPE | SymFlags::NAMESPACE;
         let is_resolved_by_check = !bound.is_unchecked(e.idx())
-            && match bound.parent_of_expr(e) {
-                // `checkExportAssignment`: `export = A` and `export default A` resolve `A` with any meaning, while
-                // `(A)` is checked as an expression. In a namespace they're invalid, and neither is checked.
-                Parent::Stmt(s)
-                    if matches!(
-                        hir[s].kind,
-                        StmtKind::ExportAssign(_) | StmtKind::ExportDefault(_)
-                    ) && (matches!(bound.parent_of_stmt(s), Parent::Module(m) if matches!(hir[m].name, ModuleName::Ident(_)))
-                        || !is_parenthesized(hir, e)
-                            && self
-                                .files()
-                                .resolve_name(file, scope, name, other)
-                                .is_some()) =>
-                {
-                    false
-                }
-                _ => !self.is_name_with_object_assignment_initializer(file, e),
-            };
+            && !self.is_name_with_object_assignment_initializer(file, e);
         if is_resolved_by_check != is_checked {
             return;
         }
@@ -2315,79 +2620,6 @@ impl Checker<'_, '_> {
                     let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
                     self.on_failed_to_resolve_symbol(file, location, scope, name, meaning, message);
                 }
-            }
-        }
-    }
-
-    /// True if `ImportElisionTransformer` runs on `file`: `emitJSFile`, `sourceFileMayBeEmitted`,
-    /// `importElisionEnabled`, `canCollectSymbolAliasAccessibilityData`.
-    fn elides_imports(&self, file: FileId) -> bool {
-        let (files, hir) = (self.files(), self.hir(file));
-        let (options, module) = (&files.options, files.module(file));
-        !(options.no_emit
-            || options.emit_declaration_only
-            || self.module_options(file).verbatim_module_syntax
-            || !matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            || hir.is_js
-            || module.is_from_external_library)
-    }
-
-    /// `markIdentifierAliasReferenced`, `markPropertyAliasReferenced`: `getResolvedSymbol` for the identifiers that are
-    /// emitted as expressions. `is_checked` is passed on to `report_unresolved_identifier_if`. If it's set, only
-    /// identifiers in a `never_checked` range are visited. Call it after the passes' diagnostics in those ranges have
-    /// been removed.
-    fn mark_identifier_aliases_referenced(&mut self, file: FileId, is_checked: bool) {
-        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
-        let never_checked = self.never_checked.borrow().clone();
-        // `MarkLinkedReferencesRecursively` doesn't descend into these.
-        let is_import = |n: Node| {
-            matches!(hir.data(n), NodeData::Stmt(s) if match hir[s].kind {
-                StmtKind::Import(_) => true,
-                StmtKind::ImportEquals(i) => !hir[i].flags.contains(Flags::EXPORT),
-                _ => false,
-            })
-        };
-        let is_namespace =
-            |n: Node| matches!(hir.kind(n), Kind::ModuleBlock | Kind::ModuleDeclaration);
-        let idents = bound.free_idents.iter().chain(bound.alias_idents.iter());
-        let idents: Vec<(ExprId, ScopeId)> = idents.copied().collect();
-        for (e, scope) in idents {
-            let ExprKind::Ident(name) = hir[e].kind else {
-                continue;
-            };
-            let pos = hir[e].pos;
-            if is_checked && !(never_checked.iter()).any(|&(from, to)| (from..to).contains(&pos)) {
-                continue;
-            }
-            let location = hir.node(e);
-            let parent = hir.parent(location);
-            // `IsValueAliasDeclaration`, which `ImportElisionTransformer` calls for `export = A` and
-            // `export default A` in a file or a namespace.
-            let is_exported = hir.kind(parent) == Kind::ExportAssignment
-                && hir.find_ancestor(hir.parent(parent), |n| !is_namespace(n)) == Node::FILE;
-            if matches!(bound.parent_of_expr(e), Parent::None)
-                || hir.is_ambient(location)
-                || !(hir.is_expression_node(location)
-                    || hir.kind(parent) == Kind::ShorthandPropertyAssignment
-                    || is_exported)
-            {
-                continue;
-            }
-            // `getTargetOfAliasLikeExpression` only checks an `A` that has no meaning at all.
-            let other = SymFlags::TYPE | SymFlags::NAMESPACE;
-            if is_exported && files.resolve_name(file, scope, name, other).is_some() {
-                continue;
-            }
-            // Same as in `type_of_identifier`.
-            let is_unresolved = match self.resolve_identifier(file, e, name, true) {
-                Err(_) => true,
-                Ok(None) => !(name == known::arguments && bound.is_arguments_object(e)),
-                Ok(Some(sym)) => self
-                    .value_symbol_of_identifier(file, e, name, sym)
-                    .is_none(),
-            };
-            if is_unresolved && hir.find_ancestor(parent, is_import).is_none() {
-                self.report_unresolved_identifier_if(file, e, name, is_checked);
             }
         }
     }
@@ -2624,55 +2856,6 @@ impl Checker<'_, '_> {
         (marked, may_be_marked)
     }
 
-    /// `MarkLinkedReferencesRecursively`, which `ImportElisionTransformer` runs before a file is emitted.
-    /// `markIdentifierAliasReferenced` and `markPropertyAliasReferenced` call `getResolvedSymbol` on every identifier
-    /// that's emitted as an expression. The check resolves nearly all of them too. Errors for the others only show up
-    /// in tsgo's test harness, which counts the errors with and without `Emit` (TS-1).
-    fn mark_linked_references_recursively(&mut self, file: FileId) {
-        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
-        if !self.elides_imports(file) {
-            return;
-        }
-        // The `q` of `export import r = q`, which the check resolves as a namespace.
-        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-        for (i, import) in hir.import_equals.iter().enumerate() {
-            let ImportEqualsTarget::Entity(names) = import.target else {
-                continue;
-            };
-            // `NodeFlagsAmbient`
-            let is_ambient = import.flags.contains(Flags::AMBIENT)
-                || matches!(bound.parent_of_stmt(import.stmt), Parent::Module(m) if hir[m].flags.contains(Flags::AMBIENT));
-            if !import.flags.contains(Flags::EXPORT) || names.len() != 1 || is_ambient {
-                continue;
-            }
-            let (scope, first) = (bound.import_equals_scope[i], names.at(0));
-            let (location, name) = (hir.node(first), hir[first].text);
-            if files.resolve_name(file, scope, name, meaning).is_none() {
-                let message = self.get_cannot_find_name_diagnostic_for_name(file, location, name);
-                self.on_failed_to_resolve_symbol(file, location, scope, name, meaning, message);
-            }
-        }
-        self.mark_identifier_aliases_referenced(file, false);
-        // The `this` of `typeof this.a` is an identifier, which `checkTypeQuery` doesn't resolve. It resolves to a
-        // `this` parameter, which `bindParameter` declares like any other.
-        for (i, node) in hir.types.iter().enumerate() {
-            let TypeNodeKind::Typeof { expr, .. } = node.kind else {
-                continue;
-            };
-            if expr.is_none() {
-                continue;
-            }
-            let first = first_identifier(hir, expr);
-            if matches!(hir[first].kind, ExprKind::This)
-                && !hir.is_ambient(hir.node(first))
-                && (files.resolve_name(file, bound.type_scope[i], known::this, meaning)).is_none()
-            {
-                let at = self.span_of_token(file, hir[first].pos);
-                self.add_diagnostic(Reported::new(at, 2304, held(vec![b"this".to_vec()])));
-            }
-        }
-    }
-
     /// The error `resolveEntityName` reports for `names`, which don't resolve. `meaning` is the meaning required of the
     /// last name.
     pub(super) fn report_unresolved_entity_name(
@@ -2899,7 +3082,9 @@ impl Checker<'_, '_> {
             && let Some(symbol) = resolve_name(self, namespace)
             && self.resolved_flags(symbol).intersects(namespace)
         {
-            self.error_at(at, code, &[reported]);
+            if code == 2709 || !is_export_assignment_expression_name(hir, location) {
+                self.error_at(at, code, &[reported]);
+            }
             return;
         }
         // `checkAndReportErrorForUsingTypeAsValue`
@@ -2925,6 +3110,9 @@ impl Checker<'_, '_> {
             if let Some(symbol) = resolve_name(self, SymFlags::TYPE.difference(SymFlags::VALUE)) {
                 let flags = self.resolved_flags(symbol);
                 if flags.intersects(SymFlags::TYPE) && !flags.intersects(SymFlags::VALUE) {
+                    if is_export_assignment_expression_name(hir, location) {
+                        return;
+                    }
                     // `isES2015OrLaterConstructorName`
                     if matches!(
                         text,
@@ -3102,6 +3290,17 @@ impl Checker<'_, '_> {
     }
 }
 
+/// `isExportAssignmentExpressionName`: true if `node` is the first name of the entity name that `export =` or
+/// `export default` exports.
+fn is_export_assignment_expression_name(hir: &hir::File, mut node: Node) -> bool {
+    let is_bare = |node| !matches!(hir.data(node), NodeData::Expr(e) if is_parenthesized(hir, e));
+    while is_bare(node) && hir.kind(hir.parent(node)) == Kind::PropertyAccessExpression {
+        node = hir.parent(node);
+    }
+    let parent = hir.parent(node);
+    is_bare(node) && hir.kind(parent) == Kind::ExportAssignment && hir.expression(parent) == node
+}
+
 /// Codes that aren't reported in a file with parse diagnostics (`hasParseDiagnostics`). Only for diagnostics that
 /// aren't the parser's own.
 fn is_grammar_error(code: u32) -> bool {
@@ -3134,6 +3333,9 @@ bun_core::comptime_string_map! {
     static SUGGESTED_LIBS: &'static [u8] = {
         b"Array" => b"es2015",
         b"Iterator" => b"es2015",
+        b"IteratorConstructor" => b"es2026",
+        b"RawJSON" => b"es2026",
+        b"JSON" => b"es2026",
         b"AsyncIterator" => b"es2015",
         b"ArrayBuffer" => b"es2024",
         b"Atomics" => b"es2017",
@@ -3181,8 +3383,8 @@ bun_core::comptime_string_map! {
         b"BigInt64Array" => b"es2020",
         b"BigUint64Array" => b"es2020",
         b"Error" => b"es2022",
-        b"ErrorConstructor" => b"esnext",
-        b"Uint8ArrayConstructor" => b"esnext",
+        b"ErrorConstructor" => b"es2026",
+        b"Uint8ArrayConstructor" => b"es2026",
         b"DisposableStack" => b"esnext",
         b"AsyncDisposableStack" => b"esnext",
         b"Date" => b"esnext",
@@ -3209,6 +3411,7 @@ bun_core::comptime_string_map! {
         b"Map" => (2583, 2583),
         b"Set" => (2583, 2583),
         b"Promise" => (2583, 2583),
+        b"Symbol" => (2583, 2583),
         b"WeakMap" => (2583, 2583),
         b"WeakSet" => (2583, 2583),
         b"Iterator" => (2583, 2583),
@@ -3268,7 +3471,11 @@ pub(crate) enum SpellingSuggestion {
 fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, u32)> {
     let (file, decl) = files.decls_of(sym).first().copied()?;
     let pos = files.start_of_declaration(file, decl);
-    Some((!files.module(file).is_lib, files.rank_of_file(file), pos))
+    Some((
+        !files.module(file).is_lib,
+        files.index_in_program(file),
+        pos,
+    ))
 }
 
 /// `getSpellingSuggestionForName`
@@ -3789,18 +3996,23 @@ impl Checker<'_, '_> {
             // of them declares is reported as missing on the right operand's type, unmodified.
             ExprKind::PrivateIdentifier(name) if !is_parenthesized(hir, left) => {
                 if !self.bound(file).private_class.contains_key(&left)
-                    && !self.enclosing_classes(file, left).is_empty()
+                    && self.enclosing_classes(file, left).next().is_some()
                 {
                     let start = hir[left].pos;
                     let is_unchecked_js = self.is_unchecked_js_suggestion(file, left, right_type);
-                    self.report_nonexistent_property(
-                        file,
-                        left,
+                    let missing = NonexistentProperty {
+                        access: left,
                         name,
-                        start,
-                        right_type,
+                        containing: right_type,
                         is_unchecked_js,
-                    );
+                    };
+                    if let Some(diagnostic) =
+                        self.nonexistent_property_error((file, start), missing)
+                    {
+                        self.add_diagnostic(diagnostic);
+                    }
+                    // A frame may drop the diagnostic.
+                    self.non_existent_properties.remove(&(file, left));
                 }
             }
             _ => {
@@ -3983,7 +4195,7 @@ impl Checker<'_, '_> {
     ) {
         // `evaluateEnumMember` reports its own errors.
         let rhs_eval = self.constant_value(file, right);
-        let is_error = matches!(self.bound(file).parent_of_expr(e), Parent::EnumInit(_));
+        let is_error = matches!(self.bound(file).parent_of_expr(e), Parent::EnumInit(m) if self.hir(file)[m].init == e);
         if (is_error || self.captures_suggestions())
             && let Some(EnumValue::Number(bits)) = rhs_eval
             && f64::from_bits(bits).abs() >= 32.0
@@ -4033,15 +4245,6 @@ impl Checker<'_, '_> {
         false
     }
 
-    /// True if `checkArithmeticOperandType` accepts an operand of type `ty`.
-    pub(super) fn is_arithmetic_operand_type(&mut self, ty: TypeId) -> bool {
-        // Most operands are numbers.
-        self.is_number_like(ty) || {
-            let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
-            self.is_assignable(ty, numeric)
-        }
-    }
-
     /// `checkArithmeticOperandType`. Returns true if the operand type is valid.
     pub(super) fn check_arithmetic_operand_type(
         &mut self,
@@ -4051,10 +4254,14 @@ impl Checker<'_, '_> {
         code: u32,
         is_await_valid: bool,
     ) -> bool {
-        if self.is_arithmetic_operand_type(ty) {
+        // Most operands are numbers.
+        if self.is_number_like(ty) {
             return true;
         }
         let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
+        if self.is_assignable(ty, numeric) {
+            return true;
+        }
         // `getAwaitedTypeOfPromise`
         let awaited = if is_await_valid {
             self.thenable_value(ty)
@@ -4129,6 +4336,13 @@ impl Checker<'_, '_> {
         right_type: TypeId,
     ) {
         let hir = self.hir(file);
+        // `checkPropertyAccessExpression(left, CheckModeNormal, true /*writeOnly*/)` checks `left` a second time.
+        let left_type = match hir.checked_kind(left) {
+            ExprKind::Dot { .. } if !is_parenthesized(hir, left) => {
+                self.check_expression_again(file, left)
+            }
+            _ => left_type,
+        };
         // A setter may accept a wider type than the getter returns: `checkPropertyAccessExpression` with `writeOnly`,
         // which `(a.b) += c` doesn't reach, and `AccessFlagsWriting`.
         let property = match hir.checked_kind(left) {

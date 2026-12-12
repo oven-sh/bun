@@ -21,6 +21,27 @@ pub(super) struct SerializeTypeOptions {
     pub(super) is_optional_reverse_mapped: bool,
 }
 
+/// True if checking `node` resolves a call. A function's body isn't checked with the function.
+/// A chain of binary operators is as deep as it's long, so the walk doesn't recurse.
+fn resolves_a_call(hir: &File, node: hir::Node) -> bool {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        match hir.kind(node) {
+            Kind::CallExpression | Kind::NewExpression | Kind::TaggedTemplateExpression => {
+                return true;
+            }
+            kind if kind.is_function_like() => {}
+            _ => {
+                hir.for_each_child(node, &mut |child| {
+                    pending.push(child);
+                    false
+                });
+            }
+        }
+    }
+    false
+}
+
 impl<'p> Printer<'_, 'p, '_> {
     /// `b.ctx.enclosingDeclaration != nil`. True if a declaration's type is derived from its syntax.
     fn reuses_nodes(&self) -> bool {
@@ -480,7 +501,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 params,
                 returns,
             } => {
-                let outer_scope = self.enter_scope_of_function(file, *func);
+                let outer_scope = self.enter_scope_of_function(file, *func, true);
                 let head = self.pseudo_signature_head(file, *func, params);
                 let returns = self.pseudo_type_to_node(file, returns);
                 self.leave_scope(&outer_scope);
@@ -538,9 +559,21 @@ impl<'p> Printer<'_, 'p, '_> {
         declaration: hir::Node,
         try_reuse: bool,
     ) -> Node {
-        let Some(ty) = self.c.iso_type_of_declared(file, declaration) else {
+        let Some(mut ty) = self.c.iso_type_of_declared(file, declaration) else {
             return Node::simple(b"any");
         };
+        // The symbol that a property assignment declares isn't the property of the object literal's type.
+        // `getTypeOfSymbol` checks the initializer again, now. Only an error type gets here with another context.
+        // `getResolvedSignature` keeps the signature of a call, so a call that failed returns the error type again. The
+        // task of another file would resolve it again, so an initializer with a call in it keeps its type.
+        if ty == TypeId::ERROR
+            && let NodeData::Prop(p) = self.c.hir(file).data(declaration)
+            && self.c.hir(file)[p].kind == PropKind::Init
+            && !resolves_a_call(self.c.hir(file), declaration)
+        {
+            let initializer = self.c.hir(file)[p].value;
+            ty = self.c.check_expression_anew(file, initializer);
+        }
         let ty = self.c.widen_literal(ty);
         let ty = self.c.instantiate(ty, self.mapper);
         self.serialize_type_for_declaration(
@@ -769,7 +802,7 @@ impl<'p> Printer<'_, 'p, '_> {
                     returns,
                 } => {
                     let name = self.pseudo_property_name(file, element.prop, !is_const);
-                    let outer_scope = self.enter_scope_of_function(file, *func);
+                    let outer_scope = self.enter_scope_of_function(file, *func, true);
                     let head = self.pseudo_signature_head(file, *func, params);
                     let returns = self.pseudo_type_to_node(file, returns);
                     self.leave_scope(&outer_scope);
@@ -1005,7 +1038,7 @@ impl<'p> Printer<'_, 'p, '_> {
         else {
             return None;
         };
-        let target = files.module_of_specifier_as(file, spec, files.mode_of_import(file, mode))?;
+        let target = files.module_of_import_type(file, node)?;
         // `tryGetResolvedSymbolFromTypeNode`
         let mut resolved = Some(files.module_value(target));
         for part in hir.texts(name) {
@@ -1032,6 +1065,9 @@ impl<'p> Printer<'_, 'p, '_> {
             .unwrap_or(target);
         let at = self.enclosing_declaration.unwrap_or(Enclosing::NONE);
         let name = self.c.specifier_for_module_symbol(module, at, mode);
+        // `moduleSpecifierResultForSymbol`
+        let rewritten = self.rewrite_content_mapped_module_specifier(&name);
+        let name = rewritten.unwrap_or(name);
         if bun_core::strings::contains(&name, b"/node_modules/") {
             self.encountered_error = true;
             self.report(Report::LikelyUnsafeImportRequired(name.clone(), Vec::new()));
@@ -1125,11 +1161,13 @@ impl<'p> Printer<'_, 'p, '_> {
         let Some(at) = self.enclosing_declaration.filter(|at| at.file == file) else {
             return false;
         };
+        if at.is_synthesized {
+            return false;
+        }
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if at.variable.is_some() {
-            let declaration = hir.node(at.variable);
+        if at.node.is_some() {
             return hir
-                .find_ancestor(hir.node(node), |ancestor| ancestor == declaration)
+                .find_ancestor(hir.node(node), |ancestor| ancestor == at.node)
                 .is_some();
         }
         let mut scope = bound.type_scope[node.idx()];
@@ -1189,7 +1227,13 @@ impl<'p> Printer<'_, 'p, '_> {
                             Some(rest) if rest.iter().find(is_quote) == Some(&b'\'') => b'\'',
                             _ => b'"',
                         };
-                        quoted(self.c.atoms().bytes(spec), quote, false)
+                        let written = self.c.atoms().bytes(spec);
+                        match self.rewrite_content_mapped_module_specifier(written) {
+                            // The node builder creates a new literal. The transformer copies the flags of the old one.
+                            Some(name) if !self.is_transformer => self.string_literal(&name, b'"'),
+                            Some(name) => quoted(&name, quote, false),
+                            None => quoted(written, quote, false),
+                        }
                     }
                 };
                 let mut text = cat!(query, b"import(", specifier, attributes, b")");
@@ -1368,7 +1412,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
             }
             TypeNodeKind::Fn(f) => {
-                let outer_scope = self.enter_scope_of_function(file, f);
+                let outer_scope = self.enter_scope_of_function(file, f, false);
                 let head = self.visit_signature_head(file, f);
                 let returned = self.visit_existing_type_node(file, hir[f].ret, 0);
                 self.leave_scope(&outer_scope);
@@ -1399,10 +1443,27 @@ impl<'p> Printer<'_, 'p, '_> {
                     {
                         continue;
                     }
+                    // `omitPrivateMethodType`: emitted once, regardless of its overloads.
+                    if self.is_transformer
+                        && hir[m].kind == MemberKind::Method
+                        && hir[m].flags.contains(Flags::PRIVATE)
+                    {
+                        let files = self.c.files();
+                        let symbol = self.c.bound(file).member_symbol[m.idx()];
+                        if symbol.is_none()
+                            || files.decls_of(files.sym(file, symbol)).first()
+                                == Some(&(file, Decl::Member(m)))
+                        {
+                            let comments = self.comments_before(file, hir.node(m));
+                            let name = self.property_key_text(file, hir.name(hir.node(m)));
+                            elements.push(cat!(comments, b"private ", name, b";"));
+                        }
+                        continue;
+                    }
                     let outer_scope = hir[m]
                         .func
                         .some()
-                        .map(|f| self.enter_scope_of_function(file, f));
+                        .map(|f| self.enter_scope_of_function(file, f, false));
                     let element = self.visit_type_element(file, m, scope);
                     if let Some(outer_scope) = outer_scope {
                         self.leave_scope(&outer_scope);
@@ -1592,24 +1653,51 @@ impl<'p> Printer<'_, 'p, '_> {
         visited
     }
 
-    /// `enterNewScope` for the function-like `f`. Pass the result to `leave_scope`.
-    fn enter_scope_of_function(&mut self, file: FileId, f: FnId) -> OuterScope {
+    /// `enterNewScope` for the function-like `f`. Pass the result to `leave_scope`. `expands_rest`:
+    /// the caller is `pseudoTypeToNode`, which passes the `getExpandedParameters` of the signature.
+    /// There the elements of a rest parameter of tuple type stand for it, and they have no
+    /// declaration.
+    fn enter_scope_of_function(&mut self, file: FileId, f: FnId, expands_rest: bool) -> OuterScope {
         let function = self.c.hir(file)[f];
-        let parameters: Vec<Option<(FileId, ParamId)>> =
+        let declared: Vec<Option<(FileId, ParamId)>> =
             function.params.iter().map(|p| Some((file, p))).collect();
         let type_parameters: Vec<TypeId> = function
             .type_params
             .iter()
             .map(|tp| self.c.declared_type_of_type_parameter(file, tp))
             .collect();
-        self.enter_new_scope(&parameters, &type_parameters, None, MapperId::IDENTITY)
+        let mut expanded = declared.clone();
+        if expands_rest
+            && let Some(&Some((_, rest))) = declared.last()
+            && self.c.hir(file)[rest].flags.contains(Flags::REST)
+        {
+            let rest_type = self.c.type_of_param(file, rest);
+            if let TypeData::Tuple { flags, .. } = self.c.data(rest_type) {
+                let elements = flags.len();
+                expanded.pop();
+                expanded.resize(expanded.len() + elements, None);
+            }
+        }
+        self.enter_new_scope(
+            &expanded,
+            &type_parameters,
+            Some(&declared),
+            MapperId::IDENTITY,
+        )
     }
 
     /// `trackExistingEntityName(node.Name())` for the `TypeParameterDeclaration` `tp`. A missing
     /// name doesn't resolve, so its clone is emitted, which has no text.
     fn visit_type_parameter_name(&mut self, file: FileId, tp: TypeParamId) -> Vec<u8> {
-        if self.c.hir(file)[tp].name == known::empty {
+        let name = self.c.hir(file)[tp].name;
+        if name == known::empty {
             return Vec::new();
+        }
+        // No other task sees what this one tracks.
+        if self.c.task.file == Some(file) {
+            let scope = self.c.bound(file).type_param_scope[tp.idx()];
+            self.c
+                .note_use_of_tracked_name(file, scope, name, SymFlags::TYPE);
         }
         let parameter = self.c.declared_type_of_type_parameter(file, tp);
         self.type_parameter_to_name(parameter)
@@ -1970,19 +2058,23 @@ impl<'p> Printer<'_, 'p, '_> {
         };
         let names: Vec<Atom> = hir.texts(name).collect();
         let &first = names.first()?;
-        // The node builder replaces a reference whose name is missing. `transformTypeReference`
+        // The node builder replaces a reference whose whole name is missing. `transformTypeReference`
         // leaves it unchanged, and it is printed as nothing.
-        if !self.is_transformer && names.contains(&known::empty) {
+        if !self.is_transformer && names[..] == [known::empty] {
             return Some(Node::simple(b"any"));
         }
         let scope = self.c.bound(file).type_scope[node.idx()];
-        let declared = self.c.type_from_node(file, node);
         let is_type_parameter = files
             .resolve_entity(file, scope, &names, SymFlags::TYPE)
             .is_some_and(|symbol| files.flags(symbol).contains(SymFlags::TYPE_PARAMETER));
+        // `transformTypeReference` doesn't resolve the type.
+        let declared = (!self.is_transformer || is_type_parameter || hir.is_js)
+            .then(|| self.c.type_from_node(file, node));
         // A class's type parameter isn't in scope in a static member. It's an unresolved name there.
-        let variable = self.c.actual_type_variable(declared);
-        if is_type_parameter && matches!(self.c.data(variable), TypeData::TypeParam(..)) {
+        if is_type_parameter
+            && let Some(variable) = declared.map(|it| self.c.actual_type_variable(it))
+            && matches!(self.c.data(variable), TypeData::TypeParam(..))
+        {
             // A type parameter that's mapped by the mapper of the signature being printed represents another type.
             if self.c.instantiate(variable, self.mapper) != variable {
                 return None;
@@ -1996,7 +2088,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 in_extends: None,
             });
         }
-        if !self.c.can_reuse_existing_js_type_node(file, node, declared) {
+        if declared.is_some_and(|it| !self.c.can_reuse_existing_js_type_node(file, node, it)) {
             return None;
         }
         let meaning = if names.len() == 1 {
@@ -2228,6 +2320,7 @@ impl Checker<'_, '_> {
         if !(self.task.file).is_some_and(|visited| rank(visited) < rank(file)) {
             return;
         }
+        self.note_effect_on_errors_of(file);
         let start = self.bound(file).scope_to_resolve_from(scope, name);
         let lookup = &mut |_, entry: Option<Sym>, meaning: SymFlags| {
             entry.filter(|&sym| files.means(sym, meaning))

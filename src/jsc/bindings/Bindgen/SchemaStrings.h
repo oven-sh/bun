@@ -25,9 +25,9 @@ public:
     // Tables::enumerationValues[index].
     ALWAYS_INLINE JSC::JSString* enumerationValue(unsigned index)
     {
-        if (!m_enumerationValues[index]) [[unlikely]]
-            initializeEnumerationValue(index);
-        return m_enumerationValues[index];
+        if (auto* value = m_enumerationValues[index]) [[likely]]
+            return value;
+        return initializeEnumerationValue(index);
     }
 
     // Called from a marking constraint, with the world stopped.
@@ -35,7 +35,7 @@ public:
 
 private:
     void initializeMemberNames(unsigned first, unsigned count);
-    void initializeEnumerationValue(unsigned index);
+    JSC::JSString* initializeEnumerationValue(unsigned index);
 
     JSC::VM& m_vm;
     // Not arrays sized by the tables: most of the C++ includes this through BunClientData.h.

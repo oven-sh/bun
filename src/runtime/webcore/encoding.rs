@@ -153,6 +153,44 @@ unsafe extern "C" fn Bun__encoding__writeUTF16(
 }
 
 /// # Safety
+/// As [`Bun__encoding__writeUTF16`]. They do not overlap.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn TextEncoder__encodeInto16(
+    input: *const u16,
+    len: usize,
+    to: *mut u8,
+    to_len: usize,
+) -> strings::EncodeIntoResult {
+    // SAFETY: forwarded from this fn's contract.
+    let (input, to) = unsafe {
+        (
+            bun_core::ffi::slice(input, len),
+            bun_core::ffi::slice_mut(to, to_len),
+        )
+    };
+    strings::copy_utf16_into_utf8(to, input)
+}
+
+/// # Safety
+/// As [`TextEncoder__encodeInto16`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn TextEncoder__encodeInto8(
+    input: *const u8,
+    len: usize,
+    to: *mut u8,
+    to_len: usize,
+) -> strings::EncodeIntoResult {
+    // SAFETY: forwarded from this fn's contract.
+    let (input, to) = unsafe {
+        (
+            bun_core::ffi::slice(input, len),
+            bun_core::ffi::slice_mut(to, to_len),
+        )
+    };
+    strings::copy_latin1_into_utf8(to, input)
+}
+
+/// # Safety
 /// Caller (C++) must guarantee `input[..len]` is valid for reading.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__encoding__byteLengthLatin1AsUTF8(input: *const u8, len: usize) -> usize {

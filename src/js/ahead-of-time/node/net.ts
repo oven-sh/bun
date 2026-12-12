@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bab694dcd1f909ff0c65df47843a7f13439f61fb0bedf70cf4e8a228a67c10de.
+// Written against that file with the SHA-256 032493fba13c1406e611075a7eeff54f2d9fa938f0358fd1396642585e3a2889.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1072,20 +1072,6 @@ function startPsk(self: $Node.Socket, socket: SocketHandle) {
   if (self._handle !== socket) socket.close();
   return false;
 }
-// The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
-function startNameCheckInHandshake(self: $Node.Socket, socket: SocketHandle) {
-  const options = self[bunTLSConnectOptions];
-  if (!options) return;
-  checkServerIdentityInHandshake(
-    socket,
-    self._rejectUnauthorized === true &&
-      !self[kStandaloneWrap] &&
-      options.checkServerIdentity === options.builtinCheckServerIdentity &&
-      // The native check reads the SNI name. Any other host stays with the check after the handshake.
-      !!options.serverName &&
-      options.serverName === self.servername,
-  );
-}
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js#L984-L1058
 function startTLSCallbacks(self: $Node.Socket, handle: SocketHandle) {
   let sessions = false;
@@ -1629,7 +1615,19 @@ const SocketHandlers = {
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(session);
     if (!startPsk(self, socket)) return;
-    startNameCheckInHandshake(self, socket);
+    // The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
+    const tlsOptions = self[bunTLSConnectOptions];
+    if (tlsOptions) {
+      checkServerIdentityInHandshake(
+        socket,
+        self._rejectUnauthorized === true &&
+          !self[kStandaloneWrap] &&
+          tlsOptions.checkServerIdentity === tlsOptions.builtinCheckServerIdentity &&
+          // The native check reads the SNI name. Any other host stays with the check after the handshake.
+          !!tlsOptions.serverName &&
+          tlsOptions.serverName === self.servername,
+      );
+    }
     if (typeof self[bunTlsSymbol] === "function") {
       socket._secureContext = self[bunTLSConnectOptions]?._secureContext;
       startTLSCallbacks(self, socket);

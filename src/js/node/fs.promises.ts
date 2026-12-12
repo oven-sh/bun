@@ -481,8 +481,8 @@ const exports = {
     }
   },
   rmdir: async function rmdir(path, options) {
-    if (options?.recursive !== undefined)
-      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
+    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
+    if (options?.recursive) return exports.rm(path, options);
     return fs.rmdir(path, options);
   },
   writev: async (fd, buffers, position) => {

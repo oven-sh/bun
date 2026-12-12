@@ -675,20 +675,6 @@ function startPsk(self, socket) {
   if (self._handle !== socket) socket.close();
   return false;
 }
-// The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
-function startNameCheckInHandshake(self, socket) {
-  const options = self[bunTLSConnectOptions];
-  if (!options) return;
-  checkServerIdentityInHandshake(
-    socket,
-    self._rejectUnauthorized === true &&
-      !self[kStandaloneWrap] &&
-      options.checkServerIdentity === options.builtinCheckServerIdentity &&
-      // The native check reads the SNI name. Any other host stays with the check after the handshake.
-      !!options.serverName &&
-      options.serverName === self.servername,
-  );
-}
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js#L984-L1058
 function startTLSCallbacks(self, handle) {
   let sessions = false;
@@ -1227,7 +1213,19 @@ const SocketHandlers = {
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(session);
     if (!startPsk(self, socket)) return;
-    startNameCheckInHandshake(self, socket);
+    // The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
+    const tlsOptions = self[bunTLSConnectOptions];
+    if (tlsOptions) {
+      checkServerIdentityInHandshake(
+        socket,
+        self._rejectUnauthorized === true &&
+          !self[kStandaloneWrap] &&
+          tlsOptions.checkServerIdentity === tlsOptions.builtinCheckServerIdentity &&
+          // The native check reads the SNI name. Any other host stays with the check after the handshake.
+          !!tlsOptions.serverName &&
+          tlsOptions.serverName === self.servername,
+      );
+    }
     if (typeof self[bunTlsSymbol] === "function") {
       socket._secureContext = self[bunTLSConnectOptions]?._secureContext;
       startTLSCallbacks(self, socket);

@@ -211,10 +211,11 @@ var access = function access(path, mode, callback?) {
       callback = options;
       options = undefined;
     }
-    if (options?.recursive !== undefined)
-      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
     callback = ensureCallback(callback);
-    fs.rmdirCb(callback, path, options);
+
+    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
+    if (options?.recursive) settleCallback(require("node:fs/promises").rm(path, options), callback);
+    else fs.rmdirCb(callback, path, options);
   },
   copyFile = function copyFile(src, dest, mode, callback?) {
     if ($isCallable(mode)) {
@@ -729,8 +730,8 @@ var access = function access(path, mode, callback?) {
     return fs.rmSync(path, options);
   },
   rmdirSync = function rmdirSync(path, options?) {
-    if (options?.recursive !== undefined)
-      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
+    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
+    if (options?.recursive) return rmSync(path, options);
     return fs.rmdirSync(path, options);
   },
   writev = function writev(fd, buffers, position, callback?) {

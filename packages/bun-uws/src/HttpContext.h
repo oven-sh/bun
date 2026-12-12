@@ -371,7 +371,7 @@ private:
          * HTTP/1 parser ever sees "PRI * HTTP/2.0". Decided on the first
          * bytes; a read too short to decide (< 4 bytes of matching prefix) is
          * held back and counted in h2PrefaceMatched until one can. */
-        std::string replay;
+        PeerString replay;
         if constexpr (!SSL && !IsNodeHttp) {
             unsigned char matched = httpResponseData->h2PrefaceMatched;
             if (httpContextData->onHttp2 && matched != HttpResponseData<SSL>::PROTOCOL_DECIDED) {

@@ -29,6 +29,15 @@ template <typename T> bool us_grow(us_unique_ptr<T, us_free> &buffer, size_t siz
   return true;
 }
 
+// The same for bytes that a peer chooses (us_malloc_bytes).
+template <typename T> bool us_grow_bytes(us_unique_ptr<T, us_free> &buffer, size_t size) {
+  auto *grown = (decltype(buffer.get()))us_realloc_bytes(buffer.get(), size);
+  if (!grown) return false;
+  buffer.release();
+  buffer.reset(grown);
+  return true;
+}
+
 using us_ssl_ctx_ptr = us_unique_ptr<SSL_CTX, SSL_CTX_free>;
 
 inline void us_x509_stack_free(STACK_OF(X509) *certs) { sk_X509_pop_free(certs, X509_free); }

@@ -151,6 +151,8 @@ static int us_ctx_cache_ex_idx = -1;
 static int us_ctx_user_ca_ex_idx = -1;
 /* Marks an SSL_CTX that was given a `ciphers` option. */
 static int us_ctx_user_ciphers_ex_idx = -1;
+/* Marks an SSL_CTX that was given a `sessionIdContext` option. */
+static int us_ctx_session_name_ex_idx = -1;
 /* The `sigalgs` option, owned: BoringSSL has no getter for it. */
 static int us_ctx_sigalgs_ex_idx = -1;
 /* us_ctx_identities_t, owned. */
@@ -275,6 +277,8 @@ struct us_ssl_rare_t : us_allocated_t {
   unsigned char sni_pending : 2;
   /* us_ssl_on_server_name: `bun_socket` has a `serverName` handler. */
   unsigned char sni_resolver : 1;
+  /* Set by us_ssl_on_psk, until us_select_cert_cb has tied the sessions to the server name. */
+  unsigned char name_binding_wanted : 1;
 };
 
 static void us_ctx_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
@@ -438,6 +442,7 @@ static void us_ex_idx_init(void) {
   us_ctx_cache_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, bun_ssl_ctx_cache_on_free);
   us_ctx_user_ca_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   us_ctx_user_ciphers_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+  us_ctx_session_name_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   us_ctx_sigalgs_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, us_ctx_sigalgs_free);
   us_ctx_identities_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, us_ctx_identities_free);
   us_credential_leaf_ex_idx = SSL_CREDENTIAL_get_ex_new_index(0, NULL, NULL, NULL, us_credential_leaf_free);
@@ -642,7 +647,7 @@ static int BIO_s_custom_write(BIO *bio, const char *data, int length) {
     if (needed > loop_ssl_data->ssl_write_batch_cap) {
       unsigned int new_cap = loop_ssl_data->ssl_write_batch_cap ? loop_ssl_data->ssl_write_batch_cap : 65536;
       while (new_cap < needed) new_cap *= 2;
-      if (!us_grow(loop_ssl_data->ssl_write_batch, new_cap)) {
+      if (!us_grow_bytes(loop_ssl_data->ssl_write_batch, new_cap)) {
         /* Earlier sealed records sit in the batch and SSL's sequence numbers have
          * already advanced past them; writing the current record first would break
          * wire order (bad_record_mac at the peer). Same as the spill OOM path: the
@@ -692,7 +697,7 @@ static void ssl_emit(struct loop_ssl_data *loop_ssl_data, struct us_socket_t *s,
   }
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(s_ssl(s));
   unsigned int held = rare->spill ? rare->spill->length : 0;
-  if (!us_grow(rare->spill, sizeof(struct us_ssl_spill_t) + held + length)) {
+  if (!us_grow_bytes(rare->spill, sizeof(struct us_ssl_spill_t) + held + length)) {
     /* Out of memory with ciphertext in flight: the connection cannot stay
      * coherent (SSL already advanced its sequence numbers). Drop it. */
     s->ssl_fatal_error = 1;
@@ -811,7 +816,7 @@ static char *ssl_alloc_read_output(void) {
   int unused = 0;
   if (US_FAULT_CHECK(US_FAULT_SSL_LOOP_BUFFER, -1, injected, unused)) return NULL;
 #endif
-  return (char *)us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+  return (char *)us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
 }
 
 void us_internal_init_loop_ssl_data(struct us_loop_t *loop) {
@@ -2697,7 +2702,7 @@ static int ssl_hold_input(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(s_ssl(s));
   unsigned int held = rare->sni_held ? rare->sni_held->length : 0;
   if (length > US_SSL_SNI_HELD_MAX - held) return 0;
-  if (!us_grow(rare->sni_held, sizeof(struct us_ssl_held_t) + held + length)) return 0;
+  if (!us_grow_bytes(rare->sni_held, sizeof(struct us_ssl_held_t) + held + length)) return 0;
   memcpy(rare->sni_held->data + held, loop_ssl_data->ssl_read_input + loop_ssl_data->ssl_read_input_offset, length);
   rare->sni_held->length = held + length;
   loop_ssl_data->ssl_read_input_length = 0;
@@ -3340,6 +3345,10 @@ void us_ssl_ctx_set_own_session_id_context(SSL_CTX *ctx) {
   SSL_CTX_set_session_id_context(ctx, (const uint8_t *)&sid, sizeof(sid));
 }
 
+void us_ssl_ctx_set_has_session_name(SSL_CTX *ctx, int has_name) {
+  if (!SSL_CTX_set_ex_data(ctx, us_ctx_session_name_ex_idx, has_name ? (void *)1 : NULL)) Bun__outOfMemory();
+}
+
 static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *hello);
 
 /* BoringSSL reads the ciphers from the SSL_CTX that `ssl` is on. */
@@ -3555,6 +3564,17 @@ static int us_select_cert_alpn(const SSL_CLIENT_HELLO *hello, struct us_ssl_rare
   return us_dispatch_alpn_offer(hello->ssl, CBS_data(&list), (unsigned int)CBS_len(&list));
 }
 
+static void ssl_bind_sessions_to_server_name(const SSL_CLIENT_HELLO *hello) {
+  /* The client picks the name's bytes. The label keeps them from passing for a digest that another caller adds. */
+  static const char label[] = "server name";
+  char name[TLSEXT_MAXLEN_host_name + 1];
+  size_t length = us_client_hello_servername(hello, name, sizeof(name));
+  SHA256_CTX sid_ctx;
+  ssl_session_id_context_begin(&sid_ctx, hello->ssl);
+  SHA256_Update(&sid_ctx, label, sizeof(label));
+  ssl_session_id_context_end(&sid_ctx, hello->ssl, (const uint8_t *)name, length);
+}
+
 /* BoringSSL picks the cipher, the certificate and the session after this callback and only then runs its ALPN
  * callback, too late for node:tls setKeyCert(). So us_dispatch_alpn_offer runs here, in OpenSSL's order: before
  * SNI on TLS 1.3, after it on TLS 1.2. */
@@ -3562,6 +3582,10 @@ static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *h
   SSL *ssl = hello->ssl;
   if (!ssl) return ssl_select_cert_success;
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  if (rare && rare->name_binding_wanted) {
+    rare->name_binding_wanted = 0;
+    ssl_bind_sessions_to_server_name(hello);
+  }
   if (rare && rare->alpn_offer_wanted && us_client_hello_is_tls13(hello) && !us_select_cert_alpn(hello, rare)) {
     /* BoringSSL's ALPN selection sends the alert. */
     return ssl_select_cert_success;
@@ -3709,6 +3733,16 @@ int us_ssl_on_psk(SSL *ssl, const char *identity_hint) {
     return 0;
   }
   SSL_set_psk_server_callback(ssl, us_psk_server_cb);
+  /* A resumed handshake asks for no key, whatever the answer depends on. So the application has to name what shares sessions. */
+  SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
+  if (SSL_CTX_get_ex_data(ctx, us_ctx_session_name_ex_idx)) {
+    us_ssl_rare_ensure(ssl)->name_binding_wanted = 1;
+    /* Permanent on a possibly shared SSL_CTX, like us_ssl_on_server_name. */
+    SSL_CTX_set_select_certificate_cb(ctx, us_select_cert_cb);
+  } else {
+    /* CVE-2026-143937. Tickets are all that a server resumes from. */
+    SSL_set_options(ssl, SSL_OP_NO_TICKET);
+  }
   return 1;
 }
 

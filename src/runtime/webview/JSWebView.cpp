@@ -393,11 +393,8 @@ void setupJSWebViewClassStructure(LazyClassStructure::Initializer& init)
 // Bun__closeAllSQLiteDatabasesForTermination) and from WebView.closeAll().
 // SIGKILLs both browser subprocesses — no CDP Browser.close, no promise
 // rejection, no socket teardown. At dispatchOnExit the event loop is past
-// the point of processing any reply; the only thing that matters is the
-// subprocesses don't outlive us. Chrome's zygote tree (renderer/gpu/utility)
-// exits when the browser process dies; WebKit's WebContent/GPU/Network
-// helpers exit via XPC-invalidated when the host dies. Idempotent: kill(9)
-// on a reaped pid returns ESRCH and we discard it.
+// the point of processing any reply. What each kill covers is at
+// Bun__Chrome__kill and Bun__WebViewHost__kill.
 // ---------------------------------------------------------------------------
 
 extern "C" void Bun__Chrome__kill();

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isCI, isMacOS, isMacOSVersionAtLeast, tempDir } from "harness";
+import { bunEnv, bunExe, isCI, isMacOS, isMacOSVersionAtLeast, isRoot, isWindows, tempDir } from "harness";
 
 // Chrome backend works on any platform with Chrome/Chromium installed.
 // Mark tests todo if no Chrome found (CI may not have it). Mirrors
@@ -1278,6 +1278,80 @@ it("BUN_CHROME_PATH is used as the executable", async () => {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "env", stderr: "", exitCode: 0 });
+});
+
+// The default data store is a temporary profile directory in the temp dir,
+// which goes with its browser. A real browser's helper processes write to the
+// profile on their way out, so the directory only stays gone if they are
+// killed with the browser. Not on Windows, where the directory stays.
+const deletesProfile = isWindows ? test.todo : it;
+async function profileLeftBy(script: string) {
+  using tmp = tempDir("webview-chrome-profile", {});
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      const profiles = () => readdirSync(process.env.BUN_TMPDIR).filter(name => name.endsWith(".bun-chrome"));
+      // Chrome refuses to start as root without --no-sandbox.
+      const view = new Bun.WebView({ backend: { type: "chrome", url: false, argv: ${JSON.stringify(isRoot ? ["--no-sandbox"] : [])} }, width: 200, height: 200 });
+      await view.navigate("data:text/html,<body>profile</body>");
+      const whileRunning = profiles().length;
+      ${script}
+      `,
+    ],
+    env: { ...bunEnv, BUN_TMPDIR: String(tmp), TMPDIR: String(tmp) },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const afterExit = readdirSync(String(tmp)).filter(name => name.endsWith(".bun-chrome"));
+  return { stdout: stdout.trim(), afterExit, stderr, exitCode };
+}
+
+deletesProfile("chrome: the temporary profile is gone after exit", async () => {
+  expect(await profileLeftBy(`console.log(whileRunning); view.close();`)).toEqual({
+    stdout: "1",
+    afterExit: [],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+deletesProfile("chrome: the temporary profile is gone once closeAll() has reaped the browser", async () => {
+  const left = await profileLeftBy(`
+    Bun.WebView.closeAll();
+    for (const deadline = Date.now() + 10_000; profiles().length && Date.now() < deadline; ) await Bun.sleep(10);
+    console.log(whileRunning, profiles().length);
+  `);
+  expect(left).toEqual({ stdout: "1 0", afterExit: [], stderr: "", exitCode: 0 });
+});
+
+// After the reap a thread of the work pool deletes the profile. An exit at that
+// moment waits for it. The 10,000 files stand in for a profile that was used.
+deletesProfile("chrome: an exit while the reaped browser's profile is being deleted leaves nothing", async () => {
+  const left = await profileLeftBy(`
+    const used = join(process.env.BUN_TMPDIR, profiles()[0], "used");
+    for (let i = 0; i < 10_000; i++) {
+      const dir = join(used, String(Math.floor(i / 100)));
+      if (i % 100 === 0) mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, String(i)), "");
+    }
+    // The directory can go between two looks at it.
+    const left = () => {
+      try {
+        return readdirSync(used).length;
+      } catch {
+        return 0;
+      }
+    };
+    Bun.WebView.closeAll();
+    for (const deadline = Date.now() + 10_000; left() === 100 && Date.now() < deadline; ) await Bun.sleep(1);
+    console.log(whileRunning, left() < 100 ? "deletion began" : "deletion did not begin");
+    process.exit(0);
+  `);
+  expect(left).toEqual({ stdout: "1 deletion began", afterExit: [], stderr: "", exitCode: 0 });
 });
 
 // No browser involved: the constructor refuses before it would spawn one. The

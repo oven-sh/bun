@@ -10562,6 +10562,8 @@ declare module "bun" {
      *
      * Default flags: `--remote-debugging-pipe --headless --no-first-run
      * --no-default-browser-check --disable-gpu --user-data-dir=<temp>`.
+     * `--user-data-dir` is `dataStore.directory` when you pass one. Bun adds
+     * none when `argv` has a `--user-data-dir` of its own.
      */
     type Backend =
       | "webkit"
@@ -10693,13 +10695,22 @@ declare module "bun" {
       /**
        * Storage backing for cookies, localStorage, IndexedDB, etc.
        *
-       * - `"ephemeral"` (default): in-memory only, nothing written to disk.
+       * - `"ephemeral"` (default): in-memory only.
        * - `{ directory }`: persistent storage rooted at the given path.
        *   Multiple views with the same directory share state.
        *
        * **Chrome backend**: `directory` is per-Chrome-process
        * (`--user-data-dir`), not per-view. The first view's directory
        * applies to all views spawned in the same Bun process.
+       *
+       * Without a `directory`, Bun starts Chrome on a temporary profile
+       * directory in the system temp directory. On Linux and macOS, Bun
+       * deletes that directory when the browser is gone. It stays when Bun
+       * ends without a normal exit (a signal, a crash, a `--watch` reload),
+       * and on Windows. On Linux and macOS that Chrome also runs outside
+       * Bun's process group: a signal sent to the group, such as Ctrl-C in a
+       * terminal, does not reach it, and it exits when Bun exits. A Chrome
+       * with a `directory` stays in Bun's process group.
        */
       dataStore?: "ephemeral" | { directory: string };
     }

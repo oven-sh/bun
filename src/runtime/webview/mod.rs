@@ -14,6 +14,7 @@ use bun_ptr::{AliasableBox, CellExt as _, VecCellExt as _};
 use bun_removable_features::removable_body_behind_value;
 use core::cell::Cell;
 use core::mem::ManuallyDrop;
+use std::sync::Arc;
 
 /// The processes of a backend that this VM has spawned and not reaped, the newest last.
 type Unreaped<T> = ManuallyDrop<Cell<Vec<AliasableBox<T>>>>;
@@ -22,6 +23,8 @@ type Unreaped<T> = ManuallyDrop<Cell<Vec<AliasableBox<T>>>>;
 #[derive(Default)]
 pub(crate) struct Browsers {
     chrome: Unreaped<chrome_process::ChromeProcess>,
+    /// Temporary profiles of reaped Chromes, until the work pool has deleted them.
+    chrome_profiles: Cell<Vec<Arc<chrome_process::ReapedProfile>>>,
     #[cfg(target_os = "macos")]
     host: Unreaped<host_process::HostProcess>,
 }
@@ -30,11 +33,21 @@ impl Browsers {
     /// `PID` stays, so that the exit of the program still kills a host that a Worker has spawned.
     pub(crate) fn release_for_vm_teardown(&self) {
         if self.chrome.capacity() != 0 {
-            removable_body_behind_value!(WebView, { drop(self.chrome.take()) });
+            removable_body_behind_value!(WebView, { self.release_chrome() });
         }
         #[cfg(target_os = "macos")]
         if self.host.capacity() != 0 {
             removable_body_behind_value!(WebView, { drop(self.host.take()) });
+        }
+    }
+}
+
+impl Browsers {
+    /// Every Chrome that is not reaped, and every temporary profile that is not deleted.
+    fn release_chrome(&self) {
+        drop(self.chrome.take());
+        for profile in self.chrome_profiles.take() {
+            profile.delete();
         }
     }
 }

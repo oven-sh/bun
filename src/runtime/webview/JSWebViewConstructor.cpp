@@ -90,8 +90,7 @@ JSC_DEFINE_HOST_FUNCTION(callWebView, (JSGlobalObject * globalObject, CallFrame*
 // SIGKILLs both browser subprocesses. The onProcessExit path (EVFILT_PROC →
 // Bun__Chrome__died / Bun__WebViewHost__childDied) rejects pending promises
 // and marks transports dead on the next event loop tick — we don't touch JS
-// state here. Calling on an already-dead process is a no-op (kill(9) returns
-// ESRCH, discarded).
+// state here.
 JSC_DEFINE_HOST_FUNCTION(jsWebViewConstructorCloseAll, (JSGlobalObject*, CallFrame*))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, jsWebViewConstructorCloseAll);

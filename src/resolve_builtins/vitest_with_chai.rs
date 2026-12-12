@@ -18,7 +18,7 @@ pub fn key(chai: &[u8]) -> Vec<u8> {
 /// The path of chai in a key that [`key`] made, also after the module mocks added to it.
 pub fn chai_of_key(key: &[u8]) -> Option<Vec<u8>> {
     let path = key.strip_prefix(VITEST_WITH_CHAI)?.strip_prefix(b"?")?;
-    let mut path = path.split(|&byte| byte == b'&').next()?;
+    let mut path = bun_core::strings::split(path, b"&").next()?;
     let mut chai = Vec::with_capacity(path.len());
     while let [first, rest @ ..] = path {
         match (first, rest) {

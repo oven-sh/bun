@@ -3542,7 +3542,7 @@ describe.concurrent("exports", () => {
     };
     const mocked = `mock.module("chai", () => ({ assert: "mocked assert", should: "mocked should" }));`;
     const printed = `console.log([all.assert, ofPackage.assert, named.assert, direct.assert, all.should, ofPackage.should, named.should].join(", "));`;
-    const [before, later] = await Promise.all([
+    const [before, later, partial] = await Promise.all([
       runTests({
         ...files,
         "a.test.js": `
@@ -3568,13 +3568,31 @@ describe.concurrent("exports", () => {
           });
         `,
       }),
+      // A mock without "should" still loads the files that can read it.
+      runTests({
+        ...files,
+        "a.test.js": `
+          import { mock, test } from "bun:test";
+          mock.module("chai", () => ({ assert: "mocked assert" }));
+          test("a mock of one name", async () => {
+            const [all, ofPackage] = [await import("vitest"), await import("wrap")];
+            console.log([all.assert, typeof all.should, ofPackage.assert, typeof ofPackage.should].join(", "));
+          });
+        `,
+      }),
     ]);
     const replaced =
       "mocked assert, mocked assert, mocked assert, mocked assert, mocked should, mocked should, mocked should";
-    expect({ before: before.log, later: later.log, exitCodes: [before.exitCode, later.exitCode] }).toEqual({
+    expect({
+      before: before.log,
+      later: later.log,
+      partial: partial.log,
+      exitCodes: [before.exitCode, later.exitCode, partial.exitCode],
+    }).toEqual({
       before: [replaced],
       later: [replaced],
-      exitCodes: [0, 0],
+      partial: ["mocked assert, undefined, mocked assert, undefined"],
+      exitCodes: [0, 0, 0],
     });
   });
 

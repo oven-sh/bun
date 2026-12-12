@@ -618,10 +618,13 @@ impl JSXImportSymbols {
     }
 }
 
-/// The names that `import { assert, should } from "vitest"` statements import from "chai" instead,
-/// and for each name the import record of its statement.
 #[derive(Default)]
-pub(crate) struct ChaiImports(pub(crate) Vec<(&'static [u8], Ref)>, pub(crate) Vec<u32>);
+pub(crate) struct ChaiImports {
+    /// The names that `import { assert, should } from "vitest"` statements import from "chai" instead.
+    pub(crate) names: Vec<(&'static [u8], Ref)>,
+    /// For each such statement, its import record and where its names start in `names`.
+    pub(crate) statements: Vec<(u32, usize)>,
+}
 
 impl ChaiImports {
     pub(crate) fn name(alias: &[u8]) -> Option<&'static [u8]> {
@@ -630,20 +633,31 @@ impl ChaiImports {
             .find(|&name| name == alias)
     }
 
+    pub(crate) fn push(&mut self, import_record_index: u32, name: &'static [u8], local: Ref) {
+        if self.statements.last().map(|&(record, _)| record) != Some(import_record_index) {
+            self.statements
+                .push((import_record_index, self.names.len()));
+        }
+        self.names.push((name, local));
+    }
+
     /// Whether the statement of `import_record_index` had names moved to "chai", and TypeScript uses none of them.
     pub(crate) fn are_unused_names_of(
         &self,
         import_record_index: u32,
         ts_use_counts: &[u32],
     ) -> bool {
-        let mut names = self
-            .0
+        let Some(statement) =
+            (self.statements.iter()).position(|&(record, _)| record == import_record_index)
+        else {
+            return false;
+        };
+        let start = self.statements[statement].1;
+        let end =
+            (self.statements.get(statement + 1)).map_or(self.names.len(), |&(_, start)| start);
+        self.names[start..end]
             .iter()
-            .zip(&self.1)
-            .filter(|&(_, &record)| record == import_record_index)
-            .peekable();
-        names.peek().is_some()
-            && names.all(|((_, name), _)| ts_use_counts[name.inner_index() as usize] == 0)
+            .all(|&(_, name)| ts_use_counts[name.inner_index() as usize] == 0)
     }
 }
 

@@ -582,7 +582,8 @@ impl<'t> Look<'t> {
         }
         let module_of = |specifier: ImportSpecifier| match specifier {
             ImportSpecifier::Constant(text) => match atoms.bytes(text) {
-                b"@jest/globals" | b"vitest" | VITEST_WITH_CHAI => table::test_runner(),
+                b"@jest/globals" | b"vitest" => table::test_runner(),
+                VITEST_WITH_CHAI => table::test_runner(),
                 text => find_module_named(text),
             },
             ImportSpecifier::Pattern { .. }

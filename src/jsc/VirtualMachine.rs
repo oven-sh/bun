@@ -4641,30 +4641,17 @@ impl VirtualMachine {
     /// with the `assert` and `should` of the chai that `import { assert } from "vitest"` finds from `source`, or
     /// "bun:test/vitest" when it finds none. A missing chai is not an error here: the file may not read the two names.
     fn resolve_vitest_with_chai(&self, source: &bun_core::String) -> bun_core::String {
-        use bun_resolver::{GlobalCache, ResultUnion};
         let source = source.to_utf8();
-        let source = normalize_source(source.slice());
-        let source_dir = if source == MAIN_FILE_NAME || bun_js_parser::Macro::is_macro_path(source)
-        {
-            self.top_level_dir()
-        } else {
-            bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
-        };
-        let kind = bun_ast::ImportKind::Stmt;
         let _log = self.log.set_for_scope(bun_ast::Log::default());
+        let mut chai = ResolveFunctionResult::default();
         // Chai is not installed for a file that may never read it.
-        let chai = match (self.transpiler).with_mut(|t| {
-            t.resolver
-                .resolve_and_auto_install(source_dir, b"chai", kind, GlobalCache::disable)
-        }) {
-            ResultUnion::Success(found) => Some(found),
-            _ => self.resolve_chai_next_to_vitest(b"chai", source_dir, kind),
-        };
-        match chai.as_ref().and_then(|found| found.path_const()) {
-            Some(path) => bun_core::String::clone_latin1(
-                &bun_resolve_builtins::vitest_with_chai::key(path.text),
-            ),
-            None => bun_core::String::static_(b"bun:test/vitest"),
+        let global_cache = bun_resolver::GlobalCache::disable;
+        let source = normalize_source(source.slice());
+        match self._resolve(&mut chai, b"chai", source, true, true, global_cache) {
+            Ok(()) => bun_core::String::clone_latin1(&bun_resolve_builtins::vitest_with_chai::key(
+                chai.path,
+            )),
+            Err(_) => bun_core::String::static_(b"bun:test/vitest"),
         }
     }
 

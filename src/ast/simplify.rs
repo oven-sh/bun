@@ -16,6 +16,9 @@ pub trait HelperContext<'a> {
     fn arena(&self) -> &'a Arena;
     fn stack_check(&self) -> StackCheck;
     fn is_unbound(&self, ref_: Ref) -> bool;
+    fn must_keep_read(&self, ref_: Ref) -> bool {
+        self.is_unbound(ref_)
+    }
     fn is_only_arg(&self, ref_: Ref) -> bool;
     fn can_be_removed_if_unused(&mut self, expr: &Expr) -> bool;
     /// False leaves out the rules that only save bytes. `bun run` uses the others to remove dead code.
@@ -226,7 +229,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
 
         ExprData::EIdentifier(e)
             if !e.must_keep_due_to_with_stmt()
-                && (e.can_be_removed_if_unused() || !ctx.is_unbound(e.ref_)) =>
+                && (e.can_be_removed_if_unused() || !ctx.must_keep_read(e.ref_)) =>
         {
             None
         }

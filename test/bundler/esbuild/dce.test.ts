@@ -3105,6 +3105,25 @@ describe("bundler", () => {
       run: { stdout: "call\niife\nargument\nread" },
     });
   }
+  itBundled("dce/InlineFunctionCallKeepsDeadZone", {
+    files: {
+      "/entry.js": /* js */ `
+        function empty_REMOVE() {}
+        function id_REMOVE(x) { return x }
+        {
+          for (const read of [() => { empty_REMOVE(a) }, () => { id_REMOVE(b) }, () => { empty_REMOVE([C]) }])
+            try { read() } catch (e) { console.log(e.name) }
+          let a = []
+          const b = []
+          class C {}
+        }
+      `,
+    },
+    target: "bun",
+    minifySyntax: true,
+    dce: true,
+    run: { stdout: "ReferenceError\nReferenceError\nReferenceError" },
+  });
   itBundled("dce/InlineFunctionCallKeepsSemantics", {
     files: {
       "/entry.js": /* js */ `

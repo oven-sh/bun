@@ -2484,7 +2484,7 @@ impl Record for TypeRecord<'_> {
 ///   counter shared by all threads would be written on every creation. Ids from different threads would also
 ///   interleave, so every table keyed by id would have cells from several threads in one cache line.
 /// - An id is final as soon as it's assigned, and doesn't reflect when its record was created. So nothing may depend on
-///   id order, which is why types are ordered by `Types::content_order`.
+///   id order, which is why types are ordered by `Types::compare_contents`.
 /// - `publish_record` keeps at most one record per key at any time, so there's nothing to merge.
 struct Interned<'s, V> {
     index: Box<WindowedSlots<&'s Session>, &'s Session>,
@@ -3524,7 +3524,7 @@ impl TypeId {
     /// Returns the id as a number, for set operations: sort to deduplicate, binary search for
     /// membership. The id types don't implement `Ord`, so that nothing depends on id order by
     /// accident, because which of two types gets the lower id depends on timing. To order types, use
-    /// `Types::content_order`.
+    /// `Types::compare_contents`.
     #[inline]
     pub fn arrival_order(self) -> u32 {
         self.0
@@ -4717,7 +4717,7 @@ impl<'p, 's> Types<'p, 's> {
         last
     }
 
-    /// The order used where tsgo compares ids: the final tie-break of `CompareTypes`, and the swap of an identity
+    /// The order used where tsgo compares ids and any order will do, such as the swap of an identity
     /// comparison in `getRelationKey`. Orders types by `Rank`: height, then last syntax, then hash. The result depends
     /// only on the program, whereas id order depends on which task created what first. It's a total order, because two
     /// types with equal ranks are ordered by `compare_contents`.
@@ -4732,27 +4732,31 @@ impl<'p, 's> Types<'p, 's> {
             .then_with(|| self.compare_contents(a, b))
     }
 
-    /// Compares the written-out keys of `a` and `b` item by item. Where both keys mention a type, those types are
-    /// compared with `content_order`. Their heights are lower than `a`'s and `b`'s, so the recursion terminates. Two
-    /// keys that are equal throughout are the same key, and a task sees only one type per key.
+    /// The final tie-break of `CompareTypes`: height, then last syntax, then the first item in which the written-out keys
+    /// differ. The hash that `content_order` uses changes with the number of unrelated files and nodes, and this order
+    /// decides which of two mutual subtypes stays in a union.
     #[cold]
-    fn compare_contents(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
-        let (x, y) = (self.written_key(a), self.written_key(b));
-        let mut order = x.len().cmp(&y.len());
-        for pair in x.iter().zip(&y) {
-            if order.is_ne() {
-                break;
+    pub fn compare_contents(&self, mut a: TypeId, mut b: TypeId) -> std::cmp::Ordering {
+        // The types that a key mentions have a lower height, so this ends.
+        loop {
+            let (x, y) = (self.rank(a), self.rank(b));
+            let order = (x.height, x.last_syntax).cmp(&(y.height, y.last_syntax));
+            if order.is_ne() || a == b {
+                return order;
             }
-            order = match pair {
-                (KeyItem::Word(x), KeyItem::Word(y)) => x.cmp(y),
-                (KeyItem::Type(x), KeyItem::Type(y)) => self.content_order(*x, *y),
-                (KeyItem::Word(_), KeyItem::Type(_)) => std::cmp::Ordering::Less,
-                (KeyItem::Type(_), KeyItem::Word(_)) => std::cmp::Ordering::Greater,
+            let (x, y) = (self.written_key(a), self.written_key(b));
+            if x.len() != y.len() {
+                return x.len().cmp(&y.len());
+            }
+            (a, b) = match x.iter().zip(&y).find(|it| it.0 != it.1) {
+                Some((KeyItem::Type(x), KeyItem::Type(y))) => (*x, *y),
+                Some((KeyItem::Word(x), KeyItem::Word(y))) => return x.cmp(y),
+                Some((KeyItem::Word(_), KeyItem::Type(_))) => return std::cmp::Ordering::Less,
+                Some((KeyItem::Type(_), KeyItem::Word(_))) => return std::cmp::Ordering::Greater,
+                // A task sees only one type per key. The ids keep this a total order if it doesn't.
+                None => return a.0.cmp(&b.0),
             };
         }
-        // Equal keys shouldn't reach this point. The id tie-break keeps this a total order if they
-        // do.
-        order.then_with(|| a.0.cmp(&b.0))
     }
 
     fn written_key(&self, id: TypeId) -> Vec<KeyItem> {
@@ -5639,7 +5643,7 @@ impl Follow for ConstructedBy {
     }
 }
 
-/// `Rank::content` hashes the fields in the order they're visited, so that order decides how types are sorted.
+/// `Types::compare_contents` compares the fields in the order they're visited, so that order decides how types are sorted.
 impl Follow for StoredShape<'_> {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         let StoredShape {
@@ -6408,6 +6412,7 @@ impl Visitor for Ranking<'_, '_> {
 }
 
 /// One item of a type's written-out key, for `Types::compare_contents`.
+#[derive(PartialEq)]
 enum KeyItem {
     Word(u64),
     Type(TypeId),
@@ -6446,11 +6451,11 @@ impl Visitor for KeyWriter<'_, '_> {
     fn components(&mut self, id: ComponentsId) {
         self.types.components(id).visit(self);
     }
-    /// Pairs are stored in type parameter id order, so they're re-sorted by `content_order`.
+    /// Pairs are stored in type parameter id order, so they're re-sorted by `compare_contents`.
     fn mapper(&mut self, id: MapperId) {
         let types = self.types;
         let mut pairs = types.mapping(id).to_vec();
-        pairs.shared_sort_by_as_go(|x, y| types.content_order(x.0, y.0));
+        pairs.shared_sort_by_as_go(|x, y| types.compare_contents(x.0, y.0));
         pairs.visit(self);
     }
     fn sig(&mut self, id: SigId) {
@@ -6786,7 +6791,7 @@ mod tests {
                 || types.intern(TypeData::Keyof(TypeId::NUMBER)),
             )
         }
-        let [inner_order, _] = orders_of(|types, _, is_reversed| inner(types, is_reversed));
+        let [_, inner_order] = orders_of(|types, _, is_reversed| inner(types, is_reversed));
         let [_, by_keys] = orders_of(|types, _, is_reversed| {
             let (a, b) = inner(types, is_reversed);
             both(

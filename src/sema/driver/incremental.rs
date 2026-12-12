@@ -70,6 +70,8 @@ pub(crate) struct Found {
     pub(crate) sharing: Vec<FileId>,
     /// `Program::take_files_reporting_once`
     pub(crate) reporting_once: Vec<FileId>,
+    /// `Program::take_cycles_met`
+    pub(crate) cycles: Vec<(FileId, u64)>,
 }
 
 /// Hashes of a project's configuration.
@@ -469,6 +471,11 @@ impl Check<'_> {
         let reported_once: Vec<u64> = files.iter().map(|it| it.facts.reported_once).collect();
         let is_repeated = files.iter().any(|it| it.has(IS_PENDING));
         let is_partial = is_affected.contains(&false);
+        // A file that was skipped may get to the same types another way, in which they aren't circular.
+        let has_new_cycle = found.cycles.iter().any(|(id, cycle)| {
+            let file = files.get(index_of[id.idx()] as usize);
+            file.is_none_or(|it| !it.results.cycles.contains(cycle))
+        });
         for (file, _) in files.iter_mut().zip(is_affected).filter(|it| *it.1) {
             (file.results, file.facts.reported_once) = Default::default();
             file.set(SEARCHES_PROGRAM | SHARES_ERRORS | IS_PENDING, false);
@@ -479,6 +486,12 @@ impl Check<'_> {
         ] {
             for id in ids {
                 files.get_mut(index_of[id.idx()] as usize)?.set(flag, true);
+            }
+        }
+        for (id, cycle) in &found.cycles {
+            let cycles = &mut files.get_mut(index_of[id.idx()] as usize)?.results.cycles;
+            if !cycles.contains(cycle) {
+                cycles.push(*cycle);
             }
         }
         for id in &found.reporting_once {
@@ -519,6 +532,7 @@ impl Check<'_> {
         let mut sharing = found.sharing.iter().map(|it| index_of[it.idx()] as usize);
         let lacks_some = sharing.any(|it| !is_affected[it] && files[it].has(IS_CHECKED));
         let takes_all = lacks_some && is_repeated
+            || is_partial && has_new_cycle
             || is_partial
                 && !files
                     .iter()

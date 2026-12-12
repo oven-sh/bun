@@ -402,6 +402,8 @@ pub struct Program<'s> {
     pub infers_ahead: std::sync::atomic::AtomicBool,
     /// See `Checker::note_reported_once`.
     files_reporting_once: Guarded<crate::util::FxHashSet<FileId>>,
+    /// See `Program::take_cycles_met`.
+    cycles_met: Guarded<Vec<(FileId, u64)>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -921,6 +923,7 @@ impl<'s> Program<'s> {
             files_that_share_errors: Default::default(),
             infers_ahead: Default::default(),
             files_reporting_once: Default::default(),
+            cycles_met: Default::default(),
             unions_awaited: Default::default(),
             clones_created: Default::default(),
             orders_clones_as_created: Default::default(),
@@ -1056,6 +1059,7 @@ impl<'s> Program<'s> {
         *self.files_that_search_program.get_mut() = Default::default();
         *self.files_that_share_errors.get_mut() = Default::default();
         *self.files_reporting_once.get_mut() = Default::default();
+        *self.cycles_met.get_mut() = Vec::new();
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.clones_created.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
@@ -1276,6 +1280,7 @@ impl<'s> Program<'s> {
             skipped_instantiations: Default::default(),
             keeps_bodies_private: false,
             file_with_known_order: None,
+            cycles_met: Vec::new(),
             awaits_evaluations: false,
             is_ahead: false,
             evaluations: Vec::new(),
@@ -2857,6 +2862,8 @@ pub struct Checker<'p, 's> {
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// What the task adds to `Program::unions_awaited` when it commits.
     unions_awaited: FxHashMap<TypeId, u32>,
+    /// What the task adds to `Program::cycles_met` when it commits.
+    cycles_met: Vec<(FileId, u64)>,
     /// What the task adds to `Program::clones_created` with the commit that follows a file. True for a place that
     /// `place_created` has returned, which never changes after that.
     clones_created: std::cell::RefCell<FxHashMap<TypeId, (PlaceInCheck, bool)>>,

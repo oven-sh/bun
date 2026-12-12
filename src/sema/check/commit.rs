@@ -1683,6 +1683,9 @@ impl<'s> Checker<'_, 's> {
         if !self.unions_awaited.is_empty() {
             p.note_unions_awaited(&mut self.unions_awaited);
         }
+        if !self.cycles_met.is_empty() {
+            p.cycles_met.lock().append(&mut self.cycles_met);
+        }
         if !self.imports_referenced_in_later_files.is_empty() {
             let mut referenced = p.imports_referenced_before.lock();
             referenced.extend(self.imports_referenced_in_later_files.drain());

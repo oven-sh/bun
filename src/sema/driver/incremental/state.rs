@@ -73,6 +73,8 @@ pub(super) struct Results<'a> {
     pub(super) declaration: Cow<'a, [u8]>,
     /// Hashes of the paths that the diagnostics' related information points into.
     pub(super) related: Vec<u64>,
+    /// Those of `Found::cycles` that are in this file.
+    pub(super) cycles: Vec<u64>,
     pub(super) declaration_file: Option<Cow<'a, [u8]>>,
 }
 
@@ -298,6 +300,7 @@ impl Writer {
         self.list(&file.results.semantic);
         self.list(&file.results.declaration);
         self.list(&file.results.related);
+        self.list(&file.results.cycles);
         self.number(usize::from(file.results.declaration_file.is_some()));
         (file.results.declaration_file.iter()).for_each(|text| self.list(text));
     }
@@ -406,6 +409,7 @@ impl<'a> Reader<'a> {
                 semantic: self.bytes()?.into(),
                 declaration: self.bytes()?.into(),
                 related: self.list()?,
+                cycles: self.list()?,
                 declaration_file: match self.number()? {
                     0 => None,
                     _ => Some(self.bytes()?.into()),

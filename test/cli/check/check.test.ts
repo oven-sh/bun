@@ -5566,6 +5566,34 @@ export { n, area, u };
   });
 
   describe("cases not covered by TypeScript's test suite", () => {
+    test("which of two mutual subtypes stays in a union doesn't depend on unrelated files", async () => {
+      const source = `export function f<T extends Record<string, string>, K extends keyof T>(obj: T, k: K, b: boolean, fallback: T[K]) {
+  const x = b ? obj[k] : fallback;
+  const s: string = x;
+}`;
+      using dir = project(Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`f${i}.ts`, source])));
+      const { stdout, exitCode } = await check(dir, ["--noUncheckedIndexedAccess"]);
+      expect(stdout).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    // With a second file, `bun check` takes the plain `T[K]` for the older type, and misses these.
+    test.each(["b ? obj[k] : (u as T[K])", "(b ? box(obj[k]) : box(u as T[K])).v"])(
+      "the older of two mutual subtypes stays in %s",
+      async expression => {
+        using dir = project({
+          "a.ts": `declare function box<V>(v: V): { v: V };
+export function f<T extends Record<string, string>, K extends keyof T>(obj: T, k: K, b: boolean, u: unknown) {
+  const x = ${expression};
+  const s: string = x;
+}`,
+        });
+        const { stdout, exitCode } = await check(dir, ["--noUncheckedIndexedAccess"]);
+        expect(stdout).toStartWith("a.ts(4,9): error TS2322:");
+        expect(exitCode).toBe(1);
+      },
+    );
+
     // From ten levels of one conditional type on, tsc takes the source for a type that expands without an end and says maybe.
     test.each([
       [1, 1],

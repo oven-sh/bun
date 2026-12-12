@@ -109,6 +109,8 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a member that only the declaration file uses", { "tsconfig.json": config({ declaration: true }), "node_modules/one/node_modules/dep/index.d.ts": `export interface T { t: 1 }\nexport interface U {}`, "node_modules/one/index.d.ts": `export const x: import("dep").T;`, "a.ts": `export { x } from "one";\nexport type { T } from "./node_modules/one/node_modules/dep";`, "user.ts": `import * as ns from "./a";\nexport const v = ns.x;` }, { "a.ts": ["T", "U"] }],
     ["a misplaced export", watched(`export function x(): void { 1; }`), { "a.ts": ["1;", "export = 1;"] }],
     ["a circular default that an earlier file enters", { "a.ts": `import type { B } from "./b";\nexport interface A<T = B> { a: T }`, "b.ts": `import type { A } from "./a";\nexport interface B<U = A> { b: U }` }, { "a.ts": ["import", "\nimport"] }],
+    ["an alias that is circular only if a later file enters it", { "a.ts": `export interface C { [k: string]: S }\nexport type S = keyof C;`, "b.ts": `import type { S } from "./a";\nexport const k: S = true;` }, { "b.ts": ["import", "\nimport"] }],
+    ["such an alias in a file that isn't checked", { "tsconfig.json": config({ skipLibCheck: true }), "t.d.ts": `export interface C { [k: string]: S }\nexport type S = keyof C;`, "a.ts": `import type { C } from "./t";\ndeclare const c: C;\nc.x;`, "b.ts": `import type { S } from "./t";\nexport const k: S = true;` }, { "b.ts": ["import", "\nimport"] }],
     ["an import type", { ...watched(`export declare const x: import("./b").T;`), "b.ts": `export type T = 1;` }, { "b.ts": ["1", "2"] }],
     ["an import cycle", { ...watched(`import { z } from "./b";\nexport const y = 1;\nexport const x = z;`), "b.ts": `import { y } from "./a";\nexport const z = y;` }, { "a.ts": ["1", "2"] }],
     ["another import", { ...watched(`export { x } from "./b";`), "b.ts": `export const x = 1;`, "c.ts": `export const x = 2;` }, { "a.ts": ["./b", "./c"] }],
@@ -312,6 +314,18 @@ describe.concurrent("the saved state", () => {
     });
     const { output } = await it.check();
     it.edit({ "a.ts": ["1", "2"] });
+    expect(await it.check()).toMatchObject({ output, checked: 1 });
+  });
+
+  test("a circularity that the last check met doesn't take a full check", async () => {
+    using it = project({
+      "a.ts": `export function r(n: number) { return n ? [r(n - 1)] : 0; }`,
+      "b.ts": `import { r } from "./a";\nr(1);`,
+      "c.ts": `export {};`,
+    });
+    const { output } = await it.check();
+    expect(output.stdout).toContain("TS7023");
+    it.edit({ "b.ts": ["r(1)", "r(2)"] });
     expect(await it.check()).toMatchObject({ output, checked: 1 });
   });
 

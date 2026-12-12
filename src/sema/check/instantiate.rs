@@ -425,7 +425,7 @@ impl<'p, 's> Checker<'p, 's> {
         // Clones of one declaration, and the `this` types of nested classes, share a key.
         pairs.sort_short_by_number(|it| declaration(it.0));
         for same in pairs.chunk_by_mut(|x, y| declaration(x.0) == declaration(y.0)) {
-            same.shared_sort_by(|x, y| self.content_order(x.0, y.0));
+            same.shared_sort_by(|x, y| self.types().compare_contents(x.0, y.0));
         }
         pairs.into()
     }

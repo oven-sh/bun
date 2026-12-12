@@ -1222,6 +1222,13 @@ impl Checker<'_, '_> {
         if self.is_type_checked && self.task.file == Some(diagnostic.file) {
             return;
         }
+        if is_circularity_error(diagnostic.code)
+            && diagnostic.file.idx() < self.files().modules.len()
+            && !self.discard_if_ahead()
+        {
+            let cycle = crate::util::fx_hash(&(diagnostic.code, &diagnostic.args));
+            self.cycles_met.push((diagnostic.file, cycle));
+        }
         // `GetGlobalDiagnostics` runs after the last `checkSourceFile` and before `Emit` or a baseline writer. Whatever
         // those two are the first to evaluate isn't stored, so the check of a later file that needs it evaluates it
         // again and reports.

@@ -124,6 +124,11 @@ impl Program<'_> {
         self.files_reporting_once.lock().drain().collect()
     }
 
+    /// The file and a hash of each circularity error that a committed task has met, even if it isn't reported. In no order.
+    pub fn take_cycles_met(&self) -> Vec<(FileId, u64)> {
+        std::mem::take(&mut *self.cycles_met.lock())
+    }
+
     /// Call when a task commits. The first file in program order that got to a name decides.
     pub(super) fn note_errors_met_in_later_files(
         &self,

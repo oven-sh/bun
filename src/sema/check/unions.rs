@@ -3352,7 +3352,9 @@ impl<'p, 's> Checker<'p, 's> {
                 TypeData::IndexedAccess {
                     obj: p, index: j, ..
                 },
-            ) => types(*o, *p).then_with(|| types(*i, *j)),
+            ) => types(*o, *p)
+                .then_with(|| types(*i, *j))
+                .then_with(|| self.compare_creation_of_accesses(a, b)),
             (
                 TypeData::Template { texts: s, types: x },
                 TypeData::Template { texts: t, types: y },
@@ -3472,7 +3474,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `CompareTypes`: the order of a union's constituents, and of an origin that is a union. Where tsgo falls back to
-    /// the type ids, this falls back to `content_order`.
+    /// the type ids, this falls back to `Types::compare_contents`.
     #[inline]
     pub fn compare_types(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
         match (self.data(a), self.data(b)) {
@@ -3503,8 +3505,25 @@ impl<'p, 's> Checker<'p, 's> {
     fn compare_types_ordered_by(&self, s: TypeId, t: TypeId) -> std::cmp::Ordering {
         self.compare_types_without_ids(s, t).then_with(|| {
             cold_path();
-            self.content_order(s, t)
+            if s == t {
+                return std::cmp::Ordering::Equal;
+            }
+            self.types().compare_contents(s, t)
         })
+    }
+
+    /// `T[K]` with and without `undefined` differ only in their ids. Where those aren't known, `compare_contents` puts the one
+    /// without first, since an annotation has usually created it.
+    #[cold]
+    fn compare_creation_of_accesses(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
+        let order = self.types().serial(a).cmp(&self.types().serial(b));
+        // A file that isn't checked can still have a task, for its declarations, and then the serials depend on timing.
+        let mut sources = (self.files().modules.iter())
+            .filter(|it| matches!(it.facts.kind, FileKind::Ts | FileKind::Tsx));
+        match order.is_ne() && sources.nth(1).is_none() {
+            true => order,
+            false => std::cmp::Ordering::Equal,
+        }
     }
 
     /// See `Types::content_order`.

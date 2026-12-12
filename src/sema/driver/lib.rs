@@ -7465,6 +7465,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 declaration: std::mem::take(&mut emit_diagnostics.lock()),
                 sharing: program.take_files_that_share_errors(),
                 reporting_once: program.take_files_reporting_once(),
+                cycles: program.take_cycles_met(),
                 searching: checked
                     .filter(|&it| program.has_searched_program(it))
                     .collect(),

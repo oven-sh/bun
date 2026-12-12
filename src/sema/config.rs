@@ -4,13 +4,15 @@
 //! A port of `internal/tsoptions/tsconfigparsing.go` and `internal/vfs/vfsmatch/vfsmatch.go`.
 
 use crate::config_options::{Declaration, In, converted, is_enum, is_file_path, is_list};
+use crate::content_mapper::{self, Mapper};
 use crate::json::{Json, TsConfigSourceFile};
 use crate::resolve::{
     Host, Options, ancestors, basename, combine_paths, contains_path, displayed_path,
     equate_string_case_insensitive, extra_supported_extensions, file_extension_is_one_of,
-    get_base_file_name, get_path_components, get_relative_path_from_directory, inside,
-    is_rooted_disk_path, is_same_path, join, known_extension, parent_directory,
-    remove_file_extension, supported_extensions, to_lowercase_unicode_15, to_path, typescript_path,
+    get_base_file_name, get_path_components, get_relative_path_from_directory,
+    is_refused_network_path, is_rooted_disk_path, is_same_path, join, known_extension,
+    parent_directory, remove_file_extension, root_length, supported_extensions, to_path,
+    typescript_path,
 };
 use crate::session::Session;
 use crate::util::{FxHashSet, SharedSort};
@@ -222,6 +224,7 @@ impl Project {
             base,
             extension_groups: supported_extensions(&self.options),
             extra_extensions: extra_extensions.map(<[u8]>::to_vec).collect(),
+            mapper_files: self.options.content_mapper_file_matcher.clone(),
             case_sensitive,
         }
     }
@@ -270,6 +273,8 @@ pub struct Roots {
     /// `supported_extensions`, `extra_supported_extensions`
     extension_groups: &'static [&'static [&'static [u8]]],
     extra_extensions: Vec<Vec<u8>>,
+    /// `Options::content_mapper_file_matcher`
+    mapper_files: content_mapper::FileMatcher,
     case_sensitive: bool,
 }
 
@@ -291,6 +296,9 @@ impl Roots {
     /// called for sibling files with the same name and another extension, because `a.ts` replaces `a.js`.
     pub fn has(&self, file: &SplitFilePath, is_file: &dyn Fn(&[u8]) -> bool) -> bool {
         let path = file.path;
+        if self.mapper_files.is_unclaimed(path) {
+            return false;
+        }
         let is_literal = |path: &[u8]| {
             (self.literal.iter()).any(|it| is_same_path(it, path, self.case_sensitive))
         };
@@ -414,10 +422,15 @@ struct Raw {
     compiler: Vec<(Vec<u8>, Json)>,
     /// `explicitNullFields`: the options that are `null` in `raw`, which only covers the file itself.
     explicit_null_fields: Vec<Vec<u8>>,
+    /// All the options in `raw`, whatever their values.
+    raw_fields: Vec<Vec<u8>>,
     files: List,
     include: List,
     exclude: List,
     references: List,
+    content_mappers: List,
+    /// `contentMappersConfigFile`: the file that writes `content_mappers`, which can be one that this one extends.
+    content_mappers_config_file: Vec<u8>,
     /// `rawConfig.GetOrZero("extends") != nil`
     has_extends: bool,
     /// See `Project::unlisted_files`.
@@ -492,6 +505,12 @@ fn substitute_if_template(value: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     starts_with_config_dir_template(value).then(|| substitute_config_dir(value, base))
 }
 
+/// `isNetworkPathValue`
+pub fn is_network_path_value(value: &[u8], base: &[u8]) -> bool {
+    let value = strings::replace_owned(value, b"\\", b"/");
+    is_refused_network_path(&displayed_path(&join(base, &value)), &displayed_path(base))
+}
+
 /// `normalizeNonListOptionValue`, for an option that `IsFilePath`.
 pub(crate) fn normalize_non_list_option_value(value: &[u8], base: &[u8]) -> Vec<u8> {
     let value = strings::replace_owned(value, b"\\", b"/");
@@ -502,9 +521,25 @@ pub(crate) fn normalize_non_list_option_value(value: &[u8], base: &[u8]) -> Vec<
     }
 }
 
-/// `ParseCompilerOptions`. A field with its zero value (`""`, or `None` for a nil list) is simply absent from
-/// `all_options`.
+/// `compilerOptionContainsConfigDirTemplate`
+fn contains_config_dir_template(key: &[u8], value: &Json) -> bool {
+    let mut paths = match value {
+        Json::Array(paths) => paths.iter(),
+        path => std::slice::from_ref(path).iter(),
+    };
+    is_file_path(key) && paths.any(|it| it.as_str().is_some_and(starts_with_config_dir_template))
+}
+
+/// `compilerOptionsParser.ParseOption`. A field with its zero value (`""`, or `None` for a nil list) is simply absent
+/// from `all_options`. A path that starts with `${configDir}` is in `unresolvedPaths`, which is applied last, so it wins
+/// over a later value of the same file that doesn't.
 fn parse_compiler_options(key: &[u8], value: Option<Json>, all_options: &mut Vec<(Vec<u8>, Json)>) {
+    let is_unresolved = |value: &Json| contains_config_dir_template(key, value);
+    if (all_options.iter()).any(|(name, value)| name == key && is_unresolved(value))
+        && !value.as_ref().is_some_and(is_unresolved)
+    {
+        return;
+    }
     all_options.retain(|(name, _)| name != key);
     let value = value.filter(|value| value.as_str() != Some(b""));
     all_options.extend(value.map(|value| (key.to_vec(), value)));
@@ -570,17 +605,22 @@ fn parse_config(
         {
             // A file with errors isn't cached, so its errors are reported for every file that extends it. The result
             // for a file in an `extends` cycle depends on where the cycle was entered, so it's only cached for this
-            // call.
+            // call, with its errors.
             if extends_cycles.hits != cycles_hit {
-                extends_cycles.cached.push((path.clone(), extended.clone()));
+                let its_errors = errors[reported..].to_vec();
+                let in_cycle = (path.clone(), extended.clone(), its_errors);
+                extends_cycles.cached.push(in_cycle);
             } else if errors.len() == reported {
                 host.cache_extended_config(&path, &|| std::sync::Arc::new(extended.clone()));
             }
             innermost.inherit(&path, extended, host.is_case_sensitive());
         }
         while let Some(path) = innermost.extended.as_mut().and_then(Iterator::next) {
-            if let Some((_, cached_config)) = extends_cycles.cached.iter().find(|it| it.0 == path) {
+            let in_cycle = extends_cycles.cached.iter().find(|it| it.0 == path);
+            if let Some((_, cached_config, its_errors)) = in_cycle {
                 extends_cycles.hits += 1;
+                // `getExtendedConfig` adds the errors of a cached entry each time a file extends it.
+                errors.extend_from_slice(its_errors);
                 innermost.inherit(&path, cached_config.clone(), host.is_case_sensitive());
                 continue;
             }
@@ -606,6 +646,16 @@ fn parse_config(
     }
 }
 
+/// `mergeParsedCompilerOptions`. An option that `source` specifies, even with an invalid value, removes the path in
+/// `target` that starts with `${configDir}`.
+fn merge_parsed_compiler_options(target: &mut Vec<(Vec<u8>, Json)>, source: &mut Raw) {
+    target.retain(|(key, value)| {
+        !(source.raw_fields.contains(key) && contains_config_dir_template(key, value))
+    });
+    let specified = std::mem::take(&mut source.compiler);
+    merge_compiler_options(target, specified, &source.explicit_null_fields);
+}
+
 /// A configuration file, and what it has inherited so far.
 struct PendingConfig {
     path: Vec<u8>,
@@ -621,14 +671,11 @@ struct PendingConfig {
 /// The `extends` cycles that one `parse_config` call has run into.
 #[derive(Default)]
 struct ExtendsCycles {
-    /// The files at which a cycle was closed. TS18000 is reported once for each. TypeScript caches such a file the
-    /// first time, and the cached result has no errors.
-    closed: FxHashSet<Vec<u8>>,
     /// How many times a cycle was hit or an entry of `cached` was used.
     hits: usize,
-    /// The files that hit a cycle, with their results for this `parse_config` call. A result depends on where the cycle
-    /// was entered.
-    cached: Vec<(Vec<u8>, Raw)>,
+    /// The files that hit a cycle, with their results and their errors for this `parse_config` call. A result depends
+    /// on where the cycle was entered.
+    cached: Vec<(Vec<u8>, Raw, Vec<ConfigError>)>,
 }
 
 /// The part of [`parse_config`] that handles the file itself. `stack`: `resolutionStack`.
@@ -647,6 +694,17 @@ fn open_config(
         return None;
     };
     let at = |(from, to): (u32, u32)| (path.to_vec(), from, to);
+    // The errors of `convertPropertyValueToJson` for `e`, which is converted for `option`.
+    let conversion_errors = |e, option| -> Vec<ConfigError> {
+        let mut not_json = Vec::new();
+        file.conversion_errors(e, option, &mut not_json);
+        let found = not_json.into_iter().map(|(code, args, span)| ConfigError {
+            args,
+            at: Some(at(span)),
+            ..ConfigError::new(code, &[])
+        });
+        found.collect()
+    };
     let reported = errors.len();
     let args_of = |d: &crate::hir::Diagnostic| -> Vec<Vec<u8>> {
         d.args.iter().map(|arg| arg.to_vec()).collect()
@@ -672,11 +730,16 @@ fn open_config(
     let resolved_path = to_path(path, is_case_sensitive).into_owned();
     if stack.contains(&resolved_path) {
         extends_cycles.hits += 1;
-        if extends_cycles.closed.insert(resolved_path) {
-            // typescript-go passes no argument, and prints `{0}`. TypeScript 6 prints the files.
-            let files = waiting.iter().map(|it| &it.path[..]).chain([path]);
-            let files: Vec<_> = files.map(displayed_path).collect();
-            errors.push(ConfigError::unreadable(18000, &[&files.join(&b" -> "[..])]));
+        // The cycle: `resolutionStack` from `resolvedPath` on, then `resolvedPath` again. These are path keys, so
+        // they're in lower case on a case-insensitive file system.
+        let cycle = waiting.iter().map(|it| &it.resolved_path[..]);
+        let cycle = cycle.skip_while(|it| *it != resolved_path);
+        let cycle = cycle.chain([&resolved_path[..]]);
+        let files: Vec<_> = cycle.map(displayed_path).collect();
+        errors.push(ConfigError::unreadable(18000, &[&files.join(&b" -> "[..])]));
+        // `convertToObject`: converts the first statement's expression, whatever it is, without option declarations.
+        if let Some(root) = file.root_expression() {
+            errors.extend(conversion_errors(root, None));
         }
         return None;
     }
@@ -689,18 +752,15 @@ fn open_config(
             } else {
                 b"tsconfig.json"
             };
-            errors.push(ConfigError::unreadable(5092, &[name]));
+            errors.push(ConfigError {
+                at: file.root_expression_span().map(at),
+                ..ConfigError::unreadable(5092, &[name])
+            });
             Json::Object(Vec::new())
         }
     };
     if let Some(root) = file.root {
-        let mut not_json = Vec::new();
-        file.conversion_errors(root, Some(Declaration::Root), &mut not_json);
-        errors.extend(not_json.into_iter().map(|(code, args, span)| ConfigError {
-            args,
-            at: Some(at(span)),
-            ..ConfigError::new(code, &[])
-        }));
+        errors.extend(conversion_errors(root, Some(Declaration::Root)));
     }
     // `onPropertySet` is called for every property, so this returns the nodes of all the values of `name`.
     let values_of = |name: &[u8]| -> Vec<_> {
@@ -728,7 +788,8 @@ fn open_config(
         }
     }
     for value_node in values_of(b"compilerOptions") {
-        let problems = crate::config_options::problems(&file, value_node, In::CompilerOptions);
+        let problems =
+            crate::config_options::problems(&file, value_node, In::CompilerOptions, base);
         // `convertJsonOption`: an invalid value is treated as unspecified. So is an invalid element of a list.
         let omitted: Vec<_> = (problems.iter())
             .map(|problem| (problem.property, problem.index))
@@ -767,23 +828,28 @@ fn open_config(
     }
     // For a repeated name, `raw` has the last value.
     let compiler = json.get(b"compilerOptions").and_then(Json::as_object);
-    own.explicit_null_fields = (compiler.into_iter().flatten())
+    let raw_fields = || compiler.into_iter().flatten();
+    own.raw_fields = raw_fields().map(|option| option.0.clone()).collect();
+    own.explicit_null_fields = raw_fields()
         .filter(|option| option.1 == Json::Null)
         .map(|option| option.0.clone())
         .collect();
     // `convertJsonOption` for the properties outside `compilerOptions`.
     if let Some(root) = file.root {
-        let problems = crate::config_options::problems(&file, root, In::Root);
+        let problems = crate::config_options::problems(&file, root, In::Root, base);
         errors.extend(problems.into_iter().map(from_problem));
     }
     for value_node in values_of(b"typeAcquisition") {
-        let problems = crate::config_options::problems(&file, value_node, In::TypeAcquisition);
+        let problems =
+            crate::config_options::problems(&file, value_node, In::TypeAcquisition, base);
         errors.extend(problems.into_iter().map(from_problem));
     }
     own.files = List::of(json.get(b"files"));
     own.include = List::of(json.get(b"include"));
     own.exclude = List::of(json.get(b"exclude"));
     own.references = List::of(json.get(b"references"));
+    own.content_mappers = List::of(json.get(b"contentMappers"));
+    own.content_mappers_config_file = path.to_vec();
     let extends = json.get(b"extends");
     own.has_extends = extends.is_some_and(|extends| *extends != Json::Null);
     // `getExtendsConfigPathOrArray`. With several `extends`, the last one wins.
@@ -825,8 +891,9 @@ fn open_config(
 
 impl PendingConfig {
     /// `extended`: the file at `extended_path`, which is the next of the files this one extends.
-    fn inherit(&mut self, extended_path: &[u8], extended: Raw, is_case_sensitive: bool) {
+    fn inherit(&mut self, extended_path: &[u8], mut extended: Raw, is_case_sensitive: bool) {
         let (own, inherited) = (&self.own, &mut self.inherited);
+        merge_parsed_compiler_options(&mut inherited.compiler, &mut extended);
         // A property that the extending file doesn't specify itself takes its value from the last extended file,
         // relative to that file's directory.
         // `relativeDifference`: from the extending file's directory. 18003 prints the result.
@@ -867,12 +934,22 @@ impl PendingConfig {
         inherit(&own.include, &mut inherited.include, extended.include);
         inherit(&own.exclude, &mut inherited.exclude, extended.exclude);
         inherit(&own.files, &mut inherited.files, extended.files);
-        let explicit_null_fields = &extended.explicit_null_fields;
-        merge_compiler_options(
-            &mut inherited.compiler,
-            extended.compiler,
-            explicit_null_fields,
-        );
+        // The last extended file that has the property wins, even if its value isn't a list.
+        if extended.content_mappers.is_specified {
+            inherited.content_mappers = extended.content_mappers;
+            inherited.content_mappers_config_file = extended.content_mappers_config_file;
+            // The specs of a mapper's `include` are relative to the file that writes them, like those of `include`.
+            for mapper in inherited.content_mappers.items.iter_mut().flatten() {
+                let Json::Object(properties) = mapper else {
+                    continue;
+                };
+                for (name, value) in properties {
+                    if let (b"include", Json::Array(specs)) = (&name[..], value) {
+                        *specs = rebase(std::mem::take(specs));
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the file merged with everything it has inherited.
@@ -887,12 +964,11 @@ impl PendingConfig {
         if inherited.files.is_specified {
             own.files = inherited.files;
         }
-        let specified = std::mem::take(&mut own.compiler);
-        merge_compiler_options(
-            &mut inherited.compiler,
-            specified,
-            &own.explicit_null_fields,
-        );
+        if inherited.content_mappers.items.is_some() && !own.content_mappers.is_specified {
+            own.content_mappers = inherited.content_mappers;
+            own.content_mappers_config_file = inherited.content_mappers_config_file;
+        }
+        merge_parsed_compiler_options(&mut inherited.compiler, &mut own);
         own.compiler = inherited.compiler;
         own
     }
@@ -907,6 +983,10 @@ fn extends_config_path(
     errors: &mut Vec<ConfigError>,
 ) -> Option<Vec<u8>> {
     let extended = strings::replace_owned(extended, b"\\", b"/");
+    if is_network_path_value(&extended, base) {
+        errors.push(ConfigError::new(5116, &[&extended]));
+        return None;
+    }
     if is_rooted_disk_path(&extended) || extended.starts_with(b"./") || extended.starts_with(b"../")
     {
         let mut path = join(base, &extended);
@@ -955,21 +1035,33 @@ fn invalid_dot_dot_after_recursive_wildcard(s: &[u8]) -> bool {
     last_dot.is_some_and(|dot| dot > wildcard)
 }
 
+/// `specToDiagnostic`: the code of the error in `spec`, which is relative to `base`.
+fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u8]) -> Option<u32> {
+    // `?` is a wildcard in a spec, so `/??/` isn't a network path here.
+    let path = join(base, spec);
+    let path = displayed_path(&path);
+    if path.starts_with(b"//") && is_refused_network_path(&path, &displayed_path(base)) {
+        Some(5116)
+    } else if disallows_trailing_recursion && invalid_trailing_recursion(spec) {
+        Some(5010)
+    } else if invalid_dot_dot_after_recursive_wildcard(spec) {
+        Some(5065)
+    } else {
+        None
+    }
+}
+
 /// `validateSpecs`
 fn validate_specs(
     specs: Vec<Vec<u8>>,
     key: &'static [u8],
+    base: &[u8],
     problems: &mut Vec<Problem>,
 ) -> Vec<Vec<u8>> {
     specs
         .into_iter()
         .filter(|spec| {
-            // `disallowTrailingRecursion`
-            let code = if key == b"include" && invalid_trailing_recursion(spec) {
-                5010
-            } else if invalid_dot_dot_after_recursive_wildcard(spec) {
-                5065
-            } else {
+            let Some(code) = spec_to_diagnostic(spec, key == b"include", base) else {
                 return true;
             };
             problems.push(Problem::new(
@@ -998,7 +1090,7 @@ pub fn load_overriding(
         return Err(errors);
     };
     let base = parent_directory(path);
-    let references = get_project_references(&raw.references, base);
+    let references = get_project_references(&raw.references, base, &mut Vec::new());
     let has_references = references.is_some_and(|list| !list.is_empty());
     merge_compiler_options(&mut raw.compiler, overrides(has_references), &[]);
     Ok(project_from_raw(host, session, path, base, raw, errors))
@@ -1029,15 +1121,38 @@ pub fn without_config(host: &dyn Host, dir: &[u8], compiler: Json, files: Vec<Ve
 }
 
 /// `getProjectReferences`. `None` is nil.
-fn get_project_references(references: &List, base: &[u8]) -> Option<Vec<ProjectReference>> {
-    let references = references.items.as_ref()?.iter();
-    // `parseProjectReference`
-    let references = references.filter_map(|reference| {
-        let path = reference.get(b"path").and_then(Json::as_str)?;
-        let circular = reference.get(b"circular").and_then(Json::as_bool) == Some(true);
-        (!path.is_empty()).then(|| ProjectReference {
+fn get_project_references(
+    references: &List,
+    base: &[u8],
+    problems: &mut Vec<Problem>,
+) -> Option<Vec<ProjectReference>> {
+    let references = references.items.as_ref()?.iter().enumerate();
+    let references = references.filter_map(|(index, reference)| {
+        // `parseProjectReference`
+        reference.as_object()?;
+        let mut report = |code, args: &[&[u8]], property: &'static [u8]| {
+            let at = ConfigLocation::ReferenceProperty(index, property);
+            problems.push(Problem::new(code, args, at));
+        };
+        let Some(path) = reference.get(b"path").and_then(Json::as_str) else {
+            report(5024, &[b"reference.path", b"string"], b"path");
+            return None;
+        };
+        if path.is_empty() {
+            report(18051, &[b"reference.path"], b"path");
+            return None;
+        }
+        if is_network_path_value(path, base) {
+            report(5116, &[path], b"path");
+            return None;
+        }
+        let circular = reference.get(b"circular");
+        if circular.is_some_and(|circular| circular.as_bool().is_none()) {
+            report(5024, &[b"reference.circular", b"boolean"], b"circular");
+        }
+        Some(ProjectReference {
             path: join(base, path),
-            circular,
+            circular: circular.and_then(Json::as_bool) == Some(true),
         })
     });
     Some(references.collect())
@@ -1054,18 +1169,14 @@ fn project_from_raw(
 ) -> Project {
     // `handleOptionConfigDirTemplateSubstitution`
     for (key, value) in &mut raw.compiler {
+        let is_unresolved = contains_config_dir_template(key, value);
         match value {
-            Json::String(s) if is_file_path(key) => {
-                if let Some(substituted) = substitute_if_template(s, base) {
-                    *s = substituted;
-                }
-            }
-            Json::Array(list) if is_file_path(key) => {
+            Json::String(s) if is_unresolved => *s = substitute_config_dir(s, base),
+            // In every path of the list, wherever it has the template.
+            Json::Array(list) if is_unresolved => {
                 for item in list {
-                    if let Json::String(s) = item
-                        && let Some(substituted) = substitute_if_template(s, base)
-                    {
-                        *s = substituted;
+                    if let Json::String(s) = item {
+                        *s = substitute_config_dir(s, base);
                     }
                 }
             }
@@ -1137,7 +1248,7 @@ fn project_from_raw(
             .map(|spec| substitute_if_template(&spec, base).unwrap_or(spec))
             .collect()
     };
-    let validated_include = validate_specs(raw.include.strings(), b"include", &mut problems);
+    let validated_include = validate_specs(raw.include.strings(), b"include", base, &mut problems);
     let include = substitute_all(validated_include.clone());
     options.include_specs = validated_include
         .into_iter()
@@ -1146,14 +1257,58 @@ fn project_from_raw(
     let exclude = substitute_all(validate_specs(
         raw.exclude.strings(),
         b"exclude",
+        base,
         &mut problems,
     ));
+    let mut validated_files = raw.files.strings();
+    validated_files.retain(|spec| {
+        let is_network_path = is_network_path_value(spec, base);
+        if is_network_path {
+            let at = ConfigLocation::TopElement(b"files", spec.clone());
+            problems.push(Problem::new(5116, &[spec], at));
+        }
+        !is_network_path
+    });
+    let references = get_project_references(&raw.references, base, &mut problems);
     let outside_options = ConfigError::from_problems(host, session, config_path, &problems);
     errors.extend(outside_options.into_iter().map(|error| ConfigError {
         is_about_options: false,
         ..error
     }));
-    let validated_files = raw.files.strings();
+    let mut problems = Vec::new();
+    // The packages are looked up from the file that writes the mappers.
+    let containing_file = match (&raw.content_mappers_config_file[..], config_path) {
+        (b"", b"") => join(base, b"tsconfig.json"),
+        (b"", config_path) => config_path.to_vec(),
+        (declaring, _) => declaring.to_vec(),
+    };
+    options.content_mappers = content_mappers(
+        host,
+        session,
+        &raw.content_mappers,
+        &options,
+        (&containing_file, base),
+        &mut problems,
+    );
+    // `contentMapperSourceFile`: the errors are in the file that writes the mappers.
+    let source_file = match &raw.content_mappers_config_file[..] {
+        b"" => config_path,
+        declaring => declaring,
+    };
+    let about_mappers = ConfigError::from_problems(host, session, source_file, &problems);
+    errors.extend(about_mappers.into_iter().map(|error| ConfigError {
+        is_about_options: false,
+        ..error
+    }));
+    if !options.content_mappers.is_empty() {
+        let (mappers, is_case_sensitive) = (&options.content_mappers, host.is_case_sensitive());
+        options.content_mapper_extension_rewrites =
+            content_mapper::extension_rewrites(mappers, is_case_sensitive);
+        options.content_mapper_file_matcher =
+            content_mapper::FileMatcher::new(mappers, base, is_case_sensitive);
+        options.compiler_options_for_content_mappers =
+            Some(marshal_compiler_options(&compiler, config_path));
+    }
     let literal = substitute_all(validated_files.clone());
     options.file_specs = validated_files
         .into_iter()
@@ -1183,7 +1338,6 @@ fn project_from_raw(
         ));
     }
     options.files.clone_from(&files);
-    let references = get_project_references(&raw.references, base);
     Project {
         config_path: config_path.to_vec(),
         options,
@@ -1207,6 +1361,467 @@ fn project_from_raw(
             None => Vec::new(),
         },
     }
+}
+
+/// `parseContentMapper`. Returns `None` if `value` isn't an object or has an error. A mapper without `extensions` gets
+/// those of its package.
+fn parse_content_mapper(value: &Json, index: usize, problems: &mut Vec<Problem>) -> Option<Mapper> {
+    value.as_object()?;
+    let reported = problems.len();
+    let mut requires = |property: &[u8], value_type: &[u8]| {
+        let at = ConfigLocation::ContentMapper(index, b"");
+        problems.push(Problem::new(5024, &[property, value_type], at));
+    };
+    let mut mapper = Mapper::default();
+    match value.get(b"package").and_then(Json::as_str) {
+        Some(package) if !package.is_empty() => mapper.package = package.to_vec(),
+        _ => requires(b"contentMapper.package", b"string"),
+    }
+    // `parseStringArrayStrict`
+    let strings = |list: &Json| -> Option<Vec<Vec<u8>>> {
+        let strings = list.as_array()?.iter();
+        strings.map(|it| it.as_str().map(<[u8]>::to_vec)).collect()
+    };
+    if let Some(extensions) = value.get(b"extensions") {
+        match strings(extensions) {
+            Some(extensions) => mapper.extensions = extensions,
+            None => requires(b"contentMapper.extensions", b"string[]"),
+        }
+    }
+    if let Some(include) = value.get(b"include") {
+        match strings(include) {
+            Some(include) => mapper.include = Some(include),
+            None => requires(b"contentMapper.include", b"string[]"),
+        }
+    }
+    if let Some(outputs) = (value.get(b"outputExtensions")).filter(|it| **it != Json::Null) {
+        match string_map(outputs) {
+            Some(outputs) => mapper.output_extensions = outputs,
+            None => requires(b"contentMapper.outputExtensions", b"object or null"),
+        }
+    }
+    match value.get(b"options") {
+        Some(options @ Json::Object(_)) => mapper.options = Some(options.clone()),
+        Some(_) => requires(b"contentMapper.options", b"object"),
+        None => {}
+    }
+    (problems.len() == reported).then_some(mapper)
+}
+
+/// `parseStringStringMapStrict`. The result is sorted by source extension.
+fn string_map(value: &Json) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let entries = value.as_object()?.iter();
+    let entries = entries.map(|(source, target)| Some((source.clone(), target.as_str()?.to_vec())));
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = entries.collect::<Option<_>>()?;
+    // If a name is repeated, the last value counts.
+    entries.reverse();
+    entries.shared_sort_by_as_go(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|next, first| next.0 == first.0);
+    Some(entries)
+}
+
+/// The part of `parseJsonConfigFileContentWorker` about `contentMappers`. Returns the mappers that are in use. Their
+/// packages are looked up from `containing_file`, the file that writes the list, and only their `package.json` is read.
+/// The specs of an `include` are relative to `base`.
+fn content_mappers(
+    host: &dyn Host,
+    session: &Session,
+    list: &List,
+    options: &Options,
+    (containing_file, base): (&[u8], &[u8]),
+    problems: &mut Vec<Problem>,
+) -> Vec<Mapper> {
+    let is_case_sensitive = host.is_case_sensitive();
+    // Without permission to run the mappers, no package is looked up.
+    let runs_external_code = host.content_mapper_processes().is_some();
+    // `rawMapper.Has`
+    let writes = |index: usize, property: &[u8]| {
+        let element = list.items.iter().flatten().nth(index);
+        element.is_some_and(|element| element.get(property).is_some())
+    };
+    // Each mapper with its index in the list.
+    let mut mappers: Vec<(usize, Mapper)> = Vec::new();
+    for (index, element) in list.items.iter().flatten().enumerate() {
+        let Some(mut mapper) = parse_content_mapper(element, index, problems) else {
+            continue;
+        };
+        let at_package = ConfigLocation::ContentMapper(index, b"package");
+        if runs_external_code {
+            let package = &mapper.package;
+            match resolve_content_mapper_manifest(host, session, containing_file, package) {
+                // The mapper stays without a name, and isn't used.
+                Err(mut problem) => {
+                    problem.at = at_package;
+                    problems.push(*problem);
+                }
+                Ok(manifest) => {
+                    if !writes(index, b"extensions") {
+                        let Some(extensions) = manifest.default_extensions else {
+                            problems.push(Problem::new(18141, &[package], at_package));
+                            continue;
+                        };
+                        mapper.extensions = extensions;
+                    }
+                    // `null` has no mappings, and it turns the package's off.
+                    if !writes(index, b"outputExtensions") {
+                        mapper.output_extensions = manifest.default_output_extensions;
+                    }
+                    mapper.name = manifest.name;
+                    mapper.version = manifest.version;
+                    mapper.exec = manifest.exec;
+                    mapper.dynamic_config = manifest.dynamic_config;
+                    mapper.package_directory = manifest.package_directory;
+                }
+            }
+        }
+        // A spec with an error stays in the list.
+        for spec in mapper.include.iter_mut().flatten() {
+            if let Some(code) = spec_to_diagnostic(spec, true, base) {
+                let at = ConfigLocation::ContentMapper(index, b"include");
+                problems.push(Problem::new(code, &[spec], at));
+            }
+            if let Some(substituted) = substitute_if_template(spec, base) {
+                *spec = substituted;
+            }
+        }
+        mappers.push((index, mapper));
+    }
+    let canonical = |extension: &[u8]| to_path(extension, is_case_sensitive).into_owned();
+    // The extensions of the mappers without an `include`. Two of those can't register the same one.
+    let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
+    for (index, mapper) in &mut mappers {
+        let index = *index;
+        let (has_own_extensions, has_include) =
+            (writes(index, b"extensions"), mapper.include.is_some());
+        let mut seen_by_mapper: FxHashSet<Vec<u8>> = FxHashSet::default();
+        mapper.extensions.retain(|extension| {
+            let code = if !extension.starts_with(b".") {
+                18065
+            } else if content_mapper::contains_path_separator(extension) {
+                18123
+            } else if content_mapper::has_reserved_source_extension(extension) {
+                18066
+            } else {
+                let canonical_extension = canonical(extension);
+                let is_repeated = seen_by_mapper.contains(&canonical_extension)
+                    || !has_include && seen.contains(&canonical_extension);
+                if !is_repeated {
+                    if !has_include {
+                        seen.insert(canonical_extension.clone());
+                    }
+                    seen_by_mapper.insert(canonical_extension);
+                    return true;
+                }
+                18067
+            };
+            // An extension that comes from the package has no place of its own in the file.
+            let at = match has_own_extensions {
+                true => ConfigLocation::ContentMapperExtension(index, extension.clone()),
+                false => ConfigLocation::ContentMapper(index, b"package"),
+            };
+            problems.push(Problem::new(code, &[extension], at));
+            false
+        });
+        let mut report = |code: u32, extension: &[u8]| {
+            let at = ConfigLocation::ContentMapper(index, b"outputExtensions");
+            problems.push(Problem::new(code, &[extension], at));
+        };
+        let has_own_outputs = writes(index, b"outputExtensions");
+        for (source, target) in &mapper.output_extensions {
+            for extension in [source, target] {
+                if content_mapper::contains_path_separator(extension) {
+                    report(18123, extension);
+                } else if !content_mapper::is_valid_extension(extension) {
+                    report(18118, extension);
+                }
+            }
+            let mut registered = mapper.extensions.iter();
+            if has_own_outputs && !registered.any(|it| canonical(it) == canonical(source)) {
+                report(18119, source);
+            }
+        }
+    }
+    if mappers.is_empty() {
+        return Vec::new();
+    }
+    // Without permission to run them, their extensions aren't registered and their files are unknown files.
+    if !runs_external_code {
+        problems.push(Problem::new(18068, &[], ConfigLocation::ContentMappersKey));
+        return Vec::new();
+    }
+    mappers.retain(|(_, mapper)| !mapper.name.is_empty());
+    for (index, mapper) in &mappers {
+        for source in &mapper.extensions {
+            let target = content_mapper::output_extension(mapper, source, is_case_sensitive);
+            let is_identity = |target: &[u8]| {
+                target == &source[..] || !is_case_sensitive && target.eq_ignore_ascii_case(source)
+            };
+            if let Some(target) = target.filter(|target| !is_identity(target))
+                && !options.rewrite_relative_import_extensions
+            {
+                let at = ConfigLocation::ContentMapper(*index, b"");
+                problems.push(Problem::new(18120, &[source, target], at));
+            }
+        }
+    }
+    // Each extension of each mapper, with what its files are built into.
+    struct ExtensionOutput {
+        /// An index into `mappers`.
+        mapper: usize,
+        extension: Vec<u8>,
+        /// The extension itself if nothing maps it.
+        output: Vec<u8>,
+        is_mapped: bool,
+    }
+    let mut extension_outputs: Vec<ExtensionOutput> = Vec::new();
+    for (at, (_, mapper)) in mappers.iter().enumerate() {
+        for extension in &mapper.extensions {
+            let output = content_mapper::output_extension(mapper, extension, is_case_sensitive);
+            extension_outputs.push(ExtensionOutput {
+                mapper: at,
+                extension: canonical(extension),
+                output: canonical(output.unwrap_or(extension)),
+                is_mapped: output.is_some(),
+            });
+        }
+    }
+    let related_at = |at: ConfigLocation, code: u32| {
+        let text = host.read(containing_file)?;
+        let file = TsConfigSourceFile::parse(host, session, text)?;
+        let (start, end) = Problem::new(code, &[], at).span_in(&file)?;
+        Some((crate::program::IN_CONFIGURATION, start, end, code))
+    };
+    for (at, extension) in extension_outputs.iter().enumerate() {
+        for other in &extension_outputs[at + 1..] {
+            if extension.mapper == other.mapper {
+                continue;
+            }
+            let (longer, shorter) = match extension.extension.len() < other.extension.len() {
+                true => (other, extension),
+                false => (extension, other),
+            };
+            let has_include = |it: &ExtensionOutput| mappers[it.mapper].1.include.is_some();
+            let Some(stem) = longer.extension.strip_suffix(&shorter.extension[..]) else {
+                continue;
+            };
+            if !has_include(longer) && !has_include(shorter) {
+                continue;
+            }
+            // What rewrites a specifier can't tell which mapper reads the file, so both must give the file the same
+            // name: `.part.vue` to `.js` and `.vue` to `.js` take different ends off it.
+            if longer.output == [stem, &shorter.output[..]].concat() {
+                continue;
+            }
+            let (index, mapper) = &mappers[extension.mapper];
+            let (code, related_code) = match extension.is_mapped {
+                true if !writes(*index, b"outputExtensions") => (18127, 18131),
+                true => (18127, 18130),
+                false => (18128, 18130),
+            };
+            let args: [&[u8]; 2] = [&mapper.package, &extension.extension];
+            let at = ConfigLocation::ContentMapper(mappers[other.mapper].0, b"");
+            let mut problem = Problem::new(code, &args, at);
+            let related = ConfigLocation::ContentMapper(*index, b"");
+            problem.related.extend(related_at(related, related_code));
+            problems.push(problem);
+        }
+    }
+    mappers.into_iter().map(|(_, mapper)| mapper).collect()
+}
+
+/// `contentmapper.Manifest`: what the `package.json` of a mapper's package says about the mapper.
+struct Manifest {
+    name: Vec<u8>,
+    version: Vec<u8>,
+    exec: Vec<Vec<u8>>,
+    dynamic_config: bool,
+    /// `DefaultOutputExtensions`, sorted by source extension.
+    default_output_extensions: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `DefaultExtensions`. `None`: the package doesn't say.
+    default_extensions: Option<Vec<Vec<u8>>>,
+    /// The package's real directory.
+    package_directory: Vec<u8>,
+}
+
+/// `resolveContentMapperManifest`: finds the package `package` from `containing_file` and reads its `package.json`.
+fn resolve_content_mapper_manifest(
+    host: &dyn Host,
+    session: &Session,
+    containing_file: &[u8],
+    package: &[u8],
+) -> Result<Manifest, Box<Problem>> {
+    let error = |code: u32| Box::new(Problem::new(code, &[package], ConfigLocation::Nowhere));
+    let directory =
+        crate::resolve::resolve_package_directory(host, session, package, containing_file);
+    let directory = directory.ok_or_else(|| error(18075))?;
+    let contents = host.read(&join(&directory, b"package.json"));
+    let contents = contents.ok_or_else(|| error(18075))?;
+    let fields = host.parse_json(session.arena(), &contents);
+    let fields = fields.filter(|it| it.as_object().is_some());
+    let fields = fields.ok_or_else(|| error(18076))?;
+    let text = |name: &[u8]| fields.get(name).and_then(Json::as_str).unwrap_or_default();
+    if text(b"name").is_empty() {
+        return Err(error(18077));
+    }
+    let manifest = fields
+        .get(b"typescript")
+        .and_then(|it| it.get(b"contentMapper"));
+    let manifest = manifest.filter(|it| it.as_object().is_some());
+    let manifest = manifest.ok_or_else(|| error(18078))?;
+    let exec = manifest.get(b"exec").and_then(Json::as_array);
+    let exec = exec.and_then(|list| {
+        let strings = list.iter().map(|it| it.as_str().map(<[u8]>::to_vec));
+        strings.collect::<Option<Vec<_>>>()
+    });
+    let exec = exec.filter(|it| !it.is_empty());
+    let exec = exec.ok_or_else(|| error(18079))?;
+    // `Expected[[]string]`: `null` is a value of the wrong type, and a `null` in the list is `""`.
+    let default_extensions = match manifest.get(b"extensions") {
+        Some(extensions) => {
+            let strings = extensions.as_array().and_then(|list| {
+                let strings = list.iter().map(|it| match it {
+                    Json::Null => Some(Vec::new()),
+                    it => it.as_str().map(<[u8]>::to_vec),
+                });
+                strings.collect::<Option<Vec<_>>>()
+            });
+            let args: [&[u8]; 2] = [b"typescript.contentMapper.extensions", b"string[]"];
+            let requires = || Box::new(Problem::new(5024, &args, ConfigLocation::Nowhere));
+            Some(strings.ok_or_else(requires)?)
+        }
+        None => None,
+    };
+    let outputs = match manifest.get(b"outputExtensions") {
+        Some(outputs) => string_map(outputs).ok_or_else(|| error(18122))?,
+        None => Vec::new(),
+    };
+    for (source, target) in &outputs {
+        let mut both = [source, target].into_iter();
+        if let Some(extension) = both.find(|it| content_mapper::contains_path_separator(it)) {
+            let problem = Problem::new(18123, &[extension], ConfigLocation::Nowhere);
+            return Err(Box::new(problem));
+        }
+        if !content_mapper::is_valid_extension(source)
+            || !content_mapper::is_valid_extension(target)
+        {
+            let args: [&[u8]; 3] = [package, source, target];
+            return Err(Box::new(Problem::new(
+                18121,
+                &args,
+                ConfigLocation::Nowhere,
+            )));
+        }
+    }
+    Ok(Manifest {
+        name: text(b"name").to_vec(),
+        version: text(b"version").to_vec(),
+        exec,
+        dynamic_config: manifest.get(b"dynamicConfig").and_then(Json::as_bool) == Some(true),
+        default_output_extensions: outputs,
+        default_extensions,
+        package_directory: directory,
+    })
+}
+
+/// `json.Marshal(CompilerOptions)`: `compiler` with each enum as its number, each library as its file name, and paths as
+/// they're displayed.
+fn marshal_compiler_options(compiler: &Json, config_path: &[u8]) -> Json {
+    let number_of = |name: &[u8], value: &[u8]| -> Option<f64> {
+        let values: &[(&[u8], u8)] = match name {
+            b"target" => &[
+                (b"es5", 1),
+                (b"es6", 2),
+                (b"es2015", 2),
+                (b"es2016", 3),
+                (b"es2017", 4),
+                (b"es2018", 5),
+                (b"es2019", 6),
+                (b"es2020", 7),
+                (b"es2021", 8),
+                (b"es2022", 9),
+                (b"es2023", 10),
+                (b"es2024", 11),
+                (b"es2025", 12),
+                (b"es2026", 13),
+                (b"esnext", 99),
+            ],
+            b"module" => &[
+                (b"commonjs", 1),
+                (b"amd", 2),
+                (b"umd", 3),
+                (b"system", 4),
+                (b"es6", 5),
+                (b"es2015", 5),
+                (b"es2020", 6),
+                (b"es2022", 7),
+                (b"esnext", 99),
+                (b"node16", 100),
+                (b"node18", 101),
+                (b"node20", 102),
+                (b"nodenext", 199),
+                (b"preserve", 200),
+            ],
+            b"moduleResolution" => &[
+                (b"classic", 1),
+                (b"node", 2),
+                (b"node10", 2),
+                (b"node16", 3),
+                (b"nodenext", 99),
+                (b"bundler", 100),
+            ],
+            b"jsx" => &[
+                (b"preserve", 1),
+                (b"react", 2),
+                (b"react-native", 3),
+                (b"react-jsx", 4),
+                (b"react-jsxdev", 5),
+            ],
+            b"moduleDetection" => &[(b"auto", 1), (b"legacy", 2), (b"force", 3)],
+            b"newLine" => &[(b"crlf", 1), (b"lf", 2)],
+            _ => return None,
+        };
+        let found = values.iter().find(|it| it.0 == value)?;
+        Some(f64::from(found.1))
+    };
+    let displayed = |path: &Json| match path.as_str() {
+        Some(path) => Json::String(displayed_path(path).into_owned()),
+        None => path.clone(),
+    };
+    let options = compiler.as_object().unwrap_or_default().iter();
+    let mut marshaled: Vec<(Vec<u8>, Json)> = options
+        .map(|(name, value)| {
+            let value = match value {
+                Json::String(text) if is_enum(name) => match number_of(name, text) {
+                    Some(number) => Json::Number(number),
+                    None => value.clone(),
+                },
+                Json::Array(libs) if name == b"lib" => {
+                    let file_name = |lib: &Json| match lib.as_str() {
+                        Some(lib) => {
+                            let lib = crate::resolve::lib_map_get(lib).unwrap_or(lib);
+                            Json::String([b"lib.", lib, b".d.ts"].concat())
+                        }
+                        None => lib.clone(),
+                    };
+                    Json::Array(libs.iter().map(file_name).collect())
+                }
+                Json::String(_) if is_file_path(name) || name == b"pathsBasePath" => {
+                    displayed(value)
+                }
+                Json::Array(paths) if is_file_path(name) => {
+                    Json::Array(paths.iter().map(displayed).collect())
+                }
+                _ => value.clone(),
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    if !config_path.is_empty() {
+        let config_file_path = Json::String(displayed_path(config_path).into_owned());
+        marshaled.push((b"configFilePath".to_vec(), config_file_path));
+    }
+    marshaled.push((b"runExternalCode".to_vec(), Json::Bool(true)));
+    Json::Object(marshaled)
 }
 
 /// `ChangeExtension`
@@ -1281,10 +1896,14 @@ fn file_names_from_specs_noting(
     let mut wildcard_files: Vec<Option<Vec<u8>>> = Vec::new();
     let mut wildcard_indices = crate::util::FxHashMap::<Vec<u8>, usize>::default();
     let mut wildcard_json_files = OrderedFiles::default();
-    // The key is the entry as written. The lookups below use absolute paths, so they only find an entry that's written
-    // as one.
+    // A file with a content mapper's extension that no mapper reads isn't a file of the project.
+    let mapper_files = &options.content_mapper_file_matcher;
     for name in literal {
-        literal_files.insert(key(name), join(base, name));
+        let file = join(base, name);
+        if mapper_files.is_unclaimed(&file) {
+            continue;
+        }
+        literal_files.insert(key(&file), file);
     }
     if !include.is_empty() {
         let mut extensions: Vec<&[u8]> = supported.iter().flat_map(|g| g.iter().copied()).collect();
@@ -1293,7 +1912,7 @@ fn file_names_from_specs_noting(
             extensions.push(b".json");
         }
         let mut json_only: Option<Vec<GlobPattern>> = None;
-        for file in match_files(
+        let matched = match_files(
             host,
             base,
             &extensions,
@@ -1301,7 +1920,14 @@ fn file_names_from_specs_noting(
             include,
             case_sensitive,
             on_match,
-        ) {
+        );
+        wildcard_indices.reserve(matched.len());
+        // FOR SPEED: a file is only looked up under the extensions that some file has.
+        let mut unused = extensions.clone();
+        for file in matched {
+            if mapper_files.is_unclaimed(&file) {
+                continue;
+            }
             if file.ends_with(b".json") {
                 let patterns = json_only.get_or_insert_with(|| {
                     include
@@ -1350,6 +1976,9 @@ fn file_names_from_specs_noting(
                 if file.ends_with(extension) {
                     break;
                 }
+                if unused.contains(&extension) {
+                    continue;
+                }
                 let lower = key(&change_extension(&file, extension));
                 let listed = wildcard_indices.remove(&lower);
                 if let Some(listed) = listed.and_then(|at| wildcard_files.get_mut(at)) {
@@ -1358,6 +1987,7 @@ fn file_names_from_specs_noting(
             }
             let key = key(&file);
             if !literal_files.contains_key(&key) && !wildcard_indices.contains_key(&key) {
+                unused.retain(|it| !key.ends_with(it));
                 wildcard_indices.insert(key, wildcard_files.len());
                 wildcard_files.push(Some(file));
             }
@@ -1376,8 +2006,12 @@ enum Usage {
     Files,
     Directories,
     Exclude,
+    /// `UsageContentMapperInclude`: an include pattern that also matches hidden files and what's in `node_modules` and
+    /// the like, which the search for a project's files leaves out.
+    ContentMapperInclude,
 }
 
+#[derive(Clone, Debug)]
 enum Segment {
     Literal(Vec<u8>),
     /// `*`: any characters except `/`.
@@ -1386,6 +2020,7 @@ enum Segment {
     Question,
 }
 
+#[derive(Clone, Debug)]
 enum Component {
     Literal(Vec<u8>),
     /// Contains `*` or `?`. In an include pattern it doesn't match `node_modules` and the like.
@@ -1394,11 +2029,42 @@ enum Component {
     DoubleAsterisk,
 }
 
+#[derive(Clone, Debug)]
 struct GlobPattern {
     components: Vec<Component>,
     is_exclude: bool,
     case_sensitive: bool,
     exclude_min_js: bool,
+    /// `matchAllNames`: see `Usage::ContentMapperInclude`.
+    match_all_names: bool,
+}
+
+/// `vfsmatch.SpecMatcher` for the `include` of a content mapper.
+#[derive(Clone, Debug)]
+pub(crate) struct SpecMatcher {
+    patterns: Vec<GlobPattern>,
+}
+
+impl SpecMatcher {
+    /// `NewSpecMatcher(specs, base, UsageContentMapperInclude, ..)`. Returns `None` if no spec can match a file.
+    pub(crate) fn of_include(
+        specs: &[Vec<u8>],
+        base: &[u8],
+        case_sensitive: bool,
+    ) -> Option<SpecMatcher> {
+        let compile =
+            |spec| GlobPattern::compile(spec, base, Usage::ContentMapperInclude, case_sensitive);
+        let patterns: Vec<GlobPattern> = specs.iter().filter_map(|spec| compile(spec)).collect();
+        (!patterns.is_empty()).then_some(SpecMatcher { patterns })
+    }
+
+    /// `MatchFileName`
+    pub(crate) fn matches_file_name(&self, path: &[u8]) -> bool {
+        let path = typescript_path(path);
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.matches_path(path))
+    }
 }
 
 /// `IsImplicitGlob`: `foo` is treated as `foo/**/*` if it has no extension and no wildcard.
@@ -1484,7 +2150,15 @@ impl GlobPattern {
             is_exclude: usage == Usage::Exclude,
             case_sensitive,
             exclude_min_js: usage == Usage::Files,
+            match_all_names: usage == Usage::ContentMapperInclude,
         })
+    }
+
+    /// True for an include pattern of a project's files: a wildcard of it matches no hidden name, and no
+    /// `node_modules` or the like.
+    #[inline]
+    fn skips_special_names(&self) -> bool {
+        !self.is_exclude && !self.match_all_names
     }
 
     fn matches_path(&self, path: &[u8]) -> bool {
@@ -1528,7 +2202,8 @@ impl GlobPattern {
                     Component::DoubleAsterisk if next.last().is_some_and(|&last| from <= last) => {}
                     Component::DoubleAsterisk => {
                         let is_traversable = |part: &[u8]| {
-                            self.is_exclude || !is_hidden(part) && !is_package_folder(part)
+                            !self.skips_special_names()
+                                || !is_hidden(part) && !is_package_folder(part)
                         };
                         let mut to = from;
                         next.push(to);
@@ -1543,7 +2218,7 @@ impl GlobPattern {
                         }
                     }
                     Component::Wildcard(segments) => {
-                        if (self.is_exclude || !is_package_folder(part))
+                        if (!self.skips_special_names() || !is_package_folder(part))
                             && self.match_wildcard(segments, part)
                         {
                             next.push(from + 1);
@@ -1604,7 +2279,8 @@ impl GlobPattern {
                     Component::DoubleAsterisk if next.last().is_some_and(|&last| from <= last) => {}
                     Component::DoubleAsterisk => {
                         let is_traversable = |part: &[u8]| {
-                            self.is_exclude || !is_hidden(part) && !is_package_folder(part)
+                            !self.skips_special_names()
+                                || !is_hidden(part) && !is_package_folder(part)
                         };
                         let mut to = from;
                         next.push(to);
@@ -1619,7 +2295,7 @@ impl GlobPattern {
                         }
                     }
                     Component::Wildcard(segments) => {
-                        if (self.is_exclude || !is_package_folder(part))
+                        if (!self.skips_special_names() || !is_package_folder(part))
                             && self.match_wildcard(segments, part)
                         {
                             next.push(from + 1);
@@ -1652,7 +2328,7 @@ impl GlobPattern {
     /// `matchWildcard`
     fn match_wildcard(&self, segments: &[Segment], s: &[u8]) -> bool {
         // In an include pattern, a leading wildcard doesn't match a hidden file.
-        if !self.is_exclude
+        if self.skips_special_names()
             && is_hidden(s)
             && matches!(segments.first(), Some(Segment::Star | Segment::Question))
         {
@@ -1740,7 +2416,7 @@ impl GlobPattern {
 
 /// `unicode.ToLower`, which doesn't turn U+0130 into two characters like `char::to_lowercase` does.
 fn to_lower(c: char) -> char {
-    to_lowercase_unicode_15(c).next().unwrap_or(c)
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// `strings.ToLower`
@@ -1886,41 +2562,25 @@ fn include_base_path(absolute: &[u8]) -> Vec<u8> {
         }
         Some(wildcard) => {
             let end = strings::last_index_of_char(&absolute[..wildcard], b'/').unwrap_or(0);
-            absolute[..end].to_vec()
+            absolute[..end.max(root_length(absolute))].to_vec()
         }
     }
 }
 
-/// `getBasePaths`: the directories to start the search from, none nested in another. A rooted include is taken as
-/// written: nothing is reduced from its first `.` or `..` on.
+/// `getBasePaths`: the directories to start the search from, none nested in another.
 fn base_paths(path: &[u8], includes: &[Vec<u8>], case_sensitive: bool) -> Vec<Vec<u8>> {
     let mut out = vec![path.to_vec()];
     let mut include_bases: Vec<Vec<u8>> = includes
         .iter()
-        .map(|include| {
-            let names = strings::split_any(include, b"/\\");
-            let reduced = names.take_while(|name| !matches!(*name, b"." | b".."));
-            let end: usize = match is_rooted_disk_path(include) {
-                true => reduced.map(|name| name.len() + 1).sum(),
-                false => include.len(),
-            };
-            let (reduced, unreduced) = include.split_at(end.min(include.len()));
-            let unreduced = strings::split_any(unreduced, b"/\\").filter(|name| !name.is_empty());
-            let absolute = unreduced.fold(join(path, reduced), |dir, name| inside(&dir, name));
-            include_base_path(&absolute)
-        })
+        .map(|include| include_base_path(&join(path, include)))
         .collect();
     if case_sensitive {
         include_bases.shared_sort();
     } else {
         include_bases.shared_sort_by_as_go(|a, b| compare_strings_case_insensitive(a, b));
     }
-    // `ContainsPath` is relative to `path` and reduces the components.
-    let contains = |parent: &[u8], child: &[u8]| {
-        contains_path(&join(path, parent), &join(path, child), case_sensitive)
-    };
     for base in include_bases {
-        if out.iter().all(|known| !contains(known, &base)) {
+        if (out.iter()).all(|known| !contains_path(known, &base, case_sensitive)) {
             out.push(base);
         }
     }
@@ -1939,10 +2599,11 @@ fn match_files(
     case_sensitive: bool,
     on_match: &mut dyn FnMut(&[u8]),
 ) -> Vec<Vec<u8>> {
-    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories.
+    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories, each with
+    /// its real path.
     struct Listed {
         files: Vec<(usize, Vec<u8>)>,
-        directories: Vec<Vec<u8>>,
+        directories: Vec<(Vec<u8>, Vec<u8>)>,
     }
     struct Matchers<'a> {
         host: &'a dyn Host,
@@ -1973,7 +2634,11 @@ fn match_files(
                 directories: directories
                     .into_iter()
                     .filter(|name| directories_here.matches_directory(name))
-                    .map(|name| [&prefix[..], &name[..]].concat())
+                    .map(|name| {
+                        let path = [&prefix[..], &name[..]].concat();
+                        let real = self.host.realpath(&path);
+                        (path, real)
+                    })
                     .collect(),
             }
         }
@@ -1987,10 +2652,9 @@ fn match_files(
         results: Vec<Vec<Vec<u8>>>,
     }
     impl Visitor<'_> {
-        fn visit(&mut self, path: &[u8]) {
+        fn visit(&mut self, path: &[u8], real: &[u8]) {
             // A symlink can form a cycle.
-            let real = self.matchers.host.realpath(path);
-            let canonical = to_path(&real, self.case_sensitive).into_owned();
+            let canonical = to_path(real, self.case_sensitive).into_owned();
             if !self.visited.insert(canonical) {
                 return;
             }
@@ -2001,8 +2665,8 @@ fn match_files(
             for (index, file) in listed.files {
                 self.results[index].push(file);
             }
-            for directory in listed.directories {
-                self.visit(&directory);
+            for (directory, real) in listed.directories {
+                self.visit(&directory, &real);
             }
         }
     }
@@ -2037,7 +2701,6 @@ fn match_files(
         let found: Vec<bun_threading::Guarded<Option<Listed>>> =
             level.iter().map(|_| Default::default()).collect();
         host.parallel(level.len(), &|i| {
-            host.realpath(&level[i]);
             *found[i].lock() = Some(visitor.matchers.list(&level[i]));
         });
         let mut next = Vec::new();
@@ -2046,8 +2709,8 @@ fn match_files(
             for (_, file) in &listed.files {
                 on_match(file);
             }
-            for directory in &listed.directories {
-                if requested.insert(host.realpath(directory)) {
+            for (directory, real) in &listed.directories {
+                if requested.insert(real.clone()) {
                     next.push(directory.clone());
                 }
             }
@@ -2056,7 +2719,7 @@ fn match_files(
         level = next;
     }
     for base in bases {
-        visitor.visit(&base);
+        visitor.visit(&base, &host.realpath(&base));
     }
     visitor.results.into_iter().flatten().collect()
 }

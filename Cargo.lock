@@ -1333,6 +1333,7 @@ dependencies = [
  "bun_semver",
  "bun_sort",
  "bun_text_diff",
+ "bun_zstd",
  "smallvec",
 ]
 

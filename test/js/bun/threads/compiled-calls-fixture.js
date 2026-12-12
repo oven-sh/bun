@@ -572,6 +572,19 @@ const cases = {
     );
   },
 
+  tableOfSecondFreezes() {
+    const makers = [() => ({ a: 1 }), () => JSON.parse('{"a":1}'), () => JSON.parse('{"0":1}'), () => range(2), Array];
+    const freezeAfter = first => subject => Object.getOwnPropertyDescriptors(Object.freeze(first(subject)));
+    table(
+      makers,
+      [Object.freeze, Object.seal, Object.preventExtensions].map(first => x => JSON.stringify(freezeAfter(first)(x))),
+    );
+    for (const make of makers) {
+      const subject = Object.freeze(Thread.restrict(opaque(make())));
+      console.log(new Thread(() => attempt(() => typeof Object.freeze(subject))).join());
+    }
+  },
+
   newPrototypeKeepsAddedProperty() {
     const prototype = hidden({ inherited: 1 });
     forEachOfMany(

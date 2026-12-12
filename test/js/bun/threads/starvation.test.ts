@@ -139,3 +139,52 @@ test.concurrent("waiters of one VM go on in their order, with a timeout or witho
     exitCode: 0,
   });
 });
+
+test.concurrent("Threads that queue up for a Lock do not each get a VM", async () => {
+  const source = `
+    const lock = new Lock();
+    const hold = () => lock.hold(() => { for (const end = performance.now() + 1; performance.now() < end; ); });
+    await Promise.all(Array.from({ length: 200 }, () => new Thread(hold).asyncJoin()));`;
+  const env = {
+    WTF_numberOfProcessorCores: "4",
+    BUN_JSC_jsThreadsKeptApart: "512",
+    BUN_JSC_jsThreadTimeSlice: "60000000",
+    BUN_JSC_logJSThreadScheduler: "1",
+  };
+  const { stderr, exitCode } = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(countIn(stderr, "carriers")).toBeLessThan(50);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("a Thread starts behind many that want a Lock whose holder waits for it", async () => {
+  const source = `
+    const [lock, state] = [new Lock(), { hasRun: 0 }];
+    const threads = Array.from({ length: 20 }, () => new Thread(() => lock.hold(() => Atomics.wait(state, "hasRun", 0))));
+    new Thread(() => (Atomics.store(state, "hasRun", 1), Atomics.notify(state, "hasRun")));
+    await Promise.all(threads.map(thread => thread.asyncJoin()));
+    console.log("done");`;
+  const env = {
+    WTF_numberOfProcessorCores: "4",
+    BUN_JSC_jsThreadsKeptApart: "512",
+    BUN_JSC_jsThreadTimeSlice: "60000000",
+  };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual(done);
+});
+
+test.concurrent("Threads that want no Lock come to run side by side while others queue up for one", async () => {
+  const source = `
+    const [lock, state] = [new Lock(), { started: 0, running: 0, isOver: 0 }];
+    const spin = ms => { for (const end = performance.now() + ms; performance.now() < end; ); };
+    const contend = () => { for (Atomics.add(state, "started", 1); !Atomics.load(state, "isOver"); ) lock.hold(() => spin(1)); };
+    for (let i = 0; i < 10; i++) new Thread(contend);
+    while (Atomics.load(state, "started") < 10) await Bun.sleep(1);
+    const work = () => {
+      if (Atomics.add(state, "running", 1) === 5) Atomics.store(state, "isOver", 1);
+      Atomics.wait(state, "isOver", 0, 2);
+      Atomics.sub(state, "running", 1);
+    };
+    while (!Atomics.load(state, "isOver")) await Promise.all(Array.from({ length: 8 }, () => new Thread(work).asyncJoin()));
+    console.log("done");`;
+  const env = { WTF_numberOfProcessorCores: "8", BUN_JSC_jsThreadsKeptApart: "512", BUN_JSC_jsThreadTimeSlice: "5000" };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual(done);
+});

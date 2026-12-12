@@ -11,8 +11,8 @@ use crate::atom::{Atom, known};
 use crate::bind::decorator_metadata::is_legacy_decorated_member;
 use crate::bind::{Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKey, MemberKind,
-    ModifierKind, PatKind, PropKey, TypeNodeId, has_body,
+    self, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind, ModifierKind,
+    PatKind, PropKey, TypeNodeId, has_body,
 };
 use crate::program::{FileId, Sym};
 use crate::types::TypeId;
@@ -144,29 +144,13 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if names.len() > own_names.len() {
             return Vec::new();
         }
-        let constructor = bound.declared_symbol(Decl::Fn(function)).some();
-        let names_on_prototype = match stores.iter().any(|store| is_under_computed_key(hir, store))
+        if !stores.is_empty()
+            && let Some(constructor) = bound.declared_symbol(Decl::Fn(function)).some()
         {
-            true => self.symbols_stored_on_prototype(file, constructor),
-            false => FxHashSet::default(),
-        };
-        stores.retain(|store| !names_on_prototype.contains(&store.name));
-        stores
-    }
-
-    fn symbols_stored_on_prototype(
-        &mut self,
-        file: FileId,
-        constructor: Option<SymbolId>,
-    ) -> FxHashSet<Atom> {
-        let mut names = FxHashSet::default();
-        if let Some(constructor) = constructor {
-            let stores = self.c.written_stores(file);
-            for &(_, key) in stores.computed_prototype_keys_of(constructor) {
-                names.extend(self.symbol_member_name(file, key));
-            }
+            let names = self.names_under_computed_prototype_keys_of(file, constructor);
+            stores.retain(|store| !names.contains(&store.name));
         }
-        names
+        stores
     }
 
     pub(super) fn compute_constructor_function_shape(
@@ -791,13 +775,6 @@ fn move_stores_of_setters(hir: &hir::File<'_>, class: ClassId, stores: &mut Vec<
         let place = place.unwrap_or(stores.len());
         stores.splice(place..place, of_setter);
     }
-}
-
-fn is_under_computed_key(hir: &hir::File<'_>, candidate: &StoreCandidate) -> bool {
-    let ExprKind::Assign { target, .. } = hir[candidate.store].kind else {
-        return false;
-    };
-    matches!(hir.member_key(target), Some((_, MemberKey::Computed(_))))
 }
 
 fn binding_candidate(store: &BindingStore) -> StoreCandidate {

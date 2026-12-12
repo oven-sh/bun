@@ -53,8 +53,15 @@ pub(in crate::check) struct WrittenStores<'s> {
     prototype_functions: &'s [(FnId, SymbolId)],
     /// Literals that become prototype objects by a name: `methods` of `constructor.prototype = methods`.
     named_prototype_literals: &'s [ExprId],
-    /// The keys of `constructor.prototype[key] = value`.
-    computed_prototype_keys: &'s [(SymbolId, ExprId)],
+    computed_prototype_keys: &'s [ComputedPrototypeKey],
+}
+
+/// `constructor.prototype[key] = value`, `constructor.prototype = { [key]: value }`
+#[derive(Copy, Clone)]
+struct ComputedPrototypeKey {
+    constructor: SymbolId,
+    key: ExprId,
+    source: ExprId,
 }
 
 impl<'s> Program<'s> {
@@ -175,13 +182,10 @@ impl<'s> WrittenStores<'s> {
         self.binding_stores
     }
 
-    pub(super) fn computed_prototype_keys_of(
-        &self,
-        constructor: SymbolId,
-    ) -> &'s [(SymbolId, ExprId)] {
+    fn computed_prototype_keys_of(&self, constructor: SymbolId) -> &'s [ComputedPrototypeKey] {
         let keys = self.computed_prototype_keys;
-        let start = keys.partition_point(|key| key.0 < constructor);
-        let len = keys[start..].partition_point(|key| key.0 == constructor);
+        let start = keys.partition_point(|it| it.constructor < constructor);
+        let len = keys[start..].partition_point(|it| it.constructor == constructor);
         &keys[start..start + len]
     }
 
@@ -228,7 +232,11 @@ impl<'s> Checker<'_, 's> {
                     let object =
                         find_prototype_object_held_by(hir, bound, object).unwrap_or(object);
                     if let Some(symbol) = prototype_object_symbol(hir, bound, object) {
-                        computed_prototype_keys.push((symbol, key));
+                        computed_prototype_keys.push(ComputedPrototypeKey {
+                            constructor: symbol,
+                            key,
+                            source: assign,
+                        });
                     }
                     continue;
                 }
@@ -265,7 +273,13 @@ impl<'s> Checker<'_, 's> {
                         form,
                     });
                 } else if form == StoreForm::Plain {
-                    add_prototype_literal_stores(hir, symbol, value, &mut binding_stores);
+                    add_prototype_literal_stores(
+                        hir,
+                        symbol,
+                        value,
+                        &mut binding_stores,
+                        &mut computed_prototype_keys,
+                    );
                 }
             } else if let Some(symbol) = prototype_object_symbol(hir, bound, object) {
                 let member_kind = match form {
@@ -304,7 +318,7 @@ impl<'s> Checker<'_, 's> {
         prototype_functions.dedup();
         named_prototype_literals.sort_numbers();
         named_prototype_literals.dedup();
-        computed_prototype_keys.shared_sort_unstable_by_key(|&key| key);
+        computed_prototype_keys.shared_sort_unstable_by_key(|it| (it.constructor, it.key));
         self.p
             .aot_written_stores_of(file)
             .get_or_init(|| WrittenStores {
@@ -501,6 +515,32 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             binding_stores,
             defined_names: list_in(self.c.arena, &defined_names),
         })
+    }
+
+    pub(super) fn names_under_computed_prototype_keys_of(
+        &mut self,
+        file: FileId,
+        constructor: SymbolId,
+    ) -> FxHashSet<Atom> {
+        let mentions = self.c.exprs_by_kind(file);
+        let stores = self.c.written_stores(file);
+        let mut names = FxHashSet::default();
+        for &it in stores.computed_prototype_keys_of(constructor) {
+            let name = match self.find_constant_name(file, it.key) {
+                None => self.symbol_member_name(file, it.key),
+                name => name,
+            };
+            match name {
+                Some(name) => {
+                    names.insert(name);
+                }
+                None => {
+                    let mentions = mentions.of(ExprTag::Ident);
+                    names.extend(self.find_listed_names(file, it.source, it.key, mentions));
+                }
+            }
+        }
+        names
     }
 
     fn find_constant_name(&self, file: FileId, key: ExprId) -> Option<Atom> {
@@ -1209,6 +1249,7 @@ fn add_prototype_literal_stores(
     symbol: SymbolId,
     value: ExprId,
     stores: &mut Vec<BindingStore>,
+    computed_keys: &mut Vec<ComputedPrototypeKey>,
 ) {
     let ExprKind::Object(properties) = hir[value].kind else {
         return;
@@ -1231,7 +1272,12 @@ fn add_prototype_literal_stores(
                 value: property.value,
                 form: StoreForm::Plain,
             }),
-            PropKey::Name(_) | PropKey::None | PropKey::Private(_) | PropKey::Computed(_) => {}
+            PropKey::Computed(key) => computed_keys.push(ComputedPrototypeKey {
+                constructor: symbol,
+                key,
+                source: property.value,
+            }),
+            PropKey::Name(_) | PropKey::None | PropKey::Private(_) => {}
         }
     }
 }

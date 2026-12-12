@@ -313,7 +313,7 @@ const moduleLoaderFunctions = functionsIn(
   "internalRequire",
   "loadEsmIntoCjs",
   "overridableRequire",
-  "require",
+  "requireFunction",
   "requireESM",
 );
 

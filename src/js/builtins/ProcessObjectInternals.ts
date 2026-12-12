@@ -147,7 +147,7 @@ export function getStdinStream(
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
-    source.updateRef(forceUnref ? false : true);
+    source?.updateRef?.(forceUnref ? false : true);
 
     if (needsInternalReadRefresh) {
       needsInternalReadRefresh = false;

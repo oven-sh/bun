@@ -5261,13 +5261,13 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionThreadCpuUsage, (JSC::JSGlobalObject * 
         systemComparator = systemValue.asNumber();
     }
 
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__keepCurrentThreadOnVM();
     double user = 0;
     double system = 0;
 #if OS(DARWIN)
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     thread_basic_info_data_t info;
-    if (JSC::threadsEnabled()) [[unlikely]]
-        Bun__JSThreads__keepCurrentThreadOnVM();
     kern_return_t kr = thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count);
     if (kr != KERN_SUCCESS) {
         throwSystemError(throwScope, globalObject, "Failed to get thread CPU usage"_s, "thread_info"_s, kr);
@@ -5278,8 +5278,6 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionThreadCpuUsage, (JSC::JSGlobalObject * 
 #elif OS(LINUX) || OS(FREEBSD)
     // FreeBSD has supported RUSAGE_THREAD since 8.1.
     struct rusage threadUsage;
-    if (JSC::threadsEnabled()) [[unlikely]]
-        Bun__JSThreads__keepCurrentThreadOnVM();
     if (getrusage(RUSAGE_THREAD, &threadUsage) != 0) {
         throwSystemError(throwScope, globalObject, "Failed to get thread CPU usage"_s, "getrusage"_s, errno);
         return {};

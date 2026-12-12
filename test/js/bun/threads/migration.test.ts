@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isLinux, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
@@ -30,13 +30,13 @@ const cases = [
 ];
 
 const signsReturnAddresses = isArm64 && isHardened;
-const threadsCanMove = (isLinux || (isMacOS && isArm64)) && !signsReturnAddresses && !isASAN;
+const threadsCanMove = !signsReturnAddresses && !isASAN;
 const smallHeap = { BUN_JSC_gcMaxHeapSize: "500000", BUN_JSC_scribbleFreeCells: "1" };
 const everyWait = { BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
 describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
   let dir: ReturnType<typeof tempDir>;
-  const executable = () => join(String(dir), "migration");
+  const executable = () => join(String(dir), isWindows ? "migration.exe" : "migration");
 
   beforeAll(async () => {
     dir = tempDir("threads-migration", {});
@@ -100,7 +100,7 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
 
   // ARM64 reaches the words beyond the first 4096 through a register that points into the frame.
   describe.if(threadsCanMove)("a large frame", () => {
-    const program = () => join(String(dir), "large");
+    const program = () => join(String(dir), isWindows ? "large.exe" : "large");
 
     beforeAll(async () => {
       const each = (line: (i: number) => string) => Array.from({ length: 4500 }, (_, i) => line(i)).join("\n");

@@ -15,6 +15,7 @@ use bun_options_types::node_module_flags::pretends_to_be_node;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_resolver::node_error::NodeError;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use crate::bindgen::{JsHeap, JsLocal};
 use crate::bun_string_jsc;
@@ -24,6 +25,7 @@ use crate::generated_bindgen::dom_context::cpp_DomContext;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::node_timing::{Milestone, NodeTiming};
 use crate::rare_data::RareData;
+use crate::resolved_source::ModuleSystem;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::{PositionSpace, SavedSourceMap, ShownSource, SourceMapsSupport};
 use crate::webcore::DomContext;
@@ -113,14 +115,9 @@ pub struct InitOptions {
     pub global_cache: bun_options_types::global_cache::GlobalCache,
     pub smol: bool,
     pub eval_mode: bool,
-    pub is_main_thread: bool,
+    pub thread: VmThread,
     /// The arguments of the program.
     pub argv: &'static [Box<[u8]>],
-    pub worker_kind: Option<crate::web_worker::WorkerKind>,
-    /// Debugger script-execution-context id. Main thread = 1, workers receive
-    /// `WebWorker::execution_context_id`; `None` lets [`init`] derive it from
-    /// `is_main_thread` (matches the previous behaviour for non-worker init).
-    pub context_id: Option<i32>,
     /// Forwarded as `mini_mode` to `Zig__GlobalObject__create`. For the
     /// main-thread path this is `smol`; for workers it is an option of the constructor.
     pub mini_mode: bool,
@@ -135,6 +132,30 @@ pub struct NodeWorkerTiming {
     pub(crate) utilization: std::sync::Arc<crate::node_timing::LoopUtilization>,
 }
 
+/// It only moves forward.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Running,
+    ShuttingDown,
+    /// `on_exit()` is past `RareData::cleanup_hooks`, run or not
+    /// (`exit_tears_down_napi_envs`). The list is never walked again, so a hook
+    /// pushed after this (a finalizer deferred from the final collection) would only leak.
+    CleanedUp,
+}
+
+/// The thread that a VM is made for.
+#[derive(Clone, Copy)]
+pub enum VmThread {
+    Main,
+    Worker {
+        kind: crate::web_worker::WorkerKind,
+        /// `WebWorker::execution_context_id`
+        context_id: i32,
+    },
+    /// The debugger's, a macro's, a linter's, or the one of `bun build --app`.
+    Auxiliary,
+}
+
 impl Default for InitOptions {
     fn default() -> Self {
         Self {
@@ -146,10 +167,8 @@ impl Default for InitOptions {
             global_cache: bun_options_types::global_cache::GlobalCache::disable,
             smol: false,
             eval_mode: false,
-            is_main_thread: false,
+            thread: VmThread::Auxiliary,
             argv: &[],
-            worker_kind: None,
-            context_id: None,
             mini_mode: false,
             node_worker_timing: None,
         }
@@ -289,11 +308,7 @@ pub struct VirtualMachine {
     /// hide bun:wrap from stack traces
     pub(crate) hide_bun_stackframes: Cell<bool>,
 
-    pub is_shutting_down: Cell<bool>,
-    /// Set once `on_exit()` is past `RareData::cleanup_hooks`, run or not
-    /// (`exit_tears_down_napi_envs`). The list is never walked again, so a hook
-    /// pushed after this (a finalizer deferred from the final collection) would only leak.
-    pub(crate) has_run_cleanup_hooks: Cell<bool>,
+    lifecycle: Cell<Lifecycle>,
     pub is_main_thread: Cell<bool>,
     pub exit_handler: ExitHandler,
 
@@ -1034,6 +1049,13 @@ const _: () = {
     let _ = <VirtualMachine as AmbiguousIfImpl<_>>::some_item;
 };
 
+/// The `origin` that Node passes to an `uncaughtException` listener.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrigin {
+    UncaughtException,
+    UnhandledRejection,
+}
+
 impl VirtualMachine {
     /// The current thread's VM: allocated in [`Self::init`], freed once the thread is done with script.
     #[inline(always)]
@@ -1604,16 +1626,22 @@ impl VirtualMachine {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.is_shutting_down.get()
+        self.lifecycle.get() != Lifecycle::Running
+    }
+
+    pub fn begin_shutdown(&self) {
+        if self.lifecycle.get() == Lifecycle::Running {
+            self.lifecycle.set(Lifecycle::ShuttingDown);
+        }
     }
 
     pub fn has_run_cleanup_hooks(&self) -> bool {
-        self.has_run_cleanup_hooks.get()
+        self.lifecycle.get() == Lifecycle::CleanedUp
     }
 
     /// Exported to C++ as `Bun__VM__scriptExecutionStatus` via virtual_machine_exports.rs.
     pub fn script_execution_status(&self) -> crate::ScriptExecutionStatus {
-        if self.is_shutting_down.get() || !self.script_allowed() {
+        if self.is_shutting_down() || !self.script_allowed() {
             crate::ScriptExecutionStatus::Stopped
         } else {
             crate::ScriptExecutionStatus::Running
@@ -1968,9 +1996,9 @@ impl VirtualMachine {
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
-        is_rejection: bool,
+        origin: ErrorOrigin,
     ) -> bool {
-        self.uncaught_exception_impl(global_object, err, is_rejection, Unhandled::Exit)
+        self.uncaught_exception_impl(global_object, err, origin, Unhandled::Exit)
     }
 
     /// The report of a caller that goes on when no listener takes the error: `reportError()`, and
@@ -1981,9 +2009,9 @@ impl VirtualMachine {
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
-        is_rejection: bool,
+        origin: ErrorOrigin,
     ) -> bool {
-        self.uncaught_exception_impl(global_object, err, is_rejection, Unhandled::KeepAlive)
+        self.uncaught_exception_impl(global_object, err, origin, Unhandled::KeepAlive)
     }
 
     /// The report of a caller that is in the middle of something it has to finish: a hook that
@@ -1993,20 +2021,24 @@ impl VirtualMachine {
         global_object: &JSGlobalObject,
         err: JSValue,
     ) -> bool {
-        self.uncaught_exception_impl(global_object, err, false, Unhandled::ExitAfterCaller)
+        self.uncaught_exception_impl(
+            global_object,
+            err,
+            ErrorOrigin::UncaughtException,
+            Unhandled::ExitAfterCaller,
+        )
     }
 
     fn uncaught_exception_impl(
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
-        is_rejection: bool,
+        origin: ErrorOrigin,
         unhandled: Unhandled,
     ) -> bool {
-        let origin = if is_rejection {
-            UncaughtExceptionOrigin::Rejection
-        } else {
-            UncaughtExceptionOrigin::Exception
+        let origin = match origin {
+            ErrorOrigin::UnhandledRejection => UncaughtExceptionOrigin::Rejection,
+            ErrorOrigin::UncaughtException => UncaughtExceptionOrigin::Exception,
         };
         self.uncaught_exception_from(global_object, err, origin, unhandled)
     }
@@ -2509,7 +2541,7 @@ impl VirtualMachine {
             Bun__ProcessTimeout__willExit();
         }
 
-        self.is_shutting_down.set(true);
+        self.begin_shutdown();
 
         // Node's FreeEnvironment sets `is_stopping` before `RunCleanup`: the
         // Node-API env teardown below refuses every `NAPI_PREAMBLE` call.
@@ -2523,7 +2555,7 @@ impl VirtualMachine {
         if self.exit_tears_down_napi_envs() {
             self.run_cleanup_hooks();
         }
-        self.has_run_cleanup_hooks.set(true);
+        self.lifecycle.set(Lifecycle::CleanedUp);
 
         // Persist the Node compile cache (NODE_COMPILE_CACHE /
         // module.enableCompileCache()) after user exit handlers ran.
@@ -2602,7 +2634,7 @@ impl VirtualMachine {
     pub unsafe fn exit_and_free(this: *mut Self) -> u8 {
         // SAFETY: fn contract.
         let vm = unsafe { &*this };
-        vm.is_shutting_down.set(true);
+        vm.begin_shutdown();
         vm.on_exit();
         let exit_code = vm.exit_handler.exit_code.get();
         // SAFETY: fn contract; `init` boxed it.
@@ -2661,7 +2693,7 @@ impl VirtualMachine {
     ///
     /// # Safety
     /// `self` is this thread's VM and no other thread can reach it any more
-    /// (worker: its handle unpublished); `is_shutting_down` is set and
+    /// (worker: its handle unpublished); `is_shutting_down()` holds and
     /// the exit handlers have run.
     unsafe fn teardown(&self, kind: Teardown) -> bool {
         let hooks = runtime_hooks();
@@ -3327,9 +3359,12 @@ impl VirtualMachine {
             (opts.cli_args.as_deref().unwrap_or(&opts.transform_options)).console_depth,
         );
 
-        let context_id = opts
-            .context_id
-            .unwrap_or(if opts.is_main_thread { 1 } else { i32::MAX });
+        let is_main_thread = matches!(opts.thread, VmThread::Main);
+        let (context_id, worker_kind) = match opts.thread {
+            VmThread::Main => (1, 0),
+            VmThread::Worker { kind, context_id } => (context_id, kind as u8),
+            VmThread::Auxiliary => (i32::MAX, 0),
+        };
         if let Some(graph) = opts.graph {
             let _ = STANDALONE_MODULE_GRAPH.set(graph);
         }
@@ -3390,9 +3425,8 @@ impl VirtualMachine {
             hot_reload: Cell::new(HotReload::None),
             jsc_vm: EnginePtr(Cell::new(core::ptr::null_mut())),
             hide_bun_stackframes: Cell::new(true),
-            is_shutting_down: Cell::new(false),
-            has_run_cleanup_hooks: Cell::new(false),
-            is_main_thread: Cell::new(opts.is_main_thread),
+            lifecycle: Cell::new(Lifecycle::Running),
+            is_main_thread: Cell::new(is_main_thread),
             exit_handler: Default::default(),
             default_tls_reject_unauthorized: Cell::new(None),
             default_verbose_fetch: Cell::new(None),
@@ -3490,7 +3524,7 @@ impl VirtualMachine {
         VM.set(Some(this.as_ptr()));
         (vm.source_mappings).set_source_maps_support(SourceMapsSupport::all(enable_source_maps));
         vm.reach_milestone(Milestone::NodeStart);
-        if opts.is_main_thread {
+        if is_main_thread {
             MAIN_THREAD_VM.store(this.as_ptr(), core::sync::atomic::Ordering::Release);
         }
 
@@ -3499,7 +3533,7 @@ impl VirtualMachine {
             t.options.emit_dce_annotations = false;
             t.options.global_cache = opts.global_cache;
             t.resolver.opts.global_cache = opts.global_cache;
-            t.resolver.package_manager_log = opts.is_main_thread.then_some(log);
+            t.resolver.package_manager_log = is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
             t.resolver.is_for_runtime = true;
@@ -3518,13 +3552,12 @@ impl VirtualMachine {
 
         // JSGlobalObject creation. `ensure_waker()` must run before the FFI.
         vm.event_loop.ensure_waker();
-        if opts.is_main_thread {
+        if is_main_thread {
             if let Some(graph) = standalone_module_graph() {
                 crate::compiled_program::use_image(graph);
             }
         }
         vm.reach_milestone(Milestone::V8Start);
-        let worker_kind = opts.worker_kind.map_or(0, |it| it as u8);
         let global =
             Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, worker_kind);
         // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
@@ -3551,10 +3584,8 @@ impl VirtualMachine {
         // Must run AFTER `ensure_waker()` (above) has set `event_loop_handle`,
         // since on macOS the kqueue registration resolves the platform loop via
         // `loop_ctx → uws_loop()`. No-op off macOS / when `--no-orphans`
-        // is not enabled. `init_with_module_graph` / `init_bake` route through
-        // here with their caller's `is_main_thread`; `run_worker` passes
-        // `false` so workers never arm the watchdog.
-        if opts.is_main_thread {
+        // is not enabled.
+        if is_main_thread {
             bun_io::ParentDeathWatchdog::install_on_event_loop(vm.loop_ctx());
         }
 
@@ -4220,7 +4251,6 @@ pub struct Options {
     // configuration is plumbed through `RuntimeHooks::ensure_debugger` (the
     // CLI option struct lives in `bun_cli`, a forward dep). See
     // `runtime/jsc_hooks.rs` for the `configureDebugger` call site.
-    pub is_main_thread: bool,
     pub argv: &'static [Box<[u8]>],
 }
 
@@ -4359,10 +4389,16 @@ static SHARED_RESOLUTIONS: bun_threading::RwLock<
 > = bun_threading::RwLock::new(None);
 
 impl SharedResolution {
-    pub fn new(directory: &[u8], specifier: &[u8], is_esm: bool) -> Self {
+    pub fn new(directory: &[u8], specifier: &[u8], system: ModuleSystem) -> Self {
         Self(match bun_paths::is_absolute(specifier) {
-            true => [&[u8::from(is_esm)], specifier].concat(),
-            false => [&[u8::from(is_esm)], directory, b"\0", specifier].concat(),
+            true => [&[u8::from(system == ModuleSystem::Esm)], specifier].concat(),
+            false => [
+                &[u8::from(system == ModuleSystem::Esm)],
+                directory,
+                b"\0",
+                specifier,
+            ]
+            .concat(),
         })
     }
 
@@ -4377,7 +4413,7 @@ impl SharedResolution {
         let mut all = SHARED_RESOLUTIONS.write();
         let all = all.get_or_insert_default();
         // `$Bun_defer` requires what it has resolved.
-        let itself = all.entry(Self::new(b"", path, false).0);
+        let itself = all.entry(Self::new(b"", path, ModuleSystem::CommonJs).0);
         let path = *itself.or_insert_with(|| Box::leak(path.into()));
         all.insert(self.0, path);
     }
@@ -4586,11 +4622,11 @@ impl VirtualMachine {
     pub fn tls_config(
         &self,
         given: bun_http::ssl_config::Builder,
-        is_server: bool,
+        role: TlsRole,
     ) -> bun_http::ssl_config::SSLConfig {
         let reject_unauthorized = given
             .reject_unauthorized
-            .unwrap_or_else(|| is_server || self.get_tls_reject_unauthorized());
+            .unwrap_or_else(|| role == TlsRole::Server || self.get_tls_reject_unauthorized());
         given.build(
             reject_unauthorized,
             self.tls_default_ciphers(),
@@ -4826,7 +4862,7 @@ impl VirtualMachine {
             if let Err(e) = r {
                 let exc = global_object.take_exception(e);
                 // `exc` is already the exception's value; report it directly.
-                let _ = this.uncaught_exception(global_object, exc, false);
+                let _ = this.uncaught_exception(global_object, exc, ErrorOrigin::UncaughtException);
             }
         };
 
@@ -4839,7 +4875,12 @@ impl VirtualMachine {
                     || Bun__observesUncaughtExceptions(global_object)
                 {
                     let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                    let _ = self.uncaught_exception_impl(global_object, wrapped, true, unhandled);
+                    let _ = self.uncaught_exception_impl(
+                        global_object,
+                        wrapped,
+                        ErrorOrigin::UnhandledRejection,
+                        unhandled,
+                    );
                     drain(self);
                     return;
                 }
@@ -4873,7 +4914,12 @@ impl VirtualMachine {
             }
             Mode::Strict => {
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                let _ = self.uncaught_exception_impl(global_object, wrapped, true, unhandled);
+                let _ = self.uncaught_exception_impl(
+                    global_object,
+                    wrapped,
+                    ErrorOrigin::UnhandledRejection,
+                    unhandled,
+                );
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
@@ -4887,7 +4933,12 @@ impl VirtualMachine {
                     return;
                 }
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                let _ = self.uncaught_exception_impl(global_object, wrapped, true, unhandled);
+                let _ = self.uncaught_exception_impl(
+                    global_object,
+                    wrapped,
+                    ErrorOrigin::UnhandledRejection,
+                    unhandled,
+                );
                 drain(self);
                 return;
             }
@@ -5136,7 +5187,7 @@ impl VirtualMachine {
             smol: opts.smol,
             mini_mode: opts.smol,
             eval_mode: false,
-            is_main_thread: opts.is_main_thread,
+            thread: VmThread::Main,
             argv: opts.argv,
             ..Default::default()
         };
@@ -5180,9 +5231,10 @@ impl VirtualMachine {
             env_loader: opts.env_loader,
             smol: opts.smol,
             eval_mode: opts.eval,
-            is_main_thread: false,
-            worker_kind: Some(worker.options.kind),
-            context_id: Some(worker.execution_context_id() as i32),
+            thread: VmThread::Worker {
+                kind: worker.options.kind,
+                context_id: worker.execution_context_id() as i32,
+            },
             mini_mode: worker.options.mini,
             node_worker_timing: worker.node_timing(),
             ..Default::default()
@@ -5217,7 +5269,7 @@ impl VirtualMachine {
             smol: opts.smol,
             mini_mode: opts.smol,
             eval_mode: false,
-            is_main_thread: opts.is_main_thread,
+            thread: VmThread::Auxiliary,
             argv: opts.argv,
             ..Default::default()
         };
@@ -5302,7 +5354,7 @@ impl VirtualMachine {
         ret: &mut ResolveFunctionResult<'r>,
         specifier: &'r [u8],
         source: &[u8],
-        is_esm: bool,
+        system: ModuleSystem,
         is_a_file_path: bool,
         global_cache: bun_resolver::GlobalCache,
     ) -> crate::CrateResult<()> {
@@ -5387,7 +5439,7 @@ impl VirtualMachine {
             && self.commonjs_custom_extensions.get().len() == 0
             && bun_paths::is_absolute(source_to_use);
         let shared =
-            is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, is_esm));
+            is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, system));
         if let Some(path) = shared.as_ref().and_then(SharedResolution::get) {
             (ret.path, ret.query_string) = (path, query_string);
             return Ok(());
@@ -5400,10 +5452,9 @@ impl VirtualMachine {
         let bust_dir_cache =
             |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
         let result: bun_resolver::Result = loop {
-            let import_kind = if is_esm {
-                bun_ast::ImportKind::Stmt
-            } else {
-                bun_ast::ImportKind::Require
+            let import_kind = match system {
+                ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
+                ModuleSystem::CommonJs => bun_ast::ImportKind::Require,
             };
             match self.transpiler.with_mut(|t| {
                 let preserve_symlinks = t.resolver.opts.preserve_symlinks;
@@ -5686,7 +5737,7 @@ impl VirtualMachine {
                 ModuleLoader::alias_cfg(),
             ) {
                 return Ok(Ok(
-                    if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
+                    if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
                         specifier.clone()
                     } else {
                         bun_core::String::static_(hardcoded.path.as_bytes())
@@ -5722,7 +5773,7 @@ impl VirtualMachine {
             )
         {
             return Ok(Ok(
-                if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
+                if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
                     specifier.clone()
                 } else {
                     bun_core::String::static_(hardcoded.path.as_bytes())
@@ -5789,7 +5840,11 @@ impl VirtualMachine {
             &mut result,
             specifier_utf8.slice(),
             normalize_source(source_utf8.slice()),
-            mode.is_esm(),
+            if mode.is_esm() {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
             IS_A_FILE_PATH,
             global_cache,
         );

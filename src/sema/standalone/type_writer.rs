@@ -101,10 +101,7 @@ impl Checker<'_, '_> {
             self.enclosing_module_specifier = self.module_specifier_of_declaration(file, decl);
         }
         // `node.Parent`
-        let enclosing_declaration = Enclosing {
-            node: self.hir(file).parent(node),
-            ..Enclosing::at_scope(file, scope)
-        };
+        let enclosing_declaration = Enclosing::at_node(file, scope, self.hir(file).parent(node));
         let text = self.type_to_string_for_baseline_with(ty, Some(enclosing_declaration));
         let text = crate::messages::text(&text);
         self.enclosing_module_specifier = None;

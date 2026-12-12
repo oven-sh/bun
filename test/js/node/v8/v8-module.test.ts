@@ -283,13 +283,16 @@ test("two v8.promiseHooks get the parent, and one anonymous frame of the module 
 });
 
 /** Prints the code of the error that ends the Worker, if any, and its exit code. */
-const runInWorker = (source: string, resourceLimits?: object) =>
-  bunRun([
-    "-e",
-    `new (require("worker_threads").Worker)(${JSON.stringify(source)}, ${JSON.stringify({ eval: true, resourceLimits })})
-      .on("error", error => console.log(error.code))
-      .on("exit", code => console.log(code));`,
-  ]);
+const runInWorker = (source: string, resourceLimits?: object, env?: Record<string, string>) =>
+  bunRun(
+    [
+      "-e",
+      `new (require("worker_threads").Worker)(${JSON.stringify(source)}, ${JSON.stringify({ eval: true, resourceLimits })})
+        .on("error", error => console.log(error.code))
+        .on("exit", code => console.log(code));`,
+    ],
+    env,
+  );
 
 describe.concurrent("heap limit", () => {
   const leak = `const all = []; for (;;) all.push(new Array(1024).fill({}));`;
@@ -327,16 +330,23 @@ describe.concurrent("heap limit", () => {
       "of long strings",
       `const all = []; for (let i = 0; i < 100; i++) { all.push((i + "x").repeat(2 ** 20)); all[i].charCodeAt(5); }`,
     ],
-    [
-      "after long strings from buffers have died",
-      `let strings = Array.from({ length: 60 }, () => Buffer.alloc(5e6, "a").toString("latin1"));
-       strings = undefined;
-       Bun.gc(true);
-       const all = []; for (let i = 0; i < 2e4; i++) all.push(new Array(1024).fill({}));`,
-    ],
     ["ahead of a loop", `const a = new Array(1e7).fill(0.5), b = new Array(1e6).fill(0.5); for (;;);`],
   ])("resourceLimits ends the worker alone: allocation %s", async (_, source) => {
     expect(await runInWorker(source, { maxOldGenerationSizeMb: 32 })).toMatchObject({
+      stdout: "ERR_WORKER_OUT_OF_MEMORY\n1",
+      exitCode: 0,
+    });
+  });
+
+  test("resourceLimits ends the worker alone: allocation after long strings from buffers have died", async () => {
+    const source = `
+      let strings = Array.from({ length: 60 }, () => Buffer.alloc(5e6, "a").toString("latin1"));
+      strings = undefined;
+      Bun.gc(true);
+      const all = []; for (let i = 0; i < 2e4; i++) all.push(new Array(1024).fill({}));`;
+    // The end of a full collection finds the excess, and the loop can outrun a concurrent one.
+    const env = { BUN_JSC_useConcurrentGC: "0" };
+    expect(await runInWorker(source, { maxOldGenerationSizeMb: 32 }, env)).toMatchObject({
       stdout: "ERR_WORKER_OUT_OF_MEMORY\n1",
       exitCode: 0,
     });

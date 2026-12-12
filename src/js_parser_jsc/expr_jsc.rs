@@ -72,7 +72,7 @@ fn data_to_js_with_check(
         ExprData::EObjectJSON(e) => object_json_to_js(e, global),
         ExprData::EArrayJSON(e) => array_json_to_js(e, global),
         ExprData::EString(e) => {
-            if let Some(kind) = e.toml_datetime {
+            if let Some(kind) = e.toml_datetime() {
                 return toml_datetime_to_js(global, e.slice8(), kind).map_err(js_err);
             }
             string_to_js(e, global)

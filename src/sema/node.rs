@@ -3622,6 +3622,14 @@ impl File<'_> {
             || kind == Kind::ClassStaticBlockDeclaration
     }
 
+    /// The side that `is_static` puts `node` on.
+    pub fn class_side(&self, node: Node) -> ClassSide {
+        match self.is_static(node) {
+            true => ClassSide::Static,
+            false => ClassSide::Instance,
+        }
+    }
+
     /// `IsParameterPropertyDeclaration(node, node.Parent)`
     pub fn is_parameter_property_declaration(&self, node: Node) -> bool {
         matches!(self.data(node), NodeData::Param(p) if self[p].flags.contains(Flags::PARAMETER_PROPERTY))

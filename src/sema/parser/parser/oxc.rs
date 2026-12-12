@@ -2,8 +2,8 @@
 //!
 //! TypeScript's parser accepts `function f(a?, b) {}` or `declare let a = 1` and leaves the error to the checker
 //! (`checkGrammar*`). oxc has no checker, so its parser and its scope-building pass report these errors, and oxlint
-//! doesn't lint such a file. `Dialect::oxc` enables the same errors here. oxc has one parser for both languages, so
-//! most of them are errors in a JavaScript file too, where it also reports TypeScript-only modifiers.
+//! doesn't lint such a file. `ParserFamily::Oxc` enables the same errors here. oxc has one parser for both languages,
+//! so most of them are errors in a JavaScript file too, where it also reports TypeScript-only modifiers.
 //!
 //! The parser calls into this file from the point where it has everything it needs, behind a test that ordinary code
 //! fails, so a file without such an error only pays for a few branches. The slow code is out of line and not generic.
@@ -18,7 +18,7 @@
 //!   means oxc reports the error when its parser reaches that entry's `start`, which determines where oxlint prints it.
 
 use super::Parser;
-use bun_sema::check::spans::{skip_trivia, skip_trivia_back, token_end};
+use bun_sema::check::spans::{LanguageVariant, skip_trivia, skip_trivia_back, token_end};
 use bun_sema::hir::*;
 
 const ACCESSIBILITY: Flags = Flags::PUBLIC.union(Flags::PRIVATE).union(Flags::PROTECTED);
@@ -105,7 +105,7 @@ fn expected(wanted: &str, found: &[u8], at: (u32, u32)) -> Diagnostic {
 
 /// `expected` for the token at `at`, which is a punctuator or a non-keyword name.
 fn expected_at(wanted: &str, src: &[u8], at: u32) -> Diagnostic {
-    let end = token_end(src, at as usize, false) as u32;
+    let end = token_end(src, at as usize, LanguageVariant::Standard) as u32;
     let text = src.get(at as usize..end as usize).unwrap_or_default();
     let found: &[u8] = match text.first() {
         None => b"EOF",
@@ -1055,7 +1055,7 @@ pub(super) fn class_members(
         let start = it.name_pos as usize;
         let end = match src.get(start) {
             Some(b'[') => closing_bracket(src, start),
-            _ => token_end(src, start, false),
+            _ => token_end(src, start, LanguageVariant::Standard),
         };
         key_span(src, (it.name_pos, end as u32))
     };
@@ -1130,7 +1130,7 @@ fn closing_bracket(src: &[u8], open: usize) -> usize {
             b']' | b')' | b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        at = token_end(src, at, false).max(at + 1);
+        at = token_end(src, at, LanguageVariant::Standard).max(at + 1);
         if depth == 0 {
             return at;
         }
@@ -1323,7 +1323,7 @@ fn decorators_of_declaration(
             _ => it.pos,
         }),
         StmtKind::TypeAlias(it) => f.aliases.get(it.idx()).map(|it| {
-            let end = token_end(src, it.name_pos as usize, false);
+            let end = token_end(src, it.name_pos as usize, LanguageVariant::Standard);
             skip_trivia(src, end) as u32
         }),
         _ => None,
@@ -1361,7 +1361,10 @@ fn decorators_of_declaration(
         // oxc takes `{ a }` as the class body, and a new statement starts after it.
         if let Some(body) = first_variable.filter(|it| matches!(it.kind, PatKind::Object(_))) {
             let at = skip_trivia(src, body.end as usize);
-            errors.push(unexpected((at as u32, token_end(src, at, false) as u32)));
+            errors.push(unexpected((
+                at as u32,
+                token_end(src, at, LanguageVariant::Standard) as u32,
+            )));
             return true;
         }
         errors.extend(after_name.map(|at| expected_at("{", src, at)));
@@ -1388,7 +1391,10 @@ fn decorators_of_declaration(
             _ => spans.last().map_or(0, |it| it.1),
         };
         let at = skip_trivia(src, end as usize);
-        errors.push(unexpected((at as u32, token_end(src, at, false) as u32)));
+        errors.push(unexpected((
+            at as u32,
+            token_end(src, at, LanguageVariant::Standard) as u32,
+        )));
         return true;
     }
     match statement.kind {
@@ -1465,7 +1471,7 @@ pub(super) fn type_only_import_alias(errors: &mut Errors, statement: (u32, u32))
 pub(super) fn type_only_import_of_both(errors: &mut Errors, src: &[u8], name: u32) {
     let message =
         "A type-only import can specify a default import or named bindings, but not both.";
-    let end = token_end(src, name as usize, false) as u32;
+    let end = token_end(src, name as usize, LanguageVariant::Standard) as u32;
     errors.push(error(1363, (name, end), message, ""));
 }
 
@@ -1647,9 +1653,13 @@ pub(super) fn enum_member_name(errors: &mut Errors, src: &[u8], name: (u32, u32)
     let (code, message) = match src.get(key.0 as usize) {
         Some(b'#') => (0, "Unexpected token"),
         Some(b'0'..=b'9' | b'.') => (2452, "An enum member cannot have a numeric name."),
-        Some(b'"' | b'\'') if token_end(src, key.0 as usize, false) as u32 == key.1 => return,
+        Some(b'"' | b'\'')
+            if token_end(src, key.0 as usize, LanguageVariant::Standard) as u32 == key.1 =>
+        {
+            return;
+        }
         Some(b'`')
-            if token_end(src, key.0 as usize, false) as u32 == key.1
+            if token_end(src, key.0 as usize, LanguageVariant::Standard) as u32 == key.1
                 && src.get(key.1 as usize - 1) == Some(&b'`') =>
         {
             return;
@@ -2269,13 +2279,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if this module's errors are enabled.
     #[inline(always)]
     pub(super) fn reports_like_oxc(&self) -> bool {
-        self.is_typescript_for_oxc
+        self.type_syntax == super::TypeSyntax::TypeScriptForOxc
     }
 
     /// Like `reports_like_oxc`, for the errors that no other check covers in JavaScript.
     #[inline(always)]
     pub(super) fn is_for_oxc(&self) -> bool {
-        self.options.dialect.oxc
+        self.options.dialect.is_oxc()
     }
 
     /// Where a type is required, oxc treats `await` and `yield` as names, whatever they are in the surrounding code.
@@ -2283,7 +2293,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(super) fn is_name_in_type_for_oxc(&self) -> bool {
         use crate::token::T;
-        matches!(self.token(), T::Await | T::Yield) && self.options.dialect.oxc
+        matches!(self.token(), T::Await | T::Yield) && self.options.dialect.is_oxc()
     }
 
     /// oxc's parser gives up at the current token.
@@ -2438,7 +2448,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             is_ambient: context & super::ctx::AMBIENT != 0,
             is_in_type: context & super::ctx::TYPE != 0,
             is_class_member: context & super::ctx::CLASS_MEMBER != 0,
-            is_javascript: self.options.is_javascript,
+            is_javascript: self.options.language.is_javascript(),
         }
     }
 

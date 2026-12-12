@@ -3,7 +3,7 @@ use crate::Error;
 
 use crate::lexer::T;
 use crate::p::P;
-use crate::parser::DeferredErrors;
+use crate::parser::{DeferredErrors, TypeArgumentsIn};
 use crate::scan::scan_side_effects::SideEffects;
 use crate::ts_strip::EntryKind;
 use bun_ast::expr::EFlags;
@@ -203,7 +203,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 let type_args_lo = p.lexer.start as u32;
-                let _ = p.skip_type_script_type_arguments::<false, false>()?;
+                let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
                 p.ts_strip_blank_from(type_args_lo);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;

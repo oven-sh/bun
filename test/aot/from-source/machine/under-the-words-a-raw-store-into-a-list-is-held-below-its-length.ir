@@ -11,7 +11,7 @@
 # `kept` comes from outside the function, and the loop bound is not its length. So in the specialized version the iteration checks `key < length` itself and stores raw after the check.
 # Where the check fails, the iteration restarts in the generic version, and the array grows.
 # Fault injection, testing=SkipLengthChecks: the iteration skips that check. No run with the fault alone is stored, because it would write two numbers past the end of the array.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), the store checks its index against the length. If the check fails, the process crashes with a named error before the store.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), the store checks its index against the length. If the check fails, the process crashes with a named error before the store.
 # AS-USERS-BUILD: under the checks of the runner the verifier of the code refuses the lie at the store (walk/a-raw-store-into-a-list-without-a-ground-is-refused.ir): what the emitters hold under the words is asked without them
 # RUN(TAKEN): walk f1:Body mechanisms=all
 # TAKEN: isLoopHead=true

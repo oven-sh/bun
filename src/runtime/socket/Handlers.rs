@@ -8,7 +8,7 @@ use crate::generated_bindgen::socket_config::{
 use bun_core::Utf8Bytes;
 use bun_jsc::array_buffer::BinaryType;
 use bun_jsc::event_loop::EventLoop;
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong};
 use bun_sys::Fd;
 use bun_uws as uws;
@@ -315,9 +315,13 @@ impl Handlers {
 
         if on_error.is_empty() {
             let _ = if keep_alive {
-                vm.uncaught_exception_keep_alive(&global_object, args[1], false)
+                vm.uncaught_exception_keep_alive(
+                    &global_object,
+                    args[1],
+                    ErrorOrigin::UncaughtException,
+                )
             } else {
-                vm.uncaught_exception(&global_object, args[1], false)
+                vm.uncaught_exception(&global_object, args[1], ErrorOrigin::UncaughtException)
             };
             return Ok(());
         }
@@ -344,7 +348,9 @@ impl Handlers {
         if self.owner.get() == HandlersOwner::Bun || global.has_exception() {
             return self.call_error_handler(this_value, &[this_value, thrown]);
         }
-        let _ = global.bun_vm().uncaught_exception(&global, thrown, false);
+        let _ = global
+            .bun_vm()
+            .uncaught_exception(&global, thrown, ErrorOrigin::UncaughtException);
         Ok(())
     }
 
@@ -597,10 +603,10 @@ impl SocketConfig {
             let ssl: Option<SSLConfig> = match &generated.tls {
                 SocketOptionsTLS::None | SocketOptionsTLS::Boolean(false) => None,
                 SocketOptionsTLS::Boolean(true) => {
-                    Some(vm.tls_config(Default::default(), mode.is_server()))
+                    Some(vm.tls_config(Default::default(), mode.tls_role()))
                 }
                 SocketOptionsTLS::Object(ssl) => {
-                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.is_server())?;
+                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.tls_role())?;
                     // `Bun.listen({ tls: {} })` is plaintext. A client that passed an object asked for TLS.
                     if mode.is_server() {
                         parsed.or_none()

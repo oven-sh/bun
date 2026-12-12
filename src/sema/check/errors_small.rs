@@ -7,6 +7,7 @@ use super::*;
 use crate::bind::{
     Decl, Parent, PatParent, ScopeKind, SymbolId, is_module_exports_inside_parentheses,
 };
+use crate::check::services::SignatureKind;
 
 /// The result of `getSymbolAtLocation`.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -137,7 +138,7 @@ impl<'p> Checker<'p, '_> {
         &mut self,
         file: FileId,
         e: ExprId,
-        is_and: bool,
+        op: BinOp,
         left: ExprId,
     ) {
         if !self.reports_null_checks(file) {
@@ -151,10 +152,10 @@ impl<'p> Checker<'p, '_> {
             },
             _ => None,
         };
-        if is_and || body.is_some() {
+        if op == BinOp::And || body.is_some() {
             let body = body.unwrap_or(Node::NONE);
             // Each `||` and `??` of a chain in the condition of an `if` comes here with what stands to its left.
-            match !is_and && self.files().is_compile_build() {
+            match op != BinOp::And && self.files().is_compile_build() {
                 true => self.check_known_truthy_types_of_chain(file, left, body),
                 false => self.check_known_truthy_types(file, left, left, body),
             }
@@ -374,7 +375,7 @@ impl<'p> Checker<'p, '_> {
             .thenable_value(ty)
             .and_then(|promised| self.awaited_or_none(promised))
             .is_some();
-        if self.signatures(ty, false).is_empty() && !is_promise {
+        if self.signatures(ty, SignatureKind::Call).is_empty() && !is_promise {
             return;
         }
         let (cond_expr, location_node) = (hir.node(test), hir.node(location));

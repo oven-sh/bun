@@ -83,6 +83,13 @@ fn var_kind_text(kind: VarKind) -> &'static str {
     }
 }
 
+/// What has a heritage clause.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Head {
+    Class,
+    Interface,
+}
+
 struct Checks<'a> {
     file: &'a File<'a>,
     for_prettier: bool,
@@ -1301,8 +1308,8 @@ impl<'a> Checks<'a> {
 
     // ───────────────────────────── syntax the HIR has dropped ─────────────────────────────
 
-    /// The class or interface whose head contains `at`, and true if it's an interface.
-    fn declaration_with_head(&self, at: u32) -> Option<(Span, bool)> {
+    /// The class or interface whose head contains `at`.
+    fn declaration_with_head(&self, at: u32) -> Option<(Span, Head)> {
         let hir = &self.file.hir;
         let body = |members: hir::Span<hir::MemberId>, end: u32| {
             hir.members
@@ -1310,16 +1317,19 @@ impl<'a> Checks<'a> {
                 .and_then(<[_]>::first)
                 .map_or(end, |it| it.start)
         };
-        let classes = self
-            .file
-            .classes()
-            .filter_map(|it| Some((it.span(), body(it.try_raw()?.members, it.span().end), false)));
+        let classes = self.file.classes().filter_map(|it| {
+            Some((
+                it.span(),
+                body(it.try_raw()?.members, it.span().end),
+                Head::Class,
+            ))
+        });
         let interfaces = hir.interfaces.iter().filter_map(|raw| {
             let statement = hir.stmts.get(raw.stmt.idx())?;
             Some((
                 Span::new(statement.start, statement.loc.end),
                 body(raw.members, statement.loc.end),
-                true,
+                Head::Interface,
             ))
         });
         (classes.chain(interfaces))
@@ -1379,10 +1389,10 @@ impl<'a> Checks<'a> {
                     _ => self.file.end_of_token_before(at),
                 };
                 let start = end.saturating_sub(keyword.len() as u32);
-                let Some((node, is_interface)) = self.declaration_with_head(start) else {
+                let Some((node, head)) = self.declaration_with_head(start) else {
                     return;
                 };
-                if is_interface && keyword == b"implements" {
+                if head == Head::Interface && keyword == b"implements" {
                     return self.fail_in_heritage(
                         node,
                         start,

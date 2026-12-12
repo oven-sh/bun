@@ -21,6 +21,14 @@ fn is_lexical_declaration(hir: &File, bound: &Bound<'_>, declaration: VarDeclId)
     is_lexical && statement.is_some_and(|s| matches!(hir[s].kind, StmtKind::Var(_)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForLoop {
+    /// `for (.. of ..)`
+    Of,
+    /// `for (.. in ..)`
+    In,
+}
+
 impl Checker<'_, '_> {
     pub(super) fn check_binding_pattern_early_errors(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -84,11 +92,11 @@ impl Checker<'_, '_> {
         &mut self,
         file: FileId,
         target: ExprId,
-        is_for_in: bool,
+        for_loop: ForLoop,
     ) {
         if is_pattern(self.hir(file), target) {
             self.check_assignment_pattern_early_errors(file, target);
-        } else if is_for_in {
+        } else if for_loop == ForLoop::In {
             self.check_reference_expression(file, target, 2406, 2780);
         } else {
             self.check_reference_expression(file, target, 2487, 2781);

@@ -38,7 +38,9 @@ use bun_jsc::VirtualMachineRef;
 use bun_ptr::{JsCell, RefCount, RefPtr};
 
 use super::proxy_tunnel::IntoUpgradeClientRef;
-use bun_uws::{self as uws, ClientTls, SocketCell, SocketHandler, SocketTCP, UnownedSocket};
+use bun_uws::{
+    self as uws, ClientTls, SocketCell, SocketHandler, SocketTCP, TlsRole, UnownedSocket,
+};
 use bun_websocket::handshake::{compute_accept_value, parse_window_bits};
 
 use super::client::{Client, ErrorCode};
@@ -910,7 +912,7 @@ where
                 &mut err,
             ),
             None => vm.ssl_ctx_cache_get_or_create(
-                &vm.tls_config(Default::default(), false)
+                &vm.tls_config(Default::default(), TlsRole::Client)
                     .as_usockets_for_client_verification(),
                 &mut err,
             ),

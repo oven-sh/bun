@@ -128,6 +128,14 @@ impl OwnedSocket {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SocketBuffer {
+    /// `SO_SNDBUF`
+    Send,
+    /// `SO_RCVBUF`
+    Receive,
+}
+
 impl Socket {
     pub fn send(&self, datagrams: &[Datagram<'_>]) -> c_int {
         let num = c_int::try_from(datagrams.len()).expect("int cast");
@@ -161,8 +169,8 @@ impl Socket {
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets
     /// it (without re-reading, like libuv). Returns 0 and writes the resulting
     /// value to `out`, or the failing setsockopt/getsockopt result.
-    pub fn buffer_size(&self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
-        us_udp_socket_buffer_size(self, is_recv as c_int, size, out)
+    pub fn buffer_size(&self, buffer: SocketBuffer, size: i32, out: &mut c_int) -> c_int {
+        us_udp_socket_buffer_size(self, (buffer == SocketBuffer::Receive) as c_int, size, out)
     }
 
     /// Underlying socket descriptor.

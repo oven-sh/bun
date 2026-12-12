@@ -276,10 +276,12 @@ impl Context {
 
     #[optimize(size)]
     pub(crate) fn load_default_cas(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
-        let defaults = cx
-            .global()
-            .bun_vm()
-            .tls_config(Default::default(), self.is_server);
+        let role = if self.is_server {
+            bun_uws::TlsRole::Server
+        } else {
+            bun_uws::TlsRole::Client
+        };
+        let defaults = cx.global().bun_vm().tls_config(Default::default(), role);
         if let Some(certificates) = defaults.ca_bytes() {
             for pem in certificates {
                 self.trust(pem, false);

@@ -361,12 +361,17 @@ fn call_reads(
     )
 }
 
+#[derive(Clone, Copy)]
+enum RequestedExport<'a> {
+    All,
+    Named(&'a [u8]),
+}
+
 /// BFS work queue item: un-defer an export from a barrel.
 // `'a` borrows arena-backed AST alias strings.
 struct BarrelWorkItem<'a> {
     barrel_source_index: u32,
-    alias: &'a [u8],
-    is_star: bool,
+    export: RequestedExport<'a>,
 }
 
 /// Resolve the records the BFS just un-deferred in one barrel (`un_deferred`,
@@ -603,14 +608,12 @@ pub(crate) fn schedule_barrel_deferred_imports(
         if ni.alias_is_star {
             queue.push(BarrelWorkItem {
                 barrel_source_index: ir_target,
-                alias: b"",
-                is_star: true,
+                export: RequestedExport::All,
             });
         } else if let Some(alias_ptr) = ni.alias {
             queue.push(BarrelWorkItem {
                 barrel_source_index: ir_target,
-                alias: alias_ptr.slice(),
-                is_star: false,
+                export: RequestedExport::Named(alias_ptr.slice()),
             });
         }
     }
@@ -640,15 +643,13 @@ pub(crate) fn schedule_barrel_deferred_imports(
                     for alias in names {
                         queue.push(BarrelWorkItem {
                             barrel_source_index: target,
-                            alias,
-                            is_star: false,
+                            export: RequestedExport::Named(alias),
                         });
                     }
                 }
                 None => queue.push(BarrelWorkItem {
                     barrel_source_index: target,
-                    alias: b"",
-                    is_star: true,
+                    export: RequestedExport::All,
                 }),
             }
         }
@@ -676,8 +677,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         *value = RequestedExports::All;
         queue.push(BarrelWorkItem {
             barrel_source_index: target,
-            alias: b"",
-            is_star: true,
+            export: RequestedExport::All,
         });
     }
 
@@ -691,8 +691,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         match existing {
             RequestedExports::All => queue.push(BarrelWorkItem {
                 barrel_source_index: this_source_index,
-                alias: b"",
-                is_star: true,
+                export: RequestedExport::All,
             }),
             RequestedExports::Partial(partial) => {
                 for key in partial.keys() {
@@ -704,8 +703,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
     for alias in &seeded_partial_aliases {
         queue.push(BarrelWorkItem {
             barrel_source_index: this_source_index,
-            alias: &alias[..],
-            is_star: false,
+            export: RequestedExport::Named(&alias[..]),
         });
     }
 
@@ -725,23 +723,14 @@ pub(crate) fn schedule_barrel_deferred_imports(
     while qi < queue.len() {
         // Copy item fields out before pushing to `queue` later (borrowck).
         let item_barrel_idx = queue[qi].barrel_source_index;
-        let item_alias = queue[qi].alias;
-        let item_is_star = queue[qi].is_star;
+        let item_export = queue[qi].export;
         let barrel_idx = item_barrel_idx;
 
         // For BFS-propagated items (not from initial queue), use
         // requested_exports for dedup and cycle detection.
         if qi >= initial_queue_len {
             let (found, value) = RequestedExports::entry(&mut this.requested_exports, barrel_idx);
-            if item_is_star {
-                // Already-All barrels were propagated once; skipping here
-                // terminates `export *` cycles.
-                if found && matches!(value, RequestedExports::All) {
-                    qi += 1;
-                    continue;
-                }
-                *value = RequestedExports::All;
-            } else {
+            if let RequestedExport::Named(alias) = item_export {
                 match value {
                     RequestedExports::All => {
                         if found {
@@ -750,13 +739,21 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         }
                     }
                     RequestedExports::Partial(p) => {
-                        let alias_gop = p.get_or_put(item_alias)?;
+                        let alias_gop = p.get_or_put(alias)?;
                         if found && alias_gop.found_existing {
                             qi += 1;
                             continue;
                         }
                     }
                 }
+            } else {
+                // Already-All barrels were propagated once; skipping here
+                // terminates `export *` cycles.
+                if found && matches!(value, RequestedExports::All) {
+                    qi += 1;
+                    continue;
+                }
+                *value = RequestedExports::All;
             }
         }
 
@@ -770,7 +767,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         // Re-borrow the `graph.ast` column after each mutation (borrowck).
         let barrel_ir = &mut this.graph.ast.items_import_records_mut()[barrel_idx as usize];
 
-        if item_is_star {
+        let RequestedExport::Named(alias) = item_export else {
             let mut un_deferred: Vec<u32> = Vec::new();
             for idx in 0..barrel_ir.len() {
                 if un_defer_record(barrel_ir, idx) {
@@ -787,8 +784,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // in full, so already-parsed inner barrels un-defer too.
             struct StarPush {
                 target: u32,
+                /// `None` requests every export.
                 alias: Option<bun_ast::StoreStr>,
-                is_star: bool,
             }
             let mut pushes: Vec<StarPush> = Vec::new();
             {
@@ -813,13 +810,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         pushes.push(StarPush {
                             target,
                             alias: None,
-                            is_star: true,
                         });
                     } else if imp.alias.is_some() {
                         pushes.push(StarPush {
                             target,
                             alias: imp.alias,
-                            is_star: false,
                         });
                     }
                 }
@@ -839,7 +834,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
                     pushes.push(StarPush {
                         target,
                         alias: None,
-                        is_star: true,
                     });
                 }
             }
@@ -847,18 +841,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 queue.push(BarrelWorkItem {
                     barrel_source_index: p.target,
                     // Arena-backed `StoreStr`, valid for the bundler-arena lifetime.
-                    alias: match p.alias {
-                        Some(a) => a.slice(),
-                        None => b"",
+                    export: match p.alias {
+                        Some(a) => RequestedExport::Named(a.slice()),
+                        None => RequestedExport::All,
                     },
-                    is_star: p.is_star,
                 });
             }
             qi += 1;
             continue;
-        }
+        };
 
-        let alias = item_alias;
         let resolution = resolve_barrel_export(
             alias,
             &this.graph.ast.items_named_exports()[barrel_idx as usize],
@@ -885,8 +877,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 if star_rec_si.is_valid() {
                     queue.push(BarrelWorkItem {
                         barrel_source_index: star_rec_si.get(),
-                        alias,
-                        is_star: false,
+                        export: RequestedExport::Named(alias),
                     });
                 }
             }
@@ -937,8 +928,10 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // propagate as a star import so the target barrel loads all exports.
             queue.push(BarrelWorkItem {
                 barrel_source_index: rec_si.get(),
-                alias: propagate_alias,
-                is_star: resolution.alias_is_star,
+                export: match resolution.alias_is_star {
+                    true => RequestedExport::All,
+                    false => RequestedExport::Named(propagate_alias),
+                },
             });
 
             // The record just went from deferred to live. Propagate every
@@ -957,15 +950,13 @@ pub(crate) fn schedule_barrel_deferred_imports(
                     if ni.alias_is_star {
                         queue.push(BarrelWorkItem {
                             barrel_source_index: rec_si.get(),
-                            alias: b"",
-                            is_star: true,
+                            export: RequestedExport::All,
                         });
                     } else if let Some(alias_ptr) = ni.alias {
                         // Arena-backed `StoreStr`, valid for the bundler-arena lifetime.
                         queue.push(BarrelWorkItem {
                             barrel_source_index: rec_si.get(),
-                            alias: alias_ptr.slice(),
-                            is_star: false,
+                            export: RequestedExport::Named(alias_ptr.slice()),
                         });
                     }
                 }

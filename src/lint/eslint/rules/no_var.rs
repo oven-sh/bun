@@ -374,8 +374,8 @@ impl Rule for NoVar {
             return;
         }
         let span = statement.span_without_export();
-        let is_oxlint = cx.language().is_oxlint;
-        let is_eslint = !is_oxlint && !cx.language().has_no_foreign_config;
+        let is_oxlint = cx.language().is_oxlint();
+        let is_eslint = !is_oxlint && !cx.language().has_no_foreign_config();
         // ESLint reports every ambient `var` that isn't directly in a `global` block, and projects have comments that
         // disable those reports. ESLint 8 reports that one too. oxlint reports `declare var`, but no `var` in an ambient
         // block.

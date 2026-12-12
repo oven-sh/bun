@@ -33,6 +33,7 @@ use crate::api::bun_subprocess::{
 use crate::api::bun_terminal_body::{
     self as terminal_body, InitError as TerminalInitError, Options as TerminalOptions, Terminal,
 };
+use crate::node::types::Flavor;
 use crate::removed_feature::throw_for_removed_feature;
 use crate::webcore as WebCore;
 
@@ -249,7 +250,7 @@ pub(crate) fn spawn(
     options: JsLocal<'_>,
 ) -> JsResult<JSValue> {
     spawn_maybe_sync(
-        false,
+        Flavor::Async,
         &cx.js_thread(),
         cmd_or_options.to_js(),
         options.to_js(),
@@ -266,7 +267,7 @@ pub(crate) fn spawn_sync(
     let cx = &cx.js_thread();
     let mut bun_test_deadline: Option<Timespec> = None;
     let result = spawn_maybe_sync(
-        true,
+        Flavor::Sync,
         cx,
         cmd_or_options.to_js(),
         options.to_js(),
@@ -340,13 +341,13 @@ impl Drop for SyncWrapper {
 }
 
 fn spawn_maybe_sync(
-    is_sync: bool,
+    flavor: Flavor,
     cx: &bun_jsc::JsThread<'_>,
     args_: JSValue,
     secondary_args_value: JSValue,
     bun_test_deadline: &mut Option<Timespec>,
 ) -> JsResult<JSValue> {
-    if is_sync {
+    if flavor == Flavor::Sync {
         // We skip this on Windows due to test failures.
         #[cfg(not(windows))]
         {
@@ -365,7 +366,7 @@ fn spawn_maybe_sync(
 
     let mut stdio: [Stdio; 3] = [Stdio::Ignore, Stdio::Pipe, Stdio::Inherit];
 
-    if is_sync {
+    if flavor == Flavor::Sync {
         stdio[1] = Stdio::Pipe;
         stdio[2] = Stdio::Pipe;
     }
@@ -478,7 +479,7 @@ fn spawn_maybe_sync(
 
         if !args.is_empty() && args.is_object() {
             // Reject terminal option on spawnSync
-            if is_sync {
+            if flavor == Flavor::Sync {
                 if args.get_truthy(cx.global(), "terminal")?.is_some() {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
                         "terminal option is only supported for Bun.spawn, not Bun.spawnSync",
@@ -487,7 +488,7 @@ fn spawn_maybe_sync(
             }
 
             // This must run before the stdio parsing happens
-            if !is_sync {
+            if flavor == Flavor::Async {
                 if let Some(val) = args.get_truthy(cx.global(), "ipc")? {
                     if val.is_cell() && val.is_callable() {
                         maybe_ipc_mode = Some('ipc_mode: {
@@ -533,6 +534,11 @@ fn spawn_maybe_sync(
                 }
             }
 
+            let in_async_context = |callback: JSValue| match flavor {
+                Flavor::Sync => callback,
+                Flavor::Async => callback.with_async_context_if_needed(cx.global()),
+            };
+
             if let Some(on_disconnect_) = args.get_truthy(cx.global(), "onDisconnect")? {
                 if !on_disconnect_.is_cell() || !on_disconnect_.is_callable() {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
@@ -540,11 +546,7 @@ fn spawn_maybe_sync(
                     )));
                 }
 
-                on_disconnect_callback = if is_sync {
-                    on_disconnect_
-                } else {
-                    on_disconnect_.with_async_context_if_needed(cx.global())
-                };
+                on_disconnect_callback = in_async_context(on_disconnect_);
             }
 
             if let Some(on_exit_) = args.get_truthy(cx.global(), "onExit")? {
@@ -554,11 +556,7 @@ fn spawn_maybe_sync(
                     )));
                 }
 
-                on_exit_callback = if is_sync {
-                    on_exit_
-                } else {
-                    on_exit_.with_async_context_if_needed(cx.global())
-                };
+                on_exit_callback = in_async_context(on_exit_);
             }
 
             if let Some(env_arg) = args.get_truthy(cx.global(), "env")? {
@@ -581,7 +579,7 @@ fn spawn_maybe_sync(
                         let mut stdio_iter = stdio_val.array_iterator(cx.global())?;
                         let mut i: i32 = 0;
                         while let Some(value) = stdio_iter.next()? {
-                            Stdio::extract(&mut stdio[i as usize], cx, i, value, is_sync)?;
+                            Stdio::extract(&mut stdio[i as usize], cx, i, value, flavor)?;
                             if i == 2 {
                                 break;
                             }
@@ -593,7 +591,7 @@ fn spawn_maybe_sync(
                             // extract() leaves `out_stdio` untouched when `value` is undefined, so this
                             // must be initialized to a sane default instead of `undefined`.
                             let mut new_item: Stdio = Stdio::Ignore;
-                            Stdio::extract(&mut new_item, cx, i, value, is_sync)?;
+                            Stdio::extract(&mut new_item, cx, i, value, flavor)?;
 
                             let opt = match new_item.as_spawn_option(i) {
                                 stdio::ResultT::Result(opt) => opt,
@@ -616,19 +614,19 @@ fn spawn_maybe_sync(
                 }
             } else {
                 if let Some(value) = args.get(cx.global(), "stdin")? {
-                    Stdio::extract(&mut stdio[0], cx, 0, value, is_sync)?;
+                    Stdio::extract(&mut stdio[0], cx, 0, value, flavor)?;
                 }
 
                 if let Some(value) = args.get(cx.global(), "stderr")? {
-                    Stdio::extract(&mut stdio[2], cx, 2, value, is_sync)?;
+                    Stdio::extract(&mut stdio[2], cx, 2, value, flavor)?;
                 }
 
                 if let Some(value) = args.get(cx.global(), "stdout")? {
-                    Stdio::extract(&mut stdio[1], cx, 1, value, is_sync)?;
+                    Stdio::extract(&mut stdio[1], cx, 1, value, flavor)?;
                 }
             }
 
-            if !is_sync {
+            if flavor == Flavor::Async {
                 if let Some(lazy_val) = args.get(cx.global(), "lazy")? {
                     if lazy_val.is_boolean() {
                         lazy = lazy_val.to_boolean();
@@ -699,7 +697,7 @@ fn spawn_maybe_sync(
                 }
             }
 
-            if cfg!(windows) || is_sync {
+            if cfg!(windows) || flavor == Flavor::Sync {
                 is_of_child_process = args
                     .fast_get(cx.global(), bun_jsc::BuiltinName::internal)?
                     .is_some();
@@ -768,7 +766,7 @@ fn spawn_maybe_sync(
                 }
             }
 
-            if !is_sync {
+            if flavor == Flavor::Async {
                 if let Some(terminal_val) = args.get_truthy(cx.global(), "terminal")? {
                     if is_removed(Feature::Terminal) {
                         return Err(throw_for_removed_feature(cx.global(), Feature::Terminal));
@@ -888,7 +886,7 @@ fn spawn_maybe_sync(
 
     // "NODE_CHANNEL_FD=" is 16 bytes long, 15 bytes for the number, and 1 byte for the null terminator should be enough/safe
     let mut ipc_env_buf: [u8; 32] = [0; 32];
-    if !is_sync {
+    if flavor == Flavor::Async {
         if let Some(ipc_mode) = maybe_ipc_mode {
             // IPC is currently implemented in a very limited way.
             //
@@ -944,9 +942,11 @@ fn spawn_maybe_sync(
         }
     }
 
-    let stdin_is_pipe_at_its_end =
-        cfg!(unix) && is_sync && is_of_child_process && matches!(stdio[0], Stdio::Pipe);
-    if is_sync {
+    let stdin_is_pipe_at_its_end = cfg!(unix)
+        && flavor == Flavor::Sync
+        && is_of_child_process
+        && matches!(stdio[0], Stdio::Pipe);
+    if flavor == Flavor::Sync {
         for (i, io) in stdio.iter_mut().enumerate() {
             io.to_sync(i as u32);
         }
@@ -964,7 +964,7 @@ fn spawn_maybe_sync(
     // - No auto killer (for tests)
     // - No IPC
     // - No inspector (since they might want to press pause or step)
-    let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = is_sync
+    let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = flavor == Flavor::Sync
         && abort_signal.is_none()
         && timeout.is_none()
         && max_buffer.is_none()
@@ -980,15 +980,16 @@ fn spawn_maybe_sync(
 
     // For spawnSync, use an isolated event loop to prevent JavaScript timers from firing
     // and to avoid interfering with the main event loop.
-    let sync_loop = if is_sync {
-        let Some(sync_loop) = jsc_vm.rare_data().spawn_sync_event_loop(jsc_vm) else {
-            return Err(throw_spawn_sync_loop_init_failed(cx.global()));
-        };
-        Some(sync_loop.prepare())
-    } else {
-        None
+    let sync_loop = match flavor {
+        Flavor::Sync => {
+            let Some(sync_loop) = jsc_vm.rare_data().spawn_sync_event_loop(jsc_vm) else {
+                return Err(throw_spawn_sync_loop_init_failed(cx.global()));
+            };
+            Some(sync_loop.prepare())
+        }
+        Flavor::Async => None,
     };
-    // For is_sync, use the isolated loop's `event_loop` (created by
+    // For `Flavor::Sync`, use the isolated loop's `event_loop` (created by
     // `SpawnSyncEventLoop::init`) so stdio readers/writers register on it
     // instead of the main loop.
     let event_loop = match &sync_loop {
@@ -1139,7 +1140,7 @@ fn spawn_maybe_sync(
     let process = spawned.to_process_handle(loop_handle);
 
     #[cfg(unix)]
-    let posix_ipc_fd = if !is_sync && maybe_ipc_mode.is_some() {
+    let posix_ipc_fd = if flavor == Flavor::Async && maybe_ipc_mode.is_some() {
         spawned_extra_pipes[usize::try_from(ipc_channel).expect("int cast")].fd()
     } else {
         Fd::INVALID
@@ -1171,10 +1172,9 @@ fn spawn_maybe_sync(
         ref_count: bun_ptr::RefCount::init(),
         stdio_pipes: JsCell::new(core::mem::take(&mut spawned_extra_pipes)),
         ipc_data: JsCell::new(None),
-        flags: Cell::new(if is_sync {
-            Subprocess::Flags::IS_SYNC
-        } else {
-            Subprocess::Flags::empty()
+        flags: Cell::new(match flavor {
+            Flavor::Sync => Subprocess::Flags::IS_SYNC,
+            Flavor::Async => Subprocess::Flags::empty(),
         }),
         kill_signal,
         stderr_maxbuf: JsCell::new(None),
@@ -1214,7 +1214,7 @@ fn spawn_maybe_sync(
     }
 
     #[cfg(windows)]
-    if !is_sync {
+    if flavor == Flavor::Async {
         if let Some(ipc_mode) = maybe_ipc_mode {
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
@@ -1310,7 +1310,9 @@ fn spawn_maybe_sync(
     #[cfg(unix)]
     let mut posix_ipc_err: Option<sys::Error> = None;
     #[cfg(unix)]
-    if !is_sync && let Some(mode) = maybe_ipc_mode {
+    if flavor == Flavor::Async
+        && let Some(mode) = maybe_ipc_mode
+    {
         let owner = subprocess_ipc_owner(subprocess_ptr);
         match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
             Ok(queue) => subprocess.ipc_data.set(Some(queue)),
@@ -1324,7 +1326,7 @@ fn spawn_maybe_sync(
     }
 
     let (sync_wrapper, wrapper);
-    let (out, subprocess) = if is_sync {
+    let (out, subprocess) = if flavor == Flavor::Sync {
         sync_wrapper = SyncWrapper(subprocess_ref);
         (JSValue::ZERO, &*sync_wrapper.0)
     } else {
@@ -1377,7 +1379,7 @@ fn spawn_maybe_sync(
 
     let mut send_exit_notification = false;
 
-    if !is_sync {
+    if flavor == Flavor::Async {
         // This must go before other things happen so that the exit handler is
         // registered before onProcessExit can potentially be called.
         if let Some(timeout_val) = timeout {
@@ -1434,8 +1436,8 @@ fn spawn_maybe_sync(
     // the writer's start() throws below, on_process_exit drains started readers.
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
     for pipe in pipes.iter().flatten() {
-        pipe.start(!is_sync && lazy);
-        if !is_sync && !lazy {
+        pipe.start(flavor == Flavor::Async && lazy);
+        if flavor == Flavor::Async && !lazy {
             pipe.read_all();
         }
     }
@@ -1457,7 +1459,7 @@ fn spawn_maybe_sync(
     }
     if let Some(err) = &setup_err {
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
-        if !is_sync {
+        if flavor == Flavor::Async {
             // Not `kill_signal`, which the child may ignore: nobody is handed it to end it another way.
             let _ = subprocess.try_kill(SignalCode::SIGKILL);
             drop(report_exit);

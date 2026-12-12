@@ -58,7 +58,9 @@ use crate::bun_cpu_profiler::CPUProfilerConfig;
 use crate::bun_heap_profiler::HeapProfilerConfig;
 use crate::compiled_program::ReservedPages;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::{self, NodeWorkerTiming, VirtualMachine, WorkerLimits, runtime_hooks};
+use crate::virtual_machine::{
+    self, ErrorOrigin, NodeWorkerTiming, VirtualMachine, WorkerLimits, runtime_hooks,
+};
 use crate::webcore::{ErrorReport, GlobalScope, Mailbox, Worker};
 use crate::worker_room_timer::ArmedRoomTimer;
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
@@ -1078,7 +1080,7 @@ impl WebWorker {
             });
             if let Err(err) = loaded {
                 let exception = global.take_exception(err);
-                let _ = vm.uncaught_exception(global, exception, false);
+                let _ = vm.uncaught_exception(global, exception, ErrorOrigin::UncaughtException);
                 if !self.exit_called.load(Ordering::Relaxed) {
                     vm.exit_handler.exit_code.set(1);
                 }

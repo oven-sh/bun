@@ -122,7 +122,8 @@ pub(crate) mod standalone_accessor {
     use bun_glob::walk::{Accessor, AccessorDirEntry, AccessorDirIter};
     use bun_paths::Path;
     use bun_standalone_graph::Graph;
-    use bun_sys::{E, Error as SysError, FileKind, Result as Maybe, Stat, Tag};
+    use bun_standalone_graph::compiled_program::SourcePathKind;
+    use bun_sys::{E, Error as SysError, Result as Maybe, Stat, Tag};
 
     pub(crate) struct StandaloneAccessor;
 
@@ -156,7 +157,7 @@ pub(crate) mod standalone_accessor {
     }
 
     pub(crate) struct StandaloneDirIter {
-        entries: std::vec::IntoIter<(Box<[u8]>, bool)>,
+        entries: std::vec::IntoIter<(Box<[u8]>, SourcePathKind)>,
         name: Box<[u8]>,
     }
 
@@ -164,17 +165,13 @@ pub(crate) mod standalone_accessor {
         type Handle = StandaloneHandle;
 
         fn next(&mut self) -> Maybe<Option<AccessorDirEntry<'_>>> {
-            let Some((name, is_dir)) = self.entries.next() else {
+            let Some((name, kind)) = self.entries.next() else {
                 return Ok(None);
             };
             self.name = name;
             Ok(Some(AccessorDirEntry {
                 name: &self.name,
-                kind: if is_dir {
-                    FileKind::Directory
-                } else {
-                    FileKind::File
-                },
+                kind: kind.into(),
                 symlink_target: None,
             }))
         }

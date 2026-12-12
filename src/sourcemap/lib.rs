@@ -900,7 +900,7 @@ pub fn json_of_data_url_for_node<'a>(
     }
     // `Buffer.from(data, "base64")`, which skips what is not base64.
     let bytes = arena.alloc_slice_fill_default::<u8>(bun_base64::decode_lenient_len(data.len()));
-    let len = bun_base64::decode_lenient(bytes, data, false);
+    let len = bun_base64::decode_lenient(bytes, data, bun_base64::Alphabet::Standard);
     Ok(&bytes[..len])
 }
 

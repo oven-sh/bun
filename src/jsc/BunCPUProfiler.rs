@@ -111,26 +111,35 @@ pub(crate) fn stop_and_write_profile(
     );
     // Write JSON format if requested and not empty
     if config.json_format && !json_string.is_empty() {
-        write_profile_to_file(&json_string, config, false, thread_id)?;
+        write_profile_to_file(&json_string, config, ProfileFormat::Json, thread_id)?;
     }
 
     // Write text format if requested and not empty
     if config.md_format && !text_string.is_empty() {
-        write_profile_to_file(&text_string, config, true, thread_id)?;
+        write_profile_to_file(&text_string, config, ProfileFormat::Markdown, thread_id)?;
     }
 
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileFormat {
+    Json,
+    Markdown,
+}
+
 fn write_profile_to_file(
     profile_string: &BunString,
     config: &CPUProfilerConfig,
-    is_md_format: bool,
+    format: ProfileFormat,
     thread_id: u32,
 ) -> Result<(), ProfilerError> {
     let profile_slice = profile_string.to_utf8();
 
-    let extension = if is_md_format { ".md" } else { ".cpuprofile" };
+    let extension = match format {
+        ProfileFormat::Markdown => ".md",
+        ProfileFormat::Json => ".cpuprofile",
+    };
     let mut name = config.name.to_vec();
     // Both formats would get the same custom name, so add the extension.
     if !name.is_empty() && config.md_format && config.json_format {

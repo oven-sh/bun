@@ -16,6 +16,18 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-class-that-only-unseen-code-fills-borrows-no-slot-type-from-its-family.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-namespace-that-forwards-to-a-mock-is-listed.test.ts": {
+    "default": 1000,
+    "asan": 4000
+  },
+  "aot/perf/unusual-operands.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
     "default": 5000,
     "asan": 14000

@@ -9,6 +9,7 @@ const getter = `"resolve", () => () => "replaced"`;
 const programs: Record<string, string> = {
   "__defineGetter__()": `require.__defineGetter__(${getter});\nconsole.log(require.resolve("./main.cjs"));`,
   "__defineGetter__() of an alias": `const load = require;\nload.__defineGetter__(${getter});\nconsole.log(require.resolve("./main.cjs"));`,
+  "__defineGetter__() under a computed key": `const key = ["__define", "Getter__"].join("");\nrequire[key](${getter});\nconsole.log(require.resolve("./main.cjs"));`,
   "__defineSetter__()": `require.__defineSetter__("resolve", value => console.log("set", value));\nrequire.resolve = 1;\nconsole.log(typeof require.resolve);`,
   "Object.defineProperty()": `Object.defineProperty(require, "resolve", { get: () => () => "replaced" });\nconsole.log(require.resolve("./main.cjs"));`,
   "neither": `console.log(require.resolve("./main.cjs").endsWith("main.cjs"), require.hasOwnProperty("resolve"));`,

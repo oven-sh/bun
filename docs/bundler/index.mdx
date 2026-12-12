@@ -887,7 +887,7 @@ A list of import paths to consider external. Defaults to `[]`.
   </Tab>
 </Tabs>
 
-An external import is not included in the final bundle. Instead, the bundler leaves the import statement as-is, to be resolved at runtime.
+An external import is not included in the final bundle. Instead, the bundler leaves the import statement as-is, to be resolved at runtime. With `target: "browser"`, an external Node.js builtin gets no polyfill. List each spelling that your code uses, such as `"path"` and `"node:path"`.
 
 For instance, consider the following entrypoint file:
 

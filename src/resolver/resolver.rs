@@ -2052,7 +2052,11 @@ impl<'a> Resolver<'a> {
                 if browser_map_overrides_builtin {
                     // check_package_path re-runs this lookup; give it the bare name.
                     import_path = import_path_without_node_prefix;
-                } else {
+                } else if self.opts.external.package_of(import_path).is_none()
+                    || kind.is_entry_point()
+                    // The polyfills are written against each other.
+                    || source_dir.starts_with(NodeFallbackModules::IMPORT_PATH)
+                {
                     result.jsx = self.opts.jsx.clone();
 
                     if let Some(fallback_module) =

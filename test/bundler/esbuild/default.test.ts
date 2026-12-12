@@ -2280,11 +2280,22 @@ describe.concurrent("bundler", () => {
   });
   itBundled("default/ExternalBuiltinInBrowser", {
     files: {
-      "/entry.js": `import "fs"; import "fs/promises"; import "path"; import "node:os"; import "child_process"`,
+      "/entry.js": /* js */ `
+        import "fs"; import "fs/promises"; import "path"; import "node:os"; import "child_process"
+        import "os"; import "node:fs"
+      `,
     },
     external: ["fs", "path", "node:os", "child_process"],
     target: "browser",
-    onAfterBundle: api => expect(importsOf(api.readFile("/out.js"))).toEqual(["child_process"]),
+    onAfterBundle: api =>
+      expect(importsOf(api.readFile("/out.js"))).toEqual(["fs", "fs/promises", "path", "node:os", "child_process"]),
+  });
+  itBundled("default/ExternalBuiltinInsidePolyfill", {
+    files: { "/entry.js": `import { Readable } from "stream"; console.log(typeof new Readable().on)` },
+    external: ["events", "node:events", "buffer", "node:buffer"],
+    target: "browser",
+    run: { runtime: "node", stdout: "function" },
+    onAfterBundle: api => api.expectFile("/out.js").toContain("// node:events"),
   });
   itBundled("default/ExternalBuiltinInPageForNode", {
     files: {

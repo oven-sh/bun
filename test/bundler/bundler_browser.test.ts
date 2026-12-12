@@ -271,13 +271,12 @@ describe("bundler", () => {
     },
   });
   itBundled("browser/NodePolyfillExternal", {
-    todo: true,
     skipOnEsbuild: true,
     files: {
       "/entry.js": NodePolyfills.options.files["/entry.js"],
     },
     target: "browser",
-    external: Object.keys(nodePolyfillList),
+    external: Object.keys(nodePolyfillList).map(x => "node:" + x),
     onAfterBundle(api) {
       const file = api.readFile("/out.js");
       const imports = new Bun.Transpiler().scanImports(file);

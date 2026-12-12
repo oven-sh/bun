@@ -1,6 +1,6 @@
 //! What is known at one point of a body, on the paths that agree on it.
 
-use crate::states::domain::{FALSE, Set, TRUE};
+use crate::states::domain::{FALSE, Set, Slots, TRUE};
 use crate::states::paths::Path;
 use crate::states::record::Map;
 
@@ -21,7 +21,7 @@ pub enum Val {
 /// An object without an entry is in any state that its group can be seen in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Object {
-    Entry { arg: u32, stale: u64 },
+    Entry { arg: u32, stale: Slots },
     Built,
 }
 
@@ -53,6 +53,8 @@ pub struct State {
     /// The classes that a value can be in, where that is not all of them.
     pub guards: Sorted<Key, Set>,
     pub objects: Sorted<Path, Object>,
+    /// For each object with writes that are not shown yet, the slots read since.
+    pub peeked: Sorted<Path, Slots>,
 }
 
 impl State {
@@ -61,6 +63,7 @@ impl State {
             vals: Sorted(Vec::new()),
             guards: Sorted(Vec::new()),
             objects: Sorted(Vec::new()),
+            peeked: Sorted(Vec::new()),
         }
     }
 
@@ -101,7 +104,7 @@ impl State {
     pub fn covers(&self, other: &State, all: &impl Fn(Key) -> Set) -> bool {
         let covers_object = |&(path, ours): &(Path, Object)| match (ours, other.objects.get(path)) {
             (Object::Entry { stale, .. }, Some(Object::Entry { stale: theirs, .. })) => {
-                theirs & !stale == 0
+                stale.has_all(theirs)
             }
             (ours, theirs) => Some(ours) == theirs,
         };

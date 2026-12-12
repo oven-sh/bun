@@ -1,7 +1,7 @@
 //! What a body does to the groups of values, in terms of what it found in them.
 
 use crate::ir::{Def, Span};
-use crate::states::domain::{FALSE, Node, Set, TRUE};
+use crate::states::domain::{FALSE, Node, Set, Slots, TRUE};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Map {
@@ -45,12 +45,12 @@ pub enum Source {
     /// Any state that the group can be seen in.
     Node(Node),
     /// The object behind a parameter, as a caller hands it over. What the callers know no
-    /// longer holds for the fields in `stale`, which has a bit for each index modulo 64.
+    /// longer holds for the fields in `stale`.
     Entry {
         node: Node,
         func: Def,
         arg: u32,
-        stale: u64,
+        stale: Slots,
     },
     /// One value, in slot 0, about which only the guard is known.
     Free,
@@ -73,10 +73,12 @@ pub enum Expr {
 pub enum Effect {
     /// The group can be seen in this state.
     Shows,
+    /// The same, for these slots alone.
+    ShowsPart(Slots),
     /// A call hands the object to a parameter.
     Enters(Def, u32),
-    /// With a bit for each slot, modulo 64, that the body branches on.
-    Reads(u32, u64),
+    /// With the slots that the body branches on.
+    Reads(u32, Slots),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -386,7 +386,7 @@ fn last_line(c: &Cursor) -> u32 {
 }
 
 // Fine: `..h` hands `raw` on from a `Subproc` handle to a `Cmd` one, a real
-// value beside another tag.
+// value beside another tag. `node` is flagged.
 struct Handle {
     node: u32,
     tag: Tag,

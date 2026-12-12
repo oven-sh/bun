@@ -272,7 +272,7 @@ impl Solver {
                 let table = &self.tables[&node];
                 if let Entry::Within(sets, _) = self.entries.get(&(func, arg))? {
                     let is_news = |&(slot, &set): &(u32, &Set)| {
-                        stale >> (slot % 64) & 1 == 0 && table.seen[slot as usize] & !set != 0
+                        !stale.has(slot) && table.seen[slot as usize] & !set != 0
                     };
                     guards.extend((0..).zip(sets).filter(is_news).map(|it| (it.0, *it.1)));
                 }
@@ -315,9 +315,12 @@ impl Solver {
         let sets = || values.iter().map(|it| it.2);
         match record.effect {
             Effect::Reads(slot, tested) => {
-                let (own, of_callers) = views[0].guards.split_at(record.found[0].guards.len());
-                let own = own.iter().filter(|it| tested >> (it.0 % 64) & 1 == 1);
-                let tests: Vec<(u32, Set)> = own.chain(of_callers).copied().collect();
+                let mut tests: Vec<(u32, Set)> = Vec::new();
+                if record.base == Base::Changed {
+                    let (own, of_callers) = views[0].guards.split_at(record.found[0].guards.len());
+                    let own = own.iter().filter(|it| tested.has(it.0));
+                    tests.extend(own.chain(of_callers));
+                }
                 let sets: Vec<Set> = sets().collect();
                 if let Some(table) = self.tables.get_mut(&record.node) {
                     let row = (slot * len) as usize;
@@ -344,12 +347,16 @@ impl Solver {
                     self.clock += 1;
                 }
             }
-            Effect::Shows => {
+            Effect::Shows | Effect::ShowsPart(_) => {
+                let is_shown = |slot: u32| match record.effect {
+                    Effect::ShowsPart(part) => part.has(slot),
+                    _ => true,
+                };
                 let mut news = Vec::new();
                 let is_changed =
                     |slot| record.base == Base::Built || record.exprs.iter().any(|it| it.0 == slot);
-                for a in (0..len).filter(|&it| is_changed(it)) {
-                    for b in (0..len).filter(|&b| b != a && table.is_paired(a, b)) {
+                for a in (0..len).filter(|&it| is_changed(it) && is_shown(it)) {
+                    for b in (0..len).filter(|&b| b != a && is_shown(b) && table.is_paired(a, b)) {
                         let mut add = |of_a: Set, of_b: Set| {
                             let is_news = |x, class, y, set: Set| {
                                 set & !table.pairs[table.at(x, class, y)] != 0
@@ -402,7 +409,8 @@ impl Solver {
                         }
                     }
                 }
-                let sets: Vec<Set> = sets().collect();
+                let shown = |(slot, set)| if is_shown(slot) { set } else { 0 };
+                let sets: Vec<Set> = (0..).zip(sets()).map(shown).collect();
                 if let Some(table) = self.tables.get_mut(&record.node)
                     && (!news.is_empty() || table.seen.iter().zip(&sets).any(|(a, b)| b & !a != 0))
                 {

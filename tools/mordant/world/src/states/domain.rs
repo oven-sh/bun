@@ -12,6 +12,35 @@ pub const BLANK: Set = 1;
 pub const FILLED: Set = 2;
 
 const MAX_VARIANTS: usize = 40;
+const MAX_SLOTS: usize = 256;
+
+/// A set of the slots of one group.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct Slots([u64; MAX_SLOTS / 64]);
+
+impl Slots {
+    pub const ALL: Slots = Slots([u64::MAX; MAX_SLOTS / 64]);
+
+    pub fn add(&mut self, slot: u32) {
+        self.0[slot as usize / 64] |= 1 << (slot % 64);
+    }
+
+    pub fn add_all(&mut self, other: Slots) {
+        self.0.iter_mut().zip(other.0).for_each(|(a, b)| *a |= b);
+    }
+
+    pub fn has(self, slot: u32) -> bool {
+        self.0[slot as usize / 64] >> (slot % 64) & 1 == 1
+    }
+
+    pub fn has_all(self, other: Slots) -> bool {
+        self.0.iter().zip(other.0).all(|(a, b)| b & !a == 0)
+    }
+
+    pub fn len(self) -> u32 {
+        self.0.iter().map(|it| it.count_ones()).sum()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Domain {
@@ -93,7 +122,8 @@ impl<'a> Shapes<'a> {
         let (mut nodes, mut returned) = (FastMap::default(), FastMap::default());
         let mut add = |node, tys: &mut dyn Iterator<Item = Ty>| {
             let group: Box<[Slot]> = tys.map(|it| slots[it.0 as usize]).collect();
-            if group.len() > 1 && group.iter().any(|it| it.domain.is_flag()) {
+            if (2..=MAX_SLOTS).contains(&group.len()) && group.iter().any(|it| it.domain.is_flag())
+            {
                 nodes.insert(node, group);
             }
         };

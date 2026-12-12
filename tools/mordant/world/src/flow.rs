@@ -141,13 +141,9 @@ impl<'a> Origins<'a> {
                 _,
                 Rvalue::Ref(Mutability::Mut, place) | Rvalue::RawPtr(Mutability::Mut, place),
             ) = &stmt.kind
-                && let Some(local) = place.as_local()
-                && matches!(
-                    world.ty(body.locals[local as usize].ty),
-                    TyKind::Ref(..) | TyKind::Ptr(..)
-                )
+                && !place.is_indirect()
             {
-                of[local as usize] = Some(Origin::Many);
+                of[place.local as usize] = Some(Origin::Many);
             }
         }
         let of = of.into_iter().map(|it| it.unwrap_or(Origin::Many));
@@ -171,9 +167,9 @@ impl<'a> Origins<'a> {
         }
     }
 
-    /// Whether the local is what a call returns, and [`Origins::resolve`] sees through the call.
-    pub fn is_passed_through(&self, local: Local) -> bool {
-        matches!(self.of(local), Origin::Call(..)) && self.target(local).local != local
+    /// Whether [`Origins::resolve`] has another name for `*local`.
+    pub fn sees_through(&self, local: Local) -> bool {
+        self.target(local).local != local
     }
 
     /// The place that a pointer operand points to.
@@ -193,7 +189,12 @@ impl<'a> Origins<'a> {
                 _ => place,
             }
         };
-        let stable = |operand: &'a Operand| operand.place().filter(|it| self.is_stable(it));
+        // A variable can outlast the value of the field that it is a copy of.
+        let is_brief = self.body.locals[local as usize].name.is_none();
+        let stable = |operand: &'a Operand| {
+            let place = operand.place();
+            place.filter(|it| self.is_stable(it) && (is_brief || it.proj.is_empty()))
+        };
         let found = match self.of(local) {
             Origin::Value(_, Rvalue::Ref(_, place) | Rvalue::RawPtr(_, place)) => {
                 self.is_stable(place).then(|| self.resolve(place))
@@ -206,7 +207,9 @@ impl<'a> Origins<'a> {
                 let the_box = it.prefix(it.proj.len().saturating_sub(1));
                 self.copied_from(&the_box).project(&[Proj::Deref])
             }),
-            Origin::Call(_, Callee::Fn { def, .. }, [first, ..]) => {
+            Origin::Call(_, Callee::Fn { def, resolved, .. }, [first, ..])
+                if resolved.is_some_and(|it| !self.world.is_member(it)) =>
+            {
                 let through = passes_through(self.world.path(*def)).zip(stable(first));
                 through.map(|(how, from)| match how {
                     Through::Same => self.resolve(&from.project(&[Proj::Deref])),
@@ -226,7 +229,10 @@ impl<'a> Origins<'a> {
     pub fn copied_from(&self, place: &Place) -> Place {
         match self.of(place.local) {
             Origin::Value(_, Rvalue::Use(Operand::Copy(from) | Operand::Move(from)))
-                if !place.is_indirect() && self.is_stable(from) =>
+                if !place.is_indirect()
+                    && self.is_stable(from)
+                    && (from.proj.is_empty()
+                        || self.body.locals[place.local as usize].name.is_none()) =>
             {
                 self.copied_from(from).project(&place.proj)
             }

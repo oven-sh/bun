@@ -138,3 +138,11 @@ pub fn raws(bytes: [u8; 2]) -> [Raw; 3] {
         unsafe { std::mem::transmute::<[u8; 2], Raw>(bytes) },
     ]
 }
+
+// Fine: the constructor is called through a pointer.
+pub struct Both(bool, bool);
+
+pub fn boths(on: bool) -> [Both; 3] {
+    let build: fn(bool, bool) -> Both = Both;
+    [Both(true, false), Both(false, true), build(on, on)]
+}

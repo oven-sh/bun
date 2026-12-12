@@ -44,6 +44,8 @@ pub enum Op {
     },
     /// Code out of sight gets a pointer to the path.
     Escape(Path, Mutability),
+    /// The field can change at any time from here on.
+    Loosen(Path),
     /// Code out of sight runs, and can get at cells.
     Reenter,
     Read(Path),
@@ -84,6 +86,8 @@ pub struct Lowering<'a, 'b> {
     pub paths: &'b mut Paths<'a>,
     pub ops: Vec<(Op, Span)>,
     pub span: Span,
+    /// Its operands are not on record.
+    pub has_assembly: bool,
 }
 
 const NONE: Set = 1;
@@ -131,15 +135,7 @@ impl Lowering<'_, '_> {
                 let ty = self.world().place_ty(self.body, place);
                 let path = self.paths.of(place);
                 self.push(Op::Escape(path, Mutability::Mut));
-                if self
-                    .world()
-                    .calls()
-                    .drops(ty)
-                    .iter()
-                    .any(|&it| (self.reentrant)(it))
-                {
-                    self.push(Op::Reenter);
-                }
+                self.dropped(ty);
                 Exit::Goto(vec![*to])
             }
             Term::Call {
@@ -217,6 +213,11 @@ impl Lowering<'_, '_> {
     }
 
     fn write(&mut self, to: Path, src: Src) {
+        let info = &self.paths[to];
+        // The pointer can lead to any flag that is not borrowed.
+        if info.in_cell && info.domain.is_flag() && self.paths.is_deref(to) {
+            self.push(Op::Reenter);
+        }
         self.push(Op::Write(to, src));
         self.touch_around(to);
     }
@@ -289,13 +290,18 @@ impl Lowering<'_, '_> {
 
     fn is_resolved(&self, place: &Place) -> bool {
         place.proj.is_empty()
-            && !matches!(self.paths.origins.of(place.local), Origin::Many)
             && place.local != RETURN
+            && !self.has_assembly
+            && self.paths.origins.sees_through(place.local)
     }
 
     fn assign(&mut self, to: &Place, value: &Rvalue) {
         let dest = self.paths.of(to);
         let domain = self.paths[dest].domain;
+        self.tamper(to, to.proj.len());
+        if let Rvalue::Cast(Cast::PtrToPtr | Cast::Transmute, operand, ty) = value {
+            self.reinterpret(self.world().operand_ty(self.body, operand), *ty);
+        }
         match value {
             Rvalue::Use(operand) => {
                 self.forward(operand);
@@ -306,6 +312,9 @@ impl Lowering<'_, '_> {
             }
             Rvalue::Ref(m, place) | Rvalue::RawPtr(m, place) => {
                 let target = self.paths.of(place);
+                if *m == Mutability::Mut {
+                    self.tamper(place, place.proj.len() + 1);
+                }
                 if !self.is_resolved(to) {
                     self.note_read(target);
                     self.escape(target, *m);
@@ -318,8 +327,8 @@ impl Lowering<'_, '_> {
                     None => self.write_any(dest),
                 }
             }
-            Rvalue::Cast(Cast::Unsize | Cast::PtrToPtr | Cast::IntToInt, operand, _)
-                if domain == Domain::Data =>
+            Rvalue::Cast(Cast::Unsize | Cast::PtrToPtr | Cast::IntToInt, operand, ty)
+                if domain == Domain::Data && !self.narrows(operand, *ty) =>
             {
                 if !self.is_resolved(to) {
                     self.lend(operand);
@@ -349,13 +358,39 @@ impl Lowering<'_, '_> {
             }
             Rvalue::Aggregate(kind, items) => self.aggregate(dest, *kind, items),
             Rvalue::Discriminant(place) => _ = self.read(place),
+            Rvalue::Repeat(item) => {
+                self.hand_over(item);
+                self.write_any(dest);
+            }
             value => {
                 for operand in value.operands() {
+                    self.lend(operand);
                     self.src(operand, Domain::Data);
                 }
                 self.write_any(dest);
             }
         }
+    }
+
+    fn narrows(&self, operand: &Operand, to: Ty) -> bool {
+        let bits = |ty| match *self.world().ty(ty) {
+            TyKind::Int(_, 0) => 64,
+            TyKind::Int(_, bits) => bits,
+            TyKind::Char => 32,
+            _ => 0,
+        };
+        bits(to) < bits(self.world().operand_ty(self.body, operand))
+    }
+
+    /// Zero, null and empty are placeholders, but not the only ones.
+    fn test_blank(&mut self, dest: Path, when: Set, other: Path) {
+        self.write_any(dest);
+        self.push(Op::Implies {
+            of: dest,
+            when,
+            other,
+            then: BLANK,
+        });
     }
 
     fn binary(&mut self, dest: Path, op: BinOp, left: &Operand, right: &Operand) {
@@ -386,17 +421,21 @@ impl Lowering<'_, '_> {
         match (op, a, b) {
             (BinOp::BitAnd, ..) if of == Domain::Bool => implies(self, TRUE, [a, b]),
             (BinOp::BitOr, ..) if of == Domain::Bool => implies(self, FALSE, [a, b]),
-            (BinOp::Eq | BinOp::Ne | BinOp::Gt, Src::Path(path, _), Src::Set(set))
-                if set.count_ones() == 1 && (of == Domain::Bool || right.bits() == Some(0)) =>
+            (BinOp::Eq | BinOp::Ne, Src::Path(path, _), Src::Set(set))
+                if set.count_ones() == 1 && of == Domain::Bool =>
             {
-                let is_signed = matches!(
-                    self.world().ty(self.paths[path].ty),
-                    TyKind::Int(Sign::Signed, _) | TyKind::Float(_)
-                );
-                match op {
-                    BinOp::Gt if is_signed => self.write_any(dest),
-                    BinOp::Eq => self.write(dest, Src::Path(path, Map::In(set))),
-                    _ => self.write(dest, Src::Path(path, Map::In(!set))),
+                let set = if op == BinOp::Eq { set } else { !set };
+                self.write(dest, Src::Path(path, Map::In(set)));
+            }
+            (BinOp::Eq | BinOp::Ne | BinOp::Gt, Src::Path(path, _), _)
+                if of == Domain::Data && right.bits() == Some(0) =>
+            {
+                match (op, self.world().ty(self.paths[path].ty)) {
+                    (_, TyKind::Float(_)) | (BinOp::Gt, TyKind::Int(Sign::Signed, _)) => {
+                        self.write_any(dest)
+                    }
+                    (BinOp::Eq, _) => self.test_blank(dest, TRUE, path),
+                    _ => self.test_blank(dest, FALSE, path),
                 }
             }
             _ => self.write_any(dest),
@@ -460,7 +499,15 @@ impl Lowering<'_, '_> {
             let field =
                 self.paths
                     .field(object, index, self.shapes.world.operand_ty(self.body, item));
+            let reads = self.ops.len();
             let src = self.src(item, self.paths[field].domain);
+            // `..base` takes a field along without looking at it.
+            if let Src::Path(from, _) = src
+                && let Some((base, slot)) = self.paths[from].slot
+                && (self.paths[base].node, slot) == (self.paths[object].node, index)
+            {
+                self.ops.truncate(reads);
+            }
             self.push(Op::Write(field, src));
             if let Some(place) = item.place() {
                 let from = self.paths.of(place);
@@ -497,7 +544,7 @@ impl Lowering<'_, '_> {
                 TyKind::Array(item, _) | TyKind::Slice(item) => queue.push(*item),
                 TyKind::Tuple(items) => queue.extend(items),
                 TyKind::Adt(def, args) if self.shapes.carries(ty) && seen.insert(ty) => {
-                    queue.extend(crate::first_ty(args).filter(|_| !world.is_member(*def)));
+                    queue.extend(crate::first_ty(args).filter(|_| world.holds_argument(*def)));
                     for (n, variant) in
                         (0..).zip(world.adt(*def).iter().flat_map(|it| &it.variants))
                     {
@@ -513,15 +560,50 @@ impl Lowering<'_, '_> {
         }
     }
 
+    /// Code that has the bytes of a value can put anything there.
+    fn reinterpret(&mut self, from: Ty, to: Ty) {
+        let world = self.shapes.world;
+        let pointee = |ty| match world.ty(ty) {
+            TyKind::Ref(_, to) | TyKind::Ptr(_, to) => Some(*to),
+            _ if world.adt_path(ty) == "core::ptr::non_null::NonNull" => world.first_arg(ty),
+            _ => None,
+        };
+        if let (Some(from), Some(to)) = (pointee(from), pointee(to)) {
+            for (ty, other) in [(from, to), (to, from)] {
+                if world.is_bytes(other) {
+                    self.show_anything(ty, Set::MAX);
+                }
+            }
+        }
+    }
+
     /// A tuple that the function returns without having built it.
     fn forward(&mut self, operand: &Operand) {
         let Some(tuple) = self.shapes.returned(self.func.def) else {
             return;
         };
-        let is_from_outside = |it: &Place| it.is_indirect() || self.body.is_arg(it.local);
-        let ty = self.world().operand_ty(self.body, operand);
+        let mentions = |ty| self.world().mentions(ty, &|it| it == tuple);
+        let is_from_outside = |it: &Place| {
+            it.is_indirect()
+                || self.body.is_arg(it.local)
+                || !mentions(self.body.locals[it.local as usize].ty)
+        };
         if operand.place().is_none_or(is_from_outside)
-            && self.world().mentions(ty, &|it| it == tuple)
+            && mentions(self.world().operand_ty(self.body, operand))
+        {
+            self.show_unknown(Node::Returns(self.func.def));
+        }
+    }
+
+    /// The first `len` projections of the place lead to something that can change in part.
+    fn tamper(&mut self, place: &Place, len: usize) {
+        let Some(tuple) = self.shapes.returned(self.func.def) else {
+            return;
+        };
+        let world = self.shapes.world;
+        let ty = |len| world.place_ty(self.body, &place.prefix(len));
+        if (0..len).any(|it| ty(it) == tuple)
+            || len > place.proj.len() && world.mentions(ty(len - 1), &|it| it == tuple)
         {
             self.show_unknown(Node::Returns(self.func.def));
         }
@@ -541,6 +623,9 @@ impl Lowering<'_, '_> {
             m == Mutability::Mut || info.in_cell || (!is_frozen && !info.domain.is_flag());
         self.push(Op::Escape(path, m));
         if changes {
+            if self.paths[path].in_cell && self.paths[path].slot.is_some() {
+                self.push(Op::Loosen(path));
+            }
             self.push(Op::Blur(path));
             self.touch_around(path);
         }
@@ -615,16 +700,38 @@ impl Lowering<'_, '_> {
         {
             place = self.paths.origins.resolve(&place.project(&[Proj::Deref]));
         }
-        Some(self.paths.origins.copied_from(&place))
+        Some(place)
     }
 
     fn call(&mut self, callee: &Callee, args: &[Operand], dest: &Place) {
         let to = self.paths.of(dest);
+        self.tamper(dest, dest.proj.len());
         let named = callee.named();
-        if named.is_some_and(|def| self.model(def, args, to, dest).is_some()) {
+        let (world, target) = (self.shapes.world, callee.resolved());
+        if let Some(tuple) = self.shapes.returned(self.func.def)
+            && world.mentions(self.paths[to].ty, &|it| it == tuple)
+        {
+            let unwraps = |it: Def| {
+                !world.is_member(it)
+                    && matches!(
+                        world.name(it),
+                        "branch" | "unwrap" | "expect" | "ok" | "ok_or" | "ok_or_else" | "map_err"
+                    )
+            };
+            let has_body = |it: Def| world.func(it).is_some_and(|it| it.body.is_some());
+            match target {
+                Some(from) if self.shapes.returned(from) == Some(tuple) && has_body(from) => self
+                    .push(Op::Forward {
+                        to: Node::Returns(self.func.def),
+                        from: Node::Returns(from),
+                    }),
+                Some(it) if unwraps(it) => args.iter().for_each(|it| self.forward(it)),
+                _ => self.show_unknown(Node::Returns(self.func.def)),
+            }
+        }
+        if self.model(callee, args, to, dest).is_some() {
             return;
         }
-        let (world, target) = (self.shapes.world, callee.resolved());
         if let Some(func) = named {
             self.show(Node::Params(func), args);
         }
@@ -640,42 +747,20 @@ impl Lowering<'_, '_> {
             }
         }
         args.iter().for_each(|it| self.hand_over(it));
-        let is_callback = |it: &Operand| {
-            let runs = |ty| {
-                matches!(
-                    world.ty(ty),
-                    TyKind::Closure(..)
-                        | TyKind::FnDef(..)
-                        | TyKind::FnPtr(..)
-                        | TyKind::Dyn(_)
-                        | TyKind::Param(_)
-                )
-            };
-            world.mentions(world.operand_ty(self.body, it), &runs)
-        };
-        let reenters = match target {
-            Some(func) if world.is_member(func) => (self.reentrant)(func),
-            Some(_) => args.iter().any(is_callback),
-            None => true,
-        };
-        if reenters {
+        if self.reenters(callee, args) {
             self.push(Op::Reenter);
         }
-        if let Callee::Fn { def, args, .. } = callee
-            && world.name(*def).contains("zeroed")
-        {
-            let made = crate::first_ty(args).unwrap_or(self.paths[to].ty);
-            self.show_anything(made, 1);
-        }
-        if let Some(tuple) = self.shapes.returned(self.func.def)
-            && world.mentions(self.paths[to].ty, &|it| it == tuple)
-        {
-            match target.filter(|&it| self.shapes.returned(it) == Some(tuple)) {
-                Some(from) => self.push(Op::Forward {
-                    to: Node::Returns(self.func.def),
-                    from: Node::Returns(from),
-                }),
-                None => self.show_unknown(Node::Returns(self.func.def)),
+        if let Callee::Fn { def, args: tys, .. } = callee {
+            let made = crate::first_ty(tys).unwrap_or(self.paths[to].ty);
+            match world.name(*def) {
+                name if name.contains("zeroed") => self.show_anything(made, 1),
+                "write_bytes" => self.show_anything(made, Set::MAX),
+                "transmute_copy" => self.show_anything(self.paths[to].ty, Set::MAX),
+                "cast" if !world.is_member(*def) => self.reinterpret(
+                    world.operand_ty(self.body, &args[0]),
+                    world.place_ty(self.body, dest),
+                ),
+                _ => {}
             }
         }
         let is_blank = args.is_empty()
@@ -685,6 +770,29 @@ impl Lowering<'_, '_> {
         match self.paths[to].domain {
             Domain::Data if is_blank => self.write_set(to, BLANK),
             _ => self.write_any(to),
+        }
+    }
+
+    fn dropped(&mut self, ty: Ty) {
+        let drops = self.world().calls().drops(ty);
+        if self.world().hides_code(ty) || drops.iter().any(|&it| (self.reentrant)(it)) {
+            self.push(Op::Reenter);
+        }
+    }
+
+    fn reenters(&self, callee: &Callee, args: &[Operand]) -> bool {
+        let world = self.world();
+        let is_callback = |it: &Operand| {
+            let ty = world.operand_ty(self.body, it);
+            let runs = |ty| matches!(world.ty(ty), TyKind::Closure(..) | TyKind::FnDef(..));
+            world.hides_code(ty)
+                || world.mentions(ty, &runs)
+                || (world.calls().hooks(ty).iter()).any(|&it| (self.reentrant)(it))
+        };
+        match callee.resolved() {
+            Some(func) if world.is_member(func) => (self.reentrant)(func),
+            Some(_) => args.iter().any(is_callback),
+            None => true,
         }
     }
 
@@ -719,8 +827,8 @@ impl Lowering<'_, '_> {
     }
 
     /// The functions of the standard library whose effect on a class is known.
-    fn model(&mut self, def: Def, args: &[Operand], to: Path, dest: &Place) -> Option<()> {
-        let world = self.shapes.world;
+    fn model(&mut self, callee: &Callee, args: &[Operand], to: Path, dest: &Place) -> Option<()> {
+        let (world, def) = (self.shapes.world, callee.named()?);
         let (owner, name) = world.path(def).rsplit_once("::")?;
         let domain = self.paths[to].domain;
         if (owner, name) == ("core::default::Default", "default") && domain.is_flag() {
@@ -737,7 +845,7 @@ impl Lowering<'_, '_> {
         if world.is_member(def) && !matches!(name, "is_empty" | "is_null") {
             return None;
         }
-        if self.is_resolved(dest) && self.paths.origins.is_passed_through(dest.local) {
+        if self.is_resolved(dest) {
             self.write_any(to);
             return Some(());
         }
@@ -746,7 +854,10 @@ impl Lowering<'_, '_> {
             self.set(to, first);
             return Some(());
         }
-        let place = self.behind(first)?;
+        let place = match (owner, name) {
+            ("ptr", "is_null") => first.place()?.clone(),
+            _ => self.behind(first)?,
+        };
         let of = self.paths.of(&place);
         let from = self.paths[of].domain;
         let is_option = owner == "core::option::Option";
@@ -785,7 +896,8 @@ impl Lowering<'_, '_> {
             "is_some" | "is_err" if is_option || is_result => derive(self, Map::In(SOME)),
             "is_none" | "is_ok" if is_option || is_result => derive(self, Map::In(NONE)),
             "is_empty" | "is_null" if from == Domain::Data && domain == Domain::Bool => {
-                derive(self, Map::In(BLANK))
+                self.note_read(of);
+                self.test_blank(to, TRUE, of);
             }
             "as_ref" | "as_deref" | "copied" | "cloned" if is_option || is_result => {
                 derive(self, Map::Same)
@@ -804,7 +916,11 @@ impl Lowering<'_, '_> {
             }
             "ok" if is_result => derive(self, Map::In(OK)),
             "err" if is_result => derive(self, Map::In(ERR)),
-            "ok_or" | "ok_or_else" if is_option => derive(self, Map::In(NONE)),
+            "ok_or" if is_option => derive(self, Map::In(NONE)),
+            "ok_or_else" if is_option => {
+                self.push(Op::Reenter);
+                derive(self, Map::In(NONE));
+            }
             "then" | "then_some" if owner == "bool" => {
                 self.push(Op::Reenter);
                 derive(self, Map::Same);
@@ -826,9 +942,11 @@ impl Lowering<'_, '_> {
                 self.unwrap(of, variant, to);
             }
             "branch" if owner == "core::ops::try_trait::Try" => {
-                let variant =
-                    u32::from(world.adt_path(self.paths[of].ty) == "core::option::Option");
-                from.is_flag().then_some(())?;
+                let variant = match world.adt_path(self.paths[of].ty) {
+                    "core::result::Result" => 0,
+                    "core::option::Option" => 1,
+                    _ => return None,
+                };
                 derive(
                     self,
                     if variant == 1 {
@@ -860,6 +978,7 @@ impl Lowering<'_, '_> {
                 }
                 args[1..].iter().for_each(|it| self.hand_over(it));
                 self.push(Op::Escape(of, Mutability::Mut));
+                self.push(Op::Reenter);
                 self.write_set(of, SOME);
             }
             "replace"
@@ -887,14 +1006,20 @@ impl Lowering<'_, '_> {
                 self.lend(&args[1]);
                 self.set(of, &args[1]);
                 self.write_any(to);
+                if name == "set" {
+                    self.dropped(self.paths[of].ty);
+                }
             }
             "get" | "into_inner" if owner == "core::cell::Cell" => exchange(self),
-            "clone"
-                if owner == "core::clone::Clone"
-                    && (from.is_flag()
-                        || !world.as_adt(raw).is_some_and(|it| world.is_member(it.0))) =>
-            {
-                exchange(self)
+            "clone" if owner == "core::clone::Clone" && from == domain => {
+                let runs = callee.resolved()?;
+                (!world.is_member(runs) || world.def(runs).flags.has(DefFlags::DERIVED))
+                    .then_some(())?;
+                self.push(Op::Escape(of, Mutability::Not));
+                derive(self, Map::Same);
+                if self.reenters(callee, args) {
+                    self.push(Op::Reenter);
+                }
             }
             "eq" | "ne" if owner == "core::cmp::PartialEq" => {
                 let other = self.behind(&args[1]);

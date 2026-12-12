@@ -48,8 +48,10 @@ struct Run<'a> {
     paths: Paths<'a>,
     params: Option<Node>,
     counts_reads: bool,
-    /// For each object, a bit for each slot, modulo 64, that the body has branched on.
-    tested: FastMap<Path, u64>,
+    /// The locals of inlined functions come after these.
+    own_locals: usize,
+    /// For each object, the slots that the body has branched on.
+    tested: FastMap<Path, Slots>,
     out: Outcome,
     span: Span,
 }
@@ -59,6 +61,7 @@ pub fn run(
     reentrant: &dyn Fn(Def) -> bool,
     func: &Func,
     body: &Body,
+    own_locals: usize,
 ) -> Outcome {
     let world = shapes.world;
     let mut paths = Paths::new(shapes, body);
@@ -70,6 +73,7 @@ pub fn run(
         paths: &mut paths,
         ops: Vec::new(),
         span: func.span,
+        has_assembly: (body.blocks.iter()).any(|it| matches!(it.term, Term::Opaque(_))),
     };
     let mut blocks: Vec<Lowered> = body.blocks.iter().map(|it| lowering.block(it)).collect();
     let params = Some(Node::Params(func.implements.unwrap_or(func.def))).filter(|&it| {
@@ -94,12 +98,12 @@ pub fn run(
                 object,
                 Object::Entry {
                     arg: local,
-                    stale: 0,
+                    stale: Slots::default(),
                 },
             );
         }
     }
-    let relevant = prune(&mut blocks, &paths);
+    let relevant = prune(shapes, &mut blocks, &paths);
     start.vals.0.retain(|it| relevant[it.0 as usize]);
     let is_debug = func
         .implements
@@ -111,6 +115,7 @@ pub fn run(
         paths,
         params,
         counts_reads: !is_debug && !world.def(func.def).flags.has(DefFlags::DERIVED),
+        own_locals,
         tested: FastMap::default(),
         out: Outcome::default(),
         span: func.span,
@@ -124,7 +129,7 @@ pub fn run(
 }
 
 /// Drops the operations on values that no group depends on.
-fn prune(blocks: &mut [Lowered], paths: &Paths<'_>) -> Vec<bool> {
+fn prune(shapes: &Shapes<'_>, blocks: &mut [Lowered], paths: &Paths<'_>) -> Vec<bool> {
     let mut leader: Vec<Path> = (0..paths.len() as Path).collect();
     fn find(leader: &mut [Path], mut path: Path) -> Path {
         while leader[path as usize] != path {
@@ -187,7 +192,7 @@ fn prune(blocks: &mut [Lowered], paths: &Paths<'_>) -> Vec<bool> {
                 }
                 holds[*to as usize]
             }
-            Op::Escape(path, _) => holds[*path as usize],
+            Op::Escape(path, _) => holds[*path as usize] || shapes.carries(paths[*path].ty),
             Op::Blur(path) | Op::Maybe(path, _) | Op::Implies { of: path, .. } => {
                 relevant[*path as usize]
             }
@@ -241,7 +246,7 @@ fn live_locals(
                     } => {
                         effects.push((paths[*it].root, true));
                     }
-                    Op::Reenter | Op::Forward { .. } | Op::Enter { .. } => {}
+                    Op::Reenter | Op::Loosen(_) | Op::Forward { .. } | Op::Enter { .. } => {}
                 }
             }
             match block.exit {
@@ -341,8 +346,9 @@ impl Run<'_> {
                     let mut state = state.clone();
                     if let Some((on, _)) = test {
                         let ((object, slot), _) = self.read(&state, on);
-                        *self.tested.entry(object).or_default() |=
-                            u64::from(slot != OWN) << (slot % 64);
+                        if slot != OWN {
+                            self.tested.entry(object).or_default().add(slot);
+                        }
                     }
                     if test.is_some_and(|(on, set)| !self.narrow(&mut state, on, set)) {
                         continue;
@@ -383,11 +389,16 @@ impl Run<'_> {
             let pairs = || (0..states.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
             let exact = pairs().find_map(|(a, b)| {
                 let (x, y) = (&states[a], &states[b]);
-                let one = match (x.covers(y, &all), y.covers(x, &all)) {
+                let mut one = match (x.covers(y, &all), y.covers(x, &all)) {
                     (true, _) => x.clone(),
                     (_, true) => y.clone(),
                     _ => x.merged(y, &all, &is_bool)?,
                 };
+                for &(object, slots) in x.peeked.0.iter().chain(&y.peeked.0) {
+                    let mut known = one.peeked.get(object).unwrap_or_default();
+                    known.add_all(slots);
+                    one.peeked.insert(object, known);
+                }
                 Some((a, b, one))
             });
             let (a, b, one) = match exact {
@@ -429,7 +440,7 @@ impl Run<'_> {
             .0
             .retain_mut(|(path, ours)| match (ours, b.objects.get(*path)) {
                 (Object::Entry { stale, .. }, Some(Object::Entry { stale: theirs, .. })) => {
-                    *stale |= theirs;
+                    stale.add_all(theirs);
                     true
                 }
                 _ => false,
@@ -500,6 +511,7 @@ impl Run<'_> {
     }
 
     fn write(&mut self, state: &mut State, path: Path, src: Src) {
+        self.disturb(state, path);
         let own = (path, OWN);
         let value = match src {
             Src::Set(set) => Err(set),
@@ -513,22 +525,41 @@ impl Run<'_> {
             Ok((key, map)) => state.vals.insert(path, Val::Alias(key, map)),
             Err(set) => self.make_own(state, path, set),
         }
-        // Another pointer may lead to the same object.
-        if let Some((object, slot)) = self.paths[path].slot.filter(|_| self.paths[path].in_cell) {
-            let is_twin = |key: &Key| {
-                key.1 == slot
-                    && key.0 != object
-                    && key.0 != PARAMS
-                    && self.paths[key.0].node == self.paths[object].node
-            };
-            let twins: Vec<Key> = state
-                .guards
-                .0
-                .iter()
-                .map(|it| it.0)
-                .filter(is_twin)
-                .collect();
-            twins.into_iter().for_each(|it| self.release(state, it));
+    }
+
+    /// The path changes, and another name may stand for the same memory.
+    fn disturb(&mut self, state: &mut State, path: Path) {
+        let info = &self.paths[path];
+        let (root, in_cell, is_item) = (info.root, info.in_cell, info.is_item);
+        let object = info.slot.map_or(path, |it| it.0);
+        if !(in_cell || is_item) || state.objects.get(object) == Some(Object::Built) {
+            return;
+        }
+        let (node, slot) = (self.paths[object].node, info.slot.map(|it| it.1));
+        let built = state.objects.clone();
+        let is_twin = |paths: &Paths<'_>, it: Path| {
+            let other = &paths[it];
+            let is_sibling = is_item && other.is_item && other.root == root;
+            !paths.is_within(it, object)
+                && built.get(it) != Some(Object::Built)
+                && match slot {
+                    Some(_) => other.node == node && (in_cell || is_sibling),
+                    None => is_sibling || in_cell && node.is_some() && other.node == node,
+                }
+        };
+        self.flush_where(state, is_twin);
+        self.forget_keys(state, &|key| {
+            key.1 != OWN && slot.is_none_or(|it| it == key.1) && is_twin(&self.paths, key.0)
+        });
+        for (twin, found) in &mut state.objects.0 {
+            if let Object::Entry { stale, .. } = found
+                && is_twin(&self.paths, *twin)
+            {
+                match slot {
+                    Some(slot) => stale.add(slot),
+                    None => *stale = Slots::ALL,
+                }
+            }
         }
     }
 
@@ -542,7 +573,9 @@ impl Run<'_> {
                     }
                     src => src,
                 };
-                self.flush_where(state, |paths, it| paths.is_behind_pointer_in(it, to));
+                self.flush_where(state, |paths, it| {
+                    paths[it].is_indirect && paths.is_within(it, to)
+                });
                 // The object has been in this state until now.
                 if let Some((object, _)) = self.paths[to].slot
                     && state.vals.get(to).is_some()
@@ -599,6 +632,7 @@ impl Run<'_> {
                     m == Mutability::Mut || paths[it].in_cell || paths.is_shared_below(it, outer)
                 };
                 if changes(&self.paths, outer) {
+                    self.disturb(state, outer);
                     state.objects.remove(outer);
                     self.forget_fields(state, outer);
                 }
@@ -606,9 +640,21 @@ impl Run<'_> {
                     it != outer && paths.is_within(it, outer) && changes(paths, it)
                 });
             }
+            Op::Loosen(path) => {
+                let Some((object, slot)) = self.paths[path].slot else {
+                    return true;
+                };
+                let values = vec![(slot, Err(self.paths[path].domain.all()))];
+                if let Some(node) = self.paths[object].node {
+                    self.record(&State::new(), Effect::Shows, node, Some(object), values);
+                }
+            }
             Op::Reenter => {
+                let cells = state.vals.0.iter().map(|it| &self.paths[it.0]);
+                let cells = cells.filter(|it| it.in_cell).filter_map(|it| it.slot);
+                let with_cells: Vec<Path> = cells.map(|it| it.0).collect();
                 self.flush_where(state, |paths, it| {
-                    paths[it].is_indirect || paths[it].in_cell
+                    paths[it].is_indirect || with_cells.contains(&it)
                 });
                 self.forget_within(state, &|paths, it| paths[it].in_cell);
                 let in_cell = |key: &Key| {
@@ -623,29 +669,37 @@ impl Run<'_> {
                 for (path, object) in &mut state.objects.0 {
                     if let Object::Entry { stale, .. } = object {
                         let cells = (0..).zip(self.slots(*path)).filter(|it| it.1.is_cell);
-                        *stale |= cells.fold(0, |all, it| all | 1u64 << (it.0 % 64));
+                        cells.for_each(|it| stale.add(it.0));
                     }
                 }
             }
             Op::Read(path) => {
-                let Some((object, slot)) = self.paths[path].slot.filter(|_| self.counts_reads)
-                else {
+                let Some((object, slot)) = self.paths[path].slot else {
                     return true;
                 };
-                if state.objects.get(object) == Some(Object::Built) && self.was_seen(object) {
-                    self.flush_where(state, |_, it| it == object);
+                if !self.written(state, object).is_empty() {
+                    let mut peeked = state.peeked.get(object).unwrap_or_default();
+                    peeked.add(slot);
+                    state.peeked.insert(object, peeked);
+                    if peeked.len() > 1 {
+                        self.record_object(state, object, Effect::ShowsPart(peeked));
+                    }
+                }
+                if !self.counts_reads {
+                    return true;
                 }
                 match (self.is_plain(state, object), self.paths[object].node) {
                     (true, Some(node)) => _ = self.out.plain_reads.insert((node, slot)),
-                    _ if state.objects.get(object) == Some(Object::Built) => {}
                     (_, node) => {
-                        if let Some(node) = node {
+                        if let Some(node) = node
+                            && state.objects.get(object) != Some(Object::Built)
+                        {
                             self.out
                                 .tested_reads
                                 .entry((node, slot))
                                 .or_insert(self.span);
                         }
-                        let tested = self.tested.get(&object).copied().unwrap_or(0);
+                        let tested = self.tested.get(&object).copied().unwrap_or_default();
                         self.record_object(state, object, Effect::Reads(slot, tested));
                     }
                 }
@@ -734,7 +788,7 @@ impl Run<'_> {
         };
         let is_flag = |slot: u32| self.slots(object)[slot as usize].domain.is_flag();
         let values = (self.written(state, object).into_iter())
-            .filter(|it| effect == Effect::Shows || is_flag(it.0))
+            .filter(|it| matches!(effect, Effect::Shows | Effect::ShowsPart(_)) || is_flag(it.0))
             .map(|(slot, path)| (slot, Ok(self.read(state, path))))
             .collect();
         let base = (state.objects.get(object) != Some(Object::Built)).then_some(object);
@@ -848,6 +902,7 @@ impl Run<'_> {
                 continue;
             }
             self.record_object(state, object, Effect::Shows);
+            state.peeked.remove(object);
             let written = self.written(state, object);
             let sets: Vec<Set> = written
                 .iter()
@@ -863,8 +918,8 @@ impl Run<'_> {
                 }
             }
             match state.objects.get(object) {
-                Some(Object::Entry { arg, stale }) => {
-                    let stale = written.iter().fold(stale, |all, it| all | 1 << (it.0 % 64));
+                Some(Object::Entry { arg, mut stale }) => {
+                    written.iter().for_each(|it| stale.add(it.0));
                     state.objects.insert(object, Object::Entry { arg, stale });
                 }
                 _ => _ = state.objects.remove(object),
@@ -887,13 +942,14 @@ impl Run<'_> {
     fn forget_within(&self, state: &mut State, test: &dyn Fn(&Paths<'_>, Path) -> bool) {
         state.vals.0.retain(|it| !test(&self.paths, it.0));
         state.objects.0.retain(|it| !test(&self.paths, it.0));
+        state.peeked.0.retain(|it| !test(&self.paths, it.0));
         self.forget_keys(state, &|key| test(&self.paths, key.0));
     }
 
-    /// A temporary that was only taken apart, such as the base of `..`, was never seen whole.
+    /// What a temporary or an inlined function holds is seen where it is read.
     fn was_seen(&self, object: Path) -> bool {
-        let info = &self.paths[object];
-        info.is_indirect || self.body.locals[info.root as usize].name.is_some()
+        let (info, root) = (&self.paths[object], self.paths[object].root as usize);
+        info.is_indirect || root < self.own_locals && self.body.locals[root].name.is_some()
     }
 
     /// Forgets what is only reached from dead locals, unless a live value depends on it.
@@ -909,6 +965,7 @@ impl Run<'_> {
         let is_dead = |path: Path| path != PARAMS && !is_live(self.paths[path].root);
         state.vals.0.retain(|it| !is_dead(it.0));
         state.objects.0.retain(|it| !is_dead(it.0));
+        state.peeked.0.retain(|it| !is_dead(it.0));
         let mut ghosts: Vec<Key> = state.guards.0.iter().map(|it| it.0).collect();
         ghosts.extend(state.aliased());
         for key in ghosts {
@@ -954,6 +1011,12 @@ impl Run<'_> {
             if let Some(new) = moved(path, true) {
                 state.objects.remove(path);
                 state.objects.insert(new, object);
+            }
+        }
+        for &(path, slots) in &old.peeked.0 {
+            if let Some(new) = moved(path, true) {
+                state.peeked.remove(path);
+                state.peeked.insert(new, slots);
             }
         }
         for &(path, val) in &old.vals.0 {

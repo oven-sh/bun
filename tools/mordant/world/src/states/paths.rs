@@ -1,9 +1,9 @@
 //! A number for each piece of memory that a body names.
 
-use crate::FastMap;
 use crate::flow::Origins;
 use crate::ir::*;
 use crate::states::domain::{Domain, Node, Shapes};
+use crate::{FastMap, FastSet};
 
 pub type Path = u32;
 
@@ -30,6 +30,8 @@ pub struct Info {
     pub is_indirect: bool,
     /// Goes through an index, which a loop changes.
     pub is_indexed: bool,
+    /// Is in an item of an array or a slice, which another index can name too.
+    pub is_item: bool,
 }
 
 pub struct Paths<'a> {
@@ -39,6 +41,8 @@ pub struct Paths<'a> {
     infos: Vec<Info>,
     children: FastMap<(Option<Path>, Step), Path>,
     known: FastMap<Place, Path>,
+    /// The locals that a raw pointer is made to.
+    exposed: FastSet<Local>,
 }
 
 impl std::ops::Index<Path> for Paths<'_> {
@@ -50,7 +54,15 @@ impl std::ops::Index<Path> for Paths<'_> {
 
 impl<'a> Paths<'a> {
     pub fn new(shapes: &'a Shapes<'a>, body: &'a Body) -> Self {
+        let exposed = |it: &Stmt| match &it.kind {
+            StmtKind::Assign(_, Rvalue::RawPtr(Mutability::Mut, place)) => {
+                (!place.is_indirect()).then_some(place.local)
+            }
+            _ => None,
+        };
+        let stmts = body.blocks.iter().flat_map(|it| &it.stmts);
         Paths {
+            exposed: stmts.filter_map(exposed).collect(),
             shapes,
             body,
             origins: Origins::new(shapes.world, body),
@@ -125,15 +137,6 @@ impl<'a> Paths<'a> {
         self[path].step == Step::Proj(Proj::Deref)
     }
 
-    pub fn is_behind_pointer_in(&self, mut path: Path, outer: Path) -> bool {
-        let mut is_behind = false;
-        while let Some(parent) = self[path].parent.filter(|_| path > outer) {
-            is_behind |= self.is_deref(path);
-            path = parent;
-        }
-        is_behind && path == outer
-    }
-
     /// Whether `path` is only reached from `outer` through a pointer that does not own it.
     pub fn is_shared_below(&self, mut path: Path, outer: Path) -> bool {
         let world = self.shapes.world;
@@ -180,9 +183,16 @@ impl<'a> Paths<'a> {
             slot: parent.zip(slot.map(|it| it.0)),
             in_cell: raw != ty
                 || slot.is_some_and(|it| it.1.is_cell)
+                || matches!(step, Step::Root(local) if self.exposed.contains(&local))
+                || step == Step::Proj(Proj::Deref)
+                    && above.is_some_and(|it| shapes.world.is_raw_pointer(it.ty))
                 || above.is_some_and(|it| it.in_cell),
             is_indexed: matches!(step, Step::Proj(Proj::Index(_)))
                 || above.is_some_and(|it| it.is_indexed),
+            is_item: matches!(
+                step,
+                Step::Proj(Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. })
+            ) || above.is_some_and(|it| it.is_item),
             is_indirect: step == Step::Proj(Proj::Deref) || above.is_some_and(|it| it.is_indirect),
         };
         self.infos.push(info);

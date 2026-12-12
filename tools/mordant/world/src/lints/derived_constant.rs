@@ -61,7 +61,7 @@ fn known(world: &World, origins: &Origins<'_>, operand: &Operand) -> Option<Know
     }
 }
 
-type Seen = (Vec<(Def, Span, Vec<Option<Known>>)>, Vec<FieldId>);
+type Seen = (Vec<(Def, Span, Vec<Option<Known>>)>, Vec<FieldId>, Vec<Ty>);
 
 fn scan(world: &World, body: &Body, seen: &mut Seen) {
     let origins = Origins::new(world, body);
@@ -79,11 +79,19 @@ fn scan(world: &World, body: &Body, seen: &mut Seen) {
                     let items = items.iter().map(|it| known(world, &origins, it));
                     seen.0.push((*def, stmt.span, items.collect()));
                 }
+                Rvalue::Cast(Cast::Transmute | Cast::PtrToPtr, from, to) => {
+                    let from = world.operand_ty(body, from);
+                    seen.2.extend((from != *to).then_some(*to));
+                }
                 _ => {}
             }
         }
-        if let Term::Call { dest, .. } = &block.term {
+        if let Term::Call { callee, dest, .. } = &block.term {
             seen.1.extend(world.last_field(body, dest));
+            let name = callee.named().map_or("", |it| world.name(it));
+            if name.contains("zeroed") || matches!(name, "cast" | "transmute_copy") {
+                seen.2.push(world.place_ty(body, dest));
+            }
         }
     }
     body.promoted.iter().for_each(|it| scan(world, it, seen));
@@ -100,15 +108,21 @@ impl Pass for DerivedConstant {
             }
             seen
         });
+        let mut open = world.built_out_of_sight();
+        for &ty in seen.iter().flat_map(|it| &it.2) {
+            open.extend(world.as_adt(ty).map(|it| it.0));
+            open.extend(world.pointee(ty).and_then(|it| Some(world.as_adt(it)?.0)));
+        }
         let fields = |def: Def| {
             let (info, adt) = (world.def(def), world.adt(def)?);
             let is_judged = info.kind == DefKind::Struct
                 && adt.repr == Repr::default()
                 && info.span.expn == Expn::default()
-                && !info.flags.has(DefFlags::INCLUDED | DefFlags::EXPORTED);
+                && !info.flags.has(DefFlags::INCLUDED)
+                && !open.contains(&def);
             Some(&adt.variants.first().filter(|_| is_judged)?.fields)
         };
-        for (places, changed) in seen {
+        for (places, changed, _) in seen {
             for (def, span, items) in places {
                 let Some(fields) = fields(def) else { continue };
                 let built = self

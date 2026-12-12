@@ -14,6 +14,8 @@ pub enum Edge {
     Value,
     /// To a `Drop::drop` that dropping a value can run.
     Drop,
+    /// To a method that a function outside the workspace can call on what it is given.
+    Hook,
 }
 
 #[derive(Default)]
@@ -23,15 +25,29 @@ pub struct Calls {
     /// The bodies that call a function pointer, or a closure of a type that they do not know.
     indirect: FastSet<Def>,
     drops: Vec<Vec<Def>>,
+    hooks: Vec<Vec<Def>>,
 }
 
 impl Calls {
     pub(crate) fn new(world: &World) -> Calls {
         let mut calls = Calls::default();
         let mut of_adt = FastMap::default();
+        let mut methods: FastMap<Def, Vec<Def>> = FastMap::default();
+        for func in world.funcs() {
+            if let Some(item) = func.implements.filter(|&it| !world.is_member(it))
+                && world.path(item) != "core::ops::drop::Drop::drop"
+                && let Some((of, _)) = func
+                    .self_ty
+                    .and_then(|it| world.as_adt(world.peel_refs(it)))
+            {
+                methods.entry(of).or_default().push(func.def);
+            }
+        }
         for ty in world.tys() {
             let drops = calls.drop_glue(world, ty, &mut of_adt);
             calls.drops.push(drops);
+            let hooks = calls.find_hooks(world, ty, &methods);
+            calls.hooks.push(hooks);
         }
         let edges = world.each_body(|func, body| {
             let (mut edges, mut is_indirect) = (Vec::new(), false);
@@ -63,13 +79,20 @@ impl Calls {
             }
             match &data.term {
                 Term::Drop { place, .. } => {
-                    let drops = self.drops(world.place_ty(body, place));
-                    out.extend(drops.iter().map(|&it| (it, Edge::Drop)));
+                    let ty = world.place_ty(body, place);
+                    *indirect |= world.hides_code(ty);
+                    out.extend(self.drops(ty).iter().map(|&it| (it, Edge::Drop)));
                 }
-                Term::Call { callee, .. } => {
+                Term::Call { callee, args, .. } => {
                     let targets = world.targets(callee);
                     *indirect |= world.is_indirect(callee);
                     out.extend(targets);
+                    if callee.resolved().is_some_and(|it| !world.is_member(it)) {
+                        for ty in args.iter().map(|it| world.operand_ty(body, it)) {
+                            *indirect |= world.hides_code(ty);
+                            out.extend(self.hooks(ty).iter().map(|&it| (it, Edge::Hook)));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -109,6 +132,40 @@ impl Calls {
         all.sort_unstable();
         all.dedup();
         all
+    }
+
+    fn find_hooks(&self, world: &World, ty: Ty, methods: &FastMap<Def, Vec<Def>>) -> Vec<Def> {
+        let mut all: Vec<Def> = match world.ty(ty) {
+            TyKind::Ref(Mutability::Not, to) | TyKind::Ptr(Mutability::Not, to) => {
+                let is_drop = |it: &Def| world.name(*it) == "drop";
+                let hooks = self.hooks(*to).iter().filter(|it| !is_drop(it));
+                hooks.copied().collect()
+            }
+            TyKind::Ref(_, it) | TyKind::Ptr(_, it) | TyKind::Array(it, _) | TyKind::Slice(it) => {
+                self.hooks(*it).to_vec()
+            }
+            TyKind::Adt(def, args) => {
+                let held = args.iter().filter_map(|arg| match arg {
+                    Arg::Ty(it) => Some(self.hooks(*it)),
+                    _ => None,
+                });
+                let own = methods.get(def).into_iter().flatten();
+                (held.flatten().chain(own).chain(self.drops(ty)).copied()).collect()
+            }
+            TyKind::Tuple(items) => {
+                let held = items.iter().flat_map(|&it| self.hooks(it));
+                held.copied().collect()
+            }
+            _ => Vec::new(),
+        };
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// The workspace's functions that other crates can run when they get a value of the type.
+    pub fn hooks(&self, ty: Ty) -> &[Def] {
+        &self.hooks[ty.0 as usize]
     }
 
     /// The workspace's `Drop::drop` functions that dropping a value of the type can run.
@@ -216,10 +273,18 @@ impl World {
     pub fn is_indirect(&self, callee: &Callee) -> bool {
         match callee {
             Callee::Pointer(_) => true,
-            Callee::Fn { def, resolved, .. } => {
-                resolved.is_none() && self.path(*def).starts_with("core::ops::function::Fn")
-            }
+            Callee::Fn { def, resolved, .. } => resolved.is_none() && !self.is_member(*def),
         }
+    }
+
+    /// Whether the type does not say which code comes with a value.
+    pub fn hides_code(&self, ty: Ty) -> bool {
+        self.mentions(ty, &|it| {
+            matches!(
+                self.ty(it),
+                TyKind::FnPtr(..) | TyKind::Dyn(_) | TyKind::Param(_) | TyKind::Alias(..)
+            )
+        })
     }
 
     /// Whether every call of the function is a call by name in the workspace's Rust code.

@@ -10,6 +10,7 @@ const MAX_STMTS: usize = 40;
 const MAX_DEPTH: usize = 3;
 /// A derived `default` has a block for each field.
 const MAX_DERIVED_BLOCKS: usize = 400;
+const MAX_ADDED_BLOCKS: usize = 4000;
 
 pub struct Small(FastMap<Def, Body>);
 
@@ -44,7 +45,8 @@ impl Small {
             };
             if stacks[at].len() > MAX_DEPTH
                 || stacks[at].contains(def)
-                || world.def(*def).kind == DefKind::Closure
+                || is_called_as_value(world, callee)
+                || blocks.len() > body.blocks.len() + MAX_ADDED_BLOCKS
             {
                 continue;
             }
@@ -95,7 +97,7 @@ impl Small {
                         .iter()
                         .find(|known| known.0 == it.ty)
                         .map_or(it.ty, |it| it.1),
-                    name: None,
+                    name: it.name,
                     span: it.span,
                 }
             }));
@@ -121,6 +123,12 @@ impl Small {
             promoted: Box::default(),
         }
     }
+}
+
+/// `Fn::call` passes the arguments in a tuple.
+fn is_called_as_value(world: &World, callee: &Callee) -> bool {
+    let is_fn_trait = |it| world.path(it).starts_with("core::ops::function::Fn");
+    callee.named().is_some_and(is_fn_trait)
 }
 
 /// Collects what the generic types of the callee's signature are in this call.

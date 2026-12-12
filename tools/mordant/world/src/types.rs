@@ -1,7 +1,7 @@
 //! Questions about types.
 
-use crate::World;
 use crate::ir::*;
+use crate::{FastSet, World};
 
 impl World {
     pub fn as_adt(&self, ty: Ty) -> Option<(Def, &[Arg])> {
@@ -82,6 +82,60 @@ impl World {
     pub fn field(&self, id: FieldId) -> Option<&Field> {
         let variant = self.adt(id.adt)?.variants.get(id.variant as usize)?;
         variant.fields.get(id.index as usize)
+    }
+
+    /// Whether a value of a generic type has a value of a type argument in its own bytes.
+    pub fn holds_argument(&self, def: Def) -> bool {
+        let variants = self.adt(def).into_iter().flat_map(|it| &it.variants);
+        let mut fields = variants.flat_map(|it| &it.fields);
+        fields.any(|it| matches!(self.ty(it.ty), TyKind::Param(_)))
+            || matches!(
+                self.path(def),
+                "core::mem::maybe_uninit::MaybeUninit"
+                    | "core::mem::manually_drop::ManuallyDrop"
+                    | "core::cell::Cell"
+                    | "core::cell::UnsafeCell"
+            )
+    }
+
+    pub fn is_raw_pointer(&self, ty: Ty) -> bool {
+        matches!(self.ty(ty), TyKind::Ptr(..))
+            || self.adt_path(ty) == "core::ptr::non_null::NonNull"
+    }
+
+    pub fn is_bytes(&self, ty: Ty) -> bool {
+        match self.ty(ty) {
+            TyKind::Int(..) => true,
+            TyKind::Array(item, _) | TyKind::Slice(item) => self.is_bytes(*item),
+            _ => false,
+        }
+    }
+
+    /// The types that other code can build: exported, with a constructor that is handed on as in
+    /// `map(Type)`, or in a union with bytes.
+    pub fn built_out_of_sight(&self) -> FastSet<Def> {
+        let handed_on: FastSet<&str> = (self.defs())
+            .filter(|&it| self.def(it).kind == DefKind::Ctor)
+            .filter(|&it| !self.calls().callers(it).is_empty())
+            .map(|it| self.path(it))
+            .flat_map(|path| [path, path.rsplit_once("::").map_or(path, |it| it.0)])
+            .collect();
+        let fields = |it: &Adt| -> Vec<Ty> {
+            let fields = it.variants.iter().flat_map(|it| &it.fields);
+            fields.map(|it| it.ty).collect()
+        };
+        let punned = (self.adts())
+            .filter(|it| self.def(it.def).kind == DefKind::Union)
+            .map(fields)
+            .filter(|tys| tys.iter().any(|&it| self.is_bytes(it)))
+            .flatten()
+            .flat_map(|it| [Some(it), self.first_arg(it)])
+            .filter_map(|it| Some(self.as_adt(it?)?.0));
+        let is_open = |&it: &Def| {
+            self.def(it).flags.has(DefFlags::EXPORTED) || handed_on.contains(self.path(it))
+        };
+        let open = self.adts().map(|it| it.def).filter(is_open);
+        open.chain(punned).collect()
     }
 
     /// Whether the type, or a type that it names, passes the test.

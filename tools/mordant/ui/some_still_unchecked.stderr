@@ -82,19 +82,5 @@ LL |         if j.ready { j.id } else { wait() + 1 }
    |                                  ^^^^^^^^^^^^^^
    = help: filter where `next()` is produced, with `.filter(..)` or a payload type that cannot fail `j.ready`
 
-warning: `id` of `Job` is a placeholder unless `ready` is `true`, and only read then
-  --> $DIR/some_still_unchecked.rs:9:5
-   |
-LL |     id: u32,
-   |     ^^
-   |
-note: one of the reads of `id`
-  --> $DIR/some_still_unchecked.rs:28:31
-   |
-LL |         Some(j) if j.ready => j.id,
-   |                               ^^^^
-   = help: make `ready` an enum that carries `id` in that case
-   = note: `#[warn(field_valid_only_when)]` on by default
-
-warning: 7 warnings emitted
+warning: 6 warnings emitted
 

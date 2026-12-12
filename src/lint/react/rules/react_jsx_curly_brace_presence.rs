@@ -13,6 +13,14 @@ enum Mode {
     Ignore,
 }
 
+/// Where an expression container is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Place {
+    Attribute,
+    /// `has_adjacent`: `has_adjacent_jsx_expression_containers`.
+    Child { has_adjacent: bool },
+}
+
 /// Disallow unnecessary JSX expressions when literals alone are sufficient or enforce JSX expressions on literals in
 /// JSX children or attributes.
 pub struct JsxCurlyBracePresence {
@@ -62,7 +70,7 @@ impl Rule for JsxCurlyBracePresence {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        (!file.language().is_oxlint || is_jsx(file)).then_some(())
+        (!file.language().is_oxlint() || is_jsx(file)).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -72,28 +80,27 @@ impl Rule for JsxCurlyBracePresence {
 
 impl JsxCurlyBracePresence {
     /// For oxlint the single string also applies to elements that are attribute values.
-    fn prop_element_values(&self, is_oxlint: bool) -> Mode {
-        if self.is_single_string && !is_oxlint { Mode::Ignore } else { self.prop_element_values }
+    fn prop_element_values(&self, tool: Tool) -> Mode {
+        if self.is_single_string && tool == Tool::Eslint { Mode::Ignore } else { self.prop_element_values }
     }
 
     fn check<'a>(&self, e: Expr<'a>, cx: &Cx<'a, Self>) {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let necessary = if is_oxlint { NECESSARY } else { MISSING_CURLY };
+        let tool = cx.language().tool();
+        let necessary = if tool == Tool::Oxlint { NECESSARY } else { MISSING_CURLY };
         for value in jsx.attrs().iter().filter_map(get_prop_value) {
             match value {
                 AttributeValue::ExpressionContainer(inner) => {
-                    let (parent_is_attribute, has_adjacent) = (true, false);
-                    self.check_expression_container(inner, parent_is_attribute, has_adjacent, is_oxlint, cx);
+                    self.check_expression_container(inner, Place::Attribute, tool, cx);
                 }
                 // oxlint also requires braces around a fragment.
-                AttributeValue::Fragment(_) if !is_oxlint => {}
+                AttributeValue::Fragment(_) if tool == Tool::Eslint => {}
                 AttributeValue::Element(element) | AttributeValue::Fragment(element) => {
                     // With "never" oxlint doesn't report it.
-                    let unreported_mode = if is_oxlint { Mode::Never } else { Mode::Ignore };
-                    let configured_mode = self.prop_element_values(is_oxlint);
+                    let unreported_mode = if tool == Tool::Oxlint { Mode::Never } else { Mode::Ignore };
+                    let configured_mode = self.prop_element_values(tool);
                     if configured_mode != Mode::Ignore && configured_mode != unreported_mode {
                         cx.report(element, necessary)
                             .by_selector()
@@ -104,10 +111,10 @@ impl JsxCurlyBracePresence {
                     if self.props == Mode::Always {
                         cx.report(string.span, necessary).by_selector().fix(|fixer| {
                             // oxlint prints the text as a JavaScript string, even if it has line breaks.
-                            let text = match is_oxlint {
-                                true => in_braces(string.value, is_oxlint),
-                                false if strings::contains_js_line_break(string.value) => return None,
-                                false => escaped_in_braces(string.value),
+                            let text = match tool {
+                                Tool::Oxlint => in_braces(string.value, tool),
+                                Tool::Eslint if strings::contains_js_line_break(string.value) => return None,
+                                Tool::Eslint => escaped_in_braces(string.value),
                             };
                             Some(fixer.replace(string.span, text))
                         });
@@ -117,13 +124,13 @@ impl JsxCurlyBracePresence {
         }
         // oxlint keeps the braces inside a `<script>`.
         if self.children == Mode::Ignore
-            || is_oxlint && self.children == Mode::Never && jsx.tag().is_some_and(|it| it.is_ident("script"))
+            || tool == Tool::Oxlint && self.children == Mode::Never && jsx.tag().is_some_and(|it| it.is_ident("script"))
         {
             return;
         }
         // oxlint searches for the containers next to `{a}` among the children of the element's parent, where `{a}`
         // never is. It only searches the element's own children if the element is an expression statement.
-        let checks_adjacent = !is_oxlint
+        let checks_adjacent = tool == Tool::Eslint
             || !e.is_parenthesized() && matches!(e.parent(), Node::Stmt(statement) if statement.tag() == StmtTag::Expr);
         let is_container = |child: &JsxChild| {
             matches!(child, JsxChild::Expr(e) if e.jsx_container_span().is_some() && e.tag() != ExprTag::Spread)
@@ -135,41 +142,37 @@ impl JsxCurlyBracePresence {
             follows_container = is_container(&child);
             match child {
                 JsxChild::Expr(inner) if follows_container => {
-                    let parent_is_attribute = false;
-                    self.check_expression_container(inner, parent_is_attribute, has_adjacent, is_oxlint, cx)
+                    self.check_expression_container(inner, Place::Child { has_adjacent }, tool, cx)
                 }
                 _ if self.children != Mode::Always => {}
                 JsxChild::Expr(text) if text.tag() == ExprTag::String => {
-                    report_missing_curly_for_text_node(text.span(), is_oxlint, cx);
+                    report_missing_curly_for_text_node(text.span(), tool, cx);
                 }
                 // Some characters that the parser treats as whitespace aren't whitespace for the rule.
-                JsxChild::Whitespace(text) => report_missing_curly_for_text_node(text, is_oxlint, cx),
+                JsxChild::Whitespace(text) => report_missing_curly_for_text_node(text, tool, cx),
                 JsxChild::Expr(_) => {}
             }
         }
     }
 
-    /// `inner`: the `a` in `{a}`. `has_adjacent`: `has_adjacent_jsx_expression_containers`.
-    fn check_expression_container<'a>(
-        &self,
-        inner: Expr<'a>,
-        parent_is_attribute: bool,
-        has_adjacent: bool,
-        is_oxlint: bool,
-        cx: &Cx<'a, Self>,
-    ) {
+    /// `inner`: the `a` in `{a}`.
+    fn check_expression_container<'a>(&self, inner: Expr<'a>, place: Place, tool: Tool, cx: &Cx<'a, Self>) {
         // oxlint's AST has a node for parentheses.
-        let Some(container) = inner.jsx_container_span().filter(|_| !is_oxlint || !inner.is_parenthesized()) else {
+        let Some(container) = inner.jsx_container_span().filter(|_| tool == Tool::Eslint || !inner.is_parenthesized())
+        else {
             return;
         };
-        let allowed = if parent_is_attribute { self.props } else { self.children };
+        let (allowed, has_adjacent) = match place {
+            Place::Attribute => (self.props, false),
+            Place::Child { has_adjacent } => (self.children, has_adjacent),
+        };
         // The text that replaces the braces and their content. `None` keeps the content.
         let replacement: Option<&'a [u8]> = match inner.kind() {
-            ExprKind::Jsx(jsx) if parent_is_attribute => {
+            ExprKind::Jsx(jsx) if place == Place::Attribute => {
                 // oxlint keeps the braces around an element that has a closing tag.
-                if self.prop_element_values(is_oxlint) != Mode::Never
+                if self.prop_element_values(tool) != Mode::Never
                     || jsx.is_fragment()
-                    || is_oxlint && !jsx.is_self_closing()
+                    || tool == Tool::Oxlint && !jsx.is_self_closing()
                 {
                     return;
                 }
@@ -184,7 +187,7 @@ impl JsxCurlyBracePresence {
             ExprKind::String(value) if allowed == Mode::Never => {
                 let raw_text = cx.slice(inner.span().shrink(1, 1));
                 if has_adjacent
-                    || is_allowed_string_like_in_container(raw_text, StringLike::Literal, parent_is_attribute, cx.file())
+                    || is_allowed_string_like_in_container(raw_text, StringLike::Literal, place, cx.file())
                 {
                     return;
                 }
@@ -195,41 +198,41 @@ impl JsxCurlyBracePresence {
                     return;
                 };
                 // oxlint checks the cooked value.
-                let checked_text = if is_oxlint { string } else { template.raw(0) };
+                let checked_text = if tool == Tool::Oxlint { string } else { template.raw(0) };
                 if has_adjacent
-                    || is_allowed_string_like_in_container(checked_text, StringLike::Template, parent_is_attribute, cx.file())
+                    || is_allowed_string_like_in_container(checked_text, StringLike::Template, place, cx.file())
                 {
                     return;
                 }
-                Some(if parent_is_attribute { checked_text } else { string })
+                Some(if place == Place::Attribute { checked_text } else { string })
             }
             _ => return,
         };
         // oxlint also looks for comments next to an element that's an attribute value.
-        let may_have_comments = !is_oxlint && parent_is_attribute && replacement.is_none();
+        let may_have_comments = tool == Tool::Eslint && place == Place::Attribute && replacement.is_none();
         if !may_have_comments && cx.file().comments_in(container).len() > 0 {
             return;
         }
         // oxlint reports what's inside the braces.
-        let report = match is_oxlint {
-            true if replacement.is_none() && !parent_is_attribute => {
+        let report = match tool {
+            Tool::Oxlint if replacement.is_none() && place != Place::Attribute => {
                 cx.report(inner, UNNECESSARY).help("remove the curly braces")
             }
-            true => cx.report(inner, UNNECESSARY),
-            false => cx.report(container, UNNECESSARY_CURLY),
+            Tool::Oxlint => cx.report(inner, UNNECESSARY),
+            Tool::Eslint => cx.report(container, UNNECESSARY_CURLY),
         };
         report.fix(|fixer| match replacement {
             // oxlint keeps the whitespace between the braces and a child.
-            None if parent_is_attribute || !is_oxlint => vec![fixer.replace(container, inner.text())],
+            None if place == Place::Attribute || tool == Tool::Eslint => vec![fixer.replace(container, inner.text())],
             None => vec![
                 fixer.remove(Span::new(container.start, container.start + 1)),
                 fixer.remove(Span::new(container.end - 1, container.end)),
             ],
-            Some(string) if parent_is_attribute => {
+            Some(string) if place == Place::Attribute => {
                 let quote = if strings::contains_char(string, b'"') { b'\'' } else { b'"' };
                 let mut text = Vec::with_capacity(string.len() + 2);
                 // oxlint prints a JavaScript string.
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     print_string(&mut text, string, quote);
                 } else {
                     text.push(quote);
@@ -244,12 +247,12 @@ impl JsxCurlyBracePresence {
 }
 
 /// `{"text"}`
-fn in_braces(text: &[u8], is_oxlint: bool) -> Vec<u8> {
+fn in_braces(text: &[u8], tool: Tool) -> Vec<u8> {
     let mut out = vec![b'{'];
     // ESLint's rule uses `JSON.stringify`.
-    match is_oxlint {
-        true => print_string(&mut out, text, b'"'),
-        false => json_stringify(text, &mut out),
+    match tool {
+        Tool::Oxlint => print_string(&mut out, text, b'"'),
+        Tool::Eslint => json_stringify(text, &mut out),
     }
     out.push(b'}');
     out
@@ -270,26 +273,26 @@ fn escaped_in_braces(text: &[u8]) -> Vec<u8> {
 }
 
 /// Doesn't include the `has_adjacent_jsx_expression_containers` check. `s`: without the quotes.
-fn is_allowed_string_like_in_container(s: &[u8], kind: StringLike, is_prop: bool, file: &File) -> bool {
-    let is_oxlint = file.language().is_oxlint;
-    let is_template = kind == StringLike::Template;
+fn is_allowed_string_like_in_container(s: &[u8], kind: StringLike, place: Place, file: &File) -> bool {
+    let tool = file.language().tool();
     // oxlint uses Rust's definition of whitespace, ESLint uses JavaScript's.
-    let trimmed = if is_oxlint { strings::trim_unicode_whitespace(s) } else { strings::trim_js_whitespace(s) };
+    let trimmed =
+        if tool == Tool::Oxlint { strings::trim_unicode_whitespace(s) } else { strings::trim_js_whitespace(s) };
     // typescript-estree keeps `\r` in a template's text, and upstream only looks for `\n`.
-    let line_breaks: &[u8] = if !is_oxlint && file.uses_typescript_parser() { b"\n" } else { b"\n\r" };
+    let line_breaks: &[u8] = if tool == Tool::Eslint && file.uses_typescript_parser() { b"\n" } else { b"\n\r" };
     let has = |it: u8| strings::contains_char(s, it);
     !s.is_empty() && trimmed.is_empty()
         || strings::index_of_any(s, line_breaks).is_some()
         || next_html_entity(s).is_some()
-        || !is_prop && (strings::index_of_any(s, b"<>{}\\").is_some() || trimmed.len() != s.len())
-        || match (is_oxlint, is_template) {
-            (true, _) => {
-                has(b'"') && has(b'\'') && is_prop
-                    || (has(b'"') || has(b'\'')) && is_template && !is_prop
+        || place != Place::Attribute && (strings::index_of_any(s, b"<>{}\\").is_some() || trimmed.len() != s.len())
+        || match (tool, kind) {
+            (Tool::Oxlint, _) => {
+                has(b'"') && has(b'\'') && place == Place::Attribute
+                    || (has(b'"') || has(b'\'')) && kind == StringLike::Template && place != Place::Attribute
                     || [&b"/*"[..], b"*/", b"\\n", b"\\r", b"\\u"].into_iter().any(|it| strings::contains(s, it))
             }
-            (false, true) => has(b'\\') || has(b'"') || has(b'\'') || trimmed.len() != s.len(),
-            (false, false) => has(b'\\') || strings::contains(s, b"/*"),
+            (Tool::Eslint, StringLike::Template) => has(b'\\') || has(b'"') || has(b'\'') || trimmed.len() != s.len(),
+            (Tool::Eslint, StringLike::Literal) => has(b'\\') || strings::contains(s, b"/*"),
         }
 }
 
@@ -318,18 +321,18 @@ fn for_each_part<'t>(line: &'t [u8], mut visit: impl FnMut(usize, &'t [u8])) {
     visit(from, line.get(from..).unwrap_or_default());
 }
 
-fn report_missing_curly_for_text_node(span: Span, is_oxlint: bool, cx: &Cx<'_, JsxCurlyBracePresence>) {
+fn report_missing_curly_for_text_node(span: Span, tool: Tool, cx: &Cx<'_, JsxCurlyBracePresence>) {
     let value = cx.slice(span);
     // oxlint uses Rust's definition of whitespace, ESLint uses JavaScript's.
     let trim_start: fn(&[u8]) -> &[u8] =
-        if is_oxlint { strings::trim_unicode_whitespace_start } else { strings::trim_js_whitespace_start };
+        if tool == Tool::Oxlint { strings::trim_unicode_whitespace_start } else { strings::trim_js_whitespace_start };
     // Skip text that's only entities and whitespace.
     let mut has_text = false;
     for_each_part(value, |_, part| has_text |= !trim_start(part).is_empty());
     if !has_text {
         return;
     }
-    cx.report(span, if is_oxlint { NECESSARY } else { MISSING_CURLY }).by_selector().fix(|fixer| {
+    cx.report(span, if tool == Tool::Oxlint { NECESSARY } else { MISSING_CURLY }).by_selector().fix(|fixer| {
         let mut fixes = Vec::new();
         // `after_blanks`: start at the first non-whitespace character.
         let mut wrap = |start: usize, part: &[u8], after_blanks: bool| {
@@ -337,26 +340,26 @@ fn report_missing_curly_for_text_node(span: Span, is_oxlint: bool, cx: &Cx<'_, J
             if !part_text.is_empty() {
                 let start = span.start + (start + part.len() - part_text.len()) as u32;
                 let part_span = Span::new(start, start + part_text.len() as u32);
-                fixes.push(fixer.replace(part_span, in_braces(part_text, is_oxlint)));
+                fixes.push(fixer.replace(part_span, in_braces(part_text, tool)));
             }
         };
         // ESLint's rule wraps single-line text as is.
-        let has_lines = match is_oxlint {
-            true => strings::contains_char(value, b'\n'),
-            false => strings::contains_js_line_break(value),
+        let has_lines = match tool {
+            Tool::Oxlint => strings::contains_char(value, b'\n'),
+            Tool::Eslint => strings::contains_js_line_break(value),
         };
         if !has_lines {
-            wrap(0, value, is_oxlint);
+            wrap(0, value, tool == Tool::Oxlint);
             return fixes;
         }
         let mut line_start = 0;
         for line in strings::split(value, b"\n") {
             // ESLint's rule only keeps a line's leading whitespace outside the braces.
-            for_each_part(line, |start, part| wrap(line_start + start, part, is_oxlint || start == 0));
+            for_each_part(line, |start, part| wrap(line_start + start, part, tool == Tool::Oxlint || start == 0));
             line_start += line.len() + 1;
         }
         // ESLint's rule replaces the whole text.
-        if !is_oxlint {
+        if tool == Tool::Eslint {
             fixes.extend([fixer.remove(Span::empty(span.start)), fixer.remove(Span::empty(span.end))]);
         }
         fixes

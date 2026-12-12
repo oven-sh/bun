@@ -141,6 +141,16 @@ impl RangesInProgress {
     }
 }
 
+/// Which of the files before the one that a task visits are final, or checked by that task.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Precedence {
+    Behind,
+    /// The earlier files in the file's import cycle.
+    FirstInComponent,
+    /// Every earlier file in program order.
+    FirstInOrder,
+}
+
 /// One per `Checker`.
 pub struct Task<'s> {
     /// The round, and an index that's unique within the round. `None` until `begin`.
@@ -173,8 +183,7 @@ pub struct Task<'s> {
     /// See `discard_until_imports_are_checked`.
     waits_for_imports: Cell<bool>,
     /// See `close_cycle`.
-    is_first_in_order: Cell<bool>,
-    is_first_in_component: Cell<bool>,
+    precedence: Cell<Precedence>,
     is_first_in_round: Cell<bool>,
     has_unshared_variances: Cell<bool>,
     /// See `take_cycle_members`.
@@ -231,8 +240,7 @@ impl<'s> Task<'s> {
             can_recheck_early: Cell::new(false),
             commits_after_file_only: Cell::new(false),
             waits_for_imports: Cell::new(false),
-            is_first_in_order: Cell::new(false),
-            is_first_in_component: Cell::new(false),
+            precedence: Cell::new(Precedence::Behind),
             is_first_in_round: Cell::new(false),
             has_unshared_variances: Cell::new(false),
             cycle_members: RefCell::default(),
@@ -405,15 +413,13 @@ impl<'s> Task<'s> {
         self.was_discarded.get()
     }
 
-    /// Call before the task visits a file. `is_first`: every earlier file in program order is final, or this task has
-    /// checked it. `is_first_in_component`: the same, counting only the earlier files in that file's import cycle.
-    pub(super) fn set_first_in_order(&self, is_first: bool, is_first_in_component: bool) {
-        self.is_first_in_order.set(is_first);
-        (self.is_first_in_component).set(is_first_in_component);
+    /// Call before the task visits a file.
+    pub(super) fn set_precedence(&self, precedence: Precedence) {
+        self.precedence.set(precedence);
     }
 
     pub(super) fn is_trusted_about_every_cycle(&self) -> bool {
-        self.is_first_in_order.get() || self.is_trusted
+        self.precedence.get() == Precedence::FirstInOrder || self.is_trusted
     }
 
     /// `is_first`: every earlier file in program order is final or waits for the last round.
@@ -472,7 +478,8 @@ impl<'s> Task<'s> {
         from: usize,
     ) {
         let is_reachable_by_others = Cell::new(false);
-        let is_in_doubt = !self.is_trusted_about_every_cycle() && self.is_first_in_component.get();
+        let is_in_doubt = !self.is_trusted_about_every_cycle()
+            && self.precedence.get() == Precedence::FirstInComponent;
         let add_members = |all: &mut Vec<u64>| {
             let mut in_progress = self.members_in_progress.borrow_mut();
             in_progress.add_from(frames, from, |new| {
@@ -573,19 +580,20 @@ impl<'s> Task<'s> {
     /// `is_reachable_only_by_importers`: only files that import the current file can refer to it. Then unrelated earlier
     /// files don't matter.
     pub(super) fn wait_for_earlier_files(&self, is_reachable_only_by_importers: bool) {
-        if !self.is_first_in_order.get()
-            && !(self.is_first_in_component.get() && is_reachable_only_by_importers)
-        {
-            self.discard_until_recheck();
+        match self.precedence.get() {
+            Precedence::FirstInOrder => {}
+            Precedence::FirstInComponent if is_reachable_only_by_importers => {}
+            Precedence::FirstInComponent | Precedence::Behind => self.discard_until_recheck(),
         }
     }
 
     /// True if no check of an earlier file can still get to where the task is. For `is_reachable_only_by_importers`, see
     /// `close_cycle`.
     pub(super) fn is_first(&self, is_reachable_only_by_importers: impl FnOnce() -> bool) -> bool {
-        self.is_first_in_order.get()
+        self.precedence.get() == Precedence::FirstInOrder
             || self.is_trusted
-            || self.is_first_in_component.get() && is_reachable_only_by_importers()
+            || self.precedence.get() == Precedence::FirstInComponent
+                && is_reachable_only_by_importers()
     }
 
     /// For what is different if the check of an earlier file gets there first. Another task rechecks the file once the
@@ -783,8 +791,7 @@ impl<'s> Task<'s> {
             can_recheck_early,
             commits_after_file_only,
             waits_for_imports,
-            is_first_in_order,
-            is_first_in_component,
+            precedence,
             is_first_in_round,
             has_unshared_variances,
             cycle_members,
@@ -815,8 +822,7 @@ impl<'s> Task<'s> {
         can_recheck_early.set(false);
         commits_after_file_only.set(false);
         waits_for_imports.set(false);
-        is_first_in_order.set(false);
-        is_first_in_component.set(false);
+        precedence.set(Precedence::Behind);
         is_first_in_round.set(false);
         has_unshared_variances.set(false);
         cycle_members.get_mut().clear();

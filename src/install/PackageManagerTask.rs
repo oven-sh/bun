@@ -215,7 +215,7 @@ impl Task {
 
                     let crate::network_task::Callback::PackageManifest {
                         loaded_manifest,
-                        is_extended_manifest,
+                        format,
                         registry,
                         ..
                     } = &mut network.callback
@@ -231,7 +231,7 @@ impl Task {
                         name.slice(),
                         loaded_manifest.take(),
                         *temp_dir,
-                        *is_extended_manifest,
+                        *format,
                     ) {
                         Ok(v) => v,
                         Err(err) => {

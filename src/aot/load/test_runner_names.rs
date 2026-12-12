@@ -160,7 +160,7 @@ struct Flavor {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Runner {
+pub(crate) enum Runner {
     Bun,
     Vitest,
 }
@@ -545,19 +545,23 @@ pub(crate) fn import_used_names<'s>(
     request: &mut TransformRequest<'_, 's>,
     file_of_run: FileOfTestRun,
 ) -> TreeChange {
-    let is_of_vitest = file_of_run.has_globals_of_vitest
+    let runner = if file_of_run.has_globals_of_vitest
         || imports(request, atoms, |module| module == MODULE_OF_VITEST)
-        || writes_import_of_values(request.hir, atoms.intern(MODULE_OF_VITEST));
-    let module = if is_of_vitest {
-        MODULE_OF_VITEST
+        || writes_import_of_values(request.hir, atoms.intern(MODULE_OF_VITEST))
+    {
+        Runner::Vitest
     } else {
-        MODULE
+        Runner::Bun
+    };
+    let module = match runner {
+        Runner::Vitest => MODULE_OF_VITEST,
+        Runner::Bun => MODULE,
     };
     let given = (0u32..).zip(Jest::GLOBALS);
-    let asks_flavor_of_run = file_of_run.may_load_below_vitest && !is_of_vitest;
-    let given = given.filter(|(_, name)| match is_of_vitest {
-        true => !Jest::is_of_bun_only(name),
-        false => asks_flavor_of_run || !Jest::is_of_vitest_only(name),
+    let asks_flavor_of_run = file_of_run.may_load_below_vitest && runner == Runner::Bun;
+    let given = given.filter(|(_, name)| match runner {
+        Runner::Vitest => !Jest::is_of_bun_only(name),
+        Runner::Bun => asks_flavor_of_run || !Jest::is_of_vitest_only(name),
     });
     let (bits, given): (Vec<u32>, Vec<&[u8]>) = given
         .map(|(index, name)| (1u32 << index, name.as_bytes()))
@@ -565,7 +569,7 @@ pub(crate) fn import_used_names<'s>(
     let names: Vec<Atom> = given.iter().map(|name| atoms.intern(name)).collect();
     let uses = find_uses(request, &names);
     let is_entry_point = file_of_run.is_entry_point;
-    let hoisting = hoisted_mocks::plan(request, atoms, is_of_vitest, is_entry_point);
+    let hoisting = hoisted_mocks::plan(request, atoms, runner, is_entry_point);
     let names_of_chai = NamesOfChai::new(atoms);
     if uses.is_empty() && hoisting.is_none() && !names_of_chai.are_imported_in(request.hir) {
         return TreeChange::Unchanged;
@@ -622,7 +626,7 @@ pub(crate) fn import_used_names<'s>(
             write_use_of_either_runner(&mut file, atoms, expression, atoms_of_use, asked);
             continue;
         }
-        let is_of_vitest_alone = !is_of_vitest && Jest::is_of_vitest_only(text);
+        let is_of_vitest_alone = runner == Runner::Bun && Jest::is_of_vitest_only(text);
         let lacks_name = match is_of_vitest_alone {
             true => Runner::Bun,
             false => Runner::Vitest,
@@ -672,7 +676,7 @@ pub(crate) fn import_used_names<'s>(
     let is_used = |name: usize| uses.iter().any(|&(_, used)| used == name);
     let has_name = |name: usize| {
         let text = core::str::from_utf8(given[name]).unwrap_or("");
-        is_of_vitest || !Jest::is_of_vitest_only(text)
+        runner == Runner::Vitest || !Jest::is_of_vitest_only(text)
     };
     let used = (0..names.len()).filter(|&name| is_used(name) && has_name(name));
     let used: Vec<usize> = used.collect();

@@ -175,6 +175,24 @@ pub(crate) mod prefer_mock_promise_shorthand {
         file.mentions("Promise") && mentions_any(file, &const { mention_bits(METHODS) })
     }
 
+    enum Mocked {
+        ReturnValue,
+        Implementation,
+    }
+
+    /// The value returned by a function with no parameters. A rest parameter doesn't count.
+    fn returned_by(expr: Expr<'_>) -> Option<Expr<'_>> {
+        let func = (expr.as_fn())
+            .filter(|it| !expr.is_parenthesized() && it.params().iter().all(Param::is_rest))?;
+        match func.body() {
+            FnBody::Expr(e) => Some(e),
+            _ => match statements_of(func)?.next()?.kind() {
+                StmtKind::Return(argument) => argument,
+                _ => None,
+            },
+        }
+    }
+
     pub(crate) fn run_once<'a>(ctx: &Ctx<'a, '_>) {
         let methods = find_names(ctx.file, &METHODS);
         for node in (ctx.file.exprs_of_kind(ExprTag::Call)).take_while(|_| !methods.is_empty()) {
@@ -183,40 +201,19 @@ pub(crate) mod prefer_mock_promise_shorthand {
             else {
                 continue;
             };
-            let (is_once, is_implementation) = match property_name.bytes() {
-                b"mockReturnValue" => (false, false),
-                b"mockReturnValueOnce" => (true, false),
-                b"mockImplementation" => (false, true),
-                b"mockImplementationOnce" => (true, true),
+            let (is_once, mocked) = match property_name.bytes() {
+                b"mockReturnValue" => (false, Mocked::ReturnValue),
+                b"mockReturnValueOnce" => (true, Mocked::ReturnValue),
+                b"mockImplementation" => (false, Mocked::Implementation),
+                b"mockImplementationOnce" => (true, Mocked::Implementation),
                 _ => continue,
             };
-            // The value returned by a function with no parameters. A rest parameter doesn't count.
-            let arg_expr = match expr.as_fn().filter(|_| is_implementation) {
-                _ if !is_implementation => Some(expr),
-                Some(func)
-                    if !expr.is_parenthesized() && func.params().iter().all(Param::is_rest) =>
-                {
-                    match func.body() {
-                        FnBody::Expr(e) => Some(e),
-                        _ => match statements_of(func)
-                            .and_then(|mut it| it.next())
-                            .map(Stmt::kind)
-                        {
-                            Some(StmtKind::Return(argument)) => argument,
-                            _ => None,
-                        },
-                    }
-                }
-                _ => None,
+            let (arg_span, arg_expr) = match mocked {
+                Mocked::ReturnValue => (None, Some(expr)),
+                Mocked::Implementation => (Some(expr.span()), returned_by(expr)),
             };
             if let Some(arg_expr) = arg_expr {
-                report(
-                    is_once,
-                    property_span,
-                    is_implementation.then(|| expr.span()),
-                    arg_expr,
-                    ctx,
-                );
+                report(is_once, property_span, arg_span, arg_expr, ctx);
             }
         }
     }

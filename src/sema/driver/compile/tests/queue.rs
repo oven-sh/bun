@@ -3,7 +3,7 @@ use crate::Report;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use crate::compile::{CompileRequest, FileWork};
 use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
-use bun_sema::check::{Checker, Requested};
+use bun_sema::check::{Checker, Precedence, Requested};
 use bun_sema::hir::ExprId;
 use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
 use bun_sema::util::SharedSort;
@@ -329,7 +329,7 @@ fn a_search_of_every_module_that_cannot_end_stops_at_once() {
             }
             let mut searches = searches.lock();
             if searches.len() < asking.len() {
-                checker.set_first_in_order(false, false);
+                checker.set_precedence(Precedence::Behind);
             }
             let searched = checker.search_exports_of_every_module();
             searches.push((searched, checker.was_discarded()));
@@ -559,7 +559,7 @@ fn is_tree_freed(frees_trees: bool) -> bool {
     let text = "export const a = 1;";
     with_program(&[("main.ts", text)], &["./main.ts"], 1, |program| {
         let (files, main) = (program.files(), program.file("main.ts"));
-        assert!(files.module(main).is_leaf);
+        assert!(files.module(main).is_leaf());
         assert!(!files.hir(main).stmts.is_empty());
         let options = PassOptions {
             frees_trees,
@@ -885,7 +885,7 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
                     }
                     let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
                         let (path, reader) = readers[part];
-                        checker.set_first_in_order(false, false);
+                        checker.set_precedence(Precedence::Behind);
                         checker.set_requested(Requested::All);
                         drop(checker.check_file(reader));
                         found.lock().push((path, checker.was_discarded()));
@@ -971,7 +971,7 @@ fn measuring_cyclic_variances_returns_unused_ids() {
                         return;
                     }
                     let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
-                        checker.set_first_in_order(false, false);
+                        checker.set_precedence(Precedence::Behind);
                         checker.set_first_in_round(false);
                         checker.set_requested(Requested::All);
                         drop(checker.check_file(readers[part]));

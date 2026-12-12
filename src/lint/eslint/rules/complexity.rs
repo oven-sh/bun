@@ -4,11 +4,18 @@ use bun_lint::utils::string_utils::upper_case_first;
 use bun_lint::utils::{ast_utils, is_assignment_target, oxlint};
 use rustc_hash::FxHashMap;
 
+/// The `variant` option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Classic,
+    Modified,
+}
+
 /// Enforce a maximum cyclomatic complexity allowed in a program.
 pub struct Complexity {
     /// `None` means nothing is too complex.
     threshold: Option<usize>,
-    is_modified: bool,
+    variant: Variant,
 }
 
 const COMPLEX: &Message = &Message::new(
@@ -129,12 +136,12 @@ impl Complexity {
         let Some(threshold) = self.threshold.filter(|it| complexity > *it) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // ESLint 8 reports the whole node.
         let is_8 = cx.language().eslint_major < 9;
         let (name, loc) = match owner {
             // oxlint's span includes the parentheses.
-            Node::Member(member) if is_oxlint => (
+            Node::Member(member) if tool == Tool::Oxlint => (
                 b"class field initializer".to_vec(),
                 member
                     .init()
@@ -147,17 +154,17 @@ impl Complexity {
             Node::Func(func) if func.kind() == FnKind::StaticBlock => {
                 let whole = func.span();
                 // oxlint reports the whole block.
-                match is_oxlint {
-                    true => (b"class static block".to_vec(), whole),
-                    false if is_8 => (b"Class static block".to_vec(), whole),
-                    false => {
+                match tool {
+                    Tool::Oxlint => (b"class static block".to_vec(), whole),
+                    Tool::Eslint if is_8 => (b"Class static block".to_vec(), whole),
+                    Tool::Eslint => {
                         let keyword = Span::new(whole.start, whole.start + "static".len() as u32);
                         (b"Class static block".to_vec(), keyword)
                     }
                 }
             }
             // oxlint reports the whole function.
-            Node::Func(func) if is_oxlint => (
+            Node::Func(func) if tool == Tool::Oxlint => (
                 oxlint::get_function_name_with_kind(func),
                 func.estree_span(),
             ),
@@ -213,7 +220,7 @@ impl Rule for Complexity {
                     .or_else(|| object.usize("max")),
                 None => Some(THRESHOLD_DEFAULT),
             },
-            is_modified: object.str("variant") == Some("modified"),
+            variant: if object.str("variant") == Some("modified") { Variant::Modified } else { Variant::Classic },
         }
     }
 
@@ -241,9 +248,9 @@ impl Rule for Complexity {
         if self.threshold == Some(0) {
             on = on.funcs().members();
         }
-        match self.is_modified {
-            true => on.stmts(&[StmtTag::Switch]),
-            false => on.cases(),
+        match self.variant {
+            Variant::Modified => on.stmts(&[StmtTag::Switch]),
+            Variant::Classic => on.cases(),
         }
     }
 
@@ -258,7 +265,7 @@ impl Rule for Complexity {
             // A default value in the target of a destructuring assignment.
             // oxlint doesn't count it.
             Some(None) => {
-                !cx.language().is_oxlint
+                !cx.language().is_oxlint()
                     && cx.language().eslint_major >= 9
                     && matches!(e.parent(), Node::Expr(_) | Node::Prop(_))
                     && is_assignment_target(e)

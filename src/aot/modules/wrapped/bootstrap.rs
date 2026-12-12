@@ -4,6 +4,7 @@ use super::{
 };
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table;
+use crate::ir::generated::ECMAMode;
 use crate::known_helpers::{Helper, KnownFunction, KnownReference};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
@@ -295,13 +296,15 @@ impl Finder<'_, '_> {
             }
             names.push(name);
         }
+        let scope = self.bound.fns[function.idx()].scope;
+        let mode = match self.bound.is_strict_scope(scope) {
+            true => ECMAMode::Strict,
+            false => ECMAMode::Sloppy,
+        };
         (marks.len() <= 1 && self.bound.is_stable_binding(key)).then_some(ModuleObject {
             literal,
             id: key,
-            mark: marks.first().copied(),
-            is_mark_strict: self
-                .bound
-                .is_strict_scope(self.bound.fns[function.idx()].scope),
+            mark: marks.first().map(|&mark| (mark, mode)),
         })
     }
 

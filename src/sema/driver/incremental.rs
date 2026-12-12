@@ -156,6 +156,8 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
             (bun_core::Global::package_json_version_with_revision, built),
             (request.cwd, request.threads, host.is_case_sensitive()),
             DecimalOptions::of_process().has_literals(),
+            DecimalOptions::of_process().has_literals()
+                && DecimalOptions::of_process().has_operators(),
             (
                 options.is_build,
                 options.is_only_checked,

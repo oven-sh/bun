@@ -2,8 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
-async function run(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+async function run(cmd: string[], env = {}) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
@@ -14,12 +14,20 @@ describe.each([
 ])("%s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;
+  let symbols: string;
 
   beforeAll(async () => {
     dir = tempDir("threads-compiled-owners", {});
-    executable = join(String(dir), isWindows ? "program.exe" : "program");
-    const fixture = join(import.meta.dir, "compiled-owners-fixture.js");
-    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+    async function compile(fixture: string) {
+      const outfile = join(String(dir), fixture.split(".")[0] + (isWindows ? ".exe" : ""));
+      const result = await run([bunExe(), "compile", ...flags, join(import.meta.dir, fixture), "--outfile", outfile]);
+      expect(result).toMatchObject({ exitCode: 0 });
+      return outfile;
+    }
+    [executable, symbols] = await Promise.all([
+      compile("compiled-owners-fixture.js"),
+      compile("compiled-owners-symbols-fixture.ts"),
+    ]);
   }, 120_000);
 
   afterAll(() => dir[Symbol.dispose]());
@@ -40,6 +48,28 @@ describe.each([
     "storesOfAllSurviveGrowth",
     "loopsGoOnWhileAnotherThreadAppends",
   ])("%s", async name => {
-    expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    expect(await run([executable, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    "factoryKeepsFieldsOfOthers",
+    "comparisonSeesNewField",
+    "clearMeetsInsertions",
+    "walkGoesOnBehindClear",
+    "joinedKeysAreFound",
+    "idsAreClaimedOnce",
+    "atomicsTellLowestIntegersFromNone",
+    "reservationHidesNoEntry",
+  ])("%s", async name => {
+    expect(await run([symbols, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  });
+
+  // Each makes over 30,000 stores.
+  test.each(["oldObjectsKeepNewExtensions", "undefinedFieldsKeepTheirPlaces"])("%s, by the stub", async name => {
+    const counts = join(String(dir), name + ".txt");
+    const result = await run([symbols, name], { BUN_JSC_aotCountsPath: counts, BUN_JSC_verifyGC: "1" });
+    expect(result).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    const lines = (await Bun.file(counts).text()).split("\n").filter(line => line.includes("StoreSharedField"));
+    expect(lines.reduce((sum, line) => sum + parseInt(line), 0)).toBeWithin(1, 8000);
   });
 });

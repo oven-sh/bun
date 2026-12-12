@@ -1,4 +1,5 @@
 // Deep equality of objects whose keys are in another order takes linear time in a compiled program.
+// Runs alone: it judges by the time of comparisons that take milliseconds.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";

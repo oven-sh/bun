@@ -1,11 +1,17 @@
 const { test, vi } = require('bun:test');
+// Processor time, as other projects are built meanwhile. Windows counts it in steps of 15.6 ms.
+const now = () => {
+  if (process.platform === 'win32') return performance.now();
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
 const calls = async n => {
-  const start = performance.now();
+  const start = now();
   const all = [];
   for (let i = 0; i < n; i++) { all.push(import('./m.mjs')); all.push(import('./plain.mjs')); require('./c.cjs'); }
   if (false) for (let i = 0; i < n; i++) require('./c.cjs');
   await Promise.all(all);
-  return performance.now() - start;
+  return now() - start;
 };
 test('calls of import() under way under a mock', async () => {
   vi.doMock('./m.mjs', () => ({ word: 'mock' }));

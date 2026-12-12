@@ -1,4 +1,5 @@
 use bun_ast::{Kind, Log};
+use bun_options_types::aot_options::AotOptions;
 use bun_sema::check::aot::Effect;
 use bun_sema::fold::{FoldError, FoldErrorKind};
 use bun_sema::hir::{ExprId, ExprKind, File, ParenId, PatId};
@@ -15,7 +16,8 @@ use super::{
 };
 use crate::compile::link_program;
 use crate::compile::testing::{
-    BUNDLED_LIBS, TestProject, default_settings, with_loaded_build, with_project_view,
+    BUNDLED_LIBS, TestProject, default_settings, with_loaded_build, with_loaded_build_and_options,
+    with_loaded_test_run, with_project_view,
 };
 use crate::emit::EmitError;
 use crate::link::LinkError;
@@ -260,6 +262,34 @@ fn missing_and_ambiguous_exports_stop_build() {
         ("b.ts", "export const x = 2;\n"),
     ]);
     assert_eq!(kinds_and_codes(&ambiguous), [(Kind::Err, 100201)]);
+}
+
+#[test]
+fn refused_data_is_reported_as_data_and_a_test_run_says_nothing_of_it() {
+    let files = [
+        ("main.js", "import data from \"./data.json\";\ndata;\n"),
+        ("data.json", "{"),
+    ];
+    let in_place = AotOptions {
+        runs_in_place: true,
+        ..AotOptions::default()
+    };
+    for aot in [AotOptions::default(), in_place] {
+        let log =
+            with_loaded_build_and_options(&files, &default_settings(), aot, |build, loaded| {
+                assert!(build.bind_modules(loaded).is_ok());
+                written(take_diagnostics(build))
+            });
+        // The second is what the parser said.
+        let expected = [(Kind::Err, 100164), (Kind::Warn, 0)];
+        assert_eq!(kinds_and_codes(&log), expected, "{:?}", describe(&log));
+    }
+    // It throws where the file is loaded.
+    let log = with_loaded_test_run(&files, &default_settings(), |build, loaded| {
+        assert!(build.bind_modules(loaded).is_ok());
+        written(take_diagnostics(build))
+    });
+    assert!(log.msgs.is_empty(), "{:?}", describe(&log));
 }
 
 #[test]

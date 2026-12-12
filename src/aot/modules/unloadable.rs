@@ -346,8 +346,9 @@ fn add_transitive_importers(
 }
 
 fn is_refused_data(input: &BindInput<'_, '_>, file: FileId) -> bool {
-    parsed_source(input.files, file)
-        .is_some_and(|source| source.parse_failure.is_some() && source.refused_at.is_some())
+    parsed_source(input.files, file).is_some_and(|source| {
+        source.parse_failure.is_some() && source.refusal_thrown_by_executable().is_some()
+    })
 }
 
 /// The parser refuses the text, so nothing of the file runs.

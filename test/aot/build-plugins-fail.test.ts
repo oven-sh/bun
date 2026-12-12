@@ -116,6 +116,55 @@ buildBothWays("compile/aot/plugins of Bun.build that fail", {
     plugins: [`build.onLoad({ filter: /a\\.json$/ }, () => ({ contents: "{ nonsense", loader: "json" }));`],
     fails: "",
   },
+  "JSON that does not parse, for a file, with the loader in the answer and without": {
+    files: {
+      "main.ts": `import a from "./a.json"; import b from "./b.json"; console.log(a, b);`,
+      "a.json": "{}",
+      "b.json": "{}",
+    },
+    plugins: [
+      `build.onLoad({ filter: /a\\.json$/ }, () => ({ contents: '{"a": }', loader: "json" }));
+build.onLoad({ filter: /b\\.json$/ }, () => ({ contents: '{"b": }' }));`,
+    ],
+    fails: "Unexpected }",
+    errors: [
+      `TS100164: "a.json" could not be parsed as json: Unexpected }`,
+      `TS100164: "b.json" could not be parsed as json: Unexpected }`,
+    ],
+  },
+  "data that does not parse, in a namespace, for each loader of data": {
+    files: {
+      "main.ts": `// @ts-nocheck
+import json from "virtual:json"; import jsonc from "virtual:jsonc"; import json5 from "virtual:json5"; import toml from "virtual:toml"; import yaml from "virtual:yaml"; import xml from "virtual:xml";
+console.log(json, jsonc, json5, toml, yaml, xml);`,
+    },
+    plugins: [
+      `const texts: Record<string, string> = { json: '{"a": }', jsonc: '{"a": }', json5: "{a: }", toml: "= 1", yaml: "a: [1, 2", xml: "<a><b></a>" };
+build.onResolve({ filter: /^virtual:/ }, (args: any) => ({ path: args.path.slice(8), namespace: "virtual" }));
+build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => ({ contents: texts[args.path], loader: args.path }));`,
+    ],
+    fails: "Unexpected }",
+    errors: [
+      `TS100164: "virtual:json" could not be parsed as json: Unexpected }`,
+      `TS100164: "virtual:json5" could not be parsed as json5: Unexpected token`,
+      `TS100164: "virtual:jsonc" could not be parsed as jsonc: Unexpected }`,
+      `TS100164: "virtual:toml" could not be parsed as toml: Expected a key but found '='`,
+      `TS100164: "virtual:xml" could not be parsed as xml: Expected closing tag </b> but found </a>`,
+      `TS100164: "virtual:yaml" could not be parsed as yaml: Unexpected token`,
+    ],
+  },
+  "data that does not parse is one error for all the files that import it directly, by whatever names": {
+    files: {
+      "main.ts": `// @ts-nocheck\nimport all, { a } from "virtual:data"; import "./other"; console.log(all, a);`,
+      "other.ts": `// @ts-nocheck\nimport "virtual:data"; import { b } from "virtual:data"; console.log(b);`,
+    },
+    plugins: [
+      `build.onResolve({ filter: /^virtual:/ }, (args: any) => ({ path: args.path.slice(8), namespace: "virtual" }));
+build.onLoad({ filter: /.*/, namespace: "virtual" }, async () => ({ contents: '{"a": }', loader: "json" }));`,
+    ],
+    fails: "Unexpected }",
+    errors: [`TS100164: "virtual:data" could not be parsed as json: Unexpected }`],
+  },
   "a name that the text of the plugin does not export": {
     files,
     plugins: [`build.onLoad({ filter: /a\\.ts$/ }, () => ({ contents: "export const b = 1;", loader: "ts" }));`],

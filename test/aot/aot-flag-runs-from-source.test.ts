@@ -106,7 +106,7 @@ test("a function whose stack frame is too large stops the build, and --aot runs 
 });
 
 describe("what stops a build stops the run, and is printed as the build prints it", () => {
-  const stopped: Record<string, { text: string; code: string }> = {
+  const stopped: Record<string, { text: string; code: string; files?: Record<string, string> }> = {
     "a type error": { text: `console.log("ran"); const port: number = "8080"; console.log(port);`, code: "TS2322" },
     "an import that does not resolve": { text: `console.log("ran"); import("./nowhere.ts");`, code: "TS2307" },
     "a store to a built-in that always runs": {
@@ -119,12 +119,23 @@ describe("what stops a build stops the run, and is printed as the build prints i
       text: `import type { int32 } from "bun"; console.log("ran"); function half(n: int32): number { return n / 2; } const given: number[] = JSON.parse("[3]"); console.log(half(given[0]!));`,
       code: "TS100031",
     },
+    "a file of JSON that does not parse": {
+      text: `import data from "./data.json"; console.log("ran", data);`,
+      code: "TS100164",
+      files: { "data.json": `{"a": }` },
+    },
+    "a file of TOML that does not parse": {
+      text: `// @ts-ignore\nimport data from "./data.toml"; console.log("ran", data);`,
+      code: "TS100164",
+      files: { "data.toml": `= 1` },
+    },
   };
   test.concurrent.each(Object.keys(stopped))("%s", async name => {
     using dir = tempDir("aot-flag-runs-from-source", {
       "tsconfig.json": tsconfig,
       "bun.d.ts": `declare module "bun" { type int32 = number & { readonly "bun.int32"?: true }; }`,
       "main.ts": declarations + stopped[name].text,
+      ...stopped[name].files,
     });
     const errors = (said: string) => said.split("\n").filter(line => line.startsWith("error: "));
     const built = await bun(

@@ -81,8 +81,8 @@ use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
 use crate::load::source_provider::{SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
-    FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
-    parsed_source_mut,
+    DataRefusal, FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName,
+    SourceKind, parsed_source_mut,
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
@@ -1811,8 +1811,11 @@ impl CodeHost for LoadHost<'_> {
                     web_assembly: parsed.web_assembly,
                     said_where_type_is_written: (is_refused_under_type && !is_named_as_code)
                         .then_some(said_of_text),
+                    refused: parsed.failure.is_some().then_some(DataRefusal {
+                        loader,
+                        thrown_by_executable_at: parsed.failed_at,
+                    }),
                     parse_failure: parsed.failure,
-                    refused_at: parsed.failed_at.map(|place| (loader, place)),
                     byte_count: text.len(),
                     ..ParsedSource::new(SourceKind::Data, loader)
                 })),
@@ -1856,8 +1859,11 @@ impl CodeHost for LoadHost<'_> {
                         payload: Some(Box::new(ParsedSource {
                             plugin_module: source.plugin_module.take(),
                             parse_failure: Some(failure),
-                            refused_at: (source.refused_at.take())
-                                .filter(|_| is_read_by_nobody_later),
+                            refused: source.refused.take().map(|refusal| DataRefusal {
+                                thrown_by_executable_at: (refusal.thrown_by_executable_at)
+                                    .filter(|_| is_read_by_nobody_later),
+                                ..refusal
+                            }),
                             said_where_type_is_written: source.said_where_type_is_written.take(),
                             byte_count: text.len(),
                             ..ParsedSource::new(SourceKind::Program, Loader::Js)
@@ -1892,8 +1898,11 @@ impl CodeHost for LoadHost<'_> {
                 payload: Some(Box::new(ParsedSource {
                     plugin_module,
                     parse_failure: is_refused_by_json_parse.then(|| failure.to_vec()),
-                    refused_at: is_blank_json_of_executable
-                        .then(|| (Loader::Json, bun_ast::Location::default())),
+                    refused: is_refused_by_json_parse.then(|| DataRefusal {
+                        loader: Loader::Json,
+                        thrown_by_executable_at: is_blank_json_of_executable
+                            .then(bun_ast::Location::default),
+                    }),
                     byte_count: text.len(),
                     ..ParsedSource::new(SourceKind::Program, Loader::Js)
                 })),

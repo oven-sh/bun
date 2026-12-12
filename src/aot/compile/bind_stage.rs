@@ -1388,7 +1388,7 @@ fn keep_where_parsers_refused_data(
     let is_kept = |file: FileId| left_out.files.binary_search(&file).is_err();
     for &file in files.compiled_files().iter().filter(|&&file| is_kept(file)) {
         let source = parsed_source(files, file);
-        let Some((loader, place)) = source.and_then(|it| it.refused_at.as_ref()) else {
+        let Some((loader, place)) = source.and_then(|it| it.refusal_thrown_by_executable()) else {
             continue;
         };
         let said_by_bun_run = source
@@ -1399,12 +1399,12 @@ fn keep_where_parsers_refused_data(
             &b"\""[..],
             paths.display_path,
             b"\" could not be parsed as ",
-            type_attribute_of(*loader).as_bytes(),
+            type_attribute_of(loader).as_bytes(),
         ]
         .concat();
         provider.keep_where_text_is_refused(&RefusedText {
             path: paths.public_path,
-            is_syntax_error: *loader == Loader::Json,
+            is_syntax_error: loader == Loader::Json,
             message: said_by_bun_run.unwrap_or(&message),
             line: place.line,
             column: place.column,

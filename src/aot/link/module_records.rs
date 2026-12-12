@@ -1229,7 +1229,7 @@ impl RecordBuilder<'_, '_, '_> {
         let stands_for_text_that_nobody_could_read =
             parsed_source(files, file.file).is_some_and(|it| {
                 it.parse_failure.is_some()
-                    && (it.refused_at.is_some()
+                    && (it.refusal_thrown_by_executable().is_some()
                         || graph.is_found_by_computed_names_alone(file.file))
             });
         if (fragment.throws_at_load || stands_for_text_that_nobody_could_read)

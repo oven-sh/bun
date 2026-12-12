@@ -4,6 +4,7 @@
 
 const ObjectKeys = Object.keys;
 const ArrayIsArray = Array.isArray;
+const StringPrototypeIndexOf = String.prototype.indexOf;
 
 // Matches Node's sensitiveHeaders marker used by node:http2.
 const kSensitiveHeaders = Symbol.for("nodejs.http2.sensitiveHeaders");
@@ -89,7 +90,7 @@ const kNoHeaderFlags = String.fromCharCode(0);
 
 // RFC 9114 §4.2 forbids NUL in field values.
 function assertNoNulInValue(key: string, value: string) {
-  if (value.indexOf("\0") !== -1) {
+  if (StringPrototypeIndexOf.$call(value, "\0") !== -1) {
     throw $ERR_INVALID_CHAR("header content", key);
   }
 }

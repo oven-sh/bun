@@ -323,9 +323,8 @@ int us_nq_stream_send_headers(lsquic_stream_t *s, const char *buf, size_t len,
     size_t i = 0;
     if (expected < 0 || expected > US_NQ_MAX_HEADERS) return -1;
     while (i < len) {
-        /* The caller's pair count is authoritative: latin1 encoding of the
-         * NUL-joined buffer maps U+0100-style code points onto the delimiter,
-         * which would otherwise splice extra headers out of one user value
+        /* hdrs[] has room for `expected` pairs, so a buffer that has more
+         * pairs than it declares is refused
          * (node/src/node_http_common-inl.h bails the same way on n >= count_). */
         if (count >= expected) return -1;
         size_t name_off = i;

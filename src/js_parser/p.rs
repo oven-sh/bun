@@ -457,6 +457,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) symbol_call_uses: Vec<js_ast::SymbolCallUse>,
     /// Sorted by location.
     pub(crate) original_branches: Vec<crate::visit::substitute::OriginalBranch>,
+    /// The function declarations with `@__NO_SIDE_EFFECTS__`.
+    pub(crate) annotated_functions: Vec<Ref>,
 
     // These are for handling ES6 imports and exports
     pub(crate) esm_import_keyword: bun_ast::Range,
@@ -3047,6 +3049,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         member_in_scope.ref_,
                                     );
                                 }
+
+                                self.symbols[existing_idx]
+                                    .set_call_can_be_unwrapped_if_unused(false);
 
                                 // "function foo() {} { var foo; }"
                                 if depth == 0
@@ -8486,6 +8491,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             import_symbol_property_uses: Default::default(),
             symbol_call_uses: Vec::new(),
             original_branches: Vec::new(),
+            annotated_functions: Vec::new(),
             esm_import_keyword: bun_ast::Range::NONE,
             esm_export_keyword: bun_ast::Range::NONE,
             enclosing_class_keyword: bun_ast::Range::NONE,

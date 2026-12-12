@@ -165,7 +165,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match stmt.data {
             js_ast::StmtData::SFunction(mut s) if !self.options.ignore_dce_annotations => {
                 s.func.flags |= Flags::Function::HasNoSideEffectsComment;
-                if let Some(name) = s.func.name {
+                if self.annotated_functions.is_empty() && !self.options.reassigns_annotated_function
+                {
+                    self.options.reassigns_annotated_function =
+                        bun_core::strings::contains(self.source.contents(), b"eval(");
+                }
+                if let Some(name) = s.func.name
+                    && !self.options.reassigns_annotated_function
+                {
+                    self.annotated_functions.push(name.ref_);
                     self.symbols[name.ref_.inner_index() as usize]
                         .set_call_can_be_unwrapped_if_unused(true);
                 }

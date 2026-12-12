@@ -3937,6 +3937,31 @@ describe("bundler", () => {
       run: [{ stdout: stdout(ignoreDCEAnnotations) }, { file: "/entry.js", stdout: stdout(true) }],
     });
   }
+  itBundled("dce/NoSideEffectsCommentOnReplacedFunction", {
+    files: {
+      "/entry.js": `require("./var.cjs"); require("./eval.cjs");`,
+      "/var.cjs": `/* @__NO_SIDE_EFFECTS__ */ function f() {} { var f = console.log; } f(1);`,
+      "/eval.cjs": `/* @__NO_SIDE_EFFECTS__ */ function f() {} eval("f = console.log"); f(2);`,
+    },
+    run: { stdout: "1\n2" },
+  });
+  for (const bundling of [true, false]) {
+    itBundled(`dce/NoSideEffectsCommentOnReassignedFunction${bundling ? "" : "NoBundle"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          /* @__NO_SIDE_EFFECTS__ */ function f() {}
+          replace();
+          f(1);
+          /* @__PURE__ */ f("REMOVE");
+          function replace() { [f] = [console.log]; }
+          console.log(2);
+        `,
+      },
+      bundling,
+      minifySyntax: true,
+      run: { stdout: "1\n2" },
+    });
+  }
   itBundled("dce/NoSideEffectsComment", {
     files: {
       "/entry.ts": /* ts */ `

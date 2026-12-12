@@ -381,7 +381,7 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
     // What comes out of the program's own stream has no type unless the program gave it one.
     set_type_of_body_blob(
         &blob,
-        blob::BlobContentType::Owned(content_type.slice().into()),
+        blob::BlobContentType::owned(content_type.slice()),
         facts.contains(BodyFacts::NATIVE_STREAM),
     );
 }

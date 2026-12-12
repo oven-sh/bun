@@ -271,6 +271,28 @@ export { join };
     });
   });
 
+  test.each([
+    ["a.conf", `declare const value: {\n    a: number;\n};\nexport = value;\n`],
+    ["a.ts", `export declare const a = "written";\n`],
+  ])("a plugin makes data of %s", async (entryPoint, types) => {
+    using dir = tempDir("build-api-dts-data", {
+      "tsconfig.json": project["tsconfig.json"],
+      [entryPoint]: `export const a = "written";\n`,
+    });
+    const built = await Bun.build({
+      entrypoints: [join(String(dir), entryPoint)],
+      format: "cjs",
+      dts: true,
+      plugins: [
+        {
+          name: "data",
+          setup: build => void build.onLoad({ filter: /./ }, () => ({ contents: "a: 1", loader: "yaml" })),
+        },
+      ],
+    });
+    expect(await built.outputs.find(it => it.path.endsWith("a.d.ts"))?.text()).toBe(types);
+  });
+
   test("cannot be used with compile", () => {
     expect(() => Bun.build({ entrypoints: ["./index.ts"], compile: true, dts: true })).toThrow(
       "dts cannot be used with compile",

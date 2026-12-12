@@ -733,6 +733,7 @@ name = "bun_global_allocator"
 version = "0.0.0"
 dependencies = [
  "bun_malloc",
+ "libc",
 ]
 
 [[package]]
@@ -748,6 +749,7 @@ name = "bun_highway"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_alloc",
  "bun_pod",
 ]
 
@@ -1308,6 +1310,7 @@ dependencies = [
  "bun_semver",
  "bun_sort",
  "bun_text_diff",
+ "bun_zstd",
  "smallvec",
 ]
 

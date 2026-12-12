@@ -83,7 +83,11 @@ pub fn mi_heap_malloc_auto_align(heap: &'static Heap, size: usize, align: usize)
 }
 
 #[inline(always)]
-fn allocate_aligned<const ZERO: bool>(heap: Target, size: usize, align: usize) -> *mut c_void {
+pub(crate) fn allocate_aligned<const ZERO: bool>(
+    heap: Target,
+    size: usize,
+    align: usize,
+) -> *mut c_void {
     match align.is_power_of_two() {
         true => block::allocate::<ZERO>(heap, size, align),
         false => block::fail(EINVAL),
@@ -91,7 +95,7 @@ fn allocate_aligned<const ZERO: bool>(heap: Target, size: usize, align: usize) -
 }
 
 #[inline(always)]
-unsafe fn reallocate_aligned(
+pub(crate) unsafe fn reallocate_aligned(
     heap: Target,
     p: *mut c_void,
     size: usize,
@@ -249,13 +253,95 @@ pub unsafe extern "C" fn mi_strndup(text: *const c_char, limit: usize) -> *mut c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new() -> Option<&'static Heap> {
-    Heap::new(None)
+    mi_heap_new_in_arena(None)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<&'static Heap> {
-    Heap::new(arena)
+    Heap::new(arena).or_else(|| os::outlast_refusal(0, || Heap::new(arena)))
 }
+
+/// Only a build with domains exports these, so that what sorts its allocations links with no other.
+#[cfg_attr(mordant, allow(unused_pub))] // Only that build calls them.
+mod domains {
+    use super::*;
+    use crate::domain;
+
+    fn new(domain: usize, is_typed: bool) -> Option<&'static Heap> {
+        let heap = domain::ENABLED.then(|| Heap::new(None))??;
+        if domain::enter(heap, domain, is_typed).is_none() {
+            // SAFETY: nobody else has it.
+            unsafe { heap.destroy() };
+            return None;
+        }
+        Some(heap)
+    }
+
+    /// A block of the heap is never at an address where one of another domain was. `None` where there is no such domain.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_heap_new_in_domain(domain: usize) -> Option<&'static Heap> {
+        new(domain, false)
+    }
+
+    /// Like `mi_heap_new_in_domain`. Nor is it where a block of another heap or another size class was. Has no blocks
+    /// that are aligned to more than 64 KiB, and cannot be destroyed.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_heap_new_typed(domain: usize) -> Option<&'static Heap> {
+        new(domain, true)
+    }
+
+    /// For a heap that lives as long as the process. Returns whether that makes it quicker to find.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_heap_make_permanent(heap: &'static Heap) -> bool {
+        heap.make_permanent()
+    }
+
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    #[inline(never)]
+    pub extern "C" fn mi_heap_zalloc(heap: &'static Heap, size: usize) -> *mut c_void {
+        block::allocate::<true>(Some(heap), size, 1)
+    }
+
+    #[cfg_attr(bun_hardened_malloc, unsafe(export_name = "mi_heap_zalloc_aligned"))]
+    pub extern "C" fn mi_heap_zalloc_aligned_for_c(
+        heap: &'static Heap,
+        size: usize,
+        align: usize,
+    ) -> *mut c_void {
+        mi_heap_zalloc_aligned(heap, size, align)
+    }
+
+    /// How many bytes a live block has from the address on, which need not be its start. 0 if no such block
+    /// starts in the 16 MiB before.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_usable_size_from(p: *const c_void) -> usize {
+        block::usable_size_from(p.addr())
+    }
+
+    /// The domain of an address, whether or not a block is there. -1 if it is not the allocator's.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_of(p: *const c_void) -> c_int {
+        match domain::of(p.addr()) {
+            Some(domain) => domain as c_int,
+            None if Page::containing(p.addr()).is_some() => 0,
+            None => -1,
+        }
+    }
+
+    /// How much more may be mapped under the limits of the process, for blocks of any size or only for small ones.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_room(for_small_blocks: bool) -> usize {
+        crate::os::address_space_left((!for_small_blocks).then_some(usize::MAX))
+    }
+
+    /// The addresses that nothing but the allocator may choose.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_windows(start: &mut *mut c_void, end: &mut *mut c_void) {
+        *start = ptr::without_provenance_mut(domain::START);
+        *end = ptr::without_provenance_mut(domain::END);
+    }
+}
+pub use domains::*;
 
 /// The heap of `mi_malloc`.
 pub fn mi_heap_main() -> &'static Heap {
@@ -372,9 +458,11 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         is_pinned,
         is_zero,
         is_exclusive,
+        sparse_in: None,
     };
     // SAFETY: caller contract.
-    *out = unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
+    let adopt = || unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
+    *out = adopt().or_else(|| os::outlast_refusal(0, adopt));
     out.is_some()
 }
 

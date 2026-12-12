@@ -1,9 +1,11 @@
 use std::borrow::Cow;
+use std::io::Write;
 
 use bun_alloc::Arena;
 use bun_aot::statistics::{LimitId, LimitValues};
 use bun_ast::expr::Data;
 use bun_ast::{E, Expr, G, Loc, Log, StoreRef};
+use bun_core::fmt::format_json_string_utf8;
 use bun_core::strings::{is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8};
 use bun_sema::atom::{Atom, Interner, number_to_string};
 use bun_sema::hir_from_data::DataValue;
@@ -461,6 +463,57 @@ pub(crate) fn data_value_from_expr<'s>(
     let mut builder = DataValueBuilder::new(arena, atoms);
     write_expr(root, scratch, &mut builder)?;
     Ok(builder.finish())
+}
+
+/// JSON that has the type of `value`. What JSON lacks, like a date in TOML, is `{}`.
+pub(crate) fn write_json_with_type_of(
+    value: &Data,
+    depth: u8,
+    scratch: &Arena,
+    json: &mut Vec<u8>,
+) {
+    match value {
+        // The type checker gives up on a file that is nested too deeply.
+        _ if depth == u8::MAX => json.extend(b"{}"),
+        Data::ENull(_) => json.extend(b"null"),
+        Data::EBoolean(_) => json.extend(b"true"),
+        Data::ENumber(_) => json.push(b'0'),
+        Data::EString(_) => json.extend(b"\"\""),
+        Data::EArray(array) => {
+            json.push(b'[');
+            let mut written = set_in(scratch);
+            for item in array.items.iter() {
+                let start = json.len();
+                write_json_with_type_of(&item.data, depth + 1, scratch, json);
+                match written.insert(bun_wyhash::hash(&json[start..])) {
+                    true => json.push(b','),
+                    false => json.truncate(start),
+                }
+            }
+            json.push(b']');
+        }
+        Data::EObject(object) => {
+            json.push(b'{');
+            for property in object.properties.iter() {
+                let (Some(key), Some(value)) = (&property.key, &property.value) else {
+                    continue;
+                };
+                let Ok(key) = property_key(key).and_then(|it| property_key_text(it, scratch))
+                else {
+                    continue;
+                };
+                let _ = write!(
+                    json,
+                    "{}:",
+                    format_json_string_utf8(&key, Default::default())
+                );
+                write_json_with_type_of(&value.data, depth + 1, scratch, json);
+                json.push(b',');
+            }
+            json.push(b'}');
+        }
+        _ => json.extend(b"{}"),
+    }
 }
 
 #[cfg(test)]

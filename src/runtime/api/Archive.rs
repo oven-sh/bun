@@ -1274,7 +1274,6 @@ impl Archive {
 // Generic Async Task Infrastructure
 // ============================================================================
 
-#[expect(clippy::large_enum_variant, reason = "there is one for each task")]
 enum Operation {
     Extract {
         path: Box<[u8]>,

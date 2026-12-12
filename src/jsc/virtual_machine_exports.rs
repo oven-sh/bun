@@ -1,5 +1,7 @@
 use core::ffi::c_void;
 
+use crate::generated_bindgen::virtual_machine_exports::RustDomains;
+use crate::webcore::structured_clone::Message;
 use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::String as BunString;
 use bun_sourcemap::SourceProviderMap;
@@ -207,4 +209,41 @@ pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
     crate::virtual_machine::STRING_ALLOCATION_LIMIT
         .store(limit, core::sync::atomic::Ordering::Relaxed);
     prev
+}
+
+/// The domain of a fresh allocation of each kind, or -1 in a build without domains.
+pub(crate) fn rust_domains_for_testing() -> RustDomains {
+    #[cfg(bun_hardened_malloc)]
+    fn domain_of<T>(block: *const T) -> i32 {
+        bun_alloc::mimalloc::mi_domain_of(block.cast())
+    }
+    #[cfg(not(bun_hardened_malloc))]
+    fn domain_of<T>(_: *const T) -> i32 {
+        -1
+    }
+    #[repr(align(64))]
+    struct Aligned {
+        _bytes: [u8; 64],
+    }
+    let arena = bun_alloc::MimallocArena::new();
+    let mut shrunk = Vec::<u8>::with_capacity(4096);
+    shrunk.resize(100, 0);
+    shrunk.shrink_to_fit();
+    RustDomains {
+        vec_u8: domain_of(Vec::<u8>::with_capacity(64).as_ptr()),
+        shrunk_vec_u8: domain_of(shrunk.as_ptr()),
+        blob_type: domain_of(
+            crate::webcore_types::BlobContentType::owned(&b"text/x-other"[..])
+                .as_slice()
+                .as_ptr(),
+        ),
+        short_message: domain_of(Message::empty().bytes().as_ptr()),
+        vec_u16: domain_of(Vec::<u16>::with_capacity(64).as_ptr()),
+        vec_u32: domain_of(Vec::<u32>::with_capacity(64).as_ptr()),
+        box_usize: domain_of(&raw const *Box::new(0usize)),
+        apart_box: domain_of(&raw const *bun_alloc::ApartBox::new(0usize)),
+        apart_zeroed: bun_alloc::try_apart_zeroed::<Aligned>()
+            .map_or(-1, |block| domain_of(&raw const *block)),
+        arena: domain_of(&raw const *arena.alloc(0usize)),
+    }
 }

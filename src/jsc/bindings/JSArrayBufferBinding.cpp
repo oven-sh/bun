@@ -95,11 +95,11 @@ extern "C" ArrayBufferContents* JSC__JSArrayBuffer__tryTransferContents(JSArrayB
     return source.transferTo(globalObject->vm(), contents) ? new ArrayBufferContents(WTF::move(contents)) : nullptr;
 }
 
-static Ref<ArrayBuffer> adopt(ArrayBufferContents* contents) { return ArrayBuffer::create(WTF::move(*std::unique_ptr<ArrayBufferContents>(contents))); }
+static RefPtr<ArrayBuffer> tryAdopt(ArrayBufferContents* contents) { return ArrayBuffer::tryCreateFromContents(WTF::move(*std::unique_ptr<ArrayBufferContents>(contents))); }
 
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCreate(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& contents) { return wrap(globalObject, ArrayBuffer::tryCreate(contents.span())); }
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCopy(JSArrayBuffer* source, JSGlobalObject* globalObject) { return wrap(globalObject, ArrayBuffer::tryCreate(*source->impl())); }
-extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdopt(JSGlobalObject* globalObject, ArrayBufferContents* contents) { return wrap(globalObject, adopt(contents)); }
+extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdopt(JSGlobalObject* globalObject, ArrayBufferContents* contents) { return wrap(globalObject, tryAdopt(contents)); }
 
 // It takes over `bytes`, which are from the default allocator.
 extern "C" EncodedJSValue JSC__JSArrayBuffer__adoptAsShared(Zig::GlobalObject* globalObject, const FfiSlice<uint8_t>& bytes, bool asNodeBuffer)
@@ -124,7 +124,7 @@ extern "C" ArrayBufferContents* JSC__ArrayBufferContents__tryClone(const ArrayBu
 
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCreateResizable(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& contents, uint64_t maxByteLength)
 {
-    auto buffer = ArrayBuffer::tryCreate(contents.len, 1, maxByteLength);
+    auto buffer = ArrayBuffer::tryCreate(contents.len, 1, maxByteLength, ArrayBufferContents::InitializationPolicy::ZeroInitialize, &globalObject->vm());
     if (buffer)
         memcpySpan(buffer->mutableSpan(), contents.span());
     return wrap(globalObject, WTF::move(buffer));
@@ -156,7 +156,13 @@ extern "C" EncodedJSValue JSC__JSArrayBufferView__create(JSGlobalObject* globalO
 
 extern "C" EncodedJSValue JSC__JSArrayBufferView__createOfContents(JSGlobalObject* globalObject, JSC::JSType type, ArrayBufferContents* contents, uint64_t byteOffset, uint64_t length)
 {
-    return createView(globalObject, type, adopt(contents), byteOffset, &length);
+    auto buffer = tryAdopt(contents);
+    if (!buffer) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    return createView(globalObject, type, buffer.releaseNonNull(), byteOffset, &length);
 }
 
 template<typename Source>

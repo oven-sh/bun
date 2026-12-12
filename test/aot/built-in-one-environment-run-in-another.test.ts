@@ -107,6 +107,7 @@ console.log({ a: { b: { c: 1 } } });
     "build/.env": "NODE_ENV=development\nBUN_ENV=development\n",
     "build/.env.development": "PUBLIC_MODE=development\n",
     "build/.env.production": "PUBLIC_MODE=production\n",
+    "build/.env.test": "PUBLIC_MODE=test\n",
     "build/names-it.env": "NODE_ENV=staging\n",
     "build/api.ts": `process.chdir("node_modules");
 await Bun.build({ entrypoints: ["../main.jsx"], ...JSON.parse(process.argv[2]) });`,
@@ -139,22 +140,27 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
 
   test.each([
     [{}, [], shipped],
-    [{ NODE_ENV: "" }, [], shipped],
-    [{ NODE_ENV: "production" }, [], shipped],
-    [{ NODE_ENV: "production", BUN_ENV: "" }, [], shipped],
-    [{ NODE_ENV: "development" }, [], development],
-    [{ BUN_ENV: "development" }, [], development],
-    [{}, ['--define=process.env.NODE_ENV="development"'], development],
+    [{ NODE_ENV: "development" }, [], shipped],
+    [{ BUN_ENV: "development" }, [], shipped],
+    [{ NODE_ENV: "test" }, ["--env=inline"], inlines],
+    [{}, ["--env-file=names-it.env"], shipped],
     [{}, ["--env=PUBLIC_*"], inlines],
-    [{}, ["--env=PUBLIC_*", '--define=process.env.NODE_ENV="production"'], inlines],
-    [{ NODE_ENV: "production" }, ["--env=PUBLIC_*"], inlines],
-    [{ NODE_ENV: "" }, ["--env=inline"], inlines],
-    [{}, ["--env-file=names-it.env"], development.replace("development", "staging")],
+    [{}, ["--development"], development],
+    [{ NODE_ENV: "production" }, ["--development", "--env=PUBLIC_*"], development.replace("undefined", "development")],
+    [{}, ['--define=process.env.NODE_ENV="development"'], development],
+    [{}, ["--env=inline", '--define=process.env.NODE_ENV="staging"'], inlines.replace("production", "staging")],
+    [
+      {},
+      ["--env=PUBLIC_*", '--define=process.env.NODE_ENV="test"'],
+      development.replace(/development|undefined/g, "test"),
+    ],
+    [{}, ['--define=import.meta.env.NODE_ENV="development"'], shipped],
     [{}, ["--compile-exec-argv=--env-file=named.env"], shipped.replace("no .env", "named.env")],
     [{}, ["--compile-autoload-dotenv"], shipped.replace("no .env", ".env")],
     [{}, ["--compile-autoload-dotenv", "--compile-autoload-bunfig"], readsBoth],
-    [{}, ["--compile-in-place"], asPlainCompile],
-    [{}, ["--no-aot"], asPlainCompile],
+    [{}, ["--compile-in-place"], readsBoth],
+    [{}, ["--no-aot"], readsBoth],
+    [{}, ["--no-aot", "--development"], asPlainCompile],
   ])("%j bun compile %j", (env, flags, stdout) =>
     slot(async () => {
       const command = (executable: string) => ["compile", ...flags, "main.jsx", "--outfile", executable];
@@ -165,9 +171,11 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
   test.each([
     [{}, { compile: { aot: true } }, shipped],
     [{}, { compile: { aot: true }, env: "PUBLIC_*" }, inlines],
-    [{ NODE_ENV: "development" }, { compile: { aot: true } }, development],
+    [{ NODE_ENV: "development" }, { compile: { aot: true } }, shipped],
+    [{ NODE_ENV: "production" }, { compile: { aot: true }, development: true }, development],
     [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
     [{}, { compile: {} }, asPlainCompile],
+    [{}, { compile: {}, development: false }, readsBoth],
   ])("%j Bun.build(%j)", (env, { compile, ...others }, stdout) =>
     slot(async () => {
       const command = (outfile: string) => ["api.ts", JSON.stringify({ ...others, compile: { ...compile, outfile } })];
@@ -188,6 +196,23 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
     }),
   );
 
+  test.each([
+    [[], "default"],
+    [["--development"], "development"],
+  ])("bun compile %j takes the %j export of a package", (flags, expected) =>
+    slot(async () => {
+      using dir = tempDir("aot-defaults-condition", {
+        "main.js": `import condition from "conditional";\nconsole.log(condition);\n`,
+        "node_modules/conditional/package.json": `{ "type": "module", "exports": { "development": "./development.js", "default": "./default.js" } }`,
+        "node_modules/conditional/development.js": `export default "development";`,
+        "node_modules/conditional/default.js": `export default "default";`,
+      });
+      const executable = join(String(dir), isWindows ? "program.exe" : "program");
+      built(await spawned([bunExe(), "compile", ...flags, "main.js", "--outfile", executable], String(dir), bunEnv));
+      expect((await spawned([executable], String(dir), bunEnv)).stdout.trim()).toBe(expected);
+    }),
+  );
+
   test("code that is loaded from disk reads NODE_ENV when it runs", () =>
     slot(async () => {
       using dir = tempDir("aot-defaults-from-disk", {
@@ -201,34 +226,51 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
       expect(stdout.trim()).toBe("set by the program");
     }));
 
-  const onBothThreads = (line: string) => [line, line];
-  const hides = onBothThreads("Something went wrong! .env.production");
-  const shows = onBothThreads("the error page .env.development");
   test.each([
-    [{}, { unset: hides, development: shows, production: hides }],
-    [{ NODE_ENV: "development" }, { unset: shows, development: shows, production: hides }],
-  ])("%j at the build: a server whose handler throws, by NODE_ENV at the run", (env, expected) =>
+    [[], "production"],
+    [["--no-aot"], "production"],
+    [["--development"], "development"],
+  ])("bun compile %j: the .env file is that of NODE_ENV at the run, or else .env.%s", (flags, mode) =>
     slot(async () => {
-      using dir = tempDir("aot-defaults-server", {
-        "build/main.js": `if (Bun.isMainThread) new Worker(new URL("./main.js", import.meta.url));
-using server = Bun.serve({ port: 0, fetch() { throw new Error("private"); } });
-const text = await (await fetch(server.url)).text();
-console.log(text.includes("private") ? "the error page" : text, Bun.env.FROM_FILE);
-`,
+      using dir = tempDir("aot-defaults-dotenv", {
+        "build/main.js": `import "./worker.js";\nnew Worker(new URL("./worker.js", import.meta.url));\n`,
+        "build/worker.js": `console.log(process.env.NODE_ENV, Bun.env.FROM_FILE, Bun.env.ONLY_FOR_DEVELOPMENT);\n`,
         "run/.env": "NODE_ENV=development\n",
-        "run/.env.development": "FROM_FILE=.env.development\n",
+        "run/.env.development": "FROM_FILE=.env.development\nONLY_FOR_DEVELOPMENT=set\n",
         "run/.env.production": "FROM_FILE=.env.production\n",
       });
       const executable = join(String(dir), isWindows ? "program.exe" : "program");
-      const command = [bunExe(), "compile", "--compile-autoload-dotenv", "main.js", "--outfile", executable];
-      built(await spawned(command, join(String(dir), "build"), { ...bunEnv, ...env }));
-      const under = async (NODE_ENV?: string) =>
-        (await spawned([executable], join(String(dir), "run"), { ...bunEnv, NODE_ENV })).stdout.trim().split(/\r?\n/);
+      const command = [bunExe(), "compile", ...flags, "--compile-autoload-dotenv", "main.js", "worker.js"];
+      built(await spawned([...command, "--outfile", executable], join(String(dir), "build"), bunEnv));
+      const under = async (NODE_ENV?: string, BUN_ENV?: string) =>
+        (await spawned([executable], join(String(dir), "run"), { ...bunEnv, NODE_ENV, BUN_ENV })).stdout
+          .trim()
+          .split(/\r?\n/);
+      const onBothThreads = (file: string) =>
+        Array(2).fill(`${mode} .env.${file} ${file === "development" ? "set" : undefined}`);
       expect({
         unset: await under(),
+        empty: await under("", ""),
         development: await under("development"),
         production: await under("production"),
-      }).toEqual(expected);
+      }).toEqual({
+        unset: onBothThreads(mode),
+        empty: onBothThreads(mode),
+        development: onBothThreads("development"),
+        production: onBothThreads("production"),
+      });
     }),
   );
+
+  test("a server whose handler throws sends nothing of the error", () =>
+    slot(async () => {
+      using dir = tempDir("aot-defaults-server", {
+        "main.js": `using server = Bun.serve({ port: 0, fetch() { throw new Error("private"); } });
+console.log(await (await fetch(server.url)).text());
+`,
+      });
+      const executable = join(String(dir), isWindows ? "program.exe" : "program");
+      built(await spawned([bunExe(), "compile", "main.js", "--outfile", executable], String(dir), bunEnv));
+      expect((await spawned([executable], String(dir), bunEnv)).stdout.trim()).toBe("Something went wrong!");
+    }));
 });

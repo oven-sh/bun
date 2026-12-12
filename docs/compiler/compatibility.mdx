@@ -14,7 +14,7 @@ The differences come from doing the work at build time. The executable only cont
 | [Reads files next to its source](#files-beside-your-code)         | Embed them with `--asset`                  |
 | [Starts a copy of itself](#start-a-copy-of-your-program)          | Leave the script path out of the arguments |
 | [Imports a path it builds at runtime](#dynamic-imports)           | Start the path with a folder               |
-| [Reads `process.env.NODE_ENV`](#build-time-constants)             | It's `production` unless the build sets it |
+| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Pass `--development` for `development`     |
 | [Needs `.env` or `bunfig.toml`](#config-files) at runtime         | Turn them on when you build                |
 | [Patches built-ins](#built-in-objects-are-read-only) like `Array` | Add methods instead of replacing them      |
 | [Uses `eval` or `new Function`](#code-from-strings)               | Keep that code out of hot paths            |
@@ -194,7 +194,7 @@ Next.js and Angular load your pages by dynamic paths. [Libraries](/compiler/libr
 
 ## Build-time constants
 
-The build replaces `process.env.NODE_ENV`, `process.env.BUN_ENV`, `process.platform` and `process.arch` with their values. `NODE_ENV` is `production` unless you set it when you build, and a `.env` file doesn't count. Setting it when you run the executable doesn't change `process.env.NODE_ENV`:
+The build replaces `process.env.NODE_ENV`, `process.env.BUN_ENV`, `process.platform` and `process.arch` with their values. `process.env.NODE_ENV` is `production`, even if you set `NODE_ENV` when you build or run:
 
 ```ts env.ts icon="/icons/typescript.svg"
 console.log(process.env.NODE_ENV);
@@ -208,15 +208,13 @@ bun compile ./env.ts && NODE_ENV=development ./env
 production
 ```
 
-For a development build, set it when you build:
+For a development build, pass `--development`:
 
 ```bash terminal icon="terminal"
-NODE_ENV=development bun compile ./env.ts
+bun compile ./env.ts --development
 ```
 
-Other ways to read the variable, like `const { NODE_ENV } = process.env` or `Bun.env.NODE_ENV`, still get the value at runtime. Keep setting it there as well.
-
-In a production build, `Bun.serve()` doesn't send the [development error page](/runtime/http/error-handling) unless you run the executable with another `NODE_ENV`, like `development`.
+Other ways to read the variable, like `const { NODE_ENV } = process.env` or `Bun.env.NODE_ENV`, still get the value at runtime. So does code that the executable loads from disk. Keep setting it there as well.
 
 ## Config files
 
@@ -225,6 +223,8 @@ The executable doesn't read `.env` or `bunfig.toml` from the folder it runs in. 
 ```bash terminal icon="terminal"
 bun compile ./server.ts --compile-autoload-dotenv --compile-autoload-bunfig
 ```
+
+A production build reads `.env.production` unless you set `NODE_ENV` when you run it.
 
 ## Built-in objects are read-only
 

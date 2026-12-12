@@ -3579,6 +3579,17 @@ declare module "bun" {
     env?: "inline" | "disable" | `${string}*`;
 
     /**
+     * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
+     * the value of `process.env.NODE_ENV`, the JSX runtime, the `.env` files and the `"development"`
+     * export condition. It doesn't change `minify`.
+     *
+     * Equivalent CLI flag: `--development`
+     *
+     * @default false with `compile.aot`. Otherwise `NODE_ENV` chooses.
+     */
+    development?: boolean;
+
+    /**
      * Whether to enable minification.
      *
      * Use `true`/`false` to enable/disable all minification options. Alternatively,
@@ -4182,8 +4193,7 @@ declare module "bun" {
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
      *
-     * `process.env.NODE_ENV` is `"production"` unless Bun was started with another value or `define`
-     * sets one. A `.env` file doesn't count.
+     * The build is for production unless `development` is `true`.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *

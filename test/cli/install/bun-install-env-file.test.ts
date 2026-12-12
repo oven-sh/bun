@@ -138,7 +138,6 @@ describe("bun install .env loading (#12011)", () => {
     ["NODE_ENV=production", { NODE_ENV: "production" }, "PROD"],
     ["NODE_ENV=test", { NODE_ENV: "test" }, "TESTSUFFIX"],
     ["BUN_ENV=test", { BUN_ENV: "test", NODE_ENV: "production" }, "TESTSUFFIX"],
-    ["NODE_ENV=development and an empty BUN_ENV", { BUN_ENV: "", NODE_ENV: "development" }, "DEV"],
     ["no NODE_ENV", {}, "PROD"],
   ];
   test.concurrent.each(modes)("default files with %s", async (_label, env, token) => {

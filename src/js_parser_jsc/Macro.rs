@@ -12,6 +12,7 @@ use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
+use bun_options_types::bundle_enums::ForceNodeEnv;
 use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
@@ -154,10 +155,18 @@ fn call_macro(
 
     Output::flush();
 
-    static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        // SAFETY: the contract of `MacroContext::new`.
-        let transpiler = unsafe { &*transpiler };
+    // One script can build for several modes, and each has its own `.env` files.
+    static MODE_OF_THE_PROCESS: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
+    static PRODUCTION: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
+    static DEVELOPMENT: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
+    // SAFETY: the contract of `MacroContext::new`.
+    let transpiler = unsafe { &*transpiler };
+    let thread = match transpiler.options.env.node_env {
+        ForceNodeEnv::Unspecified => &MODE_OF_THE_PROCESS,
+        _ if transpiler.options.production => &PRODUCTION,
+        _ => &DEVELOPMENT,
+    };
+    let thread = thread.get_or_init(|| {
         let cli_args = TransformOptions::clone(transpiler.options.cli_args());
         start_thread(transpiler.env().clone_loaded()?, cli_args)
     });

@@ -100,6 +100,8 @@ const rejected: [string[], string][] = [
   [["compile", "--no-aot", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
+  [["compile", "--development", "--production"], "--development cannot be used with --production"],
+  [["build", "--development", "--app"], "--development cannot be used with --app"],
   [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
   [
     ["compile", `--target=${other}`],

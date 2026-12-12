@@ -10,6 +10,10 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>
+</ParamField>
+
 <ParamField path="--bytecode" type="boolean">
   Use a bytecode cache when compiling
 </ParamField>
@@ -293,7 +297,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--compile-in-place" type="boolean">
   With <code>--aot</code>: keep modules at their paths on disk and load anything that wasn't compiled from there. The
-  executable only runs on the machine that built it, and has the defaults of a build without <code>--aot</code>
+  executable only runs on the machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">

@@ -13,7 +13,7 @@ use bun_bundler::options::{self, OutputFile};
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::unfinished_file::UnfinishedFile;
-use bun_core::{Environment, Output};
+use bun_core::{Environment, Output, env_var};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
 #[cfg(windows)]
@@ -134,7 +134,15 @@ pub fn apply_standalone_runtime_flags(
     use bun_options_types::schema::api::DotEnvBehavior;
     let disable_env = graph.flags.contains(Flags::DISABLE_DEFAULT_ENV_FILES);
     b.options.env.disable_default_env_files = disable_env;
-    b.options.env.defaults_to_production = graph.flags.contains(Flags::BUILT_FOR_PRODUCTION);
+    // Not from `b.env`, where a `Worker` also finds what the `.env` files of its parent set.
+    let started_with = [env_var::BUN_ENV.get(), env_var::NODE_ENV.get()];
+    let started_with = started_with.into_iter().flatten().find(|it| !it.is_empty());
+    if graph.flags.contains(Flags::BUILT_FOR_PRODUCTION)
+        && started_with.is_none_or(|mode| mode == b"production")
+    {
+        b.options.set_production(true);
+        b.resolver.opts.set_production(true);
+    }
     // `disable` also drops `--env-file`, and inlines `NODE_ENV` into code from disk.
     b.options.env.behavior = if disable_env && graph.compiled_program.is_none() {
         DotEnvBehavior::disable
@@ -1186,7 +1194,7 @@ bitflags::bitflags! {
         const HAS_LINKED_BYTECODE_PAYLOAD   = 1 << 13;
         /// After the linked-payload record: the record of the program compiled ahead of time (`compiled_program.rs`).
         const HAS_COMPILED_PROGRAM          = 1 << 14;
-        /// `Bun.serve` and the choice of `.env` files take production unless `NODE_ENV` says otherwise at startup.
+        /// Started without `NODE_ENV`, the executable reads `.env.production`. Its children would inherit the variable.
         const BUILT_FOR_PRODUCTION          = 1 << 15;
         // _padding: u16
     }

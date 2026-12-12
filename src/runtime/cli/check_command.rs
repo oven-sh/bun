@@ -66,6 +66,7 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
+    development: bool,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -113,6 +114,9 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!(
         "--define <k=v>...  With --aot: substitute k with v while parsing, like <b>bun compile --define<r>"
+    ),
+    clap::param!(
+        "--development      With --aot: check a development build, like <b>bun compile --development<r>"
     ),
     clap::param!("--disallow-code-generation-from-strings <level>?"),
     clap::param!("--trim"),
@@ -193,6 +197,7 @@ fn parse(args: &[&ZStr]) -> Options {
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
+        development: parsed.flag(b"--development"),
         ..Default::default()
     };
     if !options.aot {

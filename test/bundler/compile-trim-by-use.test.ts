@@ -389,10 +389,9 @@ const files = {
     });
 
     test("a server that calls reload() answers as the whole executable does", async () => {
-      const inDevelopment = (built: Build) => run([built.executable], folder, { ...env, NODE_ENV: "development" });
-      const whole = await inDevelopment(await build("reloads.ts", "--aot"));
+      const whole = await started(await build("reloads.ts", "--aot", "--development"));
       expect(whole.stdout).toStartWith("reloaded\n");
-      expect(await inDevelopment(await trimmed("reloads.ts"))).toEqual(whole);
+      expect(await started(await trimmed("reloads.ts", "--development"))).toEqual(whole);
     });
 
     test("reload() never needs the development server, whatever its routes ask for: what is reached", async () => {

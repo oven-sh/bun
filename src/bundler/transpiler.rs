@@ -303,6 +303,7 @@ impl<'a> Transpiler<'a> {
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
+        use {dot_env::DotEnvFileSuffix, options::ForceNodeEnv};
         if self.options.defines_loaded {
             return Ok(());
         }
@@ -318,17 +319,24 @@ impl<'a> Transpiler<'a> {
         });
         let defines_node_env = defined_node_env.is_some();
 
-        let mut is_production = self.options.env.defaults_to_production
-            && matches!(
-                defined_node_env,
-                None | Some(b"\"production\"" | b"'production'")
-            )
-            && self.default_to_production()?;
+        let unquoted = defined_node_env.map(|value| strings::trim(value, b" \"'"));
+        let mode = match (self.options.env.node_env, unquoted) {
+            (ForceNodeEnv::Unspecified, _) => None,
+            (_, Some(b"production")) => Some(DotEnvFileSuffix::Production),
+            (_, Some(b"development")) => Some(DotEnvFileSuffix::Development),
+            (_, Some(b"test")) => Some(DotEnvFileSuffix::Test),
+            (ForceNodeEnv::Production, _) => Some(DotEnvFileSuffix::Production),
+            (ForceNodeEnv::Development, _) => Some(DotEnvFileSuffix::Development),
+        };
+        if let Some(mode) = mode {
+            self.env_mut().load_process()?;
+            self.env_mut().set_node_env(mode)?;
+        }
 
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        is_production |= env_loader.is_production();
+        let mut is_production = env_loader.is_production();
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
@@ -350,8 +358,12 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        let mut is_development = false;
-        if had_explicit_node_env {
+        let mut is_development = mode == Some(DotEnvFileSuffix::Development);
+        if is_development && self.options.env.node_env == ForceNodeEnv::Development {
+            // The compiler and the type checker only take the conditions that were asked for.
+            (self.options.custom_conditions).push(Box::from(&b"development"[..]));
+        }
+        if mode.is_none() && had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
                 if !node_env.is_empty() {
                     if let Some(s) = node_env[0].data.value.e_string() {
@@ -377,24 +389,9 @@ impl<'a> Transpiler<'a> {
         Ok(())
     }
 
-    /// The mode chooses among the `.env` files, so they don't choose the mode. A file of `--env-file` can.
-    fn default_to_production(&mut self) -> crate::Result<bool> {
-        use bun_options_types::schema::api::DotEnvBehavior;
-        let env = self.env_mut();
-        env.load_process()?;
-        let env_files: Vec<&[u8]> = self.options.env.files.iter().map(|f| &**f).collect();
-        let (no_entries, suffix) = (Vec::new(), dot_env::DotEnvFileSuffix::Production);
-        env.load(&dot_env::DirEntryKeys(no_entries), &env_files, suffix, true)?;
-        if env.given_node_env().is_some() {
-            return Ok(false);
-        }
-        // Only for a build. The children of an executable would inherit the variable.
-        if self.options.env.behavior != DotEnvBehavior::LoadAllWithoutInlining {
-            env.set_production()?;
-        }
-        self.options.set_production(true);
-        self.resolver.opts.set_production(true);
-        Ok(true)
+    /// Whether this is a production build, as opposed to `NODE_ENV=production` in a process that runs code.
+    pub fn builds_for_production(&self) -> bool {
+        self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
     }
 
     /// The resolver

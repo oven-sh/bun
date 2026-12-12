@@ -821,6 +821,12 @@ pub(crate) fn defines_from_transform_options(
             &framework.prefix,
             bump,
         )?;
+        // A mode that is written out goes before the one of the environment.
+        for key in [&b"process.env.NODE_ENV"[..], b"process.env.BUN_ENV"] {
+            if user_defines.contains(key) {
+                environment_defines.swap_remove(key);
+            }
+        }
     }
 
     if behavior != api::DotEnvBehavior::LoadAllWithoutInlining {
@@ -1410,7 +1416,7 @@ impl<'a> BundleOptions<'a> {
         self.rewrite_jest_for_tests
     }
 
-    pub(crate) fn set_production(&mut self, value: bool) {
+    pub fn set_production(&mut self, value: bool) {
         if self.force_node_env == ForceNodeEnv::Unspecified {
             self.production = value;
             self.jsx.development = !value;
@@ -2008,8 +2014,8 @@ pub struct Env {
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
 
-    /// Production holds where the process, `--env-file` and `--define` name no `NODE_ENV`.
-    pub defaults_to_production: bool,
+    /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
+    pub node_env: ForceNodeEnv,
 }
 
 impl Default for Env {
@@ -2019,7 +2025,7 @@ impl Default for Env {
             prefix: Box::default(),
             files: Box::default(),
             disable_default_env_files: false,
-            defaults_to_production: false,
+            node_env: ForceNodeEnv::Unspecified,
         }
     }
 }

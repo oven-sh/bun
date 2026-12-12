@@ -5,6 +5,7 @@ use bun_aot::report;
 use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped_files};
 use bun_core::{Global, Output};
 use bun_options_types::aot_options::{AotOptions, DependencyTypeErrors, ExplainSet};
+use bun_options_types::bundle_enums::ForceNodeEnv;
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api;
 use bun_sema::util::SharedSort;
@@ -26,6 +27,7 @@ pub(super) fn reject_flags_requiring_aot(options: &Options) {
         ),
         (!options.defines.is_empty(), "--define"),
         (options.trim, "--trim"),
+        (options.development, "--development"),
     ];
     if let Some((_, flag)) = flags.iter().find(|(is_given, _)| *is_given) {
         usage_error(format_args!("{flag} requires --aot"));
@@ -104,6 +106,10 @@ fn set_compile_context(ctx: &mut ContextData, options: &Options, cwd: &[u8]) {
     bundler_options.inline_entrypoint_import_meta_main = true;
     bundler_options.outfile = Box::from(&b"program"[..]);
     bundler_options.compile_autoload_bunfig = false;
+    bundler_options.node_env = match options.development {
+        true => ForceNodeEnv::Development,
+        false => ForceNodeEnv::Production,
+    };
     let mut aot = AotOptions {
         explain,
         thread_count: NonZeroU32::new(u32::try_from(options.threads).unwrap_or(u32::MAX)),

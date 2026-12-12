@@ -4392,6 +4392,13 @@
           "multiple": false
         },
         {
+          "name": "development",
+          "description": "Set NODE_ENV=development",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "compile",
           "description": "Generate a standalone Bun executable containing your bundled code",
           "hasValue": false,

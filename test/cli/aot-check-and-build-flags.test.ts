@@ -68,10 +68,28 @@ console.log(result.success, result.logs.filter(log => String(log.message).includ
   }, 120_000);
 });
 
+test.concurrent.skipIf(!!unsupported).each([
+  [[], 0],
+  [["--development"], 1],
+])(
+  "bun check --aot %j of an error that only a development build has",
+  async (flags, exitCode) => {
+    using dir = tempDir("aot-check-development", {
+      "a.ts": `declare const process: { env: Record<string, string> };
+if (process.env.NODE_ENV !== "production") console.log(<number>"text");
+`,
+      "tsconfig.json": tsconfig,
+    });
+    expect(await bun(String(dir), "check", "--aot", ...flags, "a.ts")).toMatchObject({ exitCode });
+  },
+  120_000,
+);
+
 describe.concurrent("bun check flags that --aot governs", () => {
   test.each([
     [["--explain", "a.ts"], "error: --explain requires --aot"],
     [["--define", "A=1", "a.ts"], "error: --define requires --aot"],
+    [["--development", "a.ts"], "error: --development requires --aot"],
     [["--aot"], "error: --aot needs an entry point: bun check --aot src/index.ts"],
     [["--aot", "--build"], "error: --aot does not support --build"],
     [

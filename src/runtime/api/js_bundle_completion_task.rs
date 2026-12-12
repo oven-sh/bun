@@ -516,6 +516,9 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
+        if config.node_env != options::ForceNodeEnv::Unspecified && env.is_production() {
+            flags |= StandaloneFlags::BUILT_FOR_PRODUCTION;
+        }
 
         let trim_plan = match compile_ahead_of_time::plan_bundle_trimming(
             compile_options,
@@ -1084,8 +1087,7 @@ impl JSBundleCompletionTask {
         }
 
         transpiler.configure_from_tsconfig();
-        transpiler.options.env.defaults_to_production =
-            (config.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
+        transpiler.options.env.node_env = config.node_env;
         transpiler.configure_defines()?;
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.

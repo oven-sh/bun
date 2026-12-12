@@ -147,8 +147,8 @@ pub struct Loader {
     // allocator dropped — global mimalloc (see PORTING.md §Allocators)
     pub(crate) default_files_loaded: EnumSet<DefaultEnvFile>,
 
-    /// The variables that nothing but `default_files_loaded` set.
-    keys_of_default_files: Map,
+    /// What nothing but the default files set. `None` until they have been looked for.
+    values_of_default_files: Option<Map>,
 
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
@@ -165,8 +165,6 @@ pub struct Loader {
     // Local POD mirror of `bun_s3_signing::S3Credentials` — see type doc above.
     aws_credentials: Option<S3Credentials>,
 }
-
-const NODE_ENV_KEYS: [&[u8]; 2] = [b"BUN_ENV", b"NODE_ENV"];
 
 static DID_LOAD_CCACHE_PATH: AtomicBool = AtomicBool::new(false);
 // Overwritten on every `load_node_js_config` call. NOT set-once despite the
@@ -220,38 +218,37 @@ impl Loader {
     }
 
     /// `BUN_ENV` with fallback to `NODE_ENV` — Bun's env precedence for
-    /// production/test detection. An empty one is not set, and one from a `.env` file comes last.
+    /// production/test detection.
     pub fn get_node_env(&self) -> Option<&[u8]> {
-        (self.given_node_env()).or_else(|| self.first_value_of(NODE_ENV_KEYS.into_iter()))
+        self.get(b"BUN_ENV").or_else(|| self.get(b"NODE_ENV"))
     }
 
-    /// The same, where the process or an `--env-file` sets it.
-    pub fn given_node_env(&self) -> Option<&[u8]> {
-        let is_given = |key: &&[u8]| self.keys_of_default_files.get(key).is_none();
-        self.first_value_of(NODE_ENV_KEYS.into_iter().filter(is_given))
-    }
-
-    fn first_value_of(&self, mut keys: impl Iterator<Item = &'static [u8]>) -> Option<&[u8]> {
-        keys.find_map(|key| self.get(key).filter(|value| !value.is_empty()))
-    }
-
-    /// As if the process had set `NODE_ENV=production`. `Bun.build` starts with the `.env` files of its
-    /// script's mode, so they are chosen again.
-    pub fn set_production(&mut self) -> crate::Result<()> {
-        let keys = core::mem::replace(&mut self.keys_of_default_files, Map::init());
-        keys.map.keys().iter().for_each(|key| self.map.remove(key));
-        for key in NODE_ENV_KEYS {
-            self.map.put(key, b"production")?;
+    /// As if the process had set `NODE_ENV`. `Bun.build` starts with the `.env` files of its script's
+    /// mode, so they are chosen again.
+    pub fn set_node_env(&mut self, suffix: DotEnvFileSuffix) -> crate::Result<()> {
+        let node_env: &[u8] = match suffix {
+            DotEnvFileSuffix::Development => b"development",
+            DotEnvFileSuffix::Production => b"production",
+            DotEnvFileSuffix::Test => b"test",
+        };
+        let loaded = self.values_of_default_files.take();
+        if let Some(loaded) = &loaded {
+            for key in loaded.map.keys() {
+                // The script can have assigned a proxy variable since.
+                if self.map.get(key) == loaded.get(key) {
+                    self.map.remove(key);
+                }
+            }
         }
-        // A `Worker` has the keys of files that only its parent loaded.
-        if core::mem::take(&mut self.default_files_loaded).is_empty() && keys.map.count() == 0 {
+        self.map.put(b"BUN_ENV", node_env)?;
+        self.map.put(b"NODE_ENV", node_env)?;
+        if loaded.is_none() {
             return Ok(());
         }
+        self.default_files_loaded = EnumSet::empty();
         let started_in = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
         match bun_sys::Dir::open(started_in) {
-            Ok(dir) => {
-                self.load_default_files(DotEnvFileSuffix::Production, &dir, dir.fd, &mut Vec::new())
-            }
+            Ok(dir) => self.load_default_files(suffix, &dir, dir.fd, &mut Vec::new()),
             Err(_) => Ok(()),
         }
     }
@@ -567,7 +564,7 @@ impl Loader {
         Loader {
             map,
             default_files_loaded: EnumSet::empty(),
-            keys_of_default_files: Map::init(),
+            values_of_default_files: None,
             custom_files_loaded: StringSet::new(),
             quiet: false,
             quiet_loaded_files: false,
@@ -582,7 +579,9 @@ impl Loader {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: EnumSet::empty(),
-            keys_of_default_files: self.keys_of_default_files.clone_with_allocator()?,
+            values_of_default_files: (self.values_of_default_files.as_ref())
+                .map(Map::clone_with_allocator)
+                .transpose()?,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: false,
             quiet_loaded_files: false,
@@ -598,7 +597,9 @@ impl Loader {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: self.default_files_loaded,
-            keys_of_default_files: self.keys_of_default_files.clone_with_allocator()?,
+            values_of_default_files: (self.values_of_default_files.as_ref())
+                .map(Map::clone_with_allocator)
+                .transpose()?,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
@@ -675,8 +676,10 @@ impl Loader {
             if !skip_default_env {
                 let known = self.map.map.count();
                 self.load_default_files(suffix, dir, bun_sys::Fd::cwd(), &mut value_buffer)?;
-                for key in &self.map.map.keys()[known..] {
-                    self.keys_of_default_files.put(key, b"")?;
+                let loaded = self.values_of_default_files.get_or_insert_with(Map::init);
+                let (keys, values) = (self.map.map.keys(), self.map.map.values());
+                for (key, value) in keys.iter().zip(values).skip(known) {
+                    loaded.put(key, &value.value)?;
                 }
             }
         }

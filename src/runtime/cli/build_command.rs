@@ -551,11 +551,7 @@ impl BuildCommand {
             .prefix
             .clone_from(&ctx.bundler_options.env_prefix);
 
-        if ctx.bundler_options.production {
-            // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
-        }
-
+        this_transpiler.options.env.node_env = ctx.bundler_options.node_env;
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
 
@@ -595,8 +591,8 @@ impl BuildCommand {
         this_transpiler.sync_resolver_opts();
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
-        // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.production || ctx.bundler_options.library {
+        // Allow tsconfig.json overriding, but React's production build has no `jsxDEV`.
+        if this_transpiler.builds_for_production() || ctx.bundler_options.library {
             this_transpiler.options.jsx.development = false;
             this_transpiler.resolver.opts.jsx.development = false;
         }
@@ -644,6 +640,7 @@ impl BuildCommand {
         let opt_output_format = this_transpiler.options.output_format;
         let opt_source_map = this_transpiler.options.source_map;
         let opt_transform_only = this_transpiler.options.transform_only;
+        let builds_for_production = this_transpiler.builds_for_production();
         let env_ptr = this_transpiler.env;
 
         let _watcher;
@@ -989,6 +986,7 @@ impl BuildCommand {
                     if !ctx.bundler_options.compile_autoload_package_json {
                         flags |= Flags::DISABLE_AUTOLOAD_PACKAGE_JSON;
                     }
+                    flags.set(Flags::BUILT_FOR_PRODUCTION, builds_for_production);
                     flags
                 };
                 let trim_plan = match plan_bundle_trimming(

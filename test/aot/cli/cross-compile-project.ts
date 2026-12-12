@@ -14,6 +14,7 @@ export const project = {
     },
   }),
   "app/src/main.ts": `import { dlopen, JSCallback, ptr } from "bun:ffi";
+import { type ChildProcess, fork } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -24,7 +25,7 @@ import note from "../../shared/note.txt" with { type: "file" };
 
 const require = createRequire(import.meta.url);
 const hidden = (text: string) => [...text].reverse().reverse().join("");
-const answerOf = (worker: NodeWorker) => new Promise(resolve => worker.once("message", resolve));
+const answerOf = (other: NodeWorker | ChildProcess) => new Promise(resolve => other.once("message", resolve));
 
 console.log("platform", process.platform, os.platform(), process.arch, os.arch());
 console.log("separators", path.sep, path.delimiter, JSON.stringify(os.EOL));
@@ -38,6 +39,7 @@ console.log("package by a hidden name", require(hidden("tool/plugin")).name);
 console.log("alias by a hidden name", (await import(hidden("@lib/answer.ts"))).answer);
 const tool = require("tool");
 console.log("package", tool.data(), tool.isAbsolute(), tool.lastFolders(), await answerOf(tool.startWorkerOfText()));
+console.log("fork", await answerOf(fork(path.join(import.meta.dir, "kid.ts"))), await answerOf(tool.fork()));
 
 const names = {
   darwin: ["libSystem.B.dylib"],
@@ -114,6 +116,7 @@ parentPort!.postMessage("spins");
 let turns = 0;
 for (;;) turns = (turns + 1) | 0;
 `,
+  "app/src/kid.ts": `process.send!("kid", () => process.disconnect!());\n`,
   "app/src/lib/answer.ts": `export const answer = 42;\n`,
   "app/node_modules/tool/package.json": JSON.stringify({
     name: "tool",
@@ -121,7 +124,9 @@ for (;;) turns = (turns + 1) | 0;
     exports: { ".": "./lib/index.cjs", "./plugin": "./lib/plugin.cjs" },
   }),
   "app/node_modules/tool/lib/index.cjs": `const fs = require("node:fs"), path = require("node:path");
+const { fork } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
+exports.fork = () => fork(path.join(__dirname, "joined.cjs"));
 exports.data = () => fs.readFileSync(path.join(__dirname, "data.txt"), "utf8");
 exports.isAbsolute = () => path.isAbsolute(__filename) && path.normalize(__filename) === __filename;
 exports.lastFolders = () => __dirname.split(path.sep).slice(-3).join();
@@ -129,6 +134,7 @@ exports.startWorkerOfText = () =>
   new Worker("require('node:worker_threads').parentPort.postMessage(require('node:path').basename(String.raw\`" + __filename + "\`));", { eval: true });
 `,
   "app/node_modules/tool/lib/plugin.cjs": `exports.name = "plugin";\n`,
+  "app/node_modules/tool/lib/joined.cjs": `process.send("joined", () => process.disconnect());\n`,
   "app/node_modules/tool/lib/data.txt": "data",
   "shared/above.ts": `export const above = () => import.meta.path;\n`,
   "shared/job.ts": `import { parentPort } from "node:worker_threads";\nparentPort!.postMessage("job");\n`,
@@ -162,6 +168,7 @@ export function outputOn(platform: string, arch: string) {
     "package by a hidden name plugin",
     "alias by a hidden name 42",
     "package data true node_modules,tool,lib index.cjs",
+    "fork kid joined",
     "C 1,3,5,7,9 3 24",
     `NaN ${Array(12).fill(0).join()}`,
     "heap 1473825",

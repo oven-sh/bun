@@ -196,9 +196,11 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
 
     expect(readEntryPointsInOrder(join(folder, "there", "out.exe"))).toEqual([
       String.raw`B:\~BUN\_.._\_.._\shared\job.ts`,
+      String.raw`B:\~BUN\root\node_modules\tool\lib\joined.cjs`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\plugin.cjs`,
       String.raw`B:\~BUN\root\src\a\worker.ts`,
       String.raw`B:\~BUN\root\src\aB.ts`,
+      String.raw`B:\~BUN\root\src\kid.ts`,
       String.raw`B:\~BUN\root\src\lib\answer.ts`,
       String.raw`B:\~BUN\root\src\main.ts`,
       String.raw`B:\~BUN\root\src\spins.ts`,

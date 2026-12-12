@@ -325,7 +325,10 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
     let Some(state) = active_state() else {
         // Global fallback (no AST scope active). `mi_malloc` tolerates
         // `size == 0` (unique non-null pointer), so no special-casing.
-        return mimalloc::mi_malloc_auto_align(layout.size(), layout.align()).cast();
+        return mimalloc::insist(layout.size(), || {
+            mimalloc::mi_malloc_auto_align(layout.size(), layout.align())
+        })
+        .cast();
     };
     // Small, normally-aligned requests: carve from the state's inline chunk so
     // a burst of tiny `AstVec`s costs zero mallocs (and stays out of
@@ -340,7 +343,10 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
             return p;
         }
     }
-    mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align()).cast()
+    mimalloc::insist(layout.size(), || {
+        mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align())
+    })
+    .cast()
 }
 
 // SAFETY:
@@ -391,14 +397,14 @@ unsafe impl Allocator for AstAlloc {
         // `allocate` + `ptr::write_bytes(0)` cannot. Never bump-carved (the
         // chunk is uninitialised); same lifetime semantics as `heap_alloc`.
         // Mirrors `MimallocArena::allocate_zeroed`.
-        let p: *mut u8 = match active_state() {
-            None => mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast(),
-            Some(state) => {
-                mimalloc::mi_heap_zalloc_aligned(state.heap_ptr(), layout.size(), layout.align())
-                    .cast()
-            }
+        let (size, align) = (layout.size(), layout.align());
+        let p = match active_state() {
+            None => mimalloc::insist(size, || mimalloc::mi_zalloc_auto_align(size, align)),
+            Some(state) => mimalloc::insist(size, || {
+                mimalloc::mi_heap_zalloc_aligned(state.heap_ptr(), size, align)
+            }),
         };
-        alloc_result(p, layout.size())
+        alloc_result(p.cast::<u8>(), layout.size())
     }
 
     #[inline]

@@ -20,6 +20,20 @@ pub use crate::heap::Heap;
 /// A block of more than 8 bytes is aligned to this without asking.
 pub const MI_MAX_ALIGN_SIZE: usize = 16;
 
+/// What `allocate` returns, for a caller that ends the process if that is null. Windows may refuse memory for a while, as
+/// when it grows the page file: there this repeats `allocate` before it returns null. It must not be called with a lock
+/// held that a thread needs to free memory.
+#[inline(always)]
+pub fn insist(size: usize, mut allocate: impl FnMut() -> *mut c_void) -> *mut c_void {
+    let block = allocate();
+    if !cfg!(windows) || !block.is_null() {
+        return block;
+    }
+    core::hint::cold_path();
+    let attempt = || ptr::NonNull::new(allocate());
+    os::outlast_refusal(size, attempt).map_or(ptr::null_mut(), ptr::NonNull::as_ptr)
+}
+
 /// The bodies of the hottest functions, for the crate that gives them the C library's and C++'s names too.
 pub mod inlined {
     use super::*;
@@ -249,12 +263,12 @@ pub unsafe extern "C" fn mi_strndup(text: *const c_char, limit: usize) -> *mut c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new() -> Option<&'static Heap> {
-    Heap::new(None)
+    mi_heap_new_in_arena(None)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<&'static Heap> {
-    Heap::new(arena)
+    Heap::new(arena).or_else(|| os::outlast_refusal(0, || Heap::new(arena)))
 }
 
 /// Only a build with domains exports these, so that what sorts its allocations links with no other.
@@ -457,7 +471,8 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         sparse_in: None,
     };
     // SAFETY: caller contract.
-    *out = unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
+    let adopt = || unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
+    *out = adopt().or_else(|| os::outlast_refusal(0, adopt));
     out.is_some()
 }
 

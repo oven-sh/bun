@@ -4540,13 +4540,13 @@ static void scheduleDetachedLoadRetry(Zig::GlobalObject*, JSModuleMock*, JSC::AO
 #endif
 
 #if ENABLE(AOT)
-// A data file that was imported as another type isn't among the variants of its own path, and is mocked as its own type too.
+// A file that was imported as another type isn't among the variants of its own path, and is mocked as its own type too.
 static Vector<JSC::AOT::ModuleID, 2> otherFormsToMock(Zig::GlobalObject* globalObject, const String& specifier)
 {
     auto forms = JSC::AOT::importAttributeVariants(globalObject, specifier);
     auto file = forms.isEmpty() ? std::nullopt : Bun::findMockedModule(specifier);
     // An import() that has begun gets the file.
-    if (file && JSC::AOT::isDataFile(*file) && !JSC::AOT::hasStartedLoading(globalObject, *file) && !forms.contains(*file) && !JSC::AOT::isAwaitedByPendingImport(globalObject, *file))
+    if (file && !JSC::AOT::hasStartedLoading(globalObject, *file) && !forms.contains(*file) && !JSC::AOT::isAwaitedByPendingImport(globalObject, *file))
         forms.append(*file);
     return forms;
 }

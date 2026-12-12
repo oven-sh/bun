@@ -1073,6 +1073,9 @@ impl BunxCommand {
         // `node_modules/.bin` and $PATH.
         if !is_versioned && !initial_bin_name_is_a_guess && opts.binary_name.is_none() {
             if let Some(bin) = find_on_path() {
+                if is_project_bin(bin.as_bytes()) {
+                    crate::cli::dev_engines::check_project(top_level_dir);
+                }
                 Run::run_binary(
                     ctx,
                     bin.as_bytes(),
@@ -1090,6 +1093,7 @@ impl BunxCommand {
             {
                 let bin = Path::from_parts(&[bin_dir, initial_bin_name]);
                 if bun_sys::exists_z(&bin) {
+                    crate::cli::dev_engines::check_project(top_level_dir);
                     Output::err_generic(
                         "{} is not executable",
                         format_args!("{}", BStr::new(bin.as_bytes())),
@@ -1122,6 +1126,9 @@ impl BunxCommand {
             match found {
                 InProject::Absent => {}
                 InProject::Run(bin) => {
+                    if is_project_bin(bin.as_bytes()) {
+                        crate::cli::dev_engines::check_project(top_level_dir);
+                    }
                     Run::run_binary(
                         ctx,
                         bin.as_bytes(),
@@ -1133,6 +1140,7 @@ impl BunxCommand {
                     )?;
                 }
                 InProject::NotExecutable(file) => {
+                    crate::cli::dev_engines::check_project(top_level_dir);
                     Output::err_generic(
                         "{} is not executable",
                         format_args!("{}", BStr::new(file.as_bytes())),
@@ -1143,12 +1151,15 @@ impl BunxCommand {
                     file,
                     err,
                     is_in_node_modules,
-                } => Self::exit_unresolved(
-                    file.as_bytes(),
-                    err,
-                    is_in_node_modules,
-                    update_request.name,
-                ),
+                } => {
+                    crate::cli::dev_engines::check_project(top_level_dir);
+                    Self::exit_unresolved(
+                        file.as_bytes(),
+                        err,
+                        is_in_node_modules,
+                        update_request.name,
+                    )
+                }
             }
         }
 
@@ -1486,4 +1497,13 @@ impl BunxCommand {
         }
         Global::exit(1);
     }
+}
+
+/// True when `bin` is in a `node_modules/.bin` folder, where a project's installed bins are.
+fn is_project_bin(bin: &[u8]) -> bool {
+    bun_paths::dirname(bin).is_some_and(|dir| {
+        bun_paths::basename(dir) == b".bin"
+            && bun_paths::dirname(dir)
+                .is_some_and(|parent| bun_paths::basename(parent) == b"node_modules")
+    })
 }

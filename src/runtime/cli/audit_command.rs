@@ -107,6 +107,7 @@ pub(crate) struct AuditCommand;
 impl AuditCommand {
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<core::convert::Infallible> {
         let cli = CommandLineArguments::parse(Subcommand::Audit)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
         let audit_level = cli.audit_level;
         let audit_ignore_list = cli.audit_ignore_list;
         let fix = cli.positionals.len() > 1 && cli.positionals[1] == b"fix";

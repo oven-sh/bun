@@ -24,13 +24,12 @@ pub enum DeclaredImport<'p> {
     Unresolved,
 }
 
-/// What the build does with a module specifier in the JavaScript.
+/// Where the JavaScript gets what a module specifier names, wherever `paths` has its types.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Bundling {
+pub enum Linkage {
     Bundled,
+    /// From a package: the specifier stays an import.
     External,
-    /// The bundler doesn't see it: only types import it, or nothing is bundled.
-    Unseen,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,7 +211,7 @@ impl<'p, 's> Checker<'p, 's> {
         (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
         kind: SpecifierKind,
         specified_mode: ResolutionMode,
-        bundling: Bundling,
+        linkage: Option<Linkage>,
     ) -> DeclaredImport<'p> {
         let files = self.files();
         let mode = match kind {
@@ -221,7 +220,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let atom = files.atoms.lookup(specifier).unwrap_or(Atom::NONE);
         let is_local = is_relative(specifier) || specifier.starts_with(b"#");
-        let is_bundled = is_local || bundling == Bundling::Bundled;
+        let is_bundled = is_local || linkage == Some(Linkage::Bundled);
         let is_dependency = !is_local && self.names_a_dependency(owner, specifier);
         let without_file = match is_bundled && (!is_dependency || kind == SpecifierKind::SideEffect)
         {
@@ -229,7 +228,7 @@ impl<'p, 's> Checker<'p, 's> {
             false => DeclaredImport::Package(None),
         };
         // No loader runs for an external package, so the attributes don't change its types.
-        let is_left_out = bundling == Bundling::External && !is_relative(specifier);
+        let is_left_out = linkage == Some(Linkage::External) && !is_relative(specifier);
         let attributes = (attributes.iter())
             .filter(|_| !is_left_out || kind == SpecifierKind::SideEffect)
             .filter_map(|(name, value)| {
@@ -238,7 +237,7 @@ impl<'p, 's> Checker<'p, 's> {
             });
         let attributes: ImportAttributes = attributes.collect();
         let is_external = !is_local
-            && bundling == Bundling::External
+            && linkage == Some(Linkage::External)
             && self.subpath_of_own_package(owner, specifier).is_none();
         let as_ambient = |module: Sym| {
             let (_, _, name) = self.ambient_blocks(module).next()?;

@@ -226,15 +226,13 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
-                data_entry_points: &[],
+                values: &[],
                 completion: None,
                 outdir: &ctx.bundler_options.outdir,
                 root_dir: None,
-                bundling_of: &|it| match are_packages_external
-                    || options::is_marked_external(external, it)
-                {
-                    true => bun_sema::check::Bundling::External,
-                    false => bun_sema::check::Bundling::Unseen,
+                linkage_of: &|it| {
+                    (are_packages_external || options::is_marked_external(external, it))
+                        .then_some(bun_sema::check::Linkage::External)
                 },
                 declared_exports: &mut Vec::new(),
             };

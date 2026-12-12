@@ -127,10 +127,12 @@ pub(crate) fn add_declaration_files(
         .collect();
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
-        let module_format = match (get_declaration_file_extension(path), format) {
-            (b".d.mts", _) => ModuleFormat::Esm,
-            (b".d.cts", _) | (_, Some(Format::Cjs)) => ModuleFormat::CommonJs,
-            _ => ModuleFormat::Esm,
+        let module_format = if path.ends_with(b".d.cts")
+            || format == Some(Format::Cjs) && !path.ends_with(b".d.mts")
+        {
+            ModuleFormat::CommonJs
+        } else {
+            ModuleFormat::Esm
         };
         warn_about_missing_types(path, &file.declarations, log);
         let write = |it: &Import| written_import(it, path, &paths);

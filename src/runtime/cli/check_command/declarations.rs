@@ -5,11 +5,11 @@ use bun_bundler::options::{DeclaredExports, TypeChecked};
 use bun_core::fmt::format_json_string_utf8;
 use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
-use bun_sema::check::{Bundling, Checker, ExportKind};
+use bun_sema::check::{Checker, ExportKind};
 use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
 use bun_sema::resolve::{is_javascript, output_declaration_file_name};
 use bun_sema_driver::declaration_imports::{
-    BundlingOf, Declarations, Described, Import, Target, describe, resolve_imports,
+    Declarations, Described, Import, LinkageOf, Target, describe, resolve_imports,
 };
 use bun_sema_driver::host::{
     Provided, check_entry_point_dirs, from_native, package_around, subpath_named_after, to_native,
@@ -161,11 +161,11 @@ fn emit_declarations(
         loaders,
         entry_points,
         sources,
-        data_entry_points,
+        values,
         completion: _,
         outdir,
         root_dir,
-        bundling_of,
+        linkage_of,
         declared_exports,
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
@@ -184,20 +184,20 @@ fn emit_declarations(
     let paths: Vec<Vec<u8>> = (entry_points.filter(is_source))
         .map(<[u8]>::to_vec)
         .collect();
-    let data: Vec<_> = (data_entry_points.iter().filter(|it| !is_source(&it.0))).collect();
-    if paths.is_empty() && data.is_empty() {
+    let values: Vec<_> = values.iter().filter(|it| !is_source(&it.0)).collect();
+    if paths.is_empty() && values.is_empty() {
         return true;
     }
     if !paths.is_empty() && !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
     let is_only = paths.len() == 1;
-    let mut entry_points: Vec<EntryPoint> = (paths.into_iter().map(|it| (it, Contents::Code)))
-        .chain(data.iter().map(|it| (it.0.to_vec(), Contents::Data)))
-        .map(|(as_written, contents)| EntryPoint {
+    let mut entry_points: Vec<EntryPoint> = (paths.into_iter().map(|it| (it, EntryKind::Source)))
+        .chain(values.iter().map(|it| (it.0.to_vec(), EntryKind::Value)))
+        .map(|(as_written, kind)| EntryPoint {
             source: Path::resolve(&[cwd, &as_written]).to_vec(),
             as_written,
-            contents,
+            kind,
             hand_written: None,
             specifiers: Vec::new(),
         })
@@ -256,9 +256,9 @@ fn emit_declarations(
                 module_types.note(checker, file);
             }
             let context = (&entry_points[..], &outdir, &described);
-            let found = emit_file(checker, file, context, bundling_of);
+            let found = emit_file(checker, file, context, linkage_of);
             if let Some(found) = &found {
-                describe_imports(checker, file, &found.file, &described, bundling_of);
+                describe_imports(checker, file, &found.file, &described, linkage_of);
             }
             let mut emitted = emitted.lock();
             match found {
@@ -327,7 +327,7 @@ fn emit_declarations(
 
     let hand_written = entry_points.iter().filter_map(|it| it.hand_written.clone());
     let roots: Vec<Vec<u8>> = (entry_points.iter())
-        .filter(|it| it.contents == Contents::Code)
+        .filter(|it| it.kind == EntryKind::Source)
         .map(|it| it.as_written.clone())
         .chain(hand_written)
         .collect();
@@ -371,7 +371,7 @@ fn emit_declarations(
         files.push(file);
     }
     files.extend(std::mem::take(&mut *described.lock()).into_values());
-    for inferred in describe_data(cwd, &data) {
+    for inferred in describe_values(cwd, &values) {
         let source = &inferred.entry_points[0];
         let imported = [source, &b".ts"[..]].concat();
         let is_imported = |it: &&mut DeclarationFile| {
@@ -410,17 +410,17 @@ fn emit_declarations(
     true
 }
 
-#[derive(PartialEq, Eq)]
-enum Contents {
-    Code,
-    /// One of `TypeChecked::data_entry_points`.
-    Data,
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EntryKind {
+    Source,
+    /// One of `TypeChecked::values`.
+    Value,
 }
 
 struct EntryPoint {
     as_written: Vec<u8>,
     source: Vec<u8>,
-    contents: Contents,
+    kind: EntryKind,
     /// The declaration file that has its types.
     hand_written: Option<Vec<u8>>,
     /// What can import it from its package. Empty unless it's JavaScript that is bundled.
@@ -429,7 +429,7 @@ struct EntryPoint {
 
 impl EntryPoint {
     fn declaration_files_beside(&self) -> Vec<Vec<u8>> {
-        if self.contents == Contents::Code {
+        if self.kind == EntryKind::Source {
             return Vec::from_iter(declaration_file_beside(&self.source));
         }
         let extension = bun_paths::extension(&self.source);
@@ -441,21 +441,22 @@ impl EntryPoint {
     }
 
     fn has_types_in(&self, path: &[u8], checker: &Checker<'_, '_>) -> bool {
-        // A content mapper can turn a data file into TypeScript, but the bundle exports the data.
-        let code = (self.contents == Contents::Code).then_some(&self.source);
         // `index.d.ts` can be where the project has its globals.
         let hand_written = (self.hand_written.as_ref()).filter(|it| {
             checker.is_module_at(&from_native(it))
-                || code.is_some_and(|it| !checker.has_exports_at(&from_native(it)))
+                || self.kind == EntryKind::Source
+                    && !checker.has_exports_at(&from_native(&self.source))
         });
-        hand_written.or(code).is_some_and(|it| it == path)
+        // A content mapper can turn a data file into TypeScript, but the bundle exports the data.
+        let source = (self.kind == EntryKind::Source).then_some(&self.source);
+        hand_written.or(source).is_some_and(|it| it == path)
     }
 }
 
 /// The checker only reads JSON and only emits for code, so each entry point is a `.json` that a `.d.cts` imports. They're
 /// in a project of their own, in memory: `resolveJsonModule` would change the real one.
-fn describe_data(cwd: &[u8], data: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationFile> {
-    if data.is_empty() {
+fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationFile> {
+    if values.is_empty() {
         return Vec::new();
     }
     let path = |name: &str| Path::from_parts(&[cwd, b".bun-values", name.as_bytes()]).to_vec();
@@ -463,7 +464,7 @@ fn describe_data(cwd: &[u8], data: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationFile>
         r#"{"compilerOptions":{"strict":true,"module":"preserve","lib":["es5"],"types":[]}}"#;
     let (project, mut roots) = (path("tsconfig.json"), Vec::new());
     let mut files = vec![(project.clone(), options.as_bytes().to_vec())];
-    for (index, (_, json)) in data.iter().enumerate() {
+    for (index, (_, json)) in values.iter().enumerate() {
         let text = format!("import value = require(\"./{index}.json\");\nexport = value;\n");
         roots.push(path(&format!("{index}.d.cts")));
         files.push((roots[index].clone(), text.into_bytes()));
@@ -472,13 +473,12 @@ fn describe_data(cwd: &[u8], data: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationFile>
     let found = Guarded::new(BTreeMap::new());
     let describe_value = |checker: &mut Checker<'_, '_>, file: FileId| {
         let index = (roots.iter()).position(|it| from_native(it) == checker.file_path(file))?;
-        let unseen = |_: &[u8]| Bundling::Unseen;
-        let imports = resolve_imports(checker, file, checker.file_text(file)?, &unseen).imports;
+        let imports = resolve_imports(checker, file, checker.file_text(file)?, &|_| None).imports;
         let Target::Described(json, what @ Described::Json(_)) = &imports.first()?.target else {
             return None;
         };
-        let declarations = describe(checker, file, (json, *what), &unseen)?;
-        let source = Path::resolve(&[cwd, data[index].0]).to_vec();
+        let declarations = describe(checker, file, (json, *what), &|_| None)?;
+        let source = Path::resolve(&[cwd, values[index].0]).to_vec();
         // Files are told apart by `source`, and the project can have a real `a.yaml.ts`.
         let unique = [&source[..], b"*.ts"].concat();
         let mut types = DeclarationFile::new(unique, declarations, Origin::Described(*what));
@@ -616,7 +616,7 @@ fn emit_file(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     (entry_points, outdir, described): (&[EntryPoint], &Outdir, &DescribedFiles),
-    bundling_of: BundlingOf<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<Emitted> {
     let source = bundler_path(checker.file_path(file));
     let emitted = checker.emit_declaration_file(file);
@@ -628,20 +628,20 @@ fn emit_file(
             (text, path.map_or(Origin::HandWritten, Origin::InOutdir))
         }
     };
-    let declarations = resolve_imports(checker, file, text, bundling_of);
+    let declarations = resolve_imports(checker, file, text, linkage_of);
     let mut found = DeclarationFile::new(source, declarations, origin);
     if emitted.is_some() {
         let files = checker.p.files;
-        let (options, is_case_sensitive) = (files.options, files.is_case_sensitive);
+        let (options, case_sensitivity) = (files.options, files.case_sensitivity);
         let source = checker.file_path(file);
-        let beside_source = change_to_declaration_extension(options, source, is_case_sensitive);
+        let beside_source = change_to_declaration_extension(options, source, case_sensitivity);
         found.beside_source = bundler_path(&beside_source);
     }
     let is_written_for_it = emitted.is_none() && found.declarations.is_module;
     for it in entry_points {
         if it.has_types_in(&found.source, checker)
             && (is_written_for_it
-                || describe_by_name(checker, file, (it, entry_points), described, bundling_of)
+                || describe_by_name(checker, file, (it, entry_points), described, linkage_of)
                     .is_none())
         {
             found.entry_points.push(it.source.clone());
@@ -666,19 +666,19 @@ fn describe_by_name(
     file: FileId,
     (entry_point, entry_points): (&EntryPoint, &[EntryPoint]),
     described: &DescribedFiles,
-    bundling_of: BundlingOf<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<()> {
     let specifier = (entry_point.specifiers.iter()).find(|it| checker.is_ambient_module(it))?;
     let name = format_json_string_utf8(specifier, Default::default());
     let text = format!("export * from {name};");
-    let imports = resolve_imports(checker, file, text.as_bytes(), bundling_of);
+    let imports = resolve_imports(checker, file, text.as_bytes(), linkage_of);
     let importer = DeclarationFile::new(Vec::new(), imports, Origin::Imported);
     let Target::Described(source, Described::Ambient(module)) =
         &importer.declarations.imports.first()?.target
     else {
         return None;
     };
-    describe_imports(checker, file, &importer, described, bundling_of);
+    describe_imports(checker, file, &importer, described, linkage_of);
     let exports = checker.exports_and_properties(*module);
     let first = (entry_points.iter()).find(|it| it.specifiers.contains(specifier))?;
     let assigned = checker.properties_assigned_at(&from_native(&first.source));
@@ -700,7 +700,7 @@ fn describe_imports(
     owner: FileId,
     importer: &DeclarationFile,
     described: &DescribedFiles,
-    bundling_of: BundlingOf<'_>,
+    linkage_of: LinkageOf<'_>,
 ) {
     let targets = |file: &DeclarationFile| -> Vec<(Vec<u8>, Described)> {
         let targets = (file.declarations.imports.iter()).filter_map(|it| match &it.target {
@@ -715,7 +715,7 @@ fn describe_imports(
             continue;
         }
         // The specifier stays as it is.
-        let Some(it) = describe(checker, owner, (&from_native(&source), what), bundling_of) else {
+        let Some(it) = describe(checker, owner, (&from_native(&source), what), linkage_of) else {
             continue;
         };
         let file = DeclarationFile::new(source.clone(), it, Origin::Described(what));

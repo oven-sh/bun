@@ -2372,7 +2372,8 @@ pub(crate) fn install_isolated_packages(
                                 // The `..` check below does not work on Windows, which removes `..`
                                 // from a path before it follows links.
                                 store_path.truncate(local_entry_len);
-                                break 'needs_install installer::is_link(&store_path) == Some(true);
+                                break 'needs_install installer::occupant(&store_path)
+                                    == installer::Occupant::Link;
                             }
                             // `..` goes up from a symlink's target. If part of this path is a link
                             // out of the store, going back up does not reach `node_modules/.bun`.

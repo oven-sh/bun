@@ -4,7 +4,7 @@ use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Bundling, Checker, DeclaredImport, NamedGlobal};
+use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal};
 use bun_sema::hir::{
     CommentDirective, CommentDirectiveKind, ExprKind, File, Flags, ImportEqualsTarget, ModuleName,
     ResolutionMode, SpecifierKind, StmtId, StmtKind, TypeNodeKind,
@@ -137,16 +137,17 @@ impl Written {
     }
 }
 
-pub type BundlingOf<'a> = &'a (dyn Fn(&[u8]) -> Bundling + Sync);
+/// `None`: the JavaScript doesn't import what the specifier names.
+pub type LinkageOf<'a> = &'a (dyn Fn(&[u8]) -> Option<Linkage> + Sync);
 
 /// `text` is the declaration file emitted for `file`, or that file's own text if it is one.
 pub fn resolve_imports(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     text: &[u8],
-    bundling_of: BundlingOf<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Declarations {
-    let imports = resolve_imports_in(None, checker, (file, file), text, bundling_of);
+    let imports = resolve_imports_in(None, checker, (file, file), text, linkage_of);
     with_globals(checker, (&[file], Some(file)), text, imports)
 }
 
@@ -155,7 +156,7 @@ pub fn describe(
     checker: &mut Checker<'_, '_>,
     owner: FileId,
     (source, described): (&[u8], Described),
-    bundling_of: BundlingOf<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<Declarations> {
     let parts = match described {
         Described::Json(module) | Described::Ambient(module) => checker.describe_module(module)?,
@@ -180,14 +181,14 @@ pub fn describe(
         }
         Described::Copy(file) => {
             let text = checker.file_text(file)?;
-            let imports = resolve_imports_in(None, checker, (file, owner), text, bundling_of);
+            let imports = resolve_imports_in(None, checker, (file, owner), text, linkage_of);
             return Some(with_globals(checker, (&[file], Some(file)), text, imports));
         }
     };
     let from: Vec<FileId> = parts.iter().map(|it| it.0).collect();
     let (mut text, mut imports) = (Vec::new(), Vec::new());
     for (file, part) in parts {
-        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, bundling_of);
+        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, linkage_of);
         imports.extend(of_part.into_iter().map(|it| it.moved_by(text.len() as u32)));
         text.extend(part);
     }
@@ -322,7 +323,7 @@ fn resolve_imports_in(
     checker: &mut Checker<'_, '_>,
     (file, owner): (FileId, FileId),
     text: &[u8],
-    bundling_of: BundlingOf<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Vec<Import> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
@@ -350,10 +351,11 @@ fn resolve_imports_in(
         let statement = (parsed.imports.iter().map(|it| it.stmt))
             .find(|&it| kind == SpecifierKind::SideEffect && holds(it));
         let makes_module = !has_other_module_syntax && statement.is_some() && statement == at_top;
-        let bundling = match bundling_of(specifier) {
-            Bundling::Unseen if checker.names_a_dependency(owner, specifier) => Bundling::External,
-            bundling => bundling,
-        };
+        let linkage = linkage_of(specifier).or_else(|| {
+            checker
+                .names_a_dependency(owner, specifier)
+                .then_some(Linkage::External)
+        });
         let is_in_block = kind != SpecifierKind::ImportType && is_in_block(&parsed, start);
         let (mut attributes, end_of_attributes) = attributes_after(end, (&parsed, text), &atoms);
         let of_values = at_top.filter(|&it| imports_values(&parsed, it));
@@ -365,7 +367,7 @@ fn resolve_imports_in(
         }
         let named = (specifier, &attributes[..]);
         let mut declared =
-            checker.resolve_declared_import((file, owner), named, kind, mode, bundling);
+            checker.resolve_declared_import((file, owner), named, kind, mode, linkage);
         if let DeclaredImport::Ambient(module, _) = declared
             && !attributes.is_empty()
             && checker.describe_module(module).is_none()
@@ -377,7 +379,7 @@ fn resolve_imports_in(
             CommentDirectiveKind::ExpectError => true,
             // `import("../node_modules/a")` looks for types that the user may have installed.
             CommentDirectiveKind::Ignore => {
-                bundling != Bundling::Bundled && strings::contains(specifier, b"/node_modules/")
+                linkage != Some(Linkage::Bundled) && strings::contains(specifier, b"/node_modules/")
             }
         };
         let is_missing = matches!(declared, DeclaredImport::Unresolved) && statement.is_none();
@@ -788,7 +790,7 @@ fn imports_default(parsed: &File<'_>, is_meant: impl Fn(StmtId) -> bool) -> bool
 pub fn write_imports(
     text: &[u8],
     imports: &[Import],
-    format: ModuleFormat,
+    module_format: ModuleFormat,
     write: &dyn Fn(&Import) -> Written,
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
@@ -812,7 +814,7 @@ pub fn write_imports(
             continue;
         }
         let written = write(import);
-        let rest = match written.keeps_attributes(import.kind, format) {
+        let rest = match written.keeps_attributes(import.kind, module_format) {
             true => end,
             false => end.max(import.end_of_attributes as usize),
         };

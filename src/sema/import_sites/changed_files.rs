@@ -10,7 +10,8 @@ use super::parameters::{
     find_arguments_where_written, find_only_name_of, find_parameter_key_path, is_exported,
 };
 use super::{
-    CallerRelativeRead, ChangedPath, ExportedText, ImportSpecifier, ResolvedForm, ScanInputs,
+    CallerRelativeRead, ChangedPath, ExportedText, ImportSpecifier, PathAccess, ResolvedForm,
+    ScanInputs,
 };
 use crate::atom::{Atom, Interner, known};
 use crate::bind::{Binding, BindingStability, Bound, Decl, Parent, PatParent, SymbolId};
@@ -99,21 +100,12 @@ fn is_fs_read_function(name: &[u8]) -> bool {
     )
 }
 
-/// The functions among `is_fs_read_function()` that don't read the file's contents.
-fn is_fs_query_function(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"exists"
-            | b"existsSync"
-            | b"stat"
-            | b"statSync"
-            | b"lstat"
-            | b"lstatSync"
-            | b"access"
-            | b"accessSync"
-            | b"realpath"
-            | b"realpathSync"
-    )
+fn access_of_fs_function(name: &[u8]) -> PathAccess {
+    match name {
+        b"exists" | b"existsSync" | b"stat" | b"statSync" | b"lstat" | b"lstatSync" | b"access"
+        | b"accessSync" | b"realpath" | b"realpathSync" => PathAccess::Query,
+        _ => PathAccess::Contents,
+    }
 }
 
 /// Functions of `node:fs` that list the folder at their first argument.
@@ -1056,7 +1048,7 @@ impl<'a, 's> TextsOfFile<'a, 's> {
         &self,
         value: ExprId,
         open: OpenParameter,
-        is_query: bool,
+        access: PathAccess,
     ) -> SmallVec<[CallerRelativeRead; 2]> {
         let ScanInputs { hir, bound, .. } = self.inputs;
         let mention = open.mention;
@@ -1115,7 +1107,7 @@ impl<'a, 's> TextsOfFile<'a, 's> {
             place,
             property,
             path,
-            is_query,
+            access,
         });
         read.collect()
     }
@@ -1200,12 +1192,12 @@ pub fn write_start_from_other_folder(start: &[u8], folder: &[u8], other: &[u8]) 
     Some(written)
 }
 
-/// `list.find(fs.existsSync)`: returns `list`, whose elements a function of `node:fs` is handed, and whether it only asks about them.
+/// `list.find(fs.existsSync)`: returns `list`, whose elements a function of `node:fs` is handed, and what it does with them.
 pub(super) fn find_list_iterated_by_read(
     inputs: &ScanInputs<'_, '_>,
     callee: ExprId,
     args: IdList<ExprId>,
-) -> Option<(ExprId, bool)> {
+) -> Option<(ExprId, PathAccess)> {
     let &ScanInputs { hir, atoms, .. } = inputs;
     let (list, MemberKey::Name(walk)) = hir.member_key(hir.skip_type_assertions(callee))? else {
         return None;
@@ -1227,16 +1219,14 @@ pub(super) fn find_list_iterated_by_read(
         return None;
     };
     let function = atoms.bytes(function);
-    is_fs_read_function(function).then(|| (list, is_fs_query_function(function)))
+    is_fs_read_function(function).then(|| (list, access_of_fs_function(function)))
 }
 
 #[derive(Default)]
 pub(super) struct FilePathOperands<'a> {
     pub(super) changed: SmallVec<[(ChangedPath, Option<&'a ImportedFileChanger>); 2]>,
     pub(super) may_call_another_function: bool,
-    pub(super) read: Option<ExprId>,
-    /// The call doesn't read the contents of `read`.
-    pub(super) is_query: bool,
+    pub(super) read: Option<(ExprId, PathAccess)>,
     pub(super) listed: Option<ExprId>,
     pub(super) created: Option<ExprId>,
     /// The path of the file object that the call makes.
@@ -1390,8 +1380,7 @@ pub(super) fn find_file_path_operands<'a>(
             if opens && opens_for_writing(inputs, operand(1)) {
                 found.changed.extend(operand(0).map(file));
             } else if reads {
-                found.read = operand(0);
-                found.is_query = is_fs_query_function(name);
+                found.read = operand(0).map(|path| (path, access_of_fs_function(name)));
             } else if is_fs_listing_function(name) || matches!(name, b"cp" | b"cpSync") {
                 found.listed = operand(0);
             } else if is_fs_glob_function(name) {
@@ -1408,7 +1397,7 @@ pub(super) fn find_file_path_operands<'a>(
         }
         Some((Holder::Bun, name)) if atoms.bytes(name) == b"file" => found.made = operand(0),
         Some((Holder::Bun, _)) | None if reads_own_file(inputs, callee, operand(0)) => {
-            found.read = operand(0);
+            found.read = operand(0).map(|path| (path, PathAccess::Contents));
         }
         Some((Holder::Bun, _)) => {}
         None if may_be_chdir && is_process_function(inputs, callee, b"chdir") => {
@@ -1437,7 +1426,8 @@ pub(super) fn find_file_path_operands<'a>(
                     let path = find_path_of_file_object(inputs, object);
                     found.changed.extend(path.map(file));
                 } else if is_file_read_method(name) {
-                    found.read = find_path_of_file_object(inputs, object);
+                    let path = find_path_of_file_object(inputs, object);
+                    found.read = path.map(|path| (path, PathAccess::Contents));
                 } else if is_glob_method(name) && is_glob(inputs, object) {
                     found.listed = operand(0).and_then(|it| find_scanned_folder(inputs, it));
                 }

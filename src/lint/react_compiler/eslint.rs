@@ -11,7 +11,7 @@
 //! The compiler bundled with the plugin is written in TypeScript and is older than the one here. Where only the wording
 //! or the order of a list differs, [`render`] produces the plugin's version.
 
-use crate::finding::{Detail, Finding, Suggestion};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::oxlint::{enclosing_property, find};
 use bun_core::strings;
 use bun_lint::ast::{BinOp, File};
@@ -231,7 +231,7 @@ fn is_error_detail(finding: &Finding, reason: &str) -> bool {
                 && !(reason.starts_with("Handle ") && reason.ends_with(" parameters"))
         }
         ErrorCategory::Gating => true,
-        _ => finding.is_error_detail,
+        _ => finding.kind == FindingKind::ErrorDetail,
     }
 }
 

@@ -64,9 +64,9 @@ enum Unhandled {
 fn is_async_iife(expression: Expr) -> bool {
     // ESLint has a `ChainExpression` around `(() => {})?.()`, tsgolint a `ParenthesizedExpression`
     // around `(function () {}())`.
-    let is_call_expression = match expression.file().language().is_oxlint {
-        true => !expression.is_parenthesized(),
-        false => !expression.is_chain_root(),
+    let is_call_expression = match expression.file().language().tool() {
+        Tool::Oxlint => !expression.is_parenthesized(),
+        Tool::Eslint => !expression.is_chain_root(),
     };
     is_call_expression && expression.as_call().is_some_and(|call| call.callee().as_fn().is_some())
 }
@@ -138,10 +138,10 @@ impl NoFloatingPromises {
             (Unhandled::Promise, false) => FLOATING,
         };
         // oxlint points at the promise, including its parentheses unless they belong to the statement's expression.
-        let at = match cx.language().is_oxlint {
-            true if promise == expression => promise.span(),
-            true => promise.outer_span(),
-            false => node,
+        let at = match cx.language().tool() {
+            Tool::Oxlint if promise == expression => promise.span(),
+            Tool::Oxlint => promise.outer_span(),
+            Tool::Eslint => node,
         };
         let mut report = cx.report(at, message);
         report = report.labels_with(|labels| {
@@ -181,7 +181,7 @@ impl NoFloatingPromises {
         let callee = call.callee();
         let ty = callee.ty();
         // tsgolint has no name for a parenthesized callee.
-        let is_parenthesized_expression = callee.is_parenthesized() && callee.file().language().is_oxlint;
+        let is_parenthesized_expression = callee.is_parenthesized() && callee.file().language().is_oxlint();
         (!is_parenthesized_expression && value_matches_some_specifier(callee, specifiers, ty))
             || type_matches_some_specifier(ty, specifiers)
     }
@@ -194,7 +194,7 @@ impl NoFloatingPromises {
         is_statement_expression: bool,
         known: &mut State<'a>,
     ) -> Option<(Unhandled, Expr<'a>)> {
-        let (node, is_oxlint) = (node.with_jsdoc_cast(), node.file().language().is_oxlint);
+        let (node, is_oxlint) = (node.with_jsdoc_cast(), node.file().language().is_oxlint());
         // tsgolint only skips the parentheses of the statement's expression. Any other `ParenthesizedExpression` isn't
         // one of the kinds it looks into.
         let is_parenthesized_expression = is_oxlint && !is_statement_expression && node.is_parenthesized();
@@ -367,7 +367,7 @@ impl Rule for NoFloatingPromises {
 
         // An arrow function body that's a unary expression. Only the operand of `void` can be a promise, and only if
         // `void` isn't accepted as a way to ignore one. tsgolint only looks at statements.
-        if !self.ignore_void && !file.language().is_oxlint {
+        if !self.ignore_void && !file.language().is_oxlint() {
             on = on.exprs(&[ExprTag::Unary]);
         }
         on

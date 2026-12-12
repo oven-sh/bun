@@ -9,7 +9,7 @@ use bun_core::{Global, Output, prettyln};
 use bun_http as http;
 use bun_install::PackageManager;
 use bun_install::dependency;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_js_parser as ast;
 use bun_js_printer as JSPrinter;
 use bun_parsers::json as JSON;
@@ -165,10 +165,10 @@ pub(crate) fn view(
         &log,
         response_buf.list.as_slice(),
         name,
-        b"",  // last_modified (not needed for view)
-        b"",  // etag (not needed for view)
-        0,    // public_max_age (not needed for view)
-        true, // is_extended_manifest (view uses application/json Accept header)
+        b"", // last_modified (not needed for view)
+        b"", // etag (not needed for view)
+        0,   // public_max_age (not needed for view)
+        ManifestFormat::Extended,
     ) {
         Ok(Some(m)) => m,
         Ok(None) => {

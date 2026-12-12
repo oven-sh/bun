@@ -9,9 +9,9 @@ use super::utilities::{
 };
 use super::writer::Writer;
 use super::{Options, Parser};
-use crate::ir::element::CursorMark;
+use crate::ir::element::{CursorMark, PrintMode};
 use crate::options::{AttributePosition, EmbeddedLanguageFormatting};
-use crate::text;
+use crate::text::{self, CommentKind};
 use bun_core::strings;
 
 pub(crate) struct Printer<'t, 'a, 'o, 'w, 'f> {
@@ -38,6 +38,15 @@ enum BetweenLine {
     Line,
     Softline,
     Hardline,
+}
+
+/// What a child that isn't text is followed by.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum After {
+    Nothing,
+    EmptyLine,
+    Hardline,
+    LineInGroup,
 }
 
 /// `getPrettierIgnoreAttributeCommentData`
@@ -479,37 +488,40 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             match leading_line {
                 Some(true) => self.write_between_line(prev_line),
                 Some(false) => {
-                    self.out.start_if(false, prev_group_id);
+                    self.out.start_if(PrintMode::Flat, prev_group_id);
                     self.out.softline();
                     self.out.end_if();
                 }
                 None => {}
             }
-            let forces_next_empty_line =
-                next_line != BetweenLine::Nothing && tree.force_next_empty_line(child, options);
-            let is_trailing_line = next_line != BetweenLine::Nothing
-                && !forces_next_empty_line
-                && next_line != BetweenLine::Hardline;
+            let after = match next_line {
+                BetweenLine::Nothing => After::Nothing,
+                _ if tree.force_next_empty_line(child, options) => After::EmptyLine,
+                BetweenLine::Hardline => After::Hardline,
+                BetweenLine::Line | BetweenLine::Softline => After::LineInGroup,
+            };
             // Only an element after it checks whether the group is broken.
             prev_group_id = match next {
-                Some(next) if is_trailing_line && !is_text_like(&tree[next]) => {
+                Some(next) if after == After::LineInGroup && !is_text_like(&tree[next]) => {
                     Some(self.out.new_group_id())
                 }
                 _ => None,
             };
             self.out.start_group_with(false, prev_group_id);
             self.print_child(child);
-            if is_trailing_line {
+            if after == After::LineInGroup {
                 self.write_between_line(next_line);
             }
             self.out.end_group();
             self.out.end_group();
             if next.is_some_and(|next| is_text_like(&tree[next])) {
-                if forces_next_empty_line {
-                    self.out.hardline();
-                    self.out.hardline();
-                } else if next_line == BetweenLine::Hardline {
-                    self.out.hardline();
+                match after {
+                    After::EmptyLine => {
+                        self.out.hardline();
+                        self.out.hardline();
+                    }
+                    After::Hardline => self.out.hardline(),
+                    After::Nothing | After::LineInGroup => {}
                 }
             }
         }
@@ -671,7 +683,9 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             && matches!(attributes, [only] if only.is_full_name(b"src"))
             && !tree.has_children(id)
             && comments.is_empty();
-        let should_force_break = comments.iter().any(|comment| comment.is_single_line);
+        let should_force_break = comments
+            .iter()
+            .any(|comment| comment.kind == CommentKind::Line);
         let should_print_attribute_per_line = should_force_break
             || (matches!(
                 options.format.attribute_position,
@@ -720,7 +734,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 // `printStartTagComment`
                 InStartTag::Comment(comment) => {
                     self.with_cursor_marks(Target::InStartTag(comment.span), |printer| {
-                        if comment.is_single_line {
+                        if comment.kind == CommentKind::Line {
                             printer.out.token("//");
                             printer
                                 .out

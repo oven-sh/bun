@@ -147,6 +147,7 @@ test.skipIf(!!unsupported).concurrent.each<string[]>([
     "--compile-in-place",
   ],
   ["a URL", "main.mjs", `fork(fileURLToPath(new URL("./kid.js", import.meta.url)))`],
+  ["a URL that import.meta.resolve() makes", "main.mjs", `fork(fileURLToPath(import.meta.resolve("./kid.js")))`],
   ["a variable", "main.mjs", `const file = path.resolve(import.meta.dirname, "./kid.js");\nfork(file)`],
   ["a path that require() resolves", "main.cjs", `fork(require.resolve("./kid.js"))`],
   ["__dirname", "main.cjs", `fork(path.join(__dirname, "kid.js"))`],

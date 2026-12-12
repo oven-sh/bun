@@ -991,18 +991,6 @@ impl ContentsScan<'_, '_> {
         if let Some(&(_, path)) = paths.find(|it| it.0 == written) {
             return Some((path, WorkerNameForm::FromOwnFolder));
         }
-        if let Some(load) = self.find_load_at(written) {
-            let site = &analysis.import_sites[load];
-            return match (site.kind, site.specifier) {
-                (ImportSiteKind::RequireResolve(_), ImportSpecifier::Constant(name)) => {
-                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Path)))
-                }
-                (ImportSiteKind::ImportMetaResolve(_), ImportSpecifier::Constant(name)) => {
-                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Url)))
-                }
-                _ => None,
-            };
-        }
         let url = match (hir[written].kind, hir.member_key(written)) {
             (ExprKind::Call(call), _) if self.spells_same_file(call) => {
                 hir.ids(hir[call].args).next()?
@@ -1014,7 +1002,20 @@ impl ContentsScan<'_, '_> {
             }
             _ => written,
         };
-        match hir[self.find_value_under_name(url)].kind {
+        let url = self.find_value_under_name(url);
+        if let Some(load) = self.find_load_at(url) {
+            let site = &analysis.import_sites[load];
+            return match (site.kind, site.specifier) {
+                (ImportSiteKind::RequireResolve(_), ImportSpecifier::Constant(name)) => {
+                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Path)))
+                }
+                (ImportSiteKind::ImportMetaResolve(_), ImportSpecifier::Constant(name)) => {
+                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Url)))
+                }
+                _ => None,
+            };
+        }
+        match hir[url].kind {
             ExprKind::New(call) if self.find_constructor_called(call) == Some(Constructor::Url) => {
                 let (_, name) = self.find_file_by_url(call)?;
                 Some((name, WorkerNameForm::FromOwnFolder))

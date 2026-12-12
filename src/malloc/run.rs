@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicU64;
 
 use crate::arena::{self, Contents, Span};
 use crate::cell::Plain;
-use crate::class::{self, RUN_CLASSES, SLAB_CLASSES, SLICE_SHIFT, unit_shift};
+use crate::class::{self, RUN_CLASSES, SLAB_CLASSES, SLICE, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
@@ -124,6 +124,23 @@ impl Runs {
             None => List::FULL,
             Some(length) => List::of_runs(self.class.into(), bin_of(length.min(LONGEST))),
         })
+    }
+
+    /// For the `list` that `destination` returned: only a block that is here for its alignment could use what is free, and
+    /// a sweep has little to give back.
+    #[inline]
+    pub(crate) fn has_only_scraps(self, list: List) -> bool {
+        list == List::of_runs(self.class.into(), bin_of(0)) && {
+            let exists = self.words()[EXISTS].get();
+            let free = exists & !self.occupied();
+            let given_back = match cfg!(windows) {
+                // What is not resident may still be committed.
+                true => free & !self.words()[DECOMMITTED].get(),
+                false => self.idle_units(),
+            };
+            bits::count(free) <= bits::count(exists) / 8
+                && bits::count(given_back) << self.shift() <= SLICE
+        }
     }
 
     #[inline(always)]

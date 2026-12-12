@@ -4,12 +4,12 @@ use core::sync::atomic::Ordering::SeqCst;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 
 use crate::cell::Plain;
-use crate::class::{SLABS, Slab};
+use crate::class::Slab;
 use crate::heap::Heap;
 use crate::list::{List, Ring};
 use crate::lock::Lock;
 use crate::meta::Record;
-use crate::page::Page;
+use crate::page::{Kind, Page};
 use crate::thread::Thread;
 
 /// The orphans of one list, by `Page::is_swept`. Every thread's sweep goes through those that are not.
@@ -49,11 +49,13 @@ pub(crate) fn blocks_worth_adopting(slab: Slab) -> usize {
 
 /// From what `Page::destination` returns.
 #[inline]
-fn list_for(page: &Page, (list, used): (List, usize)) -> List {
+fn list_for(page: &'static Page, (list, used): (List, usize)) -> List {
     let is_worth_adopting = list != List::FULL
-        && SLABS
-            .get(page.class())
-            .is_none_or(|&it| used + blocks_worth_adopting(it) <= it.count());
+        && match page.kind() {
+            Kind::Slab(slab) => used + blocks_worth_adopting(slab) <= slab.count(),
+            Kind::Runs(runs) => !(page.heap().is_main() && runs.has_only_scraps(list)),
+            Kind::Huge => true,
+        };
     match is_worth_adopting {
         true => list.for_orphans(),
         false if page.heap().is_main() => List::LOOSE,

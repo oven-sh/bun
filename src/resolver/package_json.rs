@@ -280,14 +280,8 @@ impl PackageJSON {
             SideEffects::False => js_ast::SideEffects::NoSideEffectsPackageJson,
             SideEffects::Listed { exact, globs } => {
                 let dir = bun_paths::dirname_or_root(self.source.path.text);
-                let outside;
-                let relative = with_slashes(match bun_paths::strip_prefix(path, dir) {
-                    Some(inside) => inside,
-                    None => {
-                        outside = Path::relative(dir, path);
-                        &outside
-                    }
-                });
+                let relative = Path::relative(dir, path);
+                let relative = with_slashes(&relative);
                 if exact.contains_key(&StringHashMapUnownedKey::init(&relative))
                     || globs.iter().any(|glob| glob.r#match(&relative).matches())
                 {

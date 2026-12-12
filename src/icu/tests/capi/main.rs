@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt::Debug;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 
 use bun_icu as _;
 #[cfg(not(miri))]
@@ -226,10 +227,13 @@ fn items(enumeration: &Open) -> Result<String> {
     }
 }
 
+static DEFAULT_LOCALE: OnceLock<&CStr> = OnceLock::new();
+
 fn set_up() {
     package::install();
+    let locale = DEFAULT_LOCALE.get_or_init(|| c"en_US");
     // SAFETY: the argument is a C string.
-    call(|status| unsafe { uloc_setDefault(c"en_US".as_ptr(), status) }).unwrap();
+    call(|status| unsafe { uloc_setDefault(locale.as_ptr(), status) }).unwrap();
 }
 
 /// Runs once as it is, then refuses each allocation alone, and with all that follow.
@@ -415,6 +419,8 @@ fn removed_languages() {
         ],
     );
     check_removed(false, &[c"en-US", c"fr-CA", c"de", c"root", c"", c"und"]);
+    // They fall back to root: it is the parent of two, and the name of the default locale starts with the third.
+    check_removed(false, &[c"az-Arab", c"iu-Latn-CA", c"e"]);
 }
 
 #[test]
@@ -480,6 +486,18 @@ fn files() {
     use package::{german, german_of, link, package};
     use std::{env, fs, process};
     let names = |prefix| (100..300).map(move |number| format!("{prefix}{number}"));
+    let with_files = [c"fi-FI", c"mo", c"pt-BR", c"yi", c"qa-PE", c"qb-PE"];
+    if let Ok(case) = env::var("CASE") {
+        let (default, kept, removed): (_, &[_], &[_]) = match &*case {
+            "fr" => (c"fr", &[c"zz", c"qc"], &[]),
+            "fr and en" => (c"fr", &[c"zz"], &[c"qc", c"yi"]),
+            _ => (c"he", &[c"qb-PE"], &[c"zz"]),
+        };
+        DEFAULT_LOCALE.set(default).unwrap();
+        check_removed(false, kept);
+        check_removed(true, removed);
+        return;
+    }
     if env::var_os("ICU_DATA").is_some() {
         for prefix in ["alias", "loose", "packed"] {
             let names = std::cell::RefCell::new(names(prefix));
@@ -488,13 +506,16 @@ fn files() {
                 decimal_separator(&std::ffi::CString::new(name).unwrap())
             });
         }
-        check_removed(false, &[c"fi-FI", c"mo", c"pt-BR"]);
-        check_removed(true, &[c"yi", c"yi-Latn", c"da", c"iw", c"nb-NO", c"pt-AO"]);
+        check_removed(false, &with_files);
+        check_removed(true, &[c"yi-Latn", c"da", c"iw", c"nb-NO", c"pt-AO"]);
+        check_removed(true, &[c"ga", c"qa-Cyrl", c"qc"]);
         return;
     }
-    check_removed(true, &[c"fi-FI", c"mo", c"pt-BR"]);
+    check_removed(true, &with_files);
     let directory = env::temp_dir().join(format!("bun_icu-{}", process::id()));
-    fs::create_dir_all(directory.join("icudt79l/curr")).unwrap();
+    for tree in ["curr", "lang"] {
+        fs::create_dir_all(directory.join("icudt79l").join(tree)).unwrap();
+    }
     let write = |path: String, bytes| fs::write(directory.join(path), bytes).unwrap();
     for name in names("alias") {
         write(format!("icudt79l/{name}.res"), german_of(&name));
@@ -508,8 +529,12 @@ fn files() {
     for name in names("loose") {
         write(format!("icudt79l/{name}.res"), german());
     }
-    // All of Finnish and Romanian, a part of Portuguese and Yiddish, a file that is passed over, and links.
-    for name in ["curr/fi", "fi", "curr/pt", "curr/ro", "curr/yi"] {
+    // All of Finnish and Romanian, a part of Portuguese, Swedish and Yiddish that English lacks, a part of Irish that it
+    // has, two languages that are not linked, a file that is passed over, and links.
+    for name in [
+        "curr/fi", "fi", "curr/pt", "curr/ro", "curr/sv", "curr/yi", "lang/en", "lang/ga",
+        "curr/qa", "qb_Latn",
+    ] {
         write(format!("icudt79l/{name}.res"), german());
     }
     write("icudt79l/curr/da.res".into(), vec![0; 64]);
@@ -517,6 +542,7 @@ fn files() {
         ("iw", "%%ALIAS", "he"),
         ("mo", "%%ALIAS", "ro"),
         ("nb", "%%Parent", "no"),
+        ("qc", "%%ALIAS", "he"),
     ] {
         write(format!("icudt79l/curr/{name}.res"), link(key, target));
     }
@@ -525,9 +551,16 @@ fn files() {
         .collect();
     write("icudt79l.dat".into(), package("icudt79l", &packed));
     let mut again = process::Command::new(env::current_exe().unwrap());
-    let status = again.env("ICU_DATA", &directory).status();
-    fs::remove_dir_all(directory).unwrap();
-    assert!(status.unwrap().success());
+    let mut statuses = vec![again.env("ICU_DATA", &directory).status()];
+    // This test alone, with a default locale that was kept or not, and with all of English.
+    again.args(["--exact", "files"]);
+    statuses.push(again.env("CASE", "fr").status());
+    for name in ["curr/en", "en"] {
+        write(format!("icudt79l/{name}.res"), german());
+    }
+    statuses.extend(["fr and en", "he and en"].map(|case| again.env("CASE", case).status()));
+    fs::remove_dir_all(&directory).unwrap();
+    assert!(statuses.into_iter().all(|status| status.unwrap().success()));
 }
 
 #[test]

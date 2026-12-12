@@ -331,18 +331,6 @@ pub(crate) fn ures_lacks_file(tree: &'static [u8], base_name: &[u8]) -> bool {
     with_truncations(base_name).any(|name| unless_removed(|| ures_open(Some(tree), name)).is_none())
 }
 
-/// Whether one of them, other than root, can be opened.
-pub(crate) fn ures_exists(tree: &'static [u8], base_name: &[u8]) -> bool {
-    with_truncations(base_name)
-        .filter(|name| !name.is_empty())
-        .any(|name| {
-            matches!(
-                unless_removed(|| ures_open_direct(Some(tree), name)),
-                Some(Ok(_))
-            )
-        })
-}
-
 fn name_or_und(name: &[u8]) -> &[u8] {
     if name.is_empty() { b"und" } else { name }
 }
@@ -563,6 +551,17 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    fn new(tree: Tree, open_type: UResOpenType) -> Self {
+        Self {
+            tree,
+            default_locale: uloc_get_default().to_bytes(),
+            open_type,
+            opened: Opened::Requested,
+            has_failed: false,
+            try_default: true,
+        }
+    }
+
     /// Returns the first existing bundle among `orig_name` and its fallbacks.
     fn find_first_existing(&mut self, orig_name: &[u8]) -> Result<Option<Entry>, UErrorCode> {
         let (mut name, mut composed);
@@ -625,14 +624,7 @@ fn entry_open(
     locale_id: &[u8],
     open_type: UResOpenType,
 ) -> Result<(Entry, Opened), UErrorCode> {
-    let mut search = Search {
-        tree,
-        default_locale: uloc_get_default().to_bytes(),
-        open_type,
-        opened: Opened::Requested,
-        has_failed: false,
-        try_default: true,
-    };
+    let mut search = Search::new(tree, open_type);
     if let Some(found) = search.find_with_parents(locale_id)? {
         return Ok((found, search.opened));
     }
@@ -645,6 +637,32 @@ fn entry_open(
         found = search.find_first_existing(ROOT_LOCALE_NAME)?;
     }
     Ok((found.ok_or(U_MISSING_RESOURCE_ERROR)?, Opened::Default))
+}
+
+/// Where the search of `ures_open` ends if it does not skip the default locale.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchEnd {
+    /// Before the default locale.
+    Language,
+    RemovedLanguage,
+    RemovedDefault,
+    DefaultOrRoot,
+}
+
+#[cold]
+pub(crate) fn ures_get_search_end(tree: &'static [u8], base_name: &[u8]) -> SearchEnd {
+    let mut search = Search::new(Some(tree), UResOpenType::LocaleDefaultRoot);
+    match unless_removed(|| search.find_with_parents(base_name)) {
+        None => SearchEnd::RemovedLanguage,
+        Some(Ok(Some(_))) => SearchEnd::Language,
+        Some(Ok(None))
+            if search.try_default
+                && unless_removed(|| search.find_with_parents(search.default_locale)).is_none() =>
+        {
+            SearchEnd::RemovedDefault
+        }
+        Some(_) => SearchEnd::DefaultOrRoot,
+    }
 }
 
 // ICU4C: uresbund.cpp, entryOpenDirect

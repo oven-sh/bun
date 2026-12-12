@@ -549,20 +549,39 @@ pub(crate) fn is_language_removed(locale: &Locale) -> Result<bool, UErrorCode> {
         U_ICUDATA_ZONE,
         U_ICUDATA_ALIAS,
     ];
+    /// All that formats text keeps it.
+    const TEXT: &[u8] = U_ICUDATA_CURR;
     let name = locale.get_base_name();
     if matches!(name, b"en_US" | b"") {
         return Ok(false);
     }
     let searches_files = searches_files()?;
-    let lacks_file = |name| !searches_files || TREES.iter().any(|tree| ures_lacks_file(tree, name));
-    if let Some(is_removed) = TREES.iter().find_map(|tree| ures_is_removed(tree, name)) {
-        return Ok(is_removed && lacks_file(name));
+    let lacks = |tree, name| {
+        if searches_files {
+            ures_lacks_file(tree, name)
+        } else {
+            ures_is_removed(tree, name) == Some(true)
+        }
+    };
+    match TREES.iter().find_map(|tree| ures_is_removed(tree, name)) {
+        Some(false) => return Ok(false),
+        None if !searches_files && !lacks(TEXT, default_locale().get_base_name()) => {
+            return Ok(false);
+        }
+        _ => {}
     }
-    // A language that is not linked gets its text from these two. All that formats text keeps this tree.
-    let has_no_fallback = [default_locale().get_base_name(), b"en_US"]
-        .into_iter()
-        .all(|it| ures_is_removed(U_ICUDATA_CURR, it) == Some(true) && lacks_file(it));
-    Ok(has_no_fallback && !TREES.iter().any(|tree| ures_exists(tree, name)))
+    // `Intl.Collator` takes this locale in place of a language that was kept and has no collation.
+    if lacks(U_ICUDATA_COLL, name) {
+        return Ok(true);
+    }
+    let end = |tree| ures_get_search_end(tree, name);
+    let lacks_text = TREES.iter().any(|tree| lacks(tree, name))
+        || (end(TEXT) == SearchEnd::RemovedDefault
+            && !TREES.iter().any(|tree| end(tree) == SearchEnd::Language));
+    let has_text_that_english_lacks = |tree| {
+        lacks(tree, b"en_US") && matches!(end(tree), SearchEnd::Language | SearchEnd::DefaultOrRoot)
+    };
+    Ok(lacks_text && !TREES.into_iter().any(has_text_that_english_lacks))
 }
 
 /// Sets the host's locale if `id` is `None`. Does nothing if `id` is ill-formed.

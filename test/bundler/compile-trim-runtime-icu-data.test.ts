@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { sharedBuilds, sizeOf } from "../aot/harness/shared-builds";
-import { type DataFiles, dataFiles, hasVersion } from "../js/web/intl/intl-golden/observe";
+import { filesOf, hasVersion } from "../js/web/intl/intl-golden/observe";
 import { canTrim, featureNamed, model, saysFeatureWasRemoved, withoutFeatures } from "./compile-trim-features";
 
 async function run(cmd: string[], cwd: string, env: Record<string, string | undefined> = bunEnv) {
@@ -248,8 +248,7 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
       });
 
       test.skipIf(!hasVersion)("stays with a language that ICU_DATA brings back", async () => {
-        const files: DataFiles = JSON.parse(Buffer.from(Bun.gunzipSync(await Bun.file(dataFiles).bytes())).toString());
-        const collation = Buffer.from(files["collation-case-level"]["icudt79l/coll/en.res"], "base64");
+        const collation = (await filesOf("collation-case-level"))["icudt79l/coll/en.res"];
         await Bun.write(join(folder, "icu-data", "icudt79l", "coll", "sv.res"), collation);
         expect(await compare("sv_SE", { ICU_DATA: join(folder, "icu-data") })).toEqual(prints("sv_SE\nsv-SE -1\n"));
       });

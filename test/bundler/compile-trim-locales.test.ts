@@ -7,10 +7,10 @@ import { bunEnv, bunExe, isCI, isGlibc, isMacOS, isWindows, tempDirWithBunTypes 
 import { existsSync, mkdirSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
-import { run } from "../aot/harness/run";
+import { removedAtTheEnd, run } from "../aot/harness/run";
 import { inTurn, sharedBuilds } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation, withoutDebugInformation } from "../aot/harness/without-debug-information";
-import { type DataFiles, dataFiles, hasVersion } from "../js/web/intl/intl-golden/observe";
+import { filesOf, hasVersion } from "../js/web/intl/intl-golden/observe";
 
 // Asked of the Bun under test itself, so that a release build, which has no bun:internal-for-testing, runs this file too.
 const canTrim = (() => {
@@ -282,6 +282,7 @@ test.skipIf(!canSetLocale)("the default locale of Intl is the language of the sy
 
   test.skipIf(!!unsupported)("--aot --trim-locales=he,id,ro serves the old codes to evaluated text", async () => {
     const { executable } = await build("evaluated.ts", "--aot", "--trim-locales=he,id,ro");
+    await using _ = removedAtTheEnd(executable);
     const text = `return ["iw", "in", "mo"].map(tag => new Intl.Locale(tag).getHourCycles()).join()`;
     expect(await run([executable, text], folder, english)).toEqual(await runWhole("evaluated.ts", [text], english));
   });
@@ -304,6 +305,7 @@ test.skipIf(!canSetLocale)("the default locale of Intl is the language of the sy
 
   test.skipIf(!!unsupported).each(["replaced.ts", "unsupported.ts"])("--aot --trim: constants, %s", async entry => {
     const { executable } = await build(entry, "--aot", "--trim");
+    await using _ = removedAtTheEnd(executable);
     expect(await run([executable], folder, english)).toEqual(await runWhole(entry, [], english));
   });
 
@@ -321,11 +323,14 @@ test.skipIf(!canSetLocale)("the default locale of Intl is the language of the sy
     const exceptOnWindows = (...names: string[]) => (isWindows ? [] : names);
 
     test("is the language of the system without --trim", async () => {
-      await expectInAllGlobals([(await build("globals.ts")).executable], languagesOfSystem);
+      const { executable } = await build("globals.ts");
+      await using _ = removedAtTheEnd(executable);
+      await expectInAllGlobals([executable], languagesOfSystem);
     });
 
     test("is the same in node:vm and in a Worker", async () => {
       const { executable } = await build("globals.ts", "--trim-locales=en,de");
+      await using _ = removedAtTheEnd(executable);
       await expectInAllGlobals([executable], { de_DE: "de-DE 1.234,5 I", tr_TR: "en-US 1,234.5 I" });
     });
 
@@ -373,23 +378,44 @@ test.skipIf(!canSetLocale)("the default locale of Intl is the language of the sy
     test("without data, where the default of ICU was removed", async () => {
       const [{ executable }, { executable: noEnglish }] = await Promise.all([withEnglish(), withoutEnglish()]);
       const env = afterSetlocale("quz_PE", inLanguage("sv_SE.UTF-8"));
-      expect(await run([executable, "xx"], folder, env)).toEqual(
-        await runWhole("arguments.ts", ["xx"], afterSetlocale("quz_PE", english)),
-      );
+      // On Windows it is English, which the first one kept.
+      if (!isWindows) {
+        expect(await run([executable, "xx"], folder, env)).toEqual(await runWhole("arguments.ts", ["xx"], english));
+      }
       expect(await run([noEnglish, "xx"], folder, env)).toMatchObject({ stderr: wasRemoved, exitCode: 70 });
       expect(await run([noEnglish, "eu"], folder, env)).toEqual(await runWhole("arguments.ts", ["eu"], english));
     });
 
-    test.skipIf(!hasVersion)("stays where ICU_DATA adds its language", async () => {
-      const { executable } = await withoutEnglish();
-      const files: DataFiles = JSON.parse(Buffer.from(Bun.gunzipSync(await Bun.file(dataFiles).bytes())).toString());
-      const ICU_DATA = join(folder, "icu-data");
-      const currencies = Buffer.from(files["currency-names"]["icudt79l/curr/tlh.res"], "base64");
-      await Bun.write(join(ICU_DATA, "icudt79l", "curr", "quz.res"), currencies);
+    async function withCurrenciesOf(language: string) {
+      const ICU_DATA = join(folder, "icu-data", crypto.randomUUID());
+      const currencies = (await filesOf("currency-names"))["icudt79l/curr/tlh.res"];
+      await Bun.write(join(ICU_DATA, "icudt79l", "curr", `${language}.res`), currencies);
+      return ICU_DATA;
+    }
+
+    test.skipIf(!hasVersion).each([
+      [["xx"], withEnglish],
+      [[], withoutEnglish],
+    ])("in place of %j: stays where ICU_DATA adds its language", async (tags, kept) => {
+      const [{ executable }, ICU_DATA] = await Promise.all([kept(), withCurrenciesOf("quz_Latn")]);
       const env = (host: string) => ({ ...afterSetlocale("quz_PE", inLanguage(host)), ICU_DATA });
-      expect(await run([executable], folder, env("sv_SE.UTF-8"))).toEqual(
-        await runWhole("arguments.ts", [], env("en_US.UTF-8")),
+      expect(await run([executable, ...tags], folder, env("sv_SE.UTF-8"))).toEqual(
+        await runWhole("arguments.ts", tags, env("en_US.UTF-8")),
       );
+    });
+
+    // Swedish has a collation, which stays removed.
+    test.skipIf(!hasVersion).each([
+      ["gd_GB", "en-US", withEnglish],
+      ["gd_GB", "gd-GB", withoutEnglish],
+      ["sv_SE", "en-US", withoutEnglish],
+    ])("where ICU_DATA brings back a part of %s: is %s", async (host, locale, kept) => {
+      const [{ executable }, ICU_DATA] = await Promise.all([kept(), withCurrenciesOf(host.slice(0, 2))]);
+      const { stdout, stderr, exitCode } = await run([executable], folder, {
+        ...afterSetlocale(host, english),
+        ICU_DATA,
+      });
+      expect({ locale: stdout.split(" ").at(-2), stderr, exitCode }).toEqual({ locale, stderr: "", exitCode: 0 });
     });
   });
 });

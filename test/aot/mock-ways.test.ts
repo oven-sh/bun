@@ -13,7 +13,6 @@ import { test, testOneByOne } from "./supported";
 // Each case says three things, and each is judged by itself: the keys and values of the holder's namespace, whether a spread of it survives, and a named import.
 // mock-ways.known.txt holds a line for each chain and each kind of mocked file: three marks for each of the twelve cases of `marked` below, in that order: `.` as `bun test`,
 // `S` something else is printed in silence, `L` an error is printed or nothing. A mark that changes fails. BUN_AOT_REWRITE_MOCK_WAYS=1 writes the list anew.
-// A debug build of Bun runs the cases only with AOT_MOCK_WAYS_ON_DEBUG=1.
 const hopsOfDepth = (depth: number): string[] =>
   depth ? hopsOfDepth(depth - 1).flatMap(hops => ["s", "r", "t"].map(hop => hops + hop)) : [""];
 const chains = [1, 2, 3].flatMap(hopsOfDepth);
@@ -90,8 +89,8 @@ test("${nameOf(chain, kind, which)}", async () => {
   return files;
 }
 
-// A run that hangs is killed at its limit, and gives its slot back. A debug build of Bun builds one project for minutes.
-const limit = isDebug ? 600_000 : isASAN ? limitWithASAN : limitOfARun;
+// A run that hangs is killed at its limit, and gives its slot back.
+const limit = isASAN || isDebug ? limitWithASAN : limitOfARun;
 
 /** Of a run that ended otherwise than it should: what it wrote besides the tests that passed, from both ends. A run that dies says why there, and nowhere else. */
 function lastWordsOf(stderr: string) {
@@ -107,7 +106,7 @@ function lastWordsOf(stderr: string) {
  * It judges nothing and throws nothing: the test judges both of its runs together, once both are over, and throws what `run()` threw.
  */
 async function ran(dir: string, cases: string[], ...flags: string[]) {
-  // No test of the run has a shorter limit than the run: beside a build, a debug build of Bun takes longer for some cases than the five seconds of `bun test`.
+  // No test of the run has a shorter limit than the run: a case is not judged by the time that it takes beside the other runs.
   const command = [bunExe(), "test", ...flags, `--timeout=${limit}`, "./t"];
   const started = slot(() => run(command, dir, { ...bunEnv, NO_COLOR: "1" }, limit));
   // `run()` throws of a run that it ended for the memory that the runs held together. That is how this run ended then.
@@ -143,17 +142,13 @@ const rewrites = !!process.env.BUN_AOT_REWRITE_MOCK_WAYS;
 // The kinds run beside one another, and each run takes a slot: no more of them run at once than the machine has processors.
 // A run of a debug build of Bun holds a gigabyte: there the kinds run one by one.
 const eachKind = isDebug ? testOneByOne : test.concurrent;
-// A debug build of Bun skips the kinds: about four in ten of its builds end with a crash that only a debug build has (#48169), and a kind is one build.
-// AOT_MOCK_WAYS_ON_DEBUG=1 runs them there as the tests that they are, and so does the mode that writes the list anew.
-const runsOnDebug = rewrites || process.env.AOT_MOCK_WAYS_ON_DEBUG === "1";
-const declare = isDebug && !runsOnDebug ? eachKind.skip : eachKind;
 // The limit of a kind holds every run that may take a slot ahead of its own, each for its whole limit: all ten where the kinds run beside one another.
 // So no kind times out while it waits for a slot, and a run that hangs is ended at its own limit, where the kind says which. A minute more to lay and to remove the project.
 const limitOfAKind = Math.ceil((isDebug ? 2 : 2 * kinds.length) / slots) * limit + 60_000;
 
 // A title is short. CI's runner reads the first hundred characters of the title and the error together, and tries no file again where they say that
 // `run()` ended the commands for the memory that they held together.
-declare.each(kinds)(
+eachKind.each(kinds)(
   "each case of %s",
   async kind => {
     using dir = tempDir("aot-mock-ways", projectOf(kind));

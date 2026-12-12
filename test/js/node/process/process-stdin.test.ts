@@ -2623,7 +2623,7 @@ test.skipIf(!isWindows).each([
     `,
   });
   let receivedCount = 0;
-  for (let i = 0; i < 24 && receivedCount < 3; i++) {
+  for (let i = 0; i < 60 && receivedCount < 10; i++) {
     await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env: bunEnv, cwd: String(dir), stdin: "pipe" });
     proc.stdin.write("one");
     proc.stdin.flush();
@@ -2636,8 +2636,8 @@ test.skipIf(!isWindows).each([
     }
     if (stdout === "ready\ngot two\n") receivedCount++;
   }
-  // As in Node.js, the order is not certain. On a busy machine, it is one in two.
-  expect(receivedCount).toBe(3);
+  // As in Node.js, the order is not certain: one in three on a busy machine. If the parent does not hold back, it is one in 15 at most.
+  expect(receivedCount).toBe(10);
 });
 
 test("a piped stdin and a tty.ReadStream have the default highWaterMark of streams", async () => {

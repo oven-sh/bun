@@ -88,9 +88,8 @@ const dir = String(
           Bun.connect({ hostname: "127.0.0.1", port: control.ports.tcp, socket: { data: hears("data"), close: hears("close"), end: hears("end"), error: hears("error"), connectError: hears("connectError") } })
             .then(socket => { held.socket = socket; }, () => control.hear("connect rejected"));
         } else if (kind === "child") {
-          // It ends by itself once the cell's process has. Nothing kills it by its pid: Windows hands a dead child's pid to the next process at once, another cell's too.
-          const code = "setInterval(() => { try { process.kill(" + process.pid + ", 0); } catch { process.exit(); } }, 100); setTimeout(() => process.exit(), 30000);";
-          const child = Bun.spawn({ cmd: [process.execPath, "-e", code], stdio: ["ignore", "ignore", "ignore"], onExit: () => control.hear("child onExit") });
+          // It ends with the stdin of this process. The pid of a child that is gone is soon somebody else's.
+          const child = Bun.spawn({ cmd: [process.execPath, "-e", "process.stdin.resume()"], stdio: ["inherit", "ignore", "ignore"], onExit: () => control.hear("child onExit") });
           child.exited.then(() => control.hear("child exited"));
           control.pid(child.pid);
         } else if (kind === "handlers") {
@@ -1098,6 +1097,7 @@ for (const [topology, list] of Object.entries(cells))
         await using proc = Bun.spawn({
           cmd: [bunExe(), join(dir, script), JSON.stringify(cell)],
           env: bunEnv,
+          stdin: "pipe",
           stdout: "pipe",
           stderr: "pipe",
         });

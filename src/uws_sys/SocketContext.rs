@@ -329,6 +329,7 @@ pub mod c {
             algorithm: core::ffi::c_int,
         ) -> core::ffi::c_int;
         pub safe fn us_ssl_ctx_set_options(ctx: &SSL_CTX, options: u32);
+        pub safe fn us_ssl_ctx_set_has_session_name(ctx: &SSL_CTX, has_name: core::ffi::c_int);
         /// Appends the certificates in the NUL-terminated PEM `content` to
         /// `ctx`'s trust store; returns 0 when nothing could be added.
         pub fn us_ssl_ctx_add_ca_cert(

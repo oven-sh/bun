@@ -51,17 +51,17 @@ CryptoAlgorithmIdentifier CryptoAlgorithmChaCha20Poly1305::identifier() const
     return s_identifier;
 }
 
-void CryptoAlgorithmChaCha20Poly1305::encrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& plainText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
+void CryptoAlgorithmChaCha20Poly1305::encrypt(CryptoAlgorithmParameters&& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& plainText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
     auto& aeadParameters = std::get<CryptoAlgorithmAeadParams>(parameters.dictionary);
 
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = aeadParameters, key = WTF::move(key), plainText = WTF::move(plainText)] {
+        [parameters = WTF::move(aeadParameters), key = WTF::move(key), plainText = WTF::move(plainText)] {
             return platformEncrypt(parameters, downcast<CryptoKeyRaw>(key.get()), plainText);
         });
 }
 
-void CryptoAlgorithmChaCha20Poly1305::decrypt(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& cipherText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
+void CryptoAlgorithmChaCha20Poly1305::decrypt(CryptoAlgorithmParameters&& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& cipherText, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
     using namespace CryptoAlgorithmChaCha20Poly1305Internal;
 
@@ -72,7 +72,7 @@ void CryptoAlgorithmChaCha20Poly1305::decrypt(const CryptoAlgorithmParameters& p
     }
 
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [parameters = aeadParameters, key = WTF::move(key), cipherText = WTF::move(cipherText)] {
+        [parameters = WTF::move(aeadParameters), key = WTF::move(key), cipherText = WTF::move(cipherText)] {
             return platformDecrypt(parameters, downcast<CryptoKeyRaw>(key.get()), cipherText);
         });
 }

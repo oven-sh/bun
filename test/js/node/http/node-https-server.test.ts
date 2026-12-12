@@ -2261,6 +2261,7 @@ describe.concurrent("pskCallback", () => {
     const server = https.createServer(
       {
         ...suites,
+        sessionIdContext: "name",
         pskCallback(socket, identity) {
           asked.push(identity);
           identities.set(socket, identity);
@@ -2380,6 +2381,29 @@ describe.concurrent("pskCallback", () => {
     using served = await storage.run("listen", serve, { pskCallback: () => ((store = storage.getStore()), keys.bob) });
     await served.get({ ...clientDefaults, pskCallback: as("bob"), agent: false });
     expect(store).toBe("listen");
+  });
+
+  test("resumes no session without a sessionIdContext", async () => {
+    using served = await serve({ sessionIdContext: undefined });
+    using agent = agentWith({ pskCallback: as("alice") });
+    expect([await served.get({ agent }), await served.get({ agent })]).toEqual(["alice", "alice"]);
+  });
+
+  test("a session resumes only for the server name it was issued for", async () => {
+    const names: unknown[] = [];
+    using served = await serve({
+      pskCallback: socket => (names.push(socket.servername), socket.servername === "a.example" ? keys.alice : null),
+    });
+    using agent = agentWith({ pskCallback: as("alice") });
+    agent.getName = () => "one cache entry";
+    const outcomes: string[] = [];
+    for (const servername of ["a.example", "a.example", "b.example"]) {
+      outcomes.push(await served.get({ agent, servername }));
+    }
+    expect({ outcomes, names }).toEqual({
+      outcomes: ["nobody", "resumed nobody", "ERR_SSL_TLSV1_ALERT_UNKNOWN_PSK_IDENTITY"],
+      names: ["a.example", "b.example"],
+    });
   });
 
   test("listen({ tls }) takes no PSK", async () => {

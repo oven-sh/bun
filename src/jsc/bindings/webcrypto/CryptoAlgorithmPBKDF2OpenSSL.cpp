@@ -44,7 +44,9 @@ ExceptionOr<Vector<uint8_t>> CryptoAlgorithmPBKDF2::platformDeriveBits(const Cry
     if (!parameters.iterations)
         return Exception { OperationError };
 
-    Vector<uint8_t> output(length / 8);
+    Vector<uint8_t> output;
+    if (!tryAllocateOutputBuffer(output, length / 8)) [[unlikely]]
+        return Exception { OperationError };
     if (PKCS5_PBKDF2_HMAC(reinterpret_cast<const char*>(key.key().begin()), key.key().size(), parameters.salt.begin(), parameters.salt.size(), parameters.iterations, algorithm, output.size(), output.begin()) <= 0)
         return Exception { OperationError };
 

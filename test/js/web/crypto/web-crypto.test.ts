@@ -1,7 +1,10 @@
 import { spawnSync } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
+import { truncateSync } from "node:fs";
+import { join } from "node:path";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
 type HmacImportParams = webcrypto.HmacImportParams;
@@ -434,6 +437,72 @@ describe("oversized inputs", () => {
       if (results !== "SKIP") expect(results).toEqual(expected);
     });
 
+    // The answers are those of Node.js.
+    const byAes = "0388dace60b6a392e200916fa2aa8afbeda27b92eb56cbcc";
+    const byChaCha = "9f07e7be5551387a94e270c87588f677b2705e2cbd3f3870";
+    const wrappedAes = "0388dace60b6a392f328c2b971b2fe78c13033d5daed54787c4c9cbd1a2d7f99";
+    it.concurrent.each([
+      ["subtle.encrypt(gcm, aes, small)", byAes],
+      [`subtle.decrypt(gcm, aes, Uint8Array.fromHex("${byAes}"))`, "0000000000000000"],
+      ['subtle.wrapKey("raw", aes, aes, gcm)', wrappedAes],
+      [
+        `subtle.unwrapKey("raw", Uint8Array.fromHex("${wrappedAes}"), aes, gcm, "AES-GCM", true, ["encrypt"]).then(raw)`,
+        "00000000000000000000000000000000",
+      ],
+      ["subtle.encrypt(poly, chacha, small)", byChaCha],
+      [`subtle.decrypt(poly, chacha, Uint8Array.fromHex("${byChaCha}"))`, "0000000000000000"],
+      ['subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: big, info: small }, hkdf, 64)', "e62e8f8bbbd9db5d"],
+      [
+        'subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: big, iterations: 1 }, key, aes.algorithm, true, ["encrypt"]).then(raw)',
+        "a280f03c7814120046805970966e1eeb",
+      ],
+    ])("%s copies the member once", async (operation, result) => {
+      const setUp = `
+        const gcm = { name: "AES-GCM", iv: new Uint8Array(12), additionalData: big };
+        const poly = { ...gcm, name: "ChaCha20-Poly1305" };
+        const usages = ["encrypt", "decrypt", "wrapKey", "unwrapKey"];
+        const aes = await subtle.importKey("raw", new Uint8Array(16), gcm.name, true, usages);
+        const chacha = await subtle.importKey("raw-secret", new Uint8Array(32), poly.name, true, usages);
+        const hkdf = await subtle.importKey("raw", small, "HKDF", false, ["deriveBits"]);
+        const raw = key => subtle.exportKey("raw", key);
+      `;
+      const call = `${operation}.then(bytes => new Uint8Array(bytes).toHex())`;
+      expect(await copiesOfBig(setUp, [call])).toEqual({ [call]: { result, copies: 1 } });
+    });
+
+    async function bigHmacKey(operation: string) {
+      const setUp = `
+        const hmac = { name: "HMAC", hash: "SHA-256", length: big.length * 8 };
+        const ctr = { name: "AES-CTR", counter: new Uint8Array(16), length: 64 };
+        const aes = await subtle.importKey("raw", new Uint8Array(16), ctr.name, false, ["unwrapKey"]);
+      `;
+      const call = `${operation}.then(key => subtle.sign("HMAC", key, small)).then(bytes => new Uint8Array(bytes).toHex())`;
+      return (await copiesOfBig(setUp, [call]))[call];
+    }
+
+    it.concurrent("importKey copies a raw key once", async () => {
+      expect(await bigHmacKey('subtle.importKey("raw", big, hmac, false, ["sign"])')).toEqual({
+        result: "eff6d1f3dc8fe455bef1f421a0f35722f852e7d9f595440b94d913a1a3c31704",
+        copies: 1,
+      });
+    });
+
+    it.concurrent("unwrapKey holds the wrapped key and the key, and no copy of it", async () => {
+      expect(await bigHmacKey('subtle.unwrapKey("raw", big, aes, ctr, hmac, false, ["sign"])')).toEqual({
+        result: "211890c272642d006086430e527d50785f18a8e795af72f285724cf47e4fb4dc",
+        copies: 2,
+      });
+    });
+
+    // Half a million rounds of HMAC are too slow for the other builds.
+    it.concurrent.skipIf(isDebug || isASAN)("deriveKey does not copy the key", async () => {
+      const pbkdf2 = '{ name: "PBKDF2", hash: "SHA-512", salt: small, iterations: 1 }';
+      expect(await bigHmacKey(`subtle.deriveKey(${pbkdf2}, key, hmac, false, ["sign"])`)).toEqual({
+        result: "399973dc7d129c18cb5af12297b89c72832681e21a5221760a45cc9bb0cbc3ad",
+        copies: 1,
+      });
+    });
+
     it.concurrent("wrapKey copies a raw key once", async () => {
       const expected = {
         'subtle.wrapKey("raw", bigKey, wrapper, "AES-KW")': {
@@ -456,6 +525,7 @@ describe("oversized inputs", () => {
       'subtle.encrypt({ name: "AES-GCM", iv: small }, key, big)': tooLarge,
       'subtle.encrypt({ name: "AES-GCM", iv: small, additionalData: big }, key, small)': tooLarge,
       'subtle.digest("SHA-256", big)': tooLarge,
+      'subtle.importKey("raw", big, "HKDF", false, ["deriveBits"])': tooLarge,
       "subtle.digest(bigString, small)": "NotSupportedError: Unrecognized algorithm name",
       'subtle.unwrapKey("raw", small, key, gcm, { name: "ECDH", namedCurve: bigString }, true, [])': tooLarge,
       'subtle.wrapKey("jwk", hmacKey, key, gcm)': failed,
@@ -471,6 +541,10 @@ describe("oversized inputs", () => {
     const MiB = 1024 * 1024;
     const limit = (isDebug ? 4 : 16) * MiB;
     const keySize = (isDebug ? 3 : 24) * MiB;
+    // With --hardened-malloc=on buffers leave 256 MiB, half of it to other allocations.
+    using dir = hasHardenedMalloc && !isDebug ? tempDir("web-crypto-address-space", { filler: "" }) : undefined;
+    const filler = dir && join(String(dir), "filler");
+    if (filler) truncateSync(filler, 144 * MiB);
     const script = `
       const { subtle } = crypto;
       const big = new Uint8Array(new WebAssembly.Memory({ initial: ${(2 * limit) / 65536} }).buffer).fill(0xff);
@@ -487,6 +561,7 @@ describe("oversized inputs", () => {
       try {
         while (${!isDebug}) held.push(new ArrayBuffer(${limit}));
       } catch {}
+      ${filler ? `held.push(Bun.mmap(${JSON.stringify(filler)}));` : ""}
       const results = {};
       for (const call of ${JSON.stringify(Object.keys(expected))})
         results[call] = await Promise.resolve(eval(call)).catch(e => e.name + ": " + e.message);
@@ -502,6 +577,37 @@ describe("oversized inputs", () => {
     expect(stdout.trim() || stderr).toStartWith("{");
     expect(JSON.parse(stdout)).toEqual(expected);
     expect(exitCode).toBe(0);
+  });
+
+  // 192 MiB are left: room for one copy of the label but not for two, and not for the output.
+  it.concurrent.skipIf(!isLinux || isDebug || isASAN).each([
+    // The plaintext is too long for the key, so the answer is the same wherever memory runs out.
+    'subtle.encrypt({ name: "RSA-OAEP", label }, rsa.publicKey, new Uint8Array(128))',
+    'subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: small, iterations: 1 }, key, 2 ** 32 - 8)',
+  ])("%s rejects when its job runs out of memory", async call => {
+    const script = `
+      const { subtle } = crypto;
+      const MiB = 1024 * 1024;
+      const small = new Uint8Array(8);
+      const key = await subtle.importKey("raw", small, "PBKDF2", false, ["deriveBits"]);
+      const algorithm = { name: "RSA-OAEP", hash: "SHA-1", modulusLength: 1024, publicExponent: Uint8Array.of(1, 0, 1) };
+      const rsa = await subtle.generateKey(algorithm, false, ["encrypt", "decrypt"]);
+      const label = new Uint8Array(128 * MiB);
+      const room = new ArrayBuffer(192 * MiB);
+      globalThis.held = [];
+      try {
+        for (;;) held.push(new ArrayBuffer(16 * MiB));
+      } catch {}
+      room.transfer(0);
+      console.log(await ${call}.then(() => "fulfilled", e => e.name));
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'ulimit -c 0 && ulimit -v 4194304 && exec "$0" "$@"', bunExe(), "-e", script],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "OperationError\n", stderr: "", exitCode: 0 });
   });
 });
 

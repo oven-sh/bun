@@ -1140,13 +1140,15 @@ const SocketHandlers = {
   pskCallback(socket: Socket<TLSSocketInstance>, peerName) {
     const self = socket.data;
     const psk = self?.[kPsk];
-    if (!psk || self.destroyed || isOfEarlierConnection(self, socket)) return;
+    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (!psk || self.destroyed || !self._handle || isOfEarlierConnection(self, socket)) return;
+    if (self.isServer) self.servername = socket.getServername();
     const hadWrite = self[kPreHandshakeWrite];
     self[kPreHandshakeWrite] = true;
     try {
       const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
-      // destroy() has no handle to close while upgradeTLS() is feeding `initialData`.
-      return self.destroyed ? undefined : answer;
+      // The close of a transport comes later. A client's can be that of an earlier connection.
+      return self.destroyed || (self.isServer && self[kupgraded]?.destroyed) ? undefined : answer;
     } finally {
       leaveHandshakeCallback(self, hadWrite);
     }

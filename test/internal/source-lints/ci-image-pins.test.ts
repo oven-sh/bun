@@ -2,9 +2,10 @@
 // places they go are written. Some files cannot import it: other programs read
 // them, or they run somewhere the spec is not. They have to say the same thing.
 import { expect, test } from "bun:test";
+import { tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { locations, pins } from "../../../scripts/build/ci-images/spec.ts";
+import { generateImage, images, locations, pins } from "../../../scripts/build/ci-images/spec.ts";
 
 const root = join(import.meta.dir, "../../..");
 
@@ -85,3 +86,16 @@ test("the Node-API tests build against the headers of the Node.js the CI images 
   const major = pins.llvm.version.split(".")[0];
   expect(harness).toContain(`? "${locations.llvm}/bin/clang" : "/usr/lib/llvm${major}/bin/clang";`);
 });
+
+test.concurrent.each(images.filter(image => image.os === "windows"))(
+  "the Node-API tests look for node-gyp's cache where the Windows $arch image puts it",
+  image => {
+    using dir = tempDir("ci-image-pins", {});
+    const harness = readFileSync(join(root, "test/napi/node-napi-tests/harness.ts"), "utf8");
+    const cache = JSON.parse(/^const windowsImageCache = (".*");$/m.exec(harness)![1]);
+    const bootstrap = readFileSync(join(generateImage(image, String(dir)).directory, "bootstrap.ps1"), "utf8");
+    const arch = image.arch === "x64" ? "x64" : "arm64";
+    expect(bootstrap).toContain(`'${cache}\\${pins.nodejs.version}\\installVersion'`);
+    expect(bootstrap).toContain(`'${cache}\\${pins.nodejs.version}\\${arch}\\node.lib'`);
+  },
+);

@@ -229,10 +229,6 @@ pub enum ParserError<'bump> {
     selector_error(SelectorError<'bump>),
     /// An `@import` rule was encountered after any rule besides `@charset` or `@layer`.
     unexpected_import_rule,
-    /// A `@import` rule was encountered inside of another rule.
-    nested_import_rule,
-    /// A rule or declaration starts with `//`.
-    single_line_comment,
     /// A `@namespace` rule was encountered after any rules besides `@charset`, `@import`, or `@layer`.
     unexpected_namespace_rule,
     /// An unexpected token was encountered.
@@ -266,8 +262,6 @@ impl fmt::Display for ParserError<'_> {
             Self::unexpected_import_rule => f.write_str(
                 "@import rules must come before any other rules except @charset and @layer",
             ),
-            Self::nested_import_rule => f.write_str("@import is only valid at the top level"),
-            Self::single_line_comment => f.write_str("Comments in CSS use \"/* ... */\" instead of \"//\""),
             Self::unexpected_namespace_rule => f.write_str(
                 "@namespace rules must come before any other rules except @charset, @import, and @layer",
             ),

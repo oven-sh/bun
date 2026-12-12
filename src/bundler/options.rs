@@ -1239,8 +1239,6 @@ pub struct BundleOptions<'a> {
     pub transform_only: bool,
     /// Set for `bun build --no-bundle`. `Bun.Transpiler` throws a warning.
     pub warn_about_weird_code: bool,
-    /// Set when `Bun.serve` builds an HTML route without the dev server.
-    pub is_html_route: bool,
     pub load_tsconfig_json: bool,
     pub(crate) load_package_json: bool,
 
@@ -1491,7 +1489,6 @@ impl<'a> BundleOptions<'a> {
             polyfill_node_globals: self.polyfill_node_globals,
             transform_only: self.transform_only,
             warn_about_weird_code: self.warn_about_weird_code,
-            is_html_route: self.is_html_route,
             load_tsconfig_json: self.load_tsconfig_json,
             load_package_json: self.load_package_json,
             rewrite_jest_for_tests: self.rewrite_jest_for_tests,
@@ -1606,12 +1603,7 @@ impl<'a> BundleOptions<'a> {
     }
 
     pub(crate) fn legal_comments(&self) -> LegalComments {
-        match self.output.legal_comments {
-            Some(mode) => mode,
-            None if self.is_only_run() => LegalComments::MarkedInline,
-            None if self.transform_only => LegalComments::Inline,
-            None => LegalComments::MarkedInlineOrEndOfFile,
-        }
+        self.output.legal_comments.unwrap_or_default()
     }
 
     /// Logs an error if a `.LEGAL.txt` file has nowhere to go.
@@ -1797,7 +1789,6 @@ impl<'a> BundleOptions<'a> {
             polyfill_node_globals: false,
             transform_only: false,
             warn_about_weird_code: false,
-            is_html_route: false,
             load_tsconfig_json: true,
             load_package_json: true,
             rewrite_jest_for_tests: false,

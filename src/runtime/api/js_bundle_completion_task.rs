@@ -898,7 +898,6 @@ impl JSBundleCompletionTask {
         transpiler.options.jsx_preserve = config.jsx_preserve;
         transpiler.options.drop_labels = config.drop_labels.keys().into();
         transpiler.options.no_macros = config.no_macros;
-        transpiler.options.is_html_route = config.is_html_route;
         transpiler.options.loaders =
             options::loaders_from_transform_options(config.loaders.as_ref(), config.target)?;
         transpiler

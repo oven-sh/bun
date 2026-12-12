@@ -175,7 +175,13 @@ impl<'bump> DeclarationBlock<'bump> {
 
         while let Some(res) = parser.next() {
             if let Err(e) = res {
-                options.recover(parser.input, e)?;
+                if options.error_recovery {
+                    options.warn(&e);
+                    continue;
+                }
+                // `declarations`/`important_declarations` are bumpalo Vec<Property> and
+                // drop on this early return; freeing them is implicit via Drop.
+                return Err(e);
             }
         }
 
@@ -272,28 +278,27 @@ pub(crate) fn parse_declaration<'bump>(
     )
 }
 
-/// The class a `composes` declaration composes into. Warns and returns `None` where it is not allowed.
-fn composing_classes_or_warn<'bump>(
+/// The classes a `composes` declaration composes into. Empty where it is not allowed.
+fn composing_classes_or_reject<'bump>(
     state: css::ComposesState<'bump>,
     source_location: css::SourceLocation,
     options: &css::ParserOptions,
 ) -> &'bump [bun_ast::Ref] {
     match state {
         css::ComposesState::Allow { classes, .. } => return classes,
-        css::ComposesState::DisallowEntirely => options.warn_fmt(
-            format_args!("\"composes\" is not valid here"),
-            source_location.line,
-            source_location.column,
+        css::ComposesState::DisallowEntirely => options.reject(
+            "\"composes\" is not valid here",
+            source_location,
+            Box::default(),
         ),
-        css::ComposesState::DisallowNested(info) => options.warn_fmt(
-            format_args!("\"composes\" is not allowed inside nested selectors"),
-            info.line,
-            info.column,
+        css::ComposesState::DisallowNested(info) => options.reject(
+            "\"composes\" is not allowed inside nested selectors",
+            info,
+            Box::default(),
         ),
-        css::ComposesState::DisallowNotSingleClass(info) => options.warn_fmt_with_notes(
-            format_args!("\"composes\" only works inside single class selectors"),
-            source_location.line,
-            source_location.column,
+        css::ComposesState::DisallowNotSingleClass(info) => options.reject(
+            "\"composes\" only works inside single class selectors",
+            source_location,
             Box::new([bun_ast::Data {
                 text: b"The parent selector is not a single class selector because of the syntax here:"
                     .as_slice()
@@ -327,7 +332,7 @@ where
     }
     let mut composing_classes: &[bun_ast::Ref] = &[];
     if input.flags.css_modules() && matches!(property_id, css::PropertyId::Composes) {
-        composing_classes = composing_classes_or_warn(
+        composing_classes = composing_classes_or_reject(
             composes_ctx.composes_state(),
             input.current_source_location(),
             options,

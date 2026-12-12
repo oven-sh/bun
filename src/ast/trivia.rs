@@ -7,11 +7,9 @@ use crate::{Loc, Range};
 /// What happens to the comments that [`is_legal_comment`] accepts.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum LegalComments {
-    /// `bun run`: the marked ones (`/*!` and `//!`) stay in place and the rest are dropped.
+    /// The marked ones (`/*!` and `//!`) stay in place and the rest are dropped.
     #[default]
     MarkedInline,
-    /// The bundler's default: the marked ones stay in place and the rest go to the end.
-    MarkedInlineOrEndOfFile,
     Inline,
     None,
     EndOfFile,
@@ -22,12 +20,11 @@ pub enum LegalComments {
 impl LegalComments {
     #[inline]
     pub fn is_inline(self, is_marked: bool) -> bool {
-        self == Self::Inline
-            || (is_marked && matches!(self, Self::MarkedInline | Self::MarkedInlineOrEndOfFile))
+        self == Self::Inline || (is_marked && self == Self::MarkedInline)
     }
 
-    pub fn is_extracted(self, is_marked: bool) -> bool {
-        !matches!(self, Self::MarkedInline | Self::None) && !self.is_inline(is_marked)
+    pub fn is_extracted(self) -> bool {
+        self == Self::EndOfFile || self.has_external_file()
     }
 
     pub fn has_external_file(self) -> bool {

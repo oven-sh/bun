@@ -535,7 +535,6 @@ fn nested_block_enter<'bump>(parser: &mut Parser<'_, 'bump>) -> CssResult<'bump,
     parser.input.out_of_stack |= out_of_stack;
     if out_of_stack || parser.input.nesting_depth > MAX_NESTING_DEPTH {
         parser.input.nesting_depth -= 1;
-        parser.input.has_fatal_error = true;
         let err = parser.new_custom_error(ParserError::maximum_nesting_depth);
         let found_close = consume_until_end_of_block(block_type, &mut parser.input.tokenizer);
         if !found_close {
@@ -1071,8 +1070,6 @@ pub struct StyleSheetParser<'i, 't, 'bump, P: AtRuleParser<'bump> + QualifiedRul
     pub input: &'i mut Parser<'t, 'bump>,
     pub(crate) parser: &'i mut P,
     pub(crate) any_rule_so_far: bool,
-    /// Where the result of `next` starts.
-    pub(crate) item_start: ParserState,
 }
 
 impl<'i, 't, 'bump, P> StyleSheetParser<'i, 't, 'bump, P>
@@ -1082,7 +1079,6 @@ where
 {
     pub(crate) fn new(input: &'i mut Parser<'t, 'bump>, parser: &'i mut P) -> Self {
         Self {
-            item_start: input.state(),
             input,
             parser,
             any_rule_so_far: false,
@@ -1094,7 +1090,6 @@ where
             self.input.skip_cdc_and_cdo();
 
             let start = self.input.state();
-            self.item_start = start;
             let at_keyword: Option<&'bump [u8]> = match self.input.next_byte()? {
                 b'@' => 'brk: {
                     let at_keyword: &Token =
@@ -1211,7 +1206,6 @@ mod rule_parsers {
                     let state = input.state();
                     let location = input.current_source_location();
                     if let Ok(&token @ Token::Function(_)) = input.next() {
-                        input.input.has_fatal_error = true;
                         return Err(location.new_unexpected_token_error(token));
                     }
                     input.reset(&state);
@@ -1448,50 +1442,13 @@ mod rule_parsers {
             let mut iter = RuleBodyParser::new(input, self);
             while let Some(result) = iter.next() {
                 if let Err(e) = result {
-                    iter.parser.recover(iter.input, &iter.item_start, e)?;
+                    if !iter.parser.options.error_recovery {
+                        return Err(e);
+                    }
+                    iter.parser.options.warn(&e);
                 }
             }
             Ok(())
-        }
-
-        /// Goes on after the rule or declaration at `start`, which failed to parse with `error`.
-        #[cold]
-        pub(crate) fn recover(
-            &mut self,
-            input: &mut Parser<'_, 'bump>,
-            start: &ParserState,
-            mut error: ParseError<'bump, ParserError<'bump>>,
-        ) -> CssResult<'bump, ()> {
-            let is_comment = input.slice_from(start.position).starts_with(b"//");
-            if is_comment {
-                error =
-                    (start.source_location()).new_custom_error(ParserError::single_line_comment);
-            }
-            if !self.options.can_recover(input) {
-                return Err(error);
-            }
-            // Browsers ignore these too, but not once the rules before them are minified away.
-            let is_misplaced = matches!(
-                error.kind,
-                errors_::ParserErrorKind::custom(
-                    ParserError::unexpected_import_rule | ParserError::unexpected_namespace_rule
-                )
-            );
-
-            input.reset(start);
-            let loc = self.get_loc(start);
-            match css_rules::unparsed::UnparsedRule::parse(input, self.allow_declarations, loc) {
-                Some(rule) if !is_comment && !is_misplaced => {
-                    // The names in it would not be scoped.
-                    input.input.has_fatal_error |= input.flags.local_scope();
-                    self.rules.v.push(CssRule::Unparsed(rule))
-                }
-                _ => input.reset(&ParserState {
-                    import_record_count: start.import_record_count,
-                    ..input.state()
-                }),
-            }
-            self.options.recover(input, error)
         }
 
         pub(crate) fn parse_style_block(
@@ -1579,7 +1536,7 @@ mod rule_parsers {
                         break 'brk AtRulePrelude::MozDocument(css_rules::document::parse_prelude(input)?);
                     },
                     b"import" => {
-                        this.options.warn(&input.new_custom_error(ParserError::nested_import_rule));
+                        this.options.reject("@import is only valid at the top level", input.current_source_location(), Box::default());
                     },
                     b"layer" => {
                         let names: SmallList<LayerName, 1> =
@@ -2641,16 +2598,15 @@ mod stylesheet_impl {
             }
             let mut rule_list_parser = StyleSheetParser::new(&mut parser, &mut rule_parser);
 
-            let mut top_level_state = rule_list_parser.parser.state;
             while let Some(result) = rule_list_parser.next() {
                 if let Err(e) = result {
-                    // `@import` may follow an invalid rule.
-                    rule_list_parser.parser.state = top_level_state;
-                    (rule_list_parser.parser.nested())
-                        .recover(rule_list_parser.input, &rule_list_parser.item_start, e)
-                        .map_err(Err::from_parse_error)?;
+                    let result_options = rule_list_parser.parser.options;
+                    if result_options.error_recovery {
+                        result_options.warn(&e);
+                        continue;
+                    }
+                    return Err(Err::from_parse_error(e));
                 }
-                top_level_state = rule_list_parser.parser.state;
             }
             if parser.input.out_of_stack {
                 let e = parser.new_custom_error(ParserError::maximum_nesting_depth);
@@ -2803,8 +2759,6 @@ impl StyleAttribute<'_> {
 pub struct RuleBodyParser<'i, 't, 'bump, P: RuleBodyItemParser<'bump>> {
     pub input: &'i mut Parser<'t, 'bump>,
     pub(crate) parser: &'i mut P,
-    /// Where the result of `next` starts.
-    pub(crate) item_start: ParserState,
 }
 
 impl<'i, 't, 'bump, P> RuleBodyParser<'i, 't, 'bump, P>
@@ -2816,11 +2770,7 @@ where
         >,
 {
     pub(crate) fn new(input: &'i mut Parser<'t, 'bump>, parser: &'i mut P) -> Self {
-        Self {
-            item_start: input.state(),
-            input,
-            parser,
-        }
+        Self { input, parser }
     }
 
     /// TODO: result is actually `Result<I, (ParseError, &str)>` but nowhere
@@ -2832,7 +2782,6 @@ where
         loop {
             self.input.skip_whitespace();
             let start = self.input.state();
-            self.item_start = start;
 
             let tok: &Token = match self.input.next_including_whitespace_and_comments() {
                 Err(_) => return None,
@@ -2869,19 +2818,14 @@ where
                             )
                         };
                         if result.is_err() && parse_qualified {
-                            // `a:hover {}` starts like a declaration.
-                            let delimiters = Delimiters::SEMICOLON | Delimiters::CURLY_BRACKET;
                             self.input.reset(&start);
-                            skip_until_delimiter(self.input, self.input.stop_before | delimiters);
-                            if self.input.next_byte() == Some(b'{') {
-                                self.input.reset(&start);
-                                let rule = parse_qualified_rule(
-                                    &start,
-                                    self.input,
-                                    self.parser,
-                                    delimiters,
-                                );
-                                return Some(rule.or(result));
+                            if let Ok(qual) = parse_qualified_rule(
+                                &start,
+                                self.input,
+                                self.parser,
+                                Delimiters::SEMICOLON | Delimiters::CURLY_BRACKET,
+                            ) {
+                                return Some(Ok(qual));
                             }
                         }
                         return Some(result);
@@ -2967,15 +2911,6 @@ impl<'a> WarningSource<'a> {
     }
 }
 
-/// Which errors are only warnings, with the parser going on at the next rule or declaration.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ErrorRecovery {
-    Never,
-    /// Those that a browser recovers from. See `ParserInput::has_fatal_error` for the others.
-    SyntaxErrors,
-    Always,
-}
-
 pub struct ParserOptions<'a> {
     /// Names the file in CSS module hashes.
     pub filename: &'a [u8],
@@ -2986,7 +2921,8 @@ pub struct ParserOptions<'a> {
     /// The source index to assign to all parsed rules. Impacts the source map
     /// when the style sheet is serialized.
     pub(crate) source_index: u32,
-    pub error_recovery: ErrorRecovery,
+    /// Whether to ignore invalid rules and declarations rather than erroring.
+    pub error_recovery: bool,
     /// A list that will be appended to when a warning occurs.
     logger: Option<&'a Log>,
     /// Feature flags to enable.
@@ -2994,51 +2930,28 @@ pub struct ParserOptions<'a> {
 }
 
 impl<'a> ParserOptions<'a> {
-    fn can_recover(&self, input: &Parser) -> bool {
-        match self.error_recovery {
-            ErrorRecovery::Never => false,
-            ErrorRecovery::SyntaxErrors => !input.input.has_fatal_error,
-            ErrorRecovery::Always => true,
-        }
-    }
-
-    /// Warns about `error` if the parser goes on after it, and returns it otherwise.
-    pub(crate) fn recover<'bump>(
-        &self,
-        input: &Parser,
-        error: ParseError<'bump, ParserError<'bump>>,
-    ) -> CssResult<'bump, ()> {
-        if !self.can_recover(input) {
-            return Err(error);
-        }
-        let SourceLocation { line, column } = error.location;
-        let kind = Err::from_parse_error(error).kind;
-        self.warn_fmt(format_args!("{kind}"), line, column);
-        Ok(())
-    }
-
     pub(crate) fn warn(&self, warning: &ParseError<ParserError>) {
         let SourceLocation { line, column } = warning.location;
         self.warn_fmt(format_args!("{}", warning.kind), line, column);
     }
 
     pub(crate) fn warn_fmt(&self, args: fmt::Arguments<'_>, line: u32, column: u32) {
-        self.warn_fmt_with_notes(args, line, column, Box::default());
+        if let Some(log) = self.logger {
+            let location = self.source.locate(SourceLocation { line, column });
+            log.add_fmt_at(bun_ast::Kind::Warn, location, args, Box::default());
+        }
     }
 
-    pub(crate) fn warn_fmt_with_notes(
-        &self,
-        args: fmt::Arguments<'_>,
-        line: u32,
-        column: u32,
-        notes: Box<[bun_ast::Data]>,
-    ) {
-        if let Some(lg) = self.logger {
-            lg.add_warning_fmt_at(
-                self.source.locate(SourceLocation { line, column }),
-                args,
-                notes,
-            );
+    /// For text that parses but can have no effect. The parser goes on, and the build fails.
+    #[cold]
+    pub(crate) fn reject(&self, text: &str, at: SourceLocation, notes: Box<[bun_ast::Data]>) {
+        let kind = if self.error_recovery {
+            bun_ast::Kind::Warn
+        } else {
+            bun_ast::Kind::Err
+        };
+        if let Some(log) = self.logger {
+            log.add_fmt_at(kind, self.source.locate(at), format_args!("{text}"), notes);
         }
     }
 
@@ -3048,7 +2961,7 @@ impl<'a> ParserOptions<'a> {
             source: WarningSource::default(),
             css_modules: None,
             source_index: 0,
-            error_recovery: ErrorRecovery::Never,
+            error_recovery: false,
             logger: log,
             flags: ParserFlags::default(),
         }
@@ -3886,9 +3799,6 @@ pub struct ParserInput<'bump> {
     stack_check: StackCheck,
     /// Sticky, so backtracking and error recovery can't hide a block that was skipped for lack of stack.
     out_of_stack: bool,
-    /// Set where passing the text through would build the wrong thing: a limit of the parser, or
-    /// syntax that is meant for a bundler and not for a browser.
-    pub(crate) has_fatal_error: bool,
     /// Set once a nested block fails to parse and the end of input is reached
     /// without ever finding its closing token, i.e. the stylesheet is
     /// truncated somewhere inside that block. Everything from
@@ -3931,7 +3841,6 @@ impl<'bump> ParserInput<'bump> {
             nesting_depth: 0,
             stack_check: StackCheck::init(),
             out_of_stack: false,
-            has_fatal_error: false,
             unclosed_block_at_eof: None,
             math_fn_parse_failures: 0,
             token_list_parse_failures: 0,
@@ -3971,7 +3880,7 @@ pub enum BlockType {
 }
 
 impl BlockType {
-    pub(crate) fn opening(token: &Token) -> Option<BlockType> {
+    fn opening(token: &Token) -> Option<BlockType> {
         match token {
             Token::Function(_) | Token::OpenParen => Some(BlockType::Parenthesis),
             Token::OpenSquare => Some(BlockType::SquareBracket),
@@ -3980,7 +3889,7 @@ impl BlockType {
         }
     }
 
-    pub(crate) fn closing(token: &Token) -> Option<BlockType> {
+    fn closing(token: &Token) -> Option<BlockType> {
         match token {
             Token::CloseParen => Some(BlockType::Parenthesis),
             Token::CloseSquare => Some(BlockType::SquareBracket),

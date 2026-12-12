@@ -809,7 +809,6 @@ describe("css parser", () => {
   expectMinified("at-rules", [
     ["@tailwind base; a { @apply b c }", "@tailwind base;a{@apply b c;}"],
     ["@unknown url(missing.png);", "@unknown url(missing.png);"],
-    ['a { @import url("missing.css") }', 'a{@import url("missing.css");}', "@import is only valid at the top level"],
     ['@-moz-document url-prefix("") { a { top: 0px } }', "@-moz-document url-prefix(){a{top:0}}"],
     [
       "@-moz-document domain(a.com),url-prefix(http://a.com/1.0/),url(b) { a { top: 0px } }",
@@ -824,78 +823,35 @@ describe("css parser", () => {
     ["@view-transition{a{b:c}}", "@view-transition{a{b:c}}"],
   ]);
 
-  const emptySelector = "Invalid selector. Empty selector is not allowed";
-  const comment = 'Comments in CSS use "/* ... */" instead of "//"';
-  const endOfInput = "Unexpected end of input";
-  expectMinified("what every browser skips is dropped", [
-    ["a{top:0} } b{top:1px} c{top:2px}", "a{top:0}c{top:2px}", emptySelector],
-    ["a{top:0}; b{top:1px} c{top:2px}", "a{top:0}c{top:2px}", emptySelector],
-    ["// note\nb{background:url(missing.png)} c{top:2px}", "c{top:2px}", comment],
-    ["a{top:0; // note\nleft:0; color:red}", "a{color:red;top:0}", comment],
-    ["a{top:0; content:'b\ncolor:red; left:0}", "a{top:0;left:0}", 'Unexpected token: "b'],
-    ["a{top:0; background:url(a b); left:0}", "a{top:0;left:0}", "Unexpected token: url(a b)"],
-    ["a{top:0; background:url(missing.png)); left:0}", "a{top:0;left:0}", "Unexpected token: )"],
-    ["a{top:0; color red; left:0}", "a{top:0;left:0}", "Unexpected token: red"],
-    ["@media print{a{top:0} color:red} b{top:1px}", "@media print{a{top:0}}b{top:1px}", endOfInput],
-    ["@media print, a b{a{top:0}}", "@media print,not all{a{top:0}}", "Unexpected token: b"],
-    ["@page{margin 1px; size:a4}", "@page{size:a4}", "Unexpected token: 1px"],
-    ["a{top:0} :is(", "a{top:0}", endOfInput],
-    [
-      'a{} @import "missing.css"; b{top:0}',
-      "b{top:0}",
-      "@import rules must come before any other rules except @charset and @layer",
-    ],
-  ]);
-
-  expectMinified("what a browser may understand is passed through", [
-    ["a{top:0} $b  #aabbcc{top:0.0px} c{top:0}", "a{top:0}$b #aabbcc{top:0.0px}c{top:0}", emptySelector],
-    ["a{top:0; color:var(var(--a)); left:0}", "a{top:0}a{color:var(var(--a));}a{left:0}", "Unexpected token: var("],
-    ["a{@media print{$b{top:0}}}", "@media print{a{$b{top:0}}}", emptySelector],
-    ["@media screen; a{top:0}", "@media screen;a{top:0}", "Unexpected token: ;"],
-    ['@import url("missing.css" b); a{top:0}', '@import url("missing.css" b);a{top:0}', "Unexpected token: b"],
-    ['@import "missing.css" layer(); a{top:0}', '@import "missing.css" layer();a{top:0}', endOfInput],
-  ]);
-
-  test.concurrent("a rule that is passed through has its URLs resolved", async () => {
-    const files = { "a.png": "######", "d.css": "d{top:0}" };
-    expect(await minify(`$a{b:url(a.png) url("a.png" c) "a.png"} @import "d.css";`, files)).toEqual({
-      css: `d{top:0}$a{b:url("data:image/png;base64,IyMjIyMj") url("data:image/png;base64,IyMjIyMj" c) "a.png"}`,
-      logs: [emptySelector],
-    });
-  });
-
-  test.concurrent("an @import with an invalid condition never applies", async () => {
-    expect(await minify(`@import "a.css" url(b);`, { "a.css": "a{top:0}" })).toEqual({
-      css: "@media not all{a{top:0}}",
-      logs: ["Unexpected token: url(b)"],
-    });
-  });
-
-  test.concurrent.each(["} b{}", "$b{c:d", "$b{c:'d", "b", "b[", "@media", "$b{/*", "$b{c:url(d", "$b\\"])(
-    "%j ends with its file, and is no warning in node_modules",
-    async end => {
-      const files = { "node_modules/pkg/a.css": `a{top:0}${end}` };
-      expect(await minify(`@import "./node_modules/pkg/a.css" print; c{top:0}`, files)).toEqual({
-        css: "@media print{a{top:0}}c{top:0}",
-        logs: [],
-      });
-    },
-  );
-
-  for (const bundling of [true, false]) {
-    itBundled(`css/SyntaxErrorIsAWarning${bundling ? "" : "NoBundle"}`, {
-      bundling,
-      files: { "/entry.css": `a {\n  color red;\n  background: url(https://example.com/a.png);\n}` },
+  const typeAfterNesting = 'A type selector cannot follow "&": CSS nesting does not join names like Sass does';
+  for (const [name, css, error] of [
+    ["MissingColon", "a { color red }", "Unexpected token: red"],
+    ["StrayBrace", "a { top: 0 } } b { top: 0 }", "Invalid selector. Empty selector is not allowed"],
+    ["NestedImport", 'a { @import "b.css"; }', "@import is only valid at the top level"],
+    ["SassSuffix", ".a { &:hover &-b { top: 0 } }", typeAfterNesting],
+    ["SassElement", ".a { &__b { top: 0 } }", typeAfterNesting],
+  ]) {
+    itBundled(`css/${name}IsAnError`, {
+      files: { "/entry.css": css },
       outfile: "/out.css",
-      bundleWarnings: { "/entry.css": ["Unexpected token: red"] },
-      onAfterBundle(api) {
-        api.expectFile("/out.css").toContain(`a {\n  background: url("https://example.com/a.png");\n}`);
-        expect(api.warnings["/entry.css"].map(warning => warning.line)).toEqual(["2"]);
-      },
+      bundleErrors: { "/entry.css": [error] },
     });
   }
 
-  const typeAfterNesting = 'A type selector cannot follow "&": CSS nesting does not join names like Sass does';
+  test.concurrent("a rule that has no effect is not an error in node_modules", async () => {
+    const files = { "node_modules/pkg/a.css": `a { @import "b.css"; } .a { &-b { top: 0 } }` };
+    expect(await minify(`@import "./node_modules/pkg/a.css";`, files)).toEqual({ css: expect.any(String), logs: [] });
+  });
+
+  itBundled("css/UrlNoBundle", {
+    bundling: false,
+    files: { "/entry.css": `a { background: url(https://example.com/a.png) }` },
+    outfile: "/out.css",
+    onAfterBundle(api) {
+      api.expectFile("/out.css").toContain(`background: url("https://example.com/a.png");`);
+    },
+  });
+
   expectMinified("a type selector after &", [
     [".a { &b { top: 0 } }", "b.a{top:0}", typeAfterNesting],
     [".a { .c &b { top: 0 } }", ".c b.a{top:0}", typeAfterNesting],

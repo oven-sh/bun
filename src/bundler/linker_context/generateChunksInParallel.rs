@@ -1470,14 +1470,12 @@ fn check_overwritten_inputs(
         .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
         .map(|chunk| &*chunk.final_rel_path);
     let sources = c.parse_graph().input_files.items_source();
-    let kinds = c.graph.files.items_entry_point_kind();
     let inputs = &mut c.graph.reachable_files.iter().filter_map(|index| {
         let path = &sources[index.get() as usize].path;
         let is_in_memory = (c.bundle.file_map).is_some_and(|files| files.contains(path.text));
         let is_stub = c.css_source_index(index.get()).is_some();
         (path.is_file() && !is_in_memory && !is_stub).then_some(crate::overwrite::Input {
             path: path.text,
-            is_entry_point: kinds[index.get() as usize] == EntryPoint::Kind::UserSpecified,
             is_loaded_by_plugin: c.parse_graph().input_files.items_flags()[index.get() as usize]
                 .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
         })

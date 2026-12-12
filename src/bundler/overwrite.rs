@@ -6,11 +6,11 @@ use bun_core::strings;
 use bun_paths::Path;
 
 use crate::aot::FileIdentity;
-use crate::options::{BundleOptions, Destination};
+use crate::options::BundleOptions;
 
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Input<'a> {
     pub(crate) path: &'a [u8],
-    pub(crate) is_entry_point: bool,
     pub(crate) is_loaded_by_plugin: bool,
 }
 
@@ -50,61 +50,37 @@ pub(crate) fn check<'a>(
 
     let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");
     let mut overwritten = Vec::new();
-    let mut overwrites_entry_point = false;
-    let mut overwrites_stylesheet = false;
-    let mut writes_next_to_entry_point = false;
+    let mut result = Ok(());
     for input in inputs {
-        let parent = bun_paths::dirname_or_root(input.path);
-        writes_next_to_entry_point |=
-            input.is_entry_point && bun_paths::strip_prefix(parent, &output_dir) == Some(b"");
-
         // Saves a `stat` of every "index.js".
-        if (!is_in_package(parent) || is_in_package(&output_dir))
+        if (!is_in_package(bun_paths::dirname_or_root(input.path)) || is_in_package(&output_dir))
             && let Some(outputs) =
                 existing.get(&bun_paths::basename(input.path).to_ascii_lowercase())
             && let Some(file) = identity(input.path)
             && outputs.iter().any(|output| output.is_same_file(&file))
-        {
             // One file can be several modules.
-            if !overwritten.contains(&input.path) {
-                overwritten.push(input.path);
+            && !overwritten.contains(&input)
+        {
+            overwritten.push(input);
+            let path = Path::relative(cwd, input.path).into_portable();
+            let path = quote(&path);
+            let hint = "(use \"--allow-overwrite\" or \"allowOverwrite: true\" to allow this)";
+            // A plugin can make up a path, and then the file is only what the last build wrote.
+            if input.is_loaded_by_plugin {
+                log.add_warning_fmt(
+                    None,
+                    Loc::EMPTY,
+                    format_args!("Overwriting input file {path} {hint}"),
+                );
+            } else {
+                log.add_error_fmt(
+                    None,
+                    Loc::EMPTY,
+                    format_args!("Refusing to overwrite input file {path} {hint}"),
+                );
+                result = Err(crate::Error::BuildFailed);
             }
-            overwrites_entry_point |= input.is_entry_point;
-            // Other files can be left from the last build: a plugin can make up a path, and
-            // "./a.js" means "a.ts" only until "a.js" exists.
-            overwrites_stylesheet |= input.path.ends_with(b".css") && !input.is_loaded_by_plugin;
         }
     }
-
-    // Builds that minify in place, or bundle what another tool wrote to the output directory, rely on this.
-    let may_be_intended = match options.destination {
-        Destination::Stdout => false,
-        Destination::File(_) => true,
-        Destination::OutputDir => {
-            !writes_next_to_entry_point || overwrites_entry_point || !overwrites_stylesheet
-        }
-    };
-    for path in &overwritten {
-        let path = Path::relative(cwd, path).into_portable();
-        let path = quote(&path);
-        let hint = "(use \"--allow-overwrite\" or \"allowOverwrite: true\" to allow this)";
-        if may_be_intended {
-            log.add_warning_fmt(
-                None,
-                Loc::EMPTY,
-                format_args!("Overwriting input file {path} {hint}"),
-            );
-        } else {
-            log.add_error_fmt(
-                None,
-                Loc::EMPTY,
-                format_args!("Refusing to overwrite input file {path} {hint}"),
-            );
-        }
-    }
-    if may_be_intended || overwritten.is_empty() {
-        Ok(())
-    } else {
-        Err(crate::Error::BuildFailed)
-    }
+    result
 }

@@ -458,10 +458,10 @@ describe("bytecode cache portability", () => {
           "sha256": "2a5d62fb4ca9d107e3a5bb2abe6a73f3c859a6f1a91c6c3d77653cb8c2053361",
         },
         "bun build --bytecode --minify all.js": {
-          "js": "e2087679849c0707ee652703e8ed5a9f815d1660a327f76bcbf93deb15184ef6",
+          "js": "752cfd92d55170f6fb48d4feb9238347c4e38f72b5579d392af23abae25078cf",
           "jsc": {
-            "bytes": 1727272,
-            "sha256": "112e08aca69cbda722b80550505dfe000f705e511ffa1cc76fa7dc4dd31785f6",
+            "bytes": 1727208,
+            "sha256": "1fa2475d33649041bda3f3a4578f525b482e5b15c001287d4a69c8e5c65be5a3",
           },
         },
         "bun build --bytecode --minify features.js": {
@@ -486,10 +486,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode all.js": {
-          "js": "697d21247226223e39acfdfd2142c50b7c0401cb5dbb8f91f0fdebb2cb2d3df6",
+          "js": "4fae68d63ec46229b21907d5f3f874f1ed26d5dbb22f5f018dbc6a425482edb0",
           "jsc": {
-            "bytes": 1873264,
-            "sha256": "f87109fc572e2c2770d9a992acf7ddc8cb010bfbe1d57f4ab7901acb9155e296",
+            "bytes": 1873200,
+            "sha256": "345520069e7a6ee0ff38904b770c0b433c4b5f54903e32af5cf900bcf804e4e6",
           },
         },
         "bun build --bytecode big.js": {
@@ -528,17 +528,17 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode lodash/lodash.js": {
-          "js": "1bd8fb16fe131d43117c3ec1835affbacc1cf2a9246bafd5ecca5ca28684a66b",
+          "js": "e5c9b71bffb639e273ad82b0e8c4804c6dc5d9f79ebf63fa3be9ecbf4d2a734f",
           "jsc": {
-            "bytes": 303296,
-            "sha256": "0b296f42f0181e8ee014829e157e5e57e8348a4e0f049607d661e88eb3048370",
+            "bytes": 303280,
+            "sha256": "b77d084acb0cb1ed7ea01116ab8ff2e91a6bf6615353343fb11e9ef8c0df5800",
           },
         },
         "bun build --bytecode react-dom/cjs/react-dom.development.js": {
-          "js": "874ebb6c041c371b04cb7081366e69c6853d1de9002e48f2ec9eb39703d3c5d7",
+          "js": "81a85bedef697789065317df6672ecee70509c723a4bade16517d7b12b409794",
           "jsc": {
-            "bytes": 827920,
-            "sha256": "79810e73f1a1c3913d1eb63fdfffd2ca38c0aaef040a8e4f37cbd274b0f0cd81",
+            "bytes": 827872,
+            "sha256": "3452a0dead3f015f4e83a15112e35d65a7e3903299c13acc6c656d705f52711d",
           },
         },
         "bun build --bytecode records.js": {

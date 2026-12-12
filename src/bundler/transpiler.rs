@@ -2229,7 +2229,6 @@ impl<'a> Transpiler<'a> {
             let outputs = &mut files.clone().map(|file| &*file.dest_path);
             let inputs = &mut files.map(|file| crate::overwrite::Input {
                 path: &file.src_path,
-                is_entry_point: true,
                 is_loaded_by_plugin: false,
             });
             // The caller finds the error in the log.
@@ -2650,9 +2649,9 @@ impl<'a> Transpiler<'a> {
             }
         };
 
-        let mut opts = bun_css::ParserOptions::default(Some(self.log()));
+        let is_node_module = bun_paths::fs::Path::init(file_path_text).is_node_module();
+        let mut opts = bun_css::ParserOptions::default((!is_node_module).then_some(self.log()));
         opts.source = bun_css::css_parser::WarningSource::new(file_path_text, &contents);
-        opts.error_recovery = bun_css::css_parser::ErrorRecovery::SyntaxErrors;
         opts.filename = file_path_pretty;
         opts.css_modules = bun_css::CssModuleConfig::for_file(loader, file_path_text);
 

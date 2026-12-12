@@ -339,7 +339,7 @@ When `outdir` is set, the `path` property on a `BuildArtifact` is the absolute p
 
 Allows an output file to overwrite an input file. The CLI flag is `--allow-overwrite`.
 
-Without it, the build fails if `outdir` is the directory of an entrypoint and an imported stylesheet that no plugin loads would be overwritten, such as the `index.css` that `index.tsx` imports. It also fails if you give no output path at all. In every other case, Bun overwrites the input and logs a warning.
+Without it, the build fails and writes nothing. A file that a plugin loads is the exception: Bun overwrites it and logs a warning.
 
 ### target
 
@@ -1355,7 +1355,7 @@ Where to put legal comments in JavaScript and CSS. A legal comment starts with `
 | `"linked"`   | Move them to a `*.LEGAL.txt` file and link to it with a comment. |
 | `"external"` | Move them to a `*.LEGAL.txt` file.                               |
 
-By default, `//!` and `/*!` comments stay in place (in CSS, only those at the top of a file). The others move to the end of the bundled code, or are removed from an executable. With `--no-bundle`, the default is `"inline"`.
+By default, `//!` and `/*!` comments stay in place (in CSS, only those at the top of a file). The others are removed.
 
 ### lineLimit
 

@@ -1255,11 +1255,6 @@ pub mod parse_worker {
                         bun_css::ParserOptions::default((!is_node_module).then_some(&temp_log));
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
-                    // `Bun.serve` shows no warnings.
-                    if is_node_module || !(topts.has_dev_server() || topts.is_html_route) {
-                        parseropts.error_recovery =
-                            bun_css::css_parser::ErrorRecovery::SyntaxErrors;
-                    }
                     parseropts.filename = source.path.pretty;
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);

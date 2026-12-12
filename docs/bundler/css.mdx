@@ -813,12 +813,6 @@ For browsers that don't support `system-ui`, Bun's CSS bundler expands it to a c
 
 The expanded stack includes system fonts for macOS/iOS, Windows, Android, and Linux, plus fallbacks for older browsers.
 
-## Syntax errors
-
-A syntax error in CSS is a warning, and Bun goes on at the next rule or declaration, as a browser does. Bun leaves out text that no browser can read, such as an unclosed string or an `@import` after other rules. It passes any other rule or declaration that it cannot parse through as written. In a CSS module that is an error instead, because Bun cannot scope the names in it. Files in `node_modules` produce no warnings.
-
-When `Bun.serve` bundles a page, a syntax error outside of `node_modules` is an error. The development server keeps the previous styles until you fix it.
-
 ## CSS Modules
 
 Bun's bundler also supports CSS modules, with the following features:

@@ -3728,7 +3728,7 @@ declare module "bun" {
      * - `"linked"`: move them to a `.LEGAL.txt` file and link to it with a comment
      * - `"external"`: move them to a `.LEGAL.txt` file
      *
-     * By default, `//!` and `/*!` comments stay in place and the others move to the end of the bundled code.
+     * By default, `//!` and `/*!` comments stay in place and the others are removed.
      */
     legalComments?: "none" | "inline" | "eof" | "linked" | "external";
 

@@ -72,7 +72,7 @@ impl<'bump> Comments<'bump> {
         mode: LegalComments,
     ) -> impl Iterator<Item = &'bump [u8]> {
         (self.legal_comments.iter())
-            .filter(move |comment| mode.is_extracted(comment.is_marked()))
+            .filter(move |_| mode.is_extracted())
             .map(|comment| comment.text)
     }
 }

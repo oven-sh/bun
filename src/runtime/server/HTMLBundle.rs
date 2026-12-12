@@ -369,7 +369,6 @@ impl Route {
         }
 
         config.target = bun_ast::Target::Browser;
-        config.is_html_route = true;
         let is_development = development.is_development();
 
         let args = vm.transpiler.get().options.cli_args();

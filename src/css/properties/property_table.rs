@@ -163,9 +163,7 @@ macro_rules! define_properties {
                 match property_id {
                     // In a module a bad value is an error.
                     PropertyId::Composes if input.flags.css_modules() => {
-                        return input
-                            .parse_entirely((), |(), i| css::generic::parse_with_options(i, options))
-                            .inspect_err(|_| input.input.has_fatal_error = true)
+                        return css::generic::parse_with_options(input, options)
                             .map(Property::Composes);
                     }
                     // These types print their names scoped.

@@ -2,7 +2,7 @@
 
 use bun_ast::trivia::{
     ExprComments, Trivia, comment_text_without_indent, is_legal_comment, is_magic_comment,
-    is_marked_comment, source_map_url_in_comment,
+    source_map_url_in_comment,
 };
 use bun_ast::{Loc, Range};
 use bun_core::strings;
@@ -115,9 +115,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let text = self.source.text_for_range(range);
             if let Some(url) = source_map_url_in_comment(text, range.loc) {
                 source_map_comment = options.source_map.then_some(url);
-            } else if options.legal_comments.is_extracted(is_marked_comment(text))
-                && is_legal_comment(text)
-            {
+            } else if options.legal_comments.is_extracted() && is_legal_comment(text) {
                 legal_comments.push(self.comment_text(range.loc, text));
             }
         }

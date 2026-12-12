@@ -1400,18 +1400,7 @@ impl<'bump> MediaList<'bump> {
                 if i.is_exhausted() {
                     return Ok(None);
                 }
-                let error = match i.parse_entirely((), |(), i| MediaQuery::parse(i, options)) {
-                    Ok(query) => return Ok(Some(query)),
-                    Err(error) => error,
-                };
-                // https://drafts.csswg.org/mediaqueries/#error-handling
-                options.recover(i, error)?;
-                while i.next().is_ok() {}
-                Ok(Some(MediaQuery {
-                    qualifier: Some(Qualifier::Not),
-                    media_type: MediaType::All,
-                    condition: None,
-                }))
+                MediaQuery::parse(i, options).map(Some)
             })?
             else {
                 break;

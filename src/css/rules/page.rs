@@ -201,7 +201,11 @@ impl<'bump> PageRule<'bump> {
 
         while let Some(decl) = parser.next() {
             if let Err(e) = decl {
-                options.recover(parser.input, e)?;
+                if parser.parser.options.error_recovery {
+                    parser.parser.options.warn(&e);
+                    continue;
+                }
+                return Err(e);
             }
         }
 

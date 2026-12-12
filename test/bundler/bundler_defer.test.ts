@@ -341,7 +341,7 @@ console.log("FOOOO", foo);
             console.log("[plugin] CSS path", path);
             return {
               // this fails, because it causes a Build error I think?
-              contents: `@import "hello" friends();`,
+              contents: `hello friends`,
               loader: "css",
             };
           });
@@ -360,7 +360,7 @@ console.log("FOOOO", foo);
     ],
     outdir: "/out",
     bundleErrors: {
-      "/a.css": ["Unexpected token: friends("],
+      "/a.css": ["Unexpected end of input"],
     },
   });
 
@@ -393,7 +393,7 @@ console.log("FOOOO", foo);
           build.onLoad({ filter: /\.css/ }, async ({ path }) => {
             return {
               // this fails, because it causes a Build error I think?
-              contents: `@import "hello" friends();`,
+              contents: `hello friends`,
               loader: "css",
             };
           });
@@ -410,7 +410,7 @@ console.log("FOOOO", foo);
     ],
     outdir: "/out",
     bundleErrors: {
-      "/a.css": ["Unexpected token: friends("],
+      "/a.css": ["Unexpected end of input"],
       "/lmao.ts": ["woopsie"],
     },
   });
@@ -444,7 +444,7 @@ console.log("FOOOO", foo);
           build.onLoad({ filter: /\.css/ }, async ({ path }) => {
             return {
               // this fails, because it causes a Build error I think?
-              contents: `@import "hello" friends();`,
+              contents: `hello friends`,
               loader: "css",
             };
           });
@@ -461,7 +461,7 @@ console.log("FOOOO", foo);
     ],
     outdir: "/out",
     bundleErrors: {
-      "/a.css": ["Unexpected token: friends("],
+      "/a.css": ["Unexpected end of input"],
       "/lmao.ts": ["Can't call .defer() more than once within an onLoad plugin"],
     },
   });

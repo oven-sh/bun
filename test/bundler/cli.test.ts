@@ -629,8 +629,14 @@ describe.concurrent("output files", () => {
   test.each([
     ["src/a.js --sourcemap", "src/a.js"],
     ["src/b.ts --outdir=src", "src/b.css"],
+    ["src/a.js --outfile=src/a.js", "src/a.js"],
+    ["src/a.js --outdir=src", "src/a.js"],
+    ["src/a.js --outdir=link", "src/a.js"],
+    ["src/a.js --outdir=src --no-bundle", "src/a.js"],
+    ["src/c.ts --outdir=dist", "dist/c.css"],
   ])("%s does not overwrite %s", async (args, file) => {
     using dir = tempDir("output-files", files);
+    fs.symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
     expect(await build(String(dir), args)).toEqual({
       stderr: `error: Refusing to overwrite input file "${file}" ${hint}`,
       exitCode: 1,
@@ -638,22 +644,6 @@ describe.concurrent("output files", () => {
     });
     expect(await build(String(dir), `${args} --allow-overwrite`)).toEqual({
       stderr: "",
-      exitCode: 0,
-      changed: expect.arrayContaining([file]),
-    });
-  });
-
-  test.each([
-    ["src/a.js --outfile=src/a.js", "src/a.js"],
-    ["src/a.js --outdir=src", "src/a.js"],
-    ["src/a.js --outdir=link", "src/a.js"],
-    ["src/a.js --outdir=src --no-bundle", "src/a.js"],
-    ["src/c.ts --outdir=dist", "dist/c.css"],
-  ])("%s warns that it overwrites %s", async (args, file) => {
-    using dir = tempDir("output-files", files);
-    fs.symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
-    expect(await build(String(dir), args)).toEqual({
-      stderr: `warn: Overwriting input file "${file}" ${hint}`,
       exitCode: 0,
       changed: expect.arrayContaining([file]),
     });
@@ -675,13 +665,13 @@ describe.concurrent("output files", () => {
     });
   });
 
-  test("a second build can replace a script that the first one wrote", async () => {
+  test("a second build does not bundle and replace a script that the first one wrote", async () => {
     using dir = tempDir("output-files", { "src/x.ts": `import "./y.js";`, "src/y.ts": `f();` });
     const args = "src/x.ts src/y.ts --outdir=src";
     expect(await build(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
     expect(await build(String(dir), args)).toMatchObject({
-      stderr: `warn: Overwriting input file "src/y.js" ${hint}`,
-      exitCode: 0,
+      stderr: `error: Refusing to overwrite input file "src/y.js" ${hint}`,
+      exitCode: 1,
     });
   });
 
@@ -700,6 +690,26 @@ describe.concurrent("output files", () => {
     expect((await Bun.build(options)).logs.map(log => log.message)).toEqual([
       expect.stringMatching(/^Overwriting input file/),
     ]);
+  });
+
+  test("a file that a plugin loads for only one of its imports is not overwritten", async () => {
+    using dir = tempDir("output-files", {
+      "a.ts": `import text from "./a.css" with { type: "text" }; import "./a.css"; f(text);`,
+      "a.css": `a{top:0}`,
+    });
+    const setup = (build: Bun.PluginBuilder) => {
+      build.onLoad({ filter: /\.css$/ }, args => (args.with.type ? { contents: "", loader: "text" } : undefined));
+    };
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "a.ts")],
+      outdir: String(dir),
+      plugins: [{ name: "text", setup }],
+      throw: false,
+    });
+    expect(logs.filter(log => log.level === "error").map(log => log.message)).toEqual([
+      expect.stringMatching(/^Refusing to overwrite input file/),
+    ]);
+    expect(fs.readFileSync(join(String(dir), "a.css"), "utf8")).toBe(`a{top:0}`);
   });
 
   test("a file in memory is not overwritten", async () => {
@@ -747,15 +757,19 @@ describe.concurrent("output files", () => {
 });
 
 test.concurrent.each([
-  ["a.js", [], `#!/bin/a\n/* @license */\nimport(/* @vite-ignore */ a);\n`],
-  ["a.js", ["--banner=// b", "--footer=// f", "--minify"], `#!/bin/a\n// b\n/* @license */import(a);\n// f\n`],
+  ["a.js", [], `#!/bin/a\nimport(/* @vite-ignore */ a);\n`],
+  ["a.js", ["--legal-comments=inline"], `#!/bin/a\n/* @license */\nimport(/* @vite-ignore */ a);\n`],
+  ["a.js", ["--banner=// b", "--footer=// f", "--minify"], `#!/bin/a\n// b\nimport(a);\n// f\n`],
   ["a.js", ["--banner=#!/bin/b", "--legal-comments=eof", "--minify"], `#!/bin/b\nimport(a);\n/* @license */\n`],
   ["b.js", ["--line-limit=5", "--minify", "--sourcemap"], `f(1,2,\n3);`],
-  ["c.ts", [], `export const N = 1;\n`],
-  ["a.css", ["--banner=// b", "--minify"], `a{top:0}/* @license */b{left:0}`],
+  ["c.ts", ["--legal-comments=inline"], `export const N = 1;\n`],
+  ["a.css", ["--banner=// b", "--minify"], `a{top:0}b{left:0}`],
+  ["a.css", ["--legal-comments=inline", "--minify"], `a{top:0}/* @license */b{left:0}`],
   ["a.css", ["--legal-comments=eof", "--minify"], `a{top:0}b{left:0}\n/* @license */\n`],
+  ["node_modules/a/a.css", ["--minify"], `a{@import "b";}`],
 ])("--no-bundle %s %j", async (file, args, stdout) => {
   using dir = tempDir("no-bundle", {
+    "node_modules/a/a.css": `a { @import "b"; }`,
     "a.js": `#!/bin/a\n/* @license */ import(/* @vite-ignore */ a)`,
     "b.js": `f(1, 2, 3)`,
     "c.ts": `export namespace N { /** @preserve */ export type T = 1 } export const N = 1`,

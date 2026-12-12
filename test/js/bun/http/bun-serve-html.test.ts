@@ -1737,28 +1737,6 @@ test.concurrent(
   },
 );
 
-test.concurrent.each(["false", "{ hmr: false }"])(
-  "a CSS syntax error outside of node_modules is reported with development: %s",
-  async development => {
-    using dir = tempDir("bun-serve-html-css-syntax-error", {
-      "own.html": `<link rel="stylesheet" href="./own.css">`,
-      "own.css": `a { color red }`,
-      "package.html": `<link rel="stylesheet" href="./node_modules/pkg/index.css">`,
-      "node_modules/pkg/index.css": `a { color blue }`,
-      "serve.ts": /*ts*/ `
-      import own from "./own.html";
-      import pkg from "./package.html";
-
-      using server = Bun.serve({ port: 0, development: ${development}, routes: { "/own": own, "/pkg": pkg } });
-      console.log((await fetch(server.url + "own")).status, (await fetch(server.url + "pkg")).status);
-    `,
-    });
-    const { stdout, stderr, exitCode } = await runServeFixture(dir);
-    expect(stderr.match(/Unexpected token: \w+/g)).toEqual(["Unexpected token: red"]);
-    expect({ stdout, exitCode }, stderr).toEqual({ stdout: "500 200", exitCode: 0 });
-  },
-);
-
 test.concurrent("the dev server answers 500 after a plugin's setup() threw", async () => {
   using dir = tempDir("bun-serve-html-plugin-setup-threw", {
     "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,

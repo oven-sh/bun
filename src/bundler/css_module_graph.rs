@@ -112,7 +112,7 @@ impl<'a> CssModuleFile<'a> {
         file.source.contents = Cow::Borrowed(contents);
 
         let mut options = ParserOptions::default(Some(log));
-        options.error_recovery = bun_css::css_parser::ErrorRecovery::Always;
+        options.error_recovery = true;
         options.filename = path.pretty;
         options.css_modules = Config::for_file(loader, path.pretty);
         match BundlerStyleSheet::parse_bundler(

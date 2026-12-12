@@ -661,13 +661,15 @@ fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     }
 
     let location = input.current_source_location();
+    // `&div` matches something once it is flattened. No element is named `-b` or `__b`.
+    let is_sass_suffix = !empty && matches!(input.next_byte(), Some(b'-' | b'_'));
     if parse_type_selector::<Impl>(parser, input, *state, builder)? {
-        if !empty {
-            parser.options.warn_fmt(
-                format_args!("A type selector cannot follow \"&\": CSS nesting does not join names like Sass does"),
-                location.line,
-                location.column,
-            );
+        const TEXT: &str =
+            "A type selector cannot follow \"&\": CSS nesting does not join names like Sass does";
+        if is_sass_suffix {
+            parser.options.reject(TEXT, location, Box::default());
+        } else if !empty {
+            (parser.options).warn_fmt(format_args!("{TEXT}"), location.line, location.column);
         }
         empty = false;
     }

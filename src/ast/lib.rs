@@ -1691,16 +1691,19 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_warning_fmt_at(
+    pub fn add_fmt_at(
         &self,
+        kind: Kind,
         location: Location,
         args: fmt::Arguments<'_>,
         notes: Box<[Data]>,
     ) {
-        if !Kind::Warn.should_print(self.level.get()) {
-            return;
+        match kind {
+            Kind::Err => self.errors.update(|n| n + 1),
+            _ if !kind.should_print(self.level.get()) => return,
+            Kind::Warn => self.warnings.update(|n| n + 1),
+            _ => {}
         }
-        self.warnings.update(|n| n + 1);
 
         let data = Data {
             text: alloc_print(args),
@@ -1708,7 +1711,7 @@ impl Log {
         };
 
         self.add_msg(Msg {
-            kind: Kind::Warn,
+            kind,
             data,
             notes,
             ..Default::default()

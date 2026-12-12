@@ -116,7 +116,6 @@ pub(crate) mod js_bundler {
         pub(crate) jsx: api::Jsx,
         pub(crate) jsx_preserve: bool,
         pub(crate) force_node_env: options::ForceNodeEnv,
-        pub(crate) is_html_route: bool,
         pub(crate) code_splitting: bool,
         pub(crate) split_require: bool,
         pub(crate) minify: Minify,
@@ -199,7 +198,6 @@ pub(crate) mod js_bundler {
                     ..Default::default()
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
-                is_html_route: false,
                 code_splitting: false,
                 split_require: true,
                 minify: Minify::default(),

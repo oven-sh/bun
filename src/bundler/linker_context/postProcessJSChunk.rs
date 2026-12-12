@@ -849,13 +849,8 @@ pub(crate) fn post_process_js_chunk(
             comments.iter().copied(),
         );
     }
-    let mut legal_comments =
+    let legal_comments =
         legal_comment_list.extract(c.options.legal_comments, chunk.closing_tag_for_content());
-    // Scripts rewrite the last "export {}" or "})();", so by default nothing comes after those.
-    if c.options.legal_comments.is_inline(true) && !legal_comments.end_of_file.is_empty() {
-        j.ensure_newline_at_end();
-        j.push_owned(core::mem::take(&mut legal_comments.end_of_file));
-    }
 
     {
         // `entry_point_tail` is a local `CompileResult` whose `code`

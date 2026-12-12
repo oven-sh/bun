@@ -419,8 +419,8 @@ describe("legal comments", () => {
   };
 
   for (const [format, legalComments, expected] of [
-    ["esm", undefined, "var a=f();\n// @license\nexport{a};\n"],
-    ["iife", undefined, "(()=>{var a=f();\n// @license\n})();\n"],
+    ["esm", undefined, "var a=f();export{a};\n"],
+    ["iife", "eof", "(()=>{var a=f();})();\n// @license\n"],
     ["esm", "eof", "var a=f();export{a};\n// @license\n"],
   ] as const) {
     itBundled(`the end of ${format} output (${legalComments})`, {
@@ -433,15 +433,24 @@ describe("legal comments", () => {
   }
 
   for (const backend of ["api", "cli"] as const) {
-    itBundled(`by default only marked comments stay in place (${backend})`, {
+    itBundled(`by default only marked comments are kept (${backend})`, {
       files,
       backend,
+      minifyWhitespace: true,
+      onAfterBundle: api => api.expectFile("/out.js").toBe(`var a="a";var b="b";/*! marked */console.log(a,b);\n`),
+    });
+
+    itBundled(`at the end of the file (${backend})`, {
+      files,
+      backend,
+      legalComments: "eof",
       minifyWhitespace: true,
       footer: "// footer",
       run: { stdout: "a b" },
       onAfterBundle(api) {
         expect(api.readFile("/out.js").split("\n")).toEqual([
-          `var a="a";var b="b";/*! marked */console.log(a,b);`,
+          `var a="a";var b="b";console.log(a,b);`,
+          "/*! marked */",
           "// @preserve line",
           "/* @license in an expression */",
           "/*! Bundled license information:",
@@ -492,6 +501,7 @@ describe("legal comments", () => {
     },
     target: "bun",
     format: "cjs",
+    legalComments: "eof",
     run: { stdout: "ok" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("(* @license * / throw 1; /* *)");
@@ -499,7 +509,8 @@ describe("legal comments", () => {
   });
 
   for (const [legalComments, expected] of [
-    [undefined, `/*! 1 */a{--x:var(--y, )}@media print{b{top:0}}\n/* @license 2 */\n/*! 3 */\n/*! 4 */\n/*! 5 */\n`],
+    [undefined, `/*! 1 */a{--x:var(--y, )}@media print{b{top:0}}\n`],
+    ["eof", `a{--x:var(--y, )}@media print{b{top:0}}\n/*! 1 */\n/* @license 2 */\n/*! 3 */\n/*! 4 */\n/*! 5 */\n`],
     ["inline", `/*! 1 *//* @license 2 */a{--x:var(--y, )}/*! 3 */@media print{/*! 4 */b{top:0}}/*! 5 */\n`],
     ["none", `a{--x:var(--y, )}@media print{b{top:0}}\n`],
   ] as const) {

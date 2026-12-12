@@ -30,7 +30,6 @@ pub mod starting_style;
 pub mod style;
 pub mod supports;
 pub mod unknown;
-pub mod unparsed;
 pub mod viewport;
 
 // ─── CssRule variant table ────────────────────────────────────────────────
@@ -158,8 +157,6 @@ css_rule_variants! {
     StartingStyle(starting_style::StartingStyleRule<'bump, R>, ctx),
     /// An at-rule that is known to hold declarations.
     Known(known::KnownAtRule<'bump>),
-    /// A rule or declaration with a syntax error.
-    Unparsed(unparsed::UnparsedRule<'bump>, ctx),
 }
 
 // The bundler's worker threads share parsed style sheets.
@@ -590,10 +587,9 @@ impl<'bump, R> CssRuleList<'bump, R> {
                         // count against the selector-expansion cap.
                         rl.rules.minify(context, parent_is_unused)?;
                     }
-                    CssRule::Unknown(unknown::UnknownAtRule { loc, .. })
-                    | CssRule::Unparsed(unparsed::UnparsedRule { loc, .. }) => {
+                    CssRule::Unknown(unknown) => {
                         // Like nested declarations, it prints the enclosing selector list.
-                        context.charge_selector_expansion(1, *loc)?;
+                        context.charge_selector_expansion(1, unknown.loc)?;
                     }
                     CssRule::FontPaletteValues(_) => {}
                     CssRule::Property(_) => {}

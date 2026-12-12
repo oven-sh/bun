@@ -1039,7 +1039,6 @@ describe("css modules", () => {
     {
       name: "in a nested rule, then in the rule that holds it",
       css: `.c { color: red } .a { .z { composes: c; color: blue } composes: c }`,
-      styles: { c: "c_H", a: "c_H a_H", z: "z_H" },
       logs: [nested],
     },
     {
@@ -1051,7 +1050,6 @@ describe("css modules", () => {
     {
       name: "in @media inside a rule",
       css: `.c { color: red } .a { @media print { composes: c; color: blue } }`,
-      styles: { c: "c_H", a: "a_H" },
       logs: [nested],
     },
     {
@@ -1063,23 +1061,21 @@ describe("css modules", () => {
     {
       name: "under a list with another selector in it",
       css: `.c { color: red } .a, .b:hover { composes: c; color: blue }`,
-      styles: { c: "c_H", a: "a_H", b: "b_H" },
       logs: [notSingleClass],
     },
     {
       name: "under a selector that is not one class",
       css: `.c { color: red } .a .b { composes: c; color: blue }`,
-      styles: { c: "c_H", a: "a_H", b: "b_H" },
       logs: [notSingleClass],
     },
     {
       name: "refused, from a file that does not exist",
       css: `.a .b { composes: x from "./missing.module.css"; color: blue }`,
-      styles: { a: "a_H", b: "b_H" },
       logs: [notSingleClass],
     },
   ])("composes $name", async ({ css, styles, logs }) => {
     const result = await bundle({ "styles.module.css": css });
+    if (!styles) return expect(result).toEqual({ logs });
     expect({ styles: result.styles, logs: result.logs }).toEqual({ styles, logs });
     expect(result.css).toContain("color: #00f;");
     expect(result.css).not.toContain("composes");
@@ -1161,20 +1157,5 @@ describe("bare :global and :local: what stays an error", () => {
         "/index.module.css": [error],
       },
     });
-  });
-});
-
-describe("a rule that does not parse", () => {
-  const rule = "@container a (width), b (width) {.c{top:0}}";
-  test.concurrent.each([
-    ["a.module.css", rule, ["error"]],
-    ["a.module.css", `.d { @media print { ${rule} } }`, ["error"]],
-    ["node_modules/pkg/a.module.css", rule, ["error"]],
-    ["a.module.css", `:global { ${rule} }`, ["warn"]],
-    ["a.css", rule, ["warn"]],
-  ])("is not passed through where its names are local: %s, %s", async (file, css, levels) => {
-    using dir = tempDir("css-module-unparsed", { [file]: css });
-    const { logs } = await Bun.build({ entrypoints: [join(String(dir), file)], throw: false });
-    expect<string[]>(logs.map(log => log.level)).toEqual(levels);
   });
 });

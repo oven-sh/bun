@@ -47,6 +47,7 @@ const MIRI_CRATES = [
   "bun_icu",
   "bun_malloc",
   "bun_hash",
+  "bun_glob",
   "bun_base64",
   "bun_bundler",
   "bun_clap",

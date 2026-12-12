@@ -2028,12 +2028,11 @@ impl bun_jsc::JobContext for Task {
 
     #[inline(never)]
     #[optimize(size)]
-    fn run(task: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
+    fn run(task: &mut Self, (): (), _: &bun_jsc::Ticket) {
         task.outcome = task.work().map_err(|error| task.name_in(error));
         if let Ok(Outcome::Bytes(bytes)) = &mut task.outcome {
             let _ = bytes.try_shrink_to_fit();
         }
-        Some(done)
     }
 
     #[inline(never)]

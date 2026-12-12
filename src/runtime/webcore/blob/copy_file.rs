@@ -37,9 +37,8 @@ impl jsc::JobContext for CopyFile {
     type OffThread = Self;
     type Js = jsc::JSPromiseStrong;
 
-    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
+    fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
         this.copied = this.copy();
-        Some(done)
     }
 
     fn then(

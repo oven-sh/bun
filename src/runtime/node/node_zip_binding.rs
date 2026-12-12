@@ -9,9 +9,9 @@ use bun_archive::input::{FileRange, Location, View};
 use bun_jsc::bindgen::{
     self, BufferSource, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, PinnedBytes,
 };
+use bun_jsc::job::{JobInput, WithInput};
 use bun_jsc::{
-    Completion, JSGlobalObject, JSPromiseStrong, JSString, JSValue, Job, JobContext, JsCell,
-    JsResult, JsThread,
+    JSGlobalObject, JSPromiseStrong, JSString, JSValue, Job, JobContext, JsCell, JsResult, JsThread,
 };
 use bun_sys::{Fd, File};
 use bun_threading::Guarded;
@@ -50,17 +50,22 @@ fn compression(method: u16) -> Compression {
 }
 
 enum Input {
+    None,
     /// The archive.
     File(Fd),
-    /// The compressed bytes of the member, and nothing else.
+    /// The bytes of the member, and nothing else.
     Bytes(PinnedBytes),
 }
 
-impl Input {
-    fn view(&self) -> View<'_> {
+// SAFETY: borrows a field of `self`, or forwards to the impl for `PinnedBytes`.
+unsafe impl JobInput for Input {
+    type Borrowed<'a> = Option<View<'a>>;
+
+    fn borrow_off_thread(&mut self) -> Option<View<'_>> {
         match self {
-            Self::File(fd) => view_of_file(fd),
-            Self::Bytes(bytes) => View::Memory(bytes),
+            Self::None => None,
+            Self::File(fd) => Some(view_of_file(fd)),
+            Self::Bytes(bytes) => Some(View::Memory(bytes.borrow_off_thread())),
         }
     }
 }
@@ -180,7 +185,7 @@ pub(crate) fn read_index<'a>(
 }
 
 pub(crate) fn open_index(cx: &mut JsScope<'_>, fd: i32) -> JSValue {
-    schedule(cx, Work::Open(Fd::from_crt(fd)))
+    schedule(cx, Work::Open(Fd::from_crt(fd)), Input::None)
 }
 
 pub(crate) fn open_index_sync<'a>(
@@ -412,7 +417,7 @@ impl ZipMember {
     }
 
     fn content(&self, cx: &mut JsScope<'_>, input: Input, verify: bool) -> JSValue {
-        schedule(cx, Work::Content(self.clone(), input, checksum(verify)))
+        schedule(cx, Work::Content(self.clone(), checksum(verify)), input)
     }
 
     pub(crate) fn content_of_file(&self, cx: &mut JsScope<'_>, fd: i32, verify: bool) -> JSValue {
@@ -469,7 +474,7 @@ impl ZipMember {
     }
 
     pub(crate) fn compress(&self, cx: &mut JsScope<'_>, data: PinnedBytes, method: u16) -> JSValue {
-        schedule(cx, Work::Compress(self.clone(), data, method))
+        schedule(cx, Work::Compress(self.clone(), method), Input::Bytes(data))
     }
 
     pub(crate) fn compress_sync<'a>(
@@ -621,11 +626,11 @@ impl ZipReader {
 
     pub(crate) fn read_file(&self, cx: &mut JsScope<'_>, fd: i32) -> JSValue {
         let input = Input::File(Fd::from_crt(fd));
-        schedule(cx, Work::Read(Arc::clone(&self.0), input))
+        schedule(cx, Work::Read(Arc::clone(&self.0)), input)
     }
 
     pub(crate) fn read_bytes(&self, cx: &mut JsScope<'_>, bytes: PinnedBytes) -> JSValue {
-        schedule(cx, Work::Read(Arc::clone(&self.0), Input::Bytes(bytes)))
+        schedule(cx, Work::Read(Arc::clone(&self.0)), Input::Bytes(bytes))
     }
 
     pub(crate) fn close(&self) {
@@ -677,7 +682,7 @@ impl ZipEncoder {
             is_last,
             zstd: self.zstd.get().clone(),
         };
-        schedule(cx, Work::Part(part))
+        schedule(cx, Work::Part(part), Input::None)
     }
 
     pub(crate) fn finish<'a>(
@@ -866,9 +871,9 @@ pub(crate) fn create_writer<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, ZipWriter> {
 
 enum Work {
     Open(Fd),
-    Content(ZipMember, Input, Checksum),
-    Read(Arc<Reading>, Input),
-    Compress(ZipMember, PinnedBytes, u16),
+    Content(ZipMember, Checksum),
+    Read(Arc<Reading>),
+    Compress(ZipMember, u16),
     Part(Part),
 }
 
@@ -885,28 +890,32 @@ struct Task {
 
 impl JobContext for Task {
     type OffThread = Self;
-    type Js = JSPromiseStrong;
+    type Js = WithInput<Input, JSPromiseStrong>;
 
     #[inline(never)]
     #[optimize(size)]
-    fn run(task: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
-        task.outcome = match &mut task.work {
-            Work::Open(fd) => ZipIndex::open(*fd).map(Outcome::Index),
-            Work::Content(member, input, checksum) => {
-                member.read_all(input.view(), *checksum).map(Outcome::Bytes)
+    fn run(task: &mut Self, input: Option<View<'_>>, _: &bun_jsc::Ticket) {
+        task.outcome = match (&mut task.work, input) {
+            (Work::Open(fd), None) => ZipIndex::open(*fd).map(Outcome::Index),
+            (Work::Content(member, checksum), Some(input)) => {
+                member.read_all(input, *checksum).map(Outcome::Bytes)
             }
-            Work::Read(reading, input) => reading.read(input.view()).map(Outcome::Bytes),
-            Work::Compress(member, data, method) => {
+            (Work::Read(reading), Some(input)) => reading.read(input).map(Outcome::Bytes),
+            (Work::Compress(member, method), Some(View::Memory(data))) => {
                 member.compressed(data, *method).map(Outcome::Compressed)
             }
-            Work::Part(part) => part.compress().map(Outcome::Bytes).map_err(Failure::from),
+            (Work::Part(part), None) => part.compress().map(Outcome::Bytes).map_err(Failure::from),
+            _ => unreachable!(),
         };
-        Some(done)
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn then(task: Self, mut promise: JSPromiseStrong, cx: &JsThread<'_>) -> JsResult<()> {
+    fn then(
+        task: Self,
+        WithInput(_input, mut promise): Self::Js,
+        cx: &JsThread<'_>,
+    ) -> JsResult<()> {
         let global = cx.global();
         let value = match task.outcome {
             Ok(Outcome::Index(index)) => Ok(index.into_js_wrapper(global).to_js()),
@@ -922,13 +931,13 @@ impl JobContext for Task {
 
 #[inline(never)]
 #[optimize(size)]
-fn schedule(cx: &mut JsScope<'_>, work: Work) -> JSValue {
+fn schedule(cx: &mut JsScope<'_>, work: Work, input: Input) -> JSValue {
     let promise = JSPromiseStrong::init(cx.global());
     let value = promise.value();
     let task = Task {
         work,
         outcome: Ok(Outcome::Bytes(Vec::new())),
     };
-    Job::<Task>::schedule(&cx.js_thread(), task, promise);
+    Job::<Task>::schedule(&cx.js_thread(), task, WithInput(input, promise));
     value
 }

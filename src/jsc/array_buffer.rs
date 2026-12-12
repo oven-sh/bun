@@ -1,8 +1,11 @@
 use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr;
 
 use crate::{
-    ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
+    ComptimeStringMapExt as _, EnsureStillAlive, JSGlobalObject, JSType, JSValue, JsResult,
+    ProtectedJSValue, Strong,
 };
 
 /// `void (*)(void* bytes, void* deallocatorContext)` called on any thread
@@ -274,25 +277,6 @@ impl ArrayBuffer {
     pub fn create_uint8_array(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
         crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false)
-    }
-
-    pub fn alloc<'a, const KIND: JSType>(
-        global: &JSGlobalObject,
-        len: u32,
-    ) -> JsResult<(JSValue, &'a mut [u8])> {
-        let mut ptr_out: *mut u8 = ptr::null_mut();
-        let buf = match KIND {
-            JSType::Uint8Array => crate::host_fn::from_js_host_call(global, || {
-                Bun__allocUint8ArrayForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            JSType::ArrayBuffer => crate::host_fn::from_js_host_call(global, || {
-                Bun__allocArrayBufferForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            _ => panic!("ArrayBuffer::alloc: KIND not implemented"),
-        };
-        // SAFETY: Bun__alloc*ForCopy writes a valid `len`-byte buffer pointer into ptr_out on success.
-        let slice = unsafe { bun_core::ffi::slice_mut(ptr_out, len as usize) };
-        Ok((buf, slice))
     }
 
     pub fn from_typed_array(ctx: &JSGlobalObject, value: JSValue) -> ArrayBuffer {
@@ -657,8 +641,58 @@ impl Drop for PinnedArrayBuffer {
     }
 }
 
-// SAFETY: a pin and GC protection on a heap cell; constructed and dropped on the JS thread.
-unsafe impl crate::job::JsAffine for PinnedArrayBuffer {}
+/// A new Node.js `Buffer` with uninitialized bytes. `R` keeps it alive. It must not outlive its VM.
+pub struct UninitBuffer<'a, R> {
+    root: R,
+    ptr: *mut u8,
+    len: usize,
+    _call: PhantomData<&'a JSGlobalObject>,
+}
+
+impl<'a> UninitBuffer<'a, EnsureStillAlive> {
+    pub fn alloc(global: &'a JSGlobalObject, len: u32) -> JsResult<Self> {
+        let (mut ptr, len) = (ptr::null_mut(), len as usize);
+        let value = crate::host_fn::from_js_host_call(global, || {
+            Bun__allocArrayBufferForCopy(global, len, &mut ptr)
+        })?;
+        Ok(Self {
+            root: EnsureStillAlive(value),
+            ptr,
+            len,
+            _call: PhantomData,
+        })
+    }
+
+    /// Adds a GC root, so that the buffer can outlive the call.
+    pub fn root(self, global: &JSGlobalObject) -> UninitBuffer<'static, Strong> {
+        UninitBuffer {
+            root: Strong::create(self.root.0, global),
+            ptr: self.ptr,
+            len: self.len,
+            _call: PhantomData,
+        }
+    }
+}
+
+// SAFETY: see `bytes_mut`, which reads only `ptr` and `len`. `root` is a GC root.
+unsafe impl crate::job::JobInput for UninitBuffer<'static, Strong> {
+    type Borrowed<'a> = &'a mut [MaybeUninit<u8>];
+    fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
+        self.bytes_mut()
+    }
+}
+
+impl<R> UninitBuffer<'_, R> {
+    pub fn bytes_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: the `len` bytes of the `Buffer` that `root` keeps alive. No method but `assume_init` exposes it.
+        unsafe { bun_core::ffi::slice_mut(self.ptr.cast(), self.len) }
+    }
+
+    /// SAFETY: every byte is initialized.
+    pub unsafe fn assume_init(self) -> R {
+        self.root
+    }
+}
 
 // ──────────────────────────────────────────────────────────────────────────
 // BinaryType

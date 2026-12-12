@@ -3,6 +3,7 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_options_types::TargetExt as _;
 use core::cell::Cell;
+use core::ptr::NonNull;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use crate::generated_bindgen::transpiler::{
     TranspilerExternal, TranspilerMinify, TranspilerOptions, TranspilerSourcemap,
 };
 use crate::node::types::Buffer;
-use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
+use crate::node::{Encoding, StringOrBuffer, report_extra_memory_if_owned};
 use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
 use bun_ast::Expr;
@@ -26,6 +27,7 @@ use bun_js_parser::parser::ScanPassResult;
 use bun_js_printer as JSPrinter;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper, StringOrJsBytes};
 use bun_jsc::bun_string_jsc;
+use bun_jsc::job::{JobInput, WithInput};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSPromise, JSPropertyIterator,
@@ -37,7 +39,7 @@ use bun_resolver::tsconfig_json::TSConfigJSON;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
 use bun_collections::ArrayHashMapExt;
 use bun_core::scoped::SetForScope;
-use bun_core::{EncodedSlice, String as BunString, StringView};
+use bun_core::{EncodedSlice, String as BunString, StringView, Utf8Bytes};
 use bun_options_types::schema::api;
 
 /// `Transpiler`, declared in `Transpiler.bind.ts`.
@@ -587,13 +589,10 @@ impl Config {
 /// into the owning `JSTranspiler`'s config (its `Transpiler` is bit-copied),
 /// which the job's Js side keeps alive and the pool borrow keeps valid.
 pub(crate) struct TransformTask {
-    pub input_code: ThreadIsolated<StringOrBuffer<'static>>,
     pub output_code: BunString,
     pub transpiler: core::mem::ManuallyDrop<Transpiler::Transpiler<'static>>,
     pub log: bun_ast::Log,
     pub err: Option<Error>,
-    pub macro_map: MacroMap,
-    pub tsconfig: Option<jsc::JsPtr<TSConfigJSON>>,
     pub loader: Loader,
     pub replace_exports: bun_ast::runtime::ReplaceableExportMap,
 }
@@ -601,22 +600,38 @@ pub(crate) struct TransformTask {
 // borrow; `run` replaces the copy's `resolver.log` before using it; everything else is owned.
 unsafe impl Send for TransformTask {}
 
-#[derive(bun_jsc::JsAffine)]
-pub(crate) struct TransformJs {
-    promise: jsc::JSPromiseStrong,
-    /// The `JSTranspiler` wrapper whose config the task reads.
+/// The config of the `JSTranspiler` that scheduled a `TransformTask`.
+pub(crate) struct RootedConfig {
+    config: NonNull<Config>,
+    /// The `JSTranspiler` wrapper that keeps `config` alive.
     _transpiler: jsc::Strong,
 }
 
+// SAFETY: nothing writes `tsconfig` or `macro_map` after construction.
+unsafe impl JobInput for RootedConfig {
+    type Borrowed<'a> = (Option<&'a TSConfigJSON>, &'a MacroMap);
+    fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
+        // SAFETY: `_transpiler` keeps `config` alive until the VM closes, and the VM waits for the job's ticket.
+        // After construction, `config` is mutated only through `Cell`s.
+        let config = unsafe { self.config.as_ref() };
+        (config.tsconfig.as_deref(), &config.macro_map)
+    }
+}
+
+type TransformInput<'a> = (&'a [u8], (Option<&'a TSConfigJSON>, &'a MacroMap));
+
 impl jsc::JobContext for TransformTask {
     type OffThread = Self;
-    type Js = TransformJs;
-    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
-        TransformTask::run(this, done.ticket());
-        Some(done)
+    type Js = WithInput<(Utf8Bytes<'static>, RootedConfig), jsc::JSPromiseStrong>;
+    fn run(this: &mut Self, input: TransformInput<'_>, _: &bun_jsc::Ticket) {
+        TransformTask::run(this, input);
     }
-    fn then(mut this: Self, mut js: TransformJs, cx: &jsc::JsThread<'_>) -> JsResult<()> {
-        TransformTask::then(&mut this, js.promise.swap(), cx.global())
+    fn then(
+        mut this: Self,
+        WithInput(_input, mut promise): Self::Js,
+        cx: &jsc::JsThread<'_>,
+    ) -> JsResult<()> {
+        TransformTask::then(&mut this, promise.swap(), cx.global())
     }
 }
 
@@ -627,7 +642,7 @@ impl TransformTask {
     fn schedule(
         transpiler: &JSTranspiler,
         transpiler_js: JSValue,
-        input_code: ThreadIsolated<StringOrBuffer<'static>>,
+        input_code: Utf8Bytes<'static>,
         cx: &bun_jsc::JsThread<'_>,
         loader: Loader,
     ) -> JSValue {
@@ -636,14 +651,7 @@ impl TransformTask {
         log.level.set(config.log.level.get());
 
         let task = TransformTask {
-            input_code,
             output_code: BunString::EMPTY,
-            macro_map: clone_macro_map(&config.macro_map),
-            tsconfig: config
-                .tsconfig
-                .as_deref()
-                // SAFETY: points into the wrapper's config, kept alive by `TransformJs`.
-                .map(|t| unsafe { jsc::JsPtr::new(core::ptr::NonNull::from(t)) }),
             log,
             err: None,
             loader,
@@ -658,23 +666,16 @@ impl TransformTask {
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        jsc::Job::<TransformTask>::schedule(
-            cx,
-            task,
-            TransformJs {
-                promise,
-                _transpiler: jsc::Strong::create(transpiler_js, cx.global()),
-            },
-        );
+        let config = RootedConfig {
+            config: NonNull::from(config),
+            _transpiler: jsc::Strong::create(transpiler_js, cx.global()),
+        };
+        jsc::Job::<TransformTask>::schedule(cx, task, WithInput((input_code, config), promise));
         value
     }
 
-    fn run(&mut self, vm: &jsc::Ticket) {
+    fn run(&mut self, (input_code, (tsconfig, macro_map)): TransformInput<'_>) {
         let name = self.loader.stdin_name();
-        // SAFETY: the wrapper's config, alive under the job's ticket (see `schedule`).
-        let tsconfig: Option<&TSConfigJSON> =
-            self.tsconfig.map(|p| &*unsafe { p.under_ticket(vm) });
-
         let arena = Arena::new();
 
         // SAFETY: `self.log` outlives the guard, which restores the previous `resolver.log` on return.
@@ -685,10 +686,8 @@ impl TransformTask {
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
 
-        let source: &bun_ast::Source = arena.alloc(bun_ast::Source::init_path_string(
-            name,
-            self.input_code.slice(),
-        ));
+        let source: &bun_ast::Source =
+            arena.alloc(bun_ast::Source::init_path_string(name, input_code));
 
         let jsx = match tsconfig {
             Some(ts) => ts.merge_jsx(transpiler.options.jsx.clone()),
@@ -698,7 +697,7 @@ impl TransformTask {
         let parse_options = ParseOptions {
             arena: &arena,
             log,
-            macro_remappings: clone_macro_map(&self.macro_map),
+            macro_remappings: clone_macro_map(macro_map),
             dirname_fd: bun_sys::Fd::INVALID,
             file_descriptor: None,
             loader: self.loader,
@@ -1118,11 +1117,11 @@ impl JSTranspiler {
                 let bytes = Buffer::from_array_buffer(global, buffer.to_js())
                     .slice()
                     .to_vec();
-                global.vm().report_extra_memory(bytes.len());
-                StringOrBuffer::owned_isolated(bytes)
+                Utf8Bytes::Owned(bytes)
             }
-            StringOrJsBytes::String(text) => StringOrBuffer::thread_isolated_string(global, text),
+            StringOrJsBytes::String(text) => text.into_utf8(),
         };
+        let code = report_extra_memory_if_owned(global, code);
 
         let loader: Option<Loader> = loader_from_js(global, loader_arg.to_js())?;
 

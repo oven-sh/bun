@@ -11,10 +11,11 @@ use bun_jsc::bindgen::{
     self, BufferSource, JsHeap, JsLocal, JsPayload, JsScope, JsWrapper, PinnedBytes, StrongWrapper,
 };
 use bun_jsc::bun_string_jsc;
+use bun_jsc::job::{JobInput, WithInput};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    ArrayBuffer, Completion, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsError,
-    JsResult, JsThread, PinnedArrayBuffer, Strong, ThreadIsolated, ThreadIsolatedArg,
+    ArrayBuffer, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsError, JsResult, JsThread,
+    PinnedArrayBuffer, Strong,
 };
 
 use crate::node::util::validators;
@@ -523,12 +524,31 @@ struct PendingBuffers {
     out: PinnedArrayBuffer,
 }
 
-// SAFETY: `pin` pins both views, or copies the input. The handle's `pendingInput` and `pendingOutput` root them.
-unsafe impl ThreadIsolatedArg for PendingBuffers {}
+enum BorrowedInput<'a> {
+    Bytes(&'a [u8]),
+    Copied(Range<usize>),
+}
+
+// SAFETY: by the safety contract of `pin`. The pointers and lengths are fields of `self`.
+unsafe impl JobInput for PendingBuffers {
+    type Borrowed<'a> = (BorrowedInput<'a>, &'a mut [u8]);
+
+    fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
+        let input = match &self.input {
+            PendingInput::Empty => BorrowedInput::Bytes(&[]),
+            PendingInput::Pinned(buffer) => BorrowedInput::Bytes(buffer.byte_slice()),
+            PendingInput::Copied(range) => BorrowedInput::Copied(range.clone()),
+        };
+        (input, self.out.slice_mut())
+    }
+}
 
 impl PendingBuffers {
     /// Materializing a FastTypedArray's backing store can fail on OOM.
-    fn pin(
+    ///
+    /// SAFETY: both views stay GC-rooted until the result is dropped, and `can_be_freed_while_pinned` is false for
+    /// `out_js`.
+    unsafe fn pin(
         global: &JSGlobalObject,
         in_js: JSValue,
         in_range: Range<usize>,
@@ -559,40 +579,37 @@ impl PendingBuffers {
         };
         Ok(Self { input, out })
     }
-
-    fn slices<'a>(&'a mut self, input_copy: &'a InputCopy) -> (&'a [u8], &'a mut [u8]) {
-        let input = match &self.input {
-            PendingInput::Empty => &[],
-            PendingInput::Pinned(buffer) => buffer.byte_slice(),
-            PendingInput::Copied(range) => &input_copy.bytes[range.clone()],
-        };
-        (input, self.out.slice_mut())
-    }
 }
 
 /// An async `write()`. It owns the handle's stream until it completes.
 struct PendingWrite<T: CompressionStreamImpl> {
     stream: Box<Stream<T::Context>>,
-    buffers: ThreadIsolated<PendingBuffers>,
     flush: u32,
     is_short: bool,
     next_out_len: usize,
     result: WriteResult,
-    /// In the place of what goes to `buffers`.
+    /// Passed to the write callback instead of being written to the output buffer.
     output: Option<Vec<u8>>,
 }
 
 impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
     type OffThread = Self;
-    type Js = StrongWrapper<T>;
+    type Js = WithInput<PendingBuffers, StrongWrapper<T>>;
 
     /// The handle needs its stream back, and the callbacks carry their own context.
     const OUTLIVES_SCRIPT: bool = true;
 
-    fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
-        if done.ticket().script_allowed() {
+    fn run(
+        write: &mut Self,
+        (input, out): (BorrowedInput<'_>, &mut [u8]),
+        ticket: &bun_jsc::Ticket,
+    ) {
+        if ticket.script_allowed() {
             let stream = &mut *write.stream;
-            let (input, out) = write.buffers.slices(&stream.input_copy);
+            let input = match input {
+                BorrowedInput::Bytes(bytes) => bytes,
+                BorrowedInput::Copied(range) => &stream.input_copy.bytes[range],
+            };
             let (context, ahead) = (&mut stream.context, &mut stream.ahead);
             let lens = [out.len(), input.len()];
             let full = (write.next_out_len == out.len()).then(|| ahead.take_full(out.len()));
@@ -616,14 +633,12 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
                 stream.count(write.flush != 0, lens, left);
             }
         }
-        Some(done)
     }
 
-    fn then(write: Self, handle: StrongWrapper<T>, cx: &JsThread<'_>) -> JsResult<()> {
+    fn then(write: Self, WithInput(buffers, handle): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
         let (global, this, this_value) = (handle.global(), handle.payload(), handle.to_js());
         let Self {
             mut stream,
-            buffers,
             result,
             output,
             ..
@@ -675,16 +690,15 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
 /// A `writeAll()`.
 struct PendingWriteAll<T: CompressionStreamImpl> {
     stream: Box<Stream<T::Context>>,
-    input: PinnedBytes,
     max: usize,
     /// The output and `avail_in`.
     result: Option<Result<(Vec<u8>, usize), Error>>,
 }
 
 impl<T: CompressionStreamImpl> PendingWriteAll<T> {
-    fn work(&mut self, max: usize) {
+    fn work(&mut self, input: &[u8], max: usize) {
         let mut out = Vec::new();
-        let result = (self.stream.context).do_all_work(&self.input, &mut out, max.min(self.max));
+        let result = (self.stream.context).do_all_work(input, &mut out, max.min(self.max));
         self.result = result.map(|result| {
             let (avail_in, mut exact) = (result?, Vec::new());
             if out.len() < out.capacity() / 2 && exact.try_reserve_exact(out.len()).is_ok() {
@@ -698,22 +712,25 @@ impl<T: CompressionStreamImpl> PendingWriteAll<T> {
 
 impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
     type OffThread = Self;
-    type Js = (StrongWrapper<T>, Strong);
+    type Js = WithInput<PinnedBytes, (StrongWrapper<T>, Strong)>;
 
     /// As for [`PendingWrite`].
     const OUTLIVES_SCRIPT: bool = true;
 
-    fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
-        if done.ticket().script_allowed() && write.result.is_none() {
-            write.work(write.max);
+    fn run(write: &mut Self, input: &[u8], ticket: &bun_jsc::Ticket) {
+        if ticket.script_allowed() && write.result.is_none() {
+            write.work(input, write.max);
         }
-        Some(done)
     }
 
-    fn then(write: Self, (handle, callback): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
+    fn then(
+        write: Self,
+        WithInput(input, (handle, callback)): Self::Js,
+        cx: &JsThread<'_>,
+    ) -> JsResult<()> {
         let (global, this, this_value) = (handle.global(), handle.payload(), handle.to_js());
-        let input_len = write.input.len();
-        drop(write.input);
+        let input_len = input.len();
+        drop(input);
         this.stream().set(Some(write.stream));
 
         let arguments = match write.result {
@@ -943,14 +960,18 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         }
 
         let mut stream = self.borrow_idle_stream(global_this)?;
-        let buffers = PendingBuffers::pin(
-            global_this,
-            in_js,
-            in_off..in_off + in_len,
-            out_js,
-            out_off..out_off + out_len,
-            &mut stream.input_copy,
-        )?;
+        // SAFETY: `out_js` was checked above. The arguments root both views until `pendingInput` and `pendingOutput`
+        // are set. The job roots the handle, and no other write sets them while the job owns the stream.
+        let buffers = unsafe {
+            PendingBuffers::pin(
+                global_this,
+                in_js,
+                in_off..in_off + in_len,
+                out_js,
+                out_off..out_off + out_len,
+                &mut stream.input_copy,
+            )
+        }?;
         stream
             .context
             .set_flush(i32::try_from(flush).expect("int cast"));
@@ -983,16 +1004,12 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
             output: None,
             result: stream.context.write_result(),
             stream: ScopeGuard::into_inner(stream),
-            // SAFETY: the job roots the handle, whose fields root both buffers until `then`
-            // has dropped this: no other write sets them while the job has the stream. A job
-            // is dropped on the JS thread, and `run` makes no reference to the bytes.
-            buffers: unsafe { ThreadIsolated::new(buffers) },
         };
-        let handle = StrongWrapper::new(this_value, global_this);
+        let js = WithInput(buffers, StrongWrapper::new(this_value, global_this));
         if is_short || is_done {
-            Job::<PendingWrite<Self>>::run_inline(&thread, write, handle);
+            Job::<PendingWrite<Self>>::run_inline(&thread, write, js);
         } else {
-            Job::<PendingWrite<Self>>::schedule(&thread, write, handle);
+            Job::<PendingWrite<Self>>::schedule(&thread, write, js);
         }
 
         Ok(())
@@ -1126,20 +1143,17 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         }
         let mut write = PendingWriteAll::<Self> {
             stream: ScopeGuard::into_inner(stream),
-            input,
             max,
             result: None,
         };
-        if quick_len.is_some_and(|len| write.input.len() <= len)
-            && write.stream.can_do_all_work(&write.input, QUICK_OUTPUT_LEN)
+        if quick_len.is_some_and(|len| input.len() <= len)
+            && write.stream.can_do_all_work(&input, QUICK_OUTPUT_LEN)
         {
-            write.work(QUICK_OUTPUT_LEN);
+            write.work(&input, QUICK_OUTPUT_LEN);
         }
         let thread = global_this.js_thread(global_this.bun_vm().root_context());
-        let js = (
-            StrongWrapper::new(this_value, global_this),
-            Strong::create(callback, global_this),
-        );
+        let handle = StrongWrapper::new(this_value, global_this);
+        let js = WithInput(input, (handle, Strong::create(callback, global_this)));
         if write.result.is_some() {
             write.stream.end_loan();
             write.stream.context.free_state();

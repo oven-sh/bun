@@ -234,17 +234,7 @@ impl StringOrBuffer<'_> {
     }
 }
 
-// SAFETY: `Flavor::Async` yields `ThreadIsolatedString` / `Utf8` / `PinnedBuffer` only.
-unsafe impl ThreadIsolatedArg for StringOrBuffer<'static> {}
-
 impl StringOrBuffer<'static> {
-    /// Rust-owned bytes for a work-pool job.
-    #[inline]
-    pub(crate) fn owned_isolated(bytes: Vec<u8>) -> ThreadIsolated<Self> {
-        // SAFETY: owned bytes only.
-        unsafe { ThreadIsolated::new(Self::owned(bytes)) }
-    }
-
     /// `value` is ArrayBuffer-like (the caller checked): borrowed for `Sync`,
     /// [`PinnedArrayBuffer::root_read_only`] for `Async`.
     pub(crate) fn buffer_from_js(
@@ -370,22 +360,6 @@ impl StringOrBuffer<'static> {
             };
         }
         Ok(parsed)
-    }
-
-    /// For a work-pool job that reads the bytes.
-    #[inline]
-    pub(crate) fn thread_isolated_string(
-        global: &JSGlobalObject,
-        str: bun_core::String,
-    ) -> ThreadIsolated<Self> {
-        let isolated = shared_or_utf8(
-            global,
-            str.into_utf8_with_string_thread_isolated(),
-            Self::ThreadIsolatedString,
-            Self::Utf8,
-        );
-        // SAFETY: `ThreadIsolatedString` or `Utf8`.
-        unsafe { ThreadIsolated::new(isolated) }
     }
 
     #[inline]
@@ -1082,11 +1056,17 @@ fn shared_or_utf8<T>(
     if utf8.is_shared() {
         return shared(utf8);
     }
-    let utf8 = utf8.into_utf8();
+    owned(report_extra_memory_if_owned(global, utf8.into_utf8()))
+}
+
+pub(crate) fn report_extra_memory_if_owned<'a>(
+    global: &JSGlobalObject,
+    utf8: Utf8Bytes<'a>,
+) -> Utf8Bytes<'a> {
     if let Utf8Bytes::Owned(transcoded) = &utf8 {
         global.vm().report_extra_memory(transcoded.len());
     }
-    owned(utf8)
+    utf8
 }
 
 // ──────────────────────────────────────────────────────────────────────────

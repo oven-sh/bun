@@ -1706,6 +1706,7 @@ pub(crate) mod JSZlib {
 pub(crate) mod JSZstd {
     use super::*;
     use bun_jsc::bindgen::IntoError as _;
+    use bun_jsc::job::WithInput;
 
     fn level_of<'a>(
         heap: &JsHeap<'a>,
@@ -1837,47 +1838,42 @@ pub(crate) mod JSZstd {
 
     /// `Bun.zstdCompress` / `Bun.zstdDecompress` off the JS thread.
     pub(crate) struct ZstdJob {
-        pub buffer: PinnedBytes,
         pub op: ZstdOp,
         pub result: Option<Result<Box<[u8]>, Failure>>,
     }
 
     impl ZstdJob {
         /// It takes less than getting to another thread and back.
-        fn is_short(&self) -> bool {
-            self.buffer.len() <= 4096
+        fn is_short(&self, input: &[u8]) -> bool {
+            input.len() <= 4096
                 && match self.op {
                     ZstdOp::Compress { level } => level <= 4,
-                    ZstdOp::Decompress => bun_zstd::declared_len(&self.buffer)
+                    ZstdOp::Decompress => bun_zstd::declared_len(input)
                         .is_some_and(|len| len <= QUICK_OUTPUT_LEN as u64),
                 }
         }
 
-        fn work(&mut self, spare: &mut SpareCodecMemory) {
+        fn work(&mut self, input: &[u8], spare: &mut SpareCodecMemory) {
             self.result.get_or_insert_with(|| match self.op {
                 ZstdOp::Compress { level } => {
-                    compress_to_box(&mut spare.zstd_encoder, &self.buffer, level)
+                    compress_to_box(&mut spare.zstd_encoder, input, level)
                 }
-                ZstdOp::Decompress => decompress_to_box(&mut spare.zstd_decoder, &self.buffer),
+                ZstdOp::Decompress => decompress_to_box(&mut spare.zstd_decoder, input),
             });
         }
     }
 
     impl jsc::JobContext for ZstdJob {
         type OffThread = Self;
-        type Js = jsc::JSPromiseStrong;
+        type Js = WithInput<PinnedBytes, jsc::JSPromiseStrong>;
 
-        fn run(
-            this: &mut Self,
-            done: bun_jsc::Completion<Self>,
-        ) -> Option<bun_jsc::Completion<Self>> {
-            this.work(&mut SpareCodecMemory::default());
-            Some(done)
+        fn run(this: &mut Self, input: &[u8], _: &bun_jsc::Ticket) {
+            this.work(input, &mut SpareCodecMemory::default());
         }
 
         fn then(
             this: Self,
-            mut promise: jsc::JSPromiseStrong,
+            WithInput(_input, mut promise): Self::Js,
             cx: &jsc::JsThread<'_>,
         ) -> JsResult<()> {
             let global_this = cx.global();
@@ -1898,16 +1894,12 @@ pub(crate) mod JSZstd {
     fn schedule<'a>(cx: &mut JsScope<'a>, buffer: PinnedBytes, op: ZstdOp) -> JSValue {
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let promise_value = promise.value();
-        let mut job = ZstdJob {
-            buffer,
-            op,
-            result: None,
-        };
-        if job.is_short() {
-            SpareCodecMemory::with(|spare| job.work(spare));
-            jsc::Job::<ZstdJob>::run_inline(&cx.js_thread(), job, promise);
+        let mut job = ZstdJob { op, result: None };
+        if job.is_short(&buffer) {
+            SpareCodecMemory::with(|spare| job.work(&buffer, spare));
+            jsc::Job::<ZstdJob>::run_inline(&cx.js_thread(), job, WithInput(buffer, promise));
         } else {
-            jsc::Job::<ZstdJob>::schedule(&cx.js_thread(), job, promise);
+            jsc::Job::<ZstdJob>::schedule(&cx.js_thread(), job, WithInput(buffer, promise));
         }
         promise_value
     }

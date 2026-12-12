@@ -231,12 +231,8 @@ mod lib_c {
         fn pool() -> &'static ThreadPool {
             getaddrinfo_pool()
         }
-        fn run(
-            this: &mut Self,
-            done: bun_jsc::Completion<Self>,
-        ) -> Option<bun_jsc::Completion<Self>> {
+        fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
             this.backend.run();
-            Some(done)
         }
         fn then(
             this: Self,
@@ -309,13 +305,12 @@ impl bun_jsc::JobContext for ServiceLookup {
     fn pool() -> &'static ThreadPool {
         getnameinfo_pool()
     }
-    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
+    fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
         this.result = NameInfo::lookup(&this.address).and_then(|NameInfo { host, service }| {
             let host = name_to_ascii(&host).filter(|it| has_hostname_bytes(it));
             let host = host.ok_or(UV_EAI_NONAME)?.into_owned();
             Ok(NameInfo { host, service })
         });
-        Some(done)
     }
     fn then(this: Self, (request, global): Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
         let lookup = DNSLookup {

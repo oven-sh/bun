@@ -1,7 +1,7 @@
 use bun_boringssl_sys as boringssl;
+use bun_core::Utf8Bytes;
+use bun_jsc::job::WithInput;
 use bun_jsc::{JSGlobalObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
-
-use crate::node::{StringOrBuffer, ThreadIsolated};
 
 pub(crate) struct PBKDF2 {
     iteration_count: u32,
@@ -66,53 +66,45 @@ impl PBKDF2 {
 /// `crypto.pbkdf2` off the JS thread.
 pub(crate) struct Pbkdf2Job {
     pub pbkdf2: PBKDF2,
-    pub password: ThreadIsolated<StringOrBuffer<'static>>,
-    pub salt: ThreadIsolated<StringOrBuffer<'static>>,
     pub output: Vec<u8>,
     pub err: bool,
 }
 
-/// JS-thread state for [`Pbkdf2Job`]: the user callback, invoked as `(err)` or `(null, buffer)`.
-#[derive(bun_jsc::JsAffine)]
-pub(crate) struct Pbkdf2Js {
-    pub callback: Strong,
-}
-
 impl JobContext for Pbkdf2Job {
     type OffThread = Self;
-    type Js = Pbkdf2Js;
+    /// The password and the salt, and the user callback, invoked as `(err)` or `(null, buffer)`.
+    type Js = WithInput<(Utf8Bytes<'static>, Utf8Bytes<'static>), Strong>;
 
-    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
+    fn run(this: &mut Self, (password, salt): (&[u8], &[u8]), _: &bun_jsc::Ticket) {
         let len = this.pbkdf2.length;
         // `Vec` allocation aborts on OOM; use try_reserve to surface an error instead.
         let mut buf = Vec::new();
         if buf.try_reserve_exact(len).is_err() {
             this.err = true;
-            return Some(done);
+            return;
         }
         buf.resize(len, 0);
         this.output = buf;
 
-        if !this
-            .pbkdf2
-            .run(this.password.slice(), this.salt.slice(), &mut this.output)
-        {
+        if !this.pbkdf2.run(password, salt, &mut this.output) {
             this.err = true;
             boringssl::ERR_clear_error();
             this.output = Vec::new();
         }
-        Some(done)
     }
 
-    fn then(mut this: Self, js: Pbkdf2Js, cx: &JsThread<'_>) -> JsResult<()> {
+    fn then(
+        mut this: Self,
+        WithInput(_input, callback): Self::Js,
+        cx: &JsThread<'_>,
+    ) -> JsResult<()> {
         let global_this = cx.global();
         let event_loop = global_this.bun_vm().event_loop();
-        let callback = js.callback.get();
         if this.err {
             let err = global_this.create_error_instance(format_args!("PBKDF2 derivation failed"));
             event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback,
+                callback.get(),
                 global_this,
                 JSValue::UNDEFINED,
                 &[err],
@@ -124,7 +116,7 @@ impl JobContext for Pbkdf2Job {
         match JSValue::create_buffer(global_this, core::mem::take(&mut this.output)) {
             Ok(buffer_value) => event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback,
+                callback.get(),
                 global_this,
                 JSValue::UNDEFINED,
                 &[JSValue::NULL, buffer_value],
@@ -133,7 +125,7 @@ impl JobContext for Pbkdf2Job {
             // derivation's error.
             Err(err) => event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback,
+                callback.get(),
                 global_this,
                 JSValue::UNDEFINED,
                 &[global_this.take_error(err)],
@@ -147,24 +139,19 @@ impl JobContext for Pbkdf2Job {
 pub(crate) fn create_job(
     cx: &bun_jsc::JsThread<'_>,
     data: PBKDF2,
-    password: ThreadIsolated<StringOrBuffer<'static>>,
-    salt: ThreadIsolated<StringOrBuffer<'static>>,
+    password: Utf8Bytes<'static>,
+    salt: Utf8Bytes<'static>,
     callback: JSValue,
 ) {
+    let callback = callback.with_async_context_if_needed(cx.global());
+    let callback = Strong::create(callback, cx.global());
     Job::<Pbkdf2Job>::schedule(
         cx,
         Pbkdf2Job {
             pbkdf2: data,
-            password,
-            salt,
             output: Vec::new(),
             err: false,
         },
-        Pbkdf2Js {
-            callback: Strong::create(
-                callback.with_async_context_if_needed(cx.global()),
-                cx.global(),
-            ),
-        },
+        WithInput((password, salt), callback),
     );
 }

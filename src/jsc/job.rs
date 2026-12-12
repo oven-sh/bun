@@ -8,12 +8,10 @@
 //! stopping is dropped instead — on the JS thread, heap alive — like every
 //! other queued task the teardown releases.
 //!
-//! The two halves are a convenience, not a safety mechanism:
 //! [`JobContext::OffThread`] is what the pool body gets (`Send`);
 //! [`JobContext::Js`] is the completion's JS-thread state (promise, callback,
 //! wrapper refs, pins, protected buffers) and is only ever touched on the JS
-//! thread. JS-backed memory the body reads in place is reachable through
-//! [`JsPtr`], dereferenceable only with the job's ticket. An [`OwnedJob`] can
+//! thread, except for the input of a [`WithInput`], which the body borrows. An [`OwnedJob`] can
 //! also leave the pool to wait, and shares with the JS thread what cancels it.
 //!
 //! Node's equivalent is `ThreadPoolWork` + `req_wrap`; WebCore's is
@@ -23,11 +21,12 @@ use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_core::{from_field_ptr, heap};
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_event_loop::{Task, Taskable};
-use bun_io::{JsKeepAlive, KeepAlive};
+use bun_io::JsKeepAlive;
 #[cfg(windows)]
 use bun_iocp::blocking::CancelToken;
 use bun_threading::ThreadPool;
@@ -94,7 +93,7 @@ impl JSGlobalObject {
 /// A value that may only be used and dropped on its VM's JS thread: GC
 /// handles, keep-alives, wrapper back-pointers, pins, GC protection, and
 /// anything built from them. In a job it lives on the [`Js`](JobContext::Js)
-/// side, which the carrier only touches there. Derive it
+/// side, which the carrier only uses and drops there. Derive it
 /// (`#[derive(bun_jsc::JsAffine)]`) for aggregates; the derive checks every
 /// field.
 ///
@@ -103,26 +102,14 @@ impl JSGlobalObject {
 /// owning JS thread with the heap alive (and need not be sound elsewhere).
 pub unsafe trait JsAffine {}
 
-// SAFETY (each below): a GC/loop handle or plain data — used and dropped only
+// SAFETY (each below): a GC handle or plain data — used and dropped only
 // on the owning JS thread by construction of `Job`.
 // SAFETY: see the group note above.
 unsafe impl JsAffine for crate::Strong {}
 // SAFETY: see the group note above.
-unsafe impl JsAffine for crate::StrongOptional {}
-// SAFETY: see the group note above.
 unsafe impl JsAffine for crate::JSPromiseStrong {}
 // SAFETY: see the group note above.
-unsafe impl<T> JsAffine for crate::Weak<T> {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::JsRef {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::JSValue {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::GlobalRef {}
-// SAFETY: see the group note above.
 unsafe impl JsAffine for bun_ptr::BackRef<JSGlobalObject> {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for KeepAlive {}
 // SAFETY: see the group note above.
 unsafe impl JsAffine for AsyncTaskTracker {}
 // SAFETY: see the group note above.
@@ -132,35 +119,56 @@ unsafe impl JsAffine for bool {}
 // SAFETY: see the group note above.
 unsafe impl<T: JsAffine> JsAffine for Option<T> {}
 // SAFETY: see the group note above.
-unsafe impl<T: JsAffine> JsAffine for Box<T> {}
-// SAFETY: see the group note above.
 unsafe impl<A: JsAffine, B: JsAffine> JsAffine for (A, B) {}
-// SAFETY: see the group note above.
-unsafe impl<A: JsAffine, B: JsAffine, C: JsAffine> JsAffine for (A, B, C) {}
-// SAFETY: see the group note above.
-unsafe impl<T: ?Sized> JsAffine for JsPtr<T> {}
 // SAFETY: see the group note above.
 unsafe impl JsAffine for crate::ProtectedJSValue {}
 
-/// A pointer into JS-owned memory (an ArrayBuffer's bytes, a pinned cell, the
-/// creating global) that a job carries off-thread. It can be *passed around*
-/// anywhere but dereferenced only with proof the VM is alive: the job's
-/// [`Ticket`].
+/// The input of a job, which the body reads or fills in place. Created and dropped on the JS thread.
+///
+/// SAFETY: `borrow_off_thread` can be called on a pool thread, while the VM is alive and script and the GC run.
+/// An impl does not call into JSC or change a refcount, and reads only values that no other thread changes.
+/// The borrowed memory is static or owned by `Self`, or the refcount, pin or GC root that the engine offers for it
+/// is held until `Self` is dropped. The contract does not stop script from writing to the contents of a buffer.
+pub unsafe trait JobInput: 'static {
+    type Borrowed<'a>: Send;
+    fn borrow_off_thread(&mut self) -> Self::Borrowed<'_>;
+}
+
+// SAFETY: forwards to the impls for `A` and `B`.
+unsafe impl<A: JobInput, B: JobInput> JobInput for (A, B) {
+    type Borrowed<'a> = (A::Borrowed<'a>, B::Borrowed<'a>);
+    fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
+        (self.0.borrow_off_thread(), self.1.borrow_off_thread())
+    }
+}
+// SAFETY: static bytes, owned bytes, or a refcounted pointer to a `WTF::StringImpl`,
+// whose length, data pointer, characters and 8-bit flag do not change after construction.
+// Only a debug assertion reads that flag, which shares a word with bits that do change.
+unsafe impl JobInput for bun_core::Utf8Bytes<'static> {
+    type Borrowed<'a> = &'a [u8];
+    fn borrow_off_thread(&mut self) -> &[u8] {
+        self
+    }
+}
+
+/// The [`Js`](JobContext::Js) half of a job whose body borrows an input.
+pub struct WithInput<I: JobInput, J: JsAffine>(pub I, pub J);
+
+/// A pointer to a value that the JS thread owns, for a task to take to another thread.
 #[repr(transparent)]
-pub struct JsPtr<T: ?Sized>(NonNull<T>);
-// SAFETY: dereferenceable only under a Ticket (see type doc).
-unsafe impl<T: ?Sized> Send for JsPtr<T> {}
-impl<T: ?Sized> Clone for JsPtr<T> {
+pub struct JsPtr<T>(NonNull<T>);
+// SAFETY: no method dereferences the pointer.
+unsafe impl<T> Send for JsPtr<T> {}
+impl<T> Clone for JsPtr<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T: ?Sized> Copy for JsPtr<T> {}
+impl<T> Copy for JsPtr<T> {}
 
-impl<T: ?Sized> JsPtr<T> {
+impl<T> JsPtr<T> {
     /// # Safety
-    /// `ptr` stays valid for as long as the VM is alive (the job keeps whatever
-    /// owns it — an ArrayBuffer, a wrapper — alive from its `Js` side).
+    /// `ptr` stays valid until its task is back on the JS thread.
     #[inline]
     pub unsafe fn new(ptr: NonNull<T>) -> Self {
         Self(ptr)
@@ -173,14 +181,6 @@ impl<T: ?Sized> JsPtr<T> {
     pub fn as_non_null(self) -> NonNull<T> {
         self.0
     }
-    /// # Safety
-    /// No other live reference aliases the pointee for `'b`.
-    #[inline]
-    #[allow(clippy::mut_from_ref)] // the `&Ticket` is a liveness witness, not the pointee
-    pub unsafe fn under_ticket<'b>(self, _: &'b Ticket) -> &'b mut T {
-        // SAFETY: ticket held ⇒ VM alive ⇒ pointee alive (type contract); aliasing per fn contract.
-        unsafe { &mut *self.0.as_ptr() }
-    }
 }
 
 // ── Job ───────────────────────────────────────────────────────────────────
@@ -188,10 +188,12 @@ impl<T: ?Sized> JsPtr<T> {
 /// What a particular kind of job does.
 pub trait JobContext: Sized + 'static {
     type OffThread: Send;
-    type Js: JsAffine;
+    type Js: JsHalf;
 
     /// Whether the job is queued under `ContextId::NONE`: [`then`](Self::then) also runs after the scheduling context stops or `bun test --isolate` moves on.
     const OUTLIVES_SCRIPT: bool = false;
+    /// Whether [`run`](Self::run) is also called during the VM's final wait.
+    const SHOULD_RUN_DURING_TEARDOWN: bool = false;
 
     /// The pool that [`Job::schedule`] hands the job to.
     fn pool() -> &'static ThreadPool {
@@ -200,14 +202,8 @@ pub trait JobContext: Sized + 'static {
 
     /// Pool thread, VM not yet in its final wait when the pool reached the job
     /// (a job reached later is handed back unrun, as Node's environment
-    /// cleanup `uv_cancel`s queued work). Return `done` to complete now; keep
-    /// it (e.g. across async I/O that finishes on another thread) and call
-    /// [`Completion::finish`] later to complete then. `done.ticket()` is the
-    /// job's ticket: proof the VM is alive (for [`JsPtr::under_ticket`]), and
-    /// `script_allowed()` on it says whether the result still has a consumer.
-    /// `off` borrows the job, which the JS thread may free the moment
-    /// [`Completion::finish`] queues it: do not touch it after finishing.
-    fn run(off: &mut Self::OffThread, done: Completion<Self>) -> Option<Completion<Self>>;
+    /// cleanup `uv_cancel`s queued work), unless `SHOULD_RUN_DURING_TEARDOWN` is set.
+    fn run(off: &mut Self::OffThread, input: <Self::Js as JsHalf>::Input<'_>, ticket: &Ticket);
 
     /// JS thread, VM still running script: the completion. Both halves are
     /// handed over to use and drop normally.
@@ -218,24 +214,24 @@ pub trait JobContext: Sized + 'static {
 /// something external; [`JobContext`] is the short form for the others.
 pub trait OwnedJob: Sized + 'static {
     type OffThread: Send;
-    type Js: JsAffine;
+    type Js: JsHalf;
     type Shared: Shared;
     /// What a job keeps while it is [`Suspended`].
     type Resume: Send;
 
     /// As [`JobContext::OUTLIVES_SCRIPT`].
     const OUTLIVES_SCRIPT: bool;
-    /// Whether [`run`](Self::run) is also called during the VM's final wait.
+    /// As [`JobContext::SHOULD_RUN_DURING_TEARDOWN`].
     const SHOULD_RUN_DURING_TEARDOWN: bool = false;
 
-    /// As [`JobContext::pool`]. [`resume`](Self::resume) runs on the [`WorkPool`].
+    /// As [`JobContext::pool`]. [`Suspended::resume`] uses the [`WorkPool`].
     fn pool() -> &'static ThreadPool {
         WorkPool::get()
     }
 
     /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
-    /// Pool thread.
+    /// Pool thread, or the thread that drops the last [`SharedJob`].
     fn resume(job: Running<Self>, with: Self::Resume);
     /// As [`JobContext::then`].
     fn then(off: Self::OffThread, js: Self::Js, cx: &JsThread<'_>) -> JsResult<()>;
@@ -244,7 +240,26 @@ pub trait OwnedJob: Sized + 'static {
 }
 
 mod sealed {
+    use super::{JobInput, JsAffine, WithInput};
     use crate::StopReason;
+
+    /// A [`JsAffine`] value or a [`WithInput`]. Sealed: `input` can be called on a pool thread.
+    pub trait JsHalf: 'static {
+        type Input<'a>;
+        fn input(&mut self) -> Self::Input<'_>;
+    }
+
+    impl<J: JsAffine + 'static> JsHalf for J {
+        type Input<'a> = ();
+        fn input(&mut self) {}
+    }
+
+    impl<I: JobInput, J: JsAffine + 'static> JsHalf for WithInput<I, J> {
+        type Input<'a> = I::Borrowed<'a>;
+        fn input(&mut self) -> I::Borrowed<'_> {
+            self.0.borrow_off_thread()
+        }
+    }
 
     /// What both sides of a job can see. Sealed: `cancel` must not complete a job, because the
     /// [`JobList`](super::JobList) is being walked.
@@ -261,6 +276,11 @@ mod sealed {
         fn cancel(&self, _: StopReason) {}
     }
 
+    impl Shared for super::JobRefCount {
+        const CANCELLABLE: bool = false;
+        fn cancel(&self, _: StopReason) {}
+    }
+
     #[cfg(not(windows))]
     impl<J: bun_io::fd_wait::Waiter> Shared for bun_io::fd_wait::Parking<J> {
         const CANCELLABLE: bool = true;
@@ -269,7 +289,7 @@ mod sealed {
         }
     }
 }
-use sealed::Shared;
+use sealed::{JsHalf, Shared};
 
 /// Interrupts the blocking I/O of a job.
 #[cfg(windows)]
@@ -297,17 +317,16 @@ impl<C: JobContext> OwnedJob for C {
     type Shared = ();
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = <C as JobContext>::OUTLIVES_SCRIPT;
+    const SHOULD_RUN_DURING_TEARDOWN: bool = <C as JobContext>::SHOULD_RUN_DURING_TEARDOWN;
 
     fn pool() -> &'static ThreadPool {
         <C as JobContext>::pool()
     }
 
-    fn run(job: Running<Self>) {
-        // SAFETY: live job, whose `off` is the pool's for this callback. A `Completion` does not reach it.
-        let off = unsafe { &mut (*job.job.0).off };
-        if let Some(done) = <C as JobContext>::run(off, Completion(job)) {
-            done.finish();
-        }
+    fn run(mut job: Running<Self>) {
+        let (off, input) = job.job.off_and_input();
+        <C as JobContext>::run(off, input, &job.ticket);
+        job.finish();
     }
     fn resume(_: Running<Self>, with: Infallible) {
         match with {}
@@ -496,17 +515,7 @@ impl<C: OwnedJob> Job<C> {
             let pooled = from_field_ptr!(Pooled<C::Shared, C::Resume>, task, task);
             from_field_ptr!(Self, pooled, pooled)
         };
-        // SAFETY: live job, whose `next_turn` is the pool's for this callback.
-        let (ticket, resume) = unsafe { (*this).pooled.next_turn.take().expect("job") };
-        let job = Running {
-            job: Unfinished(this),
-            ticket,
-        };
-        match resume {
-            None if !C::SHOULD_RUN_DURING_TEARDOWN && job.ticket.cancelled() => job.finish(),
-            None => C::run(job),
-            Some(with) => C::resume(job, with),
-        }
+        Unfinished(this).run();
     }
 
     /// JS thread: reclaim a posted job and drop its keep-alive; the two halves
@@ -534,24 +543,7 @@ impl<C: OwnedJob> Job<C> {
     }
 }
 
-/// The obligation to complete a running job exactly once — and, being what
-/// the other thread holds, the holder of the job's [`Ticket`]. Returned from
-/// [`JobContext::run`] to complete immediately, or kept and
-/// [`finish`](Self::finish)ed later from any thread.
-#[must_use = "a job must be finished exactly once"]
-pub struct Completion<C: JobContext>(Running<C>);
-impl<C: JobContext> Completion<C> {
-    pub fn finish(self) {
-        self.0.finish();
-    }
-    /// The job's ticket: its VM is alive while this is held.
-    #[inline]
-    pub fn ticket(&self) -> &Ticket {
-        &self.0.ticket
-    }
-}
-
-/// A [`Completion`] that owns the off-thread half.
+/// The obligation to finish a job exactly once. It owns the off-thread half and the job's [`Ticket`].
 #[must_use = "a job must be finished exactly once"]
 pub struct Running<C: OwnedJob> {
     job: Unfinished<Job<C>>,
@@ -565,8 +557,7 @@ impl<C: OwnedJob> Running<C> {
     }
     #[inline]
     pub fn shared(&self) -> &C::Shared {
-        // SAFETY: see `Unfinished`. No thread borrows `shared` mutably.
-        unsafe { &(*self.job.0).pooled.shared }
+        self.job.shared()
     }
     /// The ticket stays in the job, so the VM waits for it.
     #[inline]
@@ -604,7 +595,7 @@ unsafe impl<S: Sync, R: Send> Send for Suspended<S, R> {}
 impl<S, R> Suspended<S, R> {
     #[inline]
     pub fn shared(&self) -> &S {
-        // SAFETY: as `Running::shared`.
+        // SAFETY: as `Unfinished::shared`.
         unsafe { &(*self.job.0).shared }
     }
     #[inline]
@@ -620,11 +611,72 @@ impl<S, R> Suspended<S, R> {
     }
 }
 
+/// The reference count of a [`SharedJob`].
+#[derive(Default)]
+pub struct JobRefCount(AtomicUsize);
+
+/// A refcounted handle to a job that several pool tasks work on. Dropping the last one calls [`OwnedJob::resume`].
+pub struct SharedJob<C: OwnedJob<Shared = JobRefCount>>(ManuallyDrop<Unfinished<Job<C>>>);
+
+impl<C: OwnedJob<Shared = JobRefCount, OffThread: Sync>> Running<C> {
+    pub fn into_shared(self, with: C::Resume) -> SharedJob<C> {
+        self.shared().0.store(1, Ordering::Relaxed);
+        let job = self.job.0;
+        self.suspend(with).job.hand_on();
+        SharedJob(ManuallyDrop::new(Unfinished(job)))
+    }
+}
+impl<C: OwnedJob<Shared = JobRefCount>> core::ops::Deref for SharedJob<C> {
+    type Target = C::OffThread;
+    fn deref(&self) -> &C::OffThread {
+        // SAFETY: see `Unfinished`. Nothing borrows `off` mutably until the last `SharedJob` is dropped.
+        unsafe { &(*self.0.0).off }
+    }
+}
+impl<C: OwnedJob<Shared = JobRefCount>> Clone for SharedJob<C> {
+    fn clone(&self) -> Self {
+        self.0.shared().0.fetch_add(1, Ordering::Relaxed);
+        Self(ManuallyDrop::new(Unfinished(self.0.0)))
+    }
+}
+impl<C: OwnedJob<Shared = JobRefCount>> Drop for SharedJob<C> {
+    fn drop(&mut self) {
+        if self.0.shared().0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The last handle. `AcqRel` orders the other handles' accesses before `resume`.
+            Unfinished(self.0.0).run();
+        }
+    }
+}
+
 /// The one handle to a job, from the pool's call until the job is queued for the pool or the JS
 /// thread again. The job is live, and the JS thread touches only `header` and `shared`.
+/// A shared job has one such handle per [`SharedJob`].
 struct Unfinished<T>(*mut T);
 // SAFETY: `off` and `next_turn` are `Send`, `shared` is `Sync`, and the tasks go to thread-safe queues.
+// `js` is used only through `JsHalf::input`. `Running::into_shared` requires `off` to be `Sync`.
 unsafe impl<C: OwnedJob> Send for Unfinished<Job<C>> {}
+impl<C: JobContext> Unfinished<Job<C>> {
+    fn off_and_input(&mut self) -> (&mut C::OffThread, <C::Js as JsHalf>::Input<'_>) {
+        // SAFETY: see the type. The job of a `JobContext` is never shared.
+        unsafe { (&mut (*self.0).off, (*self.0).js.input()) }
+    }
+}
+impl<C: OwnedJob> Unfinished<Job<C>> {
+    fn shared(&self) -> &C::Shared {
+        // SAFETY: see the type. No thread borrows `shared` mutably.
+        unsafe { &(*self.0).pooled.shared }
+    }
+    fn run(self) {
+        // SAFETY: see the type. This is the only handle.
+        let (ticket, resume) = unsafe { (*self.0).pooled.next_turn.take().expect("job") };
+        let job = Running { job: self, ticket };
+        match resume {
+            None if !C::SHOULD_RUN_DURING_TEARDOWN && job.ticket.cancelled() => job.finish(),
+            None => C::run(job),
+            Some(with) => C::resume(job, with),
+        }
+    }
+}
 impl<T> Unfinished<T> {
     /// The caller passes the job on, so the Drop check must not run.
     #[inline]
@@ -684,9 +736,7 @@ pub enum Never {}
 impl JobContext for Never {
     type OffThread = ();
     type Js = ();
-    fn run(_: &mut (), done: Completion<Self>) -> Option<Completion<Self>> {
-        Some(done)
-    }
+    fn run(_: &mut (), (): (), _: &Ticket) {}
     fn then(_: (), _: (), _: &JsThread<'_>) -> JsResult<()> {
         Ok(())
     }

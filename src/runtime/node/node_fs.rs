@@ -77,6 +77,7 @@ type BlobSizeType = u64;
 const BLOB_SIZE_MAX: u64 = (1u64 << 52) - 1;
 
 use bun_jsc::PendingAbortSignal;
+use bun_jsc::job::SharedJob;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
@@ -998,8 +999,7 @@ fn cp_name_too_long(path: &[u8]) -> sys::Error {
 // `cp` builtin).
 mod _async_tasks {
     use super::*;
-    use bun_jsc::job::{OwnedJob, Running};
-    use core::convert::Infallible;
+    use bun_jsc::job::{JobRefCount, OwnedJob, Running};
 
     pub(crate) mod async_ {
         use super::*;
@@ -1523,21 +1523,17 @@ mod _async_tasks {
         pub(crate) tracker: AsyncTaskTracker,
     }
 
-    impl<R: FsReturn + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum> OwnedJob
-        for AsyncFSTask<R, A, F>
+    impl<R: FsReturn + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+        bun_jsc::JobContext for AsyncFSTask<R, A, F>
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
     {
         type OffThread = Self;
         type Js = AsyncFSJs;
-        type Shared = ();
-        type Resume = Infallible;
-        const OUTLIVES_SCRIPT: bool = false;
         const SHOULD_RUN_DURING_TEARDOWN: bool =
             cfg!(windows) && (Self::IS_WRITE || matches!(F, NodeFSFunctionEnum::Close));
 
-        fn run(mut job: Running<Self>) {
-            let this = job.off();
+        fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
             let mut node_fs = NodeFS {
                 sync_error_buf: POOL_PATH_BUF.take(),
                 vm: None,
@@ -1547,11 +1543,6 @@ mod _async_tasks {
             if let Ok(path) = node_fs.sync_error_buf.check_len() {
                 POOL_PATH_BUF.set(path);
             }
-            job.finish();
-        }
-
-        fn resume(_: Running<Self>, with: Infallible) {
-            match with {}
         }
 
         fn then(this: Self, js: AsyncFSJs, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
@@ -2223,12 +2214,10 @@ mod _async_tasks {
     // ──────────────────────────────────────────────────────────────────────────
 
     /// `readdir(.., { recursive: true })`: a scan fanned out over pool subtasks
-    /// that share this state (it is the job's off-thread part, so its address
-    /// is stable while any subtask runs).
+    /// that share this state.
     pub(crate) struct AsyncReaddirRecursiveTask {
         pub(crate) tag: ret::ReaddirTag,
         pub(crate) encoding: Encoding,
-        pub(crate) subtask_count: AtomicUsize,
 
         /// Set once `pending_err` is. From then on `enqueue` schedules nothing
         /// and a subtask that starts skips its directory, so the scan settles as
@@ -2245,50 +2234,53 @@ mod _async_tasks {
         /// Using a lockless queue instead of mutex + joining the lists as we go was a meaningful performance improvement
         pub(crate) result_list_queue: UnboundedQueue<Box<ResultListEntry>>,
 
-        /// `ReaddirState::root_dir`, for the subtasks to open files with.
+        /// The descriptor of the root directory, which the subtasks open directories relative to.
         pub(crate) root_fd: FD,
 
         /// This is used when joining the file paths for error messages.
         pub(crate) root_path: ZBox,
 
-        state: bun_threading::Guarded<ReaddirState>,
-    }
-
-    struct ReaddirState {
-        /// Finished by whichever subtask ends the scan.
-        done: Option<bun_jsc::Completion<AsyncReaddirRecursiveTask>>,
-        /// Opened before the first subtask and closed by the last.
-        root_dir: Option<sys::File>,
-        pending_err: Option<sys::Error>,
+        pending_err: bun_threading::Guarded<Option<sys::Error>>,
         result_list: ResultListEntryValue,
     }
 
-    // SAFETY: shared by the pool subtasks through atomics / the lock-free
-    // queue / the mutex; results are owned buffers and WTF strings built
-    // off-thread for hand-off.
-    unsafe impl Send for AsyncReaddirRecursiveTask {}
-
-    impl bun_jsc::JobContext for AsyncReaddirRecursiveTask {
+    impl OwnedJob for AsyncReaddirRecursiveTask {
         type OffThread = Self;
         type Js = AsyncFSJs;
+        type Shared = JobRefCount;
+        /// The root directory.
+        type Resume = sys::File;
+        const OUTLIVES_SCRIPT: bool = false;
 
-        fn run(
-            this: &mut Self,
-            done: bun_jsc::Completion<Self>,
-        ) -> Option<bun_jsc::Completion<Self>> {
+        fn run(mut job: Running<Self>) {
+            let this = job.off();
             match NodeFS::readdir_open(FD::cwd(), &this.root_path) {
                 Ok(fd) => this.root_fd = fd,
                 Err(err) => {
-                    this.state.get_mut().pending_err =
-                        Some(err.with_path(this.root_path.as_bytes()));
-                    return Some(done);
+                    *this.pending_err.get_mut() = Some(err.with_path(this.root_path.as_bytes()));
+                    return job.finish();
                 }
             }
-            let state = this.state.get_mut();
-            state.done = Some(done);
-            state.root_dir = Some(sys::File::from_fd(this.root_fd));
+            let root_dir = sys::File::from_fd(this.root_fd);
+            let this = job.into_shared(root_dir);
             this.perform_work(None);
-            (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
+        }
+
+        /// Runs when the last subtask is done.
+        fn resume(mut job: Running<Self>, root_dir: sys::File) {
+            drop(root_dir);
+            let this = job.off();
+            let success = this.pending_err.get_mut().is_none();
+            if success {
+                this.result_list
+                    .reserve_exact(*this.result_list_count.get_mut());
+            }
+            for mut entry in this.result_list_queue.pop_batch() {
+                if success {
+                    this.result_list.append_from(&mut entry.value);
+                }
+            }
+            job.finish();
         }
 
         fn then(
@@ -2297,14 +2289,14 @@ mod _async_tasks {
             cx: &bun_jsc::JsThread<'_>,
         ) -> bun_jsc::JsResult<()> {
             let global_object = cx.global();
-            let state = this.state.get_mut();
-            let success = state.pending_err.is_none();
+            let pending_err = this.pending_err.get_mut();
+            let success = pending_err.is_none();
             let completion = &js.completion;
-            let converted = if let Some(err) = &state.pending_err {
+            let converted = if let Some(err) = pending_err {
                 completion.error_to_js(global_object, err)
             } else {
                 let res = match core::mem::replace(
-                    &mut state.result_list,
+                    &mut this.result_list,
                     ResultListEntryValue::Files(Vec::new()),
                 ) {
                     ResultListEntryValue::WithFileTypes(v) => {
@@ -2324,7 +2316,7 @@ mod _async_tasks {
 
     pub(crate) enum ResultListEntryValue {
         WithFileTypes(Vec<Dirent>),
-        Buffers(Vec<Buffer>),
+        Buffers(Vec<Box<[u8]>>),
         Files(Vec<BunString>),
     }
 
@@ -2336,39 +2328,26 @@ mod _async_tasks {
     bun_core::intrusive_field!(ResultListEntry, next: bun_threading::Link<Self>);
 
     pub(super) struct ReaddirSubtask {
-        pub readdir_task: bun_ptr::ParentRef<AsyncReaddirRecursiveTask>,
-        pub basename: ZBox,
-        pub task: WorkPoolTask,
+        scan: SharedJob<AsyncReaddirRecursiveTask>,
+        basename: ZBox,
+        task: WorkPoolTask,
     }
 
-    bun_threading::owned_task!(ReaddirSubtask, task);
+    bun_threading::intrusive_work_task!(ReaddirSubtask, task);
 
-    impl ReaddirSubtask {
-        // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local
-        // is a false positive on this macro contract.
-        #[allow(clippy::boxed_local)]
-        fn run_owned(self: Box<Self>) {
-            let scan = self.readdir_task;
-            scan.perform_work(Some(&self.basename));
-            // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
-            if scan.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                scan.finish_scan().finish();
-            }
+    impl bun_threading::work_pool::OwnedTask for ReaddirSubtask {
+        fn run(self: Box<Self>) {
+            self.scan.perform_work(Some(&self.basename));
         }
     }
 
     impl AsyncReaddirRecursiveTask {
-        pub(crate) fn enqueue(&self, basename: &ZStr) {
+        pub(crate) fn enqueue(self: &SharedJob<Self>, basename: &ZStr) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
-            // The fetch_add is load-bearing (refcounts the in-flight subtask). It
-            // MUST run in release builds; only the `> 0` invariant check is debug-only.
-            let prev = self.subtask_count.fetch_add(1, Ordering::Relaxed);
-            debug_assert!(prev > 0);
             WorkPool::schedule_new(ReaddirSubtask {
-                // `self` lives in its heap `Job`, and the `subtask_count` just bumped keeps it alive.
-                readdir_task: bun_ptr::ParentRef::new(self),
+                scan: self.clone(),
                 basename: basename.to_zbox(),
                 task: WorkPoolTask::default(),
             });
@@ -2398,18 +2377,13 @@ mod _async_tasks {
                 AsyncReaddirRecursiveTask {
                     tag,
                     encoding,
-                    subtask_count: AtomicUsize::new(1),
                     has_error: AtomicBool::new(false),
                     root_path,
                     result_list_count: AtomicUsize::new(0),
                     result_list_queue: UnboundedQueue::default(),
                     root_fd: FD::INVALID,
-                    state: bun_threading::Guarded::new(ReaddirState {
-                        done: None,
-                        root_dir: None,
-                        pending_err: None,
-                        result_list,
-                    }),
+                    pending_err: bun_threading::Guarded::new(None),
+                    result_list,
                 },
                 AsyncFSJs {
                     completion,
@@ -2419,7 +2393,7 @@ mod _async_tasks {
             value
         }
 
-        fn perform_work(&self, subdir: Option<&ZStr>) {
+        fn perform_work(self: &SharedJob<Self>, subdir: Option<&ZStr>) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -2442,14 +2416,14 @@ mod _async_tasks {
                     match res {
                         Err(err) => {
                             {
-                                let mut state = self.state.lock();
-                                if state.pending_err.is_none() {
+                                let mut pending_err = self.pending_err.lock();
+                                if pending_err.is_none() {
                                     let err_path: &[u8] = if !err.path.is_empty() {
                                         &err.path[..]
                                     } else {
                                         self.root_path.as_bytes()
                                     };
-                                    state.pending_err = Some(err.with_path(err_path));
+                                    *pending_err = Some(err.with_path(err_path));
                                 }
                             }
                             self.has_error.store(true, Ordering::Relaxed);
@@ -2463,7 +2437,7 @@ mod _async_tasks {
             match self.tag {
                 ret::ReaddirTag::Files => impl_tag!(BunString, Files),
                 ret::ReaddirTag::WithFileTypes => impl_tag!(Dirent, WithFileTypes),
-                ret::ReaddirTag::Buffers => impl_tag!(Buffer, Buffers),
+                ret::ReaddirTag::Buffers => impl_tag!(Box<[u8]>, Buffers),
             }
         }
 
@@ -2483,23 +2457,6 @@ mod _async_tasks {
                 }));
             }
         }
-
-        /// For the subtask that takes `subtask_count` to zero.
-        fn finish_scan(&self) -> bun_jsc::Completion<Self> {
-            let mut state = self.state.lock();
-            state.root_dir = None;
-            let success = state.pending_err.is_none();
-            if success {
-                let count = self.result_list_count.load(Ordering::Relaxed);
-                state.result_list.reserve_exact(count);
-            }
-            for mut entry in self.result_list_queue.pop_batch() {
-                if success {
-                    state.result_list.append_from(&mut entry.value);
-                }
-            }
-            state.done.take().expect("scan finished twice")
-        }
     }
 
     /// Maps a readdir element type to its `ResultListEntryValue` variant.
@@ -2514,7 +2471,7 @@ mod _async_tasks {
             ResultListEntryValue::WithFileTypes(v)
         }
     }
-    impl IntoResultListEntry for Buffer {
+    impl IntoResultListEntry for Box<[u8]> {
         fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
             ResultListEntryValue::Buffers(v)
         }
@@ -4393,7 +4350,7 @@ pub(crate) mod ret {
 
     pub(crate) enum Readdir {
         WithFileTypes(Box<[Dirent]>),
-        Buffers(Box<[Buffer]>),
+        Buffers(Box<[Box<[u8]>]>),
         Files(Box<[BunString]>),
     }
     impl Readdir {
@@ -4408,14 +4365,12 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Buffers(mut items) => {
+                Readdir::Buffers(items) => {
                     // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not
-                    // `Uint8Array[]`. Ownership of every `Buffer`'s bytes
-                    // transfers to JSC via `to_node_buffer`; the boxed slice
-                    // itself is freed when `items` drops.
+                    // `Uint8Array[]`.
                     let array = JSValue::create_empty_array(global_object, items.len())?;
-                    for (i, item) in items.iter_mut().enumerate() {
-                        let res = item.to_node_buffer(global_object)?;
+                    for (i, item) in items.into_iter().enumerate() {
+                        let res = JSValue::create_buffer_from_box(global_object, item)?;
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)
@@ -5796,7 +5751,7 @@ impl NodeFS {
             );
         }
         let maybe = match args.tag() {
-            ret::ReaddirTag::Buffers => Self::readdir_inner::<Buffer>(
+            ret::ReaddirTag::Buffers => Self::readdir_inner::<Box<[u8]>>(
                 &mut self.sync_error_buf,
                 args,
                 args.recursive,
@@ -5947,7 +5902,7 @@ impl NodeFS {
     }
 
     pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
-        async_task: &AsyncReaddirRecursiveTask,
+        async_task: &SharedJob<AsyncReaddirRecursiveTask>,
         subdir: Option<&ZStr>,
         entries: &mut Vec<T>,
     ) -> Maybe<()> {
@@ -8322,7 +8277,7 @@ impl ReaddirEntry for Dirent {
         });
     }
 }
-impl ReaddirEntry for Buffer {
+impl ReaddirEntry for Box<[u8]> {
     const IS_DIRENT: bool = false;
     #[cfg(windows)]
     const IS_U16: bool = false;
@@ -8336,7 +8291,7 @@ impl ReaddirEntry for Buffer {
         _kind: sys::FileKind,
         _encoding: Encoding,
     ) {
-        entries.push(Buffer::from_string(utf8_name).expect("oom"));
+        entries.push(utf8_name.into());
     }
     #[cfg(windows)]
     fn append_entry_w(_: &mut Vec<Self>, _: &[u16], _: &BunString, _: sys::FileKind, _: Encoding) {
@@ -8352,7 +8307,7 @@ impl ReaddirEntry for Buffer {
         _encoding: Encoding,
         _apply_encoding: bool,
     ) {
-        entries.push(Buffer::from_string(name_to_copy).expect("oom"));
+        entries.push(name_to_copy.into());
     }
 }
 

@@ -22,7 +22,7 @@ export const Image = b.class({
     throws: true,
     length: 0,
   },
-  /** Keeps the input ArrayBuffer/TypedArray alive: its bytes are borrowed, not copied. */
+  /** Keeps the input alive: an ArrayBuffer/TypedArray, whose bytes are borrowed, or a Blob until it is read. */
   internalFields: ["sourceJS"],
   proto: {
     avif: chainableWithOptions,

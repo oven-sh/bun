@@ -20,7 +20,7 @@ SecretKeyJobCtx::SecretKeyJobCtx(SecretKeyJobCtx&& other)
 {
 }
 
-void SecretKeyJobCtx::runTask(JSGlobalObject* lexicalGlobalObject)
+void SecretKeyJobCtx::runTask()
 {
     Vector<uint8_t> key;
     key.grow(m_length);
@@ -128,7 +128,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKeySync, (JSC::JSGlobalObject * lexicalGlobal
     EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
     RETURN_IF_EXCEPTION(scope, {});
 
-    ctx->runTask(lexicalGlobalObject);
+    ctx->runTask();
 
     if (!ctx->m_result) {
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "key generation failed"_s);

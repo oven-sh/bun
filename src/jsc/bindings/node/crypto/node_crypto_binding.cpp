@@ -46,9 +46,9 @@ void NodeCryptoJob::schedule(JSGlobalObject* globalObject, JSValue callback, std
     Bun__NodeCryptoJob__schedule(globalObject, job.release(), JSValue::encode(callback));
 }
 
-extern "C" void Bun__NodeCryptoJob__runTask(NodeCryptoJob* job, JSGlobalObject* globalObject)
+extern "C" void Bun__NodeCryptoJob__runTask(NodeCryptoJob* job, const unsigned char* vmHandleState)
 {
-    job->runTask(globalObject);
+    job->runTask(vmHandleState);
 }
 
 extern "C" void Bun__NodeCryptoJob__runFromJS(NodeCryptoJob* job, JSGlobalObject* globalObject, JSCallbackArgs* out)

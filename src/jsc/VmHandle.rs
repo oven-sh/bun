@@ -268,7 +268,15 @@ impl Ticket {
     pub fn cancelled(&self) -> bool {
         self.shared.state() >= State::Draining
     }
+
+    pub fn vm_state(&self) -> VmStateRef<'_> {
+        VmStateRef(&self.shared.hot.state)
+    }
 }
+
+/// The argument of C++'s `Bun__VmHandle__scriptAllowedInline`.
+#[repr(transparent)]
+pub struct VmStateRef<'a>(&'a AtomicU8);
 
 impl bun_event_loop::PostToJs for Ticket {
     fn post(&self, task: OwnedConcurrentTask) -> Posted {

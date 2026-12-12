@@ -21,10 +21,9 @@ use core::ffi::c_void;
 use bun_core::EncodedSlice;
 use bun_core::vec::{BorrowedCursor, append_with};
 use bun_jsc::EncodedSliceJsc as _;
-use bun_jsc::{
-    ErrorCode, JSGlobalObject, JSUint8Array, JSValue, PinnedArrayBuffer, Strong, ThreadIsolated,
-    ThreadIsolatedArg,
-};
+use bun_jsc::bindgen::PinnedBytes;
+use bun_jsc::job::WithInput;
+use bun_jsc::{ErrorCode, JSGlobalObject, JSUint8Array, JSValue, Strong};
 
 use crate::node::node_zlib_binding::{Loan, OutputScratch, SpareCodecMemory};
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
@@ -504,34 +503,15 @@ impl CompressionStreamCoder {
     }
 }
 
-/// A chunk's bytes for the pool thread.
-enum AsyncInput {
-    Pinned(PinnedArrayBuffer),
-    Owned(Vec<u8>),
-}
-
-// SAFETY: `new` roots what it pins.
-unsafe impl ThreadIsolatedArg for AsyncInput {}
-
-impl AsyncInput {
-    /// JS thread: pin `chunk` if it is a pinnable ArrayBuffer/view, else copy `fallback`.
-    fn new(global: &JSGlobalObject, chunk: JSValue, fallback: &[u8]) -> Self {
-        // Continuation steps pass no chunk.
-        if chunk.is_cell()
-            && let Some(buffer) = PinnedArrayBuffer::root_read_only(global, chunk)
-        {
-            return Self::Pinned(buffer);
-        }
-        Self::Owned(fallback.to_vec())
+/// JS thread: pin `chunk` if it is a pinnable ArrayBuffer/view, else copy `fallback`.
+fn pin_or_copy(global: &JSGlobalObject, chunk: JSValue, fallback: &[u8]) -> PinnedBytes {
+    // Continuation steps pass no chunk.
+    if chunk.is_cell()
+        && let Some(buffer) = PinnedBytes::from_buffer(global, chunk)
+    {
+        return buffer;
     }
-
-    #[inline]
-    fn slice(&self) -> &[u8] {
-        match self {
-            Self::Pinned(buffer) => buffer.slice(),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
+    fallback.to_vec().into()
 }
 
 // ─── extern "C" surface (called from JSCompressionStream.cpp) ──────────────
@@ -736,8 +716,6 @@ pub(crate) unsafe extern "C" fn CompressionStreamCoder__takeOutput(
 /// off the JS thread.
 struct CompressionAsyncCtx {
     coder: Box<CompressionStreamCoder>,
-    /// Empty on a continuation step: the coder holds the chunk's tail.
-    input: ThreadIsolated<AsyncInput>,
     finish: bool,
     out: Vec<u8>,
     more: bool,
@@ -746,21 +724,22 @@ struct CompressionAsyncCtx {
 
 impl bun_jsc::JobContext for CompressionAsyncCtx {
     type OffThread = Self;
-    /// The `JSTransformStream` cell, whose `m_codecPromise` keeps the pending promise alive.
-    type Js = Strong;
+    /// The chunk, and the `JSTransformStream` cell, whose `m_codecPromise` keeps the pending promise alive.
+    type Js = WithInput<PinnedBytes, Strong>;
 
-    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
-        match this
-            .coder
-            .step(this.input.slice(), this.finish, &mut this.out)
-        {
+    /// `input` is empty on a continuation step: the coder holds the chunk's tail.
+    fn run(this: &mut Self, input: &[u8], _: &bun_jsc::Ticket) {
+        match this.coder.step(input, this.finish, &mut this.out) {
             Ok(more) => this.more = more,
             Err(e) => this.error = Some(e),
         }
-        Some(done)
     }
 
-    fn then(this: Self, stream: Strong, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
+    fn then(
+        this: Self,
+        WithInput(_input, stream): Self::Js,
+        cx: &bun_jsc::JsThread<'_>,
+    ) -> bun_jsc::JsResult<()> {
         let global = cx.global();
         let (mut out, err) = match &this.error {
             None => (this.out, JSValue::ZERO),
@@ -803,14 +782,9 @@ pub(crate) unsafe extern "C" fn CompressionStreamCoder__transformAsync(
         CompressionStreams,
         CompressionStreamCoder__transformAsync
     );
-    // SAFETY: fn contract. The job is dropped on the JS thread, and `run` only borrows the bytes.
-    let input = unsafe {
-        ThreadIsolated::new(AsyncInput::new(
-            global,
-            chunk,
-            bun_core::ffi::slice(input, input_len),
-        ))
-    };
+    // SAFETY: fn contract.
+    let input = unsafe { bun_core::ffi::slice(input, input_len) };
+    let input = pin_or_copy(global, chunk, input);
     // Called by script, the step is that script's; asked for by a native sink, it is the
     // stream's maker's.
     let vm = global.bun_vm();
@@ -823,12 +797,11 @@ pub(crate) unsafe extern "C" fn CompressionStreamCoder__transformAsync(
         &cx,
         CompressionAsyncCtx {
             coder: this,
-            input,
             finish,
             out: Vec::new(),
             more: false,
             error: None,
         },
-        Strong::create(stream_cell, global),
+        WithInput(input, Strong::create(stream_cell, global)),
     );
 }

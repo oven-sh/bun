@@ -16,7 +16,7 @@ pub(crate) mod assert {
 pub(crate) mod types;
 pub(crate) use types::{
     BlobOrStringOrBuffer, Dirent, Encoding, PathLike, PathOrBlob, PathOrFileDescriptor,
-    StringObjects, StringOrBuffer, ThreadIsolated,
+    StringObjects, StringOrBuffer, ThreadIsolated, report_extra_memory_if_owned,
 };
 
 #[path = "node/path.rs"]

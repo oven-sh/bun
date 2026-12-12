@@ -13,7 +13,7 @@ use crate::virtual_machine::VirtualMachine;
 use crate::{
     ArrayBuffer, CommonString, ErrorCode, ForEachCallback, JSArray, JSGlobalObject, JSObject,
     JSString, JSValue, JsClass, JsError, JsThread, PinnedArrayBuffer, Stopped, Strong,
-    ThreadIsolated, ThreadIsolatedArg, WrapperGuard,
+    WrapperGuard,
 };
 
 #[path = "bindgen/cells.rs"]
@@ -1313,20 +1313,37 @@ impl<'a> StringOrJsBytes<'a> {
     }
 }
 
-/// `b.bytes` with `held: "pinned"`, for a job on another thread to read. It is dropped on the JS thread.
-pub struct PinnedBytes(ThreadIsolated<Pinned>);
+/// `b.bytes` with `held: "pinned"`, for a job on another thread to borrow.
+pub struct PinnedBytes(Pinned);
 
 enum Pinned {
-    /// Thread-isolated.
-    String(bun_core::Utf8WithString),
+    /// The UTF-8 of a string, or a copy of other bytes.
+    Bytes(bun_core::Utf8Bytes<'static>),
     /// GC-rooted too. A resizable one is copied.
     Buffer(PinnedArrayBuffer),
 }
 
-// SAFETY: `PinnedBytes::from_extern` builds it so.
-unsafe impl ThreadIsolatedArg for Pinned {}
+// SAFETY: see the impl for `Utf8Bytes`. A buffer comes from `root_read_only`, and its pointer and length are
+// fields of `self`.
+unsafe impl crate::job::JobInput for PinnedBytes {
+    type Borrowed<'a> = &'a [u8];
+    fn borrow_off_thread(&mut self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Vec<u8>> for PinnedBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Pinned::Bytes(bun_core::Utf8Bytes::Owned(bytes)))
+    }
+}
 
 impl PinnedBytes {
+    /// As [`PinnedArrayBuffer::root_read_only`].
+    pub fn from_buffer(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
+        PinnedArrayBuffer::root_read_only(global, value).map(|buffer| Self(Pinned::Buffer(buffer)))
+    }
+
     /// # Safety
     /// As [`StringOrJsBytes::from_extern`]. What is not a string is a buffer.
     #[doc(hidden)]
@@ -1336,28 +1353,22 @@ impl PinnedBytes {
     ) -> Result<'a, Self> {
         let global = heap.global_object();
         // SAFETY: forwarded.
-        let pinned = match unsafe { StringOrJsBytes::from_extern(argument, heap) } {
-            StringOrJsBytes::Bytes(bytes) => {
-                match PinnedArrayBuffer::root_read_only(global, bytes.value.0) {
-                    Some(buffer) => Pinned::Buffer(buffer),
-                    None => return Err(global.throw_out_of_memory().into()),
-                }
-            }
+        match unsafe { StringOrJsBytes::from_extern(argument, heap) } {
+            StringOrJsBytes::Bytes(bytes) => Self::from_buffer(global, bytes.value.0)
+                .ok_or_else(|| global.throw_out_of_memory().into()),
             StringOrJsBytes::String(string) => {
-                let utf8 = string.into_utf8_with_string_thread_isolated();
-                if !utf8.is_shared() {
-                    global.vm().report_extra_memory(utf8.slice().len());
+                let utf8 = string.into_utf8();
+                if utf8.is_owned() {
+                    global.vm().report_extra_memory(utf8.len());
                 }
-                Pinned::String(utf8)
+                Ok(Self(Pinned::Bytes(utf8)))
             }
-        };
-        // SAFETY: the string is thread-isolated, and the buffer pinned and GC-rooted.
-        Ok(Self(unsafe { ThreadIsolated::new(pinned) }))
+        }
     }
 
     /// Of a buffer that may be gone when the job is done.
     pub fn is_copy(&self) -> bool {
-        matches!(&*self.0, Pinned::Buffer(buffer) if buffer.is_copy())
+        matches!(&self.0, Pinned::Buffer(buffer) if buffer.is_copy())
     }
 }
 
@@ -1365,8 +1376,8 @@ impl core::ops::Deref for PinnedBytes {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
-        match &*self.0 {
-            Pinned::String(utf8) => utf8.slice(),
+        match &self.0 {
+            Pinned::Bytes(bytes) => bytes,
             Pinned::Buffer(buffer) => buffer.slice(),
         }
     }

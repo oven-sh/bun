@@ -23,7 +23,13 @@ public:
             }
 
         private:
-            void runTask(JSC::JSGlobalObject* globalObject) final { m_ctx.runTask(globalObject); }
+            void runTask(const unsigned char* vmHandleState) final
+            {
+                if constexpr (requires { m_ctx.runTask(vmHandleState); })
+                    m_ctx.runTask(vmHandleState);
+                else
+                    m_ctx.runTask();
+            }
             JSCallbackArgs runFromJS(JSC::JSGlobalObject* globalObject) final { return m_ctx.runFromJS(globalObject); }
 
             Ctx m_ctx;
@@ -32,7 +38,7 @@ public:
     }
 
     virtual ~NodeCryptoJob() = default;
-    virtual void runTask(JSC::JSGlobalObject*) = 0;
+    virtual void runTask(const unsigned char* vmHandleState) = 0;
     virtual JSCallbackArgs runFromJS(JSC::JSGlobalObject*) = 0;
 
 private:

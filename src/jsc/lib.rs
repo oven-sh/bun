@@ -194,6 +194,7 @@ pub use self::js_value::{
 // hook is re-exported from the crate root.
 pub use self::array_buffer::{
     ArrayBuffer, BinaryType, JSCArrayBuffer, MarkedArrayBuffer, PinnedArrayBuffer, TypedArrayType,
+    UninitBuffer,
 };
 pub use self::console_object as ConsoleObject;
 pub use self::console_object::Formatter;
@@ -1245,7 +1246,7 @@ pub use self::event_loop::{
     GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,
     WorkPoolTask,
 };
-pub use self::job::{Completion, Job, JobContext, JsPtr, JsThread};
+pub use self::job::{Job, JobContext, JsPtr, JsThread};
 
 pub use self::array_buffer::JSTypedArrayBytesDeallocator;
 

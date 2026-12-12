@@ -30,7 +30,7 @@ JSC_DEFINE_HOST_FUNCTION(jsVerifyOneShot, (JSGlobalObject * lexicalGlobalObject,
         return JSValue::encode(jsUndefined());
     }
 
-    ctx->runTask(lexicalGlobalObject);
+    ctx->runTask();
 
     if (!ctx->m_verifyResult) {
         if (ctx->m_unsupportedContext) {
@@ -61,7 +61,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSignOneShot, (JSGlobalObject * lexicalGlobalObject, C
         return JSValue::encode(jsUndefined());
     }
 
-    ctx->runTask(lexicalGlobalObject);
+    ctx->runTask();
 
     if (!ctx->m_signResult) {
         if (ctx->m_unsupportedContext) {
@@ -81,7 +81,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSignOneShot, (JSGlobalObject * lexicalGlobalObject, C
     return JSValue::encode(signature);
 }
 
-void SignJobCtx::runTask(JSGlobalObject* globalObject)
+void SignJobCtx::runTask()
 {
     if (m_unsupportedContext) {
         return;

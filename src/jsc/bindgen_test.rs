@@ -345,14 +345,10 @@ pub(crate) fn pinned_bytes_after_callback<'a>(
     callback: JsLocal<'a, Callable>,
 ) -> bindgen::Result<'a, Vec<u8>> {
     callback.call(cx, JsLocal::UNDEFINED, &[])?;
-    let (bytes, data) = std::thread::scope(|scope| {
-        scope
-            .spawn(move || (data.to_vec(), data))
-            .join()
-            .expect("the thread does not panic")
-    });
+    let bytes: &[u8] = &data;
+    let copy = std::thread::scope(|scope| scope.spawn(|| bytes.to_vec()).join());
     drop(data);
-    Ok(bytes)
+    Ok(copy.expect("the thread does not panic"))
 }
 
 pub(crate) fn string_as_is_or_bytes<'a>(heap: &JsHeap<'a>, data: StringOrJsBytes<'a>) -> Vec<u8> {

@@ -25,7 +25,7 @@ struct HkdfJobCtx {
 
     static std::optional<HkdfJobCtx> fromJS(JSC::JSGlobalObject*, JSC::CallFrame*, JSC::ThrowScope&, Mode);
 
-    void runTask(JSC::JSGlobalObject*);
+    void runTask();
     JSCallbackArgs runFromJS(JSC::JSGlobalObject*);
 
     ncrypto::Digest m_digest;

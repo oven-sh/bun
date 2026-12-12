@@ -630,9 +630,9 @@ gets either `String`, in Latin-1 or UTF-16, or `Bytes`, the handle. That also te
 from a buffer.
 
 **Copied** bytes are the body's. **Pinned** bytes are for a job on another thread to read after
-the call returns: a string is thread-isolated, a buffer is a GC-rooted `PinnedArrayBuffer`, and a
-resizable one is copied. A `PinnedBytes` is `Send`, derefs to `[u8]`, and is dropped on the JS
-thread.
+the call returns: an ASCII string is referenced, any other is converted to UTF-8, a buffer is a
+GC-rooted `PinnedArrayBuffer`, and a resizable one is copied. A `PinnedBytes` stays on the JS
+thread and derefs to the `[u8]` that the job borrows.
 
 **A shared buffer** is borrowed like any other, as JSC's own `toBase64` and `indexOf` read one, and
 another thread that writes it during the call changes what the body reads. `shared: "copied"` is

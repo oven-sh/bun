@@ -1,7 +1,7 @@
 import { S3Client } from "bun";
-import { estimateShallowMemoryUsageOf } from "bun:jsc";
+import { estimateShallowMemoryUsageOf, heapStats } from "bun:jsc";
 import { afterAll, describe, expect, test } from "bun:test";
-import { isMacOS, isWindows, tempDir } from "harness";
+import { expectMaxObjectTypeCount, isMacOS, isWindows, tempDir } from "harness";
 import { closeSync, openSync, truncateSync } from "node:fs";
 import zlib from "node:zlib";
 import { join } from "path";
@@ -223,6 +223,27 @@ describe("Bun.Image", () => {
     truncateSync(path, cornersPng.length);
     expect(await outcome(file.image())).toBe("png");
     expect(file.size).toBe(cornersPng.length);
+  });
+
+  test.each([
+    ["new Bun.Image(file)", (file: Bun.BunFile) => new Bun.Image(file)],
+    ["file.image()", (file: Bun.BunFile) => file.image()],
+  ])("%s keeps the file alive only as long as the image", async (_, create) => {
+    using dir = tempDir("image-file-gc", { "src.png": cornersPng });
+    const path = join(String(dir), "src.png");
+    const kept = Array.from({ length: 20 }, () => create(Bun.file(path)));
+    Bun.gc(true);
+    const before = heapStats().objectTypeCounts.Image;
+
+    for (let i = 0; i < 200; i++) {
+      const file = Bun.file(path);
+      Object.assign(file, { thumbnail: create(file) });
+    }
+    await expectMaxObjectTypeCount(expect, "Image", before + 50);
+
+    expect(await Promise.all(kept.map(image => image.metadata()))).toEqual(
+      kept.map(() => ({ width: 4, height: 3, format: "png" })),
+    );
   });
 
   // Store-backed Blob sources are read at terminal time through the Blob's

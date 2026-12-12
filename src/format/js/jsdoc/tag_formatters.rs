@@ -352,8 +352,12 @@ impl JsdocFormatter<'_> {
         }
         let indent = self.code_indent();
         let effective_width = self.wrap_width.saturating_sub(self.code_indent_width());
+        // `Config:` is a label, and three backticks are a template literal without text and the start of another.
+        let is_text_with_fence = lines(code)
+            .any(|line| strings::trim_unicode_whitespace_start(line).starts_with(b"```"));
         // Text that isn't code can still parse as code. In that case the output has many more lines than the input.
         match format_embedded_js(js, effective_width, self.format_options)
+            .filter(|_| !is_text_with_fence)
             .filter(|formatted| lines(formatted).count() <= lines(code).count() * 2 + 1)
         {
             Some(formatted) => self.push_formatted_code_lines(&formatted, indent),

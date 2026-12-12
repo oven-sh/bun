@@ -964,7 +964,7 @@ function f() {}
 
 /**
  * @example
- * The config.
+ * Config:
  * \`\`\`yaml
  * a:
  *   b: 1
@@ -984,7 +984,7 @@ function f() {}
 
 /**
  * @example
- *   The config.
+ *   Config:
  *   \`\`\`yaml
  *   a:
  *     b: 1

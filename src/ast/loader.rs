@@ -271,7 +271,7 @@ impl Loader {
     #[optimize(size)]
     pub fn of_specifier(specifier: &[u8]) -> Option<Loader> {
         let name = bun_paths::basename(specifier);
-        if name.starts_with(b"tsconfig.") || name.starts_with(b"jsconfig.") {
+        if name == b"bun.lock" || name.starts_with(b"tsconfig.") || name.starts_with(b"jsconfig.") {
             return Some(Loader::Jsonc);
         }
         match &name[bun_core::strings::last_index_of_char(name, b'.')? + 1..] {

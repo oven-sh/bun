@@ -380,6 +380,7 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
       "#alias",
       "./a.json",
       "./a.conf",
+      "./sub/bun.lock",
     ];
     const commented = `// comment\n{ "a": 1, }`;
     expect(
@@ -393,6 +394,7 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
         "b.jsonc": commented,
         "a.json5": commented,
         "a.conf": commented,
+        "sub/bun.lock": commented,
         "bunfig.toml": `[loader]\n".conf" = "json5"`,
         "a.yaml": `a: 1`,
         "tsconfig.json": commented,

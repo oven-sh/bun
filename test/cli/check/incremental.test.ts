@@ -183,7 +183,7 @@ describe.concurrent("a checkout at another path", () => {
   /** Checks `files` in `one`, copies that directory to `to`, and checks the copy. */
   async function copied(files: Files, { to = "deeper/two", edit = {} as Edit, args = [] as string[] } = {}) {
     const all = Object.entries({ "tsconfig.json": config(), "other.ts": "export {};", ...files });
-    using it = project(Object.fromEntries(all.map(([name, text]) => [join("one", name), text])));
+    using it = project(Object.fromEntries(all.map(([name, text]) => [`one/${name}`, text])));
     await it.checkIn("one", ...args);
     cpSync(join(it.cwd, "one"), join(it.cwd, "copy"), { recursive: true });
     cpSync(join(it.cwd, "copy"), join(it.cwd, to), { recursive: true });

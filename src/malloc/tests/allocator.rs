@@ -986,7 +986,9 @@ mod system {
             mi_collect(true);
         }
 
+        /// With domains it is unmapped, and only a limit that leaves room can be met again.
         #[test]
+        #[cfg(not(bun_hardened_malloc))]
         fn purged_memory_can_be_reused() {
             check(buffers, |buffers| {
                 purge(&buffers);

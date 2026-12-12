@@ -266,7 +266,7 @@ size_t writeUTF8WithReplacement(StringView string, std::span<uint8_t> destinatio
     return Bun__encoding__writeUTF16(string.span16().data(), string.span16().size(), destination.data(), destination.size(), utf8);
 }
 
-bool appendUTF8WithinStringLimit(const WTF::String& string, WTF::Vector<uint8_t>& bytes)
+bool appendUTF8WithinStringLimit(const WTF::String& string, ChunkBytes& bytes)
 {
     size_t byteLength = utf8ByteLengthWithReplacement(string);
     if (!byteLength)
@@ -319,7 +319,7 @@ static JSC::JSUint8Array* encodeStringToUint8Array(JSC::VM& vm, JSGlobalObject* 
     RELEASE_AND_RETURN(scope, JSC::JSUint8Array::create(globalObject, structure, WTF::move(resultBuffer), 0, byteLength));
 }
 
-static bool appendChunkBytes(JSC::VM& vm, JSGlobalObject* globalObject, JSValue chunk, WTF::Vector<uint8_t>& bytes)
+static bool appendChunkBytes(JSC::VM& vm, JSGlobalObject* globalObject, JSValue chunk, ChunkBytes& bytes)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (chunk.isString()) {
@@ -408,7 +408,7 @@ static JSValue concatenateChunks(JSC::VM& vm, JSGlobalObject* globalObject, JSAr
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    WTF::Vector<uint8_t> bytes;
+    ChunkBytes bytes;
     bool appended = bytes.tryReserveInitialCapacity(total.value());
     for (unsigned i = 0; appended && i < length; i++) {
         auto& [string, stringByteLength] = stringChunks[i];
@@ -593,7 +593,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
             }
-            MallocSpan<uint8_t> copy;
+            MallocSpan<uint8_t, WTF::StringImplMalloc> copy;
             if (Bun::Bindgen::isSharedBuffer(chunk)) [[unlikely]] {
                 copy = Bun::copySharedBytes(globalObject, scope, span);
                 RETURN_IF_EXCEPTION(scope, {});
@@ -770,7 +770,7 @@ static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObje
         throwOutOfMemoryError(globalObject, scope);
         return WTF::String();
     }
-    WTF::Vector<uint8_t> bytes;
+    ChunkBytes bytes;
     if (estimatedLength > 0 && !bytes.tryReserveInitialCapacity(static_cast<size_t>(estimatedLength))) [[unlikely]] {
         releaseAccumulated();
         throwOutOfMemoryError(globalObject, scope);

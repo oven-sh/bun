@@ -22,8 +22,7 @@ impl Spares {
     /// Takes over the slice of a page that ended, if this returns true.
     #[inline]
     pub(crate) fn keep(&self, record: &'static Page) -> bool {
-        if self.room.get() == 0 || record.heap().arena.get().is_some() || Opt::PurgeDelay.get() == 0
-        {
+        if self.room.get() == 0 || record.heap().is_confined() || Opt::PurgeDelay.get() == 0 {
             return false;
         }
         self.room.set(self.room.get() - 1);

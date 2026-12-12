@@ -8,11 +8,14 @@ use super::{
 };
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, Mutability};
 use bun_sema::atom::known;
-use bun_sema::bind::{Binding, CommonJsVariable, Parent};
+use bun_sema::bind::{
+    Binding, BindingInitializer, CommonJsVariable, Decl, FunctionFlags, Parent, SymbolId,
+    find_argument_of_only_call, has_simple_parameter_list,
+};
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey, PropKind, StmtId,
-    StmtKind, UnOp,
+    self, BinOp, ExprId, ExprKind, FnId, MemberKey, NodeData, PatId, PatKind, PropKey, PropKind,
+    StmtId, StmtKind, UnOp,
 };
 use bun_sema::import_sites::{OwnRequire, answers_with_require, find_own_require, is_made_require};
 use bun_sort::SortByNumber;
@@ -346,6 +349,84 @@ impl Resolver<'_, '_> {
         names_exports && is_written_out && !self.names_this_within(&written_at)
     }
 
+    /// The one function of this file that a call of `callee` can enter.
+    fn find_only_function_called(&self, callee: ExprId) -> Option<FnId> {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let mut value = hir.skip_type_assertions(callee);
+        if let ExprKind::Ident(_) = hir[value].kind {
+            let name = match bound.static_binding(value)? {
+                Binding::Symbol(name) if bound.is_stable_binding(name) => name,
+                _ => return None,
+            };
+            value = match bound.binding_initializer(hir, name) {
+                BindingInitializer::Function(function) => return Some(function),
+                BindingInitializer::Expression(value) => value,
+                _ => find_argument_of_only_call(hir, bound, name)?,
+            };
+        }
+        match hir[hir.skip_type_assertions(value)].kind {
+            ExprKind::Fn(function) => Some(function),
+            _ => None,
+        }
+    }
+
+    /// The parameter that `e` is passed as, if the callee can get at the value by that name alone.
+    fn find_parameter_that_takes(&self, e: ExprId) -> Option<SymbolId> {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let argument = self.find_end_of_row(self.outermost_assertion_of(e));
+        let Parent::Expr(user) = bound.parent_of_expr(argument) else {
+            return None;
+        };
+        let ExprKind::Call(call) = hir[user].kind else {
+            return None;
+        };
+        // The lists below are gone through for each mention.
+        const MOST_PARAMETERS: usize = 64;
+        let function = (self.find_only_function_called(hir[call].callee))
+            .filter(|&it| hir[it].params.len() <= MOST_PARAMETERS)?;
+        let index = (hir.ids::<ExprId>(hir[call].args))
+            .take(MOST_PARAMETERS)
+            .take_while(|&it| !matches!(hir[it].kind, ExprKind::Spread(_)))
+            .position(|it| it == argument)?;
+        let other_ways = FunctionFlags::USES_ARGUMENTS
+            | FunctionFlags::HAS_ARGUMENTS_VARIABLE
+            | FunctionFlags::HAS_DIRECT_EVAL;
+        if bound.function_flags(function).intersects(other_ways)
+            || !has_simple_parameter_list(hir, function)
+        {
+            return None;
+        }
+        let name = hir[hir[function].params.iter().nth(index)?].pat;
+        let parameter = bound.declared_symbol(Decl::Param(name)).some()?;
+        (bound.is_stable_binding(parameter) && !bound.runtime.is_named_implicitly(parameter))
+            .then_some(parameter)
+    }
+
+    /// `object.exports`, read or stored. A call gets `object` as `this`, and the decorators proposal says so of a decorator.
+    fn is_only_asked_for_exports(&self, object: ExprId) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        self.find_member_of(object).is_some_and(|member| {
+            matches!(hir.member_key(member), Some((_, MemberKey::Name(name))) if name == known::exports)
+                && !self.is_deleted(member)
+                && !matches!(self.classify_use(member), MentionUse::Called(_))
+                && !matches!(
+                    bound.parent_of_expr(self.outermost_assertion_of(member)),
+                    Parent::ClassDecorator(_) | Parent::MemberDecorator(_) | Parent::ParamDecorator(_)
+                )
+        })
+    }
+
+    /// `factory(module)` in a UMD wrapper. Nothing leads from `exports` to the objects of other modules.
+    fn is_passed_for_its_exports_alone(&self, e: ExprId) -> bool {
+        self.find_parameter_that_takes(e).is_some_and(|parameter| {
+            let mut answers = self.parameters_asked_for_exports.borrow_mut();
+            *answers.entry(parameter).or_insert_with(|| {
+                self.names_of(parameter)
+                    .all(|name| self.is_only_tested(name) || self.is_only_asked_for_exports(name))
+            })
+        })
+    }
+
     fn find_use_of_object(&self, e: ExprId, owner: ModuleObjectOwner) -> Option<ModuleObjectUse> {
         if self.input.bound.is_stored_to(self.input.hir, e) {
             return Some(ModuleObjectUse::Object);
@@ -363,6 +444,9 @@ impl Resolver<'_, '_> {
             }
             MentionUse::Holder if self.is_answered_without_object(e, owner) => None,
             _ if self.is_given_exports_by_descriptor(e) => Some(ModuleObjectUse::Object),
+            _ if owner == ModuleObjectOwner::OwnFile && self.is_passed_for_its_exports_alone(e) => {
+                Some(ModuleObjectUse::Object)
+            }
             _ if self.goes_out_of_sight(e) => Some(ModuleObjectUse::Escaped),
             _ => Some(ModuleObjectUse::Object),
         }

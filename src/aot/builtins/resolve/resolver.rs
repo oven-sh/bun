@@ -379,6 +379,7 @@ pub(super) struct Resolver<'a, 's> {
     pub(super) kept_variables: RefCell<FxHashMap<(SymbolId, BuiltinId), bool>>,
     pub(super) variables_asked_for_numbers: RefCell<FxHashMap<(SymbolId, u32), bool>>,
     pub(super) variables_that_may_be_undefined: RefCell<FxHashMap<SymbolId, bool>>,
+    pub(super) parameters_asked_for_exports: RefCell<FxHashMap<SymbolId, bool>>,
     /// By variable, and by whether the key is the variable itself: what `symbol_that_key_is` found behind it.
     variables_followed_to_symbols: RefCell<FxHashMap<(SymbolId, bool), bool>>,
     pub(super) variables_let_out_of_sight: OnceCell<FxHashSet<SymbolId>>,
@@ -524,6 +525,7 @@ impl<'a, 's> Resolver<'a, 's> {
             kept_variables: RefCell::default(),
             variables_asked_for_numbers: RefCell::default(),
             variables_that_may_be_undefined: RefCell::default(),
+            parameters_asked_for_exports: RefCell::default(),
             variables_followed_to_symbols: RefCell::default(),
             variables_let_out_of_sight: OnceCell::new(),
             known_sets: RefCell::new(KnownSets::new(

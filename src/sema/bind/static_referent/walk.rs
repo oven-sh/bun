@@ -177,7 +177,12 @@ fn find_value_of_only_store(
     }
 }
 
-fn find_argument_of_only_call(hir: &File<'_>, bound: &Bound<'_>, id: SymbolId) -> Option<ExprId> {
+/// What the parameter `id` starts with. It holds that later only if it is a stable binding.
+pub fn find_argument_of_only_call(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    id: SymbolId,
+) -> Option<ExprId> {
     let (function, index) = find_place_of_plain_parameter(hir, bound, id)?;
     let call = bound.get_immediately_invoked_function_expression(hir, function)?;
     if bound.finds_itself(hir, function) {

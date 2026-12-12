@@ -1,6 +1,7 @@
 mod stored_by_calls;
 mod walk;
 
+pub use self::walk::find_argument_of_only_call;
 use super::{BindingStability, Bound, SymbolId};
 use crate::atom::Atom;
 use crate::check::aot::{ClassRef, FunctionRef};

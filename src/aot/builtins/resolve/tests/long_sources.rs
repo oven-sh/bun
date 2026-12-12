@@ -48,6 +48,18 @@ fn constants_that_hold_one_symbol_as_keys() {
 }
 
 #[test]
+fn a_module_object_that_is_passed_to_one_function_many_times() {
+    let count = 16_000;
+    let (uses, calls) = ("m.exports;\n".repeat(count), "f(module);\n".repeat(count));
+    let source = format!("function f(m) {{ {uses} }}\n{calls}");
+    with_long(SCRIPT, &source, |case| {
+        let mentions = case.resolved.module_object_mentions().iter();
+        let kept = mentions.filter(|it| it.object_use == ModuleObjectUse::Object);
+        assert_eq!(kept.count(), count);
+    });
+}
+
+#[test]
 fn exports_that_are_given_by_descriptors() {
     let source = "Object.defineProperty(module, 'exports', { value: 1, configurable: true });\n";
     let count = 10_000;

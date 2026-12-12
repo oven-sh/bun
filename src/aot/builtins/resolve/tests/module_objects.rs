@@ -201,6 +201,57 @@ fn the_object_is_what_its_exports_are_called_with() {
 }
 
 #[test]
+fn the_object_passed_to_a_function_that_takes_its_exports_alone() {
+    for source in [
+        "(function (m) { m.exports = 1; })(module);",
+        "(m => { m.exports.a = 1; m.exports.f(); })(module);",
+        "(function (m) { if (typeof m === 'object') m.exports = 1; })(x || module);",
+        "f(1, module); function f(a, m) { return 'default' in m.exports; }",
+        "const f = m => () => m.exports; f(module);",
+        "(function (factory) { factory(module); })(function (m) { m.exports = 1; });",
+    ] {
+        assert_mentions(source, &[("module", OwnFile, Object)]);
+    }
+    for source in [
+        "(function (m) { m.parent; })(module);",
+        "(function (m) { m[key]; })(module);",
+        "(function (m) { g(m); })(module);",
+        "(function (m) { return m; })(module);",
+        "(function (m) { x = { m }; })(module);",
+        "(function (m) { with (m) {} })(module);",
+        "(function (m) { m.exports(); })(module);",
+        "(function (m) { m.exports`a`; })(module);",
+        "(function (m) { @m.exports class A {} })(module);",
+        "(function (m) { class A { @m.exports f() {} } })(module);",
+        "(function (m) { delete m.exports; })(module);",
+        "(function (m) { 'use strict'; g(() => arguments); })(module);",
+        "(function (m) { var arguments; g(arguments); })(module);",
+        "(function ({ parent }) {})(module);",
+        "(function (...m) { m.exports; })(module);",
+        "(function (m, a = 1) { var m; g(m); })(module);",
+        "(function (a, m, b) { g(b); })(...list, module);",
+        "function f(m) {} f = g; f(module);",
+        "function f(m) {} function f(m) { g(m); } f(module);",
+        "(function (factory) { factory = g; factory(module); })(function (m) {});",
+        "(function again(factory) { factory(module); again(g); })(function (m) {});",
+    ] {
+        assert_mentions(source, &[("module", OwnFile, Escaped)]);
+    }
+    assert_mentions(
+        "(function (m) { eval(text); })(module);",
+        &[
+            ("module", OwnFile, Escaped),
+            ("", OwnFile, Object),
+            ("", EntryPoint, Escaped),
+        ],
+    );
+    assert_mentions(
+        "(function (m) { m.exports; })(require.main);",
+        &[("require.main", EntryPoint, Escaped)],
+    );
+}
+
+#[test]
 fn the_object_where_nothing_follows_it() {
     for source in [
         "f(module);",

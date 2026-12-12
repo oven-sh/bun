@@ -4641,6 +4641,16 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Ternary {
         let mut result = Ternary::TRUE;
         let sources = self.constituents(source);
+        if REPORT && let Some(sources) = self.members_as_met(sources) {
+            for t in sources {
+                let related = self.is_related_to_ex::<true>(r, t, target, REC_SOURCE, state);
+                if !related.holds() {
+                    return Ternary::FALSE;
+                }
+                result &= related;
+            }
+            return result;
+        }
         let StrippedTarget {
             targets,
             skipped,

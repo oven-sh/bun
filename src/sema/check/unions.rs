@@ -2939,6 +2939,100 @@ impl<'p, 's> Checker<'p, 's> {
         self.compare_type_lists(&targets(x), &targets(y))
     }
 
+    /// See `Program::order_clones_as_created`.
+    #[inline]
+    pub(super) fn orders_clones_as_created(&self) -> bool {
+        let orders = &self.p.orders_clones_as_created;
+        orders.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// True for a function type inside an instantiated type: its signatures have clones of their type parameters.
+    fn is_function_type_of_instantiation(&self, ty: TypeId) -> bool {
+        matches!(*self.data(ty), TypeData::Fns { mapper, .. } if mapper != MapperId::IDENTITY)
+    }
+
+    /// True if `ty` is such a type or a union with one.
+    pub(super) fn has_function_type_of_instantiation(&self, ty: TypeId) -> bool {
+        let mut parts = self.parts(ty).iter();
+        parts.any(|&part| self.is_function_type_of_instantiation(part))
+    }
+
+    /// False if `isTypeRelatedTo` answers whether `source` is assignable to `target` before it looks at a signature: for
+    /// `any`, `unknown`, the type itself and a union that has it.
+    pub(super) fn compares_signatures_with(&self, source: TypeId, target: TypeId) -> bool {
+        self.flags(target) & (tf::ANY | tf::UNKNOWN) == 0 && !self.parts(target).contains(&source)
+    }
+
+    /// Call where the walk of `file` gets to an expression of type `ty` whose check resolves the signatures of its type:
+    /// the callee of a call, and an argument or an initializer that `compares_signatures_with` the type it's checked
+    /// against. If `has_function_type_of_instantiation`, that's where tsgo creates the type parameters of those
+    /// signatures (`instantiateSignatureEx`), unless something has resolved them before.
+    pub(super) fn note_signatures_resolved(&mut self, file: FileId, ty: TypeId) {
+        if !self.has_function_type_of_instantiation(ty)
+            || self.task.file != Some(file)
+            || !self.task.commits()
+            || self.task.was_discarded()
+        {
+            return;
+        }
+        self.signatures_resolved_by_walk += 1;
+        let place = self.signatures_resolved_by_walk;
+        for &function_type in self.parts(ty) {
+            if !self.is_function_type_of_instantiation(function_type)
+                || !self.function_types_resolved_by_walk.insert(function_type)
+            {
+                continue;
+            }
+            for construct in [false, true] {
+                for &signature in self.signatures(function_type, construct).iter() {
+                    for &type_parameter in self.sig_type_params(signature).iter() {
+                        let is_clone = matches!(*self.data(type_parameter), TypeData::TypeParam(_, _, mapper) if mapper != MapperId::IDENTITY);
+                        if !is_clone {
+                            continue;
+                        }
+                        self.clones_created.entry(type_parameter).or_insert(place);
+                    }
+                }
+            }
+        }
+    }
+
+    /// tsgo orders a type parameter and its clones by id: first the declared one, then the clones in the order in which
+    /// the same checker met them, which is only known once all earlier files are checked. So unions are sorted by what
+    /// the clones' mappers map to, and `members_as_met` puts them in the order in which the visited file met them.
+    fn compare_clones_of_type_parameter(
+        &self,
+        (a, x): (TypeId, MapperId),
+        (b, y): (TypeId, MapperId),
+    ) -> std::cmp::Ordering {
+        let by_targets = self.compare_targets_of_type_mappers(x, y);
+        if !self.sorts_clones_as_met.get() || x == MapperId::IDENTITY || y == MapperId::IDENTITY {
+            return by_targets;
+        }
+        let met = |clone: TypeId| self.clones_created.get(&clone).copied().unwrap_or(u32::MAX);
+        met(a).cmp(&met(b)).then(by_targets)
+    }
+
+    /// True if a message that is made here names the members of unions in the order in which the walk of the visited file
+    /// has met clones of type parameters. Not in the check of anything that another file's check may report too, because
+    /// the message would then depend on which of them does.
+    #[inline]
+    pub(super) fn names_members_as_met(&self) -> bool {
+        !self.clones_created.is_empty() && self.stack.is_empty() && self.task.commits()
+    }
+
+    /// The members of a union in the order in which a message names them, if `names_members_as_met` changes it.
+    pub(super) fn members_as_met(&self, members: &[TypeId]) -> Option<Vec<TypeId>> {
+        if !self.names_members_as_met() {
+            return None;
+        }
+        let mut sorted = members.to_vec();
+        self.sorts_clones_as_met.set(true);
+        self.sort_types(&mut sorted);
+        self.sorts_clones_as_met.set(false);
+        (sorted != members).then_some(sorted)
+    }
+
     /// `compareTypeMappers` for a `SimpleTypeMapper` or an `ArrayTypeMapper` of instantiations of the same declaration,
     /// which have the same sources. In tsgo a declared type has no mapper, which sorts last. Here it has a mapper of
     /// identity pairs.
@@ -3285,11 +3379,8 @@ impl<'p, 's> Checker<'p, 's> {
                     ..
                 },
             ) => self.compare_type_mappers_of_conditional_types((*x, *m), (*y, *n)),
-            // tsgo orders a type parameter and its clones by id: first the declared one, then the clones in the order
-            // in which the same checker met them. Here the clones' mappers decide instead, because that order is only
-            // known once all earlier files are checked.
             (TypeData::TypeParam(_, _, x), TypeData::TypeParam(_, _, y)) => {
-                self.compare_targets_of_type_mappers(*x, *y)
+                self.compare_clones_of_type_parameter((a, *x), (b, *y))
             }
             // TypeScript 7.1: by source, mapped type and constraint. 7.0 falls back to the ids.
             (

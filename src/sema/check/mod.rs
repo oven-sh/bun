@@ -403,6 +403,8 @@ pub struct Program<'s> {
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
+    /// See `Program::order_clones_as_created`.
+    orders_clones_as_created: std::sync::atomic::AtomicBool,
     /// For each relation key under which the check of a generator compares two references, where it compares the
     /// generator's type with its return type annotation: the first such generator, by the rank of its file and then by
     /// its position, after that place. Tasks write to this map directly. See `Checker::note_generator_compared`.
@@ -919,6 +921,7 @@ impl<'s> Program<'s> {
             files_reporting_once: Default::default(),
             cycles_met: Default::default(),
             unions_awaited: Default::default(),
+            orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
             only_checked_file,
             auto_array_type,
@@ -1528,7 +1531,11 @@ impl<'s> Program<'s> {
             nodes_deferred_in_earlier_files: Default::default(),
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
+            clones_created: Default::default(),
+            sorts_clones_as_met: Default::default(),
             exporting_modules_built: None,
+            signatures_resolved_by_walk: 0,
+            function_types_resolved_by_walk: Default::default(),
             unions_with_lost_members: 0,
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
@@ -2853,8 +2860,17 @@ pub struct Checker<'p, 's> {
     unions_awaited: FxHashMap<TypeId, u32>,
     /// What the task adds to `Program::cycles_met` when it commits.
     cycles_met: Vec<(FileId, u64)>,
+    /// The clones of type parameters that the walk of the visited file has met: which of the types that
+    /// `note_signatures_resolved` has noted has them, by number.
+    clones_created: FxHashMap<TypeId, u32>,
+    /// See `members_as_met`.
+    sorts_clones_as_met: std::cell::Cell<bool>,
     /// What the task makes `Program::exporting_modules` with the commit that follows a file. See `exporting_modules`.
     exporting_modules_built: Option<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
+    /// The number of types that `note_signatures_resolved` has noted in the walk of the visited file.
+    signatures_resolved_by_walk: u32,
+    /// The function types among them.
+    function_types_resolved_by_walk: crate::util::FxHashSet<TypeId>,
     /// The number of unions with a member that can't be awaited that were awaited.
     unions_with_lost_members: u32,
     /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.

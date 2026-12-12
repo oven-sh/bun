@@ -154,6 +154,13 @@ impl Program<'_> {
         }
     }
 
+    /// Call before the first task. `orders`: every file is checked in full. Then its messages order the clones of a type
+    /// parameter as tsgo does, see `Checker::members_as_met`.
+    pub fn order_clones_as_created(&self, orders: bool) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.orders_clones_as_created.store(orders, ordering);
+    }
+
     /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
     /// leaves one error per declaration of which every import is unused.
     fn retract_unused_imports(&self, mut unused: Vec<UnusedImport>, out: &mut Vec<Reported>) {
@@ -457,6 +464,9 @@ impl Checker<'_, '_> {
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
+        self.signatures_resolved_by_walk = 0;
+        self.clones_created.clear();
+        self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
         self.aliases_of_properties.0 = FileId(u32::MAX);

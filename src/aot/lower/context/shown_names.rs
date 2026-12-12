@@ -22,6 +22,7 @@ use crate::modules::ImportBinding;
 #[derive(Default)]
 pub(super) struct ShownNames {
     shortens_bindings: bool,
+    leaves_out_unread_names: bool,
     scopes_around_evals: Vec<ScopeId>,
     short_binding_names: Vec<Option<StringId>>,
     short_function_names: Option<FxHashMap<SymbolId, Option<StringId>>>,
@@ -41,7 +42,9 @@ impl ShownNames {
         bound: &Bound<'_>,
     ) -> ShownNames {
         let is_with = |kind| matches!(kind, ScopeKind::With(_));
-        if !(options.minifies_identifiers || options.obfuscates)
+        let shortens_bindings = options.minifies_identifiers || options.obfuscates;
+        let leaves_out_unread_names = options.removable.leaves_out_unread_names();
+        if !(shortens_bindings || leaves_out_unread_names)
             || source != SourceKind::Program
             || bound.scopes.iter().any(|scope| is_with(scope.kind))
         {
@@ -55,7 +58,8 @@ impl ShownNames {
         scopes_around_evals.sort_numbers();
         scopes_around_evals.dedup();
         ShownNames {
-            shortens_bindings: true,
+            shortens_bindings,
+            leaves_out_unread_names,
             scopes_around_evals,
             short_binding_names: vec![None; FIRST_CHARACTERS.len()],
             short_function_names: options.minifies_identifiers.then(FxHashMap::default),
@@ -226,17 +230,32 @@ impl FileLowering<'_, '_, '_, '_> {
     /// function or class is then named like one that is written without a name. A build with an external source map keeps
     /// the short name, by which the map finds the written one, unless the key of an object literal gives a name.
     pub(in crate::lower) fn leaves_out_own_name(&self, value: ExprId, own_name: Binding) -> bool {
-        let options = &self.inputs.options;
-        let minifies_syntax =
-            options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
-        let may_leave_out = minifies_syntax
+        let (options, names) = (&self.inputs.options, &self.shown_names);
+        let Binding::Symbol(own_name) = own_name else {
+            return false;
+        };
+        names.leaves_out_unread_names
             && !options.obfuscates
-            && self.shown_names.short_function_names.is_some()
-            && (!options.lists_names_in_map || self.is_value_of_key(value));
-        may_leave_out
-            && self
-                .find_shortened_symbol(own_name)
-                .is_some_and(|own_name| !self.reads_own_name(value, own_name))
+            && (!options.lists_names_in_map || self.is_value_of_key(value))
+            && own_name.is_some()
+            && self.bound.has_runtime_value(own_name)
+            && !self.stands_around_eval(own_name)
+            && !self.is_declared_in_known_evaluation(own_name)
+            && !self.reads_own_name(value, own_name)
+    }
+
+    /// Whether the code around the function or class expression that declares `own_name` calls `eval()` directly.
+    fn stands_around_eval(&self, own_name: SymbolId) -> bool {
+        let around_evals = &self.shown_names.scopes_around_evals;
+        if around_evals.is_empty() {
+            return false;
+        }
+        let own = self.bound.symbol_scope(own_name);
+        let outer = own
+            .some()
+            .map(|own| self.bound.runtime_parent_scope(self.hir, own));
+        let mut scopes = [Some(own), outer].into_iter().flatten();
+        scopes.any(|scope| scope.is_none() || around_evals.binary_search(&scope).is_ok())
     }
 
     fn is_value_of_key(&self, value: ExprId) -> bool {

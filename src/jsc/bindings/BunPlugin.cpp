@@ -1605,6 +1605,8 @@ __attribute__((minsize)) static JSC::JSPromise* importOriginalModule(Zig::Global
 #endif
     JSObject* exports = mock->originalNamespace.get();
 #if ENABLE(AOT)
+    if (!exports)
+        exports = globalObject->onLoadPlugins.exportsOfFilesPatchedForImporters.get(specifier).get();
     if (auto file = !exports && vm.hasCompiledCode() ? Bun::compiledModuleForPath(specifier) : std::nullopt; file && takesMockOfPreload(globalObject, mock, specifier, *file)) {
         if (JSC::AOT::isESModule(*file))
             exports = JSC::AOT::moduleNamespace(globalObject, *file);
@@ -3356,6 +3358,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
                 RETURN_IF_EXCEPTION(scope, );
             }
             mock->exportsOfPatch.set(vm, mock, read);
+            globalObject->onLoadPlugins.exportsOfFilesPatchedForImporters.remove(specifier);
         }
 #endif
 
@@ -6804,10 +6807,25 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     // What a preload loaded and its mock has patched is put aside unpatched. The end of the test file patches it again.
     if (keepsLoadedModule && remainsOriginal && isInNodeModules(specifier) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload)
         JSC::AOT::noteRequirersBehindMock(globalObject, *loaded.compiledModule);
-    if (keepsLoadedModule && (!remainsOriginal || mock->spy) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload) {
+    if (keepsLoadedModule && (!remainsOriginal || mock->spy || isInNodeModules(specifier)) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload) {
         JSC::AOT::tellIfImportersKeepPatch(globalObject, *loaded.compiledModule);
         JSC::AOT::didRemoveMock(globalObject, *loaded.compiledModule, JSC::AOT::RetainedOriginalPolicy::Keep, false, false);
         RETURN_IF_EXCEPTION(scope, {});
+        // In `bun test` what imported the file before goes on reading the patch, and require() gets the file's own exports.
+        if (auto* patch = previous->exportsOfPatch.get()) {
+            JSObject* exports = esmExportsOfCommonJSExports(globalObject, JSC::AOT::moduleExports(globalObject, *loaded.compiledModule));
+            RETURN_IF_EXCEPTION(scope, {});
+            globalObject->onLoadPlugins.exportsOfFilesPatchedForImporters.set(specifier, JSC::Strong<JSC::JSObject> { vm, exports });
+            JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+            patch->methodTable()->getOwnPropertyNames(patch, globalObject, names, DontEnumPropertiesMode::Exclude);
+            RETURN_IF_EXCEPTION(scope, {});
+            for (auto& name : names) {
+                JSValue value = patch->get(globalObject, name);
+                RETURN_IF_EXCEPTION(scope, {});
+                JSC::AOT::mockExport(globalObject, *loaded.compiledModule, name.impl(), value);
+                RETURN_IF_EXCEPTION(scope, {});
+            }
+        }
     }
 #endif
     bool isLoadInFlight = loaded.staleESMEntry;

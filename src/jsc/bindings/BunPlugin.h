@@ -177,6 +177,8 @@ public:
         WTF::HashMap<String, unsigned> filesWithEarlierOriginal = {};
         // Files that a preload ran and a test mocked over the mock of the preload's hook, with the last test file that did.
         WTF::HashMap<String, unsigned> filesMockedOverHook = {};
+        // The own exports of CommonJS files whose importers go on reading what a preload's mock patched.
+        WTF::HashMap<String, JSC::Strong<JSC::JSObject>> exportsOfFilesPatchedForImporters = {};
         // The ones of them that the hook mocked again in the same test file.
         WTF::HashMap<String, unsigned> filesMockedAgainByHook = {};
 
@@ -214,6 +216,7 @@ public:
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
             filesMockedOverHook.clear();
+            exportsOfFilesPatchedForImporters.clear();
             filesMockedAgainByHook.clear();
 #if ENABLE(AOT)
             pendingCompiledMocks.clear();

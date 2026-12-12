@@ -4304,7 +4304,10 @@ export class ClassType extends NamedType {
     this.rustTarget = options.rustTarget ?? this.rustPath;
     this.nodeInvalidThis = options.nodeInvalidThis ?? false;
     this.staticAfterPrototype = options.staticAfterPrototype ?? false;
-    assert(!this.staticAfterPrototype || options.static, "staticAfterPrototype: the class has static");
+    assert(
+      !this.staticAfterPrototype || (!this.webIDL && options.construct && Object.keys(options.static ?? {}).length > 0),
+      "staticAfterPrototype: for a class with construct and something in static, and without webIDL",
+    );
     this.privateMember = options.privateMember;
     this.forBind = options.forBind ?? false;
     assert(

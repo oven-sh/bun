@@ -229,20 +229,24 @@ static us_server_names_ptr us_server_names_ref(struct us_listen_socket_t *ls);
 /* us_ssl_enable_tls_callbacks: what node:tls asked for, and its answers. */
 struct us_ssl_callbacks_t : us_allocated_t {
   us_unique_ptr<SSL_SESSION, SSL_SESSION_free> session;
-  std::string psk, psk_identity, ticket_key;
+  std::string ticket_key;
   unsigned char wants_new_session : 1;
   unsigned char wants_hello : 1;
   unsigned char wants_ocsp_request : 1;
   /* us_ssl_rare_t::sni_pending is about one of the two above. */
   unsigned char is_waiting : 1;
   unsigned char has_selected_ctx : 1;
-  ~us_ssl_callbacks_t() {
-    OPENSSL_cleanse(psk.data(), psk.size());
-    OPENSSL_cleanse(ticket_key.data(), ticket_key.size());
-  }
+  ~us_ssl_callbacks_t() { OPENSSL_cleanse(ticket_key.data(), ticket_key.size()); }
 };
 
 using us_session_sink_ptr = std::unique_ptr<void, void (*)(void *sink)>;
+
+struct us_ssl_psk_t : us_allocated_t {
+  char identity[PSK_MAX_IDENTITY_LEN + 1];
+  uint8_t key[PSK_MAX_PSK_LEN];
+  unsigned int length;
+  ~us_ssl_psk_t() { OPENSSL_cleanse(key, sizeof(key)); }
+};
 
 /* What BoringSSL's callbacks read and write, for an SSL of either engine (a us_socket_t here, an SSLWrapper in src/uws/lib.rs).
  * Allocated for an accepted socket, a Bun socket, a verify step, a client's first renegotiation, fetch's session sink, a first spill,
@@ -269,6 +273,8 @@ struct us_ssl_rare_t : us_allocated_t {
   std::unique_ptr<struct us_ssl_callbacks_t> callbacks;
   /* The certificate the last handshake selected among several. */
   us_x509_ptr selected_leaf;
+  /* What us_dispatch_psk answered a client. A renegotiation uses it again. */
+  std::unique_ptr<struct us_ssl_psk_t> psk;
   us_session_sink_ptr session_sink{nullptr, nullptr};
   void (*session_sink_on_session)(void *sink, SSL_SESSION *session);
   uint64_t reneg_window_start_ms;
@@ -1687,9 +1693,6 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
     if (SSL_CTX_set_tmp_dh(ssl_context.get(), dh_2048.get()) != 1) {
       return NULL;
     }
-    if (!SSL_CTX_set_cipher_list(ssl_context.get(), DEFAULT_CIPHER_LIST)) {
-      return NULL;
-    }
   }
 
   if (options.ssl_ciphers) {
@@ -1704,6 +1707,8 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
       }
       ERR_clear_error();
     }
+  } else if (!SSL_CTX_set_cipher_list(ssl_context.get(), options.dh_params_file_name ? DEFAULT_CIPHER_LIST : SSL_DEFAULT_CIPHER_LIST ":!PSK")) {
+    return NULL;
   }
 
   if (options.secure_options) {
@@ -2112,7 +2117,7 @@ static long us_internal_verify_peer_certificate(const SSL *ssl, long def) {
   if (us_x509_ptr{SSL_get_peer_certificate(ssl)}) {
     err = SSL_get_verify_result(ssl);
   } else if (!SSL_is_server(ssl)) {
-    /* A PSK does not stand in for a client certificate: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js#L1339-L1345 */
+    /* The key stands in for a server's certificate, not for the one a server asks of its clients. */
     const SSL_CIPHER *curr_cipher = SSL_get_current_cipher(ssl);
     if (curr_cipher && SSL_CIPHER_get_auth_nid(curr_cipher) == NID_auth_psk) {
       return X509_V_OK;
@@ -2324,6 +2329,8 @@ int us_ssl_renegotiate(SSL *ssl) {
   /* Over the limit BoringSSL refuses, so every refusal queues the same SSL_R_NO_RENEGOTIATION. */
   if (st->reneg_count >= limit) SSL_set_renegotiate_mode(ssl, ssl_renegotiate_never);
   st->reneg_count++;
+  /* No JS runs inside a handshake on an established session: with no key to use again, the PSK suites aren't offered. */
+  if (!st->psk) SSL_set_psk_client_callback(ssl, NULL);
   return SSL_renegotiate(ssl);
 }
 
@@ -3518,8 +3525,17 @@ static void ssl_use_ciphers_of(SSL *ssl, const SSL_CTX *server) {
   ERR_clear_error();
 }
 
+static bool ssl_ctx_has_only_psk_ciphers(const SSL_CTX *ctx) {
+  const STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
+  for (size_t i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+    if (SSL_CIPHER_get_auth_nid(sk_SSL_CIPHER_value(ciphers, i)) != NID_auth_psk) return false;
+  }
+  return sk_SSL_CIPHER_num(ciphers) > 0;
+}
+
 /* Every SNI context switch goes through here. The connection keeps the verify mode it inherited at accept,
  * and with `keeps_server_policy` the ciphers and the signature algorithms that `ctx` doesn't name itself.
+ * The client picks the name, so ciphers that require a PSK only give way to others that do.
  *
  * SSL_set_SSL_CTX also copies the context's session id context, which for
  * contexts built in Rust is the digest of their options
@@ -3545,7 +3561,9 @@ static void us_ssl_apply_selected_ctx(SSL *ssl, SSL_CTX *ctx, int keeps_server_p
   }
   SSL_set_SSL_CTX(ssl, ctx);
   if (keeps_server_policy) {
-    if (SSL_CTX_get_ex_data(server.get(), us_ctx_user_ciphers_ex_idx) && !SSL_CTX_get_ex_data(ctx, us_ctx_user_ciphers_ex_idx)) {
+    if (SSL_CTX_get_ex_data(server.get(), us_ctx_user_ciphers_ex_idx) &&
+        (!SSL_CTX_get_ex_data(ctx, us_ctx_user_ciphers_ex_idx) ||
+         (ssl_ctx_has_only_psk_ciphers(server.get()) && !ssl_ctx_has_only_psk_ciphers(ctx)))) {
       ssl_use_ciphers_of(ssl, server.get());
     }
     const char *sigalgs = (const char *)SSL_CTX_get_ex_data(server.get(), us_ctx_sigalgs_ex_idx);
@@ -3827,31 +3845,6 @@ static int us_ssl_ocsp_status_cb(SSL *ssl, void *arg) {
   return 1;
 }
 
-static unsigned ssl_take_psk(struct us_ssl_callbacks_t *callbacks, uint8_t *psk, unsigned max_psk_length) {
-  size_t length = callbacks->psk.size();
-  if (length <= max_psk_length) memcpy(psk, callbacks->psk.data(), length);
-  OPENSSL_cleanse(callbacks->psk.data(), length);
-  callbacks->psk.clear();
-  return length <= max_psk_length ? (unsigned)length : 0;
-}
-
-static unsigned us_ssl_psk_server_cb(SSL *ssl, const char *identity, uint8_t *psk, unsigned max_psk_length) {
-  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
-  ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_PSK, identity, strlen(identity), NULL, 0);
-  return ssl_take_psk(rare->callbacks.get(), psk, max_psk_length);
-}
-
-static unsigned us_ssl_psk_client_cb(SSL *ssl, const char *hint, char *identity, unsigned max_identity_length,
-                                     uint8_t *psk, unsigned max_psk_length) {
-  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
-  ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_PSK, hint, hint ? strlen(hint) : 0, NULL, 0);
-  unsigned length = ssl_take_psk(rare->callbacks.get(), psk, max_psk_length);
-  const std::string &answer = rare->callbacks->psk_identity;
-  if (answer.size() >= max_identity_length) return 0;
-  memcpy(identity, answer.c_str(), answer.size() + 1);
-  return length;
-}
-
 static int us_ssl_ticket_key_cb(SSL *ssl, uint8_t *name, uint8_t *iv, EVP_CIPHER_CTX *cipher, HMAC_CTX *hmac, int encrypts) {
   constexpr size_t part = 16;
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
@@ -3887,7 +3880,7 @@ void us_ssl_ctx_enable_ticket_key_callback(SSL_CTX *ctx) {
 }
 
 /* What it sets on the SSL_CTX is permanent and does nothing for an SSL that did not come here. */
-void us_ssl_enable_tls_callbacks(SSL *ssl, int sessions, int ocsp, int psk) {
+void us_ssl_enable_tls_callbacks(SSL *ssl, int sessions, int ocsp) {
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
   if (!rare->callbacks) rare->callbacks.reset(new us_ssl_callbacks_t());
   SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
@@ -3896,13 +3889,9 @@ void us_ssl_enable_tls_callbacks(SSL *ssl, int sessions, int ocsp, int psk) {
     rare->callbacks->wants_ocsp_request = ocsp != 0;
     if (sessions) SSL_CTX_sess_set_get_cb(ctx, us_ssl_get_session_cb);
     if (sessions || ocsp) SSL_CTX_set_select_certificate_cb(ctx, us_select_cert_cb);
-    if (psk) SSL_set_psk_server_callback(ssl, us_ssl_psk_server_cb);
-  } else {
-    if (ocsp) {
-      SSL_enable_ocsp_stapling(ssl);
-      SSL_CTX_set_tlsext_status_cb(ctx, us_ssl_ocsp_status_cb);
-    }
-    if (psk) SSL_set_psk_client_callback(ssl, us_ssl_psk_client_cb);
+  } else if (ocsp) {
+    SSL_enable_ocsp_stapling(ssl);
+    SSL_CTX_set_tlsext_status_cb(ctx, us_ssl_ocsp_status_cb);
   }
 }
 
@@ -3981,19 +3970,9 @@ int us_ssl_answer_tls_callback(SSL *ssl, int kind, const unsigned char *data, si
   case US_TLS_CALLBACK_OCSP_REQUEST:
     ok = SSL_set_ocsp_response(ssl, data, length);
     break;
-  case US_TLS_CALLBACK_PSK:
-    rare->callbacks->psk.assign((const char *)data, length);
-    break;
   case US_TLS_CALLBACK_TICKET_ENCRYPT:
   case US_TLS_CALLBACK_TICKET_DECRYPT:
     rare->callbacks->ticket_key.assign((const char *)data, length);
-    break;
-  case US_TLS_CALLBACK_PSK_IDENTITY:
-    if (SSL_is_server(ssl)) {
-      ok = SSL_use_psk_identity_hint(ssl, std::string((const char *)data, length).c_str());
-    } else {
-      rare->callbacks->psk_identity.assign((const char *)data, length);
-    }
     break;
   }
   ERR_clear_error();
@@ -4085,6 +4064,48 @@ void us_ssl_on_alpn_offer(SSL *ssl) {
   us_ssl_rare_ensure(ssl)->alpn_offer_wanted = 1;
   /* Permanent on a possibly shared SSL_CTX, like us_ssl_on_server_name. */
   SSL_CTX_set_select_certificate_cb(SSL_get_SSL_CTX(ssl), us_select_cert_cb);
+}
+
+static_assert(PSK_MAX_IDENTITY_LEN == 256 && PSK_MAX_PSK_LEN == 512, "Mismatching limits in src/js/internal/tls.ts");
+
+static unsigned int us_psk_ask(SSL *ssl, const char *peer_name, char *identity, unsigned int identity_size,
+                               uint8_t *psk, unsigned int psk_size) {
+  void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
+  us_internal_ssl_loop_state_save(ssl, saved_loop_state);
+  unsigned int length = us_dispatch_psk(ssl, peer_name, identity, identity_size, psk, psk_size);
+  us_internal_ssl_loop_state_restore(saved_loop_state);
+  return length;
+}
+
+static unsigned int us_psk_client_cb(SSL *ssl, const char *hint, char *identity, unsigned int identity_size,
+                                     uint8_t *psk, unsigned int psk_size) {
+  struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
+  if (!rare->psk) {
+    auto answer = std::make_unique<struct us_ssl_psk_t>();
+    answer->length = us_psk_ask(ssl, hint, answer->identity, sizeof(answer->identity), answer->key, sizeof(answer->key));
+    rare->psk = std::move(answer);
+  }
+  const struct us_ssl_psk_t *answer = rare->psk.get();
+  if (answer->length > psk_size || OPENSSL_strlcpy(identity, answer->identity, identity_size) >= identity_size) return 0;
+  memcpy(psk, answer->key, answer->length);
+  return answer->length;
+}
+
+static unsigned int us_psk_server_cb(SSL *ssl, const char *identity, uint8_t *psk, unsigned int psk_size) {
+  return us_psk_ask(ssl, identity, NULL, 0, psk, psk_size);
+}
+
+int us_ssl_on_psk(SSL *ssl, const char *identity_hint) {
+  if (!SSL_is_server(ssl)) {
+    SSL_set_psk_client_callback(ssl, us_psk_client_cb);
+    return 1;
+  }
+  if (!SSL_use_psk_identity_hint(ssl, identity_hint)) {
+    ERR_clear_error();
+    return 0;
+  }
+  SSL_set_psk_server_callback(ssl, us_psk_server_cb);
+  return 1;
 }
 
 /* https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_tls.cc#L1674-L1699. The SSL_CTX stays, and with it the

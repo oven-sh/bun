@@ -46,8 +46,8 @@ const enum Event {
 }
 
 const kMaxKeyingMaterialLength = 65536;
-const kMaxPSKIdentityLength = 128;
-const kMaxPSKLength = 256;
+const kMaxPSKIdentityLength = 256;
+const kMaxPSKLength = 512;
 const kSessionPrefix = BufferFrom("\0nodejs:dtls:session:1\0");
 const kServerOnlyOptions = ["pskIdentityHint", "requestCert", "sessionIdContext", "sni", "ticketKeys"];
 const kContextOptions = [

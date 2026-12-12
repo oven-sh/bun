@@ -433,23 +433,23 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
+/* Before the handshake starts: turns on the PSK suites of the cipher list, whose key us_dispatch_psk then supplies.
+ * A server sends `identity_hint` unless it is empty. Returns 0, with nothing turned on, if that is too long. */
+int us_ssl_on_psk(struct ssl_st *ssl, const char *identity_hint);
 /* Shared with src/js/internal/tls_callbacks.ts. */
 enum {
   US_TLS_CALLBACK_RESUME_SESSION = 0,
   US_TLS_CALLBACK_NEW_SESSION = 1,
   US_TLS_CALLBACK_OCSP_REQUEST = 2,
   US_TLS_CALLBACK_OCSP_RESPONSE = 3,
-  US_TLS_CALLBACK_PSK = 4,
-  /* Only an answer: a client's identity, or a server's identity hint. */
-  US_TLS_CALLBACK_PSK_IDENTITY = 5,
   /* The answer: the result in one byte, 16 bytes each of AES key, name and IV, and the HMAC key. */
-  US_TLS_CALLBACK_TICKET_ENCRYPT = 6,
-  US_TLS_CALLBACK_TICKET_DECRYPT = 7,
-  US_TLS_CALLBACK_PLAINTEXT_WRITABLE = 8,
+  US_TLS_CALLBACK_TICKET_ENCRYPT = 4,
+  US_TLS_CALLBACK_TICKET_DECRYPT = 5,
+  US_TLS_CALLBACK_PLAINTEXT_WRITABLE = 6,
 };
 /* Before the handshake starts. us_dispatch_tls_callback then asks, and us_ssl_answer_tls_callback takes the answers. */
 void us_ssl_enable_trace(struct ssl_st *ssl);
-void us_ssl_enable_tls_callbacks(struct ssl_st *ssl, int sessions, int ocsp, int psk);
+void us_ssl_enable_tls_callbacks(struct ssl_st *ssl, int sessions, int ocsp);
 int us_ssl_answer_tls_callback(struct ssl_st *ssl, int kind, const unsigned char *data, size_t length);
 /* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
 struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);

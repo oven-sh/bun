@@ -200,15 +200,12 @@ pub mod ssl {
         pub safe fn us_ssl_sni_refused(ssl: &SSL) -> c_int;
         /// Hands the ALPN protocols of this SSL's ClientHello to `us_dispatch_alpn_offer`.
         pub safe fn us_ssl_on_alpn_offer(ssl: &SSL);
+        /// Turns on the PSK suites, whose key `us_dispatch_psk` supplies. 0 if a server's hint is too long.
+        pub safe fn us_ssl_on_psk(ssl: &SSL, identity_hint: bun_core::CStrRef<'_>) -> c_int;
         /// Prints the records of this SSL to stderr.
         pub safe fn us_ssl_enable_trace(ssl: &SSL);
         /// Turns on `us_dispatch_tls_callback` for this SSL.
-        pub safe fn us_ssl_enable_tls_callbacks(
-            ssl: &SSL,
-            sessions: c_int,
-            ocsp: c_int,
-            psk: c_int,
-        );
+        pub safe fn us_ssl_enable_tls_callbacks(ssl: &SSL, sessions: c_int, ocsp: c_int);
         /// SAFETY: `data` is readable for `length` bytes.
         pub fn us_ssl_answer_tls_callback(
             ssl: &SSL,

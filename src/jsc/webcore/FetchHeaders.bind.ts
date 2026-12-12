@@ -163,7 +163,7 @@ export const HeadersIterator = b.class({
 export const previewHeaders = b.fn({
   args: { value: b.any },
   returns: b.any.returning(table.plainData.fresh.spec, "undefined"),
-  uses: { value: table.inspected },
+  uses: { value: [table.readsContents()] },
   ...heap,
 });
 

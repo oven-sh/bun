@@ -1,10 +1,9 @@
-// 'resumeSession', 'newSession', 'OCSPRequest', 'OCSPResponse' and `pskCallback`.
+// 'resumeSession', 'newSession', 'OCSPRequest' and 'OCSPResponse'.
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js
-const { isUtf8 } = require("node:buffer");
 const { isArrayBufferView } = require("node:util/types");
-const { validateBuffer, validateObject, validateString } = require("internal/validators");
+const { validateBuffer } = require("internal/validators");
 
-const enableTLSCallbacks = $bindgen("socket_body.bind.ts", "enableTLSCallbacks");
+const enable = $bindgen("socket_body.bind.ts", "enableTLSCallbacks");
 const enableTrace = $bindgen("socket_body.bind.ts", "enableTLSTrace");
 const answerTLSCallback = $bindgen("socket_body.bind.ts", "answerTLSCallback");
 
@@ -14,31 +13,12 @@ const enum Kind {
   NewSession,
   OCSPRequest,
   OCSPResponse,
-  Psk,
-  PskIdentity,
   TicketEncrypt,
   TicketDecrypt,
   PlaintextWritable,
 }
 
-// PSK_MAX_PSK_LEN and PSK_MAX_IDENTITY_LEN
-const maxPskLen = 256;
-const maxIdentityLen = 128;
-
-const kPskCallback = Symbol("pskcallback");
 const kNewSession = Symbol("newSession");
-
-function enable(socket, handle, sessions: boolean, ocsp: boolean, psk) {
-  enableTLSCallbacks(handle, sessions, ocsp, !!psk);
-  if (!psk) return;
-  socket[kPskCallback] = psk.pskCallback;
-  const hint = psk.pskIdentityHint;
-  if (hint && socket.isServer && !answerTLSCallback(handle, Kind.PskIdentity, Buffer.from(hint))) {
-    socket._hadError = true;
-    socket._closeAfterHandlingError = true;
-    socket.destroy($ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED("Failed to set PSK identity hint"));
-  }
-}
 
 // The callback that 'resumeSession' and 'OCSPRequest' listeners get.
 function answerOnce(socket, handle, kind: Kind) {
@@ -75,39 +55,6 @@ function requestOCSP(socket, handle, certificate, issuer) {
   handle.resumeSNI(undefined, false);
 }
 
-function validatePsk(psk) {
-  validateBuffer(psk, "psk");
-  if (psk.length > maxPskLen) throw $ERR_INVALID_ARG_VALUE("psk", psk, `Pre-shared key exceeds ${maxPskLen} bytes`);
-}
-
-function onPskServerCallback(socket, handle, identity) {
-  if (!isUtf8(identity)) return;
-  const ret = socket[kPskCallback](socket, identity.toString());
-  if (ret == null) return;
-  let psk = ret;
-  if (!isArrayBufferView(ret)) {
-    if (typeof ret !== "object")
-      throw $ERR_INVALID_ARG_TYPE("ret", ["Object", "Buffer", "TypedArray", "DataView"], ret);
-    psk = ret.psk;
-  }
-  validatePsk(psk);
-  answerTLSCallback(handle, Kind.Psk, psk);
-}
-
-function onPskClientCallback(socket, handle, hint) {
-  const ret = socket[kPskCallback](hint === undefined ? null : hint.toString());
-  if (ret == null) return;
-  validateObject(ret, "ret");
-  const { psk, identity } = ret;
-  validatePsk(psk);
-  validateString(identity, "identity");
-  if (Buffer.byteLength(identity) > maxIdentityLen) {
-    throw $ERR_INVALID_ARG_VALUE("identity", identity, `PSK identity exceeds ${maxIdentityLen} bytes`);
-  }
-  answerTLSCallback(handle, Kind.Psk, psk);
-  answerTLSCallback(handle, Kind.PskIdentity, Buffer.from(identity));
-}
-
 function isTicketPart(value) {
   return isArrayBufferView(value) && value.byteLength === 16;
 }
@@ -140,13 +87,6 @@ function dispatch(socket, handle, kind: Kind, a?: Uint8Array, b?: Uint8Array) {
       break;
     case Kind.OCSPResponse:
       socket.emit("OCSPResponse", a ?? null);
-      break;
-    case Kind.Psk:
-      try {
-        (socket.isServer ? onPskServerCallback : onPskClientCallback)(socket, handle, a);
-      } catch (err) {
-        socket.destroy(err);
-      }
       break;
     case Kind.TicketEncrypt:
     case Kind.TicketDecrypt:

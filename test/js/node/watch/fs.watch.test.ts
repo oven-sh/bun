@@ -18,9 +18,10 @@ import {
 import { mkfifo } from "mkfifo";
 import { EventEmitter, once } from "node:events";
 import fs, { FSWatcher } from "node:fs";
+import { Worker } from "node:worker_threads";
 import path from "path";
 
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 // Because macOS (and possibly other operating systems) can return a watcher
 // before it is actually watching, we need to repeat the operation to avoid
 // a race condition.
@@ -28,6 +29,7 @@ function repeat(fn: any) {
   const interval = setInterval(fn, 20);
   return interval;
 }
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 const encodingFileName = `新建文夹件.txt`;
 const testDir = tempDirWithFiles("watch", {
   "watch.txt": "hello",
@@ -371,6 +373,544 @@ describe("fs.watch", () => {
       fs.writeFileSync(filepath, "world");
     });
   }, 10000);
+
+  // Linux only. inotify queues a record for each call as it happens, and one thread handles the
+  // records of every watch in the order of the calls. FSEvents reports later and keeps no order
+  // between two watches, so these counts say nothing there.
+  describe.skipIf(!isLinux)("events for one file that follow each other closely", () => {
+    // A Worker with a watcher of its own counts the sentinels: once it has counted a sentinel,
+    // the watcher thread has handled every record written before it. Each sentinel is a new
+    // file, so its event never repeats an earlier one.
+    const touch = (file: string) => fs.closeSync(fs.openSync(file, "w"));
+    const orderFiles = {
+      "worker.js": `
+        const fs = require("node:fs");
+        const { parentPort, workerData } = require("node:worker_threads");
+        const seen = new Int32Array(workerData.seen);
+        fs.watch(workerData.dir, (_event, filename) => {
+          if (!filename.startsWith("sentinel-")) return;
+          Atomics.add(seen, 0, 1);
+          Atomics.notify(seen, 0);
+        });
+        parentPort.postMessage("watching");
+      `,
+    };
+
+    async function watchOrder(dir: string) {
+      const seen = new Int32Array(new SharedArrayBuffer(4));
+      const worker = new Worker(path.join(dir, "worker.js"), { workerData: { dir, seen: seen.buffer } });
+      let files = 0;
+      let awaited: string | undefined;
+      let onAwaited = () => {};
+      // `settle` runs inside listeners, where a throw reaches no test: `delivered` rejects instead.
+      const failed = Promise.withResolvers<never>();
+      failed.promise.catch(() => {});
+      const watcher = fs.watch(dir, (_event, filename) => {
+        if (filename === awaited) onAwaited();
+      });
+      await once(worker, "message");
+      return {
+        /** Blocks this thread until the watcher thread has handled every record written so far. */
+        settle() {
+          const before = Atomics.load(seen, 0);
+          touch(path.join(dir, `sentinel-${files++}`));
+          if (Atomics.wait(seen, 0, before, 30_000) === "timed-out") {
+            failed.reject(new Error("the worker did not get the event for the sentinel"));
+          }
+        },
+        /** Resolves once the listeners of this thread got every event for the records written so far. */
+        delivered() {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          awaited = `end-${files++}`;
+          onAwaited = resolve;
+          touch(path.join(dir, awaited));
+          return Promise.race([promise, failed.promise]);
+        },
+        async close() {
+          watcher.close();
+          await worker.terminate();
+        },
+      };
+    }
+
+    let orderDir: ReturnType<typeof tempDir> | undefined;
+    let order: Awaited<ReturnType<typeof watchOrder>>;
+    beforeAll(async () => {
+      orderDir = tempDir("fs-watch-order", orderFiles);
+      order = await watchOrder(String(orderDir));
+    });
+    afterAll(async () => {
+      await order?.close();
+      orderDir?.[Symbol.dispose]();
+    });
+
+    // Watches a directory with `files`, does `first`, and has the listener do `again` on its
+    // first event. Returns the events.
+    async function eventsWhenListenerDoesItAgain(
+      files: object,
+      first: (watched: string) => void,
+      again: (watched: string) => void,
+    ) {
+      using dir = tempDir("fs-watch-after-delivery", files);
+      const watched = String(dir);
+
+      const events: string[] = [];
+      const watcher = fs.watch(watched, (event, filename) => {
+        events.push(`${event} ${filename}`);
+        if (events.length === 1) {
+          again(watched);
+          // Still inside the first listener call of the batch: the watcher thread decides
+          // about the record for `again` while the listener has the event before it.
+          order.settle();
+        }
+      });
+      try {
+        first(watched);
+        // Once for `first`, once for what the listener did.
+        await order.delivered();
+        await order.delivered();
+      } finally {
+        watcher.close();
+      }
+      return events;
+    }
+
+    test("a write made after the listener got the previous event gets its own event", async () => {
+      const append = (watched: string) => fs.appendFileSync(path.join(watched, "t.jsonl"), "line\n");
+      expect(await eventsWhenListenerDoesItAgain({ "t.jsonl": "" }, append, append)).toEqual([
+        "change t.jsonl",
+        "change t.jsonl",
+      ]);
+    });
+
+    test("a directory made again after the listener got its removal gets its own event", async () => {
+      expect(
+        await eventsWhenListenerDoesItAgain(
+          { "d": {} },
+          watched => fs.rmdirSync(path.join(watched, "d")),
+          watched => fs.mkdirSync(path.join(watched, "d")),
+        ),
+      ).toEqual(["rename d", "rename d"]);
+    });
+
+    // Longer than the 1 ms a rule that goes by the clock waits for a repeat.
+    const pause = () => {
+      const start = performance.now();
+      while (performance.now() - start < 5) {}
+    };
+    type Row = {
+      files?: object;
+      target?: "file" | "recursive";
+      act: (p: (name: string) => string) => void;
+      events: string[];
+    };
+    // One block of synchronous calls each: the listener cannot run before the block ends.
+    // Node.js v26 reads inotify on the loop thread, so it gets what the kernel merged: identical
+    // records that follow each other. The rows with a Node.js count get fewer events here, because
+    // a repeat is the same path and the same 'change' or 'rename', not the same inotify record.
+    const rows: [string, Row][] = [
+      [
+        // Node.js: one 'change' too.
+        "append, pause, append",
+        {
+          act: p => {
+            fs.appendFileSync(p("t"), "a");
+            pause();
+            fs.appendFileSync(p("t"), "b");
+          },
+          events: ["change t"],
+        },
+      ],
+      ["writeFileSync", { act: p => fs.writeFileSync(p("t"), Buffer.alloc(1024, "x")), events: ["change t"] }],
+      [
+        "appends to two files in turn",
+        {
+          files: { "t": "", "u": "" },
+          act: p => {
+            fs.appendFileSync(p("t"), "a");
+            fs.appendFileSync(p("u"), "a");
+            fs.appendFileSync(p("t"), "b");
+          },
+          events: ["change t", "change u", "change t"],
+        },
+      ],
+      [
+        // Node.js: two 'change'. IN_ATTRIB and IN_MODIFY are different records for the kernel.
+        "chmod, pause, append",
+        {
+          act: p => {
+            fs.chmodSync(p("t"), 0o600);
+            pause();
+            fs.appendFileSync(p("t"), "a");
+          },
+          events: ["change t"],
+        },
+      ],
+      [
+        // Node.js: two 'rename', for IN_CREATE and IN_DELETE.
+        "create, pause, unlink",
+        {
+          act: p => {
+            touch(p("n"));
+            pause();
+            fs.unlinkSync(p("n"));
+          },
+          events: ["rename n"],
+        },
+      ],
+      [
+        // Node.js: 'rename' a, b, b, a.
+        "rename a to b, rename b to a",
+        {
+          files: { "a": "" },
+          act: p => {
+            fs.renameSync(p("a"), p("b"));
+            fs.renameSync(p("b"), p("a"));
+          },
+          events: ["rename a", "rename b", "rename a"],
+        },
+      ],
+      [
+        // Node.js: 'change' for the appends, 'change' for the link count, then the two 'rename'.
+        "a watched file: append, append, unlink",
+        {
+          target: "file",
+          act: p => {
+            fs.appendFileSync(p("t"), "a");
+            fs.appendFileSync(p("t"), "b");
+            fs.unlinkSync(p("t"));
+          },
+          events: ["change t", "rename t", "rename t"],
+        },
+      ],
+      [
+        "recursive: a new directory and a file in it",
+        {
+          target: "recursive",
+          act: p => {
+            fs.mkdirSync(p("sub"));
+            touch(p("sub/f"));
+          },
+          events: ["rename sub", "rename sub/f"],
+        },
+      ],
+      [
+        // The watch of the parent reports the subdirectory by name. Its own watch reports
+        // IN_DELETE_SELF or IN_MOVE_SELF too, which is not another event.
+        "recursive: rmdir of a subdirectory",
+        { files: { "sub": {} }, target: "recursive", act: p => fs.rmdirSync(p("sub")), events: ["rename sub"] },
+      ],
+      [
+        "recursive: a subdirectory with a file gets a new name",
+        {
+          files: { "sub": { "f": "" } },
+          target: "recursive",
+          act: p => fs.renameSync(p("sub"), p("sub2")),
+          events: ["rename sub", "rename sub2", "rename sub2/f"],
+        },
+      ],
+      [
+        "recursive: chmod of a subdirectory",
+        { files: { "sub": {} }, target: "recursive", act: p => fs.chmodSync(p("sub"), 0o700), events: ["change sub"] },
+      ],
+    ];
+
+    test.each(rows)("before the listener can run: %s", async (_name, row) => {
+      using dir = tempDir("fs-watch-before-delivery", row.files ?? { "t": "" });
+      const p = (name: string) => path.join(String(dir), name);
+
+      const events: string[] = [];
+      const watcher = fs.watch(
+        row.target === "file" ? p("t") : p(""),
+        { recursive: row.target === "recursive" },
+        (event, filename) => events.push(`${event} ${filename}`),
+      );
+      try {
+        row.act(p);
+        order.settle();
+        await order.delivered();
+      } finally {
+        watcher.close();
+      }
+
+      expect(events).toEqual(row.events);
+    });
+
+    test("an event folds a repeat until its own batch starts, not an earlier one", async () => {
+      using dir = tempDir("fs-watch-own-batch", { "a": "", "b": "" });
+      const p = (name: string) => path.join(String(dir), name);
+
+      const names: (string | null)[] = [];
+      const watcher = fs.watch(p(""), (_event, filename) => {
+        names.push(filename);
+        if (names.length === 1) {
+          // The batch with the event for "a" has started. The one with the event for "b" has
+          // not, so the listener call for "b" is still to come and covers this write.
+          fs.appendFileSync(p("b"), "x");
+          order.settle();
+        }
+      });
+      try {
+        // Two batches: the watcher thread posts the first before it sees the second write.
+        fs.appendFileSync(p("a"), "x");
+        order.settle();
+        fs.appendFileSync(p("b"), "x");
+        order.settle();
+        // Once for the two batches, once for what the listener wrote in the first of them.
+        await order.delivered();
+        await order.delivered();
+      } finally {
+        watcher.close();
+      }
+
+      expect(names).toEqual(["a", "b"]);
+    });
+  });
+
+  test.skipIf(!isLinux)(
+    "a recursive watch reports a removed subdirectory once when its inode outlives it",
+    async () => {
+      using dir = tempDir("fs-watch-pinned-subdirectory", { "sub": { "inner": { "f": "" } }, "sentinels": {} });
+      const p = (name: string) => path.join(String(dir), name);
+
+      const events: string[] = [];
+      let onSentinel = (_name: string) => {};
+      const watcher = fs.watch(p(""), { recursive: true }, (event, filename) => {
+        if (filename!.startsWith("sentinels")) onSentinel(path.basename(filename!));
+        else events.push(`${event} ${filename}`);
+      });
+      // One thread handles the records in the order of the calls, so the event for a new file
+      // comes after the events for every record written before it.
+      const delivered = async (name: string) => {
+        const seen = new Promise<void>(resolve => (onSentinel = got => got === name && resolve()));
+        fs.closeSync(fs.openSync(p(`sentinels/${name}`), "w"));
+        await seen;
+      };
+      try {
+        // While a descriptor is open the inode stays, and IN_DELETE_SELF waits for the close.
+        const pinned = ["sub", "sub/inner"].map(name =>
+          fs.openSync(p(name), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY),
+        );
+        fs.rmSync(p("sub"), { recursive: true });
+        await delivered("removed");
+        pinned.forEach(fd => fs.closeSync(fd));
+        await delivered("closed");
+      } finally {
+        watcher.close();
+      }
+
+      expect(events).toEqual(["rename sub/inner/f", "rename sub/inner", "rename sub"]);
+    },
+  );
+
+  // Only a user namespace of its own can lower the watch limit, and not every CI container allows one.
+  const canLimitInotifyWatches =
+    isLinux &&
+    !!Bun.which("unshare") &&
+    Bun.spawnSync({
+      cmd: ["unshare", "-Ur", "sh", "-c", "echo 2 > /proc/sys/user/max_inotify_watches"],
+      stderr: "ignore",
+    }).exitCode === 0;
+
+  test.skipIf(!canLimitInotifyWatches)(
+    "a recursive watch without the watch of the parent still reports a removed subdirectory",
+    async () => {
+      using dir = tempDir("fs-watch-partial-coverage", {
+        "a": { "b": {} },
+        "fixture.js": /* js */ `
+          const fs = require("node:fs");
+          // The limit is two watches: this one and the root. "a" gets none, and "a/b" has one already.
+          fs.watch("a/b", () => {});
+          const events = [];
+          const watcher = fs.watch(".", { recursive: true }, (event, filename) => {
+            events.push(event + " " + filename);
+            if (filename === "done") {
+              console.log(JSON.stringify(events));
+              process.exit(0);
+            }
+          });
+          watcher.on("error", error => events.push("error " + error.code));
+          fs.rmdirSync("a/b");
+          fs.writeFileSync("done", "");
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [
+          "unshare",
+          "-Ur",
+          "sh",
+          "-c",
+          'echo 2 > /proc/sys/user/max_inotify_watches && exec "$0" fixture.js',
+          bunExe(),
+        ],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(JSON.parse(stdout)).toEqual(["error ENOSPC", "rename a/b", "rename done"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // Each append follows the listener call for the previous one, so its event is not a repeat.
+  test.skipIf(isWindows).each(["directory", "file", "recursive"])(
+    "reports a write right after the event for the previous one (%s)",
+    async target => {
+      using dir = tempDir("fs-watch-write-after-event", { "sub": { "t": "" } });
+      const file = path.join(String(dir), "sub", "t");
+      const watched = { directory: path.dirname(file), file, recursive: String(dir) }[target]!;
+
+      let onEvent = () => {};
+      const nextEvent = () => new Promise<void>(resolve => (onEvent = resolve));
+      const watcher = fs.watch(watched, { recursive: target === "recursive" }, () => onEvent());
+      const watching = nextEvent();
+      const interval = repeat(() => fs.appendFileSync(file, "x"));
+      try {
+        await watching;
+        clearInterval(interval);
+
+        // FSEvents holds an event that follows another one for 50 ms, so fewer writes there.
+        for (let i = 0; i < (isLinux ? 50 : 5); i++) {
+          const event = nextEvent();
+          fs.appendFileSync(file, "x");
+          await event;
+        }
+      } finally {
+        clearInterval(interval);
+        watcher.close();
+      }
+    },
+  );
+
+  // An LD_PRELOAD shim steps CLOCK_REALTIME of the child only. The monotonic clock keeps its pace.
+  test.skipIf(!isLinux || !cc)("reports every write across steps of the wall clock", async () => {
+    using dir = tempDir("fs-watch-clock-step", {
+      "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <time.h>
+
+        static long long offset_ns;
+
+        void step_realtime_ms(int ms) {
+          __atomic_store_n(&offset_ns, ms * 1000000LL, __ATOMIC_SEQ_CST);
+        }
+
+        int clock_gettime(clockid_t id, struct timespec *ts) {
+          static int (*next)(clockid_t, struct timespec *);
+          if (!next) next = dlsym(RTLD_NEXT, "clock_gettime");
+          int rc = next(id, ts);
+          if (rc == 0 && id == CLOCK_REALTIME) {
+            long long ns = ts->tv_sec * 1000000000LL + ts->tv_nsec + __atomic_load_n(&offset_ns, __ATOMIC_SEQ_CST);
+            ts->tv_sec = ns / 1000000000LL;
+            ts->tv_nsec = ns % 1000000000LL;
+          }
+          return rc;
+        }
+      `,
+      "fixture.js": /* js */ `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const { dlopen } = require("bun:ffi");
+        const clock = dlopen(process.env.CLOCK_SHIM, { step_realtime_ms: { args: ["i32"], returns: "void" } }).symbols;
+
+        const wallStart = Date.now() - performance.now();
+        const stepped = () => Math.round((Date.now() - performance.now() - wallStart) / 1000) * 1000 + 0;
+
+        // One thread handles the records of every watch in the order of the calls, and posts the
+        // events of one read before it reads again. So every event for a record written before
+        // settled() has reached its listener once the second sentinel has reached this one.
+        let sentinels = 0;
+        let onSentinel = () => {};
+        fs.watch("sentinels", (_event, filename) => onSentinel(filename));
+        async function settled() {
+          for (let round = 0; round < 2; round++) {
+            const name = "sentinel-" + sentinels++;
+            const seen = new Promise(resolve => (onSentinel = filename => filename === name && resolve()));
+            fs.closeSync(fs.openSync(path.join("sentinels", name), "w"));
+            await seen;
+          }
+          // The loop over fs.promises.watch takes what its listener queued.
+          await new Promise(resolve => setImmediate(resolve));
+        }
+
+        async function run(target) {
+          const dir = target.replaceAll(" ", "-");
+          const file = path.join(dir, target === "recursive" ? "sub/t" : "t");
+          fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
+          fs.writeFileSync(file, "");
+
+          const events = [];
+          const listener = (event, filename) => events.push(event + " " + filename);
+          const abort = new AbortController();
+          if (target === "fs.promises.watch") {
+            (async () => {
+              try {
+                for await (const { eventType, filename } of fs.promises.watch(dir, { signal: abort.signal })) {
+                  listener(eventType, filename);
+                }
+              } catch {}
+            })();
+          } else {
+            const options = { recursive: target === "recursive", signal: abort.signal };
+            fs.watch(target === "file" ? file : dir, options, listener);
+            if (target === "two watchers") fs.watch(dir, options, listener);
+          }
+
+          const steps = [];
+          for (const offset of [0, -5000, 0, 5000, 0]) {
+            clock.step_realtime_ms(offset);
+            events.length = 0;
+            fs.appendFileSync(file, "x");
+            await settled();
+            steps.push({ stepped: stepped(), events: [...events] });
+          }
+          abort.abort();
+          return steps;
+        }
+
+        const result = {};
+        for (const target of ["directory", "file", "recursive", "two watchers", "fs.promises.watch"]) {
+          result[target] = await run(target);
+        }
+        console.log(JSON.stringify(result));
+        process.exit(0);
+      `,
+      "sentinels": {},
+    });
+    const shimPath = path.join(String(dir), "shim.so");
+    await using compile = Bun.spawn({
+      cmd: [cc!, "-shared", "-fPIC", "-o", shimPath, path.join(String(dir), "shim.c"), "-ldl"],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    expect(await compile.exited).toBe(0);
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.js"],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        CLOCK_SHIM: shimPath,
+        LD_PRELOAD: [shimPath, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
+      },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+
+    const steps = (...events: string[]) => [0, -5000, 0, 5000, 0].map(stepped => ({ stepped, events }));
+    expect(JSON.parse(stdout)).toEqual({
+      "directory": steps("change t"),
+      "file": steps("change t"),
+      "recursive": steps("change sub/t"),
+      "two watchers": steps("change t", "change t"),
+      "fs.promises.watch": steps("change t"),
+    });
+    expect(exitCode).toBe(0);
+  });
 
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {
     using dir = tempDir("watch-backslash", { "a\\b": "real", "a/b": "decoy" });
@@ -1740,6 +2280,104 @@ describe("fs.promises.watch", () => {
     expect(event.hasOwnProperty).toBeUndefined();
     expect(() => String(event)).toThrow(TypeError);
     expect(Object.keys(event!).sort()).toEqual(["eventType", "filename"]);
+  });
+
+  // The expected values are what Node.js v26.3.0 gives.
+  describe("maxQueue and overflow", () => {
+    test.each([
+      [{ maxQueue: "silly" }, "ERR_INVALID_ARG_TYPE"],
+      [{ maxQueue: 1.5 }, "ERR_OUT_OF_RANGE"],
+      [{ maxQueue: null }, "ERR_INVALID_ARG_TYPE"],
+      [{ overflow: null }, "ERR_INVALID_ARG_VALUE"],
+      [{ overflow: "barf" }, "ERR_INVALID_ARG_VALUE"],
+    ])("rejects %p", async (options, code) => {
+      using dir = tempDir("fs-promises-watch-options", {});
+      const iterate = async () => {
+        for await (const _ of fs.promises.watch(String(dir), options as any)) break;
+      };
+      await expect(iterate()).rejects.toMatchObject({ code });
+    });
+
+    // The `ignore` function sees every event, also one that the queue has no room for.
+    const untilSeen = `
+      let seen = 0;
+      const ignore = () => (seen++, false);
+      async function untilSeen(count) {
+        while (seen < count) await new Promise(resolve => setImmediate(resolve));
+      }
+    `;
+
+    test("overflow: 'error' rejects next() with ERR_FS_WATCH_QUEUE_OVERFLOW and ends the iterator", async () => {
+      using dir = tempDir("fs-promises-watch-overflow-error", {});
+      const p = (name: string) => path.join(String(dir), name);
+      let seen = 0;
+      const ignore = () => (seen++, false);
+      const iterator = fs.promises
+        .watch(p(""), { maxQueue: 16, overflow: "error", ignore } as any)
+        [Symbol.asyncIterator]();
+      let made = 0;
+      const interval = repeat(() => {
+        for (let i = 0; i < 8; i++) fs.mkdirSync(p(`d${made++}`));
+      });
+      try {
+        // Takes the first event. After it nothing reads: the queue has room for 16, and one more is too many.
+        expect((await iterator.next()).done).toBe(false);
+        while (seen < 1 + 16 + 1) await new Promise(resolve => setImmediate(resolve));
+        clearInterval(interval);
+
+        await expect(iterator.next()).rejects.toMatchObject({
+          name: "Error",
+          code: "ERR_FS_WATCH_QUEUE_OVERFLOW",
+          message: "fs.watch() queued more than 16 events",
+        });
+        expect(await iterator.next()).toEqual({ value: undefined, done: true });
+      } finally {
+        clearInterval(interval);
+        await iterator.return?.();
+      }
+    });
+
+    // Linux only: it needs exactly one event for each mkdir.
+    test.skipIf(!isLinux)("by default the queue keeps 2048 unread events and warns for each later one", async () => {
+      using dir = tempDir("fs-promises-watch-max-queue", {
+        "watched": {},
+        "fixture.mjs": /* js */ `
+          import { watch } from "node:fs/promises";
+          import { mkdirSync } from "node:fs";
+          ${untilSeen}
+          let warnings = 0;
+          process.on("warning", warning => warning.message === "fs.watch maxQueue exceeded" && warnings++);
+
+          const iterator = watch("watched", { ignore })[Symbol.asyncIterator]();
+          // The first next() takes d0. After it nothing reads: the queue keeps d1 to d2048.
+          const names = [];
+          const first = iterator.next().then(result => names.push(result.value.filename));
+          const made = 1 + 2048 + 50;
+          for (let i = 0; i < made; i++) mkdirSync("watched/d" + i);
+          await untilSeen(made);
+          await first;
+          for (let i = 0; i < 2048; i++) names.push((await iterator.next()).value.filename);
+
+          // The queue has room again.
+          mkdirSync("watched/last");
+          names.push((await iterator.next()).value.filename);
+          const inOrder = names.slice(0, 2049).every((name, i) => name === "d" + i);
+          console.log(JSON.stringify({ read: names.length, inOrder, last: names.at(-1), warnings }));
+          process.exit(0);
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "fixture.mjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain("fs.watch maxQueue exceeded");
+      expect(JSON.parse(stdout)).toEqual({ read: 2050, inOrder: true, last: "last", warnings: 50 });
+      expect(exitCode).toBe(0);
+    });
   });
 });
 

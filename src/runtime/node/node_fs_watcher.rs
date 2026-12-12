@@ -1,5 +1,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
+#[cfg(not(windows))]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use bun_core::BoundedArray;
 use bun_core::Output;
@@ -69,6 +71,12 @@ pub(crate) struct FSWatcher {
     ref_count: ThreadSafeRefCount<FSWatcher>,
     /// What the next task delivers. On POSIX, under the lock of `PathWatcherManager`.
     pending_events: JsCell<Events>,
+    /// Path events `PathWatcher::emit` forwarded to this watcher. Under the same lock as `pending_events`.
+    #[cfg(not(windows))]
+    forwarded: Cell<u64>,
+    /// The `forwarded` of the newest batch that started on the JS thread.
+    #[cfg(not(windows))]
+    started: AtomicU64,
 
     /// Armed until `detach()`: the watcher closes with the context that started it.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
@@ -103,6 +111,9 @@ impl FSWatcher {
 
 pub(crate) struct FSWatchTask {
     events: Events,
+    /// `FSWatcher::forwarded` when the batch was taken: it covers every path event in `events`.
+    #[cfg(not(windows))]
+    forwarded: u64,
     concurrent_task: ConcurrentTask,
     ctx: RefPtr<FSWatcher>,
 }
@@ -123,6 +134,9 @@ type Events = BoundedArray<Event, 8>;
 impl FSWatchTask {
     /// JS thread: deliver each batched event to the listener.
     pub(crate) fn run(&mut self) -> JsResult<()> {
+        // Before the first listener call: a later record must not fold into an event of this batch.
+        #[cfg(not(windows))]
+        self.ctx.started.fetch_max(self.forwarded, Ordering::SeqCst);
         for event in self.events.as_slice() {
             let emitted = match event {
                 Event::Rename(file_path) => self.ctx.emit::<{ EventType::Rename }>(file_path),
@@ -156,6 +170,22 @@ impl FSWatchTask {
 }
 
 impl FSWatcher {
+    /// Watcher thread: is the batch with the last forwarded path event still to start?
+    #[cfg(not(windows))]
+    pub(super) fn is_last_forwarded_unstarted(ctx: *mut c_void) -> bool {
+        let ctx = Some(ctx);
+        let this = Self::from_ctx(&ctx);
+        this.started.load(Ordering::SeqCst) < this.forwarded.get()
+    }
+
+    /// Watcher thread, after the append: a batch that `append_event` posts to make room excludes it.
+    #[cfg(not(windows))]
+    pub(super) fn did_forward(ctx: *mut c_void) {
+        let ctx = Some(ctx);
+        let this = Self::from_ctx(&ctx);
+        this.forwarded.set(this.forwarded.get() + 1);
+    }
+
     fn append_event(self: &RefPtr<Self>, event: Event) {
         if self.pending_events.get().len() == 8 {
             self.enqueue_events();
@@ -179,6 +209,8 @@ impl FSWatcher {
         };
         let batch = Box::new(FSWatchTask {
             events: self.pending_events.take(),
+            #[cfg(not(windows))]
+            forwarded: self.forwarded.get(),
             concurrent_task: ConcurrentTask::default(),
             ctx,
         });
@@ -737,6 +769,10 @@ impl FSWatcher {
             ctx: bun_ptr::BackRef::new(vm_ref),
             handle: vm_ref.handle(),
             pending_events: JsCell::new(Events::new()),
+            #[cfg(not(windows))]
+            forwarded: Cell::new(0),
+            #[cfg(not(windows))]
+            started: AtomicU64::new(0),
             mutex: Mutex::default(),
             signal: JsCell::new(args.signal),
             persistent: Cell::new(args.persistent),

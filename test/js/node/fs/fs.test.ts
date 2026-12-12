@@ -4634,18 +4634,23 @@ describe("rmdir", () => {
 
     expect(existsSync(path + "/file.txt")).toBe(true);
 
-    await expect((promises as any).rmdir(path, { recursive: true })).rejects.toMatchObject({
-      code: "ERR_INVALID_ARG_VALUE",
-    });
-    expect(existsSync(path + "/file.txt")).toBe(true);
-    rmSync(path, { recursive: true });
+    await (promises as any).rmdir(path, { recursive: true });
+    expect(existsSync(path + "/file.txt")).toBe(false);
   });
-  it.each(["a", "missing"])("throws for the recursive option before it calls back (%s)", name => {
-    using dir = tempDir("rmdir-recursive-cb", { "a/b/c.txt": "c" });
-    expect(() => (rmdir as any)(join(String(dir), name), { recursive: true }, expect.unreachable)).toThrow(
-      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
-    );
-    expect(existsSync(join(String(dir), "a/b/c.txt"))).toBe(true);
+  // Node 26 removed rmdir's `recursive` option (DEP0147). Bun keeps accepting
+  // it and removes the tree the way `rm` does, because packages still call it.
+  it("removes a non-empty tree with recursive: true", async () => {
+    using dir = tempDir("rmdir-recursive-cb", { "a/b/c.txt": "c", "a/d.txt": "d", "e": {} });
+    const { promise, resolve } = Promise.withResolvers<NodeJS.ErrnoException | null>();
+    (rmdir as any)(join(String(dir), "a"), { recursive: true }, resolve);
+    expect(await promise).toBeNull();
+    expect(readdirSync(String(dir))).toEqual(["e"]);
+  });
+  it("reports ENOENT for a missing path with recursive: true", async () => {
+    using dir = tempDir("rmdir-recursive-cb-missing", {});
+    const { promise, resolve } = Promise.withResolvers<NodeJS.ErrnoException | null>();
+    (rmdir as any)(join(String(dir), "missing"), { recursive: true }, resolve);
+    expect(await promise).toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -4668,14 +4673,14 @@ describe("rmdirSync", () => {
     rmdirSync(path);
     expect(existsSync(path)).toBe(false);
   });
-  it("rejects the recursive option", () => {
-    using dir = tempDir("rmdirsync-recursive", { "a/b/c.txt": "c" });
-    for (const recursive of [true, false]) {
-      expect(() => (rmdirSync as any)(join(String(dir), "a"), { recursive })).toThrow(
-        expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
-      );
-    }
-    expect(existsSync(join(String(dir), "a/b/c.txt"))).toBe(true);
+  it("removes a non-empty tree with recursive: true", () => {
+    using dir = tempDir("rmdirsync-recursive", { "a/b/c.txt": "c", "a/d.txt": "d", "e": {} });
+    const a = join(String(dir), "a");
+    expect(() => (rmdirSync as any)(a, { recursive: false })).toThrow(expect.objectContaining({ syscall: "rmdir" }));
+    expect(existsSync(join(a, "b/c.txt"))).toBe(true);
+    (rmdirSync as any)(a, { recursive: true, maxRetries: 1, retryDelay: 0 });
+    expect(readdirSync(String(dir))).toEqual(["e"]);
+    expect(() => (rmdirSync as any)(a, { recursive: true })).toThrow(expect.objectContaining({ code: "ENOENT" }));
   });
 });
 

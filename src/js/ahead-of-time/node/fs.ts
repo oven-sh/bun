@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 50115d2e5c8b30cf568d46cd72399e0723d81574a9f65627eafd94172c31c194.
+// Written against that file with the SHA-256 5a8793be545a4344723b9c075fc32c3d51b2a437e06f1502e77a3f3aa0dc3b94.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -231,10 +231,11 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       callback = options;
       options = undefined;
     }
-    if (options?.recursive !== undefined)
-      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
     callback = ensureCallback(callback);
-    fs.rmdirCb(callback, path, options);
+
+    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
+    if (options?.recursive) settleCallback(require("node:fs/promises").rm(path, options), callback);
+    else fs.rmdirCb(callback, path, options);
   },
   copyFile = function copyFile(src, dest, mode, callback?) {
     if ($isCallable(mode)) {
@@ -795,8 +796,8 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     return fs.rmSync(path, options);
   },
   rmdirSync = function rmdirSync(path, options?) {
-    if (options?.recursive !== undefined)
-      throw $ERR_INVALID_ARG_VALUE("options.recursive", options.recursive, "is no longer supported");
+    // Node 26 removed `recursive` (DEP0147), but packages still pass it. Keep it working through `rm`.
+    if (options?.recursive) return rmSync(path, options);
     return fs.rmdirSync(path, options);
   },
   writev = function writev<T extends ArrayBufferView>(

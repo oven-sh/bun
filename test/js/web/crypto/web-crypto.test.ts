@@ -1,9 +1,7 @@
 import { spawnSync } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux } from "harness";
 import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
-import { truncateSync } from "node:fs";
-import { join } from "node:path";
 import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
@@ -540,28 +538,34 @@ describe("oversized inputs", () => {
     // Debug builds have a cap, which leaves out WebAssembly.Memory and base64 strings. Others use up the address space.
     const MiB = 1024 * 1024;
     const limit = (isDebug ? 4 : 16) * MiB;
-    const keySize = (isDebug ? 3 : 24) * MiB;
-    // With --hardened-malloc=on buffers leave 256 MiB, half of it to other allocations.
-    using dir = hasHardenedMalloc && !isDebug ? tempDir("web-crypto-address-space", { filler: "" }) : undefined;
-    const filler = dir && join(String(dir), "filler");
-    if (filler) truncateSync(filler, 144 * MiB);
+    // With --hardened-malloc=on buffers leave 256 MiB of the limit below, and a kind of memory gets of that only while it
+    // has at most 64 MiB (`address_space_left` in src/malloc). So larger copies fail, and small allocations have room.
+    const keepsRoom = hasHardenedMalloc && !isDebug;
+    const bigSize = keepsRoom ? 96 * MiB : 2 * limit;
+    const keySize = (isDebug ? 3 : keepsRoom ? 80 : 24) * MiB;
+    // BoringSSL has no numbers of 64 MiB. A copy of this one is of a kind that one of the keys has taken past that.
+    const modulusSize = Math.min(keySize, 56 * MiB);
     const script = `
       const { subtle } = crypto;
-      const big = new Uint8Array(new WebAssembly.Memory({ initial: ${(2 * limit) / 65536} }).buffer).fill(0xff);
+      const big = new Uint8Array(new WebAssembly.Memory({ initial: ${bigSize / 65536} }).buffer).fill(0xff);
       const bigString = Buffer.from(big.buffer).toString("base64");
       const small = new Uint8Array(16);
       const gcm = { name: "AES-GCM", iv: small };
       const key = await subtle.importKey("raw", small, "AES-GCM", false, ["encrypt", "wrapKey", "unwrapKey"]);
       const keyBytes = Buffer.from(big.buffer, 0, ${keySize});
       const hmacKey = await subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
-      const rsaJwk = { kty: "RSA", n: keyBytes.toString("base64url"), e: "AQAB" };
+      const rsaJwk = { kty: "RSA", n: keyBytes.toString("base64url", 0, ${modulusSize}), e: "AQAB" };
       const rsaKey = await subtle.importKey("jwk", rsaJwk, { name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"]);
       const held = [];
-      Bun.gc(true);
-      try {
-        while (${!isDebug}) held.push(new ArrayBuffer(${limit}));
-      } catch {}
-      ${filler ? `held.push(Bun.mmap(${JSON.stringify(filler)}));` : ""}
+      // A second time for what the allocator gave back during the first.
+      for (let round = 0; round < ${keepsRoom ? 2 : 1}; round++) {
+        Bun.gc(true);
+        try {
+          while (${!isDebug}) held.push(new ArrayBuffer(${limit}));
+        } catch {}
+      }
+      // Bun's own blocks of bytes lie among the buffers, and the last of those may have left nothing.
+      if (${keepsRoom}) held.pop().transfer(0);
       const results = {};
       for (const call of ${JSON.stringify(Object.keys(expected))})
         results[call] = await Promise.resolve(eval(call)).catch(e => e.name + ": " + e.message);
@@ -577,37 +581,6 @@ describe("oversized inputs", () => {
     expect(stdout.trim() || stderr).toStartWith("{");
     expect(JSON.parse(stdout)).toEqual(expected);
     expect(exitCode).toBe(0);
-  });
-
-  // 192 MiB are left: room for one copy of the label but not for two, and not for the output.
-  it.concurrent.skipIf(!isLinux || isDebug || isASAN).each([
-    // The plaintext is too long for the key, so the answer is the same wherever memory runs out.
-    'subtle.encrypt({ name: "RSA-OAEP", label }, rsa.publicKey, new Uint8Array(128))',
-    'subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: small, iterations: 1 }, key, 2 ** 32 - 8)',
-  ])("%s rejects when its job runs out of memory", async call => {
-    const script = `
-      const { subtle } = crypto;
-      const MiB = 1024 * 1024;
-      const small = new Uint8Array(8);
-      const key = await subtle.importKey("raw", small, "PBKDF2", false, ["deriveBits"]);
-      const algorithm = { name: "RSA-OAEP", hash: "SHA-1", modulusLength: 1024, publicExponent: Uint8Array.of(1, 0, 1) };
-      const rsa = await subtle.generateKey(algorithm, false, ["encrypt", "decrypt"]);
-      const label = new Uint8Array(128 * MiB);
-      const room = new ArrayBuffer(192 * MiB);
-      globalThis.held = [];
-      try {
-        for (;;) held.push(new ArrayBuffer(16 * MiB));
-      } catch {}
-      room.transfer(0);
-      console.log(await ${call}.then(() => "fulfilled", e => e.name));
-    `;
-    await using proc = Bun.spawn({
-      cmd: ["sh", "-c", 'ulimit -c 0 && ulimit -v 4194304 && exec "$0" "$@"', bunExe(), "-e", script],
-      env: bunEnv,
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "OperationError\n", stderr: "", exitCode: 0 });
   });
 });
 

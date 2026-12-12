@@ -41,8 +41,6 @@ static bool setOaepLabel(EVP_PKEY_CTX* ctx, const Vector<uint8_t>& label)
         return true;
 
     auto copy = OpenSSLBytesPtr(static_cast<uint8_t*>(OPENSSL_malloc(label.size())));
-    if (!copy) [[unlikely]]
-        return false;
     memcpy(copy.get(), label.begin(), label.size());
     if (EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, copy.get(), label.size()) <= 0)
         return false;

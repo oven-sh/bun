@@ -1080,6 +1080,25 @@ describe("bundler", () => {
     assetNaming: "[name]",
     run: { stdout: "./CNAME ./tool" },
   });
+  itBundled("loader/ExtensionlessRequireOfText", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(require("pkg/LICENSE"), require("pkg/VERSION"), require("pkg/README"), require("pkg/sh"), require("pkg/cli"))
+        console.log(require("pkg/cjs").a, require("pkg/esm").a, require("pkg/redirect").a)
+      `,
+      "/node_modules/pkg/LICENSE": `All rights reserved`,
+      "/node_modules/pkg/VERSION": `1.0`,
+      "/node_modules/pkg/README": `module.exports = require("pkg")\nis how to use it`,
+      "/node_modules/pkg/sh": `#!/bin/sh\nexport A=1`,
+      "/node_modules/pkg/cli": `#!/usr/bin/env node\nrequire("missing")`,
+      "/node_modules/pkg/cjs": `exports.a = 1`,
+      "/node_modules/pkg/esm": `export const a = 2`,
+      "/node_modules/pkg/redirect": `module.exports = require("./cjs")`,
+    },
+    outdir: "/out",
+    assetNaming: "[name]",
+    run: { stdout: "./LICENSE ./VERSION ./README ./sh ./cli\n1 2 1" },
+  });
   itBundled("loader/ExtensionlessLoaderCSS", {
     files: {
       "/entry.css": `@import './what';`,

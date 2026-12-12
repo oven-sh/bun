@@ -50,7 +50,7 @@ pub(crate) fn resolve_import<'a>(
         record.loader = Some(Loader::Empty);
     }
 
-    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or an executable is an asset.
+    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
     if record.kind == ImportKind::Require
         && record.loader.is_none()
         && !result.flags.is_external()
@@ -58,7 +58,7 @@ pub(crate) fn resolve_import<'a>(
         && !strings::contains_char(path.name().filename, b'.')
         && path.loader(&transpiler.options.loaders).is_none()
         && path.is_node_module()
-        && !is_binary_file(path.text)
+        && is_javascript_module(path.text)
     {
         record.loader = Some(Loader::Js);
         // The "type" of its package is only for ".js" files.
@@ -66,6 +66,32 @@ pub(crate) fn resolve_import<'a>(
     }
 
     Ok(result)
+}
+
+/// Parsing is not enough: "1.0" and "example.com" are valid JavaScript.
+#[optimize(size)]
+fn is_javascript_module(path: &[u8]) -> bool {
+    if is_binary_file(path) {
+        return false;
+    }
+    let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path).unwrap_or_default();
+    let source = bun_ast::Source::init_path_string(path, &contents[..]);
+    let arena = bun_alloc::Arena::new();
+    let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+    let _scope = store.enter();
+    let (log, define) = (bun_ast::Log::init(), bun_js_parser::Define::default());
+    let mut options = bun_js_parser::ParserOptions::init(Default::default(), Loader::Js);
+    options.bundle = true;
+    options.features.no_macros = true;
+    let parser = bun_js_parser::Parser::init(options, &log, &source, &define, &arena);
+    let Ok(Ok(bun_js_parser::Result::Ast(ast))) = parser.map(|it| it.parse()) else {
+        return false;
+    };
+    !log.has_errors()
+        && (ast.uses_module_ref
+            || ast.uses_exports_ref
+            || ast.redirect_import_record_index.is_some()
+            || !ast.export_keyword.is_empty())
 }
 
 fn is_binary_file(path: &[u8]) -> bool {

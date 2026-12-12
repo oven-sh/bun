@@ -567,7 +567,7 @@ bun run ./script.sh
 
 ### `file`
 
-**File loader.** Default for all unrecognized file types. The exception is `require()` of a text file with no extension in `node_modules`, which loads it as JavaScript, like Node.js does.
+**File loader.** Default for all unrecognized file types. The exception is `require()` of a file with no extension in `node_modules` that is JavaScript and has exports, which loads it as code, like Node.js does.
 
 The file loader resolves the import as a path/URL to the imported file. It's commonly used for referencing media or font assets.
 

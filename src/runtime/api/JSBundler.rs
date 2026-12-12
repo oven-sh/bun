@@ -1153,6 +1153,10 @@ pub(crate) mod js_bundler {
                 this.output.allow_overwrite = allow_overwrite;
             }
 
+            if let Some(follow) = config.get_boolean_loose(global_this, "inputSourcemaps")? {
+                this.output.input_sourcemaps = follow;
+            }
+
             if let Some(line_limit) = config.get_optional_int::<u32>(global_this, "lineLimit")? {
                 this.output.line_limit = line_limit;
             }

@@ -424,7 +424,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// Not for a stylesheet, which can be printed without being live.
     fn expects_contents_from_map(&self, index: crate::IndexInt) -> bool {
-        self.options.full_source_maps
+        self.options.input_source_maps
             && self.parse_graph().css_asts[index as usize].is_none()
             && source_map_comment(self.parse_graph(), index).is_some()
     }
@@ -652,7 +652,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         self.tree_shaking_and_code_splitting()?;
-        if self.options.full_source_maps {
+        if self.options.input_source_maps {
             self.start_loading_input_source_maps();
         }
         self.warn_about_ignored_bare_imports(log);
@@ -1003,6 +1003,7 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) legal_comments: crate::options::LegalComments,
     /// See [`BundleOptions::full_source_maps`].
     pub(crate) full_source_maps: bool,
+    pub(crate) input_source_maps: bool,
     pub(crate) target: Target,
     pub(crate) compile_mode: CompileMode,
     pub(crate) metafile: bool,
@@ -1055,6 +1056,7 @@ impl<'l> LinkerOptions<'l> {
             source_maps: options.source_map,
             css_source_maps: options.source_map_that_fits_destination(),
             full_source_maps: options.full_source_maps(),
+            input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
             legal_comments: options.legal_comments(),
             line_limit: options.output.line_limit,
             abs_paths: options.output.abs_paths,

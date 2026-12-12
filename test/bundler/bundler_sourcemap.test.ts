@@ -284,7 +284,7 @@ describe.concurrent.each([[[]], [["--minify"]]])("CSS %j", flags => {
     expect(map.sourcesContent).toEqual([files["b.css"], files["a.css"]]);
     expect(await origins(...texts)).toEqual(expected);
 
-    await build(dir, "out/entry.css", "--sourcemap", "--outdir=again");
+    await build(dir, "out/entry.css", "--sourcemap", "--input-sourcemaps", "--outdir=again");
     expect(await (await load(dir, "again/entry.css")).origins(...texts)).toEqual(expected);
   });
 
@@ -320,7 +320,7 @@ test.concurrent.each([
   });
   const flags = ["--no-bundle", `--sourcemap=${kind}`, `--target=${target}`, "--banner=// banner"];
   await build(dir, "src/a.ts", "src/x/b.css", "--outdir=out", "--minify", ...flags);
-  await build(dir, "out/a.js", "out/x/b.css", "--outdir=again", ...flags);
+  await build(dir, "out/a.js", "out/x/b.css", "--input-sourcemaps", "--outdir=again", ...flags);
   for (const out of ["out", "again"]) {
     const [js, css] = [await load(dir, `${out}/a.js`), await load(dir, `${out}/x/b.css`)];
     expect(await js.origins(`"a"`, /\w\);/)).toEqual(["../src/a.ts:3:35", "../src/a.ts:3:40 value"]);
@@ -340,10 +340,20 @@ describe.concurrent("input source maps", () => {
       outdir: String(dir),
       naming: "out.js",
       sourcemap: "linked",
+      inputSourcemaps: true,
       ...options,
     });
     return { logs: logs.map(log => log.message), ...(await load(dir, "out.js")) };
   }
+
+  test("are not followed by default", async () => {
+    using dir = tempDir("sourcemap", { "lib.js": lib("m"), "m": json() });
+    expect((await bundle(dir, "lib.js", { inputSourcemaps: undefined })).map.sourcesContent).toEqual([lib("m")]);
+    for (const flags of [[], ["--no-bundle"]]) {
+      await build(dir, "lib.js", "--sourcemap", "--outdir=out", ...flags);
+      expect((await load(dir, "out/lib.js")).map.sourcesContent).toEqual([lib("m")]);
+    }
+  });
 
   test.each(["linked", "inline"])("a bundle of a minified bundle with a map that is %s", async kind => {
     using dir = tempDir("sourcemap", {
@@ -457,7 +467,7 @@ describe.concurrent("input source maps", () => {
     const { logs, map } = await bundle(dir, "lib.js");
     expect(logs).toEqual([`Ignoring the invalid source map of this file (${reason})`]);
     expect(map.sources).toEqual(["node_modules/pkg/index.js", "lib.js"]);
-    expect((await Bun.build({ entrypoints: [join(String(dir), "lib.js")] })).logs).toEqual([]);
+    expect((await Bun.build({ entrypoints: [join(String(dir), "lib.js")], inputSourcemaps: true })).logs).toEqual([]);
   });
 
   describe.each(["node_modules/@scope/pkg", "cache/@scope/pkg@1.0.0@@@1"])("a package in %s", pkg => {
@@ -537,7 +547,7 @@ describe.concurrent("input source maps", () => {
       "app/vendor/lib.js": lib("m"),
       "app/vendor/m": json({ sources: ["../a.ts", "../../secret.ts"], sourcesContent: undefined }),
     });
-    await build(join(String(dir), "app"), "vendor/lib.js", "--sourcemap", "--outdir=out");
+    await build(join(String(dir), "app"), "vendor/lib.js", "--sourcemap", "--input-sourcemaps", "--outdir=out");
     expect((await load(dir, "app/out/lib.js")).map.sourcesContent).toEqual(["from disk", null]);
   });
 
@@ -560,7 +570,13 @@ describe.concurrent("input source maps", () => {
       [`${folder}/lib.js`]: lib("m"),
       [`${folder}/m`]: json({ sources: [source], sourcesContent: undefined }),
     });
-    await build(join(String(dir), "app"), join("..", folder, "lib.js"), "--sourcemap", "--outdir=out");
+    await build(
+      join(String(dir), "app"),
+      join("..", folder, "lib.js"),
+      "--sourcemap",
+      "--input-sourcemaps",
+      "--outdir=out",
+    );
     expect((await load(dir, "app/out/lib.js")).map.sourcesContent).toEqual([contents]);
   });
 
@@ -571,7 +587,13 @@ describe.concurrent("input source maps", () => {
       "app/lib.js": lib("m"),
       "app/m": json({ sources: ["../other/a.ts"], sourcesContent: undefined }),
     });
-    await build(parse(String(dir)).root, join(String(dir), "app/lib.js"), "--sourcemap", `--outdir=${dir}/out`);
+    await build(
+      parse(String(dir)).root,
+      join(String(dir), "app/lib.js"),
+      "--sourcemap",
+      "--input-sourcemaps",
+      `--outdir=${dir}/out`,
+    );
     expect((await load(dir, "out/lib.js")).map.sourcesContent).toEqual([lib("m")]);
   });
 

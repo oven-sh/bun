@@ -7,6 +7,7 @@ pub struct OutputOptions {
     pub abs_paths: AbsPaths,
     /// 0 for no limit.
     pub line_limit: u32,
+    pub input_sourcemaps: bool,
     pub legal_comments: Option<LegalComments>,
 }
 

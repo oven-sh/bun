@@ -73,7 +73,8 @@ impl FileInfo {
                 false,
             ));
             info.quoted_contents = quoted.take_slice();
-            info.input_source_map = source_map_comment.and_then(|comment| {
+            let comment = source_map_comment.filter(|_| options.output.input_sourcemaps);
+            info.input_source_map = comment.and_then(|comment| {
                 crate::input_source_map::load(source, comment).unwrap_or_else(|reason| {
                     crate::input_source_map::warn_about_invalid_map(log, source, comment, reason);
                     None

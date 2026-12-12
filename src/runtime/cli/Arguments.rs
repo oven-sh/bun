@@ -803,6 +803,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--sourcemap <STR>?               Build with sourcemaps - 'linked', 'inline', 'external', or 'none'"
         ),
         parse_param!(
+            "--input-sourcemaps               Follow the sourcemaps of input files back to their original sources"
+        ),
+        parse_param!(
             "--tsconfig-raw <STR>             Use this JSON in place of every tsconfig.json"
         ),
         parse_param!(
@@ -2643,6 +2646,7 @@ fn parse_build_command_options(
         ctx.bundler_options.footer = footer.into();
     }
 
+    ctx.bundler_options.output.input_sourcemaps = args.flag(b"--input-sourcemaps");
     ctx.bundler_options.output.allow_overwrite = args.flag(b"--allow-overwrite");
 
     if let Some(value) = args.option(b"--legal-comments") {

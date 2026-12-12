@@ -4453,6 +4453,13 @@
           "multiple": false
         },
         {
+          "name": "input-sourcemaps",
+          "description": "Follow the sourcemaps of input files back to their original sources",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "banner",
           "description": "Add a banner to the bundled output such as \"use client\"; for a bundle being used with RSCs",
           "hasValue": true,

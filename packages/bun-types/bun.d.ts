@@ -3554,6 +3554,16 @@ declare module "bun" {
     sourcemap?: "none" | "linked" | "inline" | "external" | boolean;
 
     /**
+     * Follow the `sourceMappingURL` comment of each input file, so that the generated
+     * {@link sourcemap} points to the original source. Reading the maps makes the build slower.
+     *
+     * Equivalent to `--input-sourcemaps` in `bun build`.
+     *
+     * @default false
+     */
+    inputSourcemaps?: boolean;
+
+    /**
      * package.json `exports` conditions used when resolving imports
      *
      * Equivalent to `--conditions` in `bun build` or `bun run`.

@@ -104,7 +104,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         debug!("  DONE {} renamers", chunks.len());
     }
 
-    if c.options.full_source_maps {
+    if c.options.input_source_maps {
         c.finish_loading_input_source_maps(log);
     }
 
@@ -166,7 +166,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             debug!("  DONE {} compiling part ranges", total_count);
         }
 
-        if !c.source_maps.quoted_contents.is_empty() || c.options.full_source_maps {
+        if !c.source_maps.quoted_contents.is_empty() || c.options.input_source_maps {
             debug!(" START {} source maps (quoted contents)", chunks.len());
             let column = c.graph.files.items_quoted_source_contents_mut();
             c.source_maps.quoted_contents.finish(column);

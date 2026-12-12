@@ -878,6 +878,7 @@ const bundlerOptionNames = [
   "identifiers",
   "ignoreDCEAnnotations",
   "importSource",
+  "inputSourcemaps",
   "inspector",
   "jitPolicy",
   "json",

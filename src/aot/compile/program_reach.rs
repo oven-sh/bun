@@ -2557,6 +2557,7 @@ struct Walk<'a, 's> {
     names_looked_for: SharedSet<(FileId, Atom)>,
     names_read_from_objects: SharedSet<(FileId, Atom)>,
     names_asked_of_stars: SharedSet<(FileId, Atom)>,
+    may_evaluate_text: OnceLock<bool>,
     bound_variables: SharedSet<Sym>,
     reached_bindings: ShardedMap<Sym, bool>,
     keeps_every_module_object: AtomicBool,
@@ -2655,6 +2656,7 @@ impl<'a, 's> Walk<'a, 's> {
             names_looked_for: SharedSet::default(),
             names_read_from_objects: SharedSet::default(),
             names_asked_of_stars: SharedSet::default(),
+            may_evaluate_text: OnceLock::new(),
             bound_variables: SharedSet::default(),
             reached_bindings: ShardedMap::default(),
             keeps_every_module_object: AtomicBool::new(false),
@@ -2967,6 +2969,10 @@ impl<'a, 's> Walk<'a, 's> {
         }
     }
 
+    fn may_evaluate_text(&self) -> bool {
+        *(self.may_evaluate_text).get_or_init(|| may_evaluate_text(self.input.files))
+    }
+
     fn reach_where_the_program_starts(
         &self,
         found: &mut Found,
@@ -2994,7 +3000,7 @@ impl<'a, 's> Walk<'a, 's> {
                 reacher.reach_every_export(module);
             }
         }
-        let is_read_by_evaluated_text = may_evaluate_text(input.files);
+        let is_read_by_evaluated_text = self.may_evaluate_text();
         if is_read_by_evaluated_text || input.graph.runs_code_out_of_sight() {
             reacher.hand_on_data_objects();
         }
@@ -3053,7 +3059,7 @@ impl<'a, 's> Walk<'a, 's> {
         let input = self.input;
         let mut reacher = Reacher { walk: self, found };
         let hands_on_module_objects =
-            !input.files_started_by_runner.is_empty() || may_evaluate_text(input.files);
+            !input.files_started_by_runner.is_empty() || self.may_evaluate_text();
         for &file in seeded_last {
             reacher.reach_every_export(ModuleRef::File(file));
             if hands_on_module_objects {

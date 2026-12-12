@@ -111,9 +111,9 @@ pub struct Debugger {
     // `'static` is genuine: set from `cli::cli_dupe` (process-lifetime CLI
     // arena) — see jsc_hooks.rs. Never freed.
     pub path_or_port: Option<&'static [u8]>,
-    // `'static` is genuine: borrowed from process-lifetime env-var storage;
-    // default `""`.
-    pub from_environment_variable: &'static [u8],
+    // `'static` is genuine: borrowed from process-lifetime env-var storage.
+    // `BUN_INSPECT` without its suffix, or `BUN_INSPECT_CONNECT_TO`. `Some(b"")` is the default address.
+    pub from_environment_variable: Option<&'static [u8]>,
     pub script_execution_context_id: Cell<u32>,
     pub next_debugger_id: Cell<u64>,
     pub poll_ref: KeepAlive,
@@ -134,7 +134,7 @@ impl Default for Debugger {
     fn default() -> Self {
         Self {
             path_or_port: None,
-            from_environment_variable: b"",
+            from_environment_variable: None,
             script_execution_context_id: Cell::new(0),
             next_debugger_id: Cell::new(1),
             poll_ref: KeepAlive::default(),
@@ -162,6 +162,7 @@ unsafe extern "C" {
         ctx_id: u32,
         url: &BunString,
         from_env: c_int,
+        from_env_waits: bool,
         is_connect: bool,
         is_node_inspector: bool,
     );
@@ -177,7 +178,8 @@ struct DebuggerThreadInit {
     ctx_id: u32,
     is_connect: bool,
     is_node_inspector: bool,
-    from_env: &'static [u8],
+    from_env: Option<&'static [u8]>,
+    from_env_waits: bool,
     path_or_port: Option<&'static [u8]>,
 }
 
@@ -332,6 +334,9 @@ impl Debugger {
                 is_connect: dbg.mode == Mode::Connect,
                 is_node_inspector: dbg.protocol == Protocol::NodeInspector,
                 from_env: dbg.from_environment_variable,
+                // With no flag there is no second address: only a client of this one ends the wait.
+                from_env_waits: dbg.path_or_port.is_none()
+                    && dbg.wait_for_connection.get() != Wait::Off,
                 path_or_port: dbg.path_or_port,
             };
             // Rust's `std::thread` default stack (2 MiB) is too small to run
@@ -406,19 +411,28 @@ impl Debugger {
             is_connect,
             is_node_inspector,
             from_env,
+            from_env_waits,
             path_or_port,
         } = init;
 
-        if !from_env.is_empty() {
+        if let Some(from_env) = from_env {
             let url = StringView::borrow_utf8(from_env);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, is_connect, false);
+            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, from_env_waits, is_connect, false);
         }
 
         if let Some(path_or_port) = path_or_port {
             let url = StringView::borrow_utf8(path_or_port);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 0, is_connect, is_node_inspector);
+            Bun__startJSDebuggerThread(
+                global,
+                ctx_id,
+                &url,
+                0,
+                false,
+                is_connect,
+                is_node_inspector,
+            );
         }
 
         let _ = this.global().handle_rejected_promises();

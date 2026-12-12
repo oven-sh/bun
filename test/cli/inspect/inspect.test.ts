@@ -1,7 +1,7 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isPosix, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
@@ -24,6 +24,18 @@ await probe.stop();
  */
 const randomSocketPathFn = (tempdir: string) => (): string =>
   join(tempdir, Math.random().toString(36).substring(2, 15) + ".sock");
+
+const saysIfAClientAttached = `console.log(globalThis.attached ? "ran after a client attached" : "ran with no client")`;
+
+async function firstLine(stream: ReadableStream<Uint8Array>) {
+  let text = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of stream) {
+    text += decoder.decode(chunk);
+    if (text.includes("\n")) break;
+  }
+  return text;
+}
 
 describe("websocket", () => {
   const tests = [
@@ -310,6 +322,252 @@ describe("websocket", () => {
   });
 });
 
+// `?wait=1` and `?break=1` at the end of BUN_INSPECT say when the program starts. They are not part of the address.
+describe("BUN_INSPECT that ends in ?wait=1 or ?break=1", () => {
+  const ranAfterAttach = { stdout: "ran after a client attached\n", exitCode: 0 };
+  const bunWithScript = () => [bunExe(), "-e", saysIfAClientAttached];
+
+  /** The child is back when its inspector listens, or when it ended with none. */
+  async function spawnWaiting(inspect: (port: number) => string, cmd: (port: number) => string[] = bunWithScript) {
+    const { promise: isListening, resolve } = Promise.withResolvers<void>();
+    using notified = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: () => resolve(), data() {} } });
+    const port = await reservedPort();
+    const child = spawn({
+      cmd: cmd(port),
+      env: { ...bunEnv, BUN_INSPECT: inspect(port), BUN_INSPECT_NOTIFY: `tcp://127.0.0.1:${notified.port}` },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await Promise.race([isListening, child.exited]);
+    return { child, port };
+  }
+  type Child = Awaited<ReturnType<typeof spawnWaiting>>["child"];
+
+  /** Attaches at `url`, lets the program start, and resumes it if it pauses. */
+  async function attachAndRun(child: Child, url: string) {
+    const client = new WebSocket(url);
+    let id = 0;
+    const send = (method: string, params: object = {}) => client.send(JSON.stringify({ id: ++id, method, params }));
+    let paused = false;
+    let hasRun = false;
+    // Without a client the program waits forever, so each way to have none ends the wait for its output.
+    const { promise: failed, reject } = Promise.withResolvers<never>();
+    client.addEventListener("error", ({ message }) => reject(new Error(`no client at ${url}: ${message}`)));
+    client.addEventListener("close", () => hasRun || reject(new Error("the inspector closed the socket too early")));
+    child.exited.then(exitCode => hasRun || reject(new Error(`the program ended too early, with ${exitCode}`)));
+    client.addEventListener("open", () => {
+      send("Inspector.enable");
+      send("Runtime.enable");
+      send("Debugger.enable");
+      send("Debugger.setBreakpointsActive", { active: true });
+      send("Debugger.setPauseOnDebuggerStatements", { enabled: true });
+      send("Runtime.evaluate", { expression: "globalThis.attached = true" });
+      send("Inspector.initialized");
+    });
+    client.addEventListener("message", ({ data }) => {
+      if (JSON.parse(data.toString()).method !== "Debugger.paused") return;
+      paused = true;
+      send("Debugger.resume");
+    });
+
+    const stdout = await Promise.race([firstLine(child.stdout), failed]);
+    hasRun = true;
+    // The program does not end while a client is connected.
+    client.close();
+    return { paused, stdout, exitCode: await child.exited };
+  }
+
+  /** Attaches at the first URL that Bun prints. `urls` is how many it printed in all. */
+  async function attachAtPrintedUrl(inspect: (port: number) => string, cmd?: (port: number) => string[]) {
+    const { child, port } = await spawnWaiting(inspect, cmd);
+    await using _ = child;
+    let stderr = "";
+    const { promise: firstUrl, resolve } = Promise.withResolvers<string | undefined>();
+    const isRead = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of child.stderr) {
+        stderr = stripAnsi(stderr + decoder.decode(chunk, { stream: true }));
+        const url = stderr.match(/ws:\/\/\S+(?=\s)/)?.[0];
+        if (url) resolve(url);
+      }
+      resolve(undefined);
+    })();
+    const printed = await firstUrl;
+    if (!printed) throw new Error(`Bun printed no URL, but ${JSON.stringify(stderr)}`);
+    const ran = await attachAndRun(child, printed);
+    await isRead;
+    const { hostname, port: printedPort, pathname } = new URL(printed);
+    const urls = stderr.match(/ws:\/\/\S+/g)?.length;
+    return { hostname, port: printedPort, pathname, urls, reserved: String(port), ...ran };
+  }
+
+  test.each(["wait", "break"])(
+    "127.0.0.1:<port>?%s=1: Bun prints the URL that it made, and a client attaches there",
+    async suffix => {
+      const { reserved, ...ran } = await attachAtPrintedUrl(port => `127.0.0.1:${port}?${suffix}=1`);
+      expect(ran).toEqual({
+        hostname: "127.0.0.1",
+        port: reserved,
+        pathname: anyPathname,
+        urls: 1,
+        paused: suffix === "break",
+        ...ranAfterAttach,
+      });
+    },
+  );
+
+  // Nobody else knows a port that the system gave, with or without a typed path.
+  test.each([
+    ["127.0.0.1:0", "wait", "127.0.0.1", anyPathname],
+    ["[::1]:0", "wait", "[::1]", anyPathname],
+    ["0", "wait", "localhost", anyPathname],
+    ["127.0.0.1:0/own", "wait", "127.0.0.1", "/own"],
+    ["ws://127.0.0.1:0/own", "break", "127.0.0.1", "/own"],
+    ["ws://127.0.0.1:0", "wait", "127.0.0.1", "/"],
+  ])("%s?%s=1: Bun prints the URL with the port that the system gave", async (address, suffix, hostname, pathname) => {
+    const { reserved: _, ...ran } = await attachAtPrintedUrl(() => `${address}?${suffix}=1`);
+    expect(ran).toEqual({
+      hostname,
+      port: anyPort,
+      pathname,
+      urls: 1,
+      paused: suffix === "break",
+      ...ranAfterAttach,
+    });
+  });
+
+  test.each(["wait", "break"])(
+    "?%s=1 alone: Bun prints the URL at the default address, and a client attaches there",
+    async suffix => {
+      const { reserved: _, ...ran } = await attachAtPrintedUrl(() => `?${suffix}=1`);
+      expect(ran).toEqual({
+        hostname: "localhost",
+        port: "6499",
+        pathname: anyPathname,
+        urls: 1,
+        paused: suffix === "break",
+        ...ranAfterAttach,
+      });
+    },
+  );
+
+  // Whoever typed the path and the port has the URL. The `ws://` rows are the values that editors set.
+  test.each([
+    ["", "/own", "wait"],
+    ["", "/own", "break"],
+    ["ws://", "/own", "wait"],
+    ["ws://", "/own", "break"],
+    ["ws://", "", "wait"],
+    ["ws://", "", "break"],
+  ])(
+    "%s127.0.0.1:<port>%s?%s=1: a client attaches at the typed address, and Bun prints nothing",
+    async (scheme, path, suffix) => {
+      const { child, port } = await spawnWaiting(port => `${scheme}127.0.0.1:${port}${path}?${suffix}=1`);
+      await using _ = child;
+      const ran = await attachAndRun(child, `ws://127.0.0.1:${port}${path || "/"}`);
+      expect({ ...ran, stderr: await child.stderr.text() }).toEqual({
+        paused: suffix === "break",
+        ...ranAfterAttach,
+        stderr: "",
+      });
+    },
+  );
+
+  // With no suffix nothing waits for a client, and the value can be in the environment of every process.
+  test("127.0.0.1:<port> with no suffix: Bun prints nothing", async () => {
+    const { child, port } = await spawnWaiting(
+      port => `127.0.0.1:${port}`,
+      () => [bunExe(), "-e", "setInterval(() => {}, 1 << 30)"],
+    );
+    await using _ = child;
+    // The inspector answers, so it is past the place where it prints.
+    const { ok: listens } = await fetch(`http://127.0.0.1:${port}/json/version`);
+    child.kill();
+    expect({ listens, stderr: await child.stderr.text() }).toEqual({ listens: true, stderr: "" });
+  });
+
+  // A `tcp://` value is a frontend to dial. Nothing listens, so there is nothing to print.
+  test("tcp://127.0.0.1:<port>?wait=1: Bun dials the port, and prints nothing", async () => {
+    const { promise: dialed, resolve } = Promise.withResolvers<void>();
+    using frontend = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: () => resolve(), data() {} } });
+    const { child } = await spawnWaiting(() => `tcp://127.0.0.1:${frontend.port}?wait=1`);
+    await using _ = child;
+    const dials = await Promise.race([dialed.then(() => true), child.exited.then(() => false)]);
+    child.kill();
+    expect({ dials, stderr: await child.stderr.text() }).toEqual({ dials: true, stderr: "" });
+  });
+
+  // A flag opens a second endpoint and prints its URL. A client there starts the program, so Bun prints no other URL.
+  test.each([
+    ["--inspect", "127.0.0.1:0?wait=1"],
+    ["--inspect-wait", "127.0.0.1:0?wait=1"],
+    ["--inspect-brk", "127.0.0.1:0?wait=1"],
+    ["--inspect-wait", "127.0.0.1:0"],
+    ["--inspect-brk", "127.0.0.1:0"],
+  ])("%s beside BUN_INSPECT=%s: Bun prints only the URL of the flag", async (flag, inspect) => {
+    const { reserved, ...ran } = await attachAtPrintedUrl(
+      () => inspect,
+      port => [bunExe(), `${flag}=127.0.0.1:${port}/flag`, "-e", saysIfAClientAttached],
+    );
+    expect(ran).toEqual({
+      hostname: "127.0.0.1",
+      port: reserved,
+      pathname: "/flag",
+      urls: 1,
+      paused: flag === "--inspect-brk",
+      ...ranAfterAttach,
+    });
+  });
+
+  // https://github.com/oven-sh/bun/issues/20253
+  describe("in a compiled executable", () => {
+    let dir: ReturnType<typeof tempDir> | undefined;
+    let exe = "";
+    beforeAll(
+      async () => {
+        dir = tempDir("inspect-compiled", { "app.js": saysIfAClientAttached });
+        exe = join(String(dir), isWindows ? "app.exe" : "app");
+        await using build = spawn({
+          cmd: [bunExe(), "build", "--compile", join(String(dir), "app.js"), "--outfile", exe],
+          env: bunEnv,
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([build.stderr.text(), build.exited]);
+        expect({ stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      },
+      isASAN ? 180_000 : 60_000,
+    );
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    // Bun adds the pause of `?break=1` when it transpiles the entry point. It does not transpile an executable.
+    test.each(["wait", "break"])("127.0.0.1:<port>/own?%s=1: a client attaches at /own", async suffix => {
+      const { child, port } = await spawnWaiting(
+        port => `127.0.0.1:${port}/own?${suffix}=1`,
+        () => [exe],
+      );
+      await using _ = child;
+      const { stdout, exitCode } = await attachAndRun(child, `ws://127.0.0.1:${port}/own`);
+      expect({ stdout, exitCode, stderr: await child.stderr.text() }).toEqual({ ...ranAfterAttach, stderr: "" });
+    });
+
+    test("127.0.0.1:<port>?wait=1: Bun prints the URL that it made, and a client attaches there", async () => {
+      const { reserved, ...ran } = await attachAtPrintedUrl(
+        port => `127.0.0.1:${port}?wait=1`,
+        () => [exe],
+      );
+      expect(ran).toEqual({
+        hostname: "127.0.0.1",
+        port: reserved,
+        pathname: anyPathname,
+        urls: 1,
+        paused: false,
+        ...ranAfterAttach,
+      });
+    });
+  });
+});
+
 describe("http metadata endpoint", () => {
   let metadataInspectee: Subprocess | undefined;
 
@@ -463,6 +721,55 @@ describe("unix domain socket without websocket", () => {
     test("BUN_INSPECT='unix:' bun --inspect", async () => {
       const path = randomSocketPath();
       await runTest(path, [], { ...bunEnv, BUN_INSPECT: "unix:" + path });
+    });
+
+    // `?wait=1` says when the program starts. It is not part of the name of the socket.
+    test.each(["unix:", "unix://"])("BUN_INSPECT='%s<path>?wait=1' connects to <path>", async prefix => {
+      const path = randomSocketPath();
+      const { promise: dialed, resolve } = Promise.withResolvers<string>();
+      const listen = (unix: string) => Bun.listen({ unix, socket: { open: () => resolve(unix), data() {} } });
+      using _typed = listen(path);
+      using _withSuffix = listen(path + "?wait=1");
+      await using inspectee = spawn({
+        cmd: [bunExe(), join(import.meta.dir, "inspectee.js")],
+        env: { ...bunEnv, BUN_INSPECT: `${prefix}${path}?wait=1` },
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+      expect(await Promise.race([dialed, inspectee.exited])).toBe(path);
+    });
+
+    // The frontend has the other end of the socket that the inspectee has as descriptor 3.
+    test.each(["fd:", "fd://"])("BUN_INSPECT='%s3?wait=1' takes descriptor 3", async prefix => {
+      await using inspectee = spawn({
+        cmd: [bunExe(), "-e", saysIfAClientAttached],
+        env: { ...bunEnv, BUN_INSPECT: `${prefix}3?wait=1` },
+        stdio: ["ignore", "pipe", "inherit", "pipe"],
+      });
+      const { promise: failed, reject } = Promise.withResolvers<never>();
+      let hasRun = false;
+      const framer = new SocketFramer(() => {});
+      const frontend = await Bun.connect({
+        fd: inspectee.stdio[3] as number,
+        socket: {
+          open(socket) {
+            const params = { expression: "globalThis.attached = true" };
+            framer.send(socket, JSON.stringify({ id: 1, method: "Runtime.evaluate", params }));
+            framer.send(socket, JSON.stringify({ id: 2, method: "Inspector.initialized", params: {} }));
+          },
+          data() {},
+          error: (_socket, error) => reject(error),
+          close: () => hasRun || reject(new Error("descriptor 3 closed before the program ran")),
+        },
+      });
+      const stdout = await Promise.race([firstLine(inspectee.stdout), failed]);
+      hasRun = true;
+      // The program does not end while a frontend is connected.
+      frontend.end();
+      expect({ stdout, exitCode: await inspectee.exited }).toEqual({
+        stdout: "ran after a client attached\n",
+        exitCode: 0,
+      });
     });
 
     // The client reads nothing until the script has logged all messages, so the

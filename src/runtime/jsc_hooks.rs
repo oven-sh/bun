@@ -362,11 +362,15 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         return;
     }
 
-    let unix: &'static [u8] = env_var::BUN_INSPECT.get().unwrap_or(b"");
+    let unix: Option<&'static [u8]> = env_var::BUN_INSPECT.get_not_empty();
     let connect_to: &'static [u8] = env_var::BUN_INSPECT_CONNECT_TO.get().unwrap_or(b"");
 
-    let set_breakpoint_on_first_line = !unix.is_empty() && unix.ends_with(b"?break=1");
-    let wait_for_debugger = !unix.is_empty() && unix.ends_with(b"?wait=1");
+    // Nothing else knows the suffix: what reads the address gets the text before it.
+    let without_break = unix.and_then(|value| value.strip_suffix(b"?break=1"));
+    let without_wait = unix.and_then(|value| value.strip_suffix(b"?wait=1"));
+    let set_breakpoint_on_first_line = without_break.is_some();
+    let wait_for_debugger = without_wait.is_some();
+    let unix = without_break.or(without_wait).or(unix);
 
     let wait_for_connection = if set_breakpoint_on_first_line || wait_for_debugger {
         Wait::Forever
@@ -376,7 +380,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
 
     let debugger = match cli_flag {
         CliDebugger::Unspecified => {
-            if !unix.is_empty() {
+            if unix.is_some() {
                 Some(Debugger {
                     path_or_port: None,
                     from_environment_variable: unix,
@@ -387,7 +391,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
             } else if !connect_to.is_empty() {
                 Some(Debugger {
                     path_or_port: None,
-                    from_environment_variable: connect_to,
+                    from_environment_variable: Some(connect_to),
                     wait_for_connection: Cell::new(Wait::Off),
                     set_breakpoint_on_first_line: false,
                     mode: Mode::Connect,

@@ -1545,6 +1545,10 @@ pub(crate) fn package_json_entry<'a>(
     }
 }
 
+fn property_key(property: &bun_ast::G::Property) -> Option<&[u8]> {
+    property.key.as_ref().and_then(Expr::as_utf8_string_literal)
+}
+
 /// When an object has several properties with the same key, `JSON.parse` keeps the last one. This
 /// removes the earlier ones in place, so that all readers of the package.json agree.
 pub(crate) fn drop_shadowed_properties(json: Expr) {
@@ -1555,8 +1559,8 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
     // Built from the last property to the first, so that `pop` returns the flags in property order.
     let mut is_last: Vec<bool> = (object.properties.slice().iter().rev())
         .map(|property| {
-            let key = property.key.as_ref().and_then(Expr::as_utf8_string_literal);
-            key.is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
+            property_key(property)
+                .is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
         })
         .collect();
     object.properties.retain(|_| is_last.pop().unwrap_or(true));
@@ -1586,6 +1590,72 @@ fn apply_publish_config(
     }
     if is_private_package(package_json) {
         return Err(PackError::PrivatePackage);
+    }
+    Ok(())
+}
+
+/// The fields of `publishConfig` that replace the package's own in the packed package.json, as in
+/// pnpm. Not `name`: the tarball's filename and the registry path come from the package's name.
+const HOISTED_PUBLISH_CONFIG_FIELDS: &[&[u8]] = &[
+    b"bin",
+    b"browser",
+    b"cpu",
+    b"engines",
+    b"es2015",
+    b"esnext",
+    b"exports",
+    b"imports",
+    b"libc",
+    b"main",
+    b"module",
+    b"os",
+    b"type",
+    b"types",
+    b"typesVersions",
+    b"typings",
+    b"umd:main",
+    b"unpkg",
+];
+
+/// Moves the fields of `publishConfig` in `HOISTED_PUBLISH_CONFIG_FIELDS` to the top level of `json`, a
+/// copy of the package.json being packed, and removes `publishConfig` if that empties it.
+fn hoist_publish_config_fields(json: Expr) -> Result<(), AllocError> {
+    // `pack()` edits the copy before bundling, which can reset the parse arena: the property lists
+    // this grows must not be in it, as `deep_clone` keeps the copy out of it.
+    let _detach = bun_alloc::ast_alloc::DetachAstHeap::new();
+    let ExprData::EObject(mut root) = json.data else {
+        return Ok(());
+    };
+    let Some(publish_config) = json.get(b"publishConfig") else {
+        return Ok(());
+    };
+    let ExprData::EObject(mut publish_config) = publish_config.data else {
+        return Ok(());
+    };
+    let mut hoisted: Vec<(&'static [u8], Expr)> = Vec::new();
+    publish_config.properties.retain(|property| {
+        let field = property_key(property).and_then(|key| {
+            HOISTED_PUBLISH_CONFIG_FIELDS
+                .iter()
+                .find(|&&field| field == key)
+        });
+        match (field, property.value) {
+            (Some(&field), Some(value)) => {
+                hoisted.push((field, value));
+                false
+            }
+            _ => true,
+        }
+    });
+    if hoisted.is_empty() {
+        return Ok(());
+    }
+    for (field, value) in hoisted {
+        root.put(cli_arena(), field, value)?;
+    }
+    if publish_config.properties.is_empty() {
+        root.properties
+            .retain(|property| property_key(property) != Some(b"publishConfig".as_slice()));
     }
     Ok(())
 }
@@ -1747,8 +1817,16 @@ pub(crate) fn pack(
         .then(|| Publish::PublishCommand::find_workspace_readme(abs_workspace_path))
         .flatten();
 
+    // The package.json that is packed and sent to the registry. The bins it lists are the ones
+    // packed. Edit a copy: the next workspace of `bun publish -r` still reads the cached tree.
+    let mut root = json
+        .root
+        .deep_clone(bump)
+        .map_err(|_| PackError::OutOfMemory)?;
+    hoist_publish_config_fields(root)?;
+
     let (mut pack_queue, bins) =
-        published_files(&root_dir, abs_workspace_path, &json.root, bump, log_level)?;
+        published_files(&root_dir, abs_workspace_path, &root, bump, log_level)?;
 
     let bundled_files = iterate_bundled_deps(
         &mut ctx.bundled_deps,
@@ -1761,12 +1839,8 @@ pub(crate) fn pack(
     )?;
 
     // Bundling a workspace can load the manifests too, which resets the `Store`, so fetch the entry
-    // again before copying it.
+    // again for its source.
     json = package_json_entry(ctx.manager, abs_package_json_path);
-    // Edit a copy. The edits add `Store` nodes, and the next workspace of `bun publish -r` still
-    // reads the cached tree.
-    let root = json.root.deep_clone(bump);
-    let mut root = root.map_err(|_| PackError::OutOfMemory)?;
     let edited_package_json = edit_root_package_json(
         workspace_manifests.as_ref(),
         abs_workspace_path,

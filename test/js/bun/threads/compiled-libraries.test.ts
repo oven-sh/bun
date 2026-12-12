@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 async function run(cmd: string[], env = {}) {
@@ -163,6 +163,38 @@ test.concurrent.each([
     );
     expect(await runAndCountStops(executable)).toEqual({
       stdout: "broken: 0\n",
+      error: undefined,
+      stops: 0,
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
+// One at a time, since the races need the cores.
+test.each([
+  "a value becomes a getter",
+  "a getter becomes a value",
+  "an inherited value stays hidden",
+  "an inherited setter stays hidden",
+  "the key is computed",
+  "a getter is hidden on the main thread",
+  "a constructor function hides a symbol",
+  "the getter of a literal replaces what it has spread",
+  "no addition is lost",
+  "no store follows the definition",
+  "an instance freezes itself",
+])(
+  "no thread is stopped: %s",
+  async name => {
+    using dir = tempDir("threads-compiled-libraries", {});
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-redefinition-fixture.js");
+    expect(await run([bunExe(), "compile", `--define=CASE="${name}"`, fixture, "--outfile", executable])).toMatchObject(
+      { exitCode: 0 },
+    );
+    expect(await runAndCountStops(executable, isASAN || isDebug ? "300" : "10000")).toEqual({
+      stdout: "ok\n",
       error: undefined,
       stops: 0,
       exitCode: 0,

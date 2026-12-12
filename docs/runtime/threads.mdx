@@ -18,6 +18,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
+- **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
 

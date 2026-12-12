@@ -721,7 +721,7 @@ describe.skipIf(isHardened)("code from disk", () => {
         if (isLargest)
           files["program/build.ts"] = `const result = await Bun.build({
   entrypoints: ["./main.ts"],
-  compile: { aot: true, allowCodeFromDisk: true, outfile: process.argv[2] },
+  compile: { aot: true, aotAllowCodeFromDisk: true, outfile: process.argv[2] },
 });
 console.log(result.success, result.logs.filter(log => log.message.includes("TS100064")).length);
 `;

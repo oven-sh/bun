@@ -1,6 +1,7 @@
 #![feature(core_io_borrowed_buf)]
 
 use bun_core::vec::BorrowedBuf;
+pub use bun_simdutf_sys::simdutf::base64::Alphabet;
 use bun_simdutf_sys::simdutf::{self, SIMDUTFResult};
 
 // ASCII control codes used in the ignore set below.
@@ -24,7 +25,7 @@ static MIXED_DECODER: zig_base64::Base64DecoderWithIgnore = {
 };
 
 pub fn decode(destination: &mut [u8], source: &[u8]) -> SIMDUTFResult {
-    let result = simdutf::base64::decode(source, destination, false);
+    let result = simdutf::base64::decode(source, destination, Alphabet::Standard);
 
     if !result.is_successful() {
         // The input does not follow the WHATWG forgiving-base64 specification
@@ -62,16 +63,16 @@ pub const fn decode_lenient_len(source_len: usize) -> usize {
 /// bytes are skipped, and decoding stops at the first `'='`. Invalid input
 /// never fails — as much data as possible is decoded.
 ///
-/// Like Node.js, strictly valid input for the requested alphabet
-/// (`is_urlsafe`) is decoded with simdutf's fastest kernel; everything else is
+/// Like Node.js, strictly valid input for the requested
+/// `alphabet` is decoded with simdutf's fastest kernel; everything else is
 /// decoded with simdutf's `base64_default_or_url_accept_garbage` mode.
 ///
 /// Returns the number of bytes written to `destination`.
-pub fn decode_lenient(destination: &mut [u8], source: &[u8], is_urlsafe: bool) -> usize {
+pub fn decode_lenient(destination: &mut [u8], source: &[u8], alphabet: Alphabet) -> usize {
     // Fast path: the common case is strictly valid base64 for the requested
     // alphabet (possibly with whitespace and padding), which simdutf decodes
     // with its fastest kernel. This is the same first attempt Node.js makes.
-    let strict = simdutf::base64::decode(source, destination, is_urlsafe);
+    let strict = simdutf::base64::decode(source, destination, alphabet);
     if strict.is_successful() {
         return strict.count;
     }
@@ -125,7 +126,7 @@ pub fn decode_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
 /// https://infra.spec.whatwg.org/#forgiving-base64-decode, without [`decode`]'s lenient fallback.
 pub fn decode_forgiving_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
     let mut dest = vec![0u8; decode_lenient_len(input.len())];
-    let result = simdutf::base64::decode(input, &mut dest, false);
+    let result = simdutf::base64::decode(input, &mut dest, Alphabet::Standard);
     if !result.is_successful() {
         return Err(DecodeAllocError::DecodingFailed);
     }
@@ -137,10 +138,10 @@ pub use bun_core::base64::encode;
 
 /// [`encode`] appended to `out` (reserving the room itself); returns the number of bytes appended.
 pub fn encode_append(out: &mut Vec<u8>, source: &[u8]) -> usize {
-    let len = simdutf::base64::encode_len(source.len(), false);
+    let len = simdutf::base64::encode_len(source.len(), Alphabet::Standard);
     out.reserve(len);
     bun_core::vec::append_with(out, len, |spare| {
-        simdutf::base64::encode(source, spare, false)
+        simdutf::base64::encode(source, spare, Alphabet::Standard)
     });
     len
 }
@@ -152,7 +153,7 @@ pub fn encode_alloc(source: &[u8]) -> Vec<u8> {
 }
 
 fn simdutf_encode_len_url_safe(source_len: usize) -> usize {
-    simdutf::base64::encode_len(source_len, true)
+    simdutf::base64::encode_len(source_len, Alphabet::UrlSafe)
 }
 
 /// Encode with the following differences from regular `encode` function:
@@ -163,7 +164,7 @@ fn simdutf_encode_len_url_safe(source_len: usize) -> usize {
 /// See the documentation for simdutf's `binary_to_base64` function for more details (simdutf_impl.h).
 pub fn encode_url_safe(dest: &mut [u8], source: &[u8]) -> usize {
     let mut dest = BorrowedBuf::from(dest);
-    simdutf::base64::encode(source, dest.unfilled(), true);
+    simdutf::base64::encode(source, dest.unfilled(), Alphabet::UrlSafe);
     dest.len()
 }
 

@@ -4,13 +4,18 @@ use bun_lint::prelude::*;
 /// Disallow specified warning terms in comments.
 pub struct NoWarningComments {
     terms: Vec<Term>,
-    /// True if the terms only match at the start of a comment, not anywhere in it.
-    is_at_start: bool,
-    /// The characters, lowercased, that may precede a term at the start, in addition to whitespace.
-    decoration: Vec<u8>,
-    /// Each term's first byte, lowercased. `None` unless the terms match at the start and none needs a regular
-    /// expression.
-    first_bytes: Option<Vec<u8>>,
+    location: Location,
+}
+
+/// Where in a comment the terms match.
+enum Location {
+    Start {
+        /// The characters, lowercased, that may precede a term, in addition to whitespace.
+        decoration: Vec<u8>,
+        /// Each term's first byte, lowercased. `None` if a term needs a regular expression.
+        first_bytes: Option<Vec<u8>>,
+    },
+    Anywhere,
 }
 
 struct Term {
@@ -104,18 +109,18 @@ fn contains_term(term: &[u8], value: &[u8]) -> bool {
 
 impl NoWarningComments {
     /// Strips one leading `/[\s<decoration>]/iu` from `rest`.
-    fn after_space_or_decoration<'t>(&self, rest: &'t [u8]) -> Option<&'t [u8]> {
+    fn after_space_or_decoration<'t>(decoration: &[u8], rest: &'t [u8]) -> Option<&'t [u8]> {
         match strings::js_whitespace_len(rest) {
-            0 => (self.decoration.iter()).find_map(|c| text::strip_prefix_ignoring_case(rest, std::slice::from_ref(c))),
+            0 => (decoration.iter()).find_map(|c| text::strip_prefix_ignoring_case(rest, std::slice::from_ref(c))),
             len => rest.get(len..),
         }
     }
 
     /// `/^[\s<decoration>]*term\b/iu`
-    fn starts_with(&self, term: &[u8], value: &[u8]) -> bool {
+    fn starts_with(decoration: &[u8], term: &[u8], value: &[u8]) -> bool {
         let mut rest = value;
         while !starts_with_term(term, rest) {
-            rest = match self.after_space_or_decoration(rest) {
+            rest = match Self::after_space_or_decoration(decoration, rest) {
                 Some(rest) => rest,
                 None => return false,
             };
@@ -124,13 +129,13 @@ impl NoWarningComments {
     }
 
     /// Fast check: true if, judging by the first byte, a term may follow `/^[\s<decoration>]*/iu` in `value`.
-    fn may_start_with_a_term(&self, first_bytes: &[u8], value: &[u8]) -> bool {
+    fn may_start_with_a_term(decoration: &[u8], first_bytes: &[u8], value: &[u8]) -> bool {
         let mut rest = value;
         while let Some(first) = rest.first() {
             if !first.is_ascii() || first_bytes.contains(&first.to_ascii_lowercase()) {
                 return true;
             }
-            rest = match self.after_space_or_decoration(rest) {
+            rest = match Self::after_space_or_decoration(decoration, rest) {
                 Some(rest) => rest,
                 None => return false,
             };
@@ -139,10 +144,10 @@ impl NoWarningComments {
     }
 
     fn has(&self, term: &Term, value: &[u8]) -> bool {
-        match &term.matcher {
-            Matcher::Ascii(term) if self.is_at_start => self.starts_with(term, value),
-            Matcher::Ascii(term) => contains_term(term, value),
-            Matcher::Pattern(pattern) => pattern.test(value),
+        match (&term.matcher, &self.location) {
+            (Matcher::Ascii(term), Location::Start { decoration, .. }) => Self::starts_with(decoration, term, value),
+            (Matcher::Ascii(term), Location::Anywhere) => contains_term(term, value),
+            (Matcher::Pattern(pattern), _) => pattern.test(value),
         }
     }
 }
@@ -154,17 +159,18 @@ impl Rule for NoWarningComments {
 
     fn new(options: &Options) -> Self {
         let object = options.object(0);
-        let is_at_start = object.str("location") != Some("anywhere");
-        let decoration = object.strings("decoration").concat().into_bytes();
+        // Only `location: "start"` has one.
+        let decoration = (object.str("location") != Some("anywhere"))
+            .then(|| object.strings("decoration").concat().into_bytes());
         let terms = match object.has("terms") {
             true => object.strings("terms"),
             false => vec!["todo", "fixme", "xxx"],
         };
         let convert_to_reg_exp = |term: &[u8]| {
             let mut pattern = Vec::new();
-            if is_at_start {
+            if let Some(decoration) = &decoration {
                 pattern.extend_from_slice(b"^[\\s");
-                let _ = strings::escape_reg_exp(&decoration, &mut pattern);
+                let _ = strings::escape_reg_exp(decoration, &mut pattern);
                 pattern.extend_from_slice(b"]*");
             } else if is_word_character(term.first()) {
                 pattern.extend_from_slice(b"\\b");
@@ -175,7 +181,7 @@ impl Rule for NoWarningComments {
             }
             Regex::from_bytes(&pattern, b"iu").ok()
         };
-        let matcher = |term: &[u8]| match term.is_ascii() && (!is_at_start || decoration.is_ascii()) {
+        let matcher = |term: &[u8]| match term.is_ascii() && decoration.as_ref().is_none_or(|it| it.is_ascii()) {
             true => Some(Matcher::Ascii(term.to_ascii_lowercase())),
             false => Some(Matcher::Pattern(Box::new(convert_to_reg_exp(term)?))),
         };
@@ -183,14 +189,18 @@ impl Rule for NoWarningComments {
             .filter_map(|term| Some(Term { text: term.to_vec(), matcher: matcher(term)? }))
             .collect();
         let first_byte = |term: &Term| match &term.matcher {
-            Matcher::Ascii(term) if is_at_start => term.first().copied(),
-            _ => None,
+            Matcher::Ascii(term) => term.first().copied(),
+            Matcher::Pattern(_) => None,
         };
         NoWarningComments {
-            first_bytes: terms.iter().map(first_byte).collect(),
+            location: match decoration {
+                Some(decoration) => Location::Start {
+                    decoration: decoration.to_ascii_lowercase(),
+                    first_bytes: terms.iter().map(first_byte).collect(),
+                },
+                None => Location::Anywhere,
+            },
             terms,
-            is_at_start,
-            decoration: decoration.to_ascii_lowercase(),
         }
     }
 
@@ -200,8 +210,9 @@ impl Rule for NoWarningComments {
                 continue;
             }
             // `rest` includes a block comment's `*/`, which can only cause a false positive here.
-            if let (Some(first_bytes), [b'/', b'/' | b'*', rest @ ..]) = (&self.first_bytes, comment.text())
-                && !self.may_start_with_a_term(first_bytes, rest)
+            if let Location::Start { decoration, first_bytes: Some(first_bytes) } = &self.location
+                && let [b'/', b'/' | b'*', rest @ ..] = comment.text()
+                && !Self::may_start_with_a_term(decoration, first_bytes, rest)
             {
                 continue;
             }
@@ -212,7 +223,7 @@ impl Rule for NoWarningComments {
             }
             let display = comment_to_display(value);
             // oxlint reports a comment only once.
-            let count = if cx.language().is_oxlint { 1 } else { usize::MAX };
+            let count = if cx.language().is_oxlint() { 1 } else { usize::MAX };
             for term in matches.take(count) {
                 cx.report(comment, UNEXPECTED_COMMENT)
                     .data("matchedTerm", term.text.clone())

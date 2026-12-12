@@ -983,7 +983,7 @@ impl<'p> Printer<'_, 'p, '_> {
         emit: impl FnOnce(&mut Self) -> Option<Node>,
     ) -> Option<Node> {
         let container_pos = self.container_pos;
-        if self.is_transformer {
+        if self.visitor == NodeVisitor::Transformer {
             self.container_pos = self.full_start(file, start as usize);
         }
         let node = emit(self);
@@ -1095,7 +1095,9 @@ impl<'p> Printer<'_, 'p, '_> {
         let text_of = |start: u32, end: u32, value: Option<Atom>| {
             let raw_text = hir.text.get(start as usize..end as usize);
             match (raw_text.and_then(|raw_text| raw_text.first()), value) {
-                (Some(&quote @ (b'"' | b'\'')), Some(value)) if !self.is_transformer => {
+                (Some(&quote @ (b'"' | b'\'')), Some(value))
+                    if self.visitor == NodeVisitor::NodeBuilder =>
+                {
                     quoted(self.c.atoms().bytes(value), quote, false)
                 }
                 (None, Some(value)) => quoted(self.c.atoms().bytes(value), b'"', false),
@@ -1123,7 +1125,7 @@ impl<'p> Printer<'_, 'p, '_> {
             match previous_end {
                 // `getLeadingLineTerminatorCount` compares positions only for a node without a
                 // parent.
-                None if self.is_transformer => list.push(b' '),
+                None if self.visitor == NodeVisitor::Transformer => list.push(b' '),
                 None => list.extend(line_or_space(hir[object].pos, attribute.pos, 1)),
                 // `getSeparatingLineTerminatorCount`
                 Some(end) => {
@@ -1161,13 +1163,13 @@ impl<'p> Printer<'_, 'p, '_> {
         let Some(at) = self.enclosing_declaration.filter(|at| at.file == file) else {
             return false;
         };
-        if at.is_synthesized {
+        if at.node == EnclosingNode::Synthesized {
             return false;
         }
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if at.node.is_some() {
+        if let EnclosingNode::Written(enclosing) = at.node {
             return hir
-                .find_ancestor(hir.node(node), |ancestor| ancestor == at.node)
+                .find_ancestor(hir.node(node), |ancestor| ancestor == enclosing)
                 .is_some();
         }
         let mut scope = bound.type_scope[node.idx()];
@@ -1211,7 +1213,9 @@ impl<'p> Printer<'_, 'p, '_> {
                     return Some(Node::simple(text));
                 }
                 // `assert` is deprecated, and the node builder doesn't reuse a type that contains it.
-                if token == ImportAttributesToken::Assert && !self.is_transformer {
+                if token == ImportAttributesToken::Assert
+                    && self.visitor == NodeVisitor::NodeBuilder
+                {
                     return None;
                 }
                 let declared = self.c.type_from_node(file, node);
@@ -1230,7 +1234,9 @@ impl<'p> Printer<'_, 'p, '_> {
                         let written = self.c.atoms().bytes(spec);
                         match self.rewrite_content_mapped_module_specifier(written) {
                             // The node builder creates a new literal. The transformer copies the flags of the old one.
-                            Some(name) if !self.is_transformer => self.string_literal(&name, b'"'),
+                            Some(name) if self.visitor == NodeVisitor::NodeBuilder => {
+                                self.string_literal(&name, b'"')
+                            }
                             Some(name) => quoted(&name, quote, false),
                             None => quoted(written, quote, false),
                         }
@@ -1246,17 +1252,20 @@ impl<'p> Printer<'_, 'p, '_> {
                 Node::simple(text)
             }
             TypeNodeKind::UniqueSymbol => {
-                if !self.is_transformer && !self.is_in_enclosing_declaration(file, node) {
+                if self.visitor == NodeVisitor::NodeBuilder
+                    && !self.is_in_enclosing_declaration(file, node)
+                {
                     return None;
                 }
                 Node::new(b"unique symbol", TYPE_OPERATOR)
             }
             // `getLiteralTextOfNode`: a literal of the file is printed with its source text.
             TypeNodeKind::StringLit(_) | TypeNodeKind::NumberLit(_)
-                if self.is_transformer && !hir.text.is_empty() =>
+                if self.visitor == NodeVisitor::Transformer && !hir.text.is_empty() =>
             {
-                let qualifier = hir.qualifiers_of(node).iter().map(|it| it.pos).min();
-                let end = qualifier.unwrap_or_else(|| self.c.end_of_type_node(file, node));
+                let qualifiers = hir.qualifiers_of(node).iter();
+                let end_before_them = qualifiers.map(|it| it.end_of_type).min();
+                let end = end_before_them.unwrap_or_else(|| self.c.end_of_type_node(file, node));
                 let end = end as usize;
                 Node::simple(hir.text[(pos as usize).min(end)..end].trim_ascii_end())
             }
@@ -1334,8 +1343,8 @@ impl<'p> Printer<'_, 'p, '_> {
                 let text = &hir.text[..];
                 let from = super::super::errors_declaration_emit::pos_before(text, pos as usize);
                 let to = (self.c.end_of_type_node(file, node) as usize).clamp(from, text.len());
-                let is_on_several_lines =
-                    self.is_transformer && bun_core::strings::contains_char(&text[from..to], b'\n');
+                let is_on_several_lines = self.visitor == NodeVisitor::Transformer
+                    && bun_core::strings::contains_char(&text[from..to], b'\n');
                 let outer = match is_on_several_lines {
                     true => self.indent_members(),
                     false => self.indent,
@@ -1384,7 +1393,7 @@ impl<'p> Printer<'_, 'p, '_> {
                         }
                         let mut writer = Writer::new(text, level);
                         writer.space_between_siblings = true;
-                        writer.emit_list_items(&elements, b",", ListFormat::MULTI_LINE, usize::MAX);
+                        writer.emit_list_items(&elements, b",", ListFormat::MultiLine, usize::MAX);
                         Node::simple(cat!(b"[", writer.into_text(), b"    ".repeat(level), b"]"))
                     }
                     None => {
@@ -1398,7 +1407,7 @@ impl<'p> Printer<'_, 'p, '_> {
             TypeNodeKind::Union(list) => {
                 let nodes = self.visit_existing_type_nodes(file, list, pos)?;
                 let mut union = Node::union(nodes);
-                if self.is_transformer {
+                if self.visitor == NodeVisitor::Transformer {
                     union.text =
                         self.type_node_list_text(file, node, list, union.types.clone(), b'|');
                 }
@@ -1406,7 +1415,7 @@ impl<'p> Printer<'_, 'p, '_> {
             }
             TypeNodeKind::Intersection(list) => {
                 let nodes = self.visit_existing_type_nodes(file, list, pos)?;
-                if self.is_transformer {
+                if self.visitor == NodeVisitor::Transformer {
                     let parts = nodes.into_iter().map(|it| it.emit(TYPE_OPERATOR)).collect();
                     let text = self.type_node_list_text(file, node, list, parts, b'&');
                     return Some(Node::new(text, INTERSECTION));
@@ -1433,11 +1442,13 @@ impl<'p> Printer<'_, 'p, '_> {
                 let mut elements = Vec::with_capacity(members.len());
                 let outer = self.indent_members();
                 for m in members.iter() {
-                    if self.is_transformer && self.c.should_strip_internal(file, hir[m].loc.pos) {
+                    if self.visitor == NodeVisitor::Transformer
+                        && self.c.should_strip_internal(file, hir[m].loc.pos)
+                    {
                         continue;
                     }
                     // `visitDeclarationSubtree`: `HasDynamicName`, `IsLateBound`
-                    if self.is_transformer
+                    if self.visitor == NodeVisitor::Transformer
                         && !self.c.files().options.isolated_declarations
                         && let PropKey::Computed(name) = hir[m].key
                         && is_dynamic_name(hir, name)
@@ -1446,7 +1457,7 @@ impl<'p> Printer<'_, 'p, '_> {
                         continue;
                     }
                     // `omitPrivateMethodType`: emitted once, regardless of its overloads.
-                    if self.is_transformer
+                    if self.visitor == NodeVisitor::Transformer
                         && hir[m].kind == MemberKind::Method
                         && hir[m].flags.contains(Flags::PRIVATE)
                     {
@@ -1531,9 +1542,9 @@ impl<'p> Printer<'_, 'p, '_> {
                 let name = self.type_parameter_to_name(key);
                 // The node builder sets `EFSingleLine` on its copy, not on what is inside. The
                 // transformer leaves the node unchanged.
-                let outer = match self.is_transformer {
-                    true => self.indent_members(),
-                    false => self.indent,
+                let outer = match self.visitor {
+                    NodeVisitor::Transformer => self.indent_members(),
+                    NodeVisitor::NodeBuilder => self.indent,
                 };
                 let constraint =
                     self.visit_existing_type_node(file, hir[mapped.param].constraint, 0);
@@ -1552,15 +1563,16 @@ impl<'p> Printer<'_, 'p, '_> {
                     readonly, b"[", name, b" in ", constraint.text, renamed, b"]", question,
                     b": ", template.text, b";"
                 };
-                Node::simple(if self.is_transformer {
-                    self.braces(&[member])
-                } else {
-                    cat!(b"{ ", member, b" }")
+                Node::simple(match self.visitor {
+                    NodeVisitor::Transformer => self.braces(&[member]),
+                    NodeVisitor::NodeBuilder => {
+                        cat!(b"{ ", member, b" }")
+                    }
                 })
             }
             TypeNodeKind::Predicate { param, ty, asserts } => {
                 // `IsIdentifier(node.ParameterName)`. `visitDeclarationSubtree` leaves it unchanged.
-                if param != known::this && !self.is_transformer {
+                if param != known::this && self.visitor == NodeVisitor::NodeBuilder {
                     let scope = self.c.bound(file).type_scope[node.idx()];
                     let name = hir.node(node);
                     if self.track_existing_entity_name(file, name, scope, param, SymFlags::VALUE) {
@@ -1626,7 +1638,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let hir = self.c.hir(file);
         let mut nodes = Vec::with_capacity(list.len());
         for node in hir.ids(list) {
-            if !self.is_transformer {
+            if self.visitor == NodeVisitor::NodeBuilder {
                 nodes.push(self.visit_existing_type_node(file, node, floor)?);
                 continue;
             }
@@ -1647,7 +1659,7 @@ impl<'p> Printer<'_, 'p, '_> {
         start: usize,
     ) -> Option<Node> {
         let container_pos = self.container_pos;
-        if self.is_transformer {
+        if self.visitor == NodeVisitor::Transformer {
             self.container_pos = self.full_start(file, start);
         }
         let visited = self.visit_existing_type_node(file, node, floor);
@@ -1744,7 +1756,7 @@ impl<'p> Printer<'_, 'p, '_> {
         node: hir::Node,
         annotation: TypeNodeId,
     ) -> Option<Node> {
-        if !self.is_transformer {
+        if self.visitor == NodeVisitor::NodeBuilder {
             return self.visit_existing_type_node(file, annotation, 0);
         }
         let hir = self.c.hir(file);
@@ -1754,7 +1766,7 @@ impl<'p> Printer<'_, 'p, '_> {
         if is_annotated && !hir.is_js {
             return self.visit_existing_type_node(file, annotation, 0);
         }
-        self.is_transformer = false;
+        self.visitor = NodeVisitor::NodeBuilder;
         // `TryJSTypeNodeToTypeNode`
         let reused = match is_annotated {
             true => self.try_reuse_type_node(file, annotation, 0),
@@ -1773,7 +1785,7 @@ impl<'p> Printer<'_, 'p, '_> {
             }
             (None, None) => Node::simple(b"any"),
         };
-        self.is_transformer = true;
+        self.visitor = NodeVisitor::Transformer;
         Some(ty)
     }
 
@@ -1983,7 +1995,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let &first = names.first()?;
         let scope = self.c.bound(file).type_scope[node.idx()];
         // `visitDeclarationSubtree` leaves the name unchanged.
-        let introduces_error = if self.is_transformer {
+        let introduces_error = if self.visitor == NodeVisitor::Transformer {
             false
         } else if first == known::this {
             // Errors reported for it are discarded when the node is printed from its type.
@@ -1996,7 +2008,7 @@ impl<'p> Printer<'_, 'p, '_> {
         };
         let arguments = self.visit_existing_type_nodes(file, args, 0)?;
         if introduces_error {
-            return self.serialize_type_name(file, scope, &names, true, arguments);
+            return self.serialize_type_name(file, scope, &names, SymbolMeaning::Value, arguments);
         }
         let path: Vec<Vec<u8>> = names.iter().map(|&name| self.text(name)).collect();
         Some(Node::new(
@@ -2062,7 +2074,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let &first = names.first()?;
         // The node builder replaces a reference whose whole name is missing. `transformTypeReference`
         // leaves it unchanged, and it is printed as nothing.
-        if !self.is_transformer && names[..] == [known::empty] {
+        if self.visitor == NodeVisitor::NodeBuilder && names[..] == [known::empty] {
             return Some(Node::simple(b"any"));
         }
         let scope = self.c.bound(file).type_scope[node.idx()];
@@ -2077,7 +2089,7 @@ impl<'p> Printer<'_, 'p, '_> {
             .resolve_entity(file, scope, &names, SymFlags::TYPE)
             .is_some_and(|symbol| files.flags(symbol).contains(SymFlags::TYPE_PARAMETER));
         // `transformTypeReference` doesn't resolve the type.
-        let declared = (!self.is_transformer || is_type_parameter || hir.is_js)
+        let declared = (self.visitor == NodeVisitor::NodeBuilder || is_type_parameter || hir.is_js)
             .then(|| self.c.type_from_node(file, node));
         // A class's type parameter isn't in scope in a static member. It's an unresolved name there.
         if is_type_parameter
@@ -2109,10 +2121,10 @@ impl<'p> Printer<'_, 'p, '_> {
             self.track_existing_entity_name(file, hir.node(name), scope, first, meaning);
         let arguments = self.visit_existing_type_nodes(file, args, 0)?;
         if introduces_error {
-            return self.serialize_type_name(file, scope, &names, false, arguments);
+            return self.serialize_type_name(file, scope, &names, SymbolMeaning::Type, arguments);
         }
         let path: Vec<Vec<u8>> = names.iter().map(|&name| self.text(name)).collect();
-        let arguments = if self.is_transformer && !arguments.is_empty() {
+        let arguments = if self.visitor == NodeVisitor::Transformer && !arguments.is_empty() {
             let parts = arguments
                 .into_iter()
                 .map(|it| it.emit(CONDITIONAL))
@@ -2190,13 +2202,14 @@ impl<'p> Printer<'_, 'p, '_> {
             .rev()
             .find(|local| local.0 == first && meaning == SymFlags::VALUE);
         let there = match parameter {
-            Some(&(_, Some(parameter), _)) => Some(parameter),
-            Some(&(_, None, is_expanded)) => {
-                if here.is_some() && !is_expanded {
+            Some(&(_, FakeScopeParameter::Declared(parameter))) => Some(parameter),
+            Some(&(_, FakeScopeParameter::Instantiated)) => {
+                if here.is_some() {
                     self.report_entity_name(file, node);
                 }
                 return here.is_some();
             }
+            Some(&(_, FakeScopeParameter::Expanded)) => return here.is_some(),
             None => {
                 self.c
                     .note_use_of_tracked_name(at.file, at.scope, first, meaning);
@@ -2255,16 +2268,12 @@ impl<'p> Printer<'_, 'p, '_> {
         file: FileId,
         scope: ScopeId,
         names: &[Atom],
-        is_type_of: bool,
+        mask: SymbolMeaning,
         type_arguments: Vec<Node>,
     ) -> Option<Node> {
         let files = self.c.files();
         let at = self.enclosing_declaration?;
-        let meaning = if is_type_of {
-            SymFlags::VALUE
-        } else {
-            SymFlags::TYPE
-        };
+        let meaning = mask.flags();
         // `resolveEntityName`: `if namespace == c.unknownSymbol { return namespace }`
         let is_qualified_by_unknown_symbol = (1..names.len()).any(|count| {
             let namespace = SymFlags::NAMESPACE;
@@ -2288,7 +2297,7 @@ impl<'p> Printer<'_, 'p, '_> {
             return None;
         }
         let resolved = files.canonical(files.resolve_alias(symbol).unwrap_or(symbol));
-        Some(self.symbol_to_type_node(resolved, is_type_of, type_arguments))
+        Some(self.symbol_to_type_node(resolved, mask, type_arguments))
     }
 }
 

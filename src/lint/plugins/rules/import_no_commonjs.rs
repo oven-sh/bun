@@ -46,7 +46,7 @@ impl Rule for NoCommonjs {
         if file.mentions_any(&["exports", "module"]) {
             on = on.exprs(&[ExprTag::Dot, ExprTag::Index]);
             // In oxlint's AST the name after `implements`, or after an interface's `extends`, is a type name.
-            if !file.language().is_oxlint {
+            if !file.language().is_oxlint() {
                 on = on.stmts(&[StmtTag::Interface]).classes();
             }
         }
@@ -176,7 +176,7 @@ impl NoCommonjs {
         let Some(object) = member.object() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // oxlint looks through TypeScript wrappers such as `as` and `!`.
         let object = if is_oxlint {
             get_inner_expression(object)
@@ -241,7 +241,7 @@ impl NoCommonjs {
         let Some(call) = e.as_call() else {
             return;
         };
-        let (callee, arguments, is_oxlint) = (call.callee(), call.args(), cx.language().is_oxlint);
+        let (callee, arguments, tool) = (call.callee(), call.args(), cx.language().tool());
         let Some(path) = arguments
             .first()
             .filter(|_| arguments.len() == 1 && callee.is_ident("require"))
@@ -255,17 +255,17 @@ impl NoCommonjs {
             _ => false,
         };
         // oxlint's AST keeps parentheses as nodes.
-        if !is_literal_string || is_oxlint && (callee.is_parenthesized() || path.is_parenthesized())
+        if !is_literal_string || tool == Tool::Oxlint && (callee.is_parenthesized() || path.is_parenthesized())
         {
             return;
         }
-        let is_at_the_top = match is_oxlint {
+        let is_at_the_top = match tool {
             // oxlint only checks this if the option is set, for any kind of file, and a block counts as a scope.
-            true => {
+            Tool::Oxlint => {
                 !self.allow_conditional_require
                     || is_in_root_scope(Node::Expr(e), &mut cx.state.root_scope)
             }
-            false => Node::Expr(e).scope().variable_scope().is_top_level_of_module(),
+            Tool::Eslint => Node::Expr(e).scope().variable_scope().is_top_level_of_module(),
         };
         let is_conditional = |it: Node| match it {
             Node::Stmt(stmt) => matches!(stmt.tag(), StmtTag::If | StmtTag::Try),
@@ -287,7 +287,7 @@ impl NoCommonjs {
         {
             return;
         }
-        if !is_oxlint {
+        if tool == Tool::Eslint {
             cx.report(callee, IMPORT_MESSAGE);
         } else if cx.file().top_level_scope().get("require").is_none() {
             // oxlint ignores a `require` that the file declares, and reports the call.

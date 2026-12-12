@@ -5,6 +5,7 @@
 //! immutable from then on. Positions are byte offsets into the source.
 
 use crate::atom::Atom;
+use crate::check::services::SignatureKind;
 pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
@@ -990,6 +991,26 @@ pub(crate) fn few_to_arena<'s, T>(list: Vec<T>, arena: &'s Arena) -> ArenaFew<'s
     }
 }
 
+/// Selects the instance or static members of a declaration. Only a class has a static side
+/// (`declareClassMember`).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum ClassSide {
+    Instance,
+    Static,
+}
+
+impl ClassSide {
+    /// The side of a member with these modifiers.
+    #[inline]
+    pub fn of(flags: Flags) -> ClassSide {
+        match flags.contains(Flags::STATIC) {
+            true => ClassSide::Static,
+            false => ClassSide::Instance,
+        }
+    }
+}
+
 bitflags::bitflags! {
     /// Modifiers, for every kind of node that can have them.
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -1787,8 +1808,8 @@ pub enum DiagnosticKind {
     Grammar,
     /// `c.error`. Not suppressed by parse diagnostics.
     Checker,
-    /// An error from oxc's parser that TypeScript leaves to its checker. Only `Dialect::oxc` has these, and only `bun
-    /// lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
+    /// An error from oxc's parser that TypeScript leaves to its checker. Only `ParserFamily::Oxc` has these, and only
+    /// `bun lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
     Oxc,
     /// Like `Oxc`, for an error where oxc's parser gives up.
     OxcFatal,
@@ -2023,6 +2044,16 @@ pub enum FnBody {
     Expr(ExprId),
 }
 
+/// What makes code strict mode code. `File::set_strict` and `File::reset_strict` change it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum Strictness {
+    #[default]
+    Sloppy,
+    ByModuleFormat,
+    /// A `"use strict"` directive of the code, of a function around it or of the file, a class around it, or a module declaration in the file.
+    BySyntax,
+}
+
 /// Anything with parameters and a return type.
 #[derive(Copy, Clone, Debug)]
 pub struct Func {
@@ -2046,13 +2077,15 @@ pub struct Func {
     pub start: u32,
     /// Position of the first token of the ECMAScript production: `async` if written, else `function`, `get`, `set`, `*` or the key.
     pub text_start: u32,
-    /// Its code is strict mode code. `File::set_strict` and `File::reset_strict` change it.
-    pub is_strict: bool,
-    /// The same as far as the file's own syntax says: a `"use strict"` directive of it, of a function around it or of the file, a class around it, or a module declaration in the file.
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 impl Func {
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strictness != Strictness::Sloppy
+    }
+
     /// The type annotation of the `this` parameter.
     #[inline]
     pub fn this_ty<S: Storage>(&self, hir: &FileIn<S>) -> TypeNodeId {
@@ -2546,39 +2579,66 @@ pub enum MappedModifier {
     Remove,
 }
 
+/// How `readonly` or `?` is written in a mapped type.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MappedToken {
+    None,
+    Bare,
+    /// `+readonly` or `+?`. It means the same as `Bare`.
+    Plus,
+    Minus,
+}
+
+impl MappedToken {
+    #[inline]
+    fn modifier(self) -> MappedModifier {
+        match self {
+            MappedToken::None => MappedModifier::None,
+            MappedToken::Bare | MappedToken::Plus => MappedModifier::Add,
+            MappedToken::Minus => MappedModifier::Remove,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Mapped {
     pub param: TypeParamId,
     pub name_ty: TypeNodeId,
     pub ty: TypeNodeId,
-    pub readonly: MappedModifier,
-    pub optional: MappedModifier,
-    /// `ReadonlyToken` is `+`: `+readonly`. It means the same as `readonly`.
-    pub is_readonly_with_plus: bool,
-    /// `QuestionToken` is `+`: `+?`
-    pub is_optional_with_plus: bool,
+    pub readonly_token: MappedToken,
+    pub question_token: MappedToken,
     /// The members after `[K in T]: X`, which are an error and which the checker never visits.
     pub members: Span<MemberId>,
 }
 
 impl Mapped {
+    #[inline]
+    pub fn readonly(&self) -> MappedModifier {
+        self.readonly_token.modifier()
+    }
+
+    #[inline]
+    pub fn optional(&self) -> MappedModifier {
+        self.question_token.modifier()
+    }
+
     /// `ReadonlyToken` as the node builder prints it. It copies the declaration's token.
     pub fn readonly_text(&self) -> &'static [u8] {
-        match self.readonly {
-            MappedModifier::None => b"",
-            MappedModifier::Add if self.is_readonly_with_plus => b"+readonly ",
-            MappedModifier::Add => b"readonly ",
-            MappedModifier::Remove => b"-readonly ",
+        match self.readonly_token {
+            MappedToken::None => b"",
+            MappedToken::Bare => b"readonly ",
+            MappedToken::Plus => b"+readonly ",
+            MappedToken::Minus => b"-readonly ",
         }
     }
 
     /// `QuestionToken`, likewise.
     pub fn question_text(&self) -> &'static [u8] {
-        match self.optional {
-            MappedModifier::None => b"",
-            MappedModifier::Add if self.is_optional_with_plus => b"+?",
-            MappedModifier::Add => b"?",
-            MappedModifier::Remove => b"-?",
+        match self.question_token {
+            MappedToken::None => b"",
+            MappedToken::Bare => b"?",
+            MappedToken::Plus => b"+?",
+            MappedToken::Minus => b"-?",
         }
     }
 }
@@ -2660,6 +2720,13 @@ pub enum JSDocTypeKind {
     Variadic,
 }
 
+/// The side of the type that the mark of a JSDoc type is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixity {
+    Prefix,
+    Postfix,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum TypeNodeKind {
     /// Syntax the type parser failed on.
@@ -2714,7 +2781,7 @@ pub enum TypeNodeKind {
     JSDoc {
         ty: TypeNodeId,
         kind: JSDocTypeKind,
-        is_postfix: bool,
+        fixity: Fixity,
     },
     /// `typeof a.b.c<Args>`. `expr` is `name` as an expression, because its type at that position depends on narrowing
     /// by the preceding tests.
@@ -2776,13 +2843,19 @@ pub enum FileKind {
     Json,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JsxRuntimePragma {
+    Classic,
+    Automatic {
+        /// `@jsxRuntime react-jsxdev`: `Some(true)`. `@jsxRuntime react-jsx`: `Some(false)`. Only `bun run` reads the two.
+        is_development: Option<bool>,
+    },
+}
+
 /// `/* @jsxRuntime classic */`, `/* @jsx h */`, `/* @jsxImportSource preact */`
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct JsxPragmas {
-    /// `Some(true)`: classic. `Some(false)`: automatic.
-    pub classic: Option<bool>,
-    /// `@jsxRuntime react-jsxdev`: `Some(true)`. `@jsxRuntime react-jsx`: `Some(false)`. Only `bun run` reads the two.
-    pub is_development: Option<bool>,
+    pub runtime: Option<JsxRuntimePragma>,
     pub factory: Atom,
     /// `@jsxFrag`
     pub fragment_factory: Atom,
@@ -2792,13 +2865,21 @@ pub struct JsxPragmas {
 impl Default for JsxPragmas {
     fn default() -> Self {
         JsxPragmas {
-            classic: None,
-            is_development: None,
+            runtime: None,
             factory: Atom::NONE,
             fragment_factory: Atom::NONE,
             import_source: Atom::NONE,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CommentForm {
+    /// `// comment`, `<!-- comment` or `--> comment`
+    Line,
+    /// `/* comment */` on one line
+    Block,
+    MultilineBlock,
 }
 
 /// A `//` or `/* */` comment. Its index in [`File::comments`] is its id.
@@ -2810,10 +2891,7 @@ pub struct Comment {
     pub prev_token_end: u32,
     /// Start of the next token, or the length of the text if the comment comes after the last token.
     pub next_token_start: u32,
-    /// `/* */` instead of `//`.
-    pub is_block: bool,
-    /// A block comment that spans more than one line.
-    pub is_multiline: bool,
+    pub form: CommentForm,
     /// There's a line break between the comment and the token or comment before it, or nothing but whitespace before it
     /// in the file.
     pub has_newline_before: bool,
@@ -2879,14 +2957,22 @@ pub enum OtherValues {
     /// `given || require`
     Any,
 }
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RequireOrigin {
+    /// It is the file's own.
+    OfFile,
+    /// `createRequire` made it for the file.
+    Made,
+}
+
 /// `import { export } from "specifier"` binds the `require` of the file at `path`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImportedRequire {
     pub specifier: Atom,
     pub export: Atom,
     pub path: Atom,
-    /// `createRequire` made it for that file. Otherwise it is the file's own.
-    pub is_made: bool,
+    pub origin: RequireOrigin,
     /// Of what the export holds.
     pub other_values: OtherValues,
 }
@@ -2999,8 +3085,16 @@ pub struct FunctionWrittenByLoader {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ReplacedEvaluation {
     pub expression: ExprId,
-    pub is_new: bool,
+    pub invocation: SignatureKind,
     pub arguments: IdList<Atom>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum EvaluatingKind {
+    DirectEval,
+    Function,
+    /// The text is the body of the function, and what the function returns is what the eval returns.
+    IndirectEval,
 }
 
 /// `call` evaluates `arguments`, as far as the build can tell, which gives `function`. The functions of a call follow its
@@ -3018,16 +3112,18 @@ pub struct KnownEvaluation {
     pub end: u32,
     /// Where the evaluated text begins. The loader writes an arrow function around a direct eval's call.
     pub text_start: u32,
-    /// `Function` and an indirect eval see the global scope alone.
-    pub is_in_global_scope: bool,
-    /// An indirect eval. The text is the body of the function, and what the function returns is what the eval returns.
-    pub is_script: bool,
+    pub kind: EvaluatingKind,
 }
 
 impl KnownEvaluation {
     /// The evaluation gives what the function returns.
     pub fn is_called(&self) -> bool {
         self.text_start != self.start
+    }
+
+    /// `Function` and an indirect eval see the global scope alone.
+    pub fn is_in_global_scope(&self) -> bool {
+        self.kind != EvaluatingKind::DirectEval
     }
 }
 
@@ -3064,6 +3160,13 @@ pub struct CopiedFactory {
     pub written_start: u32,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ScriptContent {
+    Code,
+    /// What `bun run` drops of it stays global.
+    CodeAndDeclarations,
+}
+
 /// The parser's output for one source file.
 #[derive(Default)]
 pub struct FileIn<S: Storage> {
@@ -3085,9 +3188,7 @@ pub struct FileIn<S: Storage> {
     /// file to be a module. Such a file can still be a CommonJS module.
     pub is_forced_module: bool,
     /// A script for its project that a build runs as a module. Set by the loader.
-    pub is_script_for_project: bool,
-    /// `is_script_for_project`, and what `bun run` drops of it stays global. Set by the loader.
-    pub is_script_with_code: bool,
+    pub script_for_project: Option<ScriptContent>,
     pub runs_beside_loader: bool,
     pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
@@ -3289,10 +3390,7 @@ pub struct FileIn<S: Storage> {
     pub qualifiers: S::Few<Qualifier>,
     /// The `origin` declarations, as ranges of the text, in order.
     pub origins: S::Few<(u32, u32)>,
-    /// The code of the file is strict mode code. `set_strict` and `reset_strict` change it.
-    pub is_strict: bool,
-    /// The same as far as the file's own syntax says: a `"use strict"` directive or a module declaration.
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 /// The HIR of a file that has been loaded.
@@ -3676,16 +3774,18 @@ impl<S: Storage> FileIn<S> {
     pub fn global_code(&self) -> Vec<(FnId, GlobalCode)> {
         let evaluations = self.known_evaluations.iter();
         let mut found: Vec<(FnId, GlobalCode)> = evaluations
-            .filter(|it| it.is_in_global_scope)
+            .filter(|it| it.is_in_global_scope())
             .filter_map(|it| {
                 let root = self.skip_type_assertions(it.function);
                 let ExprKind::Fn(function) = self[root].kind else {
                     return None;
                 };
-                let code = match (it.is_script, self[function].is_strict) {
-                    (false, _) => GlobalCode::Function,
-                    (true, false) => GlobalCode::Script,
-                    (true, true) => GlobalCode::StrictScript,
+                let code = match (it.kind, self[function].is_strict()) {
+                    (EvaluatingKind::DirectEval | EvaluatingKind::Function, _) => {
+                        GlobalCode::Function
+                    }
+                    (EvaluatingKind::IndirectEval, false) => GlobalCode::Script,
+                    (EvaluatingKind::IndirectEval, true) => GlobalCode::StrictScript,
                 };
                 Some((function, code))
             })
@@ -4032,8 +4132,7 @@ macro_rules! file_in_storage {
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
-            is_script_for_project: $this.is_script_for_project,
-            is_script_with_code: $this.is_script_with_code,
+            script_for_project: $this.script_for_project,
             runs_beside_loader: $this.runs_beside_loader,
             unknown_imports_of_texts: $few!($this.unknown_imports_of_texts),
             imported_requires: $few!($this.imported_requires),
@@ -4135,8 +4234,7 @@ macro_rules! file_in_storage {
             bigint_names: $few!($this.bigint_names),
             qualifiers: $few!($this.qualifiers),
             origins: $few!($this.origins),
-            is_strict: $this.is_strict,
-            is_strict_by_syntax: $this.is_strict_by_syntax,
+            strictness: $this.strictness,
             // Last in the block, next to the binder's, so that `Files::trim_bodies` frees whole pages.
             exprs: $long!($this.exprs).into(),
             stmts: $long!($this.stmts).into(),
@@ -4193,8 +4291,7 @@ impl FileBuilder {
             is_flow,
             check_directive,
             is_forced_module,
-            is_script_for_project,
-            is_script_with_code,
+            script_for_project,
             runs_beside_loader,
             unknown_imports_of_texts,
             imported_requires,
@@ -4296,8 +4393,7 @@ impl FileBuilder {
             bigint_names,
             qualifiers,
             origins,
-            is_strict,
-            is_strict_by_syntax,
+            strictness,
         } = self;
         exprs.clear();
         stmts.clear();
@@ -4309,8 +4405,7 @@ impl FileBuilder {
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();
-        *is_script_for_project = Default::default();
-        *is_script_with_code = Default::default();
+        *script_for_project = Default::default();
         *runs_beside_loader = Default::default();
         unknown_imports_of_texts.clear();
         imported_requires.clear();
@@ -4412,8 +4507,7 @@ impl FileBuilder {
         bigint_names.clear();
         qualifiers.clear();
         origins.clear();
-        *is_strict = Default::default();
-        *is_strict_by_syntax = Default::default();
+        *strictness = Default::default();
     }
 
     /// Returns the file with every list at its final size in `arena`, which belongs to `session`. Also returns the long

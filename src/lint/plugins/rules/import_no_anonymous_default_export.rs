@@ -47,7 +47,7 @@ impl Rule for NoAnonymousDefaultExport {
             StmtTag::Fn | StmtTag::Class => {
                 let message = match stmt.kind() {
                     // An overload signature is a `TSDeclareFunction`. oxlint treats it as a function.
-                    StmtKind::Fn(func) if !func.has_body() && !cx.language().is_oxlint => return,
+                    StmtKind::Fn(func) if !func.has_body() && !cx.language().is_oxlint() => return,
                     StmtKind::Fn(func) if func.name().is_none() && !self.allow_anonymous_function => ANONYMOUS_FUNCTION,
                     StmtKind::Class(class) if class.name().is_none() && !self.allow_anonymous_class => ANONYMOUS_CLASS,
                     _ => return,
@@ -68,7 +68,7 @@ impl NoAnonymousDefaultExport {
             return;
         };
         // oxlint's AST keeps parentheses as a node.
-        if e.is_parenthesized() && cx.language().is_oxlint {
+        if e.is_parenthesized() && cx.language().is_oxlint() {
             return;
         }
         let (is_allowed, message) = match e.kind() {

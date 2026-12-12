@@ -120,8 +120,10 @@ fn ends_in_comment(line: &[u8]) -> bool {
             && !strings::contains(comment, b"as")
             && !strings::contains(comment, b"satisfies");
     }
-    strings::index_of_any(line, b"/\"'`{")
-        .is_some_and(|at| line[at..].starts_with(b"//") && !strings::contains_char(line, b'{'))
+    strings::index_of_any(line, b"/\"'`").is_some_and(|at| {
+        // Code can follow a `//` that is in JSX text, a template or a block comment.
+        line[at..].starts_with(b"//") && strings::index_of_any(&line[at..], b"`{<*").is_none()
+    })
 }
 
 pub(crate) struct Head {

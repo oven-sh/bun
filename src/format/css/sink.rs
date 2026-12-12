@@ -31,12 +31,20 @@ pub(crate) struct Mark {
     outer_indents: usize,
 }
 
+/// Where writes go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Straight to the output.
+    Output,
+    /// To `elements`.
+    Document,
+}
+
 pub(crate) struct Sink<'o> {
     /// `None` if the caller only wants the document.
     printer: Option<doc::Printer<'o>>,
 
-    /// True if writes go to `elements` instead of straight to the output.
-    is_document: bool,
+    target: Target,
     elements: Elements,
     /// Start positions of the open `removeLines` regions.
     without_lines: Vec<usize>,
@@ -66,7 +74,7 @@ impl<'o> Sink<'o> {
             is_cleaned,
             line_start: printer.out.len(),
             printer: Some(printer),
-            is_document: false,
+            target: Target::Output,
             elements: Elements::default(),
             without_lines: Vec::new(),
             indent: 0,
@@ -83,7 +91,7 @@ impl<'o> Sink<'o> {
         Sink {
             is_cleaned: false,
             printer: None,
-            is_document: true,
+            target: Target::Document,
             elements: Elements::default(),
             without_lines: Vec::new(),
             indent: 0,
@@ -123,7 +131,10 @@ impl<'o> Sink<'o> {
     /// going to a document, or if it's part of something larger that would be rewritten as a whole.
     pub(crate) fn start_unit(&mut self) -> Option<Mark> {
         let printer = self.printer.as_ref()?;
-        if self.is_document || self.has_group_in_line || self.needs_document || self.flat_groups > 0
+        if self.target == Target::Document
+            || self.has_group_in_line
+            || self.needs_document
+            || self.flat_groups > 0
         {
             return None;
         }
@@ -154,7 +165,7 @@ impl<'o> Sink<'o> {
         self.outer_indents.truncate(mark.outer_indents);
         self.flat_groups = 0;
         self.elements.clear();
-        self.is_document = true;
+        self.target = Target::Document;
     }
 
     /// True if a text of `len` characters fits on the line.
@@ -166,7 +177,7 @@ impl<'o> Sink<'o> {
 
     /// Prints the document that the unit was written to.
     pub(crate) fn end_document(&mut self) {
-        self.is_document = false;
+        self.target = Target::Output;
         self.line_breaks += 1;
         let column = self.column();
         if let Some(printer) = &mut self.printer {
@@ -234,12 +245,12 @@ impl<'o> Sink<'o> {
     // ───────────────────────────── the parts of a document ─────────────────────────────
 
     fn writes_directly(&self) -> bool {
-        !self.is_document
+        self.target == Target::Output
     }
 
     #[inline]
     pub(crate) fn text(&mut self, text: &[u8]) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.text(text);
         } else if let Some(printer) = &mut self.printer {
             printer.write_text(text);
@@ -248,7 +259,7 @@ impl<'o> Sink<'o> {
 
     #[inline]
     pub(crate) fn token(&mut self, text: &'static str) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.token(text);
         } else if let Some(printer) = &mut self.printer {
             match *text.as_bytes() {
@@ -270,7 +281,7 @@ impl<'o> Sink<'o> {
     }
 
     pub(crate) fn line(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.line(Line::Space);
         } else if self.flat_groups > 0 {
             self.token(" ");
@@ -280,7 +291,7 @@ impl<'o> Sink<'o> {
     }
 
     pub(crate) fn soft_line(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.line(Line::Soft);
         } else if self.flat_groups == 0 {
             self.write_line_break();
@@ -288,7 +299,7 @@ impl<'o> Sink<'o> {
     }
 
     pub(crate) fn hard_line(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.hard_line();
         } else if self.flat_groups > 0 {
             self.needs_document = true;
@@ -299,14 +310,14 @@ impl<'o> Sink<'o> {
 
     /// `literallineWithoutBreakParent`
     pub(crate) fn literal_line(&mut self) {
-        match self.is_document {
-            true => self.elements.line(Line::Literal),
-            false => self.needs_document = true,
+        match self.target {
+            Target::Document => self.elements.line(Line::Literal),
+            Target::Output => self.needs_document = true,
         }
     }
 
     pub(crate) fn break_parent(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.break_parent();
         } else if self.flat_groups > 0 {
             self.needs_document = true;
@@ -315,14 +326,14 @@ impl<'o> Sink<'o> {
 
     pub(crate) fn line_suffix_boundary(&mut self) {
         // There's never a line suffix when writing straight to the output.
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.line_suffix_boundary();
         }
     }
 
     /// `ifBreak(text)`
     pub(crate) fn if_break(&mut self, text: &'static str) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.start_if_break(0);
             self.elements.text(text.as_bytes());
             self.elements.otherwise();
@@ -333,7 +344,7 @@ impl<'o> Sink<'o> {
     }
 
     pub(crate) fn start_group(&mut self, should_break: bool) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.start_group(Group {
                 should_break,
                 ..Group::default()
@@ -348,14 +359,14 @@ impl<'o> Sink<'o> {
     }
 
     pub(crate) fn end_group(&mut self) {
-        match self.is_document {
-            true => self.elements.end_group(),
-            false => self.flat_groups = self.flat_groups.saturating_sub(1),
+        match self.target {
+            Target::Document => self.elements.end_group(),
+            Target::Output => self.flat_groups = self.flat_groups.saturating_sub(1),
         }
     }
 
     pub(crate) fn start_indent(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.start_indent(IndentCommand::Indent);
         } else if self.flat_groups == 0
             && let Some(printer) = &mut self.printer
@@ -366,7 +377,7 @@ impl<'o> Sink<'o> {
     }
 
     pub(crate) fn start_dedent(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.start_indent(IndentCommand::Dedent);
         } else if self.flat_groups == 0
             && let Some(printer) = &mut self.printer
@@ -378,7 +389,7 @@ impl<'o> Sink<'o> {
 
     /// Ends an `indent` or a `dedent`.
     pub(crate) fn end_indent(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.end_indent();
         } else if self.flat_groups == 0 {
             self.indent = self.outer_indents.pop().unwrap_or(0);
@@ -387,7 +398,7 @@ impl<'o> Sink<'o> {
 
     /// Starts a `fill` and its first item.
     pub(crate) fn start_fill(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.start_fill();
             self.elements.start_item();
         } else if self.flat_groups == 0 {
@@ -398,7 +409,7 @@ impl<'o> Sink<'o> {
 
     /// Ends an item, writes `separator` and starts the next item.
     pub(crate) fn fill_separator(&mut self, separator: Separator) {
-        if !self.is_document {
+        if self.target == Target::Output {
             return match separator {
                 Separator::Line | Separator::DedentedLine => self.token(" "),
                 Separator::SoftLine => {}
@@ -429,20 +440,20 @@ impl<'o> Sink<'o> {
 
     /// See `Elements::nest_fill`.
     pub(crate) fn nest_fill(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.nest_fill();
         }
     }
 
     /// Inserts an empty item and a `hardline` separator before the `fill`'s items.
     pub(crate) fn start_fill_with_hard_line(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.start_fill_with_hard_line();
         }
     }
 
     pub(crate) fn end_fill(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.end_item();
             match self.is_cleaned {
                 true => self.elements.end_cleaned_fill(),
@@ -453,35 +464,35 @@ impl<'o> Sink<'o> {
 
     /// Ends a `fill`, but turns it into a plain array of its items.
     pub(crate) fn end_fill_as_array(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.end_item();
             self.elements.end_fill_as_array();
         }
     }
 
     pub(crate) fn start_line_suffix(&mut self) {
-        match self.is_document {
-            true => self.elements.start_line_suffix(),
-            false => self.needs_document = true,
+        match self.target {
+            Target::Document => self.elements.start_line_suffix(),
+            Target::Output => self.needs_document = true,
         }
     }
 
     pub(crate) fn end_line_suffix(&mut self) {
-        if self.is_document {
+        if self.target == Target::Document {
             self.elements.end_line_suffix();
         }
     }
 
     /// Starts a region that `removeLines` is applied to.
     pub(crate) fn start_without_lines(&mut self) {
-        match self.is_document {
-            true => self.without_lines.push(self.elements.position()),
-            false => self.needs_document = true,
+        match self.target {
+            Target::Document => self.without_lines.push(self.elements.position()),
+            Target::Output => self.needs_document = true,
         }
     }
 
     pub(crate) fn end_without_lines(&mut self) {
-        if self.is_document
+        if self.target == Target::Document
             && let Some(start) = self.without_lines.pop()
         {
             self.elements.remove_lines_from(start);

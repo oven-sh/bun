@@ -22,12 +22,7 @@ fn kind_at(text: &[u8], start: u32, end: u32) -> Option<QualifierKind> {
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline]
     pub(super) fn has_qualifiers(&self) -> bool {
-        let dialect = &self.options.dialect;
-        !self.options.is_javascript
-            && !self.is_flow()
-            && !dialect.oxc
-            && !dialect.babel
-            && !dialect.typescript_5
+        !self.options.language.is_javascript() && !self.options.dialect.is_typescript_5()
     }
 
     fn qualifier_kind(&self) -> Option<QualifierKind> {
@@ -142,6 +137,46 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         });
     }
 
+    /// Steps over a token, or over a whole template. Where an expression can start, a `/` starts a regular expression.
+    fn step_over_token(&mut self) {
+        // The open braces in each substitution.
+        let mut open: Vec<u32> = Vec::new();
+        loop {
+            match (self.token(), open.last_mut()) {
+                (T::TemplateHead, _) => open.push(0),
+                (T::OpenBrace, Some(braces)) => *braces += 1,
+                (T::CloseBrace, Some(0)) => {
+                    self.lx.rescan_template_continuation();
+                    if self.token() == T::TemplateTail {
+                        open.pop();
+                    }
+                }
+                (T::CloseBrace, Some(braces)) => *braces -= 1,
+                _ => {}
+            }
+            let ends_operand = self.token().is_identifier_or_keyword()
+                || matches!(
+                    self.token(),
+                    T::Number
+                        | T::BigInt
+                        | T::String
+                        | T::Regex
+                        | T::NoSubstitutionTemplate
+                        | T::TemplateTail
+                        | T::CloseBrace
+                        | T::CloseParen
+                        | T::CloseBracket
+                );
+            self.next();
+            if !ends_operand && matches!(self.token(), T::Slash | T::SlashEquals) {
+                self.lx.rescan_slash();
+            }
+            if open.is_empty() || self.token() == T::Eof || self.has_failed() {
+                return;
+            }
+        }
+    }
+
     /// `f on grant`, `args.every(isSafe) on value`
     fn refined_function(&mut self) {
         let mut depth = 0;
@@ -160,7 +195,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 _ => {}
             }
-            self.next();
+            self.step_over_token();
             if self.has_failed() {
                 return;
             }
@@ -187,7 +222,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.expect(close);
                 return;
             }
-            self.next();
+            self.step_over_token();
             if depth == 0 || self.has_failed() {
                 return;
             }
@@ -222,7 +257,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::Eof | T::Semicolon => break,
                 _ => {}
             }
-            self.next();
+            self.step_over_token();
             if self.has_failed() {
                 break;
             }

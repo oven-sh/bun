@@ -106,6 +106,22 @@ impl ReactCompilerMode {
     }
 }
 
+/// What a file is to `bun test`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestRunRole {
+    None,
+    Import,
+    /// A test file or a preload.
+    EntryPoint,
+}
+
+impl TestRunRole {
+    #[inline]
+    pub fn injects_globals(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServerComponentsMode {
     /// Server components is disabled, strings "use client" and "use server" mean nothing.

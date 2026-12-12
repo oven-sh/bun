@@ -106,7 +106,7 @@ fn fix<'a>(
             let name = interface.type_params().angle_brackets_span().map_or(name, |it| name.to(it));
             suggestion = [&b"type "[..], file.slice(name), b" = ", &suggestion[..]].concat();
             // oxlint always ends the alias with `;`.
-            if is_terminated || file.language().is_oxlint {
+            if is_terminated || file.language().is_oxlint() {
                 suggestion.push(b';');
             }
             let statement = interface.stmt();
@@ -151,7 +151,7 @@ fn check_member<'a>(member: Member<'a>, owner: Owner<'a>, cx: &Cx<'a, PreferFunc
                 let report = cx.report(this, UNEXPECTED_THIS_ON_FUNCTION_ONLY_INTERFACE);
                 let report = report.data("interfaceName", interface.name());
                 // For oxlint's help text.
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     report.data("suggestion", function_type(member, return_type).unwrap_or_default());
                 }
                 return;
@@ -163,9 +163,9 @@ fn check_member<'a>(member: Member<'a>, owner: Owner<'a>, cx: &Cx<'a, PreferFunc
         .report(member, FUNCTION_TYPE_OVER_CALLABLE_TYPE)
         .data("literalOrInterface", phrase);
     // For oxlint's help text.
-    let report = match cx.language().is_oxlint {
-        true => report.data("suggestion", function_type(member, return_type).unwrap_or_default()),
-        false => report,
+    let report = match cx.language().tool() {
+        Tool::Oxlint => report.data("suggestion", function_type(member, return_type).unwrap_or_default()),
+        Tool::Eslint => report,
     };
     if !is_default_export {
         let is_safe = || match owner {
@@ -226,7 +226,7 @@ impl Rule for PreferFunctionType {
         if let Some(member) = members.first()
             && members.len() == 1
             && matches!(member.kind(), MemberKind::CallSignature | MemberKind::ConstructSignature)
-            && (!cx.language().is_oxlint || oxlint_checks_literal(literal))
+            && (!cx.language().is_oxlint() || oxlint_checks_literal(literal))
         {
             check_member(member, Owner::TypeLiteral(literal), cx);
         }

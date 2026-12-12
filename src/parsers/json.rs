@@ -1268,7 +1268,7 @@ mod tests {
     }
 
     fn estring_to_string(s: &E::String) -> String {
-        if s.is_utf16 {
+        if s.is_utf16() {
             String::from_utf16(s.slice16()).expect("invalid utf16 in EString")
         } else {
             String::from_utf8(s.data.to_vec()).expect("invalid utf8 in EString")

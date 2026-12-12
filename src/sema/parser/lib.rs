@@ -21,7 +21,7 @@ mod token;
 
 pub use names::FileAtoms;
 pub use parser::may_declare_origins;
-pub use parser::{AppendedExpression, AppendedExpressionFilter, keyword_suggestion};
+pub use parser::{AppendedExpression, AppendedExpressionFilter, AppendedKind, keyword_suggestion};
 
 use bun_sema::atom::Intern;
 use bun_sema::hir::FileBuilder;
@@ -126,17 +126,44 @@ impl Rejected {
     }
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub enum Language {
+    /// JavaScript without JSX, as in a [`Part`].
+    Js,
+    /// `.js`, `.jsx`, `.mjs`, `.cjs`
+    Jsx,
+    /// `.json`: `parseJSONText`. It counts as JavaScript with JSX, as in `initializeState`.
+    Json,
+    Tsx,
+    #[default]
+    Ts,
+    /// `.d.ts` and the like.
+    Declaration,
+}
+
+impl Language {
+    #[inline(always)]
+    pub(crate) fn is_javascript(self) -> bool {
+        matches!(self, Language::Js | Language::Jsx | Language::Json)
+    }
+
+    /// JavaScript, but not JSON.
+    #[inline(always)]
+    pub(crate) fn is_javascript_code(self) -> bool {
+        matches!(self, Language::Js | Language::Jsx)
+    }
+
+    /// JSX is part of the grammar and `<T>e` isn't.
+    #[inline(always)]
+    pub(crate) fn has_jsx(self) -> bool {
+        matches!(self, Language::Jsx | Language::Json | Language::Tsx)
+    }
+}
+
 /// Parser options.
 #[derive(Copy, Clone, Default)]
 pub struct Options {
-    /// `.d.ts` and the like.
-    pub is_declaration_file: bool,
-    /// JSX is part of the grammar and `<T>e` isn't.
-    pub is_jsx: bool,
-    /// `.js`, `.jsx`, `.mjs`, `.cjs`
-    pub is_javascript: bool,
-    /// `.json`: `parseJSONText`. Set together with `is_javascript` and `is_jsx`, as in `initializeState`.
-    pub is_json: bool,
+    pub language: Language,
     /// The top level isn't an await context.
     pub await_is_a_name: bool,
     /// For oxc, in a file whose name doesn't tell whether it's a module or a script. Until something marks it as a
@@ -155,7 +182,7 @@ pub struct Options {
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
     /// Accepts `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript rejects since 7.1, as
-    /// `Dialect::typescript_5` does.
+    /// `Dialect::is_typescript_5` does.
     pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,
@@ -224,6 +251,15 @@ pub struct Scratch {
     recorded_first_parse: parser::FirstParse,
 }
 
+/// The order in which an error counts as the first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrder {
+    /// As the parser reported them.
+    Reported,
+    /// As they stand in the text.
+    Text,
+}
+
 impl Scratch {
     /// Keeps `file` so the next file can reuse its lists.
     pub fn recycle(&mut self, file: Box<FileBuilder>) {
@@ -231,10 +267,10 @@ impl Scratch {
     }
 
     /// Returns an error the parser reported in the last rejected text (`len` bytes long) before it gave up, if any:
-    /// either the first in the text or the first reported.
+    /// the first one in `order`.
     pub fn error_before_rejection(
         &self,
-        is_first_in_text: bool,
+        order: ErrorOrder,
         len: usize,
     ) -> Option<&bun_sema::hir::Diagnostic> {
         let errors = self.recycled.iter().flat_map(|it| &it.diagnostics);
@@ -242,9 +278,9 @@ impl Scratch {
         let mut errors = errors.filter(|it| {
             it.kind == bun_sema::hir::DiagnosticKind::Parse && (it.start as usize) < len
         });
-        match is_first_in_text {
-            true => errors.min_by_key(|it| it.start),
-            false => errors.next(),
+        match order {
+            ErrorOrder::Text => errors.min_by_key(|it| it.start),
+            ErrorOrder::Reported => errors.next(),
         }
     }
 
@@ -279,7 +315,7 @@ pub(crate) fn parse(
         return Ok(parsed);
     }
     let can_read_jsdoc =
-        options.reads_jsdoc && !options.is_javascript && !options.is_declaration_file;
+        options.reads_jsdoc && matches!(options.language, Language::Ts | Language::Tsx);
     // Whether the comments of a TypeScript file get read depends on all of its comments. The text says what it will
     // most likely be, and the comments that the parse has found say whether that was right.
     if can_read_jsdoc
@@ -347,7 +383,7 @@ pub fn appears_to_be_binary(text: &[u8], is_jsx: bool) -> bool {
         return false;
     }
     let options = Options {
-        is_jsx,
+        language: if is_jsx { Language::Tsx } else { Language::Ts },
         recovers: true,
         compiles: true,
         ..Options::default()

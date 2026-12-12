@@ -8,7 +8,8 @@ use super::related::FileSpan;
 use super::shape::{SpreadSymbolOptions, assignment_declaration};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent, ScopeId, UNREACHABLE};
-use crate::program::{EntityNameLookup, alias_like_expression};
+use crate::check::services::SignatureKind;
+use crate::program::{EntityNameLookup, TransientKind, alias_like_expression};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -20,6 +21,13 @@ pub(super) struct WideningContext<'p> {
     resolved_properties: Option<Rc<[&'p Prop<'p>]>>,
     child_contexts: FxHashMap<Atom, usize>,
     widened_types: FxHashMap<TypeId, TypeId>,
+}
+
+/// The result of `checkAndAggregateReturnExpressionTypes`.
+enum ReturnExpressionTypes {
+    /// The function never returns.
+    Never,
+    Types(SmallVec<[TypeId; 4]>),
 }
 
 /// The result of `resolveAlias`.
@@ -177,12 +185,36 @@ pub(super) enum IterationUse {
     AsyncGeneratorReturnType,
 }
 
+/// `syncIterationTypesResolver` or `asyncIterationTypesResolver`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IterationProtocol {
+    Sync,
+    Async,
+}
+
+impl IterationProtocol {
+    /// `[Symbol.iterator]` or `[Symbol.asyncIterator]`
+    fn method_name(self) -> Atom {
+        match self {
+            IterationProtocol::Async => known::sym_async_iterator,
+            IterationProtocol::Sync => known::sym_iterator,
+        }
+    }
+
+    /// The protocol of a generator with these modifiers.
+    pub(super) fn of(flags: Flags) -> IterationProtocol {
+        match flags.contains(Flags::ASYNC) {
+            true => IterationProtocol::Async,
+            false => IterationProtocol::Sync,
+        }
+    }
+}
+
 impl IterationUse {
-    fn yield_star(is_async: bool) -> IterationUse {
-        if is_async {
-            IterationUse::AsyncYieldStar
-        } else {
-            IterationUse::YieldStar
+    fn yield_star(protocol: IterationProtocol) -> IterationUse {
+        match protocol {
+            IterationProtocol::Async => IterationUse::AsyncYieldStar,
+            IterationProtocol::Sync => IterationUse::YieldStar,
         }
     }
 
@@ -243,15 +275,15 @@ impl IterationUse {
 }
 
 /// The global types whose type arguments are the iteration types of an iterable (`getIterationTypesOfIterableFast`).
-fn global_iterables(is_async: bool) -> [Atom; 4] {
-    match is_async {
-        true => [
+fn global_iterables(protocol: IterationProtocol) -> [Atom; 4] {
+    match protocol {
+        IterationProtocol::Async => [
             known::AsyncIterable,
             known::AsyncIteratorObject,
             known::AsyncIterableIterator,
             known::AsyncGenerator,
         ],
-        false => [
+        IterationProtocol::Sync => [
             known::Iterable,
             known::IteratorObject,
             known::IterableIterator,
@@ -261,15 +293,15 @@ fn global_iterables(is_async: bool) -> [Atom; 4] {
 }
 
 /// The global types whose type arguments are the iteration types of an iterator (`getIterationTypesOfIteratorFast`).
-fn global_iterators(is_async: bool) -> [Atom; 4] {
-    match is_async {
-        true => [
+fn global_iterators(protocol: IterationProtocol) -> [Atom; 4] {
+    match protocol {
+        IterationProtocol::Async => [
             known::AsyncIterator,
             known::AsyncIteratorObject,
             known::AsyncIterableIterator,
             known::AsyncGenerator,
         ],
-        false => [
+        IterationProtocol::Sync => [
             known::Iterator,
             known::IteratorObject,
             known::IterableIterator,
@@ -1085,13 +1117,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `cloneTypeAsModuleType` assigns the type of the symbol it creates. A symbol created by
         // `combineValueAndTypeSymbols` has the type of the value.
-        if let Some((alias, is_combined)) = self.files().alias_of_transient_symbol(sym)
-            && let Some(ty) = if is_combined {
-                self.symbol_from_variable(alias).map(|(object, name)| {
-                    self.type_of_alias_target(AliasTarget::Property(object, name, None))
-                })
-            } else {
-                self.type_of_namespace_import(alias)
+        if let Some((alias, kind)) = self.files().alias_of_transient_symbol(sym)
+            && let Some(ty) = match kind {
+                TransientKind::Combined => {
+                    self.symbol_from_variable(alias).map(|(object, name)| {
+                        self.type_of_alias_target(AliasTarget::Property(object, name, None))
+                    })
+                }
+                TransientKind::ModuleClone => self.type_of_namespace_import(alias),
             }
         {
             return ty;
@@ -1299,14 +1332,14 @@ impl<'p, 's> Checker<'p, 's> {
         // The aliases from `alias` to `at`. `resolveIndirectionAlias`: each is being resolved while
         // the next one is. They're only entered where a type is requested.
         let mut resolving: SmallVec<[Sym; 4]> = SmallVec::new();
-        // Every alias in a cycle `is_circular`, so the walk ends.
+        // Every alias in a cycle has a `circularity`, so the walk ends.
         loop {
             if !files.flags(at).contains(SymFlags::ALIAS) {
                 return AliasTarget::Symbol(at);
             }
             let links = files.alias_links(at);
             if !dont_resolve_alias {
-                if links.is_circular {
+                if links.circularity.is_some() {
                     return AliasTarget::Unknown;
                 }
                 resolving.push(at);
@@ -1758,10 +1791,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// The `valueSymbol` of a `combined` symbol, if it's an alias. `combined` is then an alias for its target too.
     pub(super) fn alias_in_combined_symbol(&mut self, combined: Sym) -> Option<Sym> {
         let files = self.files();
-        let (import, is_combined) = files.alias_of_transient_symbol(combined)?;
-        if !is_combined {
+        let (import, TransientKind::Combined) = files.alias_of_transient_symbol(combined)? else {
             return None;
-        }
+        };
         let (object, name) = self.symbol_from_variable(import)?;
         let symbol = self.symbol_declaring_property(object, name)?;
         files.is_non_local_alias(symbol).then_some(symbol)
@@ -1835,8 +1867,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(self.intern(TypeData::Anon {
                 origin: Origin::Namespace {
                     module: value,
-                    with_default: true,
-                    is_default_only: true,
+                    default: SyntheticDefault::Only,
                     originating_import: sym,
                 },
                 mapper: MapperId::IDENTITY,
@@ -1849,8 +1880,8 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         // `hasSignatures(typ) || getPropertyOfTypeEx(typ, "default", ..) != nil || isEsmCjsRef`
-        if self.signatures(ty, false).is_empty()
-            && self.signatures(ty, true).is_empty()
+        if self.signatures(ty, SignatureKind::Call).is_empty()
+            && self.signatures(ty, SignatureKind::Construct).is_empty()
             && self
                 .get_property_of_type_ex(ty, known::default, true)
                 .is_none()
@@ -1858,12 +1889,14 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return None;
         }
-        let with_default = self.has_synthetic_default_import_type(ty, file, module);
+        let default = match self.has_synthetic_default_import_type(ty, file, module) {
+            true => SyntheticDefault::Overrides,
+            false => SyntheticDefault::Absent,
+        };
         Some(self.intern(TypeData::Anon {
             origin: Origin::Namespace {
                 module: value,
-                with_default,
-                is_default_only: false,
+                default,
                 originating_import: sym,
             },
             mapper: MapperId::IDENTITY,
@@ -1879,6 +1912,9 @@ impl<'p, 's> Checker<'p, 's> {
         usage: impl crate::program::Usage,
         module: Sym,
     ) -> bool {
+        if self.files().has_disputed_synthetic_default(module) {
+            return self.has_disputed_synthetic_default_import_type(ty, usage, module);
+        }
         if let Some(&known) = self.synthetic_default_import_types.get(&ty) {
             return known;
         }
@@ -1889,6 +1925,28 @@ impl<'p, 's> Checker<'p, 's> {
                 .insert(ty, has_synthetic_default);
         }
         has_synthetic_default
+    }
+
+    /// The first use in program order decides.
+    fn has_disputed_synthetic_default_import_type(
+        &mut self,
+        ty: TypeId,
+        usage: impl crate::program::Usage,
+        module: Sym,
+    ) -> bool {
+        self.note_disputed_synthetic_default();
+        if let Some(known) = self.p.disputed_synthetic_defaults.get(&self.task, &ty) {
+            return known;
+        }
+        let scope = self.begin_scope();
+        let answer = self.can_have_synthetic_default(usage, module);
+        self.task.discard_unless_first(|| false);
+        match self.end_scope_by_counters(scope) {
+            Ok(stored) => {
+                (self.p.disputed_synthetic_defaults).insert(&self.task, ty, answer, stored)
+            }
+            Err(_) => answer,
+        }
     }
 
     /// `canHaveSyntheticDefault`. `resolveExportByName` of a module with `export =` looks up a
@@ -2092,7 +2150,7 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(
             origin,
             Origin::Namespace {
-                with_default: true,
+                default: SyntheticDefault::Overrides | SyntheticDefault::Only,
                 ..
             }
         )
@@ -2414,7 +2472,7 @@ impl<'p, 's> Checker<'p, 's> {
             let is_async = f.flags.contains(Flags::ASYNC);
             let is_generator = f.flags.contains(Flags::GENERATOR);
             let iteration = if is_generator {
-                self.iteration_types(returned, is_async)
+                self.iteration_types(returned, IterationProtocol::of(f.flags))
             } else {
                 None
             };
@@ -5680,39 +5738,54 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             FnBody::Block(_) => {
-                let (types, is_never_returning) =
+                let aggregated =
                     self.check_and_aggregate_return_expression_types(file, func, check_mode);
                 let returns_promise = is_async && !is_generator;
-                if is_never_returning {
-                    // "For an async function, the return type will not be never, but rather a Promise for never."
-                    if returns_promise {
-                        let error_node = self.span_of_signature_declaration(file, func);
-                        return self.create_promise_return_type(error_node, false, TypeId::NEVER);
+                match aggregated {
+                    ReturnExpressionTypes::Never => {
+                        // "For an async function, the return type will not be never, but rather a Promise for never."
+                        if returns_promise {
+                            let error_node = self.span_of_signature_declaration(file, func);
+                            return self.create_promise_return_type(
+                                error_node,
+                                PromiseSite::AsyncFunction,
+                                TypeId::NEVER,
+                            );
+                        }
+                        TypeId::NEVER
                     }
-                    TypeId::NEVER
-                } else if types.is_empty() {
-                    // `undefinedType` if the contextual return type includes `undefined`. A
-                    // generator that returns nothing returns `void`, regardless of the contextual
-                    // type.
-                    let expected = if is_generator {
-                        None
-                    } else {
-                        self.declared_or_contextual_return_type(file, func, ContextFlags::empty())
-                    };
-                    let expected = expected.map(|t| self.unwrap_return_type(file, func, t));
-                    let returned =
-                        if expected.is_some_and(|t| self.is_some_type_of_kind(t, tf::UNDEFINED)) {
+                    ReturnExpressionTypes::Types(types) if types.is_empty() => {
+                        // `undefinedType` if the contextual return type includes `undefined`. A
+                        // generator that returns nothing returns `void`, regardless of the contextual
+                        // type.
+                        let expected = if is_generator {
+                            None
+                        } else {
+                            self.declared_or_contextual_return_type(
+                                file,
+                                func,
+                                ContextFlags::empty(),
+                            )
+                        };
+                        let expected = expected.map(|t| self.unwrap_return_type(file, func, t));
+                        let returned = if expected
+                            .is_some_and(|t| self.is_some_type_of_kind(t, tf::UNDEFINED))
+                        {
                             TypeId::UNDEFINED
                         } else {
                             TypeId::VOID
                         };
-                    if returns_promise {
-                        let error_node = self.span_of_signature_declaration(file, func);
-                        return self.create_promise_return_type(error_node, false, returned);
+                        if returns_promise {
+                            let error_node = self.span_of_signature_declaration(file, func);
+                            return self.create_promise_return_type(
+                                error_node,
+                                PromiseSite::AsyncFunction,
+                                returned,
+                            );
+                        }
+                        returned
                     }
-                    returned
-                } else {
-                    self.union_reduced(&types)
+                    ReturnExpressionTypes::Types(types) => self.union_reduced(&types),
                 }
             }
         };
@@ -5750,6 +5823,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `checkAndAggregateYieldOperandTypes`
         let (mut yields, mut nexts) = (Vec::new(), Vec::new());
+        let protocol = IterationProtocol::of(f.flags);
         let mut yields_listed = crate::util::FxHashSet::default();
         let mut nexts_listed = crate::util::FxHashSet::default();
         for e in self.bound(file).ids(self.bound(file).yields_of(func)) {
@@ -5779,7 +5853,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.regular_in_const_context(file, value, ty)
             };
             let yielded =
-                self.get_yielded_type_of_yield_expression(file, e, operand, TypeId::ANY, is_async);
+                self.get_yielded_type_of_yield_expression(file, e, operand, TypeId::ANY, protocol);
             if let Some(ty) = yielded
                 && !crate::util::is_listed(&yields, &mut yields_listed, ty)
             {
@@ -5787,7 +5861,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // The next type: the contextual types of the `yield` expressions.
             let next = if star {
-                let usage = IterationUse::yield_star(is_async);
+                let usage = IterationUse::yield_star(protocol);
                 let error_node = value
                     .is_some()
                     .then(|| self.span_of_parenthesized_expr(file, value));
@@ -5826,7 +5900,7 @@ impl<'p, 's> Checker<'p, 's> {
                 false => self.return_type_of_contextual_signature(file, func),
             };
             let expected = expected.filter(|&t| !self.has_any_flag(t));
-            let expected = expected.and_then(|t| self.iteration_types(t, is_async));
+            let expected = expected.and_then(|t| self.iteration_types(t, protocol));
             if self.is_unit(yielded) {
                 yielded = self.widen_literal_for_context(yielded, expected.map(|t| t.yielded));
             }
@@ -5850,11 +5924,11 @@ impl<'p, 's> Checker<'p, 's> {
                     .declared_or_contextual_return_type(file, func, ContextFlags::empty())
                     .filter(|&t| !self.has_any_flag(t));
                 expected
-                    .and_then(|t| self.iteration_types(t, is_async))
+                    .and_then(|t| self.iteration_types(t, protocol))
                     .map_or(TypeId::UNKNOWN, |t| t.next)
             }
         };
-        self.generator_of(yielded, ret, next, is_async)
+        self.generator_of(yielded, ret, next, protocol)
     }
 
     /// True if the `yield` `e` is in a parameter of its function. `forEachYieldExpression` only
@@ -5890,14 +5964,13 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.instantiate_contextual_type(returned, file, owner, ContextFlags::empty()))
     }
 
-    /// `checkAndAggregateReturnExpressionTypes`: the types of the returned expressions, and whether
-    /// the function never returns.
+    /// `checkAndAggregateReturnExpressionTypes`
     fn check_and_aggregate_return_expression_types(
         &mut self,
         file: FileId,
         func: FnId,
         check_mode: CheckMode,
-    ) -> (SmallVec<[TypeId; 4]>, bool) {
+    ) -> ReturnExpressionTypes {
         let hir = self.hir(file);
         let f = &hir[func];
         let info = self.bound(file).fns[func.idx()];
@@ -5953,7 +6026,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 self.discard_task_unless_first();
             }
-            return (aggregated_types, true);
+            return ReturnExpressionTypes::Never;
         }
         if self.p.files.options.strict_null_checks
             && !aggregated_types.is_empty()
@@ -5962,7 +6035,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             aggregated_types.push(TypeId::UNDEFINED);
         }
-        (aggregated_types, false)
+        ReturnExpressionTypes::Types(aggregated_types)
     }
 
     /// `checkAndAggregateReturnExpressionTypes`: "Bare calls to this same function don't contribute
@@ -6135,6 +6208,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getAwaitedType`. `None` if awaiting `ty` is an error.
     pub(super) fn awaited_or_none(&mut self, ty: TypeId) -> Option<TypeId> {
         self.awaited_type_ex(ty, None)
+    }
+
+    fn awaited_if_async(
+        &mut self,
+        protocol: IterationProtocol,
+        ty: TypeId,
+        error: Option<(FileSpan, u32)>,
+    ) -> TypeId {
+        match protocol {
+            IterationProtocol::Async => self.awaited_type_ex(ty, error).unwrap_or(TypeId::ANY),
+            IterationProtocol::Sync => ty,
+        }
     }
 
     /// `getAwaitedTypeEx`. `error` is `errorNode` and `diagnosticMessage`.
@@ -6412,7 +6497,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `TypeFactsNEUndefinedOrNull`
         let then = self.filter(then, |c, m| !c.is_nullish(m));
-        !self.signatures(then, false).is_empty()
+        !self.signatures(then, SignatureKind::Call).is_empty()
     }
 
     /// `getPromisedTypeOfPromise`: the parameter type of the callback passed to `ty.then`. `None`
@@ -6451,7 +6536,7 @@ impl<'p, 's> Checker<'p, 's> {
         // The call signatures of `then` on `ty`.
         let mut callbacks: SmallVec<[TypeId; 4]> = SmallVec::new();
         let mut this_type_for_error = None;
-        for sig in self.signatures(then, false) {
+        for sig in self.signatures(then, SignatureKind::Call) {
             if let Some(this) = self.sig_this_type(sig)
                 && this != TypeId::VOID
                 && !self.is_subtype(ty, this)
@@ -6475,7 +6560,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let mut values: SmallVec<[TypeId; 4]> = SmallVec::new();
-        for callback in self.signatures(on_fulfilled, false) {
+        for callback in self.signatures(on_fulfilled, SignatureKind::Call) {
             values.push(self.type_of_first_parameter(callback));
         }
         if values.is_empty() {
@@ -6686,18 +6771,18 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(func) = self.containing_generator(file, e) else {
             return TypeId::ANY;
         };
-        let is_async = self.hir(file)[func].flags.contains(Flags::ASYNC);
+        let protocol = IterationProtocol::of(self.hir(file)[func].flags);
         // "There is no point in doing an assignability check if the function has no explicit return type"
         let mut return_type = self.return_type_from_annotation(file, func);
         if let Some(declared) = return_type
             && self.is_union(declared)
         {
             return_type = Some(self.filter(declared, |c, t| {
-                c.check_generator_instantiation_assignability_to_return_type(t, is_async, None)
+                c.check_generator_instantiation_assignability_to_return_type(t, protocol, None)
             }));
         }
         let iteration_types = match return_type {
-            Some(it) => self.iteration_type_of_generator_function_return_type(it, is_async),
+            Some(it) => self.iteration_type_of_generator_function_return_type(it, protocol),
             None => Iter3::default(),
         };
         let yielded_type = self.get_yielded_type_of_yield_expression(
@@ -6705,7 +6790,7 @@ impl<'p, 's> Checker<'p, 's> {
             e,
             yield_expression_type,
             iteration_types.n.unwrap_or(TypeId::ANY),
-            is_async,
+            protocol,
         );
         if return_type.is_some()
             && let Some(yielded_type) = yielded_type
@@ -6722,7 +6807,7 @@ impl<'p, 's> Checker<'p, 's> {
             );
         }
         if star {
-            let usage = IterationUse::yield_star(is_async);
+            let usage = IterationUse::yield_star(protocol);
             let error_node = value
                 .is_some()
                 .then(|| self.span_of_parenthesized_expr(file, value));
@@ -6734,7 +6819,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `getContextualIterationType`
         let contextual = self.declared_or_contextual_return_type(file, func, ContextFlags::empty());
-        let types = contextual.map(|it| self.generator_return_types(it, is_async));
+        let types = contextual.map(|it| self.generator_return_types(it, protocol));
         if let Some(next) = types.and_then(|it| it.n) {
             return next;
         }
@@ -6750,25 +6835,25 @@ impl<'p, 's> Checker<'p, 's> {
         node: ExprId,
         expression_type: TypeId,
         sent_type: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> Option<TypeId> {
         let ExprKind::Yield { value, star } = self.hir(file)[node].kind else {
             return None;
         };
-        if !star && !is_async {
+        if !star && protocol == IterationProtocol::Sync {
             return Some(expression_type);
         }
         let error_node = self.error_node_of_yield(file, node, value);
         // "A `yield*` expression effectively yields everything that its operand yields"
         let yielded_type = if star {
             // `checkIteratedTypeOrElementType`
-            let usage = IterationUse::yield_star(is_async);
+            let usage = IterationUse::yield_star(protocol);
             self.iterated_type_or_element_type(usage, expression_type, sent_type, Some(error_node))
                 .unwrap_or(TypeId::ANY)
         } else {
             expression_type
         };
-        if !is_async {
+        if protocol == IterationProtocol::Sync {
             return Some(yielded_type);
         }
         let message = if star { 1322 } else { 1321 };
@@ -6795,10 +6880,10 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn check_generator_instantiation_assignability_to_return_type(
         &mut self,
         return_type: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
         error_node: Option<FileSpan>,
     ) -> bool {
-        let generator = self.generator_instantiation_of_return_type(return_type, is_async);
+        let generator = self.generator_instantiation_of_return_type(return_type, protocol);
         self.check_type_assignable_to(generator, return_type, error_node, None)
     }
 
@@ -6807,15 +6892,15 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn generator_instantiation_of_return_type(
         &mut self,
         return_type: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> TypeId {
-        let types = self.iteration_type_of_generator_function_return_type(return_type, is_async);
+        let types = self.iteration_type_of_generator_function_return_type(return_type, protocol);
         let yielded = types.y.unwrap_or(TypeId::ANY);
         self.generator_of(
             yielded,
             types.r.unwrap_or(yielded),
             types.n.unwrap_or(TypeId::UNKNOWN),
-            is_async,
+            protocol,
         )
     }
 
@@ -6823,8 +6908,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// generator function whose declared return type is `ty`. `None` if `ty` is neither an iterable
     /// nor an iterator. If only some of the three exist, callers get `any` for a missing one, and
     /// `unknown` for a missing next type.
-    pub fn iteration_types(&mut self, ty: TypeId, is_async: bool) -> Option<IterationTypes> {
-        let types = self.generator_return_types(ty, is_async);
+    pub fn iteration_types(
+        &mut self,
+        ty: TypeId,
+        protocol: IterationProtocol,
+    ) -> Option<IterationTypes> {
+        let types = self.generator_return_types(ty, protocol);
         types.has_types().then(|| IterationTypes {
             yielded: types.y.unwrap_or(TypeId::ANY),
             returned: types.r.unwrap_or(TypeId::ANY),
@@ -6837,27 +6926,30 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn iteration_type_of_generator_function_return_type(
         &mut self,
         return_type: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> Iter3 {
         if self.is_any(return_type) {
             Iter3::default()
         } else {
-            self.generator_return_types(return_type, is_async)
+            self.generator_return_types(return_type, protocol)
         }
     }
 
     /// `getIterationTypesOfGeneratorFunctionReturnType`: missing types stay missing.
-    pub(super) fn generator_return_types(&mut self, ty: TypeId, is_async: bool) -> Iter3 {
-        let usage = if is_async {
-            IterationUse::AsyncGeneratorReturnType
-        } else {
-            IterationUse::GeneratorReturnType
+    pub(super) fn generator_return_types(
+        &mut self,
+        ty: TypeId,
+        protocol: IterationProtocol,
+    ) -> Iter3 {
+        let usage = match protocol {
+            IterationProtocol::Async => IterationUse::AsyncGeneratorReturnType,
+            IterationProtocol::Sync => IterationUse::GeneratorReturnType,
         };
         let types = self.iterable_types(ty, usage, None);
         if types.has_types() {
             types
         } else {
-            self.iterator_types(ty, is_async, None, None)
+            self.iterator_types(ty, protocol, None, None)
         }
     }
 
@@ -6915,7 +7007,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && first == asked_before
                     && self.is_iterable_by_default_library(part)
                 {
-                    self.iterable_types_slow(part, false, None, &mut Vec::new());
+                    self.iterable_types_slow(part, IterationProtocol::Sync, None, &mut Vec::new());
                 }
             }
         }
@@ -6925,15 +7017,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// the iteration types of `ty`: it's the type of the `[Symbol.iterator]` of `ty`, or of the `next`, `return` or
     /// `throw` of the iterator that it returns, unless the type arguments of that one are the iteration types.
     pub(super) fn is_asked_by_iteration(&mut self, method: TypeId, ty: TypeId) -> bool {
-        for is_async in [true, false] {
-            let names = global_iterables(is_async);
-            if self.iteration_type_arguments(ty, names, is_async).is_some() {
+        for protocol in [IterationProtocol::Async, IterationProtocol::Sync] {
+            let names = global_iterables(protocol);
+            if self.iteration_type_arguments(ty, names, protocol).is_some() {
                 continue;
             }
-            let name = match is_async {
-                true => known::sym_async_iterator,
-                false => known::sym_iterator,
-            };
+            let name = protocol.method_name();
             let Some((iterate, false)) = self.declared_property(ty, name) else {
                 continue;
             };
@@ -6945,7 +7034,7 @@ impl<'p, 's> Checker<'p, 's> {
                 continue;
             }
             let mut iterators = Vec::new();
-            for sig in self.signatures(iterate, false) {
+            for sig in self.signatures(iterate, SignatureKind::Call) {
                 let params = self.sig_params_with_first(sig, 0);
                 if self.min_argument_count_for(Some(sig), &params) == 0 {
                     iterators.push(self.sig_return(sig));
@@ -6953,7 +7042,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             if !iterators.is_empty() {
                 let iterator = self.intersection(&iterators);
-                if self.is_asked_of_iterator(method, iterator, is_async) {
+                if self.is_asked_of_iterator(method, iterator, protocol) {
                     return true;
                 }
             }
@@ -6962,10 +7051,15 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The part of `is_asked_by_iteration` for the iterator.
-    fn is_asked_of_iterator(&mut self, method: TypeId, iterator: TypeId, is_async: bool) -> bool {
-        let names = global_iterators(is_async);
+    fn is_asked_of_iterator(
+        &mut self,
+        method: TypeId,
+        iterator: TypeId,
+        protocol: IterationProtocol,
+    ) -> bool {
+        let names = global_iterators(protocol);
         if self.is_any(iterator)
-            || (self.iteration_type_arguments(iterator, names, is_async)).is_some()
+            || (self.iteration_type_arguments(iterator, names, protocol)).is_some()
         {
             return false;
         }
@@ -7028,8 +7122,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut diags = Vec::new();
         if asynchronous {
-            let names = global_iterables(true);
-            let types = self.iteration_types_of_global_reference(ty, names, true);
+            let names = global_iterables(IterationProtocol::Async);
+            let types =
+                self.iteration_types_of_global_reference(ty, names, IterationProtocol::Async);
             if types.has_types() {
                 return if for_of {
                     self.async_from_sync(types, error_node)
@@ -7037,17 +7132,20 @@ impl<'p, 's> Checker<'p, 's> {
                     types
                 };
             }
-            let types = self.iterable_types_slow(ty, true, error_node, &mut diags);
+            let types =
+                self.iterable_types_slow(ty, IterationProtocol::Async, error_node, &mut diags);
             if types.has_types() {
                 self.reported.append(&mut diags);
                 return types;
             }
         }
         if sync {
-            let names = global_iterables(false);
-            let mut types = self.iteration_types_of_global_reference(ty, names, false);
+            let names = global_iterables(IterationProtocol::Sync);
+            let mut types =
+                self.iteration_types_of_global_reference(ty, names, IterationProtocol::Sync);
             if !types.has_types() {
-                types = self.iterable_types_slow(ty, false, error_node, &mut diags);
+                types =
+                    self.iterable_types_slow(ty, IterationProtocol::Sync, error_node, &mut diags);
                 if types.has_types() {
                     self.reported.append(&mut diags);
                 }
@@ -7240,10 +7338,10 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         ty: TypeId,
         names: [Atom; 4],
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> Iter3 {
-        match self.iteration_type_arguments(ty, names, is_async) {
-            Some([y, r, n]) => self.resolved_iteration_types(y, r, n, is_async),
+        match self.iteration_type_arguments(ty, names, protocol) {
+            Some([y, r, n]) => self.resolved_iteration_types(y, r, n, protocol),
             None => Iter3::default(),
         }
     }
@@ -7254,7 +7352,7 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         ty: TypeId,
         names: [Atom; 4],
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> Option<[TypeId; 3]> {
         if !matches!(self.data(ty), TypeData::Ref { .. }) {
             return None;
@@ -7271,7 +7369,10 @@ impl<'p, 's> Checker<'p, 's> {
             b"StringIterator",
         ];
         const BUILTIN_ASYNC: [&[u8]; 1] = [b"ReadableStreamAsyncIterator"];
-        let builtin: &[&[u8]] = if is_async { &BUILTIN_ASYNC } else { &BUILTIN };
+        let builtin: &[&[u8]] = match protocol {
+            IterationProtocol::Async => &BUILTIN_ASYNC,
+            IterationProtocol::Sync => &BUILTIN,
+        };
         for &name in builtin {
             if let Some(name) = self.atoms().lookup(name)
                 && let Some(&[y]) = self.is_global_ref(ty, name, 1)
@@ -7289,9 +7390,9 @@ impl<'p, 's> Checker<'p, 's> {
         mut y: TypeId,
         mut r: TypeId,
         n: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> Iter3 {
-        if is_async {
+        if protocol == IterationProtocol::Async {
             y = self.awaited_or_none(y).unwrap_or(y);
             r = self.awaited_or_none(r).unwrap_or(r);
         }
@@ -7351,16 +7452,12 @@ impl<'p, 's> Checker<'p, 's> {
     fn iterable_types_slow(
         &mut self,
         ty: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
         error_node: Option<FileSpan>,
         diagnostic_output: &mut Vec<Reported>,
     ) -> Iter3 {
         // `getPropertyNameForKnownSymbolName`
-        let name = if is_async {
-            known::sym_async_iterator
-        } else {
-            known::sym_iterator
-        };
+        let name = protocol.method_name();
         let Some((method, false)) = self.declared_property(ty, name) else {
             return Iter3::default();
         };
@@ -7369,7 +7466,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // The intersection of the return types of its call signatures that accept zero arguments.
         let mut iterators = Vec::new();
-        let all_signatures = self.signatures(method, false);
+        let all_signatures = self.signatures(method, SignatureKind::Call);
         for &sig in &all_signatures {
             let params = self.sig_params_with_first(sig, 0);
             if self.min_argument_count_for(Some(sig), &params) == 0 {
@@ -7377,10 +7474,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if iterators.is_empty() {
-            let iterable = if is_async {
-                known::AsyncIterable
-            } else {
-                known::Iterable
+            let iterable = match protocol {
+                IterationProtocol::Async => known::AsyncIterable,
+                IterationProtocol::Sync => known::Iterable,
             };
             // `getGlobalIterableTypeChecked`
             if error_node.is_some()
@@ -7394,22 +7490,22 @@ impl<'p, 's> Checker<'p, 's> {
             return Iter3::default();
         }
         let iterator = self.intersection(&iterators);
-        self.iterator_types(iterator, is_async, error_node, Some(diagnostic_output))
+        self.iterator_types(iterator, protocol, error_node, Some(diagnostic_output))
     }
 
     /// `getIterationTypesOfIterator`
     pub(super) fn iterator_types(
         &mut self,
         ty: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
         error_node: Option<FileSpan>,
         mut diagnostic_output: Option<&mut Vec<Reported>>,
     ) -> Iter3 {
         if self.is_any(ty) {
             return Iter3::any(ty);
         }
-        let names = global_iterators(is_async);
-        let types = self.iteration_types_of_global_reference(ty, names, is_async);
+        let names = global_iterators(protocol);
+        let types = self.iteration_types_of_global_reference(ty, names, protocol);
         if types.has_types() {
             return types;
         }
@@ -7421,7 +7517,7 @@ impl<'p, 's> Checker<'p, 's> {
         ]
         .map(|which| {
             let output = diagnostic_output.as_deref_mut();
-            self.iteration_types_of_method(ty, is_async, which, error_node, output)
+            self.iteration_types_of_method(ty, protocol, which, error_node, output)
         });
         self.combine_iteration_types(&all)
     }
@@ -7431,7 +7527,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn iteration_types_of_method(
         &mut self,
         ty: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
         which: IteratorMethod,
         error_node: Option<FileSpan>,
         diagnostic_output: Option<&mut Vec<Reported>>,
@@ -7461,14 +7557,14 @@ impl<'p, 's> Checker<'p, 's> {
                 return Iter3::any(method);
             }
         }
-        let signatures = self.signatures(method, false);
+        let signatures = self.signatures(method, SignatureKind::Call);
         if signatures.is_empty() {
             if let Some(error_node) = error_node {
-                let code = match (is_next, is_async) {
-                    (true, false) => 2489,
-                    (true, true) => 2519,
-                    (false, false) => 2767,
-                    (false, true) => 2768,
+                let code = match (is_next, protocol) {
+                    (true, IterationProtocol::Sync) => 2489,
+                    (true, IterationProtocol::Async) => 2519,
+                    (false, IterationProtocol::Sync) => 2767,
+                    (false, IterationProtocol::Async) => 2768,
                 };
                 let diagnostic = self.new_diagnostic(error_node, code, &[Arg::Atom(name)]);
                 self.report_diagnostic(diagnostic, diagnostic_output);
@@ -7488,10 +7584,9 @@ impl<'p, 's> Checker<'p, 's> {
             let owner = self
                 .files()
                 .sym(of, self.bound(of).interface_symbol[interface.idx()]);
-            let (generator, iterator) = if is_async {
-                (known::AsyncGenerator, known::AsyncIterator)
-            } else {
-                (known::Generator, known::Iterator)
+            let (generator, iterator) = match protocol {
+                IterationProtocol::Async => (known::AsyncGenerator, known::AsyncIterator),
+                IterationProtocol::Sync => (known::Generator, known::Iterator),
             };
             // A method's mapper maps the type parameters of its enclosing declaration.
             let own = self.hir(of)[interface].type_params;
@@ -7538,28 +7633,21 @@ impl<'p, 's> Checker<'p, 's> {
                 // The parameter type of `next` isn't awaited. That of `return` is.
                 next = Some(parameter);
             } else {
-                returned.push(if is_async {
-                    self.awaited_type_ex(parameter, awaiting)
-                        .unwrap_or(TypeId::ANY)
-                } else {
-                    parameter
-                });
+                returned.push(self.awaited_if_async(protocol, parameter, awaiting));
             }
         }
         let result = self.intersection(&results);
-        let result = if is_async {
-            self.awaited_type_ex(result, awaiting)
-                .unwrap_or(TypeId::ANY)
-        } else {
-            result
-        };
+        let result = self.awaited_if_async(protocol, result, awaiting);
         let types = self.iteration_types_of_iterator_result(result);
         let mut yielded = types.y;
         if types.has_types() {
             returned.extend(types.r);
         } else {
             if let Some(error_node) = error_node {
-                let code = if is_async { 2547 } else { 2490 };
+                let code = match protocol {
+                    IterationProtocol::Async => 2547,
+                    IterationProtocol::Sync => 2490,
+                };
                 let diagnostic = self.new_diagnostic(error_node, code, &[Arg::Atom(name)]);
                 self.report_diagnostic(diagnostic, diagnostic_output);
             }

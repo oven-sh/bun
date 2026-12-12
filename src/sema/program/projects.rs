@@ -1,6 +1,6 @@
 use super::*;
-use crate::config;
-use crate::resolve::{node_module_path_parts, parent_directory};
+use crate::config::{self, ConfigErrorKind};
+use crate::resolve::{CaseSensitivity, node_module_path_parts, parent_directory};
 use std::sync::OnceLock;
 
 pub(super) struct Projects<'s> {
@@ -38,8 +38,8 @@ struct ReferencedProject {
 }
 
 impl Solution {
-    fn governing(&self, path: &[u8], is_case_sensitive: bool) -> Option<&Options> {
-        let path = to_path(path, is_case_sensitive);
+    fn governing(&self, path: &[u8], case_sensitivity: CaseSensitivity) -> Option<&Options> {
+        let path = to_path(path, case_sensitivity);
         let mut projects = self.projects.iter();
         projects
             .find(|project| project.files.contains(&*path))?
@@ -138,7 +138,7 @@ impl<'s> Projects<'s> {
             return Some(known);
         }
         let program = &context.options.config_path;
-        let answer = match is_same_path(&manifest_path, program, context.is_case_sensitive) {
+        let answer = match is_same_path(&manifest_path, program, context.case_sensitivity) {
             true => ConfigAnswer::Program,
             false => {
                 let scratch = Session::new();
@@ -169,7 +169,7 @@ impl<'s> Projects<'s> {
         };
         match nearest {
             Governing::EveryFile(options) => options,
-            Governing::FileByFile(solution) => solution.governing(path, context.is_case_sensitive),
+            Governing::FileByFile(solution) => solution.governing(path, context.case_sensitivity),
         }
     }
 
@@ -207,7 +207,7 @@ impl<'s> Projects<'s> {
         config_path: &[u8],
     ) -> ConfigAnswer<'s> {
         let program = context.options;
-        if is_same_path(config_path, &program.config_path, context.is_case_sensitive) {
+        if is_same_path(config_path, &program.config_path, context.case_sensitivity) {
             return ConfigAnswer::Program;
         }
         let scratch = Session::new();
@@ -215,7 +215,11 @@ impl<'s> Projects<'s> {
         else {
             return ConfigAnswer::Unreadable;
         };
-        if project.errors.iter().any(|error| error.is_unreadable) {
+        if project
+            .errors
+            .iter()
+            .any(|error| error.kind == ConfigErrorKind::Unreadable)
+        {
             return ConfigAnswer::Unreadable;
         }
         if !project.references.is_empty()
@@ -276,7 +280,7 @@ fn governing_options(context: &CodeLoadContext<'_, '_, '_>, project: Options) ->
 
 fn read_solution(context: &CodeLoadContext<'_, '_, '_>, config_path: &[u8]) -> Option<Solution> {
     let (host, program) = (context.host, context.options);
-    let is_case_sensitive = context.is_case_sensitive;
+    let case_sensitivity = context.case_sensitivity;
     let nearest = config::load_for_build(host, &Session::new(), config_path).ok()?;
     if !nearest.only_has_references() {
         return None;
@@ -286,12 +290,8 @@ fn read_solution(context: &CodeLoadContext<'_, '_, '_>, config_path: &[u8]) -> O
         let files = project
             .files
             .iter()
-            .map(|it| to_path(it, is_case_sensitive).into_owned());
-        let is_program = is_same_path(
-            &project.config_path,
-            &program.config_path,
-            is_case_sensitive,
-        );
+            .map(|it| to_path(it, case_sensitivity).into_owned());
+        let is_program = is_same_path(&project.config_path, &program.config_path, case_sensitivity);
         let options = match is_program {
             true => None,
             false => {

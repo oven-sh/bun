@@ -14,7 +14,7 @@ use bun_lint::modules::Flavor;
 
 /// True if the file is linted with an oxlint config.
 pub(crate) fn is_followed(file: &File) -> bool {
-    file.language().is_oxlint
+    file.language().is_oxlint()
 }
 
 pub(crate) fn module_flavor(file: &File) -> Flavor {

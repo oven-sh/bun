@@ -1678,6 +1678,24 @@ export { n };
   expect(errors.map(error => error.split(": ")[1])).toEqual(["error TS2322"]);
 });
 
+test.concurrent("a declaration file has a literal type without its qualifier", async () => {
+  using dir = tempDir("bun-check-qualifiers-literal", {
+    "lib/tsconfig.json": JSON.stringify({
+      compilerOptions: { ...options, noEmit: false, composite: true, outDir: "dist" },
+    }),
+    "lib/index.ts": `origin host > user
+export const key: ("a") by user = "a";
+`,
+    "tsconfig.json": JSON.stringify({ compilerOptions: options, include: ["a.ts"], references: [{ path: "lib" }] }),
+    "a.ts": `import { key } from "./lib/index";
+export const b: "b" = key;
+`,
+  });
+  const { stdout } = await run(String(dir), [bunExe(), "check"]);
+  const errors = stdout.split("\n").filter(line => line.includes("): error "));
+  expect(errors).toEqual([`a.ts(2,14): error TS2322: Type '"a"' is not assignable to type '"b"'.`]);
+});
+
 test.concurrent("bun lint --fix keeps them", async () => {
   const source = `origin host > user
 declare function f(): string;
@@ -2413,6 +2431,28 @@ take(last(2));
     expect(exitCode).toBe(1);
   });
 
+  test("templates and regular expressions don't end what a qualifier says", async () => {
+    const { errors } = await check({
+      "a.ts": `export function tag(id: string): string & { s | s === \`x\${id}\` } { return "x" + id; }
+export function nested(id: string): string & { s | s === \`\${[{ id: \`}\${id}\` }]}\` } { return id; }
+export function brace(id: string): string & { s | /[}']/.test(s) } { return id; }
+export declare function open(id: string): void gives Open(\`x\${id}\`);
+export declare function f(id: string): string;
+export declare function g(id: string): string refines f(\`x\${id}\`) on value;
+export const n: string = 1;
+`,
+    });
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "a.ts(1,43): error TS100814: The checker can't read this condition: '\`'.",
+        "a.ts(2,46): error TS100814: The checker can't read this condition: '\`'.",
+        "a.ts(3,45): error TS100814: The checker can't read this condition: '/'.",
+        "a.ts(6,47): error TS100814: The checker can't read this condition: '\`'.",
+        "a.ts(7,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+      ]
+    `);
+  });
+
   test("a program with many files has the errors of those that nothing imports", async () => {
     // Without the filler, the files would be parsed in full right away.
     const filler = Buffer.alloc(1200, "// Sorted by name.\n").toString();
@@ -2425,6 +2465,7 @@ take(last(2));
       throws: `function fail(): number throws(never) { throw new Error(/\\//g.source); } fail();`,
       origin: `origin user > guest\ndeclare const g: string by guest; const u: string by user = g; u;`,
       needs: `declare function post(): void needs Ready; post();`,
+      template: `const t = \`\nhttp://b\`; declare function post(): void needs Ready; post(); t;`,
     };
     using dir = project(many);
     const errors: Record<string, string[]> = {};
@@ -2443,6 +2484,9 @@ take(last(2));
         ],
         "origin": [
           "leaf.ts(3,61): error TS100800: 'string by guest' is not assignable to 'string by user'.",
+        ],
+        "template": [
+          "leaf.ts(3,55): error TS100803: 'post' needs 'Ready', and nothing gives it before this call: post.",
         ],
         "throws": [
           "leaf.ts(2,41): error TS100804: This can throw out of a function that 'throws never'.",

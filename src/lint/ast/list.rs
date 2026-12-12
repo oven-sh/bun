@@ -5,14 +5,22 @@ use crate::span::Spanned;
 use bun_sema::hir;
 use std::marker::PhantomData;
 
+/// Where a list's element ids are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    /// The ids `start..` themselves.
+    Run,
+    /// `Hir::ids[start..]`
+    IdList,
+}
+
 /// A node's list of children: arguments, statements, members.
 #[derive(Copy, Clone)]
 pub struct List<'a, T> {
     file: &'a File<'a>,
     start: u32,
     len: u32,
-    /// True if the elements are `Hir::ids[start..]` rather than the ids `start..` themselves.
-    is_indirect: bool,
+    storage: Storage,
     of: PhantomData<T>,
 }
 
@@ -23,7 +31,7 @@ impl<'a, T: Handle<'a>> List<'a, T> {
             file,
             start: list.start,
             len: list.len,
-            is_indirect: true,
+            storage: Storage::IdList,
             of: PhantomData,
         }
     }
@@ -34,7 +42,7 @@ impl<'a, T: Handle<'a>> List<'a, T> {
             file,
             start: span.start,
             len: span.len,
-            is_indirect: false,
+            storage: Storage::Run,
             of: PhantomData,
         }
     }
@@ -45,16 +53,18 @@ impl<'a, T: Handle<'a>> List<'a, T> {
             file,
             start: 0,
             len: 0,
-            is_indirect: false,
+            storage: Storage::Run,
             of: PhantomData,
         }
     }
 
     #[inline]
     fn at(self, i: u32) -> T {
-        let id = match self.is_indirect {
-            true => (self.file.hir.ids.get((self.start + i) as usize)).map_or(u32::MAX, |&id| id),
-            false => self.start + i,
+        let id = match self.storage {
+            Storage::IdList => {
+                (self.file.hir.ids.get((self.start + i) as usize)).map_or(u32::MAX, |&id| id)
+            }
+            Storage::Run => self.start + i,
         };
         T::from_raw(self.file, id)
     }
@@ -62,7 +72,7 @@ impl<'a, T: Handle<'a>> List<'a, T> {
     /// The elements' ids, if they're stored in `Hir::ids` and none of them is skipped.
     #[inline]
     pub(crate) fn listed_ids(self) -> Option<&'a [u32]> {
-        match self.is_indirect && !self.file.has_synthetic_nodes() {
+        match self.storage == Storage::IdList && !self.file.has_synthetic_nodes() {
             true => (self.file.hir.ids).get(self.start as usize..(self.start + self.len) as usize),
             false => None,
         }

@@ -10,6 +10,7 @@ use super::*;
 use crate::bind::{
     Bound, ClassOwner, Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, ScopeKind, SymbolId,
 };
+use crate::check::errors_jsx::JsxFactory;
 use crate::program::SymbolTable;
 use crate::util::{FxHashSet, SharedSort};
 
@@ -764,8 +765,8 @@ impl Checker<'_, '_> {
             return;
         }
         let (factory, fragment_factory) = (
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, false),
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, true),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         // `shouldFactoryRefErr`
         let meaning = match options.jsx {
@@ -1942,6 +1943,13 @@ impl Unused<'_, '_> {
     }
 }
 
+/// `UnusedKind`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnusedKind {
+    Local,
+    Parameter,
+}
+
 impl Checker<'_, '_> {
     /// `checkUnusedIdentifiers`. tsgo iterates the nodes that `registerForUnusedIdentifiersCheck` collected. Here
     /// they're iterated by kind. A node is collected when it's checked, so one that's never checked isn't included,
@@ -1953,7 +1961,7 @@ impl Checker<'_, '_> {
             let checks_locals = match scope.kind {
                 // `checkSourceFile`: `IsExternalOrCommonJSModule`
                 ScopeKind::File => {
-                    hir.has_module_syntax && !hir.is_script_for_project
+                    hir.has_module_syntax && hir.script_for_project.is_none()
                         || bound.commonjs_indicator.is_some()
                 }
                 // `checkModuleDeclaration`: `!IsGlobalScopeAugmentation(node)`
@@ -2012,7 +2020,14 @@ impl Checker<'_, '_> {
                 {
                     let at = self.span_of_token(u.file, hir[param].pos);
                     let args = [Arg::Atom(hir[param].name)];
-                    self.report_unused(u, hir.node(TypeNodeId(i as u32)), true, at, 6196, &args);
+                    self.report_unused(
+                        u,
+                        hir.node(TypeNodeId(i as u32)),
+                        UnusedKind::Parameter,
+                        at,
+                        6196,
+                        &args,
+                    );
                 }
             }
         }
@@ -2026,12 +2041,15 @@ impl Checker<'_, '_> {
         &mut self,
         u: &Unused<'_, '_>,
         location: Node,
-        is_parameter: bool,
+        kind: UnusedKind,
         at: (FileId, u32, u32),
         code: u32,
         args: &[Arg<'_>],
     ) {
-        let is_error = if is_parameter { u.parameters } else { u.locals };
+        let is_error = match kind {
+            UnusedKind::Parameter => u.parameters,
+            UnusedKind::Local => u.locals,
+        };
         if is_error && !u.hir.is_ambient(location) && !u.has_syntax_error(location) {
             self.error_at(at, code, args).by_another_node = true;
         }
@@ -2117,7 +2135,7 @@ impl Checker<'_, '_> {
                 if decls.len() > 1 && decls.iter().all(|d| u.is_unreferenced(hir[d].pat)) {
                     let start = self.start_after_modifiers(file, stmt);
                     let at = (file, start, self.end_of_var_decl_list(file, decls));
-                    self.report_unused(u, parent, false, at, 6199, &[]);
+                    self.report_unused(u, parent, UnusedKind::Local, at, 6199, &[]);
                 } else {
                     for d in decls.iter() {
                         self.report_unused_variable_declaration(u, hir.node(d), hir[d].pat);
@@ -2153,7 +2171,7 @@ impl Checker<'_, '_> {
             let start = hir[stmt].start;
             if is_whole {
                 let at = (file, start, self.end_of_stmt(file, stmt));
-                self.report_unused(u, clause, false, at, 6192, &[]);
+                self.report_unused(u, clause, UnusedKind::Local, at, 6192, &[]);
             }
             for &(_, unused, id) in unuseds {
                 let named = hir.name(unused);
@@ -2190,20 +2208,24 @@ impl Checker<'_, '_> {
         };
         let at = self.span_of_token(u.file, hir.start(named));
         let code = if is_type_declaration { 6196 } else { 6133 };
-        self.report_unused(u, node, false, at, code, &[Arg::Atom(name)]);
+        self.report_unused(u, node, UnusedKind::Local, at, code, &[Arg::Atom(name)]);
     }
 
     /// `reportUnusedVariableDeclarations`, for one of them. `root` is the variable declaration or parameter whose name
     /// is or contains `pat`, which is the node `reportUnusedVariable` walks up to.
     fn report_unused_variable_declaration(&mut self, u: &Unused<'_, '_>, root: Node, pat: PatId) {
         let (hir, file) = (u.hir, u.file);
-        let is_parameter = hir.kind(root) == Kind::Parameter;
+        let kind = if hir.kind(root) == Kind::Parameter {
+            UnusedKind::Parameter
+        } else {
+            UnusedKind::Local
+        };
         let elements: Vec<PatId> = match hir[pat].kind {
             PatKind::Missing => return,
             PatKind::Ident(name) => {
                 if u.is_unreferenced(pat) {
                     let at = self.span_of_token(file, hir[pat].pos);
-                    self.report_unused(u, root, is_parameter, at, 6133, &[Arg::Atom(name)]);
+                    self.report_unused(u, root, kind, at, 6133, &[Arg::Atom(name)]);
                 }
                 return;
             }
@@ -2213,7 +2235,7 @@ impl Checker<'_, '_> {
         // `reportUnusedBindingElements`
         if elements.len() > 1 && elements.iter().all(|&e| u.is_unreferenced(e)) {
             let at = (file, hir[pat].pos, self.end_of_pat(file, pat));
-            self.report_unused(u, root, is_parameter, at, 6198, &[]);
+            self.report_unused(u, root, kind, at, 6198, &[]);
         } else {
             for e in elements {
                 self.report_unused_variable_declaration(u, root, e);
@@ -2261,12 +2283,26 @@ impl Checker<'_, '_> {
             if hir.text.get(close) == Some(&b',') {
                 close = skip_trivia(&hir.text, close + 1);
             }
-            return self.report_unused(u, node, true, (file, start, close as u32 + 1), 6205, &[]);
+            return self.report_unused(
+                u,
+                node,
+                UnusedKind::Parameter,
+                (file, start, close as u32 + 1),
+                6205,
+                &[],
+            );
         }
         for p in params.iter() {
             if u.is_unreferenced_type_parameter(p) {
                 let at = (file, hir[p].start, self.end_of_type_param(file, p));
-                self.report_unused(u, node, true, at, 6196, &[Arg::Atom(hir[p].name)]);
+                self.report_unused(
+                    u,
+                    node,
+                    UnusedKind::Parameter,
+                    at,
+                    6196,
+                    &[Arg::Atom(hir[p].name)],
+                );
             }
         }
     }
@@ -2309,7 +2345,7 @@ impl Checker<'_, '_> {
                             (hir[named].name_pos, self.end_of_member_name(file, named));
                         let name = hir.text.get(start as usize..end as usize);
                         let (at, name) = ((file, start, end), Arg::Bytes(name.unwrap_or_default()));
-                        self.report_unused(u, hir.node(m), false, at, 6133, &[name]);
+                        self.report_unused(u, hir.node(m), UnusedKind::Local, at, 6133, &[name]);
                         self.unused_private_members.push((symbol, start));
                     }
                 }
@@ -2331,7 +2367,14 @@ impl Checker<'_, '_> {
                                     Arg::Bytes(b"\xFEmissing"),
                                 ),
                             };
-                            self.report_unused(u, hir.node(p), false, at, 6138, &[name]);
+                            self.report_unused(
+                                u,
+                                hir.node(p),
+                                UnusedKind::Local,
+                                at,
+                                6138,
+                                &[name],
+                            );
                             if property.is_some() {
                                 let symbol = self.files().sym(file, property);
                                 self.unused_private_members.push((symbol, at.1));

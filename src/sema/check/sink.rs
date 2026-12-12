@@ -1231,13 +1231,14 @@ impl Checker<'_, '_> {
         }
         // `GetGlobalDiagnostics` runs after the last `checkSourceFile` and before `Emit` or a baseline writer. Whatever
         // those two are the first to evaluate isn't stored, so the check of a later file that needs it evaluates it
-        // again and reports.
-        let is_global_reported_too_late = self.is_type_checked
-            && diagnostic.file == NOWHERE.0
-            && self.p.is_any_check_registered();
-        if is_global_reported_too_late
-            || self.is_reported_too_late(owner, (diagnostic.file, diagnostic.start))
-        {
+        // again and reports. If no check reports type errors, there's no such file.
+        if self.is_type_checked && diagnostic.file == NOWHERE.0 {
+            if self.p.is_any_check_registered() {
+                self.store_nothing_in_progress();
+            }
+            return;
+        }
+        if self.is_reported_too_late(owner, (diagnostic.file, diagnostic.start)) {
             return self.store_nothing_in_progress();
         }
         if diagnostic.file != NOWHERE.0 && self.defers_to_earlier_file(owner, &diagnostic) {

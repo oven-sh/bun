@@ -480,6 +480,7 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         socketpair: takes("i32", "i32", "i32", "ptr"),
         send: takes("i32", "ptr", "usize", "i32"),
         splice: takes("i32", "ptr", "i32", "ptr", "usize", "i32"),
+        mkfifo: takes("ptr", "i32"),
         unlockpt: takes("i32"),
         ptsname: { args: ["i32"], returns: "cstring" },
       }).symbols;
@@ -490,6 +491,9 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         for (let at = 0; at < length; ) at += readSync(fd, bytes, at, length - at);
         return String(bytes);
       }
+      const hasNativeThread = text => readdirSync("/proc/self/task").some(id => {
+        try { return readFileSync("/proc/self/task/" + id + "/stat", "utf8").includes(text); } catch {}
+      });
       const line = length => Buffer.alloc(length, "x").fill("\\n", length - 1);`;
 
     test.each([
@@ -497,6 +501,12 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       ["process.stderr.write()", 100, "stream.write(bytes)"],
       ["process.stderr.write() of more than fits", 200_000, "new Promise(done => stream.write(bytes, done))"],
       ["Bun.write()", 100, "Bun.write(Bun.stderr, bytes)"],
+      [
+        "a builtin of Bun.$",
+        100,
+        "state.writesLater = true, Bun.$`echo ${String(bytes).trim()} 1>&2`.then(() => (state.writesLater = false))",
+      ],
+      ["Bun.$ with a redirection", 100, "Bun.$`echo ${String(bytes).trim()} > /dev/stderr`.then(() => {})"],
       ["flush() of a FileSink", 100, "sink.write(bytes), sink.flush()"],
       ["a FileSink that flushes by itself", 100, "sink.write(bytes)"],
       ["a FileSink with more than fits", 200_000, "sink.write(bytes)"],
@@ -507,7 +517,10 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         for (let sent; (sent = libc.send(sockets[0], line(4096), 4096, MSG_DONTWAIT)) > 0; ) filler += sent;
         writeSync(2, "x");
         const results = all(
-          () => (go(1), until(3), bytes.buffer.transfer(0), read(sockets[1], filler + 1), read(sockets[1], ${length})),
+          () => {
+            for (go(1), until(3); state.writesLater && !hasNativeThread("(JS Blocking) D "); ) Bun.sleepSync(1);
+            return bytes.buffer.transfer(0), read(sockets[1], filler + 1), read(sockets[1], ${length});
+          },
           () => {
             const sink = Bun.stderr.writer();
             // Until the main thread sleeps in splice().
@@ -591,6 +604,55 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         );
         console.log(...ended);`;
       expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("1 2\n"));
+    });
+
+    test.each([
+      ["a builtin", "echo ${text} 1>&2"],
+      ["a redirection", "echo ${text} > ${path}"],
+      ["a child process", "sh -c 'cat >&2' < ${Buffer.from(text)}"],
+    ])("Bun.$ writes to a terminal: %s", async (_, command) => {
+      const result = await runScript(`${setup()}
+        const master = openSync("/dev/ptmx", "r+"), text = String(Buffer.alloc(200_000, "x"));
+        libc.unlockpt(master);
+        const path = String(libc.ptsname(master));
+        libc.dup2(openSync(path, "w"), 2);
+        const [got] = await all(
+          () => (go(1), until(2), read(master, 1) + (Bun.gc(true), read(master, text.length - 1))),
+          async () => (until(1), go(2), await Bun.$\`${command}\`),
+        );
+        console.log(got === text);`);
+      expect(result).toEqual(prints("true\n"));
+    });
+
+    test.each([
+      ["echo a > ${path}", "cat < ${path}"],
+      ["cat < ${path}", "echo a > ${path}"],
+      ["cat ${path}", "echo a > ${path}"],
+      ["sh -c 'echo a' > ${path}", "sh -c cat < ${path}"],
+    ])("Bun.$ waits for the other end of a FIFO: %s", async (first, second) => {
+      using dir = tempDir("threads-fifo", {});
+      const script = `${setup()}
+        const path = ${JSON.stringify(join(String(dir), "fifo"))};
+        libc.mkfifo(Buffer.from(path + "\\0"), 0o600);
+        await all(
+          async () => (go(1), until(2), Bun.gc(true), await Bun.$\`${second}\`),
+          async () => (await Bun.$\`true\`, until(1), go(2), Bun.$\`${first}\`.run()),
+        );`;
+      const env = { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1", BUN_JSC_jsThreadTimeSlice: "10000000" };
+      expect(await runScript(script, { env })).toEqual(prints("a\n"));
+    });
+
+    test.each([
+      ["pipe", true],
+      ["sockets", false],
+    ])("Bun.$ takes a helper thread for %s: %p", async (ends, takesHelper) => {
+      const result = await runScript(`${setup()}
+        const text = String(line(1_000_000));
+        libc.dup2(${ends}[1], 2);
+        all(() => (go(1), until(2)), async () => (until(1), await Bun.$\`echo \${text.trim()} 1>&2\`));
+        console.log(read(${ends}[0], text.length) === text, hasNativeThread("(JS Blocking)"));
+        go(2);`);
+      expect(result).toEqual(prints(`true ${takesHelper}\n`));
     });
 
     test("a FileSink of a terminal", async () => {

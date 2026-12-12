@@ -6,7 +6,7 @@ use crate::shell::ExitCode;
 use crate::shell::builtin::{
     Arg, Args, BadFlag, Builtin, BuiltinInput, IoKind, Kind, Sink, State, split_flags,
 };
-use crate::shell::interpreter::{Interpreter, NodeId, shell_openat};
+use crate::shell::interpreter::{Interpreter, NodeId, open_stream};
 use crate::shell::io_reader::{ChildPtr as ReaderChildPtr, IOReader, ReaderTag};
 use crate::shell::yield_::Yield;
 
@@ -74,7 +74,7 @@ impl Cat {
         };
         path.push(0);
         let path = ZStr::from_slice_with_nul(&path);
-        match shell_openat(Builtin::cwd(interp, cmd), path, bun_sys::O::RDONLY, 0) {
+        match open_stream(Builtin::cwd(interp, cmd), path, bun_sys::O::RDONLY, 0) {
             Ok(fd) => {
                 let reader = interp.init_exclusive_reader(bun_sys::File::from_fd(fd));
                 Self::read(interp, cmd, reader, files)

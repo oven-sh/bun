@@ -44,7 +44,7 @@ pub struct BlockingHooks {
     pub run_write: fn(&mut (dyn FnMut() + Send)),
 }
 
-/// For a write to a pipe or a terminal, whose reader may be waiting for another thread.
+/// For a write to a pipe or a terminal, or opening a FIFO: the other end may be waiting for another thread.
 /// It lets other threads run, like a call to JavaScript.
 #[cold]
 pub fn run_write<R: Send>(f: impl Fn() -> R + Sync) -> R {

@@ -281,6 +281,8 @@ impl IOWriter {
                 self.writer.set_poll_flag(FilePollFlag::Socket);
             } else if flags.pollable {
                 self.writer.set_poll_flag(FilePollFlag::Fifo);
+                self.writer
+                    .set_lets_other_threads_run(bun_core::js_threads::enabled());
             }
         }
         Ok(())

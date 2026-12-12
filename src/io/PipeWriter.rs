@@ -303,6 +303,11 @@ impl PosixBufferedWriter {
         self.base.handle.set_poll_flag(flag);
     }
 
+    /// During a write, so the handler's buffer must not be JavaScript's.
+    pub fn set_lets_other_threads_run(&self, value: bool) {
+        self.base.lets_other_threads_run.set(value);
+    }
+
     pub fn on_io(&self, handler: &impl BufferedWriteHandler, event: IoEvent) {
         match handler.with_buffer(|buf| self.base.try_write_on_poll(event, false, buf)) {
             None => {}

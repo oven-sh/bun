@@ -4641,6 +4641,16 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Ternary {
         let mut result = Ternary::TRUE;
         let sources = self.constituents(source);
+        if REPORT && let Some(sources) = self.members_as_met(sources) {
+            for t in sources {
+                let related = self.is_related_to_ex::<true>(r, t, target, REC_SOURCE, state);
+                if !related.holds() {
+                    return Ternary::FALSE;
+                }
+                result &= related;
+            }
+            return result;
+        }
         let StrippedTarget {
             targets,
             skipped,
@@ -5993,6 +6003,14 @@ impl<'p, 's> Checker<'p, 's> {
         stacks: [&[(TypeId, u32)]; 2],
         callee: SigId,
     ) -> Option<bool> {
+        if !self.member_types_asked.contains_key(&t) || !self.member_types_asked.contains_key(&last)
+        {
+            return None;
+        }
+        // tsgo creates a type after those that it's built from, whatever it's asked for.
+        if self.is_type_built_from(last, t) || self.is_type_built_from(t, last) {
+            return None;
+        }
         let of_t = self.first_request_for(t, stacks, callee)?;
         let of_last = self.first_request_for(last, stacks, callee)?;
         // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.

@@ -19,8 +19,8 @@ interface Image {
   segments: Segment[];
   importAt: Map<number, string>;
   stubs: Set<number>;
-  // The imports to which a word of the data may point, or undefined where the file does not say.
-  addressIsTaken?: Set<string>;
+  // The value of each import's symbol, where the linker gave it one: the address that a word of the data holds to point to the import.
+  pointerTo: Map<number, string>;
   ownTables: [number, number][];
   // The addresses at which functions begin, in order, or none where the file does not say.
   functionStarts: number[];
@@ -44,7 +44,7 @@ function readMachO(file: Uint8Array): Image {
     const end = file.indexOf(0, at);
     return Buffer.from(file.subarray(at, end < 0 || end > at + most ? at + most : end)).toString("latin1");
   };
-  const image: Image = { file, view, isArm64: u32(4) === 0x0100000c, segments: [], importAt: new Map(), stubs: new Set(), ownTables: [], functionStarts: [] };
+  const image: Image = { file, view, isArm64: u32(4) === 0x0100000c, segments: [], importAt: new Map(), stubs: new Set(), pointerTo: new Map(), ownTables: [], functionStarts: [] };
   const pointers: { address: number; size: number; first: number; each: number; isStub: boolean }[] = [];
   let symbols = 0;
   let strings = 0;
@@ -111,7 +111,7 @@ function readElf(file: Uint8Array): Image {
     const segment = segments.find(each => address >= each.address && address < each.address + (each.end - each.offset));
     return segment && segment.offset + (address - segment.address);
   };
-  const elf: Image = { file, view, isArm64, segments, importAt: new Map(), stubs: new Set(), addressIsTaken: new Set(), ownTables: [], functionStarts: [] };
+  const elf: Image = { file, view, isArm64, segments, importAt: new Map(), stubs: new Set(), pointerTo: new Map(), ownTables: [], functionStarts: [] };
   if (!dynamic) return elf;
   const tags = new Map<number, number>();
   for (let at = dynamic[0]; at < dynamic[1]; at += 16) if (!tags.has(u64(at))) tags.set(u64(at), u64(at + 8));
@@ -135,7 +135,8 @@ function readElf(file: Uint8Array): Image {
       if (symbol === 0 || u16(symbols + symbol * 24 + 6) !== 0) continue;
       if (type === jumpSlot[kind] || type === globalData[kind] || type === absolute[kind]) elf.importAt.set(u64(at), nameOf(symbol));
       // Where something takes the address of an import, all have to get the same one: the linker writes the stub's address there, and into the symbol for the loader.
-      if (u64(symbols + symbol * 24 + 8) !== 0) elf.addressIsTaken!.add(nameOf(symbol));
+      const value = u64(symbols + symbol * 24 + 8);
+      if (value !== 0) elf.pointerTo.set(value, nameOf(symbol));
     }
   }
   for (const { offset, end, address, isExecutable } of segments) {
@@ -196,10 +197,13 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
     const base = address - offset;
     if (!isExecutable) {
       for (let at = (offset + 7) & ~7; at + 8 <= end; at += 8) {
-        if (view.getUint32(at + 4, true) !== 0 || isInOwnTable(base + at)) continue;
-        // A number may equal the address of a slot or a stub. It is a pointer only to an import whose address is taken.
-        const name = nameAt(view.getUint32(at, true));
-        if (name !== undefined && elf.addressIsTaken?.has(name) !== false) found(name, base + at);
+        const value = view.getUint32(at, true);
+        // The file does not list the pointers in its data, and a number may equal an address. Where a word points to an import, the linker
+        // wrote the value of the import's symbol, so no other address counts. A multiple of 65536 does not count either: 16 bits between
+        // zeros read as one, and tables of numbers hold many.
+        if (view.getUint32(at + 4, true) !== 0 || value % 65536 === 0) continue;
+        const name = elf.pointerTo.get(value);
+        if (name !== undefined && wanted(name) && !isInOwnTable(base + at)) found(name, base + at);
       }
       continue;
     }
@@ -251,8 +255,14 @@ export function addressesOf(file: Uint8Array, name: string): number[] {
   return [...readImage(file).importAt].filter(([, each]) => each === name).map(([address]) => address);
 }
 
+/** What a word of the data holds where it points to an import: the value of the import's symbol, if the linker gave it one. */
+export function addressThatPointsTo(file: Uint8Array, name: string): number | undefined {
+  return [...readImage(file).pointerTo].find(([, each]) => each === name)?.[0];
+}
+
 export function placesThatCall(file: Uint8Array, names: readonly string[]): Place[] {
-  return placesIn(readImage(file), name => names.includes(name));
+  const image = readImage(file);
+  return [...placesIn(image, name => names.includes(name)), ...immediatesIn(image, names)];
 }
 
 const isIn = (value: number, ...ranges: number[]) => ranges.some((low, index) => index % 2 === 0 && value >= low && value <= ranges[index + 1]!);
@@ -351,6 +361,61 @@ function isAnOpcode(image: Image, at: number, start: number, base: number): bool
   if (beginsAnInstruction(image, at, start, base)) return true;
   if ((image.file[at - 1]! & 0xf0) === 0x40 && beginsAnInstruction(image, --at, start, base)) return true;
   while (prefixes.includes(image.file[at - 1]!)) if (beginsAnInstruction(image, --at, start, base)) return true;
+  return false;
+}
+
+// Code for x64 that is linked for one address takes the address of an import as a number: `mov qword ptr [rbp - 0x428], 0x9755380`. As
+// for a word of the data, only the value of the import's symbol counts, and no multiple of 65536. An instruction holds 32 bits of it, so
+// a value of more does not count either.
+function immediatesIn(elf: Image, names: readonly string[]): Place[] {
+  const { file } = elf;
+  const places: Place[] = [];
+  if (elf.isArm64) return places;
+  for (const [value, name] of elf.pointerTo) {
+    if (!names.includes(name) || value % 65536 === 0 || value >= 2 ** 32) continue;
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32LE(value);
+    for (const { offset, end, address, isExecutable } of elf.segments) {
+      if (!isExecutable) continue;
+      const code = Buffer.from(file.buffer, file.byteOffset + offset, end - offset);
+      for (let at = code.indexOf(bytes); at >= 0; at = code.indexOf(bytes, at + 1)) if (isAnImmediate(file, offset + at, offset)) places.push({ name, address: address + at, code: codeAt(elf, address + at, 16, 24) });
+    }
+  }
+  return places;
+}
+
+// What isAnImmediate has read, in one array for all its calls, and immediatesIn is no part of placesIn. With a Set for each call and
+// the search inside placesIn, the scans that the test makes took 19 s and not 11.5 s.
+const wasRead = new Uint8Array(65536);
+
+// Whether an instruction holds the four bytes at `at` as an address: `mov r32, imm32` (`b8+r`) and `push imm32` (`68`), or with 64-bit
+// operands `mov r/m, imm32` (`c7 /0`), `cmp r/m, imm32` (`81 /7`) and `cmp rax, imm32` (`3d`). The bytes inside other instructions read as
+// one of these too. Unlike for a call, a place that the scan does not see is better here than a number that it reports. So instructions
+// that the decoder knows have to lead to it from where a function begins in the 64 KiB ahead: a multiple of 16 behind `cc`, or the first
+// byte of the segment, which is the first function or what --trim wrote over one.
+function isAnImmediate(file: Uint8Array, at: number, start: number): boolean {
+  for (let from = at - 1; from >= start && from >= at - 8; from--) {
+    const isWide = (file[from]! & 0xf8) === 0x48;
+    const opcodeAt = (file[from]! & 0xf0) === 0x40 ? from + 1 : from;
+    const [opcode, extension] = [file[opcodeAt]!, (file[opcodeAt + 1]! >> 3) & 7];
+    const holdsAnAddress = isWide ? opcode === 0x3d || (opcode === 0xc7 && extension === 0) || (opcode === 0x81 && extension === 7) : (opcode & 0xf8) === 0xb8 || opcode === 0x68;
+    if (!holdsAnAddress || instructionLength(file, from) !== at + 4 - from) continue;
+    // From two beginnings the decoder soon reads the same instructions, so it stops where it reaches one that it read from another.
+    const low = Math.max(start, from - 65536);
+    wasRead.fill(0, 0, from - low);
+    const leads = (head: number) => {
+      let next = head;
+      while (next < from && wasRead[next - low] === 0) {
+        wasRead[next - low] = 1;
+        const length = instructionLength(file, next);
+        if (length === 0) break;
+        next += length;
+      }
+      return next === from;
+    };
+    for (let head = from & ~15; head > start && head > from - 65536; head -= 16) if (file[head - 1] === 0xcc && leads(head)) return true;
+    if (start > from - 65536 && leads(start)) return true;
+  }
   return false;
 }
 

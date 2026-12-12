@@ -4,7 +4,11 @@ const IN_PROGRAM_ORDER: u32 = 1;
 const LAST_FILE_FIRST: u32 = u32::MAX;
 
 fn check_in_both_orders(text: &str) -> [(usize, Vec<String>); 2] {
-    let files = [("a.ts", "export {};\n"), ("b.ts", text)];
+    let files = [
+        ("a.ts", "export {};\n"),
+        ("b.ts", text),
+        ("c.ts", "export const later = [{ value: 1 }];\n"),
+    ];
     [IN_PROGRAM_ORDER, LAST_FILE_FIRST].map(|order| rechecks_of_bun_check(&files, order))
 }
 

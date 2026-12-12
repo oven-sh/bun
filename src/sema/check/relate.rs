@@ -6011,15 +6011,15 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let of_t = self.first_request_for(t, stacks, callee)?;
         let of_last = self.first_request_for(last, stacks, callee)?;
-        if self.may_lack_requests {
-            cold_path();
-            self.task.discard_until_recheck();
-        }
         // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.
         if !std::mem::replace(&mut self.has_ordered_member_types, true)
             && let Some(file) = self.task.file
         {
             self.discard_task_unless_it_sees_earlier_visits(file);
+        }
+        if self.may_lack_requests {
+            cold_path();
+            self.task.discard_until_recheck();
         }
         Some(of_t >= of_last)
     }

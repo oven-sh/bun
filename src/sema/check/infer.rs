@@ -845,7 +845,13 @@ impl<'p, 's> Checker<'p, 's> {
         if !n.doubtful.is_empty() && n.doubtful.contains(&key) {
             cold_path();
             match n.trial {
-                Trial::None => self.task.discard_until_recheck(),
+                Trial::None => {
+                    // So that the recheck sees only earlier visits, and tries nothing.
+                    if let Some(file) = self.task.file {
+                        self.discard_task_unless_it_sees_earlier_visits(file);
+                    }
+                    self.task.discard_until_recheck();
+                }
                 Trial::Left(_) | Trial::Failed => n.trial = Trial::Failed,
             }
         }

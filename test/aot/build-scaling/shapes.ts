@@ -8706,6 +8706,31 @@ export {};
         `console.log(o.x);\n`,
     }),
   },
+  {
+    // Each such store compared the beginning of its name with every name of the program.
+    name: "classes that get a method under a name of which the beginning is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["A", "B"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype["read" + kind] = function () { return this.own(); };\nsum += new C${index}().readA();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    name: "classes that get a method under a name of which the end is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["a", "b"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
 ];
 
 if (import.meta.main) {

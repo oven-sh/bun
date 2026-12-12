@@ -214,7 +214,9 @@ test("only a redefinition that replaces more than a value of a prototype stops t
       define(globalThis, "context", newGetter(0));
       const state = { step: 0 };
       const thread = new Thread(() => {
-        for (let i = 0; i < 100; i++) for (const name of ["m", "g", "s"]) state.last = [o[name], C[name], globalThis.context, typeof window];
+        // Under names that the compiler knows, the guards of the class answer and nothing looks at the prototype.
+        const names = JSON.parse('["m", "g", "s"]');
+        for (let i = 0; i < 100; i++) for (const name of names) state.last = [o[name], C[name], globalThis.context, typeof window];
         Atomics.store(state, "step", 1);
         Atomics.wait(state, "step", 1);
       });

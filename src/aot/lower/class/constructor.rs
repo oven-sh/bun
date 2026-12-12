@@ -36,7 +36,7 @@ impl FileLowering<'_, '_, '_, '_> {
     ) {
         let hir = self.hir;
         let node = hir[class];
-        if node.name.is_some() {
+        if self.shows_own_class_name(class) {
             header.name = Some(self.intern_class_name(class));
             header.flags |= FunctionFlags::HAS_EXPLICIT_NAME;
         } else {

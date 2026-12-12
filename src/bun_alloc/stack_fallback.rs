@@ -30,7 +30,8 @@ unsafe impl Allocator for ArenaPtr<'_> {
         match self.arena {
             Some(a) => a.allocate(layout),
             None => {
-                let p = mimalloc::mi_malloc_auto_align(layout.size(), layout.align());
+                let (size, align) = (layout.size(), layout.align());
+                let p = mimalloc::patient::mi_malloc_auto_align(size, align);
                 alloc_result(p, layout.size())
             }
         }
@@ -64,7 +65,11 @@ unsafe impl Allocator for ArenaPtr<'_> {
             match self.arena {
                 Some(a) => a.grow(ptr, old, new),
                 None => alloc_result(
-                    mimalloc::mi_realloc_aligned(ptr.as_ptr().cast(), new.size(), new.align()),
+                    mimalloc::patient::mi_realloc_aligned(
+                        ptr.as_ptr().cast(),
+                        new.size(),
+                        new.align(),
+                    ),
                     new.size(),
                 ),
             }

@@ -21,6 +21,7 @@ function project(files: Files) {
   const cwd = String(dir);
   return {
     cwd,
+    env: env as Record<string, string | undefined>,
     [Symbol.dispose]: () => dir[Symbol.dispose](),
     written: () => [...new Bun.Glob("**/*tsbuildinfo*").scanSync(cwd)].map(it => it.replaceAll("\\", "/")).sort(),
     edit(edit: Edit) {
@@ -37,7 +38,7 @@ function project(files: Files) {
     },
     async check(...args: string[]) {
       const cmd = [bunExe(), "check", "--timing", ...args];
-      await using proc = spawn({ timeout: longLimit, cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
+      await using proc = spawn({ timeout: longLimit, cmd, cwd, env: this.env, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       const timing = /(\d+) files loaded in \S+ (\d+) checked/.exec(stderr);
       if (!timing) throw new Error(stderr);
@@ -71,6 +72,17 @@ const dependency = {
   "node_modules/dep/one.d.ts": `export const x: 1;`,
   "node_modules/dep/two.d.ts": `export const x: 2;`,
   "user.ts": prints("x", "dep"),
+};
+/** Two files that see `b.ts` as one module, but don't agree on whether it has a default. The first one decides. */
+const all = (from: string) =>
+  `import * as ns from "${from}";\nexport const shown: never = null! as { [k in keyof typeof ns]: 1 };\n`;
+const disagreeing: Files = {
+  "tsconfig.json": config({ module: "esnext", moduleResolution: "bundler" }),
+  "b.ts": `export const x = 1;\nexport default { y: 2 };`,
+  "equals.ts": `import b = require("./b");\nimport other = require("./other");\nexport = b;`,
+  "other.ts": `export const x = 1;`,
+  "user1.ts": all("./b"),
+  "user2.ts": all("./equals"),
 };
 
 describe.concurrent("an edit that changes the errors of other files", () => {
@@ -142,6 +154,16 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a file that a reference names", { "tsconfig.json": config({ composite: true }), "a.ts": `/// <reference path="./b.ts" />\nexport const a = 1;`, "b.ts": `export const b = 1;`, "c.ts": `export const c = 1;` }, { "a.ts": ["a = 1", "a: string = 1"] }],
     ["a file outside the list of a composite project", { "tsconfig.json": config({ composite: true }, { files: ["a.ts"] }), "a.ts": `export const a = 1;`, "b.ts": `export const b = 1;` }, { "a.ts": `import "./b";\nexport const a = 1;` }],
     ["a second copy of a package", { "node_modules/one/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/one/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/one/index.d.ts": `export { x } from "dep";`, "node_modules/two/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/two/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/two/index.d.ts": `export { x } from "dep";`, "user.ts": `import { x as a } from "one";\nimport { x as b } from "two";\nexport const shown: never = [a, b];` }, { "node_modules/one/node_modules/dep/index.d.ts": ["1", "2"] }],
+    ["another import that decides whether a module has a default", { ...disagreeing, "user1.ts": prints("x", "./b") }, { "user1.ts": all("./b") }],
+    ["an import that no longer decides whether a module has a default", disagreeing, { "user1.ts": prints("x", "./b") }],
+    ["a file that another one decides for whether a module has a default", disagreeing, { "user2.ts": ["never", "1"] }],
+    ["a file that begins to ask whether a module has a default", { ...disagreeing, "user1.ts": `import * as ns from "./b";\nns.x;` }, { "user1.ts": all("./b") }],
+    ["such a file that reads a private member of a file that also changes", { ...disagreeing, "tsconfig.json": config({ module: "esnext", moduleResolution: "bundler", noUnusedLocals: true }), "a1.ts": `import "./user1";\nexport class C { private p = 1 }`, "a2.ts": `import "./user2";\nexport class C { private p = 1 }`, "user1.ts": `// @ts-nocheck\nimport * as ns from "./b";\nimport { C } from "./a1";\nnew C();`, "user2.ts": `import { C } from "./a2";\nnew C().p;\n${all("./equals")}` }, { "a1.ts": ["1 }", "2 }"], "user1.ts": `import { C } from "./a1";\nnew C().p;\n${all("./b")}` }],
+    ["an `export =` of a module that other files import", { ...disagreeing, "equals.ts": disagreeing["equals.ts"].replace("= b", "= other"), "user0.ts": all("./equals") }, { "equals.ts": ["export = other", "export = b"] }],
+    ["an `export =` that becomes that of another module", { ...disagreeing, "user0.ts": all("./equals") }, { "equals.ts": ["export = b", "export = other"] }],
+    ["another file that decides whether a module has a default", disagreeing, { "user0.ts": all("./equals") }],
+    ["a deleted file that decided whether a module has a default", disagreeing, { "user1.ts": null }],
+    ["an import of a CommonJS module in another format", { ...disagreeing, "tsconfig.json": config({ module: "nodenext" }), "equals.ts": "", "package.json": `{ "type": "commonjs" }`, "user1.ts": "export {};", "user2.ts": all("./b.js"), "user0.mts": prints("x", "./b.js") }, { "user0.mts": all("./b.js") }],
     ["the last error before those of declarations", { "tsconfig.json": config({ declaration: true }), "a.ts": `export const a: 1 = 2;`, "b.ts": `export const C = class { private p = 1 };` }, { "a.ts": ["2", "1"] }],
   ];
   test.each(edits)("%s", async (_, files, edit) => {
@@ -205,6 +227,32 @@ describe.concurrent("the saved state", () => {
     expect(broken).toMatchObject({ codes: ["TS1109"], output: full.output });
     it.edit(files);
     expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+  });
+
+  const decimal = (on: string, literals: string) => ({
+    ...env,
+    BUN_JSC_useDecimal: on,
+    BUN_JSC_useDecimalLiterals: literals,
+  });
+
+  test("what was found with Decimal literals isn't used without them", async () => {
+    using it = project({ "a.ts": `export const x = 1m;` });
+    it.env = decimal("1", "1");
+    const first = await it.check();
+    expect(first).toMatchObject({ codes: [], checked: 1, output: { exitCode: 0 } });
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+    it.env = decimal("1", "0");
+    expect(await it.check()).toMatchObject({ codes: ["TS1351"], output: { exitCode: 1 } });
+  });
+
+  test("what was found without Decimal literals isn't used with them", async () => {
+    using it = project(files);
+    it.env = decimal("0", "0");
+    const first = await it.check();
+    it.env = decimal("1", "0");
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+    it.env = decimal("1", "1");
+    expect(await it.check()).toEqual(first);
   });
 
   test.each<[string, (bytes: Buffer) => Uint8Array | string]>([

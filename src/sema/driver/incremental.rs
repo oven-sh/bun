@@ -12,6 +12,7 @@ mod state;
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
 use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
+use bun_core::decimal_options::DecimalOptions;
 use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
@@ -154,6 +155,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
             (request.cwd, request.threads, host.is_case_sensitive()),
+            DecimalOptions::of_process().has_literals(),
             (
                 options.is_build,
                 options.is_only_checked,
@@ -415,10 +417,13 @@ impl Check<'_> {
                 files.iter_mut().for_each(|it| it.set(flag, false));
                 (ids.iter()).for_each(|it| files[index_of[it.idx()] as usize].set(flag, true));
             }
-            let is_affected = affected_files(&old.files, &files, &in_old, has_other_inputs)
+            let disputed = loaded.hash_of_disputed_synthetic_defaults;
+            let is_affected = (disputed == old.disputed)
+                .then(|| affected_files(&old.files, &files, &in_old, has_other_inputs))
+                .flatten()
                 .unwrap_or_else(|| vec![true; files.len()]);
-            let (_, is_affected, index_of) =
-                selected.get_or_init(|| (files, is_affected, index_of));
+            let (_, is_affected, index_of, _) =
+                selected.get_or_init(|| (files, is_affected, index_of, disputed));
             Some(
                 index_of
                     .iter()
@@ -429,10 +434,10 @@ impl Check<'_> {
         let queries = Queries::default();
         let (view, project) = (View::Whole(&queries), self.project.clone());
         let (mut report, found) = self.pass(view, project, &mut select, &|loaded, is_too_late| {
-            let (files, is_affected, index_of) = selected.get()?;
+            let (files, is_affected, index_of, _) = selected.get()?;
             declarations_to_infer(loaded, files, is_affected, index_of, is_too_late)
         });
-        let (files, is_affected, index_of) = selected.into_inner().unwrap_or_default();
+        let (files, is_affected, index_of, disputed) = selected.into_inner().unwrap_or_default();
         let Some(found) = found else {
             // No state with such an error is saved, so the other files have none. The old one stays for the run after the fix.
             report.files_not_checked = files.iter().filter(|it| it.has(IS_CHECKED)).count();
@@ -450,6 +455,7 @@ impl Check<'_> {
         drop(sources);
         let state = State {
             roots: self.roots,
+            disputed,
             has_bun_types_installed: report.has_bun_types_installed,
             queries,
             files,

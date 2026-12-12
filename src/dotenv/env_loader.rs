@@ -235,11 +235,14 @@ impl Loader {
             DotEnvFileSuffix::Test => b"test",
         };
         let loaded = self.values_of_default_files.take();
+        let mut deleted = Vec::new();
         if let Some(loaded) = &loaded {
             for key in loaded.map.keys() {
-                // The script can have assigned a proxy variable since.
-                if self.map.get(key) == loaded.get(key) {
-                    self.map.remove(key);
+                // The script can have assigned or deleted a proxy variable since.
+                match self.map.get(key) {
+                    None => deleted.push(key),
+                    value if value == loaded.get(key) => self.map.remove(key),
+                    Some(_) => {}
                 }
             }
         }
@@ -250,10 +253,13 @@ impl Loader {
         }
         self.default_files_loaded = EnumSet::empty();
         let started_in = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
-        match bun_sys::Dir::open(started_in) {
-            Ok(dir) => self.load_default_files(suffix, &dir, dir.fd, &mut Vec::new()),
-            Err(_) => Ok(()),
+        if let Ok(dir) = bun_sys::Dir::open(started_in) {
+            self.load_default_files(suffix, &dir, dir.fd, &mut Vec::new())?;
         }
+        for key in deleted {
+            self.map.remove(key);
+        }
+        Ok(())
     }
 
     pub fn is_production(&self) -> bool {

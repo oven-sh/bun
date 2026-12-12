@@ -54,6 +54,15 @@ for (let backend of ["api", "cli"] as const) {
       },
     });
 
+    itBundled("env/define wins over an inlined variable", {
+      env: { [systemKey]: systemValue },
+      backend: backend,
+      dotenv: "inline",
+      define: { [`process.env.${systemKey}`]: '"defined"' },
+      files: { "/a.js": `console.log(process.env.${systemKey});` },
+      run: { stdout: "defined\n" },
+    });
+
     // Test disable mode - no env vars are inlined
     itBundled("env/disable", {
       env: {
@@ -223,26 +232,27 @@ test.concurrent("each Bun.build has the .env files of its own mode, and its macr
   using dir = tempDir("bun-build-both-modes", {
     "macro.ts": `export const mode = () => process.env.NODE_ENV + " " + process.env.ONLY_IN_PRODUCTION;`,
     "entry.ts": `import { mode } from "./macro.ts" with { type: "macro" };
-console.log(mode(), process.env.ONLY_IN_PRODUCTION, process.env.HTTPS_PROXY);`,
+console.log(mode(), process.env.ONLY_IN_PRODUCTION, process.env.HTTPS_PROXY, process.env.HTTP_PROXY);`,
     "build.ts": `process.env.HTTPS_PROXY = "http://assigned.example";
+delete process.env.HTTP_PROXY;
 for (const development of [false, true, false]) {
   const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "inline", development });
   new Function(await outputs[0].text())();
 }`,
-    ".env": "HTTPS_PROXY=http://from-the-file.example\n",
+    ".env": "HTTPS_PROXY=http://from-the-file.example\nHTTP_PROXY=http://deleted.example\n",
     ".env.production": "ONLY_IN_PRODUCTION=set\n",
   });
   await using proc = Bun.spawn({
     cmd: [bunExe(), "build.ts"],
-    env: { ...bunEnv, NODE_ENV: undefined, HTTPS_PROXY: undefined },
+    env: { ...bunEnv, NODE_ENV: undefined, HTTPS_PROXY: undefined, HTTP_PROXY: undefined },
     cwd: String(dir),
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout.split(/\r?\n/).filter(line => line.includes("http:"))).toEqual([
-    "development undefined set http://assigned.example",
-    "development undefined undefined http://assigned.example",
-    "development undefined set http://assigned.example",
+    "development undefined set http://assigned.example undefined",
+    "development undefined undefined http://assigned.example undefined",
+    "development undefined set http://assigned.example undefined",
   ]);
   expect(exitCode).toBe(0);
 });

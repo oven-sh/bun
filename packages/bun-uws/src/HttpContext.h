@@ -1221,6 +1221,7 @@ public:
      * owned by TemplatedApp; we only learn about it at listen() time. */
     explicit HttpContext(Loop *loop) {
         us_socket_group_init(&group, (us_loop_t *) loop, &httpVTable<false>, this);
+        group.date_header = 1;
     }
 
     ~HttpContext() {

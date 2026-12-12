@@ -35,6 +35,7 @@ pub struct InternalLoopData {
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
     quic_walk_depth: Cell<c_int>,
+    date_header_holders: Cell<c_int>,
     quic_next_tick_us: Cell<i64>,
     pub iterator: Cell<*mut SocketGroup>,
     recv_buf: Cell<*mut u8>,
@@ -93,7 +94,13 @@ impl InternalLoopData {
     }
 
     pub(crate) fn should_enable_date_header_timer(&self) -> bool {
-        self.sweep_timer_count.get() > 0
+        self.date_header_holders.get() > 0
+    }
+
+    /// How many writers of the cached `Date` header the loop has: the uWS HTTP socket groups that have a
+    /// socket, and the HTTP/3 connections of a server.
+    pub fn date_header_holders(&self) -> i32 {
+        self.date_header_holders.get()
     }
 
     /// How many sockets the timeout sweep visits.

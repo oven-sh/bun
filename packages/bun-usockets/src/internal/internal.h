@@ -223,6 +223,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 void us_internal_timer_sweep(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
+/* One hold per writer of the cached `Date` header, see date_header_holders. The first one tells the embedder. */
+void us_internal_date_header_hold(struct us_loop_t *loop);
+void us_internal_date_header_release(struct us_loop_t *loop);
 /* Makes the next sweep a whole period from now. */
 void us_internal_restart_sweep_timer(struct us_loop_t *loop);
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
@@ -515,6 +518,7 @@ struct us_socket_t {
 
 #if defined(LIBUS_USE_EPOLL) || defined(LIBUS_USE_KQUEUE)
 _Static_assert(sizeof(struct us_socket_flags) == 1, "us_socket_flags grew");
+_Static_assert(sizeof(struct us_socket_group_t) == 9 * sizeof(void *) + 8, "update SocketGroup in src/uws_sys/SocketGroup.rs");
 #endif
 
 /* The state every socket starts in. `s->p` belongs to us_poll_init. */

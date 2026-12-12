@@ -617,6 +617,7 @@ struct Http2Context {
 
     Http2Context(Loop *loop, unsigned idleTimeoutS, uint64_t maxRequestBodySize) : loop(loop), idleTimeoutS(idleTimeoutS), maxRequestBodySize(maxRequestBodySize) {
         us_socket_group_init(&group, (us_loop_t *) loop, &vtable, this);
+        group.date_header = 1;
     }
 
     ~Http2Context() {

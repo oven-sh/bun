@@ -1,11 +1,12 @@
 //! DateHeaderTimer manages the periodic updating of the "Date" header in Bun.serve().
 //!
 //! This timer ensures that HTTP responses include an up-to-date Date header by
-//! updating the date every second when there are active connections.
+//! updating the date every second when there are active HTTP server connections.
 //!
 //! Behavior:
-//! - When sweep_timer_count > 0 (active connections), the timer should be running
-//! - When sweep_timer_count = 0 (no connections), the timer doesn't get rescheduled.
+//! - When date_header_holders > 0 (a uWS HTTP/1 or HTTP/2 socket group has a socket, or a server has an
+//!   HTTP/3 connection), the timer should be running. No other kind of socket holds it.
+//! - When date_header_holders = 0, the timer doesn't get rescheduled.
 //! - If the timer was already running, no changes are made.
 //! - If the timer was not running and needs to start:
 //!   - If the last update was > 1 second ago, update the date immediately and schedule next update

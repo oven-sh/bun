@@ -566,6 +566,16 @@ pub(crate) mod internal_bindings {
         Timespec::now(TimespecMockMode::ForceRealTime).ms() as f64
     }
 
+    /// `dateHeaderTimer()` of `bun:internal-for-testing`.
+    pub(crate) fn date_header_timer_state()
+    -> crate::generated_bindgen::timer::DateHeaderTimerState {
+        crate::generated_bindgen::timer::DateHeaderTimerState {
+            holders: UwsLoop::get().internal_loop_data.date_header_holders(),
+            armed: timer_all().date_header_timer.event_loop_timer.state.get()
+                == EventLoopTimerState::ACTIVE,
+        }
+    }
+
     /// Implements `timerInternals.setNextTimerId(id)`. The id can only increase, so ids never repeat.
     pub(crate) fn set_next_timer_id<'a>(
         heap: &JsHeap<'a>,

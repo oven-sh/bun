@@ -8,6 +8,8 @@ export const timerClockMs = b.fn({ returns: b.f64 });
 export const timerClockMsIfArmed = b.fn({ args: { timer: b.any, idleTimeout: b.f64 }, returns: b.f64 });
 export const monotonicNowMs = b.fn({ returns: b.f64 });
 export const setNextTimerId = b.fn({ args: { id: b.u64.optional }, length: 1, capability: "heap", throws: true });
+export const DateHeaderTimerState = b.dictionary({ holders: b.i32, armed: b.bool });
+export const dateHeaderTimerState = b.fn({ returns: DateHeaderTimerState });
 
 // These change the state of the native timer and its place among the timers that wait. None of them keeps the wrapper or hands it to anybody but the caller.
 const inspectsTimer = { this: table.inspected };

@@ -40,8 +40,10 @@ pub struct SocketGroup {
     /// `close_all`/`drop` must account for them separately.
     low_prio_count: Cell<u32>,
     linked: Cell<u8>,
+    /// Only uWS sets it, for the groups whose sockets write the cached `Date` header.
+    date_header: Cell<u8>,
     /// `us_socket_group_init` zeroes the tail padding too.
-    _padding: Cell<[u8; 3]>,
+    _padding: Cell<[u8; 2]>,
 }
 
 #[repr(C)]
@@ -59,7 +61,7 @@ pub struct VTable<S = us_socket_t, C = ConnectingSocket> {
 }
 
 // Must match `struct us_socket_group_t` in libusockets.h.
-// 9 ptrs + u32 + u8, padded to 8-byte alignment.
+// 9 ptrs + u32 + 2 u8, padded to 8-byte alignment.
 const _: () = assert!(
     core::mem::size_of::<SocketGroup>() == 9 * core::mem::size_of::<*mut c_void>() + 8,
     "SocketGroup layout drifted from us_socket_group_t"

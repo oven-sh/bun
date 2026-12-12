@@ -314,6 +314,9 @@ struct us_socket_group_t {
      * account for them separately. */
     uint32_t low_prio_count;
     unsigned char linked;
+    /* Set once, right after us_socket_group_init, by an owner whose sockets write the cached `Date` header
+     * of the loop. While the group has a socket it holds loop->data.date_header_holders. */
+    unsigned char date_header;
 };
 
 /* Initialise an embedded group. Does NOT link into the loop — that happens

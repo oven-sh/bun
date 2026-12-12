@@ -118,6 +118,10 @@ pub(crate) struct File {
     pub(crate) kind: FileKind,
     /// If the file has an error, the failure can be looked up in `Graphs::bundling_failures`.
     pub(crate) failed: bool,
+    /// Hash of the JavaScript of the last build that succeeded.
+    code_hash: u64,
+    /// Whether that build changed the JavaScript.
+    code_changed: bool,
     // ── server-side ────────────────────────────────────────────────────
     pub(crate) is_rsc: bool,
     pub(crate) is_ssr: bool,
@@ -153,6 +157,12 @@ impl File {
         }
     }
 
+    fn set_code(&mut self, code: &[u8]) {
+        let hash = bun_wyhash::hash(code);
+        self.code_changed = self.code_hash != hash;
+        self.code_hash = hash;
+    }
+
     /// Frees what a client file holds; a css root stays one. Returns whether it was a css child.
     fn free_content(&mut self) -> bool {
         let _ = self.source_map.take();
@@ -170,6 +180,8 @@ impl Default for File {
         Self {
             kind: FileKind::Unknown,
             failed: false,
+            code_hash: 0,
+            code_changed: false,
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
@@ -650,6 +662,7 @@ impl DevServer {
         let graph = &mut self.graphs.server;
         if let ReceiveChunkContent::Js { code, source_map } = content {
             let code_len = code.len();
+            graph.bundled_files.values_mut()[file_index.get() as usize].set_code(&code);
             let line_count = strings::count_char(&code, b'\n') as u32;
             graph.current_chunk_code.push(code);
             graph.current_chunk_len += code_len;
@@ -684,12 +697,18 @@ impl DevServer {
         let graph = &mut self.graphs.client;
         let (file_index, _) = graph.get_or_put_chunk_file(ctx, index, &content)?;
 
+        let file = &mut graph.bundled_files.values_mut()[file_index.get() as usize];
+        if let ReceiveChunkContent::Js { code, .. } = &content {
+            file.set_code(code);
+        }
         let File {
             failed,
+            code_hash,
+            code_changed,
             html_route_bundle_index,
             is_special_framework_file,
             ..
-        } = graph.bundled_files.values()[file_index.get() as usize];
+        } = *file;
 
         if failed {
             let owner = serialized_failure::OwnerPacked::new(Side::Client, file_index.get());
@@ -741,6 +760,8 @@ impl DevServer {
         graph.bundled_files.values_mut()[file_index.get() as usize] = File {
             kind: new_content.kind(),
             failed: false,
+            code_hash,
+            code_changed,
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
@@ -757,6 +778,29 @@ impl DevServer {
             graph.current_chunk_len += len;
         }
         Ok(())
+    }
+
+    /// An edit to a page of a `clientPages` router can change only what runs on the server, such as
+    /// its data loader. Takes the browser copy of such a page out of the hot update, so that the
+    /// browser loads the page again.
+    pub(crate) fn leave_out_pages_that_changed_on_server_only(&mut self) {
+        let Some(framework) = self.client_transpiler.options.framework.as_deref() else {
+            return;
+        };
+        let Graphs { client, server, .. } = &mut self.graphs;
+        let (keys, files) = (client.bundled_files.keys(), client.bundled_files.values());
+        let mut chunk_len = client.current_chunk_len;
+        client.current_chunk_parts.retain(|index| {
+            let (key, file) = (&keys[index.get() as usize], &files[index.get() as usize]);
+            let changed_on_server_only = !file.code_changed
+                && framework.client_page_server_exports(key).is_some()
+                && (server.bundled_files.get(key)).is_some_and(|file| file.code_changed);
+            if changed_on_server_only {
+                chunk_len -= file.content.js_code().map_or(0, <[u8]>::len);
+            }
+            !changed_on_server_only
+        });
+        client.current_chunk_len = chunk_len;
     }
 }
 

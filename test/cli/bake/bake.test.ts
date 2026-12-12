@@ -1,10 +1,12 @@
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, nodeExe, normalizeBunSnapshot, tempDir } from "harness";
 import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const env = { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" };
+
+const clientFixture = join(import.meta.dir, "../../bake/client-fixture.mjs");
 
 const page = `<!doctype html><html><body></body></html>`;
 
@@ -1406,6 +1408,130 @@ test.concurrent("bun bake runs the data functions of a page of the default frame
   expect(bundle).toContain("app/pages/dashboard.tsx");
   expect(bundle).not.toContain("getServerSideProps");
   expect(bundle).not.toContain("server-only-secret");
+});
+
+test.concurrent.skipIf(!nodeExe())("useId() gives the same id in the HTML of a page and in the browser", async () => {
+  const Id = (name: string) => `
+    import { useEffect, useId } from "react";
+    export default function ${name}({ children }) {
+      const id = useId();
+      useEffect(() => console.log("${name}", id === document.querySelector("[data-name=${name}]").textContent), []);
+      return <section><span data-name="${name}">{id}</span>{children}</section>;
+    }
+  `;
+  using dir = tempDir("bake-command-use-id", {
+    "app/pages/_layout.tsx": Id("Layout"),
+    "app/pages/index.tsx": Id("Page"),
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const messages: unknown[] = [];
+  const { promise, resolve } = Promise.withResolvers<void>();
+  // The page in a DOM. It exits when the page logs an error, as React does for a hydration mismatch.
+  await using client = Bun.spawn({
+    cmd: [nodeExe()!, "--no-warnings", "--experimental-websocket", clientFixture, url],
+    env: bunEnv,
+    serialization: "json",
+    ipc(message) {
+      if (message.type === "message" && messages.push(message.args) === 2) resolve();
+    },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  await Promise.race([promise, client.exited]);
+  expect(messages).toEqual([
+    ["Page", true],
+    ["Layout", true],
+  ]);
+});
+
+test.concurrent("getStaticPaths matches a catch-all param with one segment, and with none", async () => {
+  using dir = tempDir("bake-command-static-paths", {
+    "app/pages/docs/[...slug].tsx": `
+      export const getStaticPaths = async () => ({
+        paths: [{ params: { slug: ["one"] } }, { params: { slug: ["two", "three"] } }],
+        fallback: false,
+      });
+      export const getStaticProps = async () => ({ props: {} });
+      export default () => <h1>docs</h1>;
+    `,
+    "app/pages/shop/[[...slug]].tsx": `
+      export const getStaticPaths = async () => ({ paths: [{ params: { slug: [] } }], fallback: false });
+      export const getStaticProps = async () => ({ props: {} });
+      export default () => <h1>shop</h1>;
+    `,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const status = async (path: string) => (await fetch(new URL(path, url))).status;
+  expect(await status("/docs/one")).toBe(200);
+  expect(await status("/docs/two/three")).toBe(200);
+  expect(await status("/docs/two")).toBe(404);
+  expect(await status("/docs/three/two")).toBe(404);
+  expect(await status("/shop/")).toBe(200);
+  expect(await status("/shop/one")).toBe(404);
+});
+
+test.concurrent("an edit to the data function of a page loads the page again", async () => {
+  const source = (title: string, tag: string) => `
+    export const getServerSideProps = async () => ({ props: { title: "${title}" } });
+    export default function Home({ title }) { return <${tag}>{title}</${tag}>; }
+  `;
+  using dir = tempDir("bake-command-data-edit", { "app/pages/index.tsx": source("first", "h1") });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+  expect(await (await fetch(url)).text()).toContain("<h1>first</h1>");
+
+  // A hot update starts with "u", then the routes to load again, up to -1. The new code of the browser is last.
+  const updates: string[] = [];
+  let received = Promise.withResolvers<void>();
+  const connected = Promise.withResolvers<void>();
+  const socket = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
+  socket.binaryType = "arraybuffer";
+  const closed = new Promise<never>((_, reject) => {
+    socket.onclose = event => reject(new Error(`The HMR socket closed: ${event.code} ${event.reason}`));
+  });
+  closed.catch(() => {});
+  socket.onopen = () => {
+    socket.send("sh");
+    socket.send("n/");
+  };
+  socket.onmessage = ({ data }) => {
+    const type = String.fromCharCode(new Uint8Array(data)[0]);
+    if (type === "n") connected.resolve();
+    if (type !== "u") return;
+    const code = new TextDecoder().decode(data).includes("app/pages/index.tsx");
+    updates.push(`route ${new DataView(data).getInt32(1, true)}${code ? ", with its code" : ""}`);
+    received.resolve();
+    received = Promise.withResolvers();
+  };
+  await Promise.race([connected.promise, closed]);
+
+  const edit = async (contents: string, expected: string) => {
+    updates.length = 0;
+    const first = received.promise;
+    await save(join(String(dir), "app/pages/index.tsx"), contents);
+    await Promise.race([first, closed]);
+    expect(updates[0]).toBe(expected);
+  };
+  try {
+    await edit(source("second", "h1"), "route 0");
+    expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
+
+    // An edit that the browser sees comes as code, for Fast Refresh.
+    await edit(source("second", "h2"), "route 0, with its code");
+    // So does one that changes nothing: loading the page again would lose its state.
+    await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
+  } finally {
+    socket.close();
+  }
 });
 
 test.concurrent("the default framework sends the browser bundle before a slow Suspense boundary", async () => {

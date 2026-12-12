@@ -554,7 +554,7 @@ pub mod bv2_impl {
 
             /// The `serverExports` of the `clientPages` router whose folder holds `path`: the
             /// deepest, when the folders of routers are nested.
-            pub(crate) fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
+            pub fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
                 self.client_page_dirs
                     .iter()
                     .filter(|cp| {

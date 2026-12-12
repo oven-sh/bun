@@ -17,6 +17,7 @@ use bun_jsc::{
 use bun_ptr::RefPtr;
 use bun_sql_jsc::shared::server_identity;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use super::hold::{Dial, Hold, Object, SocketDial};
 use super::protocol_jsc::{
@@ -771,7 +772,7 @@ impl JSValkeyClient {
                 Some(&default_ctx)
             }
             valkey::TLS::Custom(custom) => {
-                let config = vm.tls_config((**custom).clone(), false);
+                let config = vm.tls_config((**custom).clone(), TlsRole::Client);
                 let hash = config.content_hash();
                 if !matches!(self._secure.get(), Some((built_from, _)) if *built_from == hash) {
                     let mut err = uws::create_bun_socket_error_t::none;
@@ -1512,7 +1513,7 @@ impl Options {
                 this.check_server_identity = server_identity::callback_of(global_object, tls)?
                     .map(|callback| callback.with_graph_context_if_needed(global_object));
                 let options = TLSOptions::from_js(global_object, tls)?;
-                let mut given = match ParsedTls::given(global_object, &options, false)? {
+                let mut given = match ParsedTls::given(global_object, &options, TlsRole::Client)? {
                     Some(given) => given,
                     None if this.check_server_identity.is_some() => Default::default(),
                     None => {

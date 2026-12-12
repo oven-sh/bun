@@ -1068,6 +1068,76 @@ export = twice;
         "index.d.ts": `export { text as a } from "./a.js";\nexport { text as b } from "./b.js";\n`,
       },
     ],
+    ...[
+      ["esm", ` with { type: "json" }`, "cts", "cjs"],
+      ["cjs", "", "ts", "js"],
+    ].map(([format, ofJson, types, code]): Case => [
+      `--format=${format}: import attributes choose the types, and stay where they still say how to load a file`,
+      [`--format=${format}`, "--target=bun", "src/index.ts"],
+      {
+        "package.json": JSON.stringify({
+          name: "shapes",
+          version: "1.0.0",
+          dependencies: { names: "1.0.0" },
+          imports: { "#a": "names/a.json" },
+        }),
+        "src/index.ts": `import json from "./a.json" with { type: "json" };
+import text from "./a.json" with { type: "text" };
+import database from "./a.json" with { type: "sqlite" };
+import installed from "names/a.json" with { type: "json" };
+import aliased from "#a" with { type: "json" };
+import type installedText from "names/a.json" with { type: "text" };
+import type { Name } from "names" with { "resolution-mode": "require" };
+import "names/b.glsl" with { type: "text" };
+import { path } from "./path";
+export { json, text, database, installed, aliased, type installedText, type Name };
+export type Json = typeof import("./a.json", { with: { type: "json" } });
+export const inferred = path();
+`,
+        "src/path.ts": `import file from "./a.json" with { type: "file" };\nexport const path = () => file;\n`,
+        "src/a.json": `{ "a": 1 }`,
+        "src/env.d.ts": `declare module "*.json";
+declare module "*" with { type: "text" } {\n  const text: string;\n  export default text;\n}
+declare module "*" with { type: "sqlite" } {\n  const database: object;\n  export default database;\n}
+declare module "*" with { type: "file" } {\n  export interface Path extends String {}\n  const path: Path;\n  export default path;\n}\n`,
+        "node_modules/names/package.json": JSON.stringify({ name: "names", version: "1.0.0" }),
+        "node_modules/names/index.d.ts": `export type Name = string;\n`,
+        "node_modules/names/a.json": `{ "a": 1 }`,
+      },
+      {
+        "_.d.ts": `export interface Path extends String {}\ndeclare const path: Path;\nexport default path;\n`,
+        "_-2.d.ts": `declare const database: object;\nexport default database;\n`,
+        "_-3.d.ts": `declare const text: string;\nexport default text;\n`,
+        [`a.json.d.${types}`]: `declare const value: {\n    a: number;\n};\nexport = value;\n`,
+        "index.d.ts": `import json from "./a.json.${code}";
+import text from "./_-3.js";
+import database from "./_-2.js";
+import installed from "names/a.json"${ofJson};
+import aliased from "names/a.json"${ofJson};
+import type installedText from "names/a.json" with { type: "text" };
+import type { Name } from "names" with { "resolution-mode": "require" };
+export { json, text, database, installed, aliased, type installedText, type Name };
+export type Json = typeof import("./a.json.${code}");
+export declare const inferred: import("./_.js").Path;
+`,
+        "path.d.ts": `export declare const path: () => import("./_.js").Path;\n`,
+      },
+    ]),
+    [
+      "--format=cjs: an import is untyped if the pattern that its attributes choose can't be written to one file",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "src/index.ts": `import a from "./a.json" with { type: "text" };\nexport { a };\n`,
+        "src/a.json": `1`,
+        "src/env.d.ts": [`const a: string;\n  export default a;`, `const a: 2;\n  export { a as b };`]
+          .map(block => `declare module "*" with { type: "text" } {\n  ${block}\n}\n`)
+          .join(""),
+      },
+      {
+        "_untyped.d.ts": `declare module "untyped:*";\n`,
+        "index.d.ts": `/// <reference path="./_untyped.d.ts" />\nimport a from "untyped:./a.json";\nexport { a };\n`,
+      },
+    ],
     [
       "the files of a referenced project are written once",
       ["src/index.ts", "core/src/index.ts"],
@@ -1494,6 +1564,19 @@ export = twice;
       `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
       `note: Use the "esm" output format to keep "import.meta"`,
     ],
+    [
+      "cjs",
+      `export const here = (null ?? import.meta).url;\n`,
+      `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
+    ...[`{ url } = import.meta`, `url = import.meta?.url`, `get = name => import.meta[name]`].map(it => [
+      "cjs",
+      `export const ${it};\n`,
+      `warn: The "cjs" output format replaces "import.meta" with an empty object`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ]),
+    ["cjs", `export const none = Object.keys(import.meta.glob("./*.json")).length;\n`],
   ])("--format=%s: a warning for what the format doesn't have", async (format, source, ...warning) => {
     using dir = tempDir("library-format-warning", {
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
@@ -1502,6 +1585,102 @@ export = twice;
     const built = await bun(String(dir), "build", "--library", `--format=${format}`);
     expect(built.stderr.split("\n").filter(line => /^(warn|note):/.test(line))).toEqual(warning);
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).not.toContain("import.meta");
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("--format=cjs: code with import.meta is left out if nothing uses it", async () => {
+    using dir = tempDir("library-unused-code", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.js": `export { a } from "./other.js";\n`,
+      "other.js": `const keep = it => it;\nexport const a = 1;\nexport const b = /* @__PURE__ */ keep(import.meta);\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs");
+    expect(text(join(String(dir), "dist/index.js"))).not.toMatch(/keep|import_meta/);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("an entry point that is data has the type of its value", async () => {
+    using dir = tempDir("library-data", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "dates.toml": `first-day = 1979-05-27\nlimit = inf\n`,
+      "rows.yaml": `- a: 1\n- a: 2\n- b: ~\n`,
+      "settings.conf": `{ "a": [null, "b"] }`,
+      "modules/package.json": `{ "type": "module" }`,
+      "modules/empty.yaml": "",
+    });
+    const entryPoints = ["dates.toml", "rows.yaml", "settings.conf", "modules/empty.yaml"];
+    const built = await bun(String(dir), "build", "--library", "--loader=.conf:json", ...entryPoints);
+    expect(built.stderr).toBe("");
+    const dist = join(String(dir), "dist");
+    const types = filesIn(dist).filter(path => /\.d\.c?ts$/.test(path));
+    expect(types.map(path => `// ${path}\n${text(join(dist, path))}`).join("")).toMatchInlineSnapshot(`
+      "// dates.d.ts
+      import value = require("./dates.toml.cjs");
+      export default value;
+      export { limit } from "./dates.toml.cjs";
+      // dates.toml.d.cts
+      declare const value: {
+          "first-day": {};
+          limit: number;
+      };
+      export = value;
+      // modules/empty.d.ts
+      declare const value: any;
+      export { value as default };
+      // rows.d.ts
+      import value = require("./rows.yaml.cjs");
+      export default value;
+      // rows.yaml.d.cts
+      declare const value: ({
+          a: number;
+          b?: undefined;
+      } | {
+          a?: undefined;
+          b: null;
+      })[];
+      export = value;
+      // settings.conf.d.cts
+      declare const value: {
+          a: (string | null)[];
+      };
+      export = value;
+      // settings.d.ts
+      import value = require("./settings.conf.cjs");
+      export default value;
+      export { a } from "./settings.conf.cjs";
+      "
+    `);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each([{ resolveJsonModule: false }, { noResolve: true }])(
+    "an entry point that is data leaves %j as it is",
+    async options => {
+      using dir = tempDir("library-data-options", {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+        "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [], ...options } }),
+        "env.d.ts": `declare module "*.json" {\n  const text: string;\n  export default text;\n}\n`,
+        "index.ts": `import data from "./data.json";\nexport const text: string = data;\n`,
+        "data.json": `{ "a": 1 }`,
+      });
+      const built = await bun(String(dir), "build", "--library", "--format=cjs", "index.ts", "data.json");
+      expect(built.stderr).not.toContain("error");
+      expect(text(join(String(dir), "dist/data.d.ts"))).toBe(
+        `declare const value: {\n    a: number;\n};\nexport = value;\n`,
+      );
+      expect(built.exitCode).toBe(0);
+    },
+  );
+
+  test.each(["data.json", "data.yaml"])("main keeps its types if %s is an entry point too", async data => {
+    using dir = tempDir("library-data-and-main", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", main: "lib/main.js", types: "main.d.ts" }),
+      "main.d.ts": `export declare const a: number;\n`,
+      "src/entry.js": `export const a = 1;\n`,
+      [`src/${data}`]: `{ "a": 1 }`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/entry.js", `src/${data}`);
+    expect(text(join(String(dir), "dist/entry.d.ts"))).toBe(`export declare const a: number;\n`);
     expect(built.exitCode).toBe(0);
   });
 

@@ -4,7 +4,7 @@ use crate::fold::slice_in;
 use crate::hir::{
     Call, CallId, Chain, Export, ExportId, ExportSpec, ExprFlags, ExprId, ExprKind, FileBuilder,
     FileKind, Flags, ListAt, NameKind, PatKind, Prop, PropKey, PropKind, ResolutionMode, Span,
-    StmtId, StmtKind, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
+    StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
 };
 use crate::session::Arena;
 use crate::util::FxHashSet;
@@ -30,8 +30,7 @@ fn javascript_module_file() -> FileBuilder {
         kind: FileKind::Tsx,
         is_js: true,
         has_module_syntax: true,
-        is_strict: true,
-        is_strict_by_syntax: true,
+        strictness: Strictness::BySyntax,
         ..Default::default()
     }
 }

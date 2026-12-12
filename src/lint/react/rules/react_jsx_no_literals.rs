@@ -157,12 +157,12 @@ impl Rule for JsxNoLiterals {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint walks everything inside an outermost element and reports in that order.
-        if self.element_overrides.is_empty() && !file.language().is_oxlint {
+        if self.element_overrides.is_empty() && !file.language().is_oxlint() {
             return On::new().exprs(&[ExprTag::Jsx]);
         }
         // oxlint gets a variable's origin from its symbol, so it doesn't need the declarations.
         On::new()
-            .enter(if file.language().is_oxlint {
+            .enter(if file.language().is_oxlint() {
                 JSX
             } else {
                 JSX_AND_DECLARATIONS
@@ -186,7 +186,7 @@ impl Rule for JsxNoLiterals {
             cx.state.add_renamed_imports(declaration);
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         if cx.state.scopes.is_empty() {
             cx.state.outermost = node.as_expr();
         }
@@ -194,7 +194,7 @@ impl Rule for JsxNoLiterals {
             cx.state.scopes.last().copied().unwrap_or_default();
         let scope = match node.as_expr().map(Expr::kind) {
             Some(ExprKind::Jsx(jsx)) if !jsx.is_fragment() => {
-                let own_opts = self.get_element_override_opts(jsx, &mut cx.state, is_oxlint);
+                let own_opts = self.get_element_override_opts(jsx, &mut cx.state, tool);
                 let element_opts = own_opts.or(inherited_opts);
                 self.check(jsx, element_opts, cx);
                 let applies_to_nested_elements = |it: &usize| {
@@ -232,10 +232,10 @@ impl JsxNoLiterals {
             options: element_override.map_or(&self.options, |it| &it.options),
             element_override,
             top_level_ignore_props: self.options.ignore_props,
-            is_oxlint: cx.language().is_oxlint,
+            tool: cx.language().tool(),
         };
         // oxlint skips such an element entirely.
-        if config.is_oxlint && config.should_allow_element() {
+        if config.tool == Tool::Oxlint && config.should_allow_element() {
             return;
         }
         config.inspect_element_literals(jsx, cx);
@@ -247,16 +247,16 @@ impl JsxNoLiterals {
         &self,
         jsx: Jsx<'a>,
         state: &mut State<'a>,
-        is_oxlint: bool,
+        tool: Tool,
     ) -> Option<usize> {
         let get = |name: &[u8]| {
             self.element_overrides
                 .iter()
-                .rposition(|it| *it.element == *name && (is_oxlint || it.is_overridable))
+                .rposition(|it| *it.element == *name && (tool == Tool::Oxlint || it.is_overridable))
         };
         let name = jsx.tag()?;
         match name.kind() {
-            ExprKind::Ident(_) => Some(state.resolve_element_name(name, is_oxlint))
+            ExprKind::Ident(_) => Some(state.resolve_element_name(name, tool))
                 .filter(|it| is_react_component_name(it))
                 .and_then(get),
             ExprKind::String(name) => Some(name.bytes())
@@ -270,13 +270,13 @@ impl JsxNoLiterals {
                     object = obj;
                 }
                 names.push(match object.tag() {
-                    ExprTag::Ident => state.resolve_element_name(object, is_oxlint),
+                    ExprTag::Ident => state.resolve_element_name(object, tool),
                     _ => b"this",
                 });
                 names.reverse();
                 let resolved = names.join(&b"."[..]);
                 // For oxlint `a.B` isn't a component.
-                if is_oxlint && !is_react_component_name(&resolved) {
+                if tool == Tool::Oxlint && !is_react_component_name(&resolved) {
                     return None;
                 }
                 // `React.Fragment`, then `Fragment`
@@ -304,8 +304,8 @@ fn is_require_statement(expr: Expr) -> bool {
 impl<'a> State<'a> {
     /// Returns the exported name of what `id_ref` refers to, if it's imported under a different name: `import { a as b
     /// }`, `const { a: b } = require(..)`.
-    fn resolve_element_name(&mut self, id_ref: Expr<'a>, is_oxlint: bool) -> &'a [u8] {
-        let exported = if is_oxlint {
+    fn resolve_element_name(&mut self, id_ref: Expr<'a>, tool: Tool) -> &'a [u8] {
+        let exported = if tool == Tool::Oxlint {
             let names = &mut self.exported_names;
             id_ref
                 .symbol()
@@ -389,13 +389,13 @@ struct ResolvedConfig<'r> {
     element_override: Option<&'r ElementOverrideOptions>,
     /// The top-level `ignoreProps`, which is what upstream checks for a string in an attribute.
     top_level_ignore_props: bool,
-    is_oxlint: bool,
+    tool: Tool,
 }
 
 impl ResolvedConfig<'_> {
     fn trim<'t>(&self, bytes: &'t [u8]) -> &'t [u8] {
         // oxlint uses Unicode's `White_Space`.
-        if self.is_oxlint {
+        if self.tool == Tool::Oxlint {
             strings::trim_unicode_whitespace(bytes)
         } else {
             strings::trim_js_whitespace(bytes)
@@ -456,7 +456,7 @@ impl ResolvedConfig<'_> {
 
     fn inspect_element_literals<'a>(&self, jsx: Jsx<'a>, cx: &Cx<'a, JsxNoLiterals>) {
         // Upstream treats a fragment as an element only in some places.
-        let is_fragment = !self.is_oxlint && jsx.is_fragment();
+        let is_fragment = self.tool == Tool::Eslint && jsx.is_fragment();
         for child in jsx.children() {
             if !child.is_jsx_text() {
                 if self.options.no_strings && child.jsx_container_span().is_some() {
@@ -471,7 +471,7 @@ impl ResolvedConfig<'_> {
             }
             let raw = child.text();
             // oxlint keeps `&nbsp;` as written.
-            let value = if self.is_oxlint {
+            let value = if self.tool == Tool::Oxlint {
                 None
             } else {
                 child.jsx_text_value()
@@ -479,7 +479,7 @@ impl ResolvedConfig<'_> {
             if !self.is_viable_text(raw, value.as_deref().unwrap_or(raw)) {
                 continue;
             }
-            if self.is_oxlint {
+            if self.tool == Tool::Oxlint {
                 report_as_oxlint(child, LITERAL_TEXT, cx);
             } else if !self.should_allow_element()
                 && !(is_fragment && self.options.no_attribute_strings)
@@ -496,10 +496,10 @@ impl ResolvedConfig<'_> {
         container: Container<'a>,
         cx: &Cx<'a, JsxNoLiterals>,
     ) {
-        let (options, is_oxlint) = (self.options, self.is_oxlint);
+        let (options, tool) = (self.options, self.tool);
         let is_in_attribute = matches!(container, Container::Attribute(_));
         let is_child_of_element = matches!(container, Container::ChildOfElement);
-        let ignore_props = if is_oxlint {
+        let ignore_props = if tool == Tool::Oxlint {
             options.ignore_props
         } else {
             self.top_level_ignore_props
@@ -507,12 +507,12 @@ impl ResolvedConfig<'_> {
         let mut pending: SmallVec<[Expr<'a>; 8]> = smallvec![expr];
         while let Some(expr) = pending.pop() {
             // oxlint's AST has a node for parentheses.
-            if is_oxlint && expr.is_parenthesized() {
+            if tool == Tool::Oxlint && expr.is_parenthesized() {
                 continue;
             }
             let is_literal = match expr.kind() {
                 ExprKind::String(_) if is_in_attribute && ignore_props => false,
-                ExprKind::String(value) if is_oxlint => !self.is_allowed_string(value.bytes()),
+                ExprKind::String(value) if tool == Tool::Oxlint => !self.is_allowed_string(value.bytes()),
                 ExprKind::String(value) => {
                     !options.no_attribute_strings
                         && self.is_viable_text(expr.text(), value.bytes())
@@ -521,7 +521,7 @@ impl ResolvedConfig<'_> {
                 ExprKind::Template(_) => is_child_of_element || !options.ignore_props,
                 // oxlint only looks inside an attribute's value.
                 ExprKind::Binary { op, left, right }
-                    if (is_in_attribute || !is_oxlint)
+                    if (is_in_attribute || tool == Tool::Eslint)
                         && !matches!(
                             op,
                             BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma
@@ -536,7 +536,7 @@ impl ResolvedConfig<'_> {
                 continue;
             }
             match container {
-                _ if !is_oxlint => {
+                _ if tool == Tool::Eslint => {
                     self.report_literal_node(
                         expr.span(),
                         self.default_message_id(is_child_of_element),
@@ -551,13 +551,13 @@ impl ResolvedConfig<'_> {
     }
 
     fn inspect_element_attributes<'a>(&self, jsx: Jsx<'a>, cx: &Cx<'a, JsxNoLiterals>) {
-        let (options, is_oxlint) = (self.options, self.is_oxlint);
-        let restricted_attributes = if is_oxlint {
+        let (options, tool) = (self.options, self.tool);
+        let restricted_attributes = if tool == Tool::Oxlint {
             options.restricted_attributes.as_slice()
         } else {
             &[]
         };
-        let ignore_props = options.ignore_props && (is_oxlint || self.top_level_ignore_props);
+        let ignore_props = options.ignore_props && (tool == Tool::Oxlint || self.top_level_ignore_props);
         let looks_at_strings = !restricted_attributes.is_empty()
             || !ignore_props && (options.no_attribute_strings || options.no_strings);
         if !looks_at_strings {
@@ -565,7 +565,7 @@ impl ResolvedConfig<'_> {
         }
         for attr in jsx.attrs() {
             match get_prop_value(attr) {
-                Some(AttributeValue::StringLiteral(str_literal)) if !is_oxlint => {
+                Some(AttributeValue::StringLiteral(str_literal)) if tool == Tool::Eslint => {
                     self.inspect_string_attribute(attr, str_literal.span, cx);
                 }
                 Some(AttributeValue::StringLiteral(str_literal)) => {

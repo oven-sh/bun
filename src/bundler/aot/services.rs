@@ -17,7 +17,7 @@ use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_options_types::aot_options::ReadListener;
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
-use bun_resolver::compiled_program::{RefusedData, encode_refused_data};
+use bun_resolver::compiled_program::{LoadKind, RefusedData, encode_refused_data};
 use bun_resolver::options::{ExternalModules, Packages};
 use bun_resolver::package_json::Status;
 use bun_resolver::package_names::{
@@ -749,7 +749,11 @@ impl SourceProvider for BundlerServices {
             self.refused_names.lock().push(RefusedName {
                 directory,
                 specifier: search.specifier.to_vec(),
-                is_require: search.kind == CodeImportKind::Require,
+                load_kind: if search.kind == CodeImportKind::Require {
+                    LoadKind::Require
+                } else {
+                    LoadKind::Import
+                },
             });
         }
         found

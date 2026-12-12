@@ -48,25 +48,36 @@ impl Drop for Event {
 }
 
 /// What the caller knows about a request.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Context<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Context<'a> {
     /// Such a handle needs no event, and passing one costs a reset and a signal per request.
-    pub(super) is_synchronous: bool,
-    pub(super) interrupt: Option<&'a Interrupt>,
+    Synchronous,
+    MayBeOverlapped(Option<&'a Interrupt>),
 }
 
-impl Context<'_> {
-    pub(crate) const SYNCHRONOUS: Self = Context {
-        is_synchronous: true,
-        interrupt: None,
-    };
+impl Default for Context<'_> {
+    fn default() -> Self {
+        Context::MayBeOverlapped(None)
+    }
+}
 
+impl<'a> Context<'a> {
     fn acquire_event(self) -> Result<Option<Event>, Win32Error> {
-        (!self.is_synchronous).then(Event::acquire).transpose()
+        match self {
+            Context::Synchronous => Ok(None),
+            Context::MayBeOverlapped(_) => Event::acquire().map(Some),
+        }
+    }
+
+    fn interrupt(self) -> Option<&'a Interrupt> {
+        match self {
+            Context::Synchronous => None,
+            Context::MayBeOverlapped(interrupt) => interrupt,
+        }
     }
 
     fn is_interrupted(self) -> bool {
-        self.interrupt.is_some_and(Interrupt::is_set)
+        self.interrupt().is_some_and(Interrupt::is_set)
     }
 }
 
@@ -120,7 +131,7 @@ pub(crate) fn complete(
     if status != NTSTATUS::PENDING {
         return (status, io.get().1);
     }
-    wait_for_request(handle, &io, event.as_ref(), context.interrupt)
+    wait_for_request(handle, &io, event.as_ref(), context.interrupt())
 }
 
 fn wait_for_request(
@@ -302,7 +313,7 @@ pub(super) unsafe fn write(
 pub fn write_after_crash(fd: Fd, bytes: &[u8]) {
     let handle = fd.native();
     if is_console(handle) || nt::is_synchronous(handle) == Ok(true) {
-        let _ = writev(handle, &[IoVec::new(bytes)], None, Context::SYNCHRONOUS);
+        let _ = writev(handle, &[IoVec::new(bytes)], None, Context::Synchronous);
     } else if let Ok(event) = super::CreateEventW() {
         let null = ptr::null_mut();
         let io = StatusBlock::new_pending();

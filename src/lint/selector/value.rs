@@ -1,6 +1,6 @@
 //! The JavaScript values that a path from a node can lead to, and how JavaScript's operators treat them.
 
-use super::program::{JsType, Key, Literal, Names, Property};
+use super::program::{JsType, Key, Literal, LiteralType, Names, Property};
 use crate::ast::File;
 use crate::estree::{Dialect, FieldEntry, Nodes, Object, VNode, Value};
 use crate::span::Span;
@@ -297,7 +297,9 @@ impl<'a> Val<'a> {
             Val::Number(value) => value,
             Val::BigInt(digits) => bun_core::fmt::js_string_to_number(digits),
             // Objects are converted to strings first.
-            _ if literal.is_number => self.with_string(bun_core::fmt::js_string_to_number),
+            _ if literal.written_as == LiteralType::Number => {
+                self.with_string(bun_core::fmt::js_string_to_number)
+            }
             _ => {
                 return Some(
                     self.with_string(|text| bun_core::strings::order_utf16(text, &literal.text)),

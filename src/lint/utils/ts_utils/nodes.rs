@@ -267,7 +267,7 @@ pub fn get_fix_or_suggest_with<'a, F: IntoFix>(
 /// reports the start of the file.
 pub fn report_at_line_zero<R: Rule>(cx: &Cx<'_, R>, message: &'static Message) {
     let report = cx.report(Span::empty(0), message);
-    if !cx.language().is_oxlint {
+    if !cx.language().is_oxlint() {
         let line_zero = Position { line: 0, column: 0 };
         report.start_at(line_zero).end_at(line_zero);
     }

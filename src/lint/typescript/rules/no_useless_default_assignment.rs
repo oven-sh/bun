@@ -51,7 +51,7 @@ fn get_array_element_type<'a>(array_type: Type<'a>, element_index: usize) -> Opt
 
 /// As upstream, the `a` in the computed key `[a]` is used as the name. tsgolint only finds a name there for an
 /// unparenthesized identifier or literal, and it also accepts the empty name.
-fn get_property_name<'a>(key: Key<'a>, is_oxlint: bool) -> Option<&'a [u8]> {
+fn get_property_name<'a>(key: Key<'a>, tool: Tool) -> Option<&'a [u8]> {
     let name: &'a [u8] = match key.kind() {
         KeyKind::Ident(name)
         | KeyKind::String(name)
@@ -59,22 +59,22 @@ fn get_property_name<'a>(key: Key<'a>, is_oxlint: bool) -> Option<&'a [u8]> {
         | KeyKind::ComputedString(name)
         | KeyKind::ComputedNumber(name) => name.bytes(),
         KeyKind::Private(_) => return None,
-        KeyKind::Computed(e) if is_oxlint && e.is_parenthesized() => return None,
+        KeyKind::Computed(e) if tool == Tool::Oxlint && e.is_parenthesized() => return None,
         KeyKind::Computed(e) => match e.kind() {
             ExprKind::Ident(name) | ExprKind::String(name) => name.bytes(),
             ExprKind::Template(template) => template.as_static()?.bytes(),
-            ExprKind::Null if !is_oxlint => b"null",
-            ExprKind::True if !is_oxlint => b"true",
-            ExprKind::False if !is_oxlint => b"false",
+            ExprKind::Null if tool == Tool::Eslint => b"null",
+            ExprKind::True if tool == Tool::Eslint => b"true",
+            ExprKind::False if tool == Tool::Eslint => b"false",
             _ => return None,
         },
     };
-    (is_oxlint || !name.is_empty()).then_some(name)
+    (tool == Tool::Oxlint || !name.is_empty()).then_some(name)
 }
 
 /// Returns the names for which upstream's `hasPropertyInAllBranches(expression, name)` is true: the properties that
 /// every branch of `expression` has, provided all branches are object literals.
-fn get_properties_in_all_branches<'a>(expression: Expr<'a>, is_oxlint: bool) -> FxHashSet<&'a [u8]> {
+fn get_properties_in_all_branches<'a>(expression: Expr<'a>, tool: Tool) -> FxHashSet<&'a [u8]> {
     // For each name, how many branches have it, and the last branch that does.
     let mut found: FxHashMap<&'a [u8], (u32, u32)> = FxHashMap::default();
     let mut branches = 0;
@@ -83,7 +83,7 @@ fn get_properties_in_all_branches<'a>(expression: Expr<'a>, is_oxlint: bool) -> 
         match branch.kind() {
             ExprKind::Object(properties) => {
                 branches += 1;
-                let names = properties.iter().filter_map(|prop| get_property_name(prop.key()?, is_oxlint));
+                let names = properties.iter().filter_map(|prop| get_property_name(prop.key()?, tool));
                 for name in names {
                     let (count, last) = found.entry(name).or_insert((0, 0));
                     if *last != branches {
@@ -128,9 +128,9 @@ fn get_type_of_property<'a>(property: PatProp<'a>, cx: &mut Context<'a>) -> Opti
     let Node::Pat(object_pattern) = property.parent() else {
         return None;
     };
-    let is_oxlint = cx.language().is_oxlint;
+    let tool = cx.language().tool();
     let source_type = get_source_type_for_pattern(object_pattern, cx)?;
-    let property_name = get_property_name(property.key()?, is_oxlint)?;
+    let property_name = get_property_name(property.key()?, tool)?;
     let symbol = source_type.get_property(property_name)?;
     if symbol.has_flags(SymbolFlags::OPTIONAL) {
         let init = match object_pattern.parent() {
@@ -138,14 +138,14 @@ fn get_type_of_property<'a>(property: PatProp<'a>, cx: &mut Context<'a>) -> Opti
             _ => None,
         };
         // tsgolint only knows an optional property's type if every branch of the initializer sets it.
-        match init.filter(|init| is_oxlint || is_conditional_or_logical(*init)) {
+        match init.filter(|init| tool == Tool::Oxlint || is_conditional_or_logical(*init)) {
             Some(init) => {
-                let properties = cx.state.get_or_insert_with(init, || get_properties_in_all_branches(init, is_oxlint));
+                let properties = cx.state.get_or_insert_with(init, || get_properties_in_all_branches(init, tool));
                 if !properties.contains(property_name) {
                     return None;
                 }
             }
-            None if is_oxlint => return None,
+            None if tool == Tool::Oxlint => return None,
             None => {}
         }
     }
@@ -155,7 +155,7 @@ fn get_type_of_property<'a>(property: PatProp<'a>, cx: &mut Context<'a>) -> Opti
 /// Returns the type of the value that the object or array pattern `pattern` destructures.
 fn get_source_type_for_pattern<'a>(pattern: Pat<'a>, cx: &mut Context<'a>) -> Option<Type<'a>> {
     // tsgolint also handles a rest parameter, a rest element and a parameter of a function without a body.
-    let is_oxlint = cx.language().is_oxlint;
+    let is_oxlint = cx.language().is_oxlint();
     match pattern.parent() {
         Node::VarDecl(declarator) => Some(declarator.init()?.ty()),
         Node::Param(param) if is_oxlint || (!param.is_rest() && !param.is_parameter_property()) => {
@@ -197,7 +197,7 @@ fn is_simple_type_for_message(ty: Type) -> bool {
 
 /// tsgolint reports the default including its parentheses.
 fn report_default<'a>(right: Expr<'a>, message: &'static Message, cx: &Context<'a>) -> Report<'a> {
-    match cx.language().is_oxlint && right.is_parenthesized() {
+    match cx.language().is_oxlint() && right.is_parenthesized() {
         true => cx.report(right.outer_span(), message),
         false => cx.report(right, message),
     }
@@ -206,7 +206,7 @@ fn report_default<'a>(right: Expr<'a>, message: &'static Message, cx: &Context<'
 /// `removal` runs from the end of the thing that has the default `right` to the end of the default.
 fn report_useless<'a>(message: &'static Message, right: Expr<'a>, removal: Span, ty: &'static str, cx: &Context<'a>) {
     let mut report = report_default(right, message, cx).data("type", ty);
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         report = report.data("types", if ty == "property" { "properties" } else { "parameters" });
     }
     report.suggest(REMOVE_DEFAULT_ASSIGNMENT, |fixer| fixer.remove(removal));
@@ -230,7 +230,7 @@ fn report_useless_default<'a>(
         }
         labels.push(right.outer_span(), "");
     });
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         let why = match named {
             Some(value) => [&b" has type `"[..], &value.to_text(), b"` (not nullish)"].concat(),
             None => b" is not nullish".to_vec(),
@@ -282,7 +282,7 @@ fn check_parameter<'a>(param: Param<'a>, cx: &Context<'a>) {
         return;
     }
     // tsgolint only checks the first signature.
-    let checked_count = if cx.language().is_oxlint { 1 } else { signatures.len() };
+    let checked_count = if cx.language().is_oxlint() { 1 } else { signatures.len() };
     let default_can_be_used = signatures.iter().take(checked_count).any(|signature| {
         let Some(param_symbol) = signature.get_parameters().get(param_index) else {
             return true;
@@ -345,7 +345,7 @@ fn check_element<'a>(
     }
     let fixed_length = target.fixed_length();
     let mut end = tuple_args.len();
-    if cx.language().is_oxlint && element_index >= fixed_length {
+    if cx.language().is_oxlint() && element_index >= fixed_length {
         // tsgolint: a trailing element can't reach this position if too many required elements precede it.
         let (flags, mut position) = (target.element_flags(), fixed_length);
         end = fixed_length;
@@ -363,7 +363,7 @@ fn check_element<'a>(
         let value = match element_index < fixed_length {
             true => tuple_args.get(element_index),
             // tsgolint prints `getUnionType` of the candidates, which is only known here if they're all the same type.
-            false if cx.language().is_oxlint => candidates.next().filter(|first| candidates.all(|it| it == *first)),
+            false if cx.language().is_oxlint() => candidates.next().filter(|first| candidates.all(|it| it == *first)),
             false => None,
         };
         report_useless_default(right, removal, left.span(), "property", value, cx);
@@ -401,9 +401,9 @@ impl Rule for NoUselessDefaultAssignment {
         }
         on = on.params().pats(&[PatTag::Object, PatTag::Array]);
         // tsgolint ignores the defaults in a destructuring assignment.
-        match file.language().is_oxlint {
-            true => on,
-            false => on.exprs(&[ExprTag::Assign]),
+        match file.language().tool() {
+            Tool::Oxlint => on,
+            Tool::Eslint => on.exprs(&[ExprTag::Assign]),
         }
     }
 

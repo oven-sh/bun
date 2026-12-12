@@ -446,6 +446,13 @@ impl MiniConn {
     }
 }
 
+/// The space the error code of a CONNECTION_CLOSE frame is from (RFC 9000 §19.19).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ErrorKind {
+    Transport,
+    Application,
+}
+
 /// Borrowed `lsquic_conn_t`. lsquic owns the conn and frees it after
 /// `on_conn_closed` returns; callers must not hold a `Conn` past that point.
 #[derive(Copy, Clone)]
@@ -480,9 +487,10 @@ impl Conn {
         // SAFETY: as above.
         unsafe { lsquic_conn_abort_silent(self.0.as_ptr()) }
     }
-    pub fn abort_error(&self, is_app: bool, code: c_uint, reason: &core::ffi::CStr) {
+    pub fn abort_error(&self, kind: ErrorKind, code: c_uint, reason: &core::ffi::CStr) {
+        let is_app = (kind == ErrorKind::Application) as c_int;
         // SAFETY: as above; `reason` is NUL-terminated by construction.
-        unsafe { lsquic_conn_abort_error(self.0.as_ptr(), is_app as c_int, code, reason.as_ptr()) }
+        unsafe { lsquic_conn_abort_error(self.0.as_ptr(), is_app, code, reason.as_ptr()) }
     }
     /// SETTINGS_H3_DATAGRAM state (RFC 9297).
     pub fn peer_h3_datagram(&self) -> Option<bool> {

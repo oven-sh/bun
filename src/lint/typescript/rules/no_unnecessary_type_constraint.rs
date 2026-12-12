@@ -45,7 +45,7 @@ impl Rule for NoUnnecessaryTypeConstraint {
             return;
         }
         // oxlint points at the name.
-        let report_span = if cx.language().is_oxlint { param.name().span() } else { param.span() };
+        let report_span = if cx.language().is_oxlint() { param.name().span() } else { param.span() };
         cx.report(report_span, UNNECESSARY_CONSTRAINT)
             .data("name", param.name())
             .data("constraint", keyword.text())

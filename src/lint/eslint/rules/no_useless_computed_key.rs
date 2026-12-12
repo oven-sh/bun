@@ -61,7 +61,7 @@ impl NoUselessComputedKey {
             _ => false,
         };
         let location = match key.kind() {
-            _ if !(is_property && cx.language().is_oxlint) => node.span(),
+            _ if !(is_property && cx.language().is_oxlint()) => node.span(),
             KeyKind::Computed(e) => e.outer_span(),
             _ => literal,
         };
@@ -115,7 +115,7 @@ impl Rule for NoUselessComputedKey {
         let is_in_pattern =
             || matches!(prop.parent(), Node::Expr(object) if utils::is_assignment_target(object));
         // oxlint only looks at the patterns of declarations.
-        if cx.language().is_oxlint && is_in_pattern() {
+        if cx.language().is_oxlint() && is_in_pattern() {
             return;
         }
         // `{ "__proto__": a }` sets the prototype, unless it's a pattern.
@@ -146,7 +146,7 @@ impl Rule for NoUselessComputedKey {
             return;
         };
         // Only `MethodDefinition` and `PropertyDefinition`. In oxc an abstract member is one of them.
-        let other_nodes = match cx.language().is_oxlint {
+        let other_nodes = match cx.language().is_oxlint() {
             true => Flags::ACCESSOR,
             false => Flags::ABSTRACT | Flags::ACCESSOR,
         };

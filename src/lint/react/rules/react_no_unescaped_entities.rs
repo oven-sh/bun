@@ -66,19 +66,19 @@ impl Rule for NoUnescapedEntities {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint decides by the file type.
-        (!file.language().is_oxlint || is_jsx(file)).then_some(())
+        (!file.language().is_oxlint() || is_jsx(file)).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint has no options.
-        let entities = self.forbid.as_ref().filter(|_| !is_oxlint).unwrap_or(&self.defaults);
+        let entities = self.forbid.as_ref().filter(|_| tool == Tool::Eslint).unwrap_or(&self.defaults);
         let check = |jsx_text: Span| {
             if strings::index_of_any(cx.slice(jsx_text), &entities.starts).is_some() {
-                entities.report_invalid_entity(jsx_text, is_oxlint, cx);
+                entities.report_invalid_entity(jsx_text, tool, cx);
             }
         };
         let is_text = |it: &Expr| it.tag() == ExprTag::String && it.jsx_container_span().is_none();
@@ -105,7 +105,7 @@ impl Entities {
 
     #[cold]
     #[inline(never)]
-    fn report_invalid_entity(&self, node: Span, is_oxlint: bool, cx: &Cx<'_, NoUnescapedEntities>) {
+    fn report_invalid_entity(&self, node: Span, tool: Tool, cx: &Cx<'_, NoUnescapedEntities>) {
         let raw = cx.slice(node);
         for Entity { char, alternatives } in &self.list {
             let mut from = 0;
@@ -118,20 +118,21 @@ impl Entities {
                     continue;
                 };
                 // oxlint prints `a or b`.
-                let (quote, separator): (&[u8], &[u8]) = if is_oxlint { (b"", b" or ") } else { (b"`", b", ") };
+                let (quote, separator): (&[u8], &[u8]) =
+                    if tool == Tool::Oxlint { (b"", b" or ") } else { (b"`", b", ") };
                 let alts: Vec<Vec<u8>> = alternatives.iter().map(|alt| [quote, &**alt, quote].concat()).collect();
                 // oxlint reports the character, and its suggestion only replaces that.
                 let character = Span::new(start, start + char.len() as u32);
-                let mut report = match is_oxlint {
-                    true => cx.report(character, NO_UNESCAPED_ENTITIES).data("unescaped", char.to_vec()),
-                    false => cx.report_at(start, UNESCAPED_ENTITY_ALTS).data("entity", char.to_vec()),
+                let mut report = match tool {
+                    Tool::Oxlint => cx.report(character, NO_UNESCAPED_ENTITIES).data("unescaped", char.to_vec()),
+                    Tool::Eslint => cx.report_at(start, UNESCAPED_ENTITY_ALTS).data("entity", char.to_vec()),
                 };
-                report = report.data(if is_oxlint { "escaped" } else { "alts" }, alts.join(separator));
+                report = report.data(if tool == Tool::Oxlint { "escaped" } else { "alts" }, alts.join(separator));
                 for alt in alternatives {
-                    let message = if is_oxlint { REPLACE } else { REPLACE_WITH_ALT };
-                    report = report.suggest_with(message, &[("alt", &**alt)], |fixer| match is_oxlint {
-                        true => fixer.replace(character, &**alt),
-                        false => fixer.replace(node, replaced(raw, index, alt)),
+                    let message = if tool == Tool::Oxlint { REPLACE } else { REPLACE_WITH_ALT };
+                    report = report.suggest_with(message, &[("alt", &**alt)], |fixer| match tool {
+                        Tool::Oxlint => fixer.replace(character, &**alt),
+                        Tool::Eslint => fixer.replace(node, replaced(raw, index, alt)),
                     });
                 }
             }

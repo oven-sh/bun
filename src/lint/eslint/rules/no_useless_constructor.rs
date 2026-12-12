@@ -16,7 +16,7 @@ fn single_super_call<'a>(body: List<'a, Stmt<'a>>, directives: usize) -> Option<
         return None;
     }
     let e = body.last()?.as_expr()?;
-    if e.file().language().is_oxlint && e.is_parenthesized() {
+    if e.file().language().is_oxlint() && e.is_parenthesized() {
         return None;
     }
     let call = e.as_call()?;
@@ -40,7 +40,7 @@ fn is_valid_pair<'a>(param: Param<'a>, arg: Expr<'a>) -> bool {
         _ if param.is_rest() => return false,
         _ => arg,
     };
-    if arg.is_parenthesized() && arg.file().language().is_oxlint {
+    if arg.is_parenthesized() && arg.file().language().is_oxlint() {
         return false;
     }
     arg.as_ident().is_some_and(|name| param.pat().as_ident() == Some(name))
@@ -80,7 +80,7 @@ fn check_constructor<'a, R: Rule>(member: Member<'a>, cx: &Cx<'a, R>) {
         return;
     };
     // For oxlint a directive isn't a statement.
-    let directives = match cx.language().is_oxlint {
+    let directives = match cx.language().is_oxlint() {
         true => body.iter().take_while(|it| it.directive().is_some()).count(),
         false => 0,
     };
@@ -111,17 +111,17 @@ fn check_constructor<'a, R: Rule>(member: Member<'a>, cx: &Cx<'a, R>) {
         }
     };
     // oxlint points at the whole of an empty constructor, and at the name of one that only calls `super`.
-    let location = match (cx.language().is_oxlint, member.constructor_keyword()) {
-        (true, Some(name)) if has_super_class => name.span(),
-        (true, _) => member.span(),
+    let location = match (cx.language().tool(), member.constructor_keyword()) {
+        (Tool::Oxlint, Some(name)) if has_super_class => name.span(),
+        (Tool::Oxlint, _) => member.span(),
         // Before ESLint 10 it's the whole constructor.
-        (false, _) if cx.language().eslint_major < 10 => member.span(),
-        (false, _) => Span::new(member.span().start, name_end),
+        (Tool::Eslint, _) if cx.language().eslint_major < 10 => member.span(),
+        (Tool::Eslint, _) => Span::new(member.span().start, name_end),
     };
-    let message = match (cx.language().is_oxlint, has_super_class) {
-        (false, _) => NO_USELESS_CONSTRUCTOR,
-        (true, false) => EMPTY_CONSTRUCTOR,
-        (true, true) => REDUNDANT_SUPER_CALL,
+    let message = match (cx.language().tool(), has_super_class) {
+        (Tool::Eslint, _) => NO_USELESS_CONSTRUCTOR,
+        (Tool::Oxlint, false) => EMPTY_CONSTRUCTOR,
+        (Tool::Oxlint, true) => REDUNDANT_SUPER_CALL,
     };
     cx.report(location, message)
         .labels_with(|labels| {

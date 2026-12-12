@@ -13,7 +13,7 @@ const nest = (name: string, depth: number, innermost = "{ a: 1 }") =>
 const declared = (name: string, type: string) => `export declare const ${name}: ${type};`;
 const isNever = (name: string) => `export const is_${name}: never = ${name};`;
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1.1-rc. Up to 7.1.0-beta, the name that maps itself got TS2589 too.
 test.concurrent.each([
   ["as deep as may be", [declared("z", nest("Partial", 100)), isNever("z")], ["(2,14) TS2322"]],
   ["one level too deep", [declared("z", nest("Partial", 101)), isNever("z")], ["(2,14) TS2322", "(2,14) TS2589"]],
@@ -21,7 +21,7 @@ test.concurrent.each([
   [
     "with a name that maps itself",
     ["type M<T> = { [K in keyof T as K]: T[K] };", declared("z", nest("M", 101)), isNever("z")],
-    ["(3,14) TS2322", "(3,14) TS2589"],
+    ["(3,14) TS2322"],
   ],
   [
     "of a union",

@@ -4,8 +4,8 @@ use bun_sema::bind::{
     has_simple_parameter_list,
 };
 use bun_sema::hir::{
-    self, Chain, ClassId, ExprFlags, ExprId, ExprKind, FnBody, FnId, MemberId, ParamId, PatKind,
-    PropKey, PropKind, StmtId, StmtKind, UnOp,
+    self, Chain, ClassId, ClassSide, ExprFlags, ExprId, ExprKind, FnBody, FnId, MemberId, ParamId,
+    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -36,7 +36,7 @@ impl FileLowering<'_, '_, '_, '_> {
     ) {
         let hir = self.hir;
         let node = hir[class];
-        if node.name.is_some() {
+        if self.shows_own_class_name(class) {
             header.name = Some(self.intern_class_name(class));
             header.flags |= FunctionFlags::HAS_EXPLICIT_NAME;
         } else {
@@ -216,7 +216,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_initialized_at_binding = plan.initializer_call == InitializerCall::AtThisBinding
             && !plan.instance_elements.is_empty();
         let initializer = is_initialized_at_binding.then(|| {
-            let initializer = fields::declare_initializer(self.file, class, false);
+            let initializer = fields::declare_initializer(self.file, class, ClassSide::Instance);
             self.emit_closure(initializer, None)
         });
         Some((callee, initializer))
@@ -630,7 +630,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if plan.instance_elements.is_empty() {
             return;
         }
-        let initializer = fields::declare_initializer(self.file, class, false);
+        let initializer = fields::declare_initializer(self.file, class, ClassSide::Instance);
         self.emit_call_on(initializer, this);
     }
 }

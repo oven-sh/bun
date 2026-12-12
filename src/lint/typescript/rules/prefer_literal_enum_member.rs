@@ -141,7 +141,7 @@ impl Rule for PreferLiteralEnumMember {
         let StmtKind::Enum(declaration) = parent.kind() else {
             return;
         };
-        let is_allowed = match cx.language().is_oxlint {
+        let is_allowed = match cx.language().is_oxlint() {
             true => self.is_allowed_by_oxlint(initializer),
             false => self.is_allowed_initializer(declaration, initializer),
         };
@@ -153,7 +153,7 @@ impl Rule for PreferLiteralEnumMember {
         };
         cx.report(
             // oxlint reports the whole member.
-            if cx.language().is_oxlint { member.span() } else { key.inner_span(cx.file()) },
+            if cx.language().is_oxlint() { member.span() } else { key.inner_span(cx.file()) },
             match self.allow_bitwise_expressions {
                 true => NOT_LITERAL_OR_BITWISE_EXPRESSION,
                 false => NOT_LITERAL,

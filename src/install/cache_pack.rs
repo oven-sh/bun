@@ -916,11 +916,21 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheCommand {
+    Unpack,
+    Pack,
+}
+
 /// `positionals` is `["cache", "pack" | "unpack", ...]`. For `pack`, the lockfile is already
 /// loaded.
 pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let verb = bstr::BStr::new(pm.options.positionals[1]);
-    let is_pack = pm.options.positionals[1] == b"pack";
+    let command = if pm.options.positionals[1] == b"pack" {
+        CacheCommand::Pack
+    } else {
+        CacheCommand::Unpack
+    };
     let file: &[u8] = match pm.options.positionals[2..] {
         [file] if !file.is_empty() => file,
         _ => {
@@ -932,9 +942,11 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
         }
     };
     // `PackageManager::init` has changed directory since it was typed.
-    let spelling = match is_pack {
-        true => bun_sys::converted_spelling(file, bun_paths::from_portable),
-        false => bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable),
+    let spelling = match command {
+        CacheCommand::Pack => bun_sys::converted_spelling(file, bun_paths::from_portable),
+        CacheCommand::Unpack => {
+            bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable)
+        }
     };
     let mut abs_file = bun_paths::Path::resolve(&[original_cwd, &spelling]);
     abs_file.copy_trailing_sep_from(file);
@@ -946,7 +958,7 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let quiet = pm.options.log_level == LogLevel::Silent;
     let dry_run = pm.options.dry_run;
     let timer = bun_core::time::Timer::start();
-    let result = if is_pack {
+    let result = if command == CacheCommand::Pack {
         pack(pm, &abs_file).map(|summary| {
             if !quiet {
                 bun_core::prettyln!(

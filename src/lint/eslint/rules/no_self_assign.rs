@@ -40,7 +40,7 @@ fn each_self_assignment<'a>(left: Expr<'a>, right: Expr<'a>, props: bool, report
             }
         }
         // oxlint doesn't check the operand of `...`.
-        (ExprKind::Spread(l), ExprKind::Spread(r)) if !left.file().language().is_oxlint => {
+        (ExprKind::Spread(l), ExprKind::Spread(r)) if !left.file().language().is_oxlint() => {
             each_self_assignment(l, r, props, report);
         }
         (ExprKind::Object(targets), ExprKind::Object(values)) => {
@@ -60,7 +60,7 @@ fn each_self_assignment<'a>(left: Expr<'a>, right: Expr<'a>, props: bool, report
         (ExprKind::Dot { .. } | ExprKind::Index { .. }, ExprKind::Dot { .. } | ExprKind::Index { .. }) => {
             if props
                 && ast_utils::is_same_reference(left, right, false)
-                && !(left.file().language().is_oxlint && (has_unnamed_index(left) || has_unnamed_index(right)))
+                && !(left.file().language().is_oxlint() && (has_unnamed_index(left) || has_unnamed_index(right)))
             {
                 report(right);
             }
@@ -117,7 +117,7 @@ impl Rule for NoSelfAssign {
             // A default value in a destructuring assignment isn't an assignment.
             if !utils::is_assignment_target(e) {
                 // In oxlint, a name's parentheses are part of the range.
-                let report_span = match cx.language().is_oxlint && found.tag() == ExprTag::Ident {
+                let report_span = match cx.language().is_oxlint() && found.tag() == ExprTag::Ident {
                     true => found.outer_span(),
                     false => found.span(),
                 };

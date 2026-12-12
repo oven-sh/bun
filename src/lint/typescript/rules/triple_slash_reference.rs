@@ -82,7 +82,7 @@ impl TripleSlashReference {
             _ => return,
         };
         // oxlint ignores an import in a `declare module`.
-        let is_ignored = cx.language().is_oxlint && !matches!(stmt.parent(), Node::File(_));
+        let is_ignored = cx.language().is_oxlint() && !matches!(stmt.parent(), Node::File(_));
         if is_ignored {
             return;
         }
@@ -115,7 +115,7 @@ impl Rule for TripleSlashReference {
         }
         for comment in file.comments_before(program) {
             if comment.kind() == TokenKind::Line
-                && let Some((policy, module)) = self.parse(comment.comment_value(), file.language().is_oxlint)
+                && let Some((policy, module)) = self.parse(comment.comment_value(), file.language().is_oxlint())
                 && policy != Policy::Always
             {
                 directives.push(Directive {

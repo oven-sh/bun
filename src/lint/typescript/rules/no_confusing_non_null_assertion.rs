@@ -39,7 +39,7 @@ fn check<'a>(e: Expr<'a>, left: Expr<'a>, operator: &'static str, cx: &Cx<'a, No
     // For oxlint, the parentheses of an assignment's target aren't a node.
     let has_no_parentheses = || {
         !left.is_parenthesized()
-            || operator == "=" && cx.language().is_oxlint && left.tag() == ExprTag::NonNull
+            || operator == "=" && cx.language().is_oxlint() && left.tag() == ExprTag::NonNull
     };
     if cx.text().get(end.wrapping_sub(1) as usize) != Some(&b'!') || !has_no_parentheses() {
         return;
@@ -59,7 +59,7 @@ fn check<'a>(e: Expr<'a>, left: Expr<'a>, operator: &'static str, cx: &Cx<'a, No
     let report = cx.report(e, message).data("operator", operator);
     // `a?.b!` is a `ChainExpression`.
     if left.tag() != ExprTag::NonNull || left.is_in_optional_chain() {
-        let report = match cx.language().is_oxlint && message.id == CONFUSING_EQUAL.id {
+        let report = match cx.language().is_oxlint() && message.id == CONFUSING_EQUAL.id {
             true => report.help(
                 "Wrap left-hand side in parentheses to avoid putting non-null assertion `!` and `=` together.",
             ),

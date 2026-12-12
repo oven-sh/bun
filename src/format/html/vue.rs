@@ -3,7 +3,7 @@
 use super::ast::{Attribute, Id, Kind};
 use super::js::{self, Binding, Hug, Syntax};
 use super::printer::Printer;
-use crate::options::{HtmlRoot, InHtml};
+use crate::options::{HtmlPlace, HtmlRoot, InHtml, ScriptLanguage};
 use crate::text;
 
 /// `v-for="left operator right"`
@@ -108,7 +108,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     fn print_vue_v_for_directive(
         &mut self,
         value: &[u8],
-        is_typescript: bool,
+        language: ScriptLanguage,
         in_html: InHtml,
     ) -> bool {
         let Some(VFor {
@@ -129,7 +129,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let binding = (Binding::ForLeft, self.options.script_flavor);
         let is_written = self
             .out
-            .foreign(|f| js::write_binding(f, &left, is_typescript, in_html, binding));
+            .foreign(|f| js::write_binding(f, &left, language, in_html, binding));
         self.out.end_group();
         self.out.token(" ");
         self.out.text(operator);
@@ -137,7 +137,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         is_written
             && self
                 .out
-                .foreign(|f| js::write_expression(f, right, is_typescript, in_html, Hug::Always))
+                .foreign(|f| js::write_expression(f, right, language, in_html, Hug::Always))
     }
 
     /// The printers in `embed/vue-attributes.js`. `value` has its quote entities already decoded. Returns true if it
@@ -150,17 +150,21 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     ) -> bool {
         let name = attr.full_name();
         let name = &name[..];
-        let is_typescript = self.is_vue_sfc_with_typescript_script();
+        let language = if self.is_vue_sfc_with_typescript_script() {
+            ScriptLanguage::TypeScript
+        } else {
+            ScriptLanguage::JavaScript
+        };
         let flavor = self.options.script_flavor;
         let in_html = |root: HtmlRoot| InHtml {
             root,
-            is_in_attribute: true,
+            place: HtmlPlace::Attribute,
             ..InHtml::default()
         };
         let expression = in_html(HtmlRoot::JsExpression);
         if name == b"v-for" {
             return self.print_attribute_with(attr, |printer| {
-                printer.print_vue_v_for_directive(value, is_typescript, expression)
+                printer.print_vue_v_for_directive(value, language, expression)
             });
         }
         if name == b"generic" && self.tree.is_vue_script_tag(element, self.options) {
@@ -169,7 +173,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                     js::write_binding(
                         f,
                         value,
-                        true,
+                        ScriptLanguage::TypeScript,
                         in_html(HtmlRoot::Program),
                         (Binding::TypeParameters, flavor),
                     )
@@ -190,7 +194,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                     js::write_binding(
                         f,
                         value,
-                        is_typescript,
+                        language,
                         in_html(HtmlRoot::Program),
                         (Binding::Parameters, flavor),
                     )
@@ -199,14 +203,10 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         }
         if name.starts_with(b"@") || name.starts_with(b"v-on:") {
             // `printVueVOnDirective`
-            let syntax = if is_typescript {
-                Syntax::BabelTs
-            } else {
-                Syntax::Babel
-            };
+            let syntax = Syntax::babel_for(language);
             return self.print_attribute_with(attr, |printer| {
                 printer.out.foreign(|f| {
-                    js::write_expression(f, value, is_typescript, expression, Hug::Expression)
+                    js::write_expression(f, value, language, expression, Hug::Expression)
                 })
             }) || self.print_attribute_with(attr, |printer| {
                 printer.out.foreign(|f| {
@@ -230,7 +230,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             };
         self.print_attribute_with(attr, |printer| {
             printer.out.foreign(|f| {
-                js::write_expression(f, value, is_typescript, in_html(root), Hug::Expression)
+                js::write_expression(f, value, language, in_html(root), Hug::Expression)
             })
         })
     }

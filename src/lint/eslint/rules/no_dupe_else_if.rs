@@ -99,7 +99,7 @@ impl NoDupeElseIf {
         };
         let mut list_to_check: SmallVec<[OrOperands<'a>; 4]> = SmallVec::new();
         list_to_check.push(split_by_or_and(test));
-        if test.binary_op() == Some(BinOp::And) && !(cx.language().is_oxlint && test.is_parenthesized()) {
+        if test.binary_op() == Some(BinOp::And) && !(cx.language().is_oxlint() && test.is_parenthesized()) {
             list_to_check.extend(split(BinOp::And, test).into_iter().map(split_by_or_and));
         }
         loop {
@@ -113,7 +113,7 @@ impl NoDupeElseIf {
             if list_to_check.iter().any(|operands| operands.is_empty()) {
                 // oxlint reports at the earlier test that covers the last remaining condition. Its ranges include the
                 // parentheses.
-                let report_span = if cx.language().is_oxlint { current_test.outer_span() } else { test.span() };
+                let report_span = if cx.language().is_oxlint() { current_test.outer_span() } else { test.span() };
                 cx.report(report_span, UNEXPECTED)
                     .called_with(statement)
                     .labels_with(|labels| labels.push(test.outer_span(), "this branch will never be executed"));

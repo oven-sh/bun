@@ -29,7 +29,7 @@ impl Rule for NoNamespace {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
         // Upstream treats `React.#createElement` as `React.createElement`.
-        if !file.mentions("createElement") && (file.language().is_oxlint || !file.mentions("#createElement")) {
+        if !file.mentions("createElement") && (file.language().is_oxlint() || !file.mentions("#createElement")) {
             return on;
         }
         on.calls_named(&["createElement"])
@@ -40,12 +40,12 @@ impl Rule for NoNamespace {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let call = e.as_call();
         // The tag name, which is a string if it has a hyphen or a colon, or the first argument of `createElement`.
         let name = match call {
             // oxlint's AST has a node for parentheses.
-            Some(call) => call.args().first().filter(|it| !is_oxlint || !it.is_parenthesized()),
+            Some(call) => call.args().first().filter(|it| tool == Tool::Eslint || !it.is_parenthesized()),
             None => match e.kind() {
                 ExprKind::Jsx(jsx) => jsx.tag(),
                 _ => None,
@@ -58,14 +58,14 @@ impl Rule for NoNamespace {
             return;
         };
         // oxlint accepts any `createElement` except `document.createElement`.
-        let is_element = call.is_none_or(|call| match is_oxlint {
-            true => is_create_element_call(call),
-            false => is_create_element(e, cx.state.get_or_init(|| get_from_context(cx.file()))),
+        let is_element = call.is_none_or(|call| match tool {
+            Tool::Oxlint => is_create_element_call(call),
+            Tool::Eslint => is_create_element(e, cx.state.get_or_init(|| get_from_context(cx.file()))),
         });
         if !is_element {
             return;
         }
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             // oxlint reports the name.
             cx.report(name, OXLINT).data("component_name", component_name);
             return;

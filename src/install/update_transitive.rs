@@ -916,12 +916,11 @@ fn newest_allowed(manager: &mut PackageManager, pkg_id: PackageID) -> Option<Box
     }
     let current = res[pkg].npm().version;
     let name = lockfile.packages.items_name()[pkg].slice(buf);
-    let manifest: &PackageManifest = manager.manifests.by_name_hash_allow_expired(
+    let (manifest, _) = manager.manifests.by_name_hash_allow_expired(
         cache_ctx,
         manager.options.scope_for_package_name(name),
         name,
         lockfile.packages.items_name_hash()[pkg],
-        Some(&mut false),
         min_age.is_some(),
     )?;
     let manifest_buf: &[u8] = &manifest.string_buf;
@@ -1256,15 +1255,12 @@ fn plan_edges(
             continue;
         }
         let name = pkg_names[inst.pkg_id as usize].slice(buf);
-        let mut expired = false;
         let scope = manager.options.scope_for_package_name(name);
-        let Some(manifest) = manager.manifests.by_name_allow_expired(
-            cache_ctx,
-            scope,
-            name,
-            Some(&mut expired),
-            min_age.is_some(),
-        ) else {
+        let Some((manifest, _)) =
+            manager
+                .manifests
+                .by_name_allow_expired(cache_ctx, scope, name, min_age.is_some())
+        else {
             let entry = (Box::from(name), text(inst.current.fmt(buf)));
             if !unchecked.contains(&entry) {
                 unchecked.push(entry);

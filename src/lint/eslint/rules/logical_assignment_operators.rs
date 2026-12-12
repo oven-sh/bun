@@ -5,8 +5,13 @@ use bun_lint_oxlint::same_expression::is_same_member_expression;
 
 /// Require or disallow logical assignment operator shorthand.
 pub struct LogicalAssignmentOperators {
-    is_never: bool,
-    check_if: bool,
+    mode: Mode,
+}
+
+#[derive(Copy, Clone)]
+enum Mode {
+    Always { check_if: bool },
+    Never,
 }
 
 const ASSIGNMENT: &Message = &Message::new(
@@ -61,12 +66,12 @@ fn is_undefined(e: Expr<'_>) -> bool {
 /// Returns `e`. For oxlint, type-only wrappers are stripped: `a as T`, `a!`.
 #[inline]
 fn strip_type_wrappers_for_oxlint(e: Expr<'_>) -> Expr<'_> {
-    if e.file().language().is_oxlint { get_inner_expression(e) } else { e }
+    if e.file().language().is_oxlint() { get_inner_expression(e) } else { e }
 }
 
 /// ESLint's `isSameReference`, oxlint's `is_same_expression_reference`.
 fn is_same_reference<'a>(a: Expr<'a>, b: Expr<'a>) -> bool {
-    if !a.file().language().is_oxlint {
+    if !a.file().language().is_oxlint() {
         return ast_utils::is_same_reference(a, b, false);
     }
     let is_member = |it: Expr<'a>| matches!(it.tag(), ExprTag::Dot | ExprTag::Index) && !it.is_chain_root();
@@ -413,19 +418,20 @@ impl Rule for LogicalAssignmentOperators {
     type State<'a> = WithBlocks<'a>;
 
     fn new(options: &Options) -> Self {
-        let is_never = options.str(0) == Some("never");
         LogicalAssignmentOperators {
-            is_never,
-            check_if: !is_never && options.object(1).bool_or("enforceForIfStatements", false),
+            mode: match options.str(0) {
+                Some("never") => Mode::Never,
+                _ => Mode::Always { check_if: options.object(1).bool_or("enforceForIfStatements", false) },
+            },
         }
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
-        if self.is_never {
+        let Mode::Always { check_if } = self.mode else {
             return On::new().exprs(&[ExprTag::Assign]);
-        }
+        };
         let mut on = On::new().exprs(&[ExprTag::Assign]).binaries(&[BinOp::And, BinOp::Or, BinOp::Nullish]);
-        if self.check_if {
+        if check_if {
             on = on.stmts(&[StmtTag::If]);
         }
         on
@@ -437,9 +443,9 @@ impl Rule for LogicalAssignmentOperators {
 
     #[inline]
     fn expr<'a>(&self, expr: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        match (self.is_never, expr.assign_op()) {
-            (true, Some(Some(op))) if is_logical(op) => self.check_logical_assignment(expr, cx),
-            (false, Some(None)) if expr.right().and_then(Expr::binary_op).is_some_and(is_logical) => {
+        match (self.mode, expr.assign_op()) {
+            (Mode::Never, Some(Some(op))) if is_logical(op) => self.check_logical_assignment(expr, cx),
+            (Mode::Always { .. }, Some(None)) if expr.right().and_then(Expr::binary_op).is_some_and(is_logical) => {
                 self.check_assignment(expr, cx);
             }
             _ => {}

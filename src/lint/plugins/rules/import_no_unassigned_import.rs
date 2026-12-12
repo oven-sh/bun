@@ -43,7 +43,7 @@ impl Rule for NoUnassignedImport {
             && import.namespace().is_none()
             && import.named().is_empty()
             // oxlint treats `import {} from "a"` as assigned.
-            && !(import.has_named_imports() && cx.language().is_oxlint)
+            && !(import.has_named_imports() && cx.language().is_oxlint())
             && !self.is_allow(import.spec().bytes(), cx.file())
         {
             cx.report(stmt, IMPORT);
@@ -57,11 +57,11 @@ impl Rule for NoUnassignedImport {
         if e.is_chain_root() || !matches!(e.parent(), Node::Stmt(stmt) if stmt.tag() == StmtTag::Expr) {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint's AST keeps parentheses as nodes, and it has its own message.
-        let (argument, message) = match is_oxlint {
-            true => (call.args().first().filter(|_| is_require_call(call) && !e.is_parenthesized()), REQUIRE),
-            false => (static_require(call), IMPORT),
+        let (argument, message) = match tool {
+            Tool::Oxlint => (call.args().first().filter(|_| is_require_call(call) && !e.is_parenthesized()), REQUIRE),
+            Tool::Eslint => (static_require(call), IMPORT),
         };
         if let Some(source) = argument.and_then(Expr::as_string)
             && !self.is_allow(source.bytes(), cx.file())
@@ -78,7 +78,7 @@ impl NoUnassignedImport {
             return false;
         }
         // oxlint matches the specifier as written.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return self.globs.iter().any(|glob| glob_match(glob, source));
         }
         let Some(modules) = file.modules() else {

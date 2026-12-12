@@ -1,5 +1,5 @@
 use super::BindInput;
-use super::bindings::{ExportStatement, NO_STAR_PLACE, RequiredName};
+use super::bindings::{AskingExport, ExportStatement, NO_STAR_PLACE, RequiredName};
 use super::failures::{
     FailureEffect, FailureOrder, ModuleFailureKind, PendingFailure, SitePart, WrittenPart,
 };
@@ -689,7 +689,13 @@ pub(super) fn let_unlinkable_modules_fail_at_load(
         };
         let asked_by = find_failing_export_statement(input, scans.of(file), first);
         let missing = find_missing_name(first.failure.kind);
-        (imports.required_names).extend(missing.map(|it| RequiredName { asked_by, ..it }));
+        (imports.required_names).extend(missing.map(|it| RequiredName {
+            asked_by: asked_by.map(|statement| AskingExport::Named {
+                statement,
+                drops_if_absent: false,
+            }),
+            ..it
+        }));
         first.failure.kind = kind_thrown_at_load(first.failure.kind, true, asked_by);
         found.push(UnloadableModule {
             file,

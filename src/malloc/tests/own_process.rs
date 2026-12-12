@@ -82,7 +82,11 @@ fn count_resident(blocks: &[usize]) -> usize {
     let is_resident = |address: &&usize| {
         let (page, mut state) = (at(**address & !(page_size() - 1)), 0);
         // SAFETY: the range is one page.
-        assert_eq!(unsafe { libc::mincore(page, 1, &raw mut state) }, 0);
+        if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
+            // With domains, free memory is unmapped.
+            let error = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
+        }
         state & 1 != 0
     };
     blocks.iter().filter(is_resident).count()
@@ -305,6 +309,9 @@ fn the_blocks_of_short_lived_heaps_are_sampled_like_any_others() {
             unsafe { mi_heap_destroy(heap) };
         }
         let samples = statistic("malloc_guarded_count");
+        if cfg!(bun_hardened_malloc) {
+            return assert_eq!(samples, 0, "a guarded block is in no domain");
+        }
         assert!((30..300).contains(&samples), "{samples}, not about 100");
     });
 }
@@ -416,8 +423,13 @@ fn a_thread_can_start_after_buffers_ran_out_of_address_space() {
         while !mi_malloc(200_000).is_null() {}
         let other = thread::Builder::new().stack_size(8 * MIB).spawn(|| ());
         other.unwrap().join().unwrap();
-        // What was left is for any request from then on.
-        assert!(!mi_malloc(200_000).is_null());
+        // What was left is for any request from then on. Domains keep it for small blocks.
+        let size = if cfg!(bun_hardened_malloc) {
+            2_000
+        } else {
+            200_000
+        };
+        assert!(!mi_malloc(size).is_null());
     });
 }
 
@@ -484,7 +496,9 @@ fn buffers_do_not_add_to_the_room_for_the_collector() {
         let heap = heap_in_uncommitted_arena();
         set_data_limit(4096 << 20);
         mi_let_exclusive_arenas_fail(&REFUSE);
-        let has_buffers = (0..40).all(|_| !mi_malloc(100 * MIB).is_null());
+        // A domain leaves 256 MiB of this limit to the others and to stacks.
+        let count = if cfg!(bun_hardened_malloc) { 38 } else { 40 };
+        let has_buffers = (0..count).all(|_| !mi_malloc(100 * MIB).is_null());
         let has_objects = (0..1000).all(|_| !mi_heap_malloc(heap, 16_000).is_null());
         set_data_limit(8 << 30);
         assert!(has_buffers && has_objects, "{has_buffers} {has_objects}");

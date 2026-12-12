@@ -35,7 +35,7 @@ impl NoExtendNative {
     /// Like [`Self::builtin_of_prototype`], where oxlint also takes any property of the prototype:
     /// `Builtin.prototype.p.q`.
     fn builtin_of_prototype_member<'a>(&self, mut e: Expr<'a>) -> Option<Name<'a>> {
-        let is_oxlint = e.file().language().is_oxlint;
+        let is_oxlint = e.file().language().is_oxlint();
         let mut is_inner = false;
         loop {
             let builtin = self.builtin_of_prototype(e);
@@ -53,7 +53,7 @@ impl NoExtendNative {
         if let Some((_, target, _)) = e.as_assign()
             // oxlint also reports `Builtin.prototype = 0`.
             && let Some(prototype) =
-                if cx.language().is_oxlint { Some(target) } else { ast_utils::member_object(target) }
+                if cx.language().is_oxlint() { Some(target) } else { ast_utils::member_object(target) }
             && let Some(builtin) = self.builtin_of_prototype_member(prototype)
             && !utils::is_assignment_target(e)
         {

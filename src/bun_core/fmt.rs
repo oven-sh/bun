@@ -1231,12 +1231,12 @@ impl Display for URLFormatter<'_> {
                 // Without a leading `/`, the URL parser reads the first segment as the host.
                 let host_len = strings::index_of_char_usize(path, b'/').unwrap_or(path.len());
                 f.write_str("unix://")?;
-                write_socket_path(f, &path[..host_len], true)?;
-                return write_socket_path(f, &path[host_len..], false);
+                write_socket_path(f, &path[..host_len], UrlPart::Host)?;
+                return write_socket_path(f, &path[host_len..], UrlPart::Path);
             }
             URLProto::Abstract => {
                 f.write_str("abstract://")?;
-                write_socket_path(f, self.hostname.unwrap_or(b""), true)?;
+                write_socket_path(f, self.hostname.unwrap_or(b""), UrlPart::Host)?;
                 return f.write_str("/");
             }
         }
@@ -1264,15 +1264,21 @@ impl Display for URLFormatter<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlPart {
+    Path,
+    Host,
+}
+
 /// Percent-encodes `%` and every byte the URL parser rejects, strips, encodes or reads as a delimiter.
-fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], is_host: bool) -> fmt::Result {
+fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], part: UrlPart) -> fmt::Result {
     for &b in bytes {
         let encode = match b {
             0..=b' ' | 0x7F.. | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' => true,
             // Forbidden host code points.
-            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => is_host,
+            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => part == UrlPart::Host,
             // The rest of the path percent-encode set.
-            b'"' | b'`' | b'{' | b'}' => !is_host,
+            b'"' | b'`' | b'{' | b'}' => part == UrlPart::Path,
             _ => false,
         };
         if encode {
@@ -2868,10 +2874,11 @@ pub const fn hex_digit_value_u32(c: u32) -> Option<u8> {
 /// `Result`, `.unwrap()` when pre-validated, `?` in `Option` context.
 #[inline]
 pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
-    match (hex_digit_value(hi), hex_digit_value(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
+    let (h, l) = (HEX_DECODE_TABLE[hi as usize], HEX_DECODE_TABLE[lo as usize]);
+    if (h | l) == HEX_INVALID {
+        return None;
     }
+    Some((h << 4) | l)
 }
 
 /// Parse exactly 4 ASCII hex digits from `input[..4]` into a `u16`.

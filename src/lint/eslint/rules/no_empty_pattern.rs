@@ -32,7 +32,7 @@ fn report<'a>(at: Span, kind: &'static str, is_property_value: bool, cx: &Cx<'a,
         (true, "array") => "Declares no variables. For a default value, write = [], not : [].",
         (true, _) => "Declares no variables. For a default value, write = {}, not : {}.",
     });
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         report.help(match kind {
             "array" => {
                 "Passing non-iterable values (null, undefined, numbers, booleans, etc.) will result in a runtime \
@@ -73,7 +73,7 @@ impl Rule for NoEmptyPattern {
             _ => return,
         };
         // oxlint's range excludes the type annotation.
-        let at = if cx.language().is_oxlint { pat.span() } else { utils::estree_span(pat.into()) };
+        let at = if cx.language().is_oxlint() { pat.span() } else { utils::estree_span(pat.into()) };
         report(at, kind, matches!(pat.parent(), Node::PatProp(_)), cx);
     }
 
@@ -84,7 +84,7 @@ impl Rule for NoEmptyPattern {
             _ => return,
         };
         // oxlint only looks at declarations.
-        if !cx.language().is_oxlint && utils::is_assignment_target(e) {
+        if !cx.language().is_oxlint() && utils::is_assignment_target(e) {
             report(e.span(), kind, matches!(e.parent(), Node::Prop(_)), cx);
         }
     }

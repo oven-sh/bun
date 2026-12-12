@@ -2305,7 +2305,7 @@ impl<'p, 's> Checker<'p, 's> {
                 params,
                 this,
                 of,
-                is_union,
+                composite,
                 ..
             }) => {
                 // `instantiateSignatureEx`: the type parameters that have no type arguments yet are
@@ -2352,7 +2352,7 @@ impl<'p, 's> Checker<'p, 's> {
                         of.iter().map(|&part| self.instantiate_sig(part, mapper)),
                         arena,
                     ),
-                    is_union: *is_union,
+                    composite: *composite,
                 }))
             }
             // `cloneSignature` with its own return type, which is instantiated with the same mapper

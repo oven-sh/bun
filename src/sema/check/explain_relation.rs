@@ -521,7 +521,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             name => name,
         };
-        let param_count = params.len() - usize::from(params.last().is_some_and(|p| p.rest));
+        let param_count = params.len() - usize::from(params.last().is_some_and(|p| p.is_rest()));
         if pos < param_count {
             return name_of(pos);
         }

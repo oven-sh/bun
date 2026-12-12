@@ -950,7 +950,7 @@ impl Checker<'_, '_> {
             && container.is_some()
         {
             let container = self.files().sym(file, container);
-            self.report_conflicts_of_late_bound_members(file, container, false);
+            self.report_conflicts_of_late_bound_members(file, container, ClassSide::Instance);
         }
         let mut has_proto_setter = false;
         let mut seen = crate::util::FxHashMap::<Atom, u8>::default();

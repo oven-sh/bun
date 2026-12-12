@@ -185,6 +185,16 @@ pub enum IterationProtocol {
     Async,
 }
 
+impl IterationProtocol {
+    /// The protocol of a generator with these modifiers.
+    pub(super) fn of(flags: Flags) -> IterationProtocol {
+        match flags.contains(Flags::ASYNC) {
+            true => IterationProtocol::Async,
+            false => IterationProtocol::Sync,
+        }
+    }
+}
+
 impl IterationUse {
     fn yield_star(protocol: IterationProtocol) -> IterationUse {
         match protocol {
@@ -1842,8 +1852,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(self.intern(TypeData::Anon {
                 origin: Origin::Namespace {
                     module: value,
-                    with_default: true,
-                    is_default_only: true,
+                    default: SyntheticDefault::Only,
                     originating_import: sym,
                 },
                 mapper: MapperId::IDENTITY,
@@ -1865,12 +1874,14 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return None;
         }
-        let with_default = self.has_synthetic_default_import_type(ty, file, module);
+        let default = match self.has_synthetic_default_import_type(ty, file, module) {
+            true => SyntheticDefault::Overrides,
+            false => SyntheticDefault::Absent,
+        };
         Some(self.intern(TypeData::Anon {
             origin: Origin::Namespace {
                 module: value,
-                with_default,
-                is_default_only: false,
+                default,
                 originating_import: sym,
             },
             mapper: MapperId::IDENTITY,
@@ -2124,7 +2135,7 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(
             origin,
             Origin::Namespace {
-                with_default: true,
+                default: SyntheticDefault::Overrides | SyntheticDefault::Only,
                 ..
             }
         )
@@ -2446,14 +2457,7 @@ impl<'p, 's> Checker<'p, 's> {
             let is_async = f.flags.contains(Flags::ASYNC);
             let is_generator = f.flags.contains(Flags::GENERATOR);
             let iteration = if is_generator {
-                self.iteration_types(
-                    returned,
-                    if is_async {
-                        IterationProtocol::Async
-                    } else {
-                        IterationProtocol::Sync
-                    },
-                )
+                self.iteration_types(returned, IterationProtocol::of(f.flags))
             } else {
                 None
             };
@@ -5797,6 +5801,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `checkAndAggregateYieldOperandTypes`
         let (mut yields, mut nexts) = (Vec::new(), Vec::new());
+        let protocol = IterationProtocol::of(f.flags);
         let mut yields_listed = crate::util::FxHashSet::default();
         let mut nexts_listed = crate::util::FxHashSet::default();
         for e in self.bound(file).ids(self.bound(file).yields_of(func)) {
@@ -5825,17 +5830,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 self.regular_in_const_context(file, value, ty)
             };
-            let yielded = self.get_yielded_type_of_yield_expression(
-                file,
-                e,
-                operand,
-                TypeId::ANY,
-                if is_async {
-                    IterationProtocol::Async
-                } else {
-                    IterationProtocol::Sync
-                },
-            );
+            let yielded =
+                self.get_yielded_type_of_yield_expression(file, e, operand, TypeId::ANY, protocol);
             if let Some(ty) = yielded
                 && !crate::util::is_listed(&yields, &mut yields_listed, ty)
             {
@@ -5843,11 +5839,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // The next type: the contextual types of the `yield` expressions.
             let next = if star {
-                let usage = IterationUse::yield_star(if is_async {
-                    IterationProtocol::Async
-                } else {
-                    IterationProtocol::Sync
-                });
+                let usage = IterationUse::yield_star(protocol);
                 let error_node = value
                     .is_some()
                     .then(|| self.span_of_parenthesized_expr(file, value));
@@ -5886,16 +5878,7 @@ impl<'p, 's> Checker<'p, 's> {
                 false => self.return_type_of_contextual_signature(file, func),
             };
             let expected = expected.filter(|&t| !self.has_any_flag(t));
-            let expected = expected.and_then(|t| {
-                self.iteration_types(
-                    t,
-                    if is_async {
-                        IterationProtocol::Async
-                    } else {
-                        IterationProtocol::Sync
-                    },
-                )
-            });
+            let expected = expected.and_then(|t| self.iteration_types(t, protocol));
             if self.is_unit(yielded) {
                 yielded = self.widen_literal_for_context(yielded, expected.map(|t| t.yielded));
             }
@@ -5919,29 +5902,11 @@ impl<'p, 's> Checker<'p, 's> {
                     .declared_or_contextual_return_type(file, func, ContextFlags::empty())
                     .filter(|&t| !self.has_any_flag(t));
                 expected
-                    .and_then(|t| {
-                        self.iteration_types(
-                            t,
-                            if is_async {
-                                IterationProtocol::Async
-                            } else {
-                                IterationProtocol::Sync
-                            },
-                        )
-                    })
+                    .and_then(|t| self.iteration_types(t, protocol))
                     .map_or(TypeId::UNKNOWN, |t| t.next)
             }
         };
-        self.generator_of(
-            yielded,
-            ret,
-            next,
-            if is_async {
-                IterationProtocol::Async
-            } else {
-                IterationProtocol::Sync
-            },
-        )
+        self.generator_of(yielded, ret, next, protocol)
     }
 
     /// True if the `yield` `e` is in a parameter of its function. `forEachYieldExpression` only
@@ -6773,11 +6738,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(func) = self.containing_generator(file, e) else {
             return TypeId::ANY;
         };
-        let protocol = if self.hir(file)[func].flags.contains(Flags::ASYNC) {
-            IterationProtocol::Async
-        } else {
-            IterationProtocol::Sync
-        };
+        let protocol = IterationProtocol::of(self.hir(file)[func].flags);
         // "There is no point in doing an assignability check if the function has no explicit return type"
         let mut return_type = self.return_type_from_annotation(file, func);
         if let Some(declared) = return_type

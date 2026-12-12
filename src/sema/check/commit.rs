@@ -123,7 +123,7 @@
 //! - Variances don't wait for a commit either, unless a query closed a cycle through their measurement, or the task only
 //!   commits between files. See `Claims`.
 
-use super::task::{Task, tables_of, tables_written_immediately};
+use super::task::{Precedence, Task, tables_of, tables_written_immediately};
 use super::{Checker, Program, Query, Spare};
 use crate::hir::ExprId;
 use crate::local::{Log, node_word};
@@ -766,11 +766,18 @@ struct Claims {
 /// A symbol without an entry isn't claimed, and no claim on it has ended without a result.
 #[derive(Default)]
 struct Claim {
-    is_taken: bool,
+    state: ClaimState,
     /// How many claims have ended without a result.
     failures: u8,
+}
+
+#[derive(Copy, Clone, Default)]
+enum ClaimState {
+    #[default]
+    Free,
+    Taken,
     /// No thread claims it again or waits for it. Every thread measures for itself.
-    is_given_up: bool,
+    GivenUp,
 }
 
 /// The evaluations in progress that other tasks wait for instead of doing the same: of types that tasks ask for about files
@@ -972,12 +979,12 @@ impl<'s> Program<'s> {
             if let Some(variances) = shared {
                 return VarianceClaim::Known(variances);
             }
-            match table.get(&sym) {
-                Some(claim) if claim.is_given_up => return VarianceClaim::Unclaimed,
-                Some(claim) if claim.is_taken => {}
-                _ if !may_claim => return VarianceClaim::Unclaimed,
-                _ => {
-                    table.entry(sym).or_default().is_taken = true;
+            match table.get(&sym).map(|claim| claim.state) {
+                Some(ClaimState::GivenUp) => return VarianceClaim::Unclaimed,
+                Some(ClaimState::Taken) => {}
+                Some(ClaimState::Free) | None if !may_claim => return VarianceClaim::Unclaimed,
+                Some(ClaimState::Free) | None => {
+                    table.entry(sym).or_default().state = ClaimState::Taken;
                     return VarianceClaim::Mine;
                 }
             }
@@ -1029,10 +1036,12 @@ impl<'s> Program<'s> {
             }
             Some((sym, Some(reason))) => {
                 let claim = table.entry(sym).or_default();
-                claim.is_taken = false;
                 claim.failures = claim.failures.saturating_add(1);
                 // Give one more thread a chance.
-                claim.is_given_up = claim.failures >= 2 || reason == NotShared::Diagnostic;
+                claim.state = match claim.failures >= 2 || reason == NotShared::Diagnostic {
+                    true => ClaimState::GivenUp,
+                    false => ClaimState::Free,
+                };
             }
         }
         drop(table);
@@ -1301,8 +1310,7 @@ impl<'s> Checker<'_, 's> {
             && !self.task.commits_only_between_files()
         {
             cold_path();
-            let point = CommitPoint::WithinFile;
-            self.commit(point);
+            self.commit(CommitPoint::WithinFile);
         } else if let Some(view) = self.task.view() {
             view.forget();
         }
@@ -1564,12 +1572,12 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// Call before `check_file`. See `Task::set_first_in_order`.
-    pub fn set_first_in_order(&self, is_first: bool, is_first_in_component: bool) {
-        (self.task).set_first_in_order(is_first, is_first_in_component);
+    /// Call before `check_file`.
+    pub fn set_precedence(&self, precedence: Precedence) {
+        self.task.set_precedence(precedence);
     }
 
-    /// Call after `set_first_in_order`. See `Task::decides_variances`.
+    /// Call after `set_precedence`. See `Task::decides_variances`.
     pub fn set_first_in_round(&self, is_first: bool) {
         self.task.set_first_in_round(is_first);
     }
@@ -1604,7 +1612,6 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// See the top of this file. Nothing may be in progress in the task.
-    /// `is_between_files` means no file is being checked.
     /// Returns true if the task continues, that is, if it isn't discarded.
     fn commit(&mut self, point: CommitPoint) -> bool {
         let p = self.p;

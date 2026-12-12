@@ -32,7 +32,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         for &signature in signatures {
             let signature = self.c.erased_sig(signature);
             let parameters = self.c.sig_params(signature);
-            let Some(parameter) = parameters.get(index).filter(|it| !it.rest) else {
+            let Some(parameter) = parameters.get(index).filter(|it| !it.is_rest()) else {
                 return TypeId::ANY;
             };
             if self.c.has_type_variables(parameter.ty) {
@@ -116,25 +116,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.c.is_any(written) || self.c.is_any(declared) {
             return;
         }
-        for is_construct in [false, true] {
-            let &[written] = &self.c.signatures(
-                written,
-                if is_construct {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                },
-            )[..] else {
+        for kind in [SignatureKind::Call, SignatureKind::Construct] {
+            let &[written] = &self.c.signatures(written, kind)[..] else {
                 continue;
             };
-            let declared = self.c.signatures(
-                declared,
-                if is_construct {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                },
-            );
+            let declared = self.c.signatures(declared, kind);
             if declared.is_empty() {
                 continue;
             }
@@ -144,7 +130,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 let entry = signatures.entry(function);
                 entry.or_insert_with(|| SmallVec::from_slice(&declared));
             }
-            if is_construct {
+            if kind == SignatureKind::Construct {
                 let written = self.c.sig_return(written);
                 let declared = self.c.sig_return(declared[0]);
                 self.pair_types(written, declared, depth + 1, signatures);

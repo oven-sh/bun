@@ -19,6 +19,7 @@ use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Parent, ScopeId};
 use crate::check::services::SignatureKind;
+use crate::program::TypeOnlyKind;
 use crate::resolve::{JsxEmit, Options};
 use crate::util::SharedSort;
 
@@ -252,12 +253,15 @@ impl Checker<'_, '_> {
         let Some(type_only) = type_only else {
             return;
         };
-        let (name, is_export) = (files.symbol(result).name, type_only.is_export());
+        let (name, kind) = (files.symbol(result).name, type_only.kind());
         self.aliases_error_about_type_only(
             (file, hir[tag].pos, hir[tag].end),
-            if is_export { 1362 } else { 1361 },
+            match kind {
+                TypeOnlyKind::Export => 1362,
+                TypeOnlyKind::Import => 1361,
+            },
             &[Arg::Atom(name)],
-            Some((type_only, is_export)),
+            Some((type_only, kind)),
             name,
         );
     }

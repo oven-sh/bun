@@ -1000,6 +1000,17 @@ pub enum ClassSide {
     Static,
 }
 
+impl ClassSide {
+    /// The side of a member with these modifiers.
+    #[inline]
+    pub fn of(flags: Flags) -> ClassSide {
+        match flags.contains(Flags::STATIC) {
+            true => ClassSide::Static,
+            false => ClassSide::Instance,
+        }
+    }
+}
+
 bitflags::bitflags! {
     /// Modifiers, for every kind of node that can have them.
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]

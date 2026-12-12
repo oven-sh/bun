@@ -2273,6 +2273,7 @@ pub mod bv2_impl {
         /// each file is in the graph.
         fn type_check(&mut self) -> Result<(), Error> {
             use crate::aot::data_values::write_json_with_type_of;
+            use bun_sema::check::Linkage;
             let Some(type_check) = self.transpiler.options.type_check else {
                 return Ok(());
             };
@@ -2349,17 +2350,22 @@ pub mod bv2_impl {
                 .map(|((source, loader), _)| (source.path.text, source.contents(), *loader));
             let unresolved =
                 bun_ast::ImportRecordFlags::IS_UNUSED | bun_ast::ImportRecordFlags::IS_INTERNAL;
-            let is_bundled: std::collections::BTreeMap<&[u8], bool> = (import_records.iter())
+            let linkages: std::collections::BTreeMap<&[u8], Linkage> = (import_records.iter())
                 .zip(self.graph.input_files.items_source())
                 .filter(|(_, importer)| !importer.path.is_node_module())
                 .flat_map(|(records, _)| records.as_slice())
                 .filter(|record| !record.flags.intersects(unresolved))
-                .map(|record| (record.original_path, record.source_index.is_valid()))
+                .map(|record| match record.source_index.is_valid() {
+                    true => (record.original_path, Linkage::Bundled),
+                    false => (record.original_path, Linkage::External),
+                })
                 .collect();
             let external = &self.transpiler.options.external;
-            let is_external = |specifier: &[u8]| match is_bundled.get(specifier) {
-                Some(is_bundled) => Some(!is_bundled),
-                None => options::is_marked_external(external, specifier).then_some(true),
+            let linkage_of = |specifier: &[u8]| match linkages.get(specifier) {
+                Some(&linkage) => Some(linkage),
+                None => {
+                    options::is_marked_external(external, specifier).then_some(Linkage::External)
+                }
             };
             let checked = options::TypeChecked {
                 cwd: Fs::FileSystem::get().top_level_dir(),
@@ -2372,7 +2378,7 @@ pub mod bv2_impl {
                 completion: self.completion,
                 outdir: &self.transpiler.options.output_dir,
                 root_dir: Some(&self.transpiler.options.root_dir),
-                is_external: &is_external,
+                linkage_of: &linkage_of,
                 declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log()) {

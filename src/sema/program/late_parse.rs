@@ -6,7 +6,7 @@ use super::{
     add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested, keep_list,
     rename_private_names, slice_in,
 };
-use crate::bind::{Decl, SymFlags, SymbolId};
+use crate::bind::{BindExtent, Decl, SymFlags, SymbolId};
 use crate::hir::ArenaFew;
 use crate::resolve::Host;
 use crate::session::ArenaVec;
@@ -37,7 +37,7 @@ pub(super) struct LateAlias {
 impl<'s> Files<'s> {
     /// True if only the head of `file` is parsed. Only the task that checks `file` may ask while tasks run.
     pub fn awaits_parse(&self, file: FileId) -> bool {
-        self.options.parses_leaves_when_checked && self.bound(file).is_unbound
+        self.options.parses_leaves_when_checked && self.bound(file).extent == BindExtent::Unbound
     }
 
     #[inline(never)]

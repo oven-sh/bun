@@ -297,11 +297,7 @@ impl Checker<'_, '_> {
         if declared == TypeId::VOID {
             return None;
         }
-        let protocol = if f.flags.contains(Flags::ASYNC) {
-            IterationProtocol::Async
-        } else {
-            IterationProtocol::Sync
-        };
+        let protocol = IterationProtocol::of(f.flags);
         let generator = self.generator_instantiation_of_return_type(declared, protocol);
         Some((generator, declared))
     }

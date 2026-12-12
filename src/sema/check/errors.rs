@@ -414,7 +414,7 @@ impl Checker<'_, '_> {
         self.begin_stack_of_file();
         self.begin_visit(file);
         self.is_ahead = true;
-        self.set_first_in_order(false, false);
+        self.set_precedence(Precedence::Behind);
         self.set_first_in_round(false);
         self.wait_for_evaluations(true);
     }
@@ -1006,10 +1006,9 @@ impl Checker<'_, '_> {
                     mode: ResolutionMode::None,
                 };
                 let site = SpecifierSite {
-                    is_emittable: true,
+                    usage: SpecifierUsage::Emittable,
                     is_ambient,
                     import_call_options: hir.ids(args).nth(1),
-                    ..Default::default()
                 };
                 self.resolve_external_module(file, specifier_use, site);
             }

@@ -8,7 +8,6 @@ use super::{
 use crate::atom::{Atom, known};
 use crate::bind::decorator_metadata::MetadataReference;
 use crate::bind::{Decl, ScopeId, SymbolId};
-use crate::hir::ClassSide;
 use crate::hir::*;
 use crate::session::Arena;
 

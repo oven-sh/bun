@@ -47,6 +47,15 @@ fn js_override_code(code: u32) -> u32 {
     }
 }
 
+/// The declarations of a property of a base class. Of several properties, the greatest counts.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BaseDeclarations {
+    Undeclared,
+    Concrete,
+    /// One of them is `abstract`.
+    Abstract,
+}
+
 impl<'p> Checker<'p, '_> {
     // ───────────────────────────── heritage clauses of a class ─────────────────────────────
 
@@ -405,12 +414,14 @@ impl<'p> Checker<'p, '_> {
         if has_override || self.hir(file)[c].flags.contains(Flags::AMBIENT) {
             return;
         }
-        let Some((true, is_abstract)) = self.declarations_of_base_property(base_prop) else {
+        let Some(declarations @ (BaseDeclarations::Concrete | BaseDeclarations::Abstract)) =
+            self.declarations_of_base_property(base_prop)
+        else {
             return;
         };
         let at = self.span_of_overrider(file, member);
         let base = self.base_type_with_this(sym, base);
-        if !is_abstract {
+        if declarations == BaseDeclarations::Concrete {
             let must = if member.param.is_some() { 4115 } else { 4114 };
             self.error_at(at, code(must), &[Arg::Type(base)]);
         } else if member.flags.contains(Flags::ABSTRACT) {
@@ -485,9 +496,8 @@ impl<'p> Checker<'p, '_> {
             .map(|found| found.2)
     }
 
-    /// Returns whether `prop` has any declarations, and whether one of them is `abstract`. `None` if its origin isn't
-    /// recorded.
-    fn declarations_of_base_property(&self, prop: &Prop) -> Option<(bool, bool)> {
+    /// `None` if the origin of `prop` isn't recorded.
+    fn declarations_of_base_property(&self, prop: &Prop) -> Option<BaseDeclarations> {
         match &prop.source {
             PropSource::Symbol(sym) => {
                 use crate::bind::Decl;
@@ -496,9 +506,12 @@ impl<'p> Checker<'p, '_> {
                     Decl::ParameterProperty(p) => self.hir(f)[p].flags.contains(Flags::ABSTRACT),
                     _ => false,
                 };
-                Some((true, self.files().decls_of(*sym).iter().any(is_abstract)))
+                Some(match self.files().decls_of(*sym).iter().any(is_abstract) {
+                    true => BaseDeclarations::Abstract,
+                    false => BaseDeclarations::Concrete,
+                })
             }
-            PropSource::Literal(..) => Some((true, false)),
+            PropSource::Literal(..) => Some(BaseDeclarations::Concrete),
             // `addMemberForKeyTypeWorker`: `prop.Declarations = modifiersProp.Declarations`
             PropSource::Intersected(..)
             | PropSource::Copy(..)
@@ -510,16 +523,16 @@ impl<'p> Checker<'p, '_> {
                     | PropSource::ReverseMapped(_, parts) => &parts[..],
                     _ => prop.declared_by_modifiers_property(),
                 };
-                let (mut is_declared, mut is_abstract) = (false, false);
+                let mut declarations = BaseDeclarations::Undeclared;
                 for part in parts {
-                    let (declared, abstract_) = self.declarations_of_base_property(part)?;
-                    is_declared |= declared;
-                    is_abstract |= abstract_;
+                    declarations = declarations.max(self.declarations_of_base_property(part)?);
                 }
-                Some((is_declared, is_abstract))
+                Some(declarations)
             }
             // A class's `prototype` is synthesized.
-            PropSource::Type(_) if prop.name == known::prototype => Some((false, false)),
+            PropSource::Type(_) if prop.name == known::prototype => {
+                Some(BaseDeclarations::Undeclared)
+            }
             _ => None,
         }
     }

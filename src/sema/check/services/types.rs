@@ -413,14 +413,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         if let Some(&known) = self.many_signatures.get(&(ty, kind)) {
             return known;
         }
-        let signatures = self.c.signatures(
-            ty,
-            if kind == SignatureKind::Construct {
-                SignatureKind::Construct
-            } else {
-                SignatureKind::Call
-            },
-        );
+        let signatures = self.c.signatures(ty, kind);
         let signatures = self.list(&signatures);
         if signatures.len() > MANY {
             self.many_signatures.insert((ty, kind), signatures);
@@ -476,10 +469,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             .fold(0, |all, it| all | it.1);
         let enclosing = enclosing.and_then(|node| {
             let scope = self.scope_at(node)?;
-            let at = Enclosing {
-                node: node.node,
-                ..Enclosing::at_scope(node.file, scope)
-            };
+            let at = Enclosing::at_node(node.file, scope, node.node);
             Some((at, self.expr_of(node).unwrap_or(ExprId::NONE)))
         });
         print::to_valid_utf8(print::type_to_string_with(self.c, ty, enclosing, flags))

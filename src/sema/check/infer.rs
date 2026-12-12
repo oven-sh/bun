@@ -2077,7 +2077,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTypeAtPosition(source, i)`, and `getRestTypeAtPosition(source, ..)` for all remaining
         // positions.
         let requested = match tp.last() {
-            Some(last) if last.rest => usize::MAX,
+            Some(last) if last.is_rest() => usize::MAX,
             _ => tp.len(),
         };
         // `getParameterCount(source)`, then `getThisTypeOfSignature`, then `getTypeAtPosition`.
@@ -2722,11 +2722,11 @@ impl<'p, 's> Checker<'p, 's> {
             },
             _ => LabeledDeclaration::NONE,
         };
-        let param_count = params.len() - usize::from(last.rest);
+        let param_count = params.len() - usize::from(last.is_rest());
         if pos < param_count {
             return label(&params[pos]);
         }
-        if !last.rest {
+        if !last.is_rest() {
             return LabeledDeclaration::NONE;
         }
         match self.data(last.ty) {

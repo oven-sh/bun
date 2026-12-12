@@ -224,17 +224,12 @@ impl ReferencePass<'_, '_> {
         for index in 0..self.direct_evals.len() {
             let eval = self.direct_evals[index];
             let (symbols, constructor_symbols) = symbol_lists[&eval.scope];
-            let is_in_global_code = self.is_in_global_code(eval.scope);
             let eval_scope = EvalScope {
                 scope: eval.scope,
                 symbols,
-                file_symbols: match is_in_global_code {
-                    true => IdList::EMPTY,
-                    false => file_symbols,
-                },
+                file_symbols: (!self.is_in_global_code(eval.scope)).then_some(file_symbols),
                 constructor_symbols,
                 is_sloppy: eval.is_sloppy,
-                is_in_global_code,
             };
             self.references.eval_scopes.push((eval.call, eval_scope));
             self.note_eval_functions(eval.scope);

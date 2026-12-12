@@ -29,7 +29,6 @@ use super::decorator_metadata::MetadataReference;
 use super::{BoundBuilder, Decl, ScopeId, SymbolId};
 use crate::atom::{Atom, Intern, known};
 use crate::fold::PathInPlace;
-use crate::hir::ClassSide;
 use crate::hir::*;
 use crate::util::FxHashMap;
 use smallvec::SmallVec;
@@ -222,11 +221,16 @@ pub struct EarlyRedeclaration {
 pub struct EvalScope {
     pub scope: ScopeId,
     pub symbols: IdList<SymbolId>,
-    pub file_symbols: IdList<SymbolId>,
+    /// `None` in global code, which sees no name of the file.
+    pub file_symbols: Option<IdList<SymbolId>>,
     pub constructor_symbols: IdList<SymbolId>,
     pub is_sloppy: bool,
-    /// It sees no name of the file.
-    pub is_in_global_code: bool,
+}
+
+impl EvalScope {
+    pub fn names_of_file(&self) -> IdList<SymbolId> {
+        self.file_symbols.unwrap_or(IdList::EMPTY)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]

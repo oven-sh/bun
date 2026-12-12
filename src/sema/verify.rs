@@ -10,9 +10,9 @@ use crate::config::{
 };
 use crate::json::{Json, TsConfigSourceFile};
 use crate::resolve::{
-    CaseSensitivity, JsxEmit, ModuleKind, Options, combine_paths, displayed_path,
-    ensure_path_is_non_module_name, get_relative_path_from_directory, get_root_length,
-    parent_directory, path_is_relative, to_path,
+    CaseSensitivity, JsxEmit, ModuleKind, ModuleResolutionKind, Options, combine_paths,
+    displayed_path, ensure_path_is_non_module_name, get_relative_path_from_directory,
+    get_root_length, parent_directory, path_is_relative, to_path,
 };
 use crate::util::{FxHashMap, FxHashSet};
 use bun_core::lexer;
@@ -433,25 +433,6 @@ pub fn verify_project_references<'a>(
         pending.push((config, 0));
     }
     out
-}
-
-/// `ModuleResolutionKind`: the values that `GetModuleResolutionKind` returns.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ModuleResolutionKind {
-    Node16,
-    NodeNext,
-    Bundler,
-}
-
-impl ModuleResolutionKind {
-    /// `ModuleResolutionKind.String`
-    fn name(self) -> &'static [u8] {
-        match self {
-            ModuleResolutionKind::Node16 => b"Node16",
-            ModuleResolutionKind::NodeNext => b"NodeNext",
-            ModuleResolutionKind::Bundler => b"Bundler",
-        }
-    }
 }
 
 /// `verifyCompilerOptions`. `options` was built from `compiler`, the raw `compilerOptions` of the

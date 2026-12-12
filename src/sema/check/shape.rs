@@ -7,7 +7,6 @@ use super::*;
 use crate::atom::{is_reserved_member_name, private_name_without_class};
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::check::services::SignatureKind;
-use crate::hir::ClassSide;
 use crate::table::Handle;
 use crate::util::{PositionSet, SharedSort};
 use bun_collections::index_sort;
@@ -1463,19 +1462,19 @@ impl<'p, 's> Checker<'p, 's> {
         if self.late_binding.is_empty() {
             return false;
         }
-        let (container, is_static) = match *self.data(ty) {
-            TypeData::Ref { target, .. } => (target, false),
+        let (container, side) = match *self.data(ty) {
+            TypeData::Ref { target, .. } => (target, ClassSide::Instance),
             TypeData::Anon {
                 origin: Origin::ClassStatic(sym) | Origin::Function(sym),
                 ..
-            } => (sym, true),
+            } => (sym, ClassSide::Static),
             _ => return false,
         };
-        let side = (self.files().canonical(container), is_static);
+        let side_key = (self.files().canonical(container), side);
         // `add_members` resolves an index signature where it finds it, at the same depth of
         // `stack`. `getIndexInfosOfSymbol` runs after all names are bound.
         self.late_binding.iter().any(|it| {
-            (it.1, it.2) == side
+            (it.1, it.2) == side_key
                 && !(self.declared_index_infos_in_progress.iter()).any(|at| at.0 == it.0)
         })
     }
@@ -1484,10 +1483,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// `container`. The `resolveDeclaredMembers` or `resolveAnonymousTypeMembers` call that requested the names assigns
     /// the members again once they're bound. `getLateBoundSymbol` requests them with no such caller. See
     /// `permanently_early_bound`.
-    fn note_members_from_early_symbols(&mut self, container: Sym, is_static: bool) {
-        let side = (self.files().canonical(container), is_static);
-        if self.late_binding_by_symbol.contains(&side) {
-            self.permanently_early_bound.insert(side);
+    fn note_members_from_early_symbols(&mut self, container: Sym, side: ClassSide) {
+        let side_key = (self.files().canonical(container), side);
+        if self.late_binding_by_symbol.contains(&side_key) {
+            self.permanently_early_bound.insert(side_key);
         }
     }
 
@@ -1496,12 +1495,11 @@ impl<'p, 's> Checker<'p, 's> {
     fn binding_of_side(
         &self,
         container: Sym,
-        is_static: bool,
+        side: ClassSide,
         binding: MemberBinding,
     ) -> MemberBinding {
         if !self.permanently_early_bound.is_empty()
-            && (self.permanently_early_bound)
-                .contains(&(self.files().canonical(container), is_static))
+            && (self.permanently_early_bound).contains(&(self.files().canonical(container), side))
         {
             return MemberBinding::Early;
         }
@@ -1512,16 +1510,15 @@ impl<'p, 's> Checker<'p, 's> {
     /// `resolveAnonymousTypeMembers` start with. The caller reads the computed names once more and
     /// then pops `late_binding`. Returns `false`, which only happens for the members, if there's
     /// nothing to pop. See `resolve_members_from_nil_links`.
-    fn begin_late_binding(&mut self, sym: Sym, is_static: bool) -> bool {
+    fn begin_late_binding(&mut self, sym: Sym, side: ClassSide) -> bool {
         let container = self.files().canonical(sym);
-        self.late_bound_members(container, is_static);
+        self.late_bound_members(container, side);
         let mut in_progress = self.late_binding.iter();
-        let has_started_over = !is_static
-            && in_progress.any(|it| (it.1, it.2) == (container, false))
+        let has_started_over = side == ClassSide::Instance
+            && in_progress.any(|it| (it.1, it.2) == (container, side))
             && !self.files().has_members_table(container);
         if !has_started_over {
-            self.late_binding
-                .push((self.stack.len(), container, is_static));
+            self.late_binding.push((self.stack.len(), container, side));
         }
         !has_started_over
     }
@@ -1557,9 +1554,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if a computed name in `sym` that is being bound resolves the members of a class, or of an interface that has
     /// a `thisType`.
     fn resolves_members_with_this_type(&mut self, sym: Sym) -> bool {
-        let side = (self.files().canonical(sym), false);
+        let side_key = (self.files().canonical(sym), ClassSide::Instance);
         let mut binding = self.late_binding.iter();
-        let height = binding.find(|it| (it.1, it.2) == side).map_or(0, |it| it.0);
+        let height = binding
+            .find(|it| (it.1, it.2) == side_key)
+            .map_or(0, |it| it.0);
         let in_progress = self.stack.get(height..).unwrap_or_default().iter();
         let targets: SmallVec<[Sym; 8]> = in_progress
             .filter_map(|query| match *query {
@@ -1586,7 +1585,7 @@ impl<'p, 's> Checker<'p, 's> {
         let own = bound.member_symbol[first.idx()];
         if own.is_some() && bound.symbol(own).parent.is_some() {
             let container = self.files().sym(file, bound.symbol(own).parent);
-            self.late_bound_members(container, false);
+            self.late_bound_members(container, ClassSide::Instance);
         }
     }
 
@@ -1932,7 +1931,7 @@ impl<'p, 's> Checker<'p, 's> {
                             return c.resolve_members_from_nil_links(resolving, target, under);
                         }
                         if !is_bound {
-                            c.note_members_from_early_symbols(target, false);
+                            c.note_members_from_early_symbols(target, ClassSide::Instance);
                         }
                         let is_late = is_bound
                             && (c.inheriting.iter().any(|it| it.key == key)
@@ -2763,17 +2762,18 @@ impl<'p, 's> Checker<'p, 's> {
                 .or_else(|| early_bound().next())
                 .unwrap_or(group[0]);
             let sym = self.symbol_of_member(file, first);
-            let is_static = hir[first].flags.contains(Flags::STATIC);
+            let side_of_first = ClassSide::of(hir[first].flags);
             let is_late_bound = !early
-                && match is_late_bound[is_static as usize] {
+                && match is_late_bound[side_of_first as usize] {
                     Some(known) => known,
                     None => {
                         let own = bound.symbol_of_declaration(Decl::Member(first));
                         let parent = bound.symbol(own).parent;
                         let known = parent.is_some()
-                            && (self.late_bound_members(self.files().sym(file, parent), is_static))
-                                .is_some();
-                        is_late_bound[is_static as usize] = Some(known);
+                            && (self
+                                .late_bound_members(self.files().sym(file, parent), side_of_first))
+                            .is_some();
+                        is_late_bound[side_of_first as usize] = Some(known);
                         known
                     }
                 };
@@ -3919,7 +3919,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         b.declaring = Some(declaring);
         b.omits_signatures = base_members == BaseMembers::OmittedWithSignatures;
-        let binding = self.binding_of_side(sym, false, binding);
+        let binding = self.binding_of_side(sym, ClassSide::Instance, binding);
         let is_late = binding == MemberBinding::Late;
         // `declaredMembersResolved`: `declaredMembers` is in place, so no name is bound again.
         if is_late && is_again {
@@ -3934,7 +3934,7 @@ impl<'p, 's> Checker<'p, 's> {
         if binds_names {
             self.declared_members_in_progress.push(declaring);
         }
-        let reads_names = binds_names && self.begin_late_binding(sym, false);
+        let reads_names = binds_names && self.begin_late_binding(sym, ClassSide::Instance);
         if binds_names {
             b.declared_names = self.bind_declared_names(sym);
         }
@@ -4870,8 +4870,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: known::args,
             ty: self.array_of(TypeId::ANY),
             optional: false,
-            is_required_rest: false,
-            rest: true,
+            rest: Rest::MayBeEmpty,
             declaration: None,
         }];
         self.types().intern_synth_sig(SynthSig {
@@ -4880,7 +4879,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::ANY,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -5147,7 +5146,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn origin_shape_in_the_meantime(&mut self, key: TypeId, origin: Origin) -> Shape<'s> {
         if self.is_late_binding(key) {
             if let Origin::ClassStatic(sym) | Origin::Function(sym) = origin {
-                self.note_members_from_early_symbols(sym, true);
+                self.note_members_from_early_symbols(sym, ClassSide::Static);
             }
             return self.build_origin_shape(
                 origin,
@@ -5221,7 +5220,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Shape<'s> {
         let binding = match origin {
             Origin::ClassStatic(sym) | Origin::Function(sym) => {
-                self.binding_of_side(sym, true, binding)
+                self.binding_of_side(sym, ClassSide::Static, binding)
             }
             _ => binding,
         };
@@ -5291,7 +5290,7 @@ impl<'p, 's> Checker<'p, 's> {
                         outer = self.identity_mapper(file, parent);
                     }
                     if !early {
-                        self.begin_late_binding(sym, true);
+                        self.begin_late_binding(sym, ClassSide::Static);
                     }
                     self.add_members(&mut b, file, hir[c].members, ClassSide::Static, binding);
                     self.add_this_properties(&mut b, file, c, ClassSide::Static);
@@ -5430,7 +5429,7 @@ impl<'p, 's> Checker<'p, 's> {
                 b.shape.call = self.sigs_of_function_declarations(sym);
                 self.add_namespace_exports(&mut b, sym);
                 if !early {
-                    self.begin_late_binding(sym, true);
+                    self.begin_late_binding(sym, ClassSide::Static);
                     self.add_late_bound_expandos(&mut b, sym);
                     self.late_binding.pop();
                 }
@@ -5494,16 +5493,17 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // `cloneTypeAsModuleType` over `getTypeWithSyntheticDefaultImportType`: the properties, never the signatures.
             Origin::Namespace {
-                module,
-                with_default,
-                is_default_only,
-                ..
+                module, default, ..
             } => {
                 let ty = self.type_of_symbol(module);
                 // `getSpreadType(ty, { default })` only if `isValidSpreadType(ty)`. It begins with
                 // `tryMergeUnionOfObjectTypeAndEmptyObject`.
-                let spreads = !is_default_only && (!with_default || self.is_valid_spread_type(ty));
-                let left = if spreads && with_default {
+                let spreads = match default {
+                    SyntheticDefault::Absent => true,
+                    SyntheticDefault::Overrides => self.is_valid_spread_type(ty),
+                    SyntheticDefault::Only => false,
+                };
+                let left = if spreads && default != SyntheticDefault::Absent {
                     self.try_merge_union_of_object_type_and_empty_object(ty)
                 } else {
                     ty
@@ -5517,7 +5517,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if spreads && let Some(members) = self.members(left) {
                     for prop in &members.shape().props {
                         let mut prop = prop.clone_in(self.arena);
-                        if with_default {
+                        if default != SyntheticDefault::Absent {
                             // `getSpreadType(ty, { default })`: the spreadable properties, and the
                             // synthesized `default` wins.
                             if prop.name == known::default || !self.is_spreadable_property(&prop) {
@@ -5554,7 +5554,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     // `getUnionIndexInfos`: `{ default }` has no index signature, so the result of
                     // spreading with it has none.
-                    if !with_default {
+                    if default == SyntheticDefault::Absent {
                         for info in self.structured(members).index_infos() {
                             let value = self.instantiate(info.value, members.mapper);
                             b.shape.index.push(IndexInfo { value, ..*info });
@@ -5562,7 +5562,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 // `createDefaultPropertyWrapperForModule`
-                if with_default {
+                if default != SyntheticDefault::Absent {
                     b.add(Prop {
                         name: known::default,
                         flags: PropFlags::empty(),
@@ -5957,7 +5957,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTypeOfParameter` resolves the type of a rest parameter, so a cycle through it is found here.
         let params = self.sig_params_for_comparison(sig);
         let [param] = &params[..] else { return false };
-        param.rest && (self.is_any(param.ty) || self.array_element(param.ty) == Some(TypeId::ANY))
+        param.is_rest()
+            && (self.is_any(param.ty) || self.array_element(param.ty) == Some(TypeId::ANY))
     }
 
     /// `findMixins`: the construct signatures of each member of an intersection, and which members
@@ -6263,18 +6264,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // Whether it has signatures determines which global types' properties it gets.
             let [call, construct] = match union {
-                Some(union) => [false, true].map(|kind| {
-                    self.signatures(
-                        union,
-                        if kind {
-                            SignatureKind::Construct
-                        } else {
-                            SignatureKind::Call
-                        },
-                    )
-                    .first()
-                    .copied()
-                }),
+                Some(union) => [SignatureKind::Call, SignatureKind::Construct]
+                    .map(|kind| self.signatures(union, kind).first().copied()),
                 None => members.first_signatures(),
             };
             for (all, part_signature) in [
@@ -10587,7 +10578,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::UNRESOLVED,
             this: None,
             of,
-            is_union: true,
+            composite: CompositeKind::Union,
         }) = self.types().sig(*combined)
         else {
             return None;
@@ -10626,7 +10617,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::UNRESOLVED,
             this: None,
             of: self.list(&all),
-            is_union: true,
+            composite: CompositeKind::Union,
         });
         self.grown_signatures.insert(combined, (so_far, added));
         // `getUnionIndexInfos`
@@ -10708,7 +10699,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ret: TypeId::ERROR,
                     this: None,
                     of: ArenaBox::empty(),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 })]
             } else {
                 self.signatures(part, kind).into_vec()
@@ -10845,7 +10836,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ret: TypeId::UNRESOLVED,
                     this,
                     of: self.list(&of),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 }));
             }
         }
@@ -10880,7 +10871,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             for r in &mut results {
-                *r = self.combine_member_signatures(*r, sig, true);
+                *r = self.combine_member_signatures(*r, sig, CompositeKind::Union);
             }
         }
         results
@@ -11196,7 +11187,7 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         left: &[SigParam],
         right: &[SigParam],
-        is_union: bool,
+        composite: CompositeKind,
     ) -> Vec<SigParam> {
         let (left_count, right_count) = (self.parameter_count(left), self.parameter_count(right));
         let (longest_count, longest, shorter) = if left_count >= right_count {
@@ -11216,10 +11207,9 @@ impl<'p, 's> Checker<'p, 's> {
             // `tryGetTypeAtPosition`: a missing parameter counts as `unknown`.
             let a = self.param_type_at(longest, i).unwrap_or(TypeId::UNKNOWN);
             let b = self.param_type_at(shorter, i).unwrap_or(TypeId::UNKNOWN);
-            let combined = if is_union {
-                self.intersection(&[a, b])
-            } else {
-                self.union(&[a, b])
+            let combined = match composite {
+                CompositeKind::Union => self.intersection(&[a, b]),
+                CompositeKind::Intersection => self.union(&[a, b]),
             };
             let is_rest = either_has_rest && !needs_extra_rest && i == longest_count - 1;
             let left_name = if i < left_count {
@@ -11252,8 +11242,11 @@ impl<'p, 's> Checker<'p, 's> {
                     combined
                 },
                 optional: !is_rest && i >= least,
-                is_required_rest: is_rest && i < least,
-                rest: is_rest,
+                rest: match is_rest {
+                    true if i < least => Rest::Required,
+                    true => Rest::MayBeEmpty,
+                    false => Rest::No,
+                },
                 declaration: None,
             });
         }
@@ -11265,8 +11258,7 @@ impl<'p, 's> Checker<'p, 's> {
                 name: known::args,
                 ty: self.array_of(element),
                 optional: false,
-                is_required_rest: false,
-                rest: true,
+                rest: Rest::MayBeEmpty,
                 declaration: None,
             });
         }
@@ -11279,7 +11271,7 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         left: SigId,
         right: SigId,
-        is_union: bool,
+        composite: CompositeKind,
     ) -> SigId {
         let (left_type_params, right_type_params) =
             (self.sig_type_params(left), self.sig_type_params(right));
@@ -11307,21 +11299,20 @@ impl<'p, 's> Checker<'p, 's> {
         if matches!(rp, List::Own(_)) {
             rp = self.sig_params_up_to(right, usize::MAX);
         }
-        let params = self.combine_union_or_intersection_parameters(&lp, &rp, is_union);
+        let params = self.combine_union_or_intersection_parameters(&lp, &rp, composite);
         // `combineUnionOrIntersectionThisParam`: like a parameter.
         let this = match (self.sig_this_type(left), self.sig_this_type(right)) {
-            (Some(l), Some(r)) => Some(if is_union {
-                self.intersection(&[l, r])
-            } else {
-                self.union(&[l, r])
+            (Some(l), Some(r)) => Some(match composite {
+                CompositeKind::Union => self.intersection(&[l, r]),
+                CompositeKind::Intersection => self.union(&[l, r]),
             }),
             (l, r) => l.or(r),
         };
-        // `left.composite != nil && left.composite.isUnion`, regardless of `is_union`.
+        // `left.composite != nil && left.composite.isUnion`, regardless of `composite`.
         let mut of: Vec<SigId> = match self.types().sig(left) {
             SigData::Synth(SynthSig {
                 of: members,
-                is_union: true,
+                composite: CompositeKind::Union,
                 ..
             }) if members.len() > 1 => members.to_vec(),
             _ => vec![left],
@@ -11333,7 +11324,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::UNRESOLVED,
             this,
             of: self.list(&of),
-            is_union,
+            composite,
         })
     }
 }

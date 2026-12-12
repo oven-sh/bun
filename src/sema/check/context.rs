@@ -611,8 +611,7 @@ impl<'p, 's> Checker<'p, 's> {
                         origin: OriginKey::None,
                         is_enum: false,
                         stored_under: None,
-                        is_array_literal: false,
-                        is_array_pattern: true,
+                        array_clone: ArrayClone::OfPattern,
                         has_other_instantiation: false,
                     },
                 ))
@@ -2194,11 +2193,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let func = self.get_containing_function(file, parent)?;
                 let declared =
                     self.declared_or_contextual_return_type(file, func, context_flags)?;
-                let protocol = if hir[func].flags.contains(Flags::ASYNC) {
-                    IterationProtocol::Async
-                } else {
-                    IterationProtocol::Sync
-                };
+                let protocol = IterationProtocol::of(hir[func].flags);
                 if !star {
                     let declared = self.members_with_iteration_return_type(declared, protocol);
                     let types =
@@ -2726,7 +2721,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ret: TypeId::UNRESOLVED,
                     this,
                     of: self.list(&found),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 }))
             }
         }
@@ -2771,7 +2766,7 @@ impl<'p, 's> Checker<'p, 's> {
                     if !self.type_parameters_identical(&left, &right) {
                         return None;
                     }
-                    self.combine_member_signatures(so_far, sig, false)
+                    self.combine_member_signatures(so_far, sig, CompositeKind::Intersection)
                 }
             });
         }
@@ -3035,11 +3030,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 c.check_generator_instantiation_assignability_to_return_type(
                     t,
-                    if is_async {
-                        IterationProtocol::Async
-                    } else {
-                        IterationProtocol::Sync
-                    },
+                    IterationProtocol::of(f.flags),
                     None,
                 )
             });
@@ -3194,11 +3185,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut declared = self.declared_or_contextual_return_type(file, func, context_flags)?;
         if f.flags.contains(Flags::GENERATOR) {
             // Its return value is the last result delivered to the consumer of the iterator.
-            let protocol = if f.flags.contains(Flags::ASYNC) {
-                IterationProtocol::Async
-            } else {
-                IterationProtocol::Sync
-            };
+            let protocol = IterationProtocol::of(f.flags);
             declared = self.members_with_iteration_return_type(declared, protocol);
             let types = self.iteration_type_of_generator_function_return_type(declared, protocol);
             declared = types.r?;

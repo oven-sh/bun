@@ -9,7 +9,7 @@ use bun_sema::check::{Checker, ExportKind};
 use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
 use bun_sema::resolve::{is_javascript, output_declaration_file_name};
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, IsExternal, Target, describe, resolve_imports,
+    Declarations, Described, Import, LinkageOf, Target, describe, resolve_imports,
 };
 use bun_sema_driver::host::{
     Provided, check_entry_point_dirs, from_native, package_around, subpath_named_after, to_native,
@@ -165,7 +165,7 @@ fn emit_declarations(
         completion: _,
         outdir,
         root_dir,
-        is_external,
+        linkage_of,
         declared_exports,
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
@@ -256,9 +256,9 @@ fn emit_declarations(
                 module_types.note(checker, file);
             }
             let context = (&entry_points[..], &outdir, &described);
-            let found = emit_file(checker, file, context, is_external);
+            let found = emit_file(checker, file, context, linkage_of);
             if let Some(found) = &found {
-                describe_imports(checker, file, &found.file, &described, is_external);
+                describe_imports(checker, file, &found.file, &described, linkage_of);
             }
             let mut emitted = emitted.lock();
             match found {
@@ -607,7 +607,7 @@ fn emit_file(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     (entry_points, outdir, described): (&[EntryPoint], &Outdir, &DescribedFiles),
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<Emitted> {
     let source = bundler_path(checker.file_path(file));
     let emitted = checker.emit_declaration_file(file);
@@ -619,7 +619,7 @@ fn emit_file(
             (text, path.map_or(Origin::HandWritten, Origin::InOutdir))
         }
     };
-    let declarations = resolve_imports(checker, file, text, is_external);
+    let declarations = resolve_imports(checker, file, text, linkage_of);
     let mut found = DeclarationFile::new(source, declarations, origin);
     if emitted.is_some() {
         let files = checker.p.files;
@@ -632,7 +632,7 @@ fn emit_file(
     for it in entry_points {
         if it.has_types_in(&found.source, checker)
             && (is_written_for_it
-                || describe_by_name(checker, file, (it, entry_points), described, is_external)
+                || describe_by_name(checker, file, (it, entry_points), described, linkage_of)
                     .is_none())
         {
             found.entry_points.push(it.source.clone());
@@ -657,19 +657,19 @@ fn describe_by_name(
     file: FileId,
     (entry_point, entry_points): (&EntryPoint, &[EntryPoint]),
     described: &DescribedFiles,
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<()> {
     let specifier = (entry_point.specifiers.iter()).find(|it| checker.is_ambient_module(it))?;
     let name = format_json_string_utf8(specifier, Default::default());
     let text = format!("export * from {name};");
-    let imports = resolve_imports(checker, file, text.as_bytes(), is_external);
+    let imports = resolve_imports(checker, file, text.as_bytes(), linkage_of);
     let importer = DeclarationFile::new(Vec::new(), imports, Origin::Imported);
     let Target::Described(source, Described::Ambient(module)) =
         &importer.declarations.imports.first()?.target
     else {
         return None;
     };
-    describe_imports(checker, file, &importer, described, is_external);
+    describe_imports(checker, file, &importer, described, linkage_of);
     let exports = checker.exports_and_properties(*module);
     let first = (entry_points.iter()).find(|it| it.specifiers.contains(specifier))?;
     let assigned = checker.properties_assigned_at(&from_native(&first.source));
@@ -691,7 +691,7 @@ fn describe_imports(
     owner: FileId,
     importer: &DeclarationFile,
     described: &DescribedFiles,
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) {
     let targets = |file: &DeclarationFile| -> Vec<(Vec<u8>, Described)> {
         let targets = (file.declarations.imports.iter()).filter_map(|it| match &it.target {
@@ -706,7 +706,7 @@ fn describe_imports(
             continue;
         }
         // The specifier stays as it is.
-        let Some(it) = describe(checker, owner, (&from_native(&source), what), is_external) else {
+        let Some(it) = describe(checker, owner, (&from_native(&source), what), linkage_of) else {
             continue;
         };
         let file = DeclarationFile::new(source.clone(), it, Origin::Described(what));

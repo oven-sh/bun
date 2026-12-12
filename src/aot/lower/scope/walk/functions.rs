@@ -247,7 +247,7 @@ impl Walker<'_, '_> {
         let is_repeated_or_guarded =
             context.enclosing_try.is_some() || context.enclosing_loop.is_some();
         if is_repeated_or_guarded && context.function == WalkedFunctionId::MODULE_BODY {
-            for symbol in bound.ids(eval.file_symbols) {
+            for symbol in bound.ids(eval.names_of_file()) {
                 self.record_store(context, BindingRef::Symbol(symbol));
             }
         }

@@ -3761,7 +3761,7 @@ impl<'p, 's> Checker<'p, 's> {
         let [rest] = &sig_params[..] else {
             return declared;
         };
-        if !rest.rest {
+        if !rest.is_rest() {
             return declared;
         }
         let declared_rest = rest.ty;
@@ -10658,7 +10658,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getExplicitThisType`: the declared type of `this`. Nothing is narrowed.
     fn explicit_this_type(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
-        let (class, is_static) = match self.this_container(file, e)? {
+        let (class, side) = match self.this_container(file, e)? {
             Err(class_container) => class_container,
             Ok(func) => {
                 let this_ty = self.hir(file)[func].this_ty(self.hir(file));
@@ -10686,14 +10686,13 @@ impl<'p, 's> Checker<'p, 's> {
                 let MemberOwner::Class(class) = self.bound(file).member_owner[m.idx()] else {
                     return None;
                 };
-                (class, self.hir(file)[m].flags.contains(Flags::STATIC))
+                (class, ClassSide::of(self.hir(file)[m].flags))
             }
         };
         let sym = self.class_sym(file, class);
-        Some(if is_static {
-            self.type_of_symbol(sym)
-        } else {
-            self.intern(TypeData::ThisParam(sym))
+        Some(match side {
+            ClassSide::Static => self.type_of_symbol(sym),
+            ClassSide::Instance => self.intern(TypeData::ThisParam(sym)),
         })
     }
 

@@ -138,15 +138,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.has_no_signature(ty) {
             return TypeShape::declared(ShapeKind::Object, trust);
         }
-        for construct in [false, true] {
-            let signatures = self.function_signatures(
-                ty,
-                if construct {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                },
-            );
+        for kind in [SignatureKind::Call, SignatureKind::Construct] {
+            let signatures = self.function_signatures(ty, kind);
             if !signatures.declared.is_empty() {
                 return TypeShape::declared(ShapeKind::Function(signatures), trust);
             }

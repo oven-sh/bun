@@ -9,6 +9,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
 use crate::bind::{PatParent, ScopeId, SymbolId};
+use crate::program::TypeOnlyKind;
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -264,7 +265,7 @@ impl Checker<'_, '_> {
     pub(super) fn type_only_declaration_related(&self, sym: Sym, name: Vec<u8>) -> Vec<Reported> {
         let type_only = self.files().type_only_alias_declaration_ex(sym);
         type_only.map_or_else(Vec::new, |type_only| {
-            self.aliases_type_only_related(type_only, type_only.is_export(), name)
+            self.aliases_type_only_related(type_only, type_only.kind(), name)
         })
     }
 
@@ -325,13 +326,16 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            let is_export = type_only.is_export();
+            let kind = type_only.kind();
             let at = self.span_of_token(file, hir[e].pos);
             self.aliases_error_about_type_only(
                 at,
-                if is_export { 1362 } else { 1361 },
+                match kind {
+                    TypeOnlyKind::Export => 1362,
+                    TypeOnlyKind::Import => 1361,
+                },
                 &[Arg::Atom(symbol.name)],
-                Some((type_only, is_export)),
+                Some((type_only, kind)),
                 symbol.name,
             );
         }

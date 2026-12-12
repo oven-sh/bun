@@ -211,11 +211,24 @@ impl MemberName {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-pub struct SymbolCreation {
-    pub file: FileId,
-    pub call_number: u32,
-    pub description: Option<Atom>,
-    pub is_registered: bool,
+pub enum SymbolCreation {
+    /// `Symbol.for(key)`
+    Registered { key: Atom },
+    /// `Symbol(description)`
+    Unique {
+        file: FileId,
+        call_number: u32,
+        description: Option<Atom>,
+    },
+}
+
+impl SymbolCreation {
+    pub fn description(self) -> Option<Atom> {
+        match self {
+            SymbolCreation::Registered { key } => Some(key),
+            SymbolCreation::Unique { description, .. } => description,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

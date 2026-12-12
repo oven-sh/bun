@@ -4,7 +4,7 @@
 //! the printer. There the node builder creates syntax from a type and the printer emits the syntax.
 //! Here a [`Node`] is the text of a type node, with the precedence the printer uses to parenthesize it.
 
-use super::enclosing_declaration::Enclosing;
+use super::enclosing_declaration::{Enclosing, EnclosingNode};
 use super::errors_declaration_emit::{EndOfChain, Meaning};
 use super::explain::NOWHERE;
 use crate::util::SharedSort;
@@ -217,13 +217,7 @@ impl Checker<'_, '_> {
         let enclosing_declaration = self
             .value_declaration_expression_of_type(ty)
             .filter(|&(file, e, _)| !self.is_context_sensitive(file, e))
-            .map(|(file, e, scope)| {
-                let at = Enclosing {
-                    node: self.hir(file).node(e),
-                    ..Enclosing::at_scope(file, scope)
-                };
-                (at, e)
-            });
+            .map(|(file, e, scope)| (Enclosing::at_node(file, scope, self.hir(file).node(e)), e));
         type_to_string_with(self, ty, enclosing_declaration, TYPE_TO_STRING)
     }
 
@@ -2066,7 +2060,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         key: &SerializedTypeKey,
     ) -> &mut FxHashMap<SerializedTypeKey, SerializedTypeEntry> {
         let at = key.enclosing_declaration;
-        if at.fake_scope != 0 || at.is_synthesized {
+        if at.fake_scope != 0 || at.node == EnclosingNode::Synthesized {
             &mut self.serialized_types
         } else if key.enclosing_expression.is_some() {
             &mut self.c.serialized_types.0
@@ -2540,10 +2534,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         yield_module_symbol: YieldModuleSymbol,
         at: Enclosing,
     ) -> (bool, Vec<Sym>) {
-        let is_value = meaning == SymFlags::VALUE;
+        let meaning = match meaning == SymFlags::VALUE {
+            true => Meaning::Value,
+            false => Meaning::Type,
+        };
         let found =
             self.c
-                .lookup_symbol_chain_at(symbol, is_value, yield_module_symbol, at, Vec::new());
+                .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, Vec::new());
         let first = if found.0 { None } else { found.1.first() };
         if at.fake_scope == 0
             || !self.is_name_of_fake_local(symbol)
@@ -2577,7 +2574,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
         }
         self.c
-            .lookup_symbol_chain_at(symbol, is_value, yield_module_symbol, at, locals)
+            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
     }
 
     fn is_name_of_fake_local(&self, symbol: Sym) -> bool {
@@ -2723,8 +2720,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         };
         self.track_symbol(clone, SymFlags::VALUE);
         let yield_module_symbol = self.yield_module_symbol();
-        let chain =
-            (self.c).lookup_symbol_chain_at(clone, true, yield_module_symbol, at, Vec::new());
+        let chain = (self.c).lookup_symbol_chain_at(
+            clone,
+            Meaning::Value,
+            yield_module_symbol,
+            at,
+            Vec::new(),
+        );
         let chain = self.with_global_this(chain);
         self.symbol_chain_to_type_node(module, &chain, SymbolMeaning::Value, Vec::new())
     }
@@ -3960,7 +3962,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         // `symbol.ValueDeclaration.Parent != b.ctx.enclosingDeclaration`
         let own = bound.fn_symbol[func.idx()];
         let is_itself = self.enclosing_declaration.is_some_and(|at| {
-            (at.file, at.node, at.fake_scope) == (file, hir.node(declaration), 0)
+            (at.file, at.node, at.fake_scope)
+                == (file, EnclosingNode::Written(hir.node(declaration)), 0)
         });
         let symbol = if is_itself && own.is_some() {
             own
@@ -5276,9 +5279,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let callable = self
                     .c
                     .filter(property_type, |_, member| !member.is_undefined());
-                let signatures = self
-                    .c
-                    .signatures(callable, crate::check::services::SignatureKind::Call);
+                let signatures = self.c.signatures(callable, services::SignatureKind::Call);
                 for &signature in &signatures {
                     let text = self.signature_to_text(
                         signature,
@@ -5713,10 +5714,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             pos = after_delimiter(end);
         }
         let mut writer = Writer::new(text, indent);
-        let format = ListFormat {
-            has_trailing_comma,
-            ..ListFormat::SINGLE_LINE
-        };
+        let format = ListFormat::SingleLine { has_trailing_comma };
         writer.emit_list_items(&elements, delimiter, format, parent_end);
         writer.into_text()
     }
@@ -5741,7 +5739,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         name,
                         ty: parameter.ty,
                         optional: parameter.optional,
-                        rest: parameter.rest,
+                        rest: parameter.is_rest(),
                         declaration: None,
                     });
                 }

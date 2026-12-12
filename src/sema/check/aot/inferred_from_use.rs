@@ -1549,10 +1549,9 @@ fn find_use_in_call(hir: &hir::File<'_>, call: ExprId, site: CallId, value: Expr
     let node = hir[site];
     if node.callee == value {
         return Use::Called {
-            presence: if node.chain == Chain::Start {
-                Presence::Optional
-            } else {
-                Presence::Required
+            presence: match node.chain {
+                Chain::Start => Presence::Optional,
+                Chain::No | Chain::Continue => Presence::Required,
             },
         };
     }
@@ -2079,7 +2078,7 @@ fn find_parameter(parameters: &[SigParam], index: usize) -> Option<SigParam> {
     parameters
         .get(index)
         .copied()
-        .filter(|parameter| !parameter.rest)
+        .filter(|parameter| !parameter.is_rest())
 }
 
 #[derive(Copy, Clone)]
@@ -4737,7 +4736,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             let Some(callback) = find_parameter(&parameters, index) else {
                 continue;
             };
-            let required = parameters.iter().rposition(|it| !it.optional && !it.rest);
+            let required = parameters
+                .iter()
+                .rposition(|it| !it.optional && !it.is_rest());
             if required.is_some_and(|last| last >= given) {
                 continue;
             }
@@ -4746,7 +4747,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             for &signature in self.c.signatures(callback, SignatureKind::Call).iter() {
                 let parameters = self.c.sig_params(signature);
                 for (position, parameter) in parameters.iter().enumerate().take(8) {
-                    if parameter.ty == TypeId::NEVER && !parameter.rest {
+                    if parameter.ty == TypeId::NEVER && !parameter.is_rest() {
                         taking_here |= 1 << position;
                     }
                 }

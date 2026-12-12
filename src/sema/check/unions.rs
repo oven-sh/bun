@@ -943,8 +943,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin,
                 is_enum: false,
                 stored_under: None,
-                is_array_literal: false,
-                is_array_pattern: false,
+                array_clone: ArrayClone::No,
                 has_other_instantiation: false,
             },
         )
@@ -1755,8 +1754,7 @@ impl<'p, 's> Checker<'p, 's> {
                             origin: new_origin,
                             is_enum: false,
                             stored_under: None,
-                            is_array_literal: false,
-                            is_array_pattern: false,
+                            array_clone: ArrayClone::No,
                             has_other_instantiation: false,
                         },
                     )
@@ -2984,18 +2982,8 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 continue;
             }
-            for construct in [false, true] {
-                for &signature in self
-                    .signatures(
-                        function_type,
-                        if construct {
-                            SignatureKind::Construct
-                        } else {
-                            SignatureKind::Call
-                        },
-                    )
-                    .iter()
-                {
+            for kind in [SignatureKind::Call, SignatureKind::Construct] {
+                for &signature in self.signatures(function_type, kind).iter() {
                     for &type_parameter in self.sig_type_params(signature).iter() {
                         let is_clone = matches!(*self.data(type_parameter), TypeData::TypeParam(_, _, mapper) if mapper != MapperId::IDENTITY);
                         if !is_clone {

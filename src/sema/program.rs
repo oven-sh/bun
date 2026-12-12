@@ -38,7 +38,7 @@ use self::code_load::{
     BuildFile, CodeFiles, CodeLoadContext, CompileLoad, ModuleSlots, RootTables, TypesQuestion,
 };
 use crate::atom::{Atom, Interner, known};
-use crate::bind::{self, Bound, Decl, ScopeId, ScopeKind, SymFlags, Symbol, SymbolId};
+use crate::bind::{self, BindExtent, Bound, Decl, ScopeId, ScopeKind, SymFlags, Symbol, SymbolId};
 use crate::check::aot::{BuiltinTypeSymbols, COMPILER_DECLARATIONS_PATH};
 use crate::check::errors::{SuggestionLookup, is_close};
 use crate::check::spans::{Spans, skip_trivia, skip_trivia_back};
@@ -2583,6 +2583,12 @@ pub enum TypeOnlyDeclaration {
     ExportStar(FileId, StmtId),
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TypeOnlyKind {
+    Import,
+    Export,
+}
+
 impl TypeOnlyDeclaration {
     pub fn file(self) -> FileId {
         match self {
@@ -2592,19 +2598,21 @@ impl TypeOnlyDeclaration {
         }
     }
 
-    /// `NodeKindIs(typeOnlyDeclaration, KindExportSpecifier, KindExportDeclaration, KindNamespaceExport)`
-    pub fn is_export(self) -> bool {
-        !matches!(
-            self,
+    /// `Export`: `NodeKindIs(typeOnlyDeclaration, KindExportSpecifier, KindExportDeclaration, KindNamespaceExport)`
+    pub fn kind(self) -> TypeOnlyKind {
+        match self {
             TypeOnlyDeclaration::Alias(
                 _,
                 _,
                 Decl::ImportDefault(_)
-                    | Decl::ImportNamespace(_)
-                    | Decl::ImportSpec(_)
-                    | Decl::ImportEquals(_)
-            )
-        )
+                | Decl::ImportNamespace(_)
+                | Decl::ImportSpec(_)
+                | Decl::ImportEquals(_),
+            ) => TypeOnlyKind::Import,
+            TypeOnlyDeclaration::Alias(..) | TypeOnlyDeclaration::ExportStar(..) => {
+                TypeOnlyKind::Export
+            }
+        }
     }
 }
 
@@ -4944,7 +4952,7 @@ fn implied_node_format_for_emit(
     }
     // `PackageJsonType`
     let package_json_type =
-        if resolver.options().resolves_like_node || strings::contains(path, b"/node_modules/") {
+        if resolver.options().resolves_like_node() || strings::contains(path, b"/node_modules/") {
             resolver.package_type(path)
         } else {
             ResolutionMode::None
@@ -5878,7 +5886,7 @@ fn implied_format_reason(
         .filter(|_| !module.is_lib)
         .find_map(|dir| Some((resolver.package_json(dir)?, dir)))
         .map(|(json, dir)| (join(dir, b"package.json"), json));
-    let is_type_recorded = options.resolves_like_node
+    let is_type_recorded = options.resolves_like_node()
         && format_by_extension(module.language_file_name()) == ResolutionMode::None
         || strings::contains(module.file_name(), b"/node_modules/");
     let package_type = scope
@@ -7778,11 +7786,11 @@ impl<'s> Files<'s> {
         let is_reexporting = |spec: Atom| {
             names.contains(&spec) || patterns.iter().any(|&name| matches_pattern(spec, name))
         };
-        let imports_from_one = |hir: &hir::File<'s>, bound: &Bound<'s>| match bound.is_unbound {
+        let imports_from_one = |hir: &hir::File<'s>, bound: &Bound<'s>| match bound.extent {
             _ if ambient_with_unresolved_reexports.is_empty() => false,
             // The tree of a module that waits may be gone. These are the names in its import and export statements.
-            true => bound.specifiers.iter().any(|&it| is_reexporting(it)),
-            false => {
+            BindExtent::Unbound => bound.specifiers.iter().any(|&it| is_reexporting(it)),
+            BindExtent::Whole | BindExtent::Part => {
                 hir.imports.iter().any(|it| is_reexporting(it.spec))
                     || hir.exports.iter().any(|it| is_reexporting(it.spec))
             }
@@ -7828,13 +7836,13 @@ impl<'s> Files<'s> {
         // What is bound looks into what it refers to.
         let waits = |file: usize| {
             file != 0
-                && modules[file].trees().bound.is_unbound
+                && modules[file].trees().bound.extent == BindExtent::Unbound
                 && summaries[file].is_unread_unless_reached
         };
         #[derive(Copy, Clone, PartialEq, PartialOrd)]
         enum Read {
             No,
-            /// `Bound::is_bound_in_part`, and no other file that is read names it.
+            /// `BindExtent::Part`, and no other file that is read names it.
             Part,
             Whole,
         }
@@ -7844,7 +7852,7 @@ impl<'s> Files<'s> {
             others.map(|file| (FileId(file as u32), false)).collect();
         while let Some((file, is_named)) = pending.pop() {
             let module = &modules[file.idx()];
-            let now = match module.trees().bound.is_bound_in_part && !is_named {
+            let now = match module.trees().bound.extent == BindExtent::Part && !is_named {
                 true => Read::Part,
                 false => Read::Whole,
             };
@@ -7868,10 +7876,10 @@ impl<'s> Files<'s> {
             .iter_mut())
         .zip(&mut summaries)
         .zip(is_read)
-        .filter(|((module, _), is_read)| {
-            let bound = &module.trees().bound;
-            bound.is_unbound && !(options.parses_leaves_when_checked && module.is_leaf)
-                || bound.is_bound_in_part && *is_read == Read::Whole
+        .filter(|((module, _), is_read)| match module.trees().bound.extent {
+            BindExtent::Unbound => !(options.parses_leaves_when_checked && module.is_leaf),
+            BindExtent::Part => *is_read == Read::Whole,
+            BindExtent::Whole => false,
         })
         .map(|((module, summary), is_read)| Guarded::new((is_read != Read::No, module, summary)))
         .collect();
@@ -8451,7 +8459,10 @@ impl<'s> Files<'s> {
             return (hir, Bound::unbound_in(arena, specifiers));
         }
         let mut bound = Self::bind_parsed(arena, host, options, atoms, path, &mut hir);
-        bound.is_bound_in_part = bind_time == BindTime::PartNow;
+        bound.extent = match bind_time {
+            BindTime::PartNow => BindExtent::Part,
+            BindTime::Now | BindTime::WhenReached | BindTime::UnlessLeaf => BindExtent::Whole,
+        };
         (hir, bound)
     }
 
@@ -8491,9 +8502,9 @@ impl<'s> Files<'s> {
     ) {
         let (path, specifies_esm) = (module.path.pretty, module.specifies_esm);
         let trees = module.trees.get_mut();
-        debug_assert!(trees.bound.is_unbound || trees.bound.is_bound_in_part);
+        debug_assert!(trees.bound.extent != BindExtent::Whole);
         let arena = session.arena();
-        if trees.bound.is_bound_in_part
+        if trees.bound.extent == BindExtent::Part
             && let Some(run) = run.filter(|run| run.has_file(host, path))
         {
             let key = ParseKey {
@@ -8510,7 +8521,7 @@ impl<'s> Files<'s> {
             return;
         }
         // A module that waits has given up its tree, and its text unless other programs share it.
-        let text = match trees.bound.is_bound_in_part || trees.hir.text.is_empty() {
+        let text = match trees.bound.extent == BindExtent::Part || trees.hir.text.is_empty() {
             true => host.read_source(path),
             false => std::mem::take(&mut trees.hir.text),
         };
@@ -8799,7 +8810,7 @@ impl<'s> Files<'s> {
                 if is_no_leaf && !is_lib && (hir.has_errors || hir.has_parse_diagnostics) {
                     (hir, bound) = parse(std::mem::take(&mut hir.text), BindTime::UnlessLeaf);
                 }
-                if !bound.is_unbound {
+                if bound.extent != BindExtent::Unbound {
                     rename_private_names(&mut hir, &bound, atoms, path);
                 }
                 Parse {
@@ -8809,7 +8820,8 @@ impl<'s> Files<'s> {
                 }
             }
         };
-        let waits_alone = parse.bound.is_unbound && !parse.is_shared && build.is_some();
+        let waits_alone =
+            parse.bound.extent == BindExtent::Unbound && !parse.is_shared && build.is_some();
         let mut loaded = Self::load_parsed(
             arena,
             host,
@@ -8841,7 +8853,7 @@ impl<'s> Files<'s> {
     fn specifies_esm(resolver: &Resolver, options: &Options, path: &[u8], is_lib: bool) -> bool {
         !is_lib
             && !path.ends_with(b".json")
-            && (options.resolves_like_node || strings::contains(path, b"/node_modules/"))
+            && (options.resolves_like_node() || strings::contains(path, b"/node_modules/"))
             && resolver.is_ecmascript_module(path)
     }
 
@@ -8865,7 +8877,7 @@ impl<'s> Files<'s> {
         let (Ok(Parse { hir, bound, .. }) | Err(Parse { hir, bound, .. })) = &parsed;
         let role = FileRole::of_tree(hir);
         debug_assert!(build.is_some() || code.is_none());
-        let is_esm = options.resolves_like_node && specifies_esm;
+        let is_esm = options.resolves_like_node() && specifies_esm;
         let package_json_without_type =
             if !is_lib && matches!(options.module, ModuleKind::Node16 | ModuleKind::Node18) {
                 resolver
@@ -8950,7 +8962,7 @@ impl<'s> Files<'s> {
         // `isExtensionlessRelativePathImport`, with the answer of `getSuggestedImportExtension`.
         let extensionless_import = |spec: Atom| {
             let text = atoms.bytes(spec);
-            if !options.resolves_like_node
+            if !options.resolves_like_node()
                 || !path_is_relative(text)
                 || strings::contains_char(get_base_file_name(text), b'.')
             {
@@ -9258,7 +9270,7 @@ impl<'s> Files<'s> {
         references.extend(types);
         references.extend(libs);
         let has_conditional_or_mapped_type = AtomicBool::new(has_conditional_or_mapped_type(hir));
-        let identifiers = match bound.is_unbound && build.is_none() {
+        let identifiers = match bound.extent == BindExtent::Unbound && build.is_none() {
             true => hir.source_len / BYTES_PER_IDENTIFIER,
             false => count_identifiers(hir),
         };

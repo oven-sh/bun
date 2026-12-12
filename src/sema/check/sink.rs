@@ -34,9 +34,9 @@
 //! the end of its task, and `finish_file` doesn't read any HIR.
 
 use super::aot::{DiagnosticClass, DiagnosticSubject};
+use super::commit::CommitPoint;
 use super::explain::NOWHERE;
 use super::*;
-use crate::check::commit::CommitPoint;
 use crate::content_mapper::ExternalDiagnostic;
 use crate::util::SharedSort;
 use crate::verify::Problem;
@@ -1344,8 +1344,8 @@ impl Checker<'_, '_> {
     }
 
     /// Takes the diagnostics that a commit publishes. A query's diagnostics go with the query's entry, which the commit
-    /// stores. The task's own diagnostics go once the file has been checked to the end (`is_between_files`). If the
-    /// task is discarded before that, the task that rechecks the file reports them.
+    /// stores. The task's own diagnostics go once the file has been checked to the end (`CommitPoint::BetweenFiles`).
+    /// If the task is discarded before that, the task that rechecks the file reports them.
     ///
     /// Returns `None` if the commit has to wait:
     /// - One of them is a callback that hasn't been called yet. `check_file` calls it at the end of the file.

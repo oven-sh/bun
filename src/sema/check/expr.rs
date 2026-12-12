@@ -236,7 +236,10 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         self.signature_requests_for_inference.push(self.stack.len());
         let call_signature = self.single_signature(ty, SignatureKind::Call, AllowMembers::Yes);
-        let construct = call_signature.is_none();
+        let kind = match call_signature {
+            Some(_) => SignatureKind::Call,
+            None => SignatureKind::Construct,
+        };
         let signature = call_signature
             .or_else(|| self.single_signature(ty, SignatureKind::Construct, AllowMembers::Yes));
         self.signature_requests_for_inference.pop();
@@ -253,11 +256,6 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         };
         let non_null = self.non_nullable(contextual_type);
-        let kind = if construct {
-            SignatureKind::Construct
-        } else {
-            SignatureKind::Call
-        };
         let Some(contextual_signature) = self.single_signature(non_null, kind, AllowMembers::No)
         else {
             return ty;
@@ -338,14 +336,7 @@ impl<'p, 's> Checker<'p, 's> {
         });
         self.expression_without_query = outer_expression;
         match instantiated {
-            Some(instantiated) => self.type_of_signature(
-                instantiated,
-                if construct {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                },
-            ),
+            Some(instantiated) => self.type_of_signature(instantiated, kind),
             None => ty,
         }
     }
@@ -2169,7 +2160,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin:
                     Origin::Namespace {
                         module,
-                        with_default: false,
+                        default: SyntheticDefault::Absent,
                         ..
                     },
                 ..
@@ -3349,13 +3340,13 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `GetThisContainer(e, false, false)`. Returns `e`'s nearest enclosing non-arrow function, or
-    /// the class whose field initializer contains `e` and whether that field is static. Returns
+    /// the class whose field initializer contains `e` and the side of that field. Returns
     /// `None` for any other container.
     pub(super) fn this_container(
         &self,
         file: FileId,
         e: ExprId,
-    ) -> Option<Result<FnId, (ClassId, bool)>> {
+    ) -> Option<Result<FnId, (ClassId, ClassSide)>> {
         let hir = self.hir(file);
         let mut inside = e;
         while let Some(function) = self.function_directly_around(file, inside) {
@@ -3367,12 +3358,15 @@ impl<'p, 's> Checker<'p, 's> {
         Self::function_or_class_of(hir, hir.get_this_container(hir.node(inside), false, false))
     }
 
-    fn function_or_class_of(hir: &File, container: Node) -> Option<Result<FnId, (ClassId, bool)>> {
+    fn function_or_class_of(
+        hir: &File,
+        container: Node,
+    ) -> Option<Result<FnId, (ClassId, ClassSide)>> {
         match hir.function_of(container).some() {
             Some(function) => Some(Ok(function)),
             None if hir.kind(container) == Kind::PropertyDeclaration => Some(Err((
                 hir.class_of(hir.parent(container)),
-                hir.is_static(container),
+                hir.class_side(container),
             ))),
             None => None,
         }
@@ -3383,7 +3377,7 @@ impl<'p, 's> Checker<'p, 's> {
         &self,
         file: FileId,
         parent: Parent,
-    ) -> Option<Result<FnId, (ClassId, bool)>> {
+    ) -> Option<Result<FnId, (ClassId, ClassSide)>> {
         let hir = self.hir(file);
         let container = match parent {
             Parent::Expr(e) => hir.get_this_container(hir.node(e), false, false),
@@ -4619,8 +4613,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: OriginKey::None,
                 is_enum: false,
                 stored_under: None,
-                is_array_literal: true,
-                is_array_pattern: false,
+                array_clone: ArrayClone::OfLiteral,
                 has_other_instantiation: false,
             },
         )
@@ -5068,7 +5061,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ret,
                     this: None,
                     of: ArenaBox::empty(),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 });
                 let return_only_type = self.synth(Shape {
                     call: vec_from_iter_in([return_only_signature], self.arena),
@@ -5158,7 +5151,7 @@ impl<'p, 's> Checker<'p, 's> {
         // whatever is resolving this expression's type.
         let symbol = bound.symbol_of_function(hir, func);
         if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
-            self.late_bound_members(self.files().sym(file, symbol), true);
+            self.late_bound_members(self.files().sym(file, symbol), ClassSide::Static);
         }
         // This creates the signature.
         if hir.is_js {
@@ -5500,7 +5493,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.read_this_parameter_of_instantiation(context, &mut read);
         }
         let params = self.sig_params_assigned_to(context, file, func);
-        let rest = params.last().filter(|p| p.rest);
+        let rest = params.last().filter(|p| p.is_rest());
         for (i, p) in hir[func].params.iter().enumerate() {
             if hir[p].ty.is_some() {
                 continue;

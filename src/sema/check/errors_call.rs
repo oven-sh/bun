@@ -220,7 +220,7 @@ impl Checker<'_, '_> {
                     }
                     _ => self.error_end_of(file, data.callee),
                 };
-                let how = (false, data.args.len() == 1);
+                let how = (SignatureKind::Call, data.args.len() == 1);
                 self.invocation_error((file, start, end), code, data.callee, apparent, how, None);
                 return;
             }
@@ -314,7 +314,14 @@ impl Checker<'_, '_> {
             return;
         }
         let at = self.span_of_parenthesized_expr(file, data.callee);
-        self.invocation_error(at, 2351, data.callee, apparent, (true, false), None);
+        self.invocation_error(
+            at,
+            2351,
+            data.callee,
+            apparent,
+            (SignatureKind::Construct, false),
+            None,
+        );
     }
 
     /// `getResolvedSignature(node) == silentNeverSignature`, for the call or the `new` expression `e`:
@@ -351,30 +358,14 @@ impl Checker<'_, '_> {
         code: u32,
         target: ExprId,
         apparent: TypeId,
-        (construct, has_one_argument): (bool, bool),
+        (kind, has_one_argument): (SignatureKind, bool),
         head: Option<u32>,
     ) {
         let mut diagnostic = Reported::bare(at, code);
-        let lines = self.invocation_error_lines(
-            apparent,
-            if construct {
-                SignatureKind::Construct
-            } else {
-                SignatureKind::Call
-            },
-        );
+        let lines = self.invocation_error_lines(apparent, kind);
         super::explain::add_lines(&mut diagnostic.message_chain, lines);
-        diagnostic.related_information = self.related_to_invocation_error(
-            at.0,
-            target,
-            apparent,
-            if construct {
-                SignatureKind::Construct
-            } else {
-                SignatureKind::Call
-            },
-            has_one_argument,
-        );
+        diagnostic.related_information =
+            self.related_to_invocation_error(at.0, target, apparent, kind, has_one_argument);
         if let Some(head) = head {
             diagnostic = self.new_diagnostic_chain(Some(diagnostic), at, head, &[]);
         }
@@ -606,7 +597,14 @@ impl Checker<'_, '_> {
             if is_element {
                 self.error_at(at, 2796, &[]);
             } else {
-                self.invocation_error(at, 2349, data.callee, apparent, (false, false), None);
+                self.invocation_error(
+                    at,
+                    2349,
+                    data.callee,
+                    apparent,
+                    (SignatureKind::Call, false),
+                    None,
+                );
             }
             return;
         }

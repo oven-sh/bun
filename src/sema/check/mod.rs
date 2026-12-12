@@ -107,8 +107,8 @@ use crate::types::*;
 use crate::util::{FxHashMap, List, OrderedSet};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
-use errors_aliases::SpecifierSite;
-pub use errors_declaration_emit::{DeclaredImport, ExportKind, NamedGlobal};
+use errors_aliases::{SpecifierSite, SpecifierUsage};
+pub use errors_declaration_emit::{DeclaredImport, ExportKind, Linkage, NamedGlobal};
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;
 use errors_type_nodes::array_element_type_node;
@@ -134,6 +134,7 @@ use task::{Open, OrderDependent, Stored, Task, WORK_TRAP_DISARMED};
 pub use call::ResolvedCall;
 pub use shape::Members;
 pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text};
+pub use task::Precedence;
 
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
@@ -2682,7 +2683,7 @@ pub struct Checker<'p, 's> {
     /// The sides for which `resolveDeclaredMembers` or `resolveAnonymousTypeMembers` assigned
     /// `earlySymbols` at the request of a computed name that was being bound for `late_binding_by_symbol`.
     /// No outer call assigns the members again, so no type of the container gets the late-bound members.
-    permanently_early_bound: crate::util::FxHashSet<(Sym, bool)>,
+    permanently_early_bound: crate::util::FxHashSet<(Sym, ClassSide)>,
     flow_type_cache: FlowTypeCache,
     /// `NodeCheckFlagsTypeChecked` on the name of a property access, until the end of the check of its
     /// file: `true` if its 2339 has been created, `false` if only the callback that exists may
@@ -3212,12 +3213,12 @@ pub struct Checker<'p, 's> {
     /// The interfaces for which `has_this_type` is in progress.
     this_types_in_progress: Vec<Sym>,
     /// The `getResolvedMembersOrExportsOfSymbol` calls that are binding computed names, with `earlySymbols` in
-    /// `links[resolutionKind]`. Each entry is the depth of `stack` at that point, the container, and true for
-    /// the exports. See `is_late_binding`. If `earlySymbols` is nil, only the outermost call has an entry.
-    late_binding: Vec<(usize, Sym, bool)>,
-    /// The containers (with true for the exports) for which `getLateBoundSymbol` itself is calling
+    /// `links[resolutionKind]`. Each entry is the depth of `stack` at that point, the container, and its
+    /// side. See `is_late_binding`. If `earlySymbols` is nil, only the outermost call has an entry.
+    late_binding: Vec<(usize, Sym, ClassSide)>,
+    /// The sides of containers for which `getLateBoundSymbol` itself is calling
     /// `getMembersOfSymbol` or `getExportsOfSymbol`.
-    late_binding_by_symbol: Vec<(Sym, bool)>,
+    late_binding_by_symbol: Vec<(Sym, ClassSide)>,
     /// The classes and interfaces whose `declaredMembers` are in place and whose members are being resolved. A request in
     /// the meantime resolves the members again, but it doesn't bind their names again.
     declared_names: Vec<shape::DeclaredNames>,
@@ -3512,8 +3513,8 @@ pub struct Checker<'p, 's> {
     reverse_mapped_source_stack: Vec<(TypeId, u32)>,
     reverse_mapped_target_stack: Vec<(TypeId, u32)>,
     /// The class expressions that have two entries in `deferred_nodes`, the first for their type
-    /// parameters. The flag is true once `checkDeferredNodes` has reached the first.
-    deferred_type_parameters: Vec<(ExprId, bool)>,
+    /// parameters. Each has the entry that `checkDeferredNodes` reaches next.
+    deferred_type_parameters: Vec<(ExprId, check_source_file::ClassEntry)>,
     /// The identifiers that `getResolvedSymbol` couldn't resolve, held until `report_unresolved_identifiers`.
     unresolved_identifiers: Vec<(FileId, ExprId, Atom)>,
     /// Entries of `Log::node_keys`. See the function of the same name.

@@ -315,15 +315,8 @@ pub(super) fn check_yield_result(c: &mut Checker<'_, '_>, file: FileId, e: ExprI
     // `getContextualIterationType`
     if let Some(expected) = c.declared_or_contextual_return_type(file, func, ContextFlags::empty())
         && (!c.is_any(expected)
-            && c.iteration_types(
-                expected,
-                if f.flags.contains(Flags::ASYNC) {
-                    IterationProtocol::Async
-                } else {
-                    IterationProtocol::Sync
-                },
-            )
-            .is_some())
+            && c.iteration_types(expected, IterationProtocol::of(f.flags))
+                .is_some())
     {
         return;
     }

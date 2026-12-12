@@ -2682,8 +2682,7 @@ impl<'p, 's> Checker<'p, 's> {
                             could_contain_type_variables,
                             nesting,
                         }),
-                        is_array_literal: false,
-                        is_array_pattern: false,
+                        array_clone: ArrayClone::No,
                         has_other_instantiation: false,
                     },
                 );
@@ -2750,8 +2749,7 @@ impl<'p, 's> Checker<'p, 's> {
                     could_contain_type_variables: false,
                     nesting: self.nesting_of_mapped_instantiation(),
                 }),
-                is_array_literal: false,
-                is_array_pattern: false,
+                array_clone: ArrayClone::No,
                 has_other_instantiation: false,
             },
         )
@@ -2843,8 +2841,7 @@ impl<'p, 's> Checker<'p, 's> {
                         could_contain_type_variables,
                         nesting,
                     }),
-                    is_array_literal: false,
-                    is_array_pattern: false,
+                    array_clone: ArrayClone::No,
                     has_other_instantiation: false,
                 },
             )

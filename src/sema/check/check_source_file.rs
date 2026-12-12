@@ -37,6 +37,13 @@ const TASK_STACK_OF_LAST_ROUND: usize = 252 << 20;
 const RING_STACK_OF_LAST_ROUND: usize = 1020 << 20;
 const WORKER_STACK_LEFT_OVER: usize = 4 << 20;
 
+/// One of the two entries of a class expression in `Checker::deferred_nodes`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum ClassEntry {
+    TypeParameters,
+    Members,
+}
+
 impl<'s> Checker<'_, 's> {
     /// Call this before `begin_stack_budget`. A ring that starts over holds more memory than one that's given up.
     pub fn set_has_little_memory(&mut self, has_little_memory: bool) {
@@ -348,7 +355,8 @@ impl<'s> Checker<'_, 's> {
             && !self.deferred_type_parameters.iter().any(|it| it.0 == e)
             && (params.iter()).any(|tp| hir[tp].flags.intersects(Flags::IN | Flags::OUT))
         {
-            self.deferred_type_parameters.push((e, false));
+            self.deferred_type_parameters
+                .push((e, ClassEntry::TypeParameters));
             self.deferred_nodes.push_back(e);
         }
     }
@@ -423,9 +431,9 @@ impl<'s> Checker<'_, 's> {
             ExprKind::Class(class) => {
                 // `None` means the class has a single entry that covers both.
                 let mut entries = self.deferred_type_parameters.iter_mut();
-                let is_second =
-                    (entries.find(|it| it.0 == e)).map(|it| std::mem::replace(&mut it.1, true));
-                if is_second != Some(true) {
+                let entry = (entries.find(|it| it.0 == e))
+                    .map(|it| std::mem::replace(&mut it.1, ClassEntry::Members));
+                if entry != Some(ClassEntry::Members) {
                     let symbol = self.bound(file).class_symbol[class.idx()];
                     self.check_type_parameters_deferred(
                         file,
@@ -434,7 +442,7 @@ impl<'s> Checker<'_, 's> {
                         TypeParameterOwner::ClassOrInterface,
                     );
                 }
-                if is_second != Some(false) {
+                if entry != Some(ClassEntry::TypeParameters) {
                     // `checkClassLikeDeclaration` begins with it. Here no query is in progress.
                     if !hir[class].modifiers.is_empty() {
                         self.check_grammar_class_like_declaration(file, class);
@@ -1127,7 +1135,7 @@ impl<'s> Checker<'_, 's> {
             self.check_interface_heritage(file, interface);
             // `getMembersOfSymbol`: `checkInheritedPropertiesAreIdentical` or
             // `checkIndexConstraints` has requested the members.
-            self.late_bound_members(self.files().sym(file, symbol), false);
+            self.late_bound_members(self.files().sym(file, symbol), ClassSide::Instance);
         }
         let node = self.hir(file).node(interface);
         self.check_object_type_for_duplicate_declarations(file, node, decl.members, false);
@@ -1524,7 +1532,13 @@ impl<'s> Checker<'_, 's> {
                 self.check_members(file, members);
                 let ty = self.type_from_node(file, node);
                 if (members.iter()).any(|m| hir[m].kind == MemberKind::IndexSignature) {
-                    self.check_index_constraints(file, ty, Ok(&[(file, members)]), false, None);
+                    self.check_index_constraints(
+                        file,
+                        ty,
+                        Ok(&[(file, members)]),
+                        ClassSide::Instance,
+                        None,
+                    );
                 }
                 // Another task may have stored `ty`.
                 self.get_members_of_type_literal(file, members);

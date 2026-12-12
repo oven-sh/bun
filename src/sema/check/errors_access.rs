@@ -14,7 +14,6 @@ use super::sink::{Reported, held};
 use super::*;
 use crate::atom::written_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
-use crate::hir::ClassSide;
 use bun_core::strings;
 use smallvec::SmallVec;
 
@@ -1239,8 +1238,7 @@ impl<'p> Checker<'p, '_> {
         }
         let declared = |side: ClassSide| {
             hir[class].members.iter().find(|&m| {
-                hir[m].key == PropKey::Private(name)
-                    && hir[m].flags.contains(Flags::STATIC) == (side == ClassSide::Static)
+                hir[m].key == PropKey::Private(name) && ClassSide::of(hir[m].flags) == side
             })
         };
         Some((
@@ -1256,10 +1254,10 @@ impl<'p> Checker<'p, '_> {
             let hir = self.hir(file);
             known.0 = Some((file, class));
             known.1.clear();
-            for is_static in [true, false] {
+            for side in [ClassSide::Static, ClassSide::Instance] {
                 for m in hir[class].members.iter().rev() {
                     if let PropKey::Private(name) = hir[m].key
-                        && hir[m].flags.contains(Flags::STATIC) == is_static
+                        && ClassSide::of(hir[m].flags) == side
                     {
                         known.1.insert(name, m);
                     }

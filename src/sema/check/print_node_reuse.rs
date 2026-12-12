@@ -1163,13 +1163,13 @@ impl<'p> Printer<'_, 'p, '_> {
         let Some(at) = self.enclosing_declaration.filter(|at| at.file == file) else {
             return false;
         };
-        if at.is_synthesized {
+        if at.node == EnclosingNode::Synthesized {
             return false;
         }
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if at.node.is_some() {
+        if let EnclosingNode::Written(enclosing) = at.node {
             return hir
-                .find_ancestor(hir.node(node), |ancestor| ancestor == at.node)
+                .find_ancestor(hir.node(node), |ancestor| ancestor == enclosing)
                 .is_some();
         }
         let mut scope = bound.type_scope[node.idx()];
@@ -1390,7 +1390,7 @@ impl<'p> Printer<'_, 'p, '_> {
                         }
                         let mut writer = Writer::new(text, level);
                         writer.space_between_siblings = true;
-                        writer.emit_list_items(&elements, b",", ListFormat::MULTI_LINE, usize::MAX);
+                        writer.emit_list_items(&elements, b",", ListFormat::MultiLine, usize::MAX);
                         Node::simple(cat!(b"[", writer.into_text(), b"    ".repeat(level), b"]"))
                     }
                     None => {

@@ -431,7 +431,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// One step of `emit_helpers_span`: out of the function `f`, from its parameters (`is_head`) or from its body.
+    /// One step of `emit_helpers_span`: out of `part` of the function `f`.
     fn emit_helpers_out_of_fn(
         &self,
         file: FileId,
@@ -474,10 +474,9 @@ impl Checker<'_, '_> {
         };
         // `checkSignatureDeclaration` checks the type parameters and the return type.
         let below = hir.find_ancestor(hir.node(t), |n| hir.parent(n) == source_element);
-        let part = if matches!(hir.data(below), NodeData::Type(_) | NodeData::TypeParam(_)) {
-            FnPart::Head
-        } else {
-            FnPart::Body
+        let part = match hir.data(below) {
+            NodeData::Type(_) | NodeData::TypeParam(_) => FnPart::Head,
+            _ => FnPart::Body,
         };
         self.emit_helpers_out_of_fn(file, f, part, deferred)
     }

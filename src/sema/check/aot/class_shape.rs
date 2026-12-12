@@ -3,8 +3,9 @@ use super::answers::{
     MemberForm, MemberName, ObjectMemberKind, PositionTypes,
 };
 use super::class_stores::{
-    BindingStore, BindingStoreKind, DefinedName, StoreForm, StoreIndex, ThisOwner, WrittenStores,
-    find_prototype_object_held_by, find_stored_function, is_prototype_property,
+    BindingStore, BindingStoreKind, DefinedName, Definition, StoreForm, StoreIndex, StoredBy,
+    ThisOwner, WrittenStores, find_prototype_object_held_by, find_stored_function,
+    is_prototype_property,
 };
 use super::queries::Queries;
 use crate::atom::{Atom, known};
@@ -36,9 +37,8 @@ struct StoreCandidate {
     store: ExprId,
     value: ExprId,
     form: StoreForm,
-    is_in_every_construction: bool,
+    stored_by: StoredBy,
     defined: MemberForm,
-    is_stored_by_callee: bool,
     birth: u32,
 }
 
@@ -134,9 +134,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     store: store.assign,
                     value: store.value,
                     form: store.form,
-                    is_in_every_construction: false,
+                    stored_by: StoredBy::Callee,
                     defined: store.defined,
-                    is_stored_by_callee: true,
                     birth: u32::MAX,
                 });
             }
@@ -220,9 +219,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 store: store.assign,
                 value: store.value,
                 form: store.form,
-                is_in_every_construction: false,
+                stored_by: StoredBy::Callee,
                 defined: store.defined,
-                is_stored_by_callee: true,
                 birth: u32::MAX,
             }));
         }
@@ -240,7 +238,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let stores_by_itself = candidates
             .stores
             .iter()
-            .any(|store| store.is_of_constructor_function() && !store.is_stored_by_callee);
+            .any(|store| store.is_of_constructor_function() && store.stored_by != StoredBy::Callee);
         if !stores_by_itself {
             let only_hands_on = FunctionRef { file, function };
             if !self.is_held_by_name_or_returned(only_hands_on)
@@ -365,11 +363,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let file = class.file;
         let hir = self.c.hir(file);
         let member = &hir[id];
-        let side = if member.flags.contains(Flags::STATIC) {
-            ClassSide::Static
-        } else {
-            ClassSide::Instance
-        };
+        let side = ClassSide::of(member.flags);
         let (kind, types, is_optional) = match member.kind {
             MemberKind::Property => (
                 if member.flags.contains(Flags::ACCESSOR) {
@@ -471,12 +465,14 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             prototype_accessor_names,
             names_defined_on_prototype,
         } = candidates;
-        let mut declared: FxHashSet<(MemberName, bool)> = members
+        let mut declared: FxHashSet<(MemberName, ClassSide)> = members
             .iter()
-            .map(|member| (member.name, member.side == ClassSide::Static))
+            .map(|member| (member.name, member.side))
             .collect();
         let mut added_accessors = FxHashSet::default();
-        let in_every_construction = stores.iter().filter(|store| store.is_in_every_construction);
+        let in_every_construction = stores
+            .iter()
+            .filter(|store| store.stored_by == StoredBy::OwnerInEveryConstruction);
         let in_every_construction: FxHashSet<Atom> =
             in_every_construction.map(|store| store.name).collect();
         let made_at_birth = stores.iter().filter(|store| store.birth != u32::MAX);
@@ -504,10 +500,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let values_stored = OnceCell::new();
         for candidate in &stores {
             let name = self.member_name(candidate.name);
-            let side = if candidate.place == StorePlace::Class {
-                ClassSide::Static
-            } else {
-                ClassSide::Instance
+            let side = match candidate.place {
+                StorePlace::Class => ClassSide::Static,
+                StorePlace::Instance | StorePlace::Prototype => ClassSide::Instance,
             };
             if candidate.place == StorePlace::Instance && candidate.kind == ObjectMemberKind::Field
             {
@@ -520,14 +515,13 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
             let is_new = if is_getter_or_setter(candidate.kind) {
-                !declared.contains(&(name, side == ClassSide::Static))
-                    && added_accessors.insert((name, candidate.kind))
+                !declared.contains(&(name, side)) && added_accessors.insert((name, candidate.kind))
             } else {
                 let is_accessor = side == ClassSide::Instance
                     && prototype_accessor_names.contains(&candidate.name);
                 let hides_method = candidate.place == StorePlace::Instance
                     && methods_of_prototype.contains(&candidate.name);
-                !is_accessor && !hides_method && declared.insert((name, side == ClassSide::Static))
+                !is_accessor && !hides_method && declared.insert((name, side))
             };
             if !is_new {
                 continue;
@@ -666,9 +660,8 @@ fn store_candidates(
             store: store.assign,
             value: store.value,
             form: store.form,
-            is_in_every_construction: store.is_in_every_construction,
+            stored_by: store.stored_by,
             defined: store.defined,
-            is_stored_by_callee: store.is_stored_by_callee,
             birth: store.birth,
         }));
     }
@@ -679,9 +672,10 @@ fn store_candidates(
         .flat_map(|symbol| index.binding_stores_of(symbol));
     let defined_names =
         (this_owners.iter()).flat_map(|&owner| index.names_defined_on_prototype_of(owner));
-    let defined_accessors = defined_names.clone().filter(|name| name.is_accessor);
+    let defined_accessors =
+        (defined_names.clone()).filter(|name| name.definition != Definition::Unknown);
     let names_defined_on_prototype = defined_names
-        .filter(|name| !name.is_accessor)
+        .filter(|name| name.definition == Definition::Unknown)
         .map(|name| name.name)
         .collect();
     let prototype_accessor_names = binding_stores
@@ -699,13 +693,14 @@ fn store_candidates(
     }
     stores.shared_sort_unstable_by_key(|candidate| {
         (
-            candidate.is_stored_by_callee,
+            candidate.stored_by == StoredBy::Callee,
             hir[candidate.store].pos,
             candidate.store,
         )
     });
     let stores = bound.move_inner_assignments_first(hir, stores, |candidate| {
-        let is_own = candidate.place == StorePlace::Instance && !candidate.is_stored_by_callee;
+        let is_own =
+            candidate.place == StorePlace::Instance && candidate.stored_by != StoredBy::Callee;
         is_own.then_some(candidate.store)
     });
     let mut stores = stores;
@@ -729,15 +724,21 @@ fn add_stores_of_setter(
     let runs_setter = |store: &StoreCandidate| {
         store.place == StorePlace::Instance
             && store.name == accessor.name
-            && store.is_in_every_construction
+            && store.stored_by == StoredBy::OwnerInEveryConstruction
     };
-    let (Some(setter), Some(place)) = (accessor.setter, stores.iter().position(runs_setter)) else {
+    let Definition::Accessor {
+        setter: Some(setter),
+    } = accessor.definition
+    else {
+        return;
+    };
+    let Some(place) = stores.iter().position(runs_setter) else {
         return;
     };
     let birth = hir[stores[place].store].pos;
     let of_setter = index.this_stores_of(ThisOwner::Function(setter)).iter();
     let of_setter: Vec<_> = of_setter
-        .filter(|store| !store.is_stored_by_callee)
+        .filter(|store| store.stored_by != StoredBy::Callee)
         .map(|store| StoreCandidate {
             name: store.name,
             kind: ObjectMemberKind::Field,
@@ -745,12 +746,11 @@ fn add_stores_of_setter(
             store: store.assign,
             value: store.value,
             form: store.form,
-            is_in_every_construction: store.is_in_every_construction,
+            stored_by: store.stored_by,
             defined: store.defined,
-            is_stored_by_callee: false,
-            birth: match store.is_in_every_construction {
-                true => birth,
-                false => u32::MAX,
+            birth: match store.stored_by {
+                StoredBy::OwnerInEveryConstruction => birth,
+                StoredBy::Owner | StoredBy::Callee => u32::MAX,
             },
         })
         .collect();
@@ -775,7 +775,7 @@ fn move_stores_of_setters(hir: &hir::File<'_>, class: ClassId, stores: &mut Vec<
         let runs_setter = |store: &StoreCandidate| {
             store.place == StorePlace::Instance
                 && store.name == name
-                && store.is_in_every_construction
+                && store.stored_by == StoredBy::OwnerInEveryConstruction
         };
         if !stores.iter().any(runs_setter) {
             continue;
@@ -801,9 +801,8 @@ fn binding_candidate(store: &BindingStore) -> StoreCandidate {
         store: store.source,
         value: store.value,
         form: store.form,
-        is_in_every_construction: false,
+        stored_by: StoredBy::Owner,
         defined: MemberForm::default(),
-        is_stored_by_callee: false,
         birth: u32::MAX,
     }
 }

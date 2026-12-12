@@ -4,7 +4,7 @@ use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Checker, DeclaredImport, NamedGlobal};
+use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal};
 use bun_sema::hir::{
     ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind, StmtId,
     StmtKind,
@@ -100,17 +100,17 @@ pub enum Written {
     Drop,
 }
 
-/// Whether the JavaScript gets what a specifier names from a package. `None`: it doesn't import that.
-pub type IsExternal<'a> = &'a (dyn Fn(&[u8]) -> Option<bool> + Sync);
+/// `None`: the JavaScript doesn't import what the specifier names.
+pub type LinkageOf<'a> = &'a (dyn Fn(&[u8]) -> Option<Linkage> + Sync);
 
 /// `text` is the declaration file emitted for `file`, or that file's own text if it is one.
 pub fn resolve_imports(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     text: &[u8],
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Declarations {
-    let imports = resolve_imports_in(None, checker, (file, file), text, is_external);
+    let imports = resolve_imports_in(None, checker, (file, file), text, linkage_of);
     with_globals(checker, (&[file], Some(file)), text, imports)
 }
 
@@ -119,7 +119,7 @@ pub fn describe(
     checker: &mut Checker<'_, '_>,
     owner: FileId,
     (source, described): (&[u8], Described),
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<Declarations> {
     let parts = match described {
         Described::Json(module) | Described::Ambient(module) => checker.describe_module(module)?,
@@ -134,14 +134,14 @@ pub fn describe(
         }
         Described::Copy(file) => {
             let text = checker.file_text(file)?;
-            let imports = resolve_imports_in(None, checker, (file, owner), text, is_external);
+            let imports = resolve_imports_in(None, checker, (file, owner), text, linkage_of);
             return Some(with_globals(checker, (&[file], Some(file)), text, imports));
         }
     };
     let from: Vec<FileId> = parts.iter().map(|it| it.0).collect();
     let (mut text, mut imports) = (Vec::new(), Vec::new());
     for (file, part) in parts {
-        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, is_external);
+        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, linkage_of);
         imports.extend(of_part.into_iter().map(|it| it.moved_by(text.len() as u32)));
         text.extend(part);
     }
@@ -281,7 +281,7 @@ fn resolve_imports_in(
     checker: &mut Checker<'_, '_>,
     (file, owner): (FileId, FileId),
     text: &[u8],
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Vec<Import> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
@@ -309,8 +309,11 @@ fn resolve_imports_in(
             .find(|&it| kind == SpecifierKind::SideEffect && holds(it));
         let makes_module = !has_other_module_syntax
             && statement.is_some_and(|statement| top_level().any(|it| it == statement));
-        let is_external = is_external(specifier)
-            .or_else(|| checker.names_a_dependency(owner, specifier).then_some(true));
+        let linkage = linkage_of(specifier).or_else(|| {
+            checker
+                .names_a_dependency(owner, specifier)
+                .then_some(Linkage::External)
+        });
         let is_in_block = kind != SpecifierKind::ImportType && is_in_block(&parsed, start);
         let (mut attributes, end_of_attributes) = attributes_after(end, (&parsed, text), &atoms);
         let loading = (end_of_attributes > end)
@@ -323,7 +326,7 @@ fn resolve_imports_in(
         }
         let named = (specifier, &attributes[..]);
         let mut declared =
-            checker.resolve_declared_import((file, owner), named, kind, mode, is_external);
+            checker.resolve_declared_import((file, owner), named, kind, mode, linkage);
         if let DeclaredImport::Ambient(module, _) = declared
             && !attributes.is_empty()
             && checker.describe_module(module).is_none()

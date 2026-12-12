@@ -246,7 +246,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::ANY,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -263,8 +263,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: known::props,
             ty: attributes,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         }];
         self.types().intern_synth_sig(SynthSig {
@@ -273,7 +272,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 

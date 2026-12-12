@@ -26,8 +26,8 @@ use crate::fold::{
     trim_to_last_segment, trim_trail_surrogate_at_start,
 };
 use crate::hir::{
-    BinOp, Branches, Call, Chain, ClassId, ExprId, ExprKind, File, Flags, FnBody, FnId, IdList,
-    MemberId, MemberKey, MemberKind, NodeData, PatElemId, PatId, PatKind, PropId, PropKey,
+    BinOp, Branches, Call, Chain, ClassId, ClassSide, ExprId, ExprKind, File, Flags, FnBody, FnId,
+    IdList, MemberId, MemberKey, MemberKind, NodeData, PatElemId, PatId, PatKind, PropId, PropKey,
     PropKind, StmtId, StmtKind, TextOfOtherFile, UnOp, is_proto_setter,
 };
 use crate::hir::{CallId, FnKind};
@@ -5129,11 +5129,11 @@ impl Follower<'_, '_, '_> {
             atoms,
             ..
         } = self.inputs;
-        let (class, is_static) = match expr_kind(hir, hir.skip_type_assertions(object))? {
-            ExprKind::Class(class) => (class, true),
+        let (class, side) = match expr_kind(hir, hir.skip_type_assertions(object))? {
+            ExprKind::Class(class) => (class, ClassSide::Static),
             ExprKind::New(call) if hir[call].args.is_empty() => {
                 match expr_kind(hir, hir.skip_type_assertions(hir[call].callee))? {
-                    ExprKind::Class(class) => (class, false),
+                    ExprKind::Class(class) => (class, ClassSide::Instance),
                     _ => return None,
                 }
             }
@@ -5152,8 +5152,7 @@ impl Follower<'_, '_, '_> {
             let PropKey::Name(name) = member.key else {
                 return None;
             };
-            let is_asked_for =
-                atoms.bytes(name) == &key[..] && member.flags.contains(Flags::STATIC) == is_static;
+            let is_asked_for = atoms.bytes(name) == &key[..] && ClassSide::of(member.flags) == side;
             let constant = match member.kind {
                 MemberKind::Method if !is_asked_for => continue,
                 MemberKind::Property if member.init.is_none() => Constant::Undefined,

@@ -530,8 +530,10 @@ impl Checker<'_, '_> {
         };
         let site = SpecifierSite {
             is_ambient: true,
-            is_for_augmentation: true,
-            is_not_validated: container.is_ambient,
+            usage: match container.is_ambient {
+                true => SpecifierUsage::AmbientAugmentation,
+                false => SpecifierUsage::Augmentation,
+            },
             ..Default::default()
         };
         self.resolve_external_module(cx.file, specifier_use, site);
@@ -651,32 +653,40 @@ impl Checker<'_, '_> {
             is_ambient,
             ..Default::default()
         };
-        let type_only = match hir[s].kind {
-            StmtKind::Import(_) if specifier_use.kind == SpecifierKind::SideEffect => true,
-            StmtKind::Import(x) => {
+        site.usage = match hir[s].kind {
+            StmtKind::Import(_) if specifier_use.kind == SpecifierKind::SideEffect => {
+                SpecifierUsage::Unemitted
+            }
+            StmtKind::Import(x) if hir[x].type_only => {
                 let import = &hir[x];
-                // With braces the module is requested from the declaration itself, which has no `type` keyword.
                 let has_braces = import.namespace.is_none()
                     && (!import.named.is_empty() || import.default.is_none());
-                site.is_type_only = import.type_only && !has_braces;
-                site.is_type_only_import = import.type_only;
-                import.type_only
+                match has_braces {
+                    true => SpecifierUsage::TypeOnlyNamedImports,
+                    false => SpecifierUsage::TypeOnlyImport,
+                }
             }
-            StmtKind::ExportNamed(x) => hir[x].type_only,
+            StmtKind::ExportNamed(x) if hir[x].type_only => SpecifierUsage::Unemitted,
             StmtKind::ExportStar {
-                alias, type_only, ..
-            } => {
-                site.is_type_only = type_only && alias.is_none();
-                type_only
+                alias,
+                type_only: true,
+                ..
+            } => match alias.is_none() {
+                true => SpecifierUsage::TypeOnly,
+                false => SpecifierUsage::Unemitted,
+            },
+            StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. } => {
+                SpecifierUsage::Emittable
             }
             StmtKind::ImportEquals(x) => {
-                site.is_type_only = hir[x].flags.contains(Flags::TYPE_ONLY);
                 site.is_ambient |= hir[x].flags.contains(Flags::AMBIENT);
-                site.is_type_only
+                match hir[x].flags.contains(Flags::TYPE_ONLY) {
+                    true => SpecifierUsage::TypeOnly,
+                    false => SpecifierUsage::Emittable,
+                }
             }
             _ => return false,
         };
-        site.is_emittable = !type_only;
         self.resolve_external_module(file, specifier_use, site)
     }
 

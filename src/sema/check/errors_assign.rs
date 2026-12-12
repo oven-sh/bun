@@ -1332,14 +1332,7 @@ impl Checker<'_, '_> {
                 return TypeId::ERROR;
             }
         }
-        match self.iteration_types(
-            declared,
-            if is_async {
-                IterationProtocol::Async
-            } else {
-                IterationProtocol::Sync
-            },
-        ) {
+        match self.iteration_types(declared, IterationProtocol::of(flags)) {
             // If awaiting it is an error, the declared type is used.
             Some(t) if is_async => {
                 let returned = self.map_type(t.returned, |c, m| c.awaited_argument(m).unwrap_or(m));
@@ -1599,16 +1592,9 @@ impl Checker<'_, '_> {
         head_message: Option<u32>,
         diagnostic_output: Option<&mut Vec<Reported>>,
     ) -> bool {
-        for construct in [true, false] {
+        for kind in [SignatureKind::Construct, SignatureKind::Call] {
             let mut would_do = false;
-            for sig in self.signatures(
-                source,
-                if construct {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                },
-            ) {
+            for sig in self.signatures(source, kind) {
                 let returned = self.sig_return(sig);
                 if !self.is_any(returned)
                     && !returned.is_never()
@@ -1626,7 +1612,10 @@ impl Checker<'_, '_> {
             if !self.check_type_assignable_to_ex(source, target, Some(node), head_message, output)
                 && let Some(mut diagnostic) = diags.pop()
             {
-                let code = if construct { 6213 } else { 6212 };
+                let code = match kind {
+                    SignatureKind::Construct => 6213,
+                    SignatureKind::Call => 6212,
+                };
                 diagnostic.add_related_info(self.new_diagnostic(node, code, &[]));
                 self.report_diagnostic(diagnostic, diagnostic_output);
                 return true;
@@ -1926,29 +1915,12 @@ impl Checker<'_, '_> {
             return Some(other);
         }
         // `findBestTypeForInvokable`
-        for construct in [false, true] {
-            if !self
-                .signatures(
-                    source,
-                    if construct {
-                        SignatureKind::Construct
-                    } else {
-                        SignatureKind::Call
-                    },
-                )
-                .is_empty()
-                && let Some(callable) = parts.iter().copied().find(|&t| {
-                    !self
-                        .signatures(
-                            t,
-                            if construct {
-                                SignatureKind::Construct
-                            } else {
-                                SignatureKind::Call
-                            },
-                        )
-                        .is_empty()
-                })
+        for kind in [SignatureKind::Call, SignatureKind::Construct] {
+            if !self.signatures(source, kind).is_empty()
+                && let Some(callable) = parts
+                    .iter()
+                    .copied()
+                    .find(|&t| !self.signatures(t, kind).is_empty())
             {
                 return Some(callable);
             }

@@ -8,7 +8,7 @@
 //! the declaration file is only produced for a project that another project references
 //! (`Options::writes_declaration_files`).
 
-use super::enclosing_declaration::Enclosing;
+use super::enclosing_declaration::{Enclosing, EnclosingNode};
 use super::errors_isolated_declarations::Emit;
 use super::print::{
     DECLARATION_EMIT_NODE_BUILDER_FLAGS, Report, ReusedNode, SymbolTracker,
@@ -21,11 +21,11 @@ use crate::config::{change_extension, compare_strings_case_insensitive};
 use crate::json::Json;
 use crate::program::{ReadingTask, get_output_extension, source_file_may_be_emitted};
 use crate::resolve::{
-    CaseSensitivity, JsxEmit, ObjectKind, Paths, ancestors, best_pattern, contains_path,
-    ensure_path_is_non_module_name, equate_string_case_insensitive, get_base_file_name,
-    get_declaration_file_extension, get_relative_path_from_directory, get_root_length,
-    has_ts_implementation_extension, inside, is_declaration_file_name, is_relative,
-    is_rooted_disk_path, join, known_extension, node_module_path_parts, object_kind,
+    CaseSensitivity, JsxEmit, ModuleResolutionKind, ObjectKind, Paths, ancestors, best_pattern,
+    contains_path, ensure_path_is_non_module_name, equate_string_case_insensitive,
+    get_base_file_name, get_declaration_file_extension, get_relative_path_from_directory,
+    get_root_length, has_ts_implementation_extension, inside, is_declaration_file_name,
+    is_relative, is_rooted_disk_path, join, known_extension, node_module_path_parts, object_kind,
     parent_directory, path_is_relative, paths_of_types_versions, remove_file_extension,
 };
 use crate::util::SharedSort;
@@ -35,7 +35,6 @@ use bun_core::strings;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -45,7 +44,7 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
-pub use publish::{DeclaredImport, ExportKind, NamedGlobal};
+pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -442,21 +441,19 @@ pub(super) struct Element {
 }
 
 /// `ListFormat`, as far as `emitListItems` depends on it.
-#[derive(Copy, Clone)]
-pub(super) struct ListFormat {
-    /// `LFMultiLine | LFIndented` if true, otherwise `LFSingleLine | LFSpaceBetweenSiblings`.
-    pub(super) is_multi_line: bool,
-    /// `LFAllowTrailingComma`, for a list that has one.
-    pub(super) has_trailing_comma: bool,
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum ListFormat {
+    /// `LFSingleLine | LFSpaceBetweenSiblings`
+    SingleLine {
+        /// `LFAllowTrailingComma`, for a list that has one.
+        has_trailing_comma: bool,
+    },
+    /// `LFMultiLine | LFIndented`
+    MultiLine,
 }
 
 impl ListFormat {
-    pub(super) const SINGLE_LINE: ListFormat = ListFormat {
-        is_multi_line: false,
-        has_trailing_comma: false,
-    };
-    pub(super) const MULTI_LINE: ListFormat = ListFormat {
-        is_multi_line: true,
+    pub(super) const SINGLE_LINE: ListFormat = ListFormat::SingleLine {
         has_trailing_comma: false,
     };
 }
@@ -574,12 +571,8 @@ impl<'a> Writer<'a> {
         format: ListFormat,
         parent_end: usize,
     ) {
-        let ListFormat {
-            is_multi_line,
-            has_trailing_comma,
-        } = format;
-        let mut should_emit_intervening_comments = !is_multi_line;
-        if is_multi_line {
+        let mut should_emit_intervening_comments = format != ListFormat::MultiLine;
+        if format == ListFormat::MultiLine {
             self.write_line();
             self.indent += 1;
         }
@@ -590,7 +583,7 @@ impl<'a> Writer<'a> {
                     self.emit_leading_comments(end);
                 }
                 self.write(delimiter);
-                if is_multi_line {
+                if format == ListFormat::MultiLine {
                     if should_emit_intervening_comments && let Some((pos, _)) = child.range {
                         if self.space_between_siblings {
                             self.emit_trailing_comments(pos);
@@ -619,12 +612,15 @@ impl<'a> Writer<'a> {
             }
             previous = child.range;
         }
-        if has_trailing_comma {
+        if let ListFormat::SingleLine {
+            has_trailing_comma: true,
+        } = format
+        {
             self.write(b",");
         } else if let Some((_, end)) = previous.filter(|it| it.1 != parent_end) {
             self.emit_leading_comments(end);
         }
-        if is_multi_line {
+        if format == ListFormat::MultiLine {
             self.indent -= 1;
             self.write_line();
         }
@@ -1068,16 +1064,11 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn lookup_symbol_chain_at(
         &mut self,
         symbol: Sym,
-        is_value: bool,
+        meaning: Meaning,
         yield_module_symbol: YieldModuleSymbol,
         at: Enclosing,
         fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
     ) -> (bool, Vec<Sym>) {
-        let meaning = if is_value {
-            Meaning::Value
-        } else {
-            Meaning::Type
-        };
         // A nested query has its own locals.
         let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
         let mut chain =
@@ -1205,12 +1196,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// `enclosingDeclaration`, if it's a node that the source has: the one the caller gave, or else the one of
     /// `isEnclosingDeclaration` that has the scope.
     fn node_of_enclosing_declaration(&self, at: Enclosing) -> Node {
-        if at.fake_scope != 0 || at.is_synthesized || at.scope.is_none() {
+        if at.fake_scope != 0 || at.node == EnclosingNode::Synthesized || at.scope.is_none() {
             return Node::NONE;
         }
         let hir = self.hir(at.file);
-        if at.node.is_some() {
-            return at.node;
+        if let EnclosingNode::Written(node) = at.node {
+            return node;
         }
         match self.bound(at.file).scopes[at.scope.idx()].kind {
             ScopeKind::File => Node::FILE,
@@ -3789,8 +3780,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 // `tx.enclosingDeclaration = synthesizedNamespace`
                 let outer_enclosing = self.enclosing;
                 self.enclosing = Enclosing {
-                    node: Node::NONE,
-                    is_synthesized: true,
+                    node: EnclosingNode::Synthesized,
                     ..outer_enclosing
                 };
                 let ty = self.create_type_of_declaration(
@@ -4075,10 +4065,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 if items.is_empty() {
                     text.extend_from_slice(b"{}");
                 } else {
-                    let format = ListFormat {
+                    let format = ListFormat::SingleLine {
                         // `NodeList.HasTrailingComma`
                         has_trailing_comma: pos.is_some(),
-                        ..ListFormat::SINGLE_LINE
                     };
                     let items = self.list_text(items, format);
                     text.extend_from_slice(&[b"{ ", &items[..], b" }"].concat());
@@ -4599,7 +4588,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             });
         }
         let name = self.name(hir[e].name);
-        let members = self.list_text(members, ListFormat::MULTI_LINE);
+        let members = self.list_text(members, ListFormat::MultiLine);
         [
             b"enum ",
             name,
@@ -4836,10 +4825,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 self.tracker.error_name_node,
                 self.suppresses_new_contexts,
             );
-            self.enclosing = Enclosing {
-                node: hir.node(d),
-                ..Enclosing::at_scope(self.file(), scope)
-            };
+            self.enclosing = Enclosing::at_node(self.file(), scope, hir.node(d));
             if !self.suppresses_new_contexts {
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(hir.node(d));
             }
@@ -5068,11 +5054,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let files = self.c.files();
         let class = self.c.class_sym(file, c);
         let mut signature_texts: Vec<Vec<u8>> = Vec::new();
-        for is_static in [true, false] {
-            let holder = if is_static {
-                self.c.type_of_symbol(class)
-            } else {
-                self.c.declared_type(class)
+        for side in [ClassSide::Static, ClassSide::Instance] {
+            let holder = match side {
+                ClassSide::Static => self.c.type_of_symbol(class),
+                ClassSide::Instance => self.c.declared_type(class),
             };
             let Some(members) = self.c.members(holder) else {
                 continue;
@@ -5093,14 +5078,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     matches!(*component, IndexComponent::Member(of, m)
                         if of == file && self.c.bound(of).member_owner[m.idx()] == MemberOwner::Class(c))
                 };
-                if !is_static && !components.iter().all(is_own) {
+                if side == ClassSide::Instance && !components.iter().all(is_own) {
                     continue;
                 }
-                let modifiers: &[u8] = match (is_static, info.readonly) {
-                    (true, true) => b"static readonly ",
-                    (true, false) => b"static ",
-                    (false, true) => b"readonly ",
-                    (false, false) => b"",
+                let modifiers: &[u8] = match (side, info.readonly) {
+                    (ClassSide::Static, true) => b"static readonly ",
+                    (ClassSide::Static, false) => b"static ",
+                    (ClassSide::Instance, true) => b"readonly ",
+                    (ClassSide::Instance, false) => b"",
                 };
                 let mut names = Vec::with_capacity(components.len());
                 for &component in components {
@@ -6520,9 +6505,19 @@ fn try_get_module_name_from_exports(
 
 /// `isImports` and `preferTsExtension` of `tryGetModuleNameFromExportsOrImports`.
 #[derive(Copy, Clone)]
-struct TargetFileOptions {
-    is_imports: bool,
-    prefers_ts_extension: bool,
+enum PackageMap {
+    Exports,
+    Imports { prefers_ts_extension: bool },
+}
+
+/// The result of `tryDirectoryWithPackageJson`.
+enum DirectoryMatch<'a> {
+    /// The file's specifier, which is empty if `exports` doesn't expose the file.
+    Exports(Vec<u8>),
+    /// The name of the directory resolves to the file.
+    PackageEntry,
+    /// `moduleFileToTry`
+    File(Cow<'a, [u8]>),
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -6547,7 +6542,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `TryGetModuleSpecifierFromDeclaration` for a variable declaration.
         let (hir, files) = (self.hir(at.file), self.files());
         if at.fake_scope == 0
-            && let NodeData::VarDecl(variable) = hir.data(at.node)
+            && let EnclosingNode::Written(node) = at.node
+            && let NodeData::VarDecl(variable) = hir.data(node)
         {
             let initializer = hir[variable].init;
             if initializer.is_some()
@@ -6582,7 +6578,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             mode
         };
-        let is_node = files.options.resolves_like_node;
+        let is_node = files.options.resolves_like_node();
         // `ExtensionsNotSupportingExtensionlessResolution` say nothing about the preferred ending.
         let is_informative = |text: &&[u8]| {
             !matches!(
@@ -6641,7 +6637,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             mode
         };
-        if effective_mode == ResolutionMode::Import && files.options.resolves_like_node {
+        if effective_mode == ResolutionMode::Import && files.options.resolves_like_node() {
             return if allows_ts {
                 vec![Ending::Ts, Ending::Js]
             } else {
@@ -6747,7 +6743,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn get_conditions(&self, mode: ResolutionMode) -> Vec<&'p [u8]> {
         let options = self.files().options;
         let is_import = mode == ResolutionMode::Import
-            || mode == ResolutionMode::None && !options.resolves_like_node;
+            || mode == ResolutionMode::None && !options.resolves_like_node();
         let mut conditions = vec![
             if is_import {
                 &b"import"[..]
@@ -6756,7 +6752,7 @@ impl<'p, 's> Checker<'p, 's> {
             },
             b"types",
         ];
-        if options.resolves_like_node {
+        if options.resolves_like_node() {
             conditions.push(b"node");
         }
         conditions.extend(options.custom_conditions.iter().map(Vec::as_slice));
@@ -6784,11 +6780,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The file at `path`, for `tryGetModuleNameFromExportsOrImports`.
-    fn target_file<'a>(&self, path: &'a [u8], options: TargetFileOptions) -> TargetFile<'a> {
-        let TargetFileOptions {
-            is_imports,
-            prefers_ts_extension,
-        } = options;
+    fn target_file<'a>(&self, path: &'a [u8], map: PackageMap) -> TargetFile<'a> {
         let files = self.files();
         let options = files.options;
         let preserves_jsx = options.jsx == JsxEmit::Preserve;
@@ -6798,8 +6790,12 @@ impl<'p, 's> Checker<'p, 's> {
             output_file: Vec::new(),
             declaration_file: Vec::new(),
             // `HasImplementationTSFileExtension`
-            can_try_ts_extension: prefers_ts_extension
-                && has_ts_implementation_extension(path)
+            can_try_ts_extension: matches!(
+                map,
+                PackageMap::Imports {
+                    prefers_ts_extension: true
+                }
+            ) && has_ts_implementation_extension(path)
                 && !is_declaration_file_name(path),
             preserves_jsx,
             case_sensitivity: files.case_sensitivity,
@@ -6815,7 +6811,7 @@ impl<'p, 's> Checker<'p, 's> {
             ]
             .concat();
         }
-        if is_imports {
+        if let PackageMap::Imports { .. } = map {
             // `GetOutputJSFileNameWorker`
             let moved = self.get_output_path_without_changing_extension(path, &options.out_dir);
             target.output_file = change_extension(&moved, get_output_extension(options, path));
@@ -6857,8 +6853,7 @@ impl<'p, 's> Checker<'p, 's> {
         let conditions = self.get_conditions(import_mode);
         let target = self.target_file(
             module_file_name,
-            TargetFileOptions {
-                is_imports: true,
+            PackageMap::Imports {
                 prefers_ts_extension,
             },
         );
@@ -6867,7 +6862,7 @@ impl<'p, 's> Checker<'p, 's> {
                 continue;
             }
             // Only `nodenext` and `bundler` resolve such a key.
-            if key.starts_with(b"#/") && options.resolves_like_node16 {
+            if key.starts_with(b"#/") && options.module_resolution == ModuleResolutionKind::Node16 {
                 continue;
             }
             let name = try_get_module_name_from_exports_or_imports(
@@ -6886,9 +6881,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `tryDirectoryWithPackageJson`, for a `directory` in the package at `package_directory`, which contains the file
-    /// at `path`. `package_name` is the path of `directory` from `node_modules`. If the `package.json` there has
-    /// `exports`, breaks with the file's specifier, which is empty if `exports` doesn't expose the file. Otherwise
-    /// continues with true if `package_name` resolves to the file, and with `moduleFileToTry`.
+    /// at `path`. `package_name` is the path of `directory` from `node_modules`.
     fn try_directory_with_package_json<'a>(
         &self,
         path: &'a [u8],
@@ -6898,15 +6891,16 @@ impl<'p, 's> Checker<'p, 's> {
         importing: FileId,
         mode: ResolutionMode,
         allowed_endings: &[Ending],
-    ) -> ControlFlow<Vec<u8>, (bool, Cow<'a, [u8]>)> {
+    ) -> DirectoryMatch<'a> {
         let files = self.files();
         let Some(json) = files.package_jsons.get(directory) else {
             // An `index` file resolves from the package name anyway.
-            let is_index = matches!(
-                path.get(package_directory.len() + 1..),
-                Some(b"index.d.ts" | b"index.js" | b"index.ts" | b"index.tsx")
-            );
-            return ControlFlow::Continue((is_index, Cow::Borrowed(path)));
+            return match path.get(package_directory.len() + 1..) {
+                Some(b"index.d.ts" | b"index.js" | b"index.ts" | b"index.tsx") => {
+                    DirectoryMatch::PackageEntry
+                }
+                _ => DirectoryMatch::File(Cow::Borrowed(path)),
+            };
         };
         if files.options.resolve_package_json_exports
             && let Some(exports) = json.get(b"exports")
@@ -6919,14 +6913,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 _ => mode,
             };
-            return ControlFlow::Break(try_get_module_name_from_exports(
-                &self.target_file(
-                    path,
-                    TargetFileOptions {
-                        is_imports: false,
-                        prefers_ts_extension: false,
-                    },
-                ),
+            return DirectoryMatch::Exports(try_get_module_name_from_exports(
+                &self.target_file(path, PackageMap::Exports),
                 directory,
                 &package_name_from_types_package_name(package_name),
                 exports,
@@ -6965,7 +6953,7 @@ impl<'p, 's> Checker<'p, 's> {
             && (version_paths.as_ref())
                 .is_some_and(|paths| best_pattern(paths.iter(), main).is_some());
         if main.is_empty() || is_main_mapped {
-            return ControlFlow::Continue((false, module_file_to_try));
+            return DirectoryMatch::File(module_file_to_try);
         }
         // `isPackageMainFile`
         let is_same_path = |a: &[u8], b: &[u8]| compare_paths(a, b, files.case_sensitivity).is_eq();
@@ -6982,7 +6970,10 @@ impl<'p, 's> Checker<'p, 's> {
                 )
                 && is_same_path(parent_directory(path), &main_export)
                 && remove_file_extension(get_base_file_name(path)) == b"index";
-        ControlFlow::Continue((is_main, module_file_to_try))
+        match is_main {
+            true => DirectoryMatch::PackageEntry,
+            false => DirectoryMatch::File(module_file_to_try),
+        }
     }
 
     /// `tryGetModuleNameAsNodeModule`: the specifier `importing` uses for the file at `path`, which is in
@@ -7029,11 +7020,11 @@ impl<'p, 's> Checker<'p, 's> {
                 mode,
                 &allowed,
             ) {
-                ControlFlow::Break(from_exports) => return from_exports,
-                ControlFlow::Continue((true, _)) => {
+                DirectoryMatch::Exports(from_exports) => return from_exports,
+                DirectoryMatch::PackageEntry => {
                     return package_name_from_types_package_name(package_name);
                 }
-                ControlFlow::Continue((false, module_file_to_try)) => {
+                DirectoryMatch::File(module_file_to_try) => {
                     module_file_name.get_or_insert(module_file_to_try);
                 }
             }
@@ -7701,7 +7692,7 @@ impl<'p, 's> Checker<'p, 's> {
         allows_node_modules_relative_paths: bool,
     ) -> (Vec<u8>, Option<&'static [u8]>) {
         let files = self.files();
-        let is_node = files.options.resolves_like_node;
+        let is_node = files.options.resolves_like_node();
         // `GetEmitModuleFormatOfFile`
         let context_format = files.module(at.file).implied_format;
         let target_format = self

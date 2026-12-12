@@ -33,7 +33,7 @@ use bun_sema::check::aot::{DiagnosticClass, DiagnosticSubject};
 use bun_sema::check::commit::RefusedInstantiations;
 use bun_sema::check::errors::Checked;
 use bun_sema::check::explain::Explained;
-use bun_sema::check::{Checker, Program, Requested, compute_ecma_line_starts};
+use bun_sema::check::{Checker, Precedence, Program, Requested, compute_ecma_line_starts};
 use bun_sema::config::{self, ConfigError};
 use bun_sema::content_mapper::{Fidelity, OptionDiagnostic, Processes};
 use bun_sema::hir::{self, FileKind};
@@ -6177,7 +6177,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         .filter(|work| !(work.is_last_pass)())
         .and_then(|work| work.note_cycles_entered);
     // Which files are final, and the length of the final prefix in program order. The task that checks the next file
-    // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_first_in_order`.
+    // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_precedence`.
     let final_files = Guarded::new((vec![false; to_check.len()], 0usize));
     // The files that gave up at a limit, which only the last round checks. Locked under `final_files` or alone, and no
     // lock is taken under it.
@@ -6293,6 +6293,16 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         same_component
             .take_while(|&it| it < index)
             .all(|before| is_checked[before])
+    };
+    let precedence_of = |index: usize, final_files: &(Vec<bool>, usize)| {
+        let (is_checked, next) = final_files;
+        if (*next..index).all(|before| is_checked[before]) {
+            Precedence::FirstInOrder
+        } else if is_first_in_component(index, final_files) {
+            Precedence::FirstInComponent
+        } else {
+            Precedence::Behind
+        }
     };
     let awaits_parse: Vec<Guarded<bool>> = (to_check.iter())
         .map(|&file| Guarded::new(program.files.awaits_parse(file)))
@@ -6650,11 +6660,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
                 {
                     let final_files = final_files.lock();
-                    let (is_checked, next) = &*final_files;
-                    checker.set_first_in_order(
-                        (*next..index).all(|before| is_checked[before]),
-                        is_first_in_component(index, &final_files),
-                    );
+                    checker.set_precedence(precedence_of(index, &final_files));
                     checker.set_first_in_round(is_first_in_round(index, &final_files));
                 }
                 if let Some(work) = file_work {
@@ -6674,10 +6680,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let was_discarded = AtomicBool::new(false);
                     let order = {
                         let final_files = final_files.lock();
-                        let (is_checked, next) = &*final_files;
                         (
-                            (*next..index).all(|before| is_checked[before]),
-                            is_first_in_component(index, &final_files),
+                            precedence_of(index, &final_files),
                             is_first_in_round(index, &final_files),
                         )
                     };
@@ -6689,8 +6693,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         let number = (first_part + part + 1) * to_check.len() + first;
                         checker.begin_task(first_round + round as u32, number as u32);
                         checker.see_commits(is_last_round);
-                        checker.set_first_in_order(order.0, order.1);
-                        checker.set_first_in_round(order.2);
+                        checker.set_precedence(order.0);
+                        checker.set_first_in_round(order.1);
                         checker.set_requested(work.requested_while_asked(program.files, file));
                         checker.begin_questions(file);
                         checker.leave_depth_limit_unreported(is_last_round);
@@ -7236,7 +7240,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let mut checker = new_checker(Requested::Types, None);
             checker.begin_task(first_round + ROUND, 0);
             checker.see_commits(true);
-            checker.set_first_in_order(true, true);
+            checker.set_precedence(Precedence::FirstInOrder);
             checker.enter_cycles_again(&cycles);
             checker.commit_after_file(true);
             checker.end_task_after_commits();
@@ -7268,7 +7272,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             if file_work.is_none() && request.after_file.is_none() {
                 checker.keep_bodies_private();
             }
-            checker.set_first_in_order(true, true);
+            checker.set_precedence(Precedence::FirstInOrder);
             checker.transform_before_check(&transformed);
             checker.commit_after_file(true);
             checker.end_task_after_commits();

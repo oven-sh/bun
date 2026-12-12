@@ -180,7 +180,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let variables = BindingRef::Slot(file_scope, slot);
             self.file.scopes.placement(variables).is_some()
         });
-        let names = self.file.bound.ids(eval_scope.file_symbols);
+        let names = self.file.bound.ids(eval_scope.names_of_file());
         let (listed_once, handed_over): (Vec<SymbolId>, Vec<SymbolId>) =
             names.partition(|&symbol| {
                 !holds_variables_of_evals && self.file.is_reached_without_operand(symbol)

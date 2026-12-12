@@ -6,7 +6,7 @@
 use super::{BindTime, FileId, Files, Sym};
 use crate::atom::{Atom, Interner};
 use crate::bind::{
-    Bound, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, SymFlags, UNREACHABLE,
+    BindExtent, Bound, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, SymFlags, UNREACHABLE,
 };
 use crate::hir::{
     self, ExprId, ExprKind, FileKind, Flags, FnBody, FnId, FnKind, MemberKind, ModuleName, StmtId,
@@ -398,7 +398,7 @@ impl<'a, 's> Builder<'a, 's> {
         if !options.emits_declarations {
             self.narrow_namespace_imports(options);
         }
-        if self.bound.is_unbound {
+        if self.bound.extent == BindExtent::Unbound {
             self.add_other_specifiers()?;
             self.surface.exports.clear();
             return Some(self.finish(Detail::Imports));

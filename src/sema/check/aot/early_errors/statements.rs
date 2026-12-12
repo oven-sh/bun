@@ -1,5 +1,5 @@
+use super::patterns::ForLoop;
 use crate::bind::Parent;
-use crate::check::aot::early_errors::patterns::ForLoop;
 use crate::check::explain::NO_LENGTH;
 use crate::check::*;
 use crate::hir::ImportPhase;

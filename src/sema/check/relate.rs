@@ -4063,18 +4063,9 @@ impl<'p, 's> Checker<'p, 's> {
                         target
                     };
                     let mut is_intended_to_be_called = false;
-                    for construct in [false, true] {
+                    for kind in [SignatureKind::Call, SignatureKind::Construct] {
                         if !is_intended_to_be_called
-                            && let Some(&first) = self
-                                .signatures(
-                                    source,
-                                    if construct {
-                                        SignatureKind::Construct
-                                    } else {
-                                        SignatureKind::Call
-                                    },
-                                )
-                                .first()
+                            && let Some(&first) = self.signatures(source, kind).first()
                         {
                             let returned = self.sig_return(first);
                             is_intended_to_be_called =
@@ -8371,22 +8362,13 @@ impl<'p, 's> Checker<'p, 's> {
                 true => self.members(source).unwrap_or(sm),
                 false => sm,
             };
-            let both_have = |kind| {
-                tm.has_signatures_of_kind(if kind {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                }) && sm.has_signatures_of_kind(if kind {
-                    SignatureKind::Construct
-                } else {
-                    SignatureKind::Call
-                })
-            };
+            let both_have =
+                |kind| tm.has_signatures_of_kind(kind) && sm.has_signatures_of_kind(kind);
             if REPORT
                 && (!sm.has_signatures()
                     || !sm.shape().props.is_empty() && self.is_object_type(source)
-                    || both_have(false)
-                    || both_have(true))
+                    || both_have(SignatureKind::Call)
+                    || both_have(SignatureKind::Construct))
             {
                 // `getUnmatchedProperties`
                 let mut unmatched: Vec<&Prop> = Vec::new();
@@ -9005,7 +8987,7 @@ impl<'p, 's> Checker<'p, 's> {
         result
     }
 
-    /// `signatureRelatedTo`. `construct` selects the `incompatibleReporter` passed to it.
+    /// `signatureRelatedTo`. `kind` selects the `incompatibleReporter` passed to it.
     fn signature_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -9146,7 +9128,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let params = self.sig_params(sig);
         let [only] = &params[..] else { return false };
-        if !only.rest {
+        if !only.is_rest() {
             return false;
         }
         let rest = self.array_element(only.ty).unwrap_or(only.ty);
@@ -9283,7 +9265,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `elementInfos` of the tuple type of the rest parameter, if it has one.
     fn rest_tuple(&self, params: &[SigParam]) -> Option<&'p [ElemFlags]> {
-        let last = params.last().filter(|p| p.rest)?;
+        let last = params.last().filter(|p| p.is_rest())?;
         cold_path();
         match self.data(last.ty) {
             TypeData::Tuple { flags, .. } => Some(flags),
@@ -9327,7 +9309,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `hasEffectiveRestParameter`
     pub(super) fn has_effective_rest_parameter(&self, params: &[SigParam]) -> bool {
         match params.last() {
-            Some(last) if last.rest => self.rest_tuple(params).is_none_or(|flags| {
+            Some(last) if last.is_rest() => self.rest_tuple(params).is_none_or(|flags| {
                 Self::fixed_length(flags) != flags.len() || self.is_rest_parameter_circular(params)
             }),
             _ => false,
@@ -9343,7 +9325,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// rest parameter, so a cycle through it is found here.
     pub(super) fn sig_params_for_comparison(&mut self, sig: SigId) -> List<'p, SigParam> {
         let mut params = self.sig_params_early(sig);
-        if matches!(params, List::Own(_)) && params.last().is_some_and(|last| last.rest) {
+        if matches!(params, List::Own(_)) && params.last().is_some_and(|last| last.is_rest()) {
             let last = params.len() - 1;
             self.request_compared_parameters(sig, &mut params, last..last + 1);
         }
@@ -9387,7 +9369,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut count = None;
         let mut is_requested = false;
-        if let Some(rest) = params.last().filter(|p| p.rest) {
+        if let Some(rest) = params.last().filter(|p| p.is_rest()) {
             self.get_type_of_parameter(rest);
         }
         let mut rest_tuple = self.rest_tuple(params);
@@ -9405,7 +9387,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let mut count = count.unwrap_or_else(|| Self::min_args(params));
-        let is_open = |param: &&SigParam| param.ty == TypeId::UNRESOLVED && !param.rest;
+        let is_open = |param: &&SigParam| param.ty == TypeId::UNRESOLVED && !param.is_rest();
         // Trailing parameters that accept `void` are optional.
         while count > 0 {
             let mut ty = self.param_type_at(params, count - 1);
@@ -9447,7 +9429,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getEffectiveRestType`
     #[inline(always)]
     pub(super) fn effective_rest_type(&mut self, params: &[SigParam]) -> Option<TypeId> {
-        let last = params.last().filter(|p| p.rest)?;
+        let last = params.last().filter(|p| p.is_rest())?;
         cold_path();
         self.effective_type_of_rest_parameter(last)
     }
@@ -9512,7 +9494,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // tsgo creates the type of the target's rest parameter, and then the source's parameter types before the target's.
         if self.knows_order_of_creation()
-            && !matches!(&self.sig_params_with_first(target, 0)[..], [only] if only.rest)
+            && !matches!(&self.sig_params_with_first(target, 0)[..], [only] if only.is_rest())
         {
             self.sig_params_early(source);
         }

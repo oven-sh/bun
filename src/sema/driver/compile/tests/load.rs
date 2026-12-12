@@ -7,7 +7,7 @@ use super::support::{
 use crate::compile::BunTypes;
 use crate::{EntryPointFailure, Locator, global};
 use bun_sema::atom::{Atom, Interner};
-use bun_sema::bind::{bind, specifiers_of_closed_module};
+use bun_sema::bind::{BindExtent, bind, specifiers_of_closed_module};
 use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::program::{FileId, FileRole};
 use bun_sema::resolve::{CodeFailure, Host, Options};
@@ -410,7 +410,7 @@ fn file_that_is_not_compiled_is_bound_when_a_file_that_is_read_refers_to_it() {
     ];
     with_program(&files, &["./main.ts"], 1, |program| {
         let files = program.files();
-        let is_unbound = |name: &str| files.bound(program.file(name)).is_unbound;
+        let is_unbound = |name: &str| files.bound(program.file(name)).extent == BindExtent::Unbound;
         let symbol_count = |name: &str| files.bound(program.file(name)).symbols.len();
         for name in ["unread.test.ts", "helper.ts", "hands-on.ts"] {
             assert!(files.module(program.file(name)).is_leaf, "{name}");

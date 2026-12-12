@@ -1,6 +1,5 @@
 use super::{PrivateMembers, PrivateName, PrivateNameId, PrivateReference, RuntimeInput};
 use crate::atom::Atom;
-use crate::hir::ClassSide;
 use crate::hir::*;
 use crate::util::{FxHashMap, SharedSort};
 use std::collections::hash_map::Entry;
@@ -85,11 +84,7 @@ pub(super) fn compute_private_names(
                         name,
                         first_member: member,
                         members: declared,
-                        side: if node.flags.contains(Flags::STATIC) {
-                            ClassSide::Static
-                        } else {
-                            ClassSide::Instance
-                        },
+                        side: ClassSide::of(node.flags),
                     });
                     id
                 }

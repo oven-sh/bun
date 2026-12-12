@@ -368,8 +368,53 @@ static void unset_cloexec(int fd)
     fcntl(fd, F_SETFD, flags);
 }
 
-#if OS(LINUX)
+#if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
 #include <dirent.h>
+
+static bool forEachOpenDescriptor(auto visit)
+{
+#if OS(LINUX)
+    constexpr auto path = "/proc/self/fd";
+#else
+    constexpr auto path = "/dev/fd";
+#endif
+    std::unique_ptr<DIR, decltype([](DIR* directory) { closedir(directory); })> directory { opendir(path) };
+    if (!directory)
+        return false;
+    // FreeBSD devfs without fdescfs lists only stdio, even with other descriptors open.
+    bool sawDirectory = false;
+    for (;;) {
+        errno = 0;
+        auto* entry = readdir(directory.get());
+        if (!entry)
+            return errno == 0 && sawDirectory;
+        char* end = nullptr;
+        long fd = strtol(entry->d_name, &end, 10);
+        if (end == entry->d_name || *end != '\0' || fd < 0 || fd > INT_MAX)
+            continue;
+        if (fd == dirfd(directory.get()))
+            sawDirectory = true;
+        else
+            visit(static_cast<int>(fd));
+    }
+}
+
+static void markCloseOnExec(int fd)
+{
+    int flags;
+    do {
+        flags = fcntl(fd, F_GETFD);
+    } while (flags == -1 && errno == EINTR);
+    if (flags == -1 || (flags & FD_CLOEXEC))
+        return;
+    int result;
+    do {
+        result = fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    } while (result == -1 && errno == EINTR);
+}
+#endif
+
+#if OS(LINUX)
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Vector.h>
 
@@ -381,15 +426,10 @@ static WTF::Vector<int>& inheritedFileDescriptors()
 
 extern "C" void bun_remember_inherited_file_descriptors()
 {
-    std::unique_ptr<DIR, decltype([](DIR* directory) { closedir(directory); })> directory { opendir("/proc/self/fd") };
-    if (!directory)
-        return;
-    while (struct dirent* entry = readdir(directory.get())) {
-        char* end = nullptr;
-        long fd = strtol(entry->d_name, &end, 10);
-        if (end != entry->d_name && *end == '\0' && fd >= 3 && fd <= INT_MAX && fd != dirfd(directory.get()))
-            inheritedFileDescriptors().append(static_cast<int>(fd));
-    }
+    forEachOpenDescriptor([](int fd) {
+        if (fd >= 3)
+            inheritedFileDescriptors().append(fd);
+    });
 }
 #endif
 
@@ -898,12 +938,6 @@ extern "C" void bun_initialize_process()
     // A seccomp policy may trap bun_close_range.
     installSIGSYSHandler();
 
-    // Prevent leaking inherited file descriptors on Linux
-    // This is less of an issue for macOS due to posix_spawn
-    // This is best effort, not all linux kernels support close_range or CLOSE_RANGE_CLOEXEC
-    // To avoid breaking --watch, we skip stdin, stdout, stderr and IPC.
-    bun_close_range(4, ~0U, CLOSE_RANGE_CLOEXEC);
-
     execve_counting_pid = getpid();
 #if BUSE(HARDENED_MALLOC)
     asm volatile("" ::"r"(&Bun__rustSortsIntoDomains), "r"(&Bun__webkitSortsIntoDomains));
@@ -937,6 +971,32 @@ extern "C" void bun_initialize_process()
                 anyTTYs = true;
             }
         }
+    }
+
+    // Like Node, mark even stdio and IPC. Only explicit spawn actions inherit them.
+#if OS(LINUX) || OS(FREEBSD)
+    bool marked = bun_close_range(0, ~0U, CLOSE_RANGE_CLOEXEC) == 0;
+#else
+    bool marked = false;
+#endif
+    // A launcher can lower RLIMIT_NOFILE after opening a high-numbered descriptor.
+    if (!marked && !forEachOpenDescriptor(markCloseOnExec)) {
+        // A system without a descriptor directory may still report the highest open fd.
+        int lastFd = -1;
+#ifdef F_MAXFD
+        lastFd = fcntl(STDIN_FILENO, F_MAXFD);
+#endif
+        if (lastFd < 0) {
+            // Best effort when no enumeration is available. Never scan an unbounded limit at startup.
+#if OS(LINUX)
+            // The usual Linux nr_open ceiling, even if the launcher lowered both rlimits.
+            lastFd = 1048575;
+#else
+            lastFd = 65535;
+#endif
+        }
+        for (int fd = 0; fd <= lastFd; fd++)
+            markCloseOnExec(fd);
     }
 
     // Restore TTY state on exit

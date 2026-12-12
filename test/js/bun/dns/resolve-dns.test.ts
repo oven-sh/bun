@@ -263,7 +263,7 @@ describe("dns", () => {
 
     test("triple with missing port (undefined) should not crash", () => {
       // undefined port coerces to 0, which is a valid int32
-      expect(() => dns.setServers([[4, "8.8.8.8"]])).not.toThrow();
+      expect(() => (dns as any).setServers([[4, "8.8.8.8"]])).not.toThrow();
     });
 
     test("triple with missing family (undefined) throws TypeError", () => {
@@ -285,7 +285,7 @@ describe("dns", () => {
       new TextDecoder("utf-16le").decode(new Uint8Array([...s].flatMap(c => [c.charCodeAt(0), 0])));
 
     test("lookupService() with a UTF-16 invalid address throws TypeError", () => {
-      expect(() => Bun.dns.lookupService(utf16("1,2,3"), 443)).toThrow(
+      expect(() => (dns as any).lookupService(utf16("1,2,3"), 443)).toThrow(
         `The "address" argument is invalid. Received type string ('1,2,3')`,
       );
     });
@@ -293,7 +293,7 @@ describe("dns", () => {
     test("lookupService() with a UTF-16 valid address does not crash", async () => {
       // The reverse lookup result is environment-dependent; the assertion is
       // that the address parses (no synchronous throw) and nothing panics.
-      await Bun.dns.lookupService(utf16("127.0.0.1"), 443).catch(() => {});
+      await (dns as any).lookupService(utf16("127.0.0.1"), 443).catch(() => {});
     });
 
     test("resolve() with a UTF-16 record type does not crash", async () => {

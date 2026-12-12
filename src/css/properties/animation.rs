@@ -1,6 +1,8 @@
 use crate as css;
 use crate::CSSString;
-use crate::css_properties::custom::{TokenOrValue, UnparsedProperty};
+use crate::css_properties::custom::{
+    EnvironmentVariable, TokenList, TokenOrValue, UnparsedProperty, Variable,
+};
 use crate::css_properties::{Property, PropertyId};
 use crate::css_values::easing::EasingFunction;
 use crate::css_values::ident::{CustomIdent, DashedIdent, is_reserved_custom_ident};
@@ -66,7 +68,7 @@ impl<'bump> Animation<'bump> {
 
         loop {
             if duration.is_none() {
-                if let Ok(value) = input.try_parse(Time::parse) {
+                if let Ok(value) = input.try_parse(|i| i.parse_non_negative(Time::parse)) {
                     duration = Some(value);
                     continue;
                 }
@@ -77,7 +79,7 @@ impl<'bump> Animation<'bump> {
                     continue;
                 }
             }
-            if delay.is_none() {
+            if delay.is_none() && duration.is_some() {
                 if let Ok(value) = input.try_parse(Time::parse) {
                     delay = Some(value);
                     continue;
@@ -312,16 +314,50 @@ pub(crate) fn parse_unparsed<'bump>(
 ) -> css::Result<'bump, Property<'bump>> {
     let mut unparsed = UnparsedProperty::parse(property_id, input, options)?;
     if input.flags.css_modules() {
-        for token in unparsed.value.v.iter_mut() {
-            if let TokenOrValue::Token(Token::Ident(ident)) = *token
-                && !is_keyword(ident)
-                && let Some(ident) = CustomIdent::new(ident)
-            {
-                *token = TokenOrValue::AnimationName(AnimationName::Ident(ident));
-            }
-        }
+        tag_names(&mut unparsed.value);
     }
     Ok(Property::Unparsed(unparsed))
+}
+
+fn tag_names(tokens: &mut TokenList) {
+    let loses_quotes = |token: &TokenOrValue| {
+        matches!(token, TokenOrValue::AnimationName(AnimationName::String(_)))
+    };
+    let separates = |token: &TokenOrValue| {
+        matches!(
+            token,
+            TokenOrValue::Token(Token::Whitespace(_) | Token::Comma)
+        )
+    };
+    for mut token in core::mem::take(&mut tokens.v) {
+        match &mut token {
+            TokenOrValue::Token(Token::Ident(ident)) if !is_keyword(ident) => {
+                if let Some(ident) = CustomIdent::new(ident) {
+                    token = TokenOrValue::AnimationName(AnimationName::Ident(ident));
+                }
+            }
+            TokenOrValue::Token(Token::QuotedString(name)) => {
+                token = TokenOrValue::AnimationName(AnimationName::String(name));
+            }
+            TokenOrValue::Var(Variable {
+                fallback: Some(fallback),
+                ..
+            })
+            | TokenOrValue::Env(EnvironmentVariable {
+                fallback: Some(fallback),
+                ..
+            }) => tag_names(fallback),
+            _ => {}
+        }
+        if let Some(last) = tokens.v.last()
+            && (loses_quotes(last) || loses_quotes(&token))
+            && !separates(last)
+            && !separates(&token)
+        {
+            tokens.v.push(TokenOrValue::Token(Token::Whitespace(b" ")));
+        }
+        tokens.v.push(token);
+    }
 }
 
 /// Whether `ident` is a keyword of the `animation` shorthand and so not the name of a `@keyframes` rule.
@@ -330,7 +366,7 @@ fn is_keyword(ident: &[u8]) -> bool {
         || <AnimationDirection as css::EnumProperty>::from_ascii_case_insensitive(ident).is_some()
         || <AnimationFillMode as css::EnumProperty>::from_ascii_case_insensitive(ident).is_some()
         || <AnimationPlayState as css::EnumProperty>::from_ascii_case_insensitive(ident).is_some()
-        || strings::eql_any_case_insensitive_ascii(ident, &[b"infinite", b"auto"])
+        || strings::eql_any_case_insensitive_ascii(ident, &[b"infinite", b"auto", b"none"])
 }
 
 /// A value for the [animation-iteration-count](https://drafts.csswg.org/css-animations/#animation-iteration-count) property.
@@ -346,7 +382,7 @@ impl AnimationIterationCount {
     // Port of `css.DeriveParse(@This()).parse` — payload (`number: f32`) declared
     // first, single void variant (`infinite`) last → try number, then ident.
     pub fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> css::Result<'bump, Self> {
-        if let Ok(v) = input.try_parse(CSSNumberFns::parse) {
+        if let Ok(v) = input.try_parse(|i| i.parse_non_negative(CSSNumberFns::parse)) {
             return Ok(AnimationIterationCount::Number(v));
         }
         input.expect_ident_matching(b"infinite")?;

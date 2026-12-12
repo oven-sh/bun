@@ -71,7 +71,8 @@ where
 
         loop {
             if width.is_none() {
-                if let Ok(value) = input.try_parse(BorderSideWidth::parse) {
+                if let Ok(value) = input.try_parse(|i| i.parse_non_negative(BorderSideWidth::parse))
+                {
                     width = Some(value);
                     any = true;
                 }
@@ -145,7 +146,7 @@ where
         + for<'b> css::generics::DeepClone<'b>
         + css::generics::CssEql,
 {
-    fn get_fallbacks(&mut self, arena: &Bump, targets: &Targets) -> SmallList<Self, 2> {
+    pub(crate) fn get_fallbacks(&mut self, arena: &Bump, targets: &Targets) -> SmallList<Self, 2> {
         let fallbacks = self.color.get_fallbacks(arena, targets);
         let mut out: SmallList<Self, 2> = SmallList::init_capacity(fallbacks.len());
         for color in fallbacks.slice() {

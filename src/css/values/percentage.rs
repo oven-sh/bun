@@ -75,7 +75,11 @@ impl Percentage {
     }
 
     pub(crate) fn sign(self) -> f32 {
-        css::signfns::sign_f32(self.v)
+        if self.v == 0.0 {
+            self.v
+        } else {
+            self.v.signum()
+        }
     }
 
     fn try_sign(self) -> Option<f32> {
@@ -155,11 +159,7 @@ impl<D> DimensionPercentage<D> {
     {
         match input.try_parse(Calc::<Self>::parse) {
             Ok(Calc::Value(v)) => return Ok(*v),
-            // `calc(0)` is a number, and unlike `0` not a dimension.
-            Ok(Calc::Number(_)) => {
-                return Err(input.new_custom_error(ParserError::invalid_value));
-            }
-            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
+            Ok(calc) => return crate::values::calc::CalcValue::from_calc(calc, input),
             Err(_) => {}
         }
 
@@ -322,10 +322,11 @@ impl<D> DimensionPercentage<D> {
         let mut a = self;
         let mut b = other;
 
-        if a.is_zero() {
+        // Not `0%`: a value with a percentage is `auto` where there is nothing to resolve it against.
+        if matches!(&a, Self::Dimension(a) if a.is_zero()) {
             return b;
         }
-        if b.is_zero() {
+        if matches!(&b, Self::Dimension(b) if b.is_zero()) {
             return a;
         }
 

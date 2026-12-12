@@ -102,15 +102,15 @@ describe("css tests", () => {
     // Adjacent `/` and `*` delim tokens must not be printed as `/*` or `*/`
     // when minifying, which would open/close a comment and swallow the rest of
     // the stylesheet.
-    minify_test(":root { --a: x / * y }\n.k { color: red }", ":root{--a:x/ *y}.k{color:red}");
-    minify_test(":root { --a: x * / y }\n.k { color: red }", ":root{--a:x* /y}.k{color:red}");
-    minify_test(":root { --a: x / * / * y }", ":root{--a:x/ * / *y}");
-    minify_test(".foo { unknown-prop: a / * b }", ".foo{unknown-prop:a/ *b}");
-    minify_test(":root { --a: f(x / * y) }", ":root{--a:f(x/ *y)}");
+    minify_test(":root { --a: x / * y }\n.k { color: red }", ":root{--a:x/ * y}.k{color:red}");
+    minify_test(":root { --a: x * / y }\n.k { color: red }", ":root{--a:x * /y}.k{color:red}");
+    minify_test(":root { --a: x / * / * y }", ":root{--a:x/ * / * y}");
+    minify_test(".foo { unknown-prop: a / * b }", ".foo{unknown-prop:a/ * b}");
+    minify_test(":root { --a: f(x / * y) }", ":root{--a:f(x/ * y)}");
     minify_test(":root { --a: x / *= y }", ":root{--a:x/ *= y}");
     // A lone `/` or `*` delim must still minify without extra whitespace.
     minify_test(":root { --a: 16 / 9 }", ":root{--a:16/9}");
-    minify_test(":root { --a: x * y }", ":root{--a:x*y}");
+    minify_test(":root { --a: x * y }", ":root{--a:x * y}");
     minify_test(":root { --a: x / / y }", ":root{--a:x//y}");
     // Non-minified output is unchanged.
     cssTest(":root { --a: x / * y }", ":root {\n  --a: x / * y;\n}\n");
@@ -143,13 +143,13 @@ describe("css tests", () => {
       --pico-box-shadow: var(--pico-button-hover-box-shadow, 0 0 0 #0000);
       --pico-color: var(--pico-primary-inverse);
     }`,
-      indoc`[type="file"]::-webkit-file-upload-button:-webkit-any() {
+      indoc`[type="file"]::-webkit-file-upload-button:-moz-any() {
       --pico-background-color: var(--pico-primary-hover-background);
       --pico-border-color: var(--pico-primary-hover-border);
       --pico-box-shadow: var(--pico-button-hover-box-shadow, 0 0 0 #0000);
       --pico-color: var(--pico-primary-inverse);
     }
-    [type="file"]::file-selector-button:is() {
+    [type="file"]::file-selector-button:-moz-any() {
       --pico-background-color: var(--pico-primary-hover-background);
       --pico-border-color: var(--pico-primary-hover-border);
       --pico-box-shadow: var(--pico-button-hover-box-shadow, 0 0 0 #0000);
@@ -226,13 +226,13 @@ describe("css tests", () => {
   });
   describe("calc stack overflow", () => {
     // https://github.com/oven-sh/bun/issues/20128
-    minify_test(`a { width: calc(100% - 2 - 1) }`, `a{width:calc(100% - 2 - 1)}`); // ideally 100% - 3
-    minify_test(`a { width: calc(100% - 2 - 1 + 5vh - 10vh) }`, `a{width:calc(100% - 2 - 1 - 5vh)}`); // ideally 100% - 3 + 5vh
+    minify_test(`a { width: calc(100% - 2 - 1) }`, `a{width:calc(100% - 2 - 1)}`);
+    minify_test(`a { width: calc(100% - 2 - 1 + 5vh - 10vh) }`, `a{width:calc(100% - 2 - 1 + 5vh - 10vh)}`);
     minify_test(
       `a { width: calc(10 - 4 - 100% - 2 - 4 - 300% - 8vh + 3ic) }`,
-      `a{width:calc(6 - 400% - 2 - 4 - 8vh + 3ic)}`,
-    ); // ideally -400% - 8vh + 3ic
-    minify_test(`a { top: calc(100% - 1 * 2 - 8 * 2); }`, `a{top:calc(100% - 2 - 16)}`); // ideally 100% - 18
+      `a{width:calc(10 - 4 - 100% - 2 - 4 - 300% - 8vh + 3ic)}`,
+    );
+    minify_test(`a { top: calc(100% - 1 * 2 - 8 * 2); }`, `a{top:calc(100% - 1*2 - 8*2)}`);
   });
   describe("border_spacing", () => {
     minify_test(
@@ -1408,26 +1408,26 @@ describe("css tests", () => {
       .foo:not(:-webkit-any(:lang(ae), :lang(ar), :lang(arc), :lang(bcc), :lang(bqi), :lang(ckb), :lang(dv), :lang(fa), :lang(glk), :lang(he), :lang(ku), :lang(mzn), :lang(nqo), :lang(pnb), :lang(ps), :lang(sd), :lang(ug), :lang(ur), :lang(yi))) {
         border-left-color: #b32323;
         border-left-color: lab(40% 56.6 39);
-        border-right-color: #ee00be;
+        border-right-color: #f000c0;
         border-right-color: lch(50.998% 135.363 338);
       }
 
       .foo:not(:is(:lang(ae), :lang(ar), :lang(arc), :lang(bcc), :lang(bqi), :lang(ckb), :lang(dv), :lang(fa), :lang(glk), :lang(he), :lang(ku), :lang(mzn), :lang(nqo), :lang(pnb), :lang(ps), :lang(sd), :lang(ug), :lang(ur), :lang(yi))) {
         border-left-color: #b32323;
         border-left-color: lab(40% 56.6 39);
-        border-right-color: #ee00be;
+        border-right-color: #f000c0;
         border-right-color: lch(50.998% 135.363 338);
       }
 
       .foo:-webkit-any(:lang(ae), :lang(ar), :lang(arc), :lang(bcc), :lang(bqi), :lang(ckb), :lang(dv), :lang(fa), :lang(glk), :lang(he), :lang(ku), :lang(mzn), :lang(nqo), :lang(pnb), :lang(ps), :lang(sd), :lang(ug), :lang(ur), :lang(yi)) {
-        border-left-color: #ee00be;
+        border-left-color: #f000c0;
         border-left-color: lch(50.998% 135.363 338);
         border-right-color: #b32323;
         border-right-color: lab(40% 56.6 39);
       }
 
       .foo:is(:lang(ae), :lang(ar), :lang(arc), :lang(bcc), :lang(bqi), :lang(ckb), :lang(dv), :lang(fa), :lang(glk), :lang(he), :lang(ku), :lang(mzn), :lang(nqo), :lang(pnb), :lang(ps), :lang(sd), :lang(ug), :lang(ur), :lang(yi)) {
-        border-left-color: #ee00be;
+        border-left-color: #f000c0;
         border-left-color: lch(50.998% 135.363 338);
         border-right-color: #b32323;
         border-right-color: lab(40% 56.6 39);
@@ -1450,13 +1450,13 @@ describe("css tests", () => {
         border-left-color: #b32323;
         border-left-color: color(display-p3 .643308 .192455 .167712);
         border-left-color: lab(40% 56.6 39);
-        border-right-color: #ee00be;
+        border-right-color: #f000c0;
         border-right-color: color(display-p3 .972962 -.362078 .804206);
         border-right-color: lch(50.998% 135.363 338);
       }
 
       .foo:is(:lang(ae), :lang(ar), :lang(arc), :lang(bcc), :lang(bqi), :lang(ckb), :lang(dv), :lang(fa), :lang(glk), :lang(he), :lang(ku), :lang(mzn), :lang(nqo), :lang(pnb), :lang(ps), :lang(sd), :lang(ug), :lang(ur), :lang(yi)) {
-        border-left-color: #ee00be;
+        border-left-color: #f000c0;
         border-left-color: color(display-p3 .972962 -.362078 .804206);
         border-left-color: lch(50.998% 135.363 338);
         border-right-color: #b32323;
@@ -8044,7 +8044,7 @@ describe("css tests", () => {
         `,
         indoc`
           .foo {
-            background: background linear-gradient(#41001b, #da3671);
+            background: background linear-gradient(#42001b, #da3671);
             background: background linear-gradient(lch(8% 76 2), lch(51% 66 6));
           }
         `,
@@ -8076,7 +8076,7 @@ describe("css tests", () => {
         `,
         indoc`
           .foo {
-            background: linear-gradient(currentColor, #008675);
+            background: linear-gradient(currentColor, #008975);
             background: linear-gradient(currentColor, lch(50% 50 180));
           }
         `,
@@ -8092,7 +8092,7 @@ describe("css tests", () => {
         `,
         indoc`
           .foo {
-            background: buttonface linear-gradient(#008675, canvas);
+            background: buttonface linear-gradient(#008975, canvas);
             background: buttonface linear-gradient(lch(50% 50 180), canvas);
           }
         `,
@@ -8123,7 +8123,7 @@ describe("css tests", () => {
         `,
         indoc`
           .foo {
-            text-shadow: 0 0, 0 0 #008675;
+            text-shadow: 0 0, 0 0 #008975;
             text-shadow: 0 0, 0 0 lch(50% 50 180);
           }
         `,
@@ -8311,7 +8311,7 @@ describe("css tests", () => {
   }
 }`,
       `
-      @keyframes 👨‍👩‍👧‍👦 {
+      @keyframes \\1f468\\200d\\1f469\\200d\\1f467\\200d\\1f466  {
   0% {
     color: red;
   }
@@ -8446,12 +8446,12 @@ describe("whitespace in values kept as tokens", () => {
     [
       "@function --f(--x <length>) returns <length> { result: var(--x); }",
       "@function --f(--x <length>) returns <length> {\n  result: var(--x);\n}\n",
-      "@function --f(--x <length>)returns <length>{result: var(--x);}",
+      "@function --f(--x <length>) returns <length>{result: var(--x);}",
     ],
     [
       "@custom-variant dark (&:is(.dark *));",
       "@custom-variant dark (&:is(.dark *));\n",
-      "@custom-variant dark (&:is(.dark*));",
+      "@custom-variant dark (&:is(.dark *));",
     ],
     ["@apply outline-ring/50 a b;", "@apply outline-ring/50 a b;\n", "@apply outline-ring/50 a b;"],
   ])("%s", (source, normal, minified) => {
@@ -8527,6 +8527,42 @@ describe("numeric tokens that print as written", () => {
     minify_test(css, css);
   });
   minify_test("a{--v:5.0 .10}", "a{--v:5 .1}");
+});
+
+// https://github.com/parcel-bundler/lightningcss/issues/1286
+describe("a resolution kept as tokens prints the unit it was written with", () => {
+  // Chrome 80 to 112 read only `x` in -webkit-image-set().
+  const targets = { chrome: 80 << 16, edge: 80 << 16, firefox: 78 << 16, safari: 14 << 16, opera: 67 << 16 };
+  const as_written = (css: string, expected = css) =>
+    test(css, () => {
+      expect({
+        no_targets: cssInternals.minifyTest(css, ""),
+        old_targets: cssInternals.minifyTest(css, "", targets),
+      }).toEqual({ no_targets: expected, old_targets: expected });
+    });
+
+  as_written(
+    "a{cursor:-webkit-image-set(url(a.png) 1x,url(b.png) 2x) 5 8,text}",
+    "a{cursor:-webkit-image-set(url(a.png) 1x,url(b.png) 2x)5 8,text}",
+  );
+  as_written("a{content:-webkit-image-set(url(a.png) 1x,url(b.png) 2x)}");
+  as_written("a{list-style-image:image-set(url(a.png) 1x,url(b.png) 2x)}");
+  as_written("a{background:image-set(url(a.png) 1x,url(b.png) 2x),var(--c)}");
+  as_written(
+    "a{background-image:-webkit-image-set(var(--lo) 1x,var(--hi) 2x)}",
+    "a{background-image:-webkit-image-set(var(--lo)1x,var(--hi)2x)}",
+  );
+  as_written("a{--bg:image-set(url(a.png) 1x,url(b.png) 2x)}");
+  as_written("a{--r:2x;--k:2dppx;--u:2X;--p:96dpi;--q:1dpcm}");
+  as_written("@container style(--r:2x){a{color:red}}");
+  as_written('@property --x{syntax:"*";inherits:false;initial-value:2dppx}');
+  // Not one rule: it would print one unit for both.
+  as_written(".a{--r:2x}.b{--r:2dppx}");
+
+  test("a media query is read as a resolution and takes the unit the targets have", () => {
+    const css = "@media (min-resolution:2x){a{color:red}}";
+    expect(cssInternals.minifyTest(css, "", targets)).toBe("@media (min-resolution:2dppx){a{color:red}}");
+  });
 });
 
 describe("number serialization", () => {
@@ -9118,7 +9154,7 @@ describe("named colors in any letter case", () => {
     '@property --accent{syntax:"<color>";inherits:false;initial-value:White}',
     '@property --accent{syntax:"<color>";inherits:false;initial-value:#fff}',
   );
-  minify_test(".a{color:blac\u212A}", ".a{color:blac\u212A}");
+  minify_test(".a{color:blac\u212A}", ".a{color:blac\\212a }");
 });
 
 describe("rotate: 0deg is not none", () => {
@@ -9135,7 +9171,7 @@ describe("min(), max() and clamp() of numbers", () => {
   minify_test("a { opacity: calc(1 - min(.5, .2)) }", "a{opacity:.8}");
   minify_test("a { opacity: clamp(0, .5, .2) }", "a{opacity:.2}");
   minify_test("@media (aspect-ratio: min(1, 2) / 1) { a { b: c } }", "@media (aspect-ratio:1){a{b:c}}");
-  minify_test("a { line-height: max(1.2, 1.5, 1em, 2em) }", "a{line-height:max(1.5,2em)}");
+  minify_test("a { line-height: max(1.2, 1.5, 1em, 2em) }", "a{line-height:max(1.2,1.5,1em,2em)}");
   minify_test("a { opacity: min(.5, 20%) }", "a{opacity:min(.5,20%)}");
 });
 
@@ -9337,22 +9373,18 @@ describe("a selector list that a target cannot parse", () => {
   const noHasInFirefox = { chrome: 111 << 16, firefox: 114 << 16, safari: (16 << 16) | (4 << 8) };
   const defaults = { chrome: 80 << 16, firefox: 78 << 16, safari: 14 << 16 };
 
-  // One `:is(list)` would give every member the highest weight, and cannot hold `::part()`.
+  // A browser that drops the list in the source drops it in the output.
   test.each([
     [
       ".x .y .btn{color:blue} .btn, .card:has(.a .b .c){color:red}",
-      ".x .y .btn{color:#00f}.btn{color:red}.card:has(.a .b .c){color:red}",
+      ".x .y .btn{color:#00f}.btn,.card:has(.a .b .c){color:red}",
     ],
-    ["a::part(x), b:has(c) {color:red}", "a::part(x){color:red}b:has(c){color:red}"],
-    [".b:has(.x), .a, .c:has(.y), .d {color:red}", ".a,.d{color:red}.b:has(.x){color:red}.c:has(.y){color:red}"],
+    ["a::part(x), b:has(c) {color:red}", "a::part(x),b:has(c){color:red}"],
+    [".b:has(.x), .a, .c:has(.y), .d {color:red}", ".b:has(.x),.a,.c:has(.y),.d{color:red}"],
   ])("%s", (source, expected) => {
     expect(cssInternals.minifyTest(source, "", noHasInFirefox)).toBe(expected);
   });
-  prefix_test(
-    "a:focus-visible, a:hover {color:red}",
-    "a:hover { color: red; } a:focus-visible { color: red; }",
-    defaults,
-  );
+  prefix_test("a:focus-visible, a:hover {color:red}", "a:focus-visible, a:hover { color: red; }", defaults);
 
   // An engine that does not know a vendor prefix drops the whole list. Browser hacks rely on that.
   describe("stays whole when the author wrote a vendor prefix", () => {
@@ -9415,7 +9447,7 @@ describe("@scope", () => {
     [
       ".p { @scope (.a) { .c { .d { color: red } } } }",
       ".p{@scope(& .a){.c{& .d{color:red}}}}",
-      "@scope(.p .a){.c .d{color:red}}",
+      "@scope(.p .a){.c{& .d{color:red}}}",
     ],
     ["@scope (.a) { > .c { color: red } }", "@scope(.a){&>.c{color:red}}", "@scope(.a){:where(:scope)>.c{color:red}}"],
     ["@scope (.a) { color: red }", "@scope(.a){color:red}", "@scope(.a){:where(:scope){color:red}}"],
@@ -9637,15 +9669,12 @@ describe("rules", () => {
     rows({ chrome: 60 << 16 }, [
       [
         ".a,.b:focus-visible,.c,.d:focus-visible,.e{color:red}",
-        ".a,.c,.e{color:red}.b:focus-visible{color:red}.d:focus-visible{color:red}",
+        ".a,.b:focus-visible,.c,.d:focus-visible,.e{color:red}",
       ],
     ]);
-    // No selector stays in the rule, which printed `@supports (…){{…}}`.
     const copy = (selector: string) =>
       `${selector}{color:var(--c,#a16945)}@supports (color:lab(0% 0 0)){${selector}{color:var(--c,lab(50% 20 30))}}`;
-    rows(chrome80, [
-      [".x:where(a),.y:where(b){color:var(--c,lab(50% 20 30))}", copy(".x:where(a)") + copy(".y:where(b)")],
-    ]);
+    rows(chrome80, [[".x:where(a),.y:where(b){color:var(--c,lab(50% 20 30))}", copy(".x:where(a),.y:where(b)")]]);
   });
 
   describe("generated rules", () => {
@@ -9786,13 +9815,13 @@ describe("rules", () => {
       rows(chrome80, [
         [
           ".x{border:1px solid var(--c,lab(50% 20 30));border-top-color:var(--d,color(display-p3 0 1 0))}",
-          ".x{border:1px solid var(--c,#a16945);border-top-color:var(--d,#00f942)}" +
+          ".x{border:1px solid var(--c,#a16945);border-top-color:var(--d,#00fb29)}" +
             p3("border-top-color:var(--d,color(display-p3 0 1 0))") +
             lab("border:1px solid var(--c,lab(50% 20 30));border-top-color:var(--d,color(display-p3 0 1 0))"),
         ],
         [
           ".x{border:1px solid var(--d,color(display-p3 0 1 0));border-top-color:var(--c,lab(50% 20 30))}",
-          ".x{border:1px solid var(--d,#00f942);border-top-color:var(--c,#a16945)}" +
+          ".x{border:1px solid var(--d,#00fb29);border-top-color:var(--c,#a16945)}" +
             p3("border:1px solid var(--d,color(display-p3 0 1 0));border-top-color:var(--c,#a16945)") +
             lab("border-top-color:var(--c,lab(50% 20 30))"),
         ],
@@ -10356,10 +10385,10 @@ describe("font shorthand", () => {
     '.a{font:12px serif;font-feature-settings:"tnum";line-height:2}',
     '.a{font:12px serif;font-feature-settings:"tnum";line-height:2}',
   );
-  // Without a `font` nothing is reset, and the longhands around it still merge.
+  // It resets `font-variant-caps`, so it keeps its place without a `font` too.
   minify_test(
     ".a{font-size:12px;font-variant:tabular-nums;font-size:14px}",
-    ".a{font-variant:tabular-nums;font-size:14px}",
+    ".a{font-size:12px;font-variant:tabular-nums;font-size:14px}",
   );
   // The vendor prefix does not count: Blink and WebKit read this name as font-feature-settings.
   minify_test(
@@ -10555,8 +10584,8 @@ describe("blanks that --minify drops from values kept as tokens", () => {
     ["width: calc(var(--x, 24px) / 2)", "width: calc(var(--x, 24px) / 2)", "width:calc(var(--x,24px)/2)"],
     ["--x: 2 * -1 / a", "--x: 2 * -1 / a", "--x:2*-1/a"],
     // `/*` would start a comment and `*=` is one token.
-    ["--x: x //**/* y", "--x: x / * y", "--x:x/ *y"],
-    ["--x: a * = b", "--x: a * = b", "--x:a* = b"],
+    ["--x: x //**/* y", "--x: x / * y", "--x:x/ * y"],
+    ["--x: a * = b", "--x: a * = b", "--x:a * = b"],
     // calc() needs the blanks around `+` and `-`.
     [
       "width: calc(var(--a) - var(--b) + (1px) * - 1)",
@@ -10822,7 +10851,7 @@ describe("color-scheme keywords in any letter case", () => {
     minify_test(`a{color-scheme:${value}}`, `a{color-scheme:${value}}`);
   });
   // U+212A KELVIN SIGN lowercases to "k" in Unicode. Only ASCII letters fold.
-  minify_test("a{color-scheme:dar\u212A}", "a{color-scheme:dar\u212A}");
+  minify_test("a{color-scheme:dar\u212A}", "a{color-scheme:dar\\212a }");
 
   prefix_test("a{color-scheme:DARK}", "a{--buncss-light: ;--buncss-dark:initial;color-scheme:dark;}", {
     chrome: 90 << 16,
@@ -10967,4 +10996,540 @@ describe("which prefixed names are known", () => {
     "a{-webkit-border-top-left-radius:1px;-webkit-border-top-left-radius:-1px}",
     "a{-webkit-border-top-left-radius:1px;-webkit-border-top-left-radius:-1px}",
   );
+});
+
+describe("output that means what the source means", () => {
+  const chrome = (version: number) => ({ chrome: version << 16 });
+  /** Rows are [source, minified output]. No output: the source is printed as written. */
+  const rows = (targets: Record<string, number> | undefined, table: string[][]) =>
+    test.each(table.map(([source, expected = source]) => [source, expected]))("%s", (source, expected) => {
+      expect(cssInternals.minifyTest(source, "", targets)).toBe(expected);
+    });
+
+  describe("a literal out of range overrides nothing, a math function clamps", () => {
+    rows(undefined, [
+      ["a{line-height:1;line-height:-1}"],
+      ["a{line-height:calc(1 - 2)}", "a{line-height:0}"],
+      ["a{font:12px/1 a;font:12px/-1 b}"],
+      ["a{font:12px a;font:-12px b}"],
+      ["a{font-weight:400;font-weight:0}"],
+      ["a{font-weight:400;font-weight:1001}"],
+      ["a{font-stretch:50%;font-stretch:-50%}"],
+      ["a{flex-grow:1;flex-grow:-1}"],
+      ["a{flex-shrink:1;flex-shrink:-1}"],
+      ["a{flex:1;flex:-1}"],
+      ["a{flex-grow:calc(1 - 2)}", "a{flex-grow:0}"],
+      ["a{transition-duration:1s;transition-duration:-1s}"],
+      ["a{transition-duration:calc(1s - 2s)}", "a{transition-duration:0s}"],
+      ["a{transition:top 1s;transition:top -1s}"],
+      ["a{transition:top 2s -1s}"],
+      ["a{border:1px solid red;border:-1px solid blue}"],
+      ["a{border-top:1px solid red;border-top:-1px solid blue}"],
+      ["a{border:calc(1px - 2px) solid red}", "a{border:0 solid red}"],
+      ["a{outline:calc(1px - 2px) solid red}", "a{outline:0 solid red}"],
+      ["a{background:red;background:url(a.png) 0 0/-1px}"],
+      ["a{background-size:1px;background-size:-1px}"],
+      ["a{background-size:calc(1px - 2px)}", "a{background-size:0}"],
+      ["a{mask-size:calc(1px - 2px)}", "a{mask-size:0}"],
+      ["a{border-image-width:1;border-image-width:-1}"],
+      ["a{border-image-slice:1;border-image-slice:-1}"],
+      ["a{border-image-outset:1;border-image-outset:-1}"],
+      ["a{border-spacing:calc(1px - 2px)}", "a{border-spacing:0}"],
+      ["a{box-shadow:0 0 1px red;box-shadow:0 0 -1px blue}"],
+      ["a{box-shadow:0 0 calc(1px - 2px) red}", "a{box-shadow:0 0 red}"],
+      ["a{box-shadow:0 0 1px -1px red}"],
+      ["a{text-shadow:0 0 1px red;text-shadow:0 0 -1px blue}"],
+      [
+        "a{background-image:radial-gradient(calc(1px - 2px),red,blue)}",
+        "a{background-image:radial-gradient(0,red,#00f)}",
+      ],
+      ["a{width:1px;width:fit-content(-1px)}"],
+      ["a{width:fit-content(calc(1px - 2px))}", "a{width:fit-content(0)}"],
+      ["a{aspect-ratio:calc(1 - 2)}", "a{aspect-ratio:0}"],
+      ["a{scroll-padding:calc(1px - 2px)}", "a{scroll-padding:0}"],
+    ]);
+  });
+
+  describe("padding takes no auto, scroll-margin no auto and no percentage", () => {
+    rows(undefined, [
+      ["a{padding:1px;padding:auto}"],
+      ["a{padding-top:1px;padding-top:auto}"],
+      [
+        "a{padding-top:auto;padding-right:1px;padding-bottom:1px;padding-left:1px}",
+        "a{padding-top:auto;padding-bottom:1px;padding-left:1px;padding-right:1px}",
+      ],
+      ["a{scroll-margin:1px;scroll-margin:auto}"],
+      ["a{scroll-margin:1px;scroll-margin:10%}"],
+      ["a{scroll-margin:1px;scroll-margin:calc(10% + 1px)}"],
+    ]);
+  });
+
+  describe("calc() keeps 0% and does not add a number to a length", () => {
+    rows(undefined, [
+      ["a{height:calc(0% + 10px)}"],
+      ["a{height:calc(10px + 0%)}"],
+      ["a{height:calc(10px - 0%)}"],
+      ["a{width:1px;width:calc(1px + 1)}"],
+      ["a{width:1px;width:calc(0 + 1px)}"],
+    ]);
+  });
+
+  describe("a math function that mixes a number and a length overrides nothing", () => {
+    rows(undefined, [
+      ["a{width:1px;width:max(0,1em)}"],
+      ["a{margin:1px;margin:min(1,2px)}"],
+      ["a{width:1px;width:clamp(1,2px,3px)}"],
+      ["a{width:1px;width:round(1,2px)}"],
+      ["a{width:1px;width:sign(1em + 1vw)}"],
+      ["a{width:1px;width:calc(1px + min(1,2em))}"],
+      ["a{line-height:1;line-height:min(1,2px)}"],
+      ["a{box-shadow:0 0 red;box-shadow:0 0 min(1,2px) red}", "a{box-shadow:0 0 red;box-shadow:0 0 min(1,2px)red}"],
+      ["a{width:1px;width:max(0px,1em)}", "a{width:max(0px,1em)}"],
+    ]);
+  });
+
+  describe("shadows", () => {
+    rows(undefined, [
+      ["a{text-shadow:1px 2px 3px red}"],
+      ["a{box-shadow:1px 2px 3px 4px red}"],
+      ["a{text-shadow:0 0 1px red;text-shadow:0 0 1px 2px blue}"],
+      ["a{text-shadow:0 0 1px 0 blue}"],
+    ]);
+    rows(chrome(90), [
+      [
+        "a{-webkit-box-shadow:0 0 lab(50% 20 30)}",
+        "a{-webkit-box-shadow:0 0 #a16945;-webkit-box-shadow:0 0 lab(50% 20 30)}",
+      ],
+    ]);
+    rows({ safari: 15 << 16 }, [
+      ["a{-moz-box-shadow:0 0 oklch(60% .1 20)}", "a{-moz-box-shadow:0 0 lab(52.5688% 31.9202 14.0471)}"],
+    ]);
+  });
+
+  describe("a unit that a target lacks stays behind its fallback", () => {
+    rows({ safari: 17 << 16 }, [
+      ["a{width:1px;width:1rex}"],
+      ["a{width:1px;width:1rch}"],
+      ["a{width:1px;width:1rcap}"],
+      ["a{width:1px;width:1ric}"],
+    ]);
+  });
+
+  describe("a prefixed declaration does not change the unprefixed one", () => {
+    describe.each([
+      ["box-shadow", "moz", "0 0 red", "0 0 tan"],
+      ["transition", "moz", "top 1s", "top 2s"],
+      ["transform", "moz", "scale(1)", "scale(2)"],
+      ["border-radius", "moz", "1px", "2px"],
+      ["flex-direction", "ms", "row", "column"],
+    ])("%s", (name, prefix, first, second) => {
+      const prefixed = `-${prefix}-${name}`;
+      const source = `a{${name}:${first};${prefixed}:${first};${prefixed}:${second}}`;
+      rows(undefined, [[source, `a{${prefixed}:${first};${name}:${first};${prefixed}:${second}}`]]);
+      rows(chrome(111), [
+        [source, `a{${name}:${first};${prefixed}:${second}}`],
+        [`a{${prefixed}:${first};${name}:${first};${name}:${second}}`, `a{${name}:${second}}`],
+      ]);
+    });
+  });
+
+  describe("alignment shorthands", () => {
+    rows(undefined, [
+      ["a{place-self:center auto}"],
+      ["a{align-self:center;justify-self:auto}", "a{place-self:center auto}"],
+      ["a{align-content:last baseline;justify-content:stretch}"],
+      ["a{align-content:center;align-content:last baseline}"],
+      ["a{place-content:center;place-content:last baseline}"],
+      ["a{align-content:baseline;justify-content:center}", "a{place-content:baseline center}"],
+    ]);
+  });
+
+  describe("logical border radii", () => {
+    rows(undefined, [
+      ["a{border-start-start-radius:1px;border-start-start-radius:foo(2px)}"],
+      ["a{border-start-start-radius:1px;-webkit-border-radius:2px}"],
+      ["a{border-start-start-radius:1px;border-radius:2px}", "a{border-radius:2px}"],
+    ]);
+    rows(chrome(95), [
+      ["a{border-start-start-radius:1px;border-start-start-radius:1cqw}"],
+      ["a{border-start-start-radius:1px;border-radius:1cqw}"],
+    ]);
+  });
+
+  describe("a size keyword that a browser lacks stays behind its fallback", () => {
+    rows(undefined, [
+      ["a{width:100%;width:stretch}"],
+      ["a{width:100px;width:fit-content(10px)}"],
+      ["a{width:-webkit-fill-available;width:-moz-available}"],
+      ["a{width:100%;width:contain}"],
+    ]);
+    rows(chrome(80), [
+      ["a{width:-webkit-fill-available;width:-moz-available}"],
+      [
+        "a{width:-moz-available;width:-webkit-fill-available;width:stretch}",
+        "a{width:-webkit-fill-available;width:-moz-available;width:stretch}",
+      ],
+      ["a{width:-webkit-fit-content;width:-moz-fit-content;width:fit-content}", "a{width:fit-content}"],
+    ]);
+  });
+
+  describe("an unknown property keeps its place among those of its family", () => {
+    rows(undefined, [
+      ["a{margin-left:1px;-webkit-margin-start:2px}"],
+      ["a{padding-top:1px;-webkit-padding-before:2px}"],
+      ["a{border-left:1px solid red;-webkit-border-start:2px solid blue}"],
+      ["a{width:1px;-webkit-logical-width:2px}"],
+      ["a{min-width:1px;-webkit-min-logical-width:2px}"],
+      ["a{gap:1px;grid-gap:2px}"],
+      ["a{row-gap:1px;grid-row-gap:2px}"],
+      ["a{column-gap:1px;-webkit-column-gap:2px}"],
+      ["a{background:red;background-blend-mode:multiply}"],
+      ["a{background:red;-webkit-background-size:1px}"],
+      ["a{font-variant-caps:small-caps;font-variant:normal}"],
+      ["a{scroll-margin:1px;scroll-snap-margin:2px}"],
+      [
+        "a{border:1px solid red;border-collapse:collapse;border-top-color:blue}",
+        "a{border-collapse:collapse;border:1px solid red;border-top-color:#00f}",
+      ],
+    ]);
+  });
+
+  describe("a transition list that does not repeat evenly is kept", () => {
+    rows(undefined, [
+      ["a{transition:color 1s,top 2s;transition-property:top}", "a{transition:top 1s;transition-duration:1s,2s}"],
+      ["a{transition:top 1s;transition-duration:1s,2s}"],
+      [
+        "a{transition:color 1s,top 2s,left 3s;transition-delay:1s,2s}",
+        "a{transition:color 1s 1s,top 2s 2s,left 3s 1s;transition-delay:1s,2s}",
+      ],
+      ["a{transition:color 1s,top 2s;transition-duration:3s}", "a{transition:color 3s,top 3s}"],
+    ]);
+  });
+
+  describe("color fallbacks for properties without a handler", () => {
+    rows(chrome(90), [
+      ["a{fill:oklch(60% .1 20)}", "a{fill:#b46767;fill:lab(52.5688% 31.9202 14.0471)}"],
+      ["a{stroke:lab(50% 20 30)}", "a{stroke:#a16945;stroke:lab(50% 20 30)}"],
+      ["a{caret-color:lab(50% 20 30)}", "a{caret-color:#a16945;caret-color:lab(50% 20 30)}"],
+      ["a{accent-color:lab(50% 20 30)}", "a{accent-color:#a16945;accent-color:lab(50% 20 30)}"],
+      ["a{outline:1px solid lab(50% 20 30)}", "a{outline:1px solid #a16945;outline:1px solid lab(50% 20 30)}"],
+      ["a{outline-color:lab(50% 20 30)}", "a{outline-color:#a16945;outline-color:lab(50% 20 30)}"],
+      [
+        "a{text-decoration-color:lab(50% 20 30)}",
+        "a{text-decoration-color:#a16945;text-decoration-color:lab(50% 20 30)}",
+      ],
+      [
+        "a{text-decoration:underline lab(50% 20 30)}",
+        "a{text-decoration:underline #a16945;text-decoration:underline lab(50% 20 30)}",
+      ],
+      ["a{text-emphasis-color:lab(50% 20 30)}", "a{text-emphasis-color:#a16945;text-emphasis-color:lab(50% 20 30)}"],
+      [
+        "a{column-rule:1px solid lab(50% 20 30)}",
+        "a{column-rule:1px solid #a16945;column-rule:1px solid lab(50% 20 30)}",
+      ],
+      ["a{scrollbar-color:lab(50% 20 30) red}", "a{scrollbar-color:#a16945 red;scrollbar-color:lab(50% 20 30) red}"],
+      [
+        "a{filter:drop-shadow(0 0 1px lab(50% 20 30))}",
+        "a{filter:drop-shadow(0 0 1px #a16945);filter:drop-shadow(0 0 1px lab(50% 20 30))}",
+      ],
+      ["a{fill:red;fill:lab(50% 20 30)}"],
+      ["a{fill:red;fill:color(display-p3 0 1 0);fill:lab(50% 20 30)}"],
+      ["a{fill:lab(50% 20 30);fill:lab(100% 0 0)}", "a{fill:#a16945;fill:lab(50% 20 30);fill:#fff;fill:lab(100% 0 0)}"],
+      ["a{fill:var(--a,lab(50% 20 30))}"],
+      ["a{--a:lab(50% 20 30)}"],
+      ["a{fill:lab(50% 20 30)!important}", "a{fill:#a16945!important;fill:lab(50% 20 30)!important}"],
+    ]);
+    rows(chrome(111), [
+      ["a{color:color(display-p3 0 1 0)}"],
+      ["a{color:red;color:color(display-p3 0 1 0)}", "a{color:color(display-p3 0 1 0)}"],
+      ["a{background:var(--a,color(display-p3 0 1 0))}"],
+      ["a{fill:lab(50% 20 30)}"],
+    ]);
+  });
+
+  describe("a derived color keeps a gradient out of legacy sRGB interpolation", () => {
+    rows(undefined, [
+      [
+        "a{background:linear-gradient(color-mix(in srgb,red,blue),#fff)}",
+        "a{background:linear-gradient(color(srgb .501961 0 .501961),#fff)}",
+      ],
+      [
+        "a{background:linear-gradient(rgb(from red r g b),blue)}",
+        "a{background:linear-gradient(color(srgb 1 0 0),#00f)}",
+      ],
+      [
+        "a{background:radial-gradient(hsl(from red h s l),blue)}",
+        "a{background:radial-gradient(color(srgb 1 0 0),#00f)}",
+      ],
+      [
+        "a{background:linear-gradient(light-dark(rgb(from red r g b),red),blue)}",
+        "a{background:linear-gradient(light-dark(color(srgb 1 0 0),red),#00f)}",
+      ],
+      [
+        "a{background:linear-gradient(var(--a),color-mix(in srgb,red,blue))}",
+        "a{background:linear-gradient(var(--a),color(srgb .501961 0 .501961))}",
+      ],
+      ["a{background:linear-gradient(rgb(255 0 0),blue)}", "a{background:linear-gradient(red,#00f)}"],
+      ["a{color:color-mix(in srgb,red,blue)}", "a{color:purple}"],
+    ]);
+  });
+
+  describe("unless a target has no color()", () => {
+    rows(chrome(110), [
+      ["a{--a:linear-gradient(color-mix(in srgb,red,blue),#fff)}", "a{--a:linear-gradient(purple,#fff)}"],
+      ["a{mask:linear-gradient(rgb(from red r g b),#fff)}", "a{mask:linear-gradient(red,#fff)}"],
+    ]);
+    rows(chrome(111), [
+      ["a{--a:linear-gradient(rgb(from red r g b),#fff)}", "a{--a:linear-gradient(color(srgb 1 0 0),#fff)}"],
+    ]);
+  });
+
+  describe("a value kept as tokens can be a selector", () => {
+    rows(undefined, [
+      ["a{--a:.b *}"],
+      ["a{--a:* .b}"],
+      ["a{--a:a * b}"],
+      ["a{--a::is(a) b}"],
+      ["a{--a:[a] b}"],
+      ["a{--a:[a] .b}"],
+      ["a{--a:calc(1px * 2)}", "a{--a:calc(1px*2)}"],
+      ["a{--a:calc(var(--b) * 2)}", "a{--a:calc(var(--b)*2)}"],
+      ["a{--a:calc(2 * var(--b))}", "a{--a:calc(2*var(--b))}"],
+      ["a{--a:f(a) 1px}", "a{--a:f(a)1px}"],
+    ]);
+  });
+
+  describe("a token with a new spelling does not join its neighbor", () => {
+    rows(undefined, [
+      ["a{--a:rgb(255,0,0)a}", "a{--a:red a}"],
+      ["a{--a:rgb(255,0,0)1px}", "a{--a:red 1px}"],
+      ["a{--a:rgb(255,0,0)(a)}", "a{--a:red (a)}"],
+      ["a{scrollbar-color:rgba(0,0,0,.5)#808080}", "a{scrollbar-color:#00000080 gray}"],
+      ["a{--a:rgb(0,0,0).0}", "a{--a:#000 0}"],
+      ["a{--a:rgb(0,0,0).001s}", "a{--a:#000 1ms}"],
+      ["a{--a:f(rgb(0,0,0).5%)}", "a{--a:f(#000 0.5%)}"],
+      ["a{--a:rgb(0,0,0)é}", "a{--a:#000 é}"],
+      ["a{color:rgb(0,0,0)\\9}", "a{color:#000 \\9 }"],
+      ["a{--a:rgb(255,0,0)rgb(0,0,0)}", "a{--a:red #000}"],
+      ["a{--a:rgb(255,0,0)_a}", "a{--a:red _a}"],
+      ["a{--a:light-dark(#fff,#000)0 rgb(0,0,0)5px}", "a{--a:light-dark(#fff,#000)0 #000 5px}"],
+      ["a{color:red\\\n}b{top:0}"],
+      ["a{--a:f(\\\n)}b{top:0}"],
+      ["a{--a:b\\\nc}", "a{--a:b\\\n c}"],
+      ["a{--a:1-\\\n}b{top:0}"],
+      ["@foo a\\\n;b{top:0}"],
+      ["a{--a:a#ff0000}"],
+      ["a{--a:1px#ff0000}"],
+      ["a{--a:#ff0000(a)}"],
+      ["a{--a:#ff0000}", "a{--a:red}"],
+      ["a{--a:a.0}"],
+      ["a{--a:#a.50}"],
+      ["a{--a:@0.5}"],
+      ["a{--a:1\\65 3}"],
+    ]);
+    rows(chrome(80), [
+      [
+        "a{--a:light-dark(#fff,#000)solid rgb(0,0,0)a}",
+        "a{--a:var(--buncss-light,#fff)var(--buncss-dark,#000)solid #000 a}",
+      ],
+      [
+        "a{box-shadow:var(--s),lab(40% 56.6 39)0 5px}",
+        "a{box-shadow:var(--s),#b32323 0 5px}@supports (color:lab(0% 0 0)){a{box-shadow:var(--s),lab(40% 56.6 39) 0 5px}}",
+      ],
+      [
+        "a{scrollbar-color:lab(40% 56.6 39)#808080}",
+        "a{scrollbar-color:#b32323 gray;scrollbar-color:lab(40% 56.6 39) gray}",
+      ],
+    ]);
+    test("a NUL byte starts a name", () => {
+      expect(cssInternals.minifyTest("a{--a:rgb(0,0,0)\0}", "")).toBe("a{--a:#000 \\fffd }");
+    });
+  });
+
+  describe.each([
+    "shadow-[rgba(0,0,0,0.5)_0_0_10px] p-1",
+    "shadow-[rgb(255,0,0)_0_0_10px,rgb(0,0,0).5px_1px]",
+    "bg-[rgb(255,0,0)]/50",
+    "bg-[linear-gradient(rgba(0,0,0,.5)0%,light-dark(#ffffff,#000)100%)]",
+    "[scrollbar-color:rgb(0,0,0)#ff0000]",
+    "grid-cols-[repeat(2,minmax(0,1.0fr))]",
+    "text-[length:var(--a,1.0px)]",
+    "content-['a\\_b']",
+    "before:content-['Précédent']",
+    "hover:(w-[0.50rem] [&>*]:bg-[#ff0000]) p-1",
+    "w-[1px] 2xl:w-[2px] @md:w-[3px] bg-(--x) p-0.50",
+  ])("the utility class %s stays one word", classes => {
+    test.each([
+      [`a{--at-apply:${classes}}`, `a {\n  --at-apply: ${classes};\n}\n`],
+      [`a{--uno-apply:${classes}}`, `a {\n  --uno-apply: ${classes};\n}\n`],
+      [`a{--uno:${classes}}`, `a {\n  --uno: ${classes};\n}\n`],
+      [`a{@apply ${classes};}`, `a {\n  @apply ${classes};\n}\n`],
+    ])("%s", (source, pretty) => {
+      expect(cssInternals.minifyTest(source, "")).toBe(source);
+      expect(cssInternals._test(source, "")).toBe(pretty);
+    });
+  });
+
+  describe("brackets that do not print as written", () => {
+    rows(undefined, [
+      ['a{--uno:b-[url("c.png"),f(rgb(0,0,0)_0.50)]}', "a{--uno:b-[url(c.png),f(rgb(0,0,0)_0.50)]}"],
+      ['a{--uno:[0.50,"b]', 'a{--uno:[0.50,"b]"]}'],
+      ["@foo [/*a*/0.50];", "@foo [0.50];"],
+      ["@foo [é 0.50];", "@foo [\\e9  0.50];"],
+      // A style query compares text, so both sides have one spelling.
+      ["a{--a:[0.5,é];color:if(style(--a:[0.5,é]):red)}", "a{--a:[.5,é];color:if(style(--a:[.5,é]):red)}"],
+    ]);
+  });
+
+  describe("an unknown at-rule has no colors and no numbers", () => {
+    rows(undefined, [
+      ["@position-try --a{box-shadow:var(--s),rgba(0,0,0,.2)0 5px}"],
+      ["@foo #ff0000 0.50 rgb(255,0,0);"],
+      ["@foo{a #ff0000 (b) c{width:0.50px}}"],
+      ["@tailwind-thing .a :is(b) c;"],
+      ["@apply-to li:nth-child(2) > a * b;"],
+    ]);
+  });
+
+  describe("the output is ASCII", () => {
+    rows(undefined, [
+      ['a{content:"→"}', 'a{content:"\\2192"}'],
+      ['a{content:"\\f101"}'],
+      ['a{content:"é1"}', 'a{content:"\\e9 1"}'],
+      ['a{content:"é g"}', 'a{content:"\\e9  g"}'],
+      ['a{content:"ég"}', 'a{content:"\\e9g"}'],
+      [".é{top:0}", ".\\e9 {top:0}"],
+      [".é a{top:0}", ".\\e9  a{top:0}"],
+      [".éa,#ü{top:0}", ".\\e9 a,#\\fc {top:0}"],
+      ["a{--é:a;b:var(--é,é)}", "a{--\\e9 :a;b:var(--\\e9 ,\\e9 )}"],
+      ['a{font-family:"メイリオ"}', 'a{font-family:"\\30e1\\30a4\\30ea\\30aa"}'],
+      ["a{background:url(é.png)}", "a{background:url(\\e9.png)}"],
+      ["@media (é:é){a{top:0}}", "@media (\\e9 :\\e9 ){a{top:0}}"],
+      ['@supports (content:"é"){a{top:0}}', '@supports (content:"\\e9 "){a{top:0}}'],
+      ["@supports selector(.é a){a{top:0}}", "@supports selector(.\\e9  a){a{top:0}}"],
+      ["@supports selector(.\\é){a{top:0}}", "@supports selector(.\\e9 ){a{top:0}}"],
+      ["@container é (é:é é){a{top:0}}", "@container \\e9  (\\e9 :\\e9  \\e9 ){a{top:0}}"],
+      ["@layer é{a{top:0}}", "@layer \\e9 {a{top:0}}"],
+      ['a[é="é"]{top:0}', "a[\\e9 =\\e9 ]{top:0}"],
+      ["@é é;", "@\\e9  \\e9 ;"],
+      ['a{content:"😀"}', 'a{content:"\\1f600"}'],
+    ]);
+  });
+
+  describe("but for custom properties, which scripts and style queries read as text", () => {
+    rows(undefined, [
+      ["a{--a:Café}"],
+      ['a{--a:"→"}'],
+      ["a{--a:'→'}"],
+      ['a{--a:"\\f101"}'],
+      ['a{--a:"→\\f101"}'],
+      ["a{--a:#é @é 1é --é}"],
+      ['a{--a:f(é,var(--b,"é"))}'],
+      ["a{--a:[a] é * é}"],
+      ["@container style(--a:é){a{top:0}}"],
+      ['@property --a{syntax:"*";inherits:false;initial-value:é}'],
+      // Their text does not end them.
+      ['a{--a:"é', 'a{--a:"\\e9"}'],
+      ["a{--a:é\\e9/**/a}", "a{--a:\\e9\\e9  a}"],
+    ]);
+  });
+
+  test("a long unit after a number below 1", () => {
+    for (const [unit, printed] of [
+      ["あ".repeat(20), "\\3042".repeat(20) + " "],
+      ["x".repeat(80), "x".repeat(80)],
+    ]) {
+      expect(cssInternals.minifyTest(`a{b:0.5${unit}}`, "")).toBe(`a{b:.5${printed}}`);
+    }
+  });
+
+  test.each(["é", "@é", "#é", "é(", '"é"', "url(é)"])("an error shows %s as written", token => {
+    expect(() => cssInternals.minifyTest(`@media a ${token}{}`, "")).toThrow(`Unexpected token: ${token}`);
+  });
+
+  describe("license comments are kept wherever they are", () => {
+    rows(undefined, [
+      ["a{top:0}/*! b */b{top:1px}", "/*! b */a{top:0}b{top:1px}"],
+      ["/*! a */a{top:0}/*! b */", "/*! a *//*! b */a{top:0}"],
+      ["a{/*! b */top:0}", "/*! b */a{top:0}"],
+      ["@media print{/*! b */a{top:0}}", "/*! b */@media print{a{top:0}}"],
+      ["a{top:0/*! b */}/* c */", "/*! b */a{top:0}"],
+      ["a{b:hover{/*! b */top:0}}", "/*! b */a{& b:hover{top:0}}"],
+      ["a{/*! b */top:0}b{/*! b */top:1px}", "/*! b */a{top:0}b{top:1px}"],
+      ['a{content:"/*! b */"}'],
+    ]);
+  });
+
+  describe("@container takes a list", () => {
+    rows(undefined, [
+      ["@container a (width>1px),b (width>2px){a{top:0}}"],
+      ["@container a,b{a{top:0}}"],
+      ["@container (width>1px),style(--a:1){a{top:0}}"],
+      ["a{@container a (width>1px),(width>2px){top:0}}"],
+    ]);
+  });
+
+  describe(":scope in :has() is not the anchor", () => {
+    rows(undefined, [
+      ["a:has(:scope b){top:0}"],
+      ["a:has(:scope>b){top:0}"],
+      ["a:has(:scope){top:0}"],
+      ["a:has(>:scope){top:0}"],
+      ["a:has(b,:scope+c){top:0}"],
+      ["a:has(>b,c){top:0}"],
+    ]);
+  });
+
+  describe("a :has() that browsers drop does not take a neighbor with it", () => {
+    rows(undefined, [
+      ["a:has(:has(b)){top:0}c{top:0}"],
+      ["a:has(:not(:has(b))){top:0}c{top:0}"],
+      ["a:has(b:before){top:0}c{top:0}"],
+      ["a:has(:is(b,:has(c))){top:0}d{top:0}", "a:has(:is(b,:has(c))),d{top:0}"],
+    ]);
+  });
+
+  describe("a vendor prefix that the author wrote in a selector stays", () => {
+    describe.each([undefined, chrome(111)])("%j", targets => {
+      rows(targets, [
+        ["a:not(:-webkit-autofill){top:0}"],
+        ["a:-moz-read-only :is(b,c){top:0}"],
+        ["_:-ms-fullscreen :not(a){top:0}"],
+        [":-moz-any(a,b) :not(c){top:0}"],
+        ["::-webkit-input-placeholder{top:0}::-moz-placeholder{top:0}"],
+        ["a:-moz-read-only::placeholder{top:0}a:read-only::-moz-placeholder{top:0}"],
+        // `:-webkit-any()` weighs as much as a class.
+        [":-webkit-any(a,b){top:0}:is(a,b){top:0}"],
+      ]);
+    });
+    rows(chrome(111), [[".a:-webkit-autofill{:is(.b,.c){top:0}}", ".a:-webkit-autofill :is(.b,.c){top:0}"]]);
+  });
+
+  describe("next to the rule without the prefix, the targets decide", () => {
+    const all = "::-webkit-input-placeholder{top:0}::-moz-placeholder{top:0}::placeholder{top:0}";
+    const reversed = "::placeholder{top:0}::-moz-placeholder{top:0}::-webkit-input-placeholder{top:0}";
+    rows(undefined, [[all], [reversed]]);
+    rows(chrome(111), [
+      [all, "::placeholder{top:0}"],
+      [reversed, "::placeholder{top:0}"],
+      ["a:not(b)::-moz-placeholder{top:0}a:not(b)::placeholder{top:0}", "a:not(b)::placeholder{top:0}"],
+    ]);
+    rows({ chrome: 30 << 16, firefox: 30 << 16 }, [
+      [all],
+      [reversed, all],
+      ["::-webkit-input-placeholder{top:0}::placeholder{top:0}", all],
+    ]);
+  });
+
+  describe("compiled nesting", () => {
+    rows(chrome(95), [
+      ["@scope (.a){.b{.c{top:0}}}", "@scope(.a){.b{& .c{top:0}}}"],
+      ["@scope (.a){.b{&+&{top:0}}}", "@scope(.a){.b{&+&{top:0}}}"],
+      ["@scope (.a){.b,.c{.d &{top:0}}}", "@scope(.a){.b,.c{.d &{top:0}}}"],
+      [".a::before,.b,.c{.d{top:0}}", ":is(.b,.c) .d{top:0}.a:before .d{top:0}"],
+      [".a::before,.b{top:0;@media print{top:1px}}", ".a:before,.b{top:0}@media print{.a:before,.b{top:1px}}"],
+      [".a,.b:has(c){.d{top:0}}", ":is(.a,.b:has(c)) .d{top:0}"],
+      [".a,.b:has(c){top:0;.d{top:0}}", ".a,.b:has(c){top:0}:is(.a,.b:has(c)) .d{top:0}"],
+    ]);
+  });
 });

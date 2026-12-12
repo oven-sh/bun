@@ -116,11 +116,14 @@ fn testing_impl<'a>(
     let alloc = &Arena::new();
 
     let global = cx.global();
-    let browsers = targets.map(Browsers::from);
+    let targets = Targets {
+        browsers: targets.map(Browsers::from),
+        ..Default::default()
+    };
     let log = Log::init();
 
     let mut parser_options = ParserOptions::default(Some(&log));
-    parser_options.flags |= flags;
+    parser_options.flags |= flags | targets.parser_flags();
 
     let mut import_records = Vec::<ImportRecord>::default();
     match StyleSheet::<DefaultAtRule>::parse(
@@ -132,8 +135,10 @@ fn testing_impl<'a>(
     ) {
         Ok(ret) => {
             let (mut stylesheet, extra) = ret;
-            let mut minify_options = MinifyOptions::default();
-            minify_options.targets.browsers = browsers;
+            let minify_options = MinifyOptions {
+                targets,
+                ..Default::default()
+            };
             match stylesheet.minify(alloc, &minify_options, &extra) {
                 Ok(_) => {}
                 Err(err) => {
@@ -152,10 +157,7 @@ fn testing_impl<'a>(
                         TestKind::Normal => false,
                         TestKind::Prefix => false,
                     },
-                    targets: Targets {
-                        browsers,
-                        ..Default::default()
-                    },
+                    targets,
                     ..Default::default()
                 },
                 Some(ImportRecordHandler::init_outside_of_bundler(

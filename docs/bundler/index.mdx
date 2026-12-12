@@ -380,6 +380,35 @@ When you use `target: "bun"` and `format: "cjs"` together, the bundler adds the 
   polyfill the `Bun` global or the built-in `bun:*` modules.
 </Card>
 
+### cssTarget
+
+The oldest browsers to compile CSS for. Bun rewrites the [CSS features](/bundler/css#syntax-lowering) that one of these browsers lacks, and keeps the others as written.
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ['./app.css'],
+      outdir: './out',
+      cssTarget: ['chrome120', 'firefox121', 'safari17.2'],
+    })
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./app.css --outdir ./out --css-target chrome120,firefox121,safari17.2
+    ```
+  </Tab>
+</Tabs>
+
+Each entry is one of these:
+
+- `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or `safari`, followed by a version
+- `es2015` to `es2023`, for the first browser versions that support that edition of ECMAScript
+- `esnext`, which names no browser. On its own, it turns the rewriting off.
+
+With `target: "browser"`, the default is `chrome111`, `edge111`, `firefox114`, `ios16.4` and `safari16.4`. With `target: "bun"` and `target: "node"`, the default is `esnext`. This option has no effect on JavaScript.
+
 ### format
 
 Specifies the module format of the generated bundles.
@@ -1904,6 +1933,7 @@ interface BuildConfig {
   entrypoints: string[]; // list of file path
   outdir?: string; // output directory
   target?: Target; // default: "browser"
+  cssTarget?: string | string[]; // the oldest browsers to compile CSS for
   /**
    * Output module format. Top-level await is only supported for `"esm"`.
    *

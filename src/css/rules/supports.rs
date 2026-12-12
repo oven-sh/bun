@@ -194,14 +194,11 @@ impl SupportsCondition<'_> {
             }
             SupportsCondition::Selector(sel) => {
                 dest.write_str(b"selector(")?;
-                // Raw parser-input slice: may span newlines. `write_bytes`
-                // tracks line/col across them; `write_str` would assert.
-                dest.write_bytes(sel)?;
+                css::serializer::serialize_source(sel, dest)?;
                 dest.write_char(b')')?;
             }
             SupportsCondition::Unknown(unk) => {
-                // Raw parser-input slice (see above).
-                dest.write_bytes(unk)?;
+                css::serializer::serialize_source(unk, dest)?;
             }
         }
         Ok(())
@@ -234,8 +231,7 @@ impl SupportsCondition<'_> {
                 flag.to_css(d)?;
                 d.serialize_name(name)?;
                 d.delim(b':', false)?;
-                // Raw parser-input slice: may span newlines.
-                d.write_bytes(value)
+                css::serializer::serialize_source(value, d)
             },
         )?;
 

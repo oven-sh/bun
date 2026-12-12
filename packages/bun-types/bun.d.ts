@@ -3466,6 +3466,30 @@ declare module "bun" {
     target?: Target; // default: "browser"
 
     /**
+     * The oldest browsers to compile CSS for. Bun rewrites the CSS features
+     * that one of them lacks (nesting, `oklch()`, media query ranges, ...) and
+     * keeps the others as written. It has no effect on JavaScript.
+     *
+     * Each entry is `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or
+     * `safari` followed by a version, `es2015` to `es2023`, or `esnext`. A
+     * string can hold several entries, separated by commas. `esnext` names no
+     * browser, so on its own it turns the rewriting off. Any other entry throws.
+     *
+     * CLI: `--css-target`
+     *
+     * @default ["chrome111", "edge111", "firefox114", "ios16.4", "safari16.4"] for `target: "browser"`, otherwise `"esnext"`
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./app.css"],
+     *   cssTarget: ["chrome120", "firefox121", "safari17.2"],
+     * });
+     * ```
+     */
+    cssTarget?: string | string[] | undefined;
+
+    /**
      * Output module format. Top-level await is only supported for `"esm"`.
      *
      * Can be:

@@ -312,7 +312,7 @@ impl<'s> Checker<'_, 's> {
             && (self.p.call_diagnostics.get_ref(&self.task, &(file, call)))
                 .is_some_and(|reported| !reported.iter().any(|it| is_of_arity(it.code)))
             && self.is_context_sensitive(file, e)
-            && self.context_checked_under_taint(file, func).is_none()
+            && self.kept_context_check(file, func).is_none()
             && (self.p.context_checked.get(&self.task, &(file, func))).is_none()
     }
 
@@ -2175,14 +2175,11 @@ impl<'s> Checker<'_, 's> {
                 if self.is_checking_in_flow_loop && !self.is_in_flow_loop() {
                     self.resolved_signature(file, e);
                 }
-                // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
-                if (self.p.call_diagnostics)
-                    .get_ref(&self.task, &(file, e))
-                    .is_some()
-                    || self.is_checking_in_flow_loop
-                        && (self.checked_in_flow_loop).contains_key(&Query::ExprInFlowLoop(file, e))
-                {
-                    self.check_node_deferred(file, e);
+                if self.is_call_deferred(file, e) {
+                    // For another file's call, see `publish_unstored_failures`.
+                    if self.task.file == Some(file) {
+                        self.check_node_deferred(file, e);
+                    }
                 } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e)
                     || self.is_super_call_without_candidates(file, e, callee)
                 {

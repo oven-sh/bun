@@ -53,9 +53,10 @@ use crate::resolve::{
     file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
     get_declaration_emit_extension_for_path, get_lib_file_name, get_relative_path_from_directory,
     has_trailing_directory_separator, has_ts_implementation_extension, inside, is_javascript,
-    is_javascript_file, is_refused_network_path, is_relative, is_same_path, join, known_extension,
-    parent_directory, path_is_relative, remove_file_extension, run_with_current_helpers,
-    supported_extensions, to_file_name_lower_case, to_path, to_path_in, typescript_path,
+    is_javascript_file, is_refused_network_path, is_relative, is_same_path,
+    is_script_to_host_alone, join, known_extension, parent_directory, path_is_relative,
+    remove_file_extension, run_with_current_helpers, supported_extensions, to_file_name_lower_case,
+    to_path, to_path_in, typescript_path,
 };
 use crate::session::{
     Arena, ArenaBox, ArenaHashMap, ArenaHashSet, ArenaVec, Session, map_in, set_in, transfer_arena,
@@ -515,7 +516,9 @@ impl<'a> Mapping<'a> {
         let Some(mapper) = self.files.mapper_for_file_name(path) else {
             return false;
         };
-        let source = self.transform(host, mapper, path, host.read_source(path));
+        let text = host.read_uncompiled(path);
+        let text = text.unwrap_or_else(|| host.read_source(path));
+        let source = self.transform(host, mapper, path, text);
         self.sources.lock().insert(path.to_vec(), source);
         true
     }
@@ -4288,6 +4291,49 @@ fn is_among_imports(visited: &[(u32, u32, bool)], atoms: &Interner, u: &Specifie
         // "Relative external module names are not permitted."
         u.pos < end && !(is_in_ambient_module && is_relative(atoms.bytes(u.spec)))
     })
+}
+
+/// `export .. from` isn't among them: `bun run` and `bun build` ignore its `type`.
+fn only_imported_as_text_or_file(hir: &hir::File, atoms: &Interner) -> FxHashSet<Atom> {
+    let uses = (hir.specifier_uses.iter()).filter(|it| !it.kind.is_source_phase());
+    let calls = (uses.clone()).filter(|it| it.kind == SpecifierKind::ImportCall);
+    let calls: FxHashSet<(Atom, u32)> = calls.map(|it| (it.spec, it.pos)).collect();
+    let exprs = match calls.is_empty() {
+        true => &[],
+        false => &hir.exprs[..],
+    };
+    let calls = exprs.iter().filter_map(|it| {
+        let ExprKind::ImportCall { args, .. } = it.kind else {
+            return None;
+        };
+        let mut args = hir.ids(args);
+        let (specifier, options) = (&hir[args.next()?], hir.skip_type_assertions(args.next()?));
+        let spec = match specifier.kind {
+            ExprKind::String(text) => text,
+            ExprKind::Template { exprs } => hir.id_at(hir.template_texts(exprs), 0),
+            _ => return None,
+        };
+        let with = hir.import_attribute_value(options, known::with)?;
+        let is_a_use = calls.contains(&(spec, specifier.pos));
+        is_a_use.then(|| (spec, hir.skip_type_assertions(with)))
+    });
+    let imports = (hir.imports.iter()).filter(|it| it.phase != ImportPhase::Source);
+    let imports = imports.map(|it| (it.spec, it.attributes));
+    let mut unmatched: FxHashMap<Atom, isize> = FxHashMap::default();
+    for (spec, attributes) in imports.chain(calls) {
+        let loader = hir.import_attribute_value(attributes, known::r#type);
+        let loader = loader.map(|it| hir[hir.skip_type_assertions(it)].kind);
+        if let Some(ExprKind::String(loader)) = loader
+            && matches!(atoms.bytes(loader), b"text" | b"file")
+        {
+            *unmatched.entry(spec).or_default() += 1;
+        }
+    }
+    for it in uses {
+        unmatched.entry(it.spec).and_modify(|count| *count -= 1);
+    }
+    unmatched.retain(|_, count| *count == 0);
+    unmatched.into_keys().collect()
 }
 
 /// `file.ModuleAugmentations` (`collectModuleReferences`), as the declarations whose names they are.
@@ -9034,6 +9080,7 @@ impl<'s> Files<'s> {
             (Vec::new(), Vec::new());
         let (mut ts_extension_imports, mut project_reference_imports) = (Vec::new(), Vec::new());
         let (mut unbuilt_imports, mut redirected_imports) = (Vec::new(), Vec::new());
+        let text_or_files = std::cell::OnceCell::new();
         let (mut extra_extension_imports, mut unclaimed_imports) = (Vec::new(), Vec::new());
         for (spec, mode, is_import) in module_names {
             let text = atoms.bytes(spec);
@@ -9051,6 +9098,13 @@ impl<'s> Files<'s> {
                 let is_governed = build.is_some() && !std::ptr::eq(resolver, program_resolver);
                 let program = is_governed.then_some(program_resolver)?;
                 program.resolve_module_name(text, from, mode)
+            });
+            let resolved = resolved.filter(|it| {
+                !is_script_to_host_alone(host, it.file_name)
+                    || it.using_extra_extension
+                    || bound.ambient_modules.iter().any(|m| m.0 == spec)
+                    || !(text_or_files.get_or_init(|| only_imported_as_text_or_file(hir, atoms)))
+                        .contains(&spec)
             });
             let Some(resolved) = resolved else {
                 if let Some(unclaimed) = resolver.unclaimed_content_mapper_file_of(text, from, mode)

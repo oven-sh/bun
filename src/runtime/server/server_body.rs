@@ -12,6 +12,7 @@ use crate::generated_bindgen::server_body::{
     BunServe__onRejectPlugins, BunServe__onResolvePlugins,
 };
 use crate::node::types::PathLikeExt as _;
+use crate::server::grpc_call::GrpcCall;
 use crate::socket::listener::Connections;
 use crate::webcore::BlobExt;
 use crate::webcore::body::Value as BodyValue;
@@ -1581,6 +1582,9 @@ impl<const SSL: bool> NewServer<SSL> {
                 previous_routes: !self.user_routes.get().is_empty(),
             },
         )?;
+        if !self.config.get().http2 {
+            new_config.throw_if_routes_need_http2(global)?;
+        }
 
         // `apply_reload` moves `new_config.websocket` into the unscanned
         // `self.config` heap box before `write_ws_handler_slots` roots the 7
@@ -1934,6 +1938,32 @@ impl<const SSL: bool> NewServer<SSL> {
         );
     }
 
+    pub(super) fn on_grpc_call(
+        &self,
+        index: u32,
+        _method: Option<http::Method>,
+        req: &uws::H3::Request,
+        resp: &uws_sys::h2::Response,
+    ) {
+        let Some(server_js) = self.js_value_for_dispatch() else {
+            return respond_stopped_503(uws::AnyResponse::H2(resp));
+        };
+        self.add_idle_timeout_warning(uws::AnyResponse::H2(resp));
+        let heap = JsHeap::from_global(self.global_this());
+        let list = Self::js_route_list_get_cached(server_js)
+            .and_then(|it| JsLocal::new(heap, it).as_wrapper())
+            .expect("made by `add_routes`");
+        let method = self.user_routes.get()[index as usize].route.grpc;
+        GrpcCall::accept(
+            self.as_any_server(),
+            server_js,
+            method.expect("registered as a gRPC route"),
+            super::ServerRouteList::handler(list, heap, index).to_js(),
+            req,
+            resp,
+        );
+    }
+
     pub(super) fn on_web_socket_upgrade(
         &self,
         req: &uws::Request,
@@ -2095,11 +2125,17 @@ impl<const SSL: bool> NewServer<SSL> {
         }
     }
 
-    fn should_warn_about_idle_timeout(&self) -> bool {
-        self.is_development
+    fn add_idle_timeout_warning(&self, resp: uws::AnyResponse) {
+        if self.is_development
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
+        {
+            resp.on_timeout(
+                |_: *mut c_void, _| warn_about_idle_timeout_once(),
+                idle_timeout_warning_user_data(),
+            );
+        }
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.
@@ -2139,12 +2175,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
         req.set_yield(false);
 
-        if self.should_warn_about_idle_timeout() {
-            resp.on_timeout(
-                |_: *mut c_void, _| warn_about_idle_timeout_once(),
-                idle_timeout_warning_user_data(),
-            );
-        }
+        self.add_idle_timeout_warning(resp);
 
         // SAFETY: the pool is the VM's and outlives the server.
         let slot = unsafe { &*self.request_pool_for::<MUX>() }.claim();

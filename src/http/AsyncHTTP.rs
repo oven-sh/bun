@@ -643,6 +643,7 @@ impl InFlightRequest {
         let mut result = this.client.to_result();
         if result.is_success() {
             result.body_owned = core::mem::take(&mut this.client.state.decoded_body.list);
+            result.trailers = this.client.state.trailers.take();
         }
 
         // Release HTTP-thread resources before another thread gets the request.

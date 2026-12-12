@@ -5,7 +5,7 @@ use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::program::surface::{hash_of, hash_of_bytes};
-use bun_sema::resolve::{Host, ParseOptions, ScriptKind};
+use bun_sema::resolve::{Host, ParseOptions, ScriptKind, is_script_to_host_alone};
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{ShardedMap, SharedSort};
 use bun_threading::Guarded;
@@ -38,6 +38,10 @@ impl Stamps {
         }
         // Another project has emitted it into memory.
         if host.origin(path) != 0 {
+            return NO_STAMP;
+        }
+        // What a schema compiles to depends on the files that it imports.
+        if is_script_to_host_alone(host, path) {
             return NO_STAMP;
         }
         if let Some(&known) = self.by_path.get_ref(path) {
@@ -75,15 +79,17 @@ pub(super) enum QueryKind {
     IsDir,
     RealPath,
     Entries,
+    IsScript,
 }
 
 impl QueryKind {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Read,
         Self::IsFile,
         Self::IsDir,
         Self::RealPath,
         Self::Entries,
+        Self::IsScript,
     ];
 }
 
@@ -110,6 +116,7 @@ impl Query<'_> {
             QueryKind::IsDir => host.is_dir(path).into(),
             QueryKind::RealPath => hash_of_bytes(&host.realpath(path)),
             QueryKind::Entries => hash_of(&host.entries(path)),
+            QueryKind::IsScript => is_script_to_host_alone(host, path).into(),
         };
         answer == self.answer
     }
@@ -237,6 +244,15 @@ impl Host for IncrementalHost<'_> {
         self.record(QueryKind::Entries, path, NO_STAMP, &|| hash_of(&answer));
         answer
     }
+    fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
+        let answer = self.host.script_kind(path);
+        // A schema is none if it has a declaration file.
+        if ScriptKind::from_file_name(path).is_none() && !bun_paths::extension(path).is_empty() {
+            let is_script = answer.is_some();
+            self.record(QueryKind::IsScript, path, NO_STAMP, &|| is_script.into());
+        }
+        answer
+    }
     fn drop_before_the_process_ends(&self, session: Session) {
         self.parked.lock().push(session);
     }
@@ -247,9 +263,9 @@ impl Host for IncrementalHost<'_> {
     }
 
     forward! {
+        fn read_uncompiled(path: &[u8]) -> Option<Cow<'static, [u8]>>;
         fn take_unreadable() -> Vec<Vec<u8>>;
         fn is_case_sensitive() -> bool;
-        fn script_kind(path: &[u8]) -> Option<ScriptKind>;
         fn extra_file_extensions() -> &[(Vec<u8>, ScriptKind)];
         fn scripts_of_page(page: &[u8]) -> Vec<Vec<u8>>;
         fn parse<'s>(arena: &'s Arena, path: &[u8], text: &[u8], atoms: &Interner<'s>, options: ParseOptions)

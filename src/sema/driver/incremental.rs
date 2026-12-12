@@ -16,7 +16,9 @@ use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::resolve::{Host, displayed_path, parent_directory, typescript_path};
+use bun_sema::resolve::{
+    Host, displayed_path, is_script_to_host_alone, parent_directory, typescript_path,
+};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
 pub(crate) use inputs::Stamps;
@@ -592,6 +594,10 @@ impl Check<'_> {
         };
         report.declaration_files = state.files.iter().filter_map(emitted).collect();
         report.has_bun_types_installed = state.has_bun_types_installed;
+        report.scripts_to_host_alone = (state.files.iter().map(|it| &it.path[..]))
+            .filter(|it| is_script_to_host_alone(self.context.host, it))
+            .map(<[u8]>::to_vec)
+            .collect();
         let checked = state.files.iter().filter(|it| it.has(IS_CHECKED)).count();
         report.files_reused = checked.saturating_sub(report.files_checked);
         report.files_checked = checked;

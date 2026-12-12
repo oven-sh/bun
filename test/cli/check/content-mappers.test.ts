@@ -163,6 +163,44 @@ describe.concurrent("a content mapper", () => {
     );
   });
 
+  test("of .proto files takes the place of Bun's loader", async () => {
+    const config = { contentMappers: [{ package: "m", extensions: [".proto"] }], include: ["*.ts"] };
+    const files = { "App.proto": app, "main.ts": main.replace(".vue", ".proto") };
+    await expectErrors({ mapper: `serve();`, config, files }, errorsOfApp.replace(".vue", ".proto"));
+  });
+
+  test("of .proto files reads one that is imported as text", async () => {
+    const config = { contentMappers: [{ package: "m", extensions: [".proto"] }], include: ["*.ts"] };
+    const files = {
+      "App.proto": `<script>export default 1;</script>`,
+      "main.ts": `import a from "./App.proto" with { type: "text" };\nexport const b: number = a;\n`,
+    };
+    await expectErrors({ mapper: `serve();`, config, files }, "");
+  });
+
+  test("of .proto files declares globals for a file that is named", async () => {
+    const config = { contentMappers: [{ package: "m", extensions: [".proto"] }], include: ["*.ts", "*.proto"] };
+    const files = { "App.proto": `<script>declare var a: 1;</script>`, "main.ts": `export const b = a;\n` };
+    using dir = project({ mapper: `serve();`, config, files });
+    expect(await check(dir, ["--runExternalCode", "main.ts"])).toMatchObject({ stdout: "", exitCode: 0 });
+  });
+
+  test("of .proto files changes nothing for a project without it", async () => {
+    const compilerOptions = { noEmit: true, module: "preserve", target: "es2015", lib: ["es2015"], types: [] };
+    const files = {
+      "a.proto": `syntax = "proto3";\nmessage A { int64 a = 1; }\n// <script>export {};</script>\n`,
+      "one/main.ts": `import "../a.proto";\n`,
+      "two/main.ts": `import "../a.proto";\n`,
+      "one/tsconfig.json": JSON.stringify({
+        compilerOptions,
+        contentMappers: [{ package: "m", extensions: [".proto"] }],
+      }),
+      "two/tsconfig.json": JSON.stringify({ compilerOptions }),
+    };
+    const config = { contentMappers: undefined, include: [], references: [{ path: "one" }, { path: "two" }] };
+    await expectErrors({ mapper: `serve();`, config, files }, "");
+  });
+
   const notAscii = `<template>😀 日本語 é</template>
 <script>
 export const s = "😀日本"; export const count: number = "one";

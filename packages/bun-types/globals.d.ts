@@ -2227,7 +2227,9 @@ interface BunFetchRequestInit extends RequestInit {
    * `HTTP_1_1_REQUIRED` before sending a response is sent again over
    * HTTP/1.1, unless its body is a stream.
    *
-   * Requires `https`. Not part of the Fetch API specification.
+   * With an `http://` URL, `"http2"` starts the connection with HTTP/2 and
+   * no upgrade (h2c with prior knowledge). `"http3"` requires `https`.
+   * Not part of the Fetch API specification.
    * @experimental
    */
   protocol?: "http2" | "http1.1" | "http3" | "h2" | "h1" | "h3";

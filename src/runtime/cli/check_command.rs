@@ -727,8 +727,8 @@ pub(crate) fn check_before(
 ) -> bool {
     let cwd = working_directory();
     // `--loader`, `--conditions`
-    let loaders = loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun);
-    let by_extension = script_kinds_by_extension(&loaders.unwrap_or_default());
+    let loaders = loaders_of_the_runtime(args);
+    let by_extension = script_kinds_by_extension(&loaders);
     let Some((paths, script_kinds)) = paths_to_check(&cwd, entry_points, &by_extension) else {
         return true;
     };
@@ -740,6 +740,7 @@ pub(crate) fn check_before(
     }
     let provided = Provided {
         already_read: already_read(&cwd, &mut in_memory),
+        schema_extensions: schema_extensions(&loaders),
         before_read,
         content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
         ..Default::default()
@@ -780,6 +781,15 @@ fn script_kinds_by_extension(loaders: &bun_ast::LoaderHashTable) -> Vec<(Vec<u8>
         .filter(|(extension, script_kind)| script_kind.differs_from_name(extension))
         .map(|(extension, script_kind)| (extension.to_vec(), script_kind))
         .collect()
+}
+
+fn loaders_of_the_runtime(args: &TransformOptions) -> bun_ast::LoaderHashTable {
+    loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun).unwrap_or_default()
+}
+
+fn schema_extensions(loaders: &bun_ast::LoaderHashTable) -> Option<Vec<Vec<u8>>> {
+    let schemas = loaders.iter().filter(|it| *it.1 == bun_ast::Loader::Proto);
+    Some(schemas.map(|(extension, _)| extension.to_vec()).collect())
 }
 
 /// True if `has_types`, or if `by_extension` lists the path's extension.
@@ -901,6 +911,7 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
     );
     let provided = Provided {
         already_read: already_read(cwd, &mut sources.iter().copied()),
+        schema_extensions: schema_extensions(loaders),
         build_files,
         content_mapper_transport: content_mapper_transport(build.content_mappers),
         ..Default::default()
@@ -1073,6 +1084,7 @@ pub(crate) fn check_project_before(
 ) -> bool {
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
+        schema_extensions: schema_extensions(&loaders_of_the_runtime(args)),
         before_read,
         content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
         ..Default::default()

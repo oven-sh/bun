@@ -88,11 +88,19 @@ impl FileStamp {
     };
 }
 
+pub fn is_script_to_host_alone(host: &dyn Host, path: &[u8]) -> bool {
+    ScriptKind::from_file_name(path).is_none() && host.script_kind(path).is_some()
+}
+
 /// The file system and the parser. The bundler has its own implementation of both.
 pub trait Host: Sync {
     /// Returns the file's contents. As in `bun_ast::Source`, a host that already holds them (the
     /// bundler does, for every file it has loaded) lends them without reading or copying anything.
     fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>>;
+    /// The text of a file for which `read` returns what it compiles to.
+    fn read_uncompiled(&self, _path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        None
+    }
     /// Reads a source file of the program. A file that can't be read is loaded as an empty file and
     /// returned by `take_unreadable`.
     fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
@@ -3954,10 +3962,7 @@ impl<'h> Resolver<'h> {
             }
             // According to the host, the file with exactly this name is a source file. For a name that TypeScript
             // knows, `a.ts` and `a.d.ts` come before `a.js`, whatever language that is.
-            let is_source_file = ScriptKind::from_file_name(path).is_none()
-                && self.host.script_kind(path).is_some()
-                && self.is_file(path);
-            let resolved_from_file = match is_source_file {
+            let resolved_from_file = match self.is_source_file_to_host_alone(path) {
                 true => Some(path.to_vec()),
                 false => self.file(path, look),
             };
@@ -4158,6 +4163,12 @@ impl<'h> Resolver<'h> {
         self.with_extensions(path, b"", look)
     }
 
+    fn is_source_file_to_host_alone(&self, path: &[u8]) -> bool {
+        is_script_to_host_alone(self.host, path)
+            && !crate::content_mapper::has_extension_of(&self.options.content_mappers, path)
+            && self.is_file(path)
+    }
+
     /// `loadModuleFromFileNoImplicitExtensions`: the extension in the specifier is removed, and the
     /// extensions it maps to are tried in its place.
     fn load_module_from_file_no_implicit_extensions(
@@ -4168,6 +4179,9 @@ impl<'h> Resolver<'h> {
         let path = strings::without_trailing_slash(candidate);
         let base = strings::last_index_of_char(path, b'/').map_or(0, |i| i + 1);
         let dot = base + strings::last_index_of_char(&path[base..], b'.')?;
+        if look.typescript && self.is_source_file_to_host_alone(candidate) {
+            return Some(candidate.to_vec());
+        }
         // `SplitExtension`. `RemoveFileExtension` removes `.d.ts` as a whole.
         let extra_extension = || {
             let extra = crate::content_mapper::extensions_of(&self.options.content_mappers);

@@ -34,6 +34,9 @@ pub(crate) mod jsc {
 }
 
 // ─── compiling submodules ────────────────────────────────────────────────────
+pub(crate) mod grpc_binding;
+#[path = "GrpcCall.rs"]
+pub(crate) mod grpc_call;
 #[path = "HTTPStatusText.rs"]
 pub(crate) mod http_status_text;
 pub(crate) use http_status_text as HTTPStatusText;
@@ -1472,8 +1475,35 @@ impl<const SSL: bool> NewServer<SSL> {
         let websocket_ptr = self.config.get().websocket.as_ref();
         let user_routes = self.user_routes.get();
 
+        if let Some(h2_app) = h1_app.http2()
+            && user_routes.iter().any(|it| it.route.grpc.is_some())
+            && !(user_routes.iter())
+                .any(|it| it.route.grpc.is_some() && it.route.path.as_bytes() == b"/*")
+        {
+            // A wildcard with a name of its own goes before `/*` and is not replaced by it.
+            (router.for_app(h2_app)).route(None, b"/*grpc", self, |_, req, resp| {
+                grpc_call::on_unknown_method(req, resp);
+            });
+        }
+
         for user_route in user_routes {
             let path = user_route.route.path.as_bytes();
+            if user_route.route.grpc.is_some() {
+                user_route.register(app, path, |_, _, _, _, resp| {
+                    grpc_call::refuse_version(resp.into());
+                });
+                if Self::HAS_H3
+                    && let Some(h3_app) = self.h3_app()
+                {
+                    user_route.register(router.for_app(h3_app), path, |_, _, _, _, resp| {
+                        grpc_call::refuse_version(resp.into());
+                    });
+                }
+                if let Some(h2_app) = h1_app.http2() {
+                    user_route.register(router.for_app(h2_app), path, Self::on_grpc_call);
+                }
+                continue;
+            }
             let is_star_path = path == b"/*";
             if should_add_chrome_devtools_json_route
                 && (path == CHROME_DEVTOOLS_ROUTE || path.starts_with(b"/.well-known/"))
@@ -1721,7 +1751,8 @@ impl<const SSL: bool> NewServer<SSL> {
             )
         };
         if !http2 {
-            return true;
+            let config = self.config.get();
+            return (config.throw_if_routes_need_http2(self.global_this())).is_ok();
         }
         // node:http compat servers and DevServer's HMR/asset routes are HTTP/1-only.
         if is_node_http || has_dev_server {

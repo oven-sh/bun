@@ -1,3 +1,5 @@
+// Env: BUN_JSC_useConcurrentJIT=0
+// Under ASAN the interpreter runs out of stack if the thread that compiles `copy` is late.
 const deep = +process.argv[2] || 4000;
 const base = deep % 97;
 class Chain { left: number; constructor(left: number) { this.left = left; } get deeper(): Row | null { return this.left === 0 ? null : copy(new Chain(this.left - 1)); } }

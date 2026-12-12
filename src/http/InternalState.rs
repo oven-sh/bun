@@ -36,6 +36,9 @@ pub struct InternalState<'a> {
     /// this can happen after await fetch(...) and the body can continue streaming when this is already None
     /// the user will receive only chunks of the body stored in decoded_body
     pub(crate) metadata: Option<HTTPResponseMetadata>,
+    pub(crate) trailers: Option<Box<crate::Headers>>,
+    /// Content-Length, where the response has to go on to the end of its stream for its trailers.
+    pub(crate) length_before_trailers: Option<usize>,
     pub(crate) flags: InternalStateFlags,
 
     pub(crate) transfer_encoding: Encoding,
@@ -144,6 +147,8 @@ impl Default for InternalState<'_> {
         Self {
             response_parser: ResponseParser::default(),
             metadata: None,
+            trailers: None,
+            length_before_trailers: None,
             flags: InternalStateFlags::new(),
             transfer_encoding: Encoding::Identity,
             encoding: Encoding::Identity,
@@ -225,6 +230,10 @@ impl<'a> InternalState<'a> {
         }
     }
 
+    pub(crate) fn declared_length(&self) -> Option<usize> {
+        self.content_length.or(self.length_before_trailers)
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         if self.is_chunked_encoding() {
             return self.flags.received_last_chunk;
@@ -262,7 +271,7 @@ impl<'a> InternalState<'a> {
 
     /// What is yet to be decompressed, rather more, if the rest of the body is like the start.
     pub(crate) fn likely_len_of_rest(&self) -> Option<usize> {
-        let len = (self.content_length).filter(|_| !self.is_chunked_encoding())?;
+        let len = (self.declared_length()).filter(|_| !self.is_chunked_encoding())?;
         let likely = len as f32 * (self.compression_ratio? * 1.25 - 0.15);
         Some((likely as usize).saturating_sub(self.total_decompressed))
     }

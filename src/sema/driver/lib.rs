@@ -47,9 +47,9 @@ pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, Host, ModuleDetection, Options, ParseOptions, ProjectFile, ProjectFiles,
     ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
-    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
-    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
-    typescript_path,
+    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
+    is_script_to_host_alone, join, output_declaration_file_name, parent_directory,
+    run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -2021,6 +2021,8 @@ pub struct Report {
     pub not_installed: Vec<NotInstalled>,
     /// The scripts of pages that checked files import, which aren't in those files' program.
     scripts_elsewhere: Vec<Vec<u8>>,
+    /// The files of the programs that the host compiles.
+    scripts_to_host_alone: Vec<Vec<u8>>,
     /// `UseCaseSensitiveFileNames`
     pub is_case_sensitive: bool,
     /// `--quiet`, which only a command line can set. No diagnostic is printed.
@@ -2081,6 +2083,17 @@ impl Report {
             .count()
     }
 
+    fn drop_diagnostics(&mut self, is_dropped: impl Fn(&Diagnostic) -> bool) {
+        let mut end = self.diagnostics.len();
+        for task in self.tasks.iter_mut().rev() {
+            let start = end.saturating_sub(task.diagnostics);
+            let of_task = self.diagnostics[start..end].iter();
+            task.diagnostics -= of_task.filter(|it| is_dropped(it)).count();
+            end = start;
+        }
+        self.diagnostics.retain(|it| !is_dropped(it));
+    }
+
     /// Adds the result of checking another project. The diagnostics are left unsorted.
     fn merge(&mut self, other: Report) {
         self.diagnostics.extend(other.diagnostics);
@@ -2091,6 +2104,7 @@ impl Report {
         self.globals.extend(other.globals);
         self.listed_files.extend(other.listed_files);
         self.scripts_elsewhere.extend(other.scripts_elsewhere);
+        (self.scripts_to_host_alone).extend(other.scripts_to_host_alone);
         self.resolution_trace.extend(other.resolution_trace);
         self.tasks.extend(other.tasks);
         self.has_bun_types_installed |= other.has_bun_types_installed;
@@ -2162,6 +2176,17 @@ fn without_code(text: &[&[u8]]) -> Diagnostic {
         text,
         ..global(18003, &[""; 0])
     }
+}
+
+fn diagnostic_of_schema(path: &[u8], text: &[u8], error: &bun_protobuf::Error) -> Diagnostic {
+    let (path, text) = match &error.imported_file {
+        Some((path, text)) => (host::from_native(path), &text[..]),
+        None => (path.to_vec(), text),
+    };
+    let (start, end) = (error.start as u32, (error.start + error.len) as u32);
+    let reported = without_code(&[error.message.as_bytes()]);
+    let starts = compute_ecma_line_starts(text);
+    located(&path, text, &starts, start, end, reported)
 }
 
 /// `NewCompilerDiagnostic`
@@ -2512,6 +2537,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         host::Disk::with_already_read(threads, provided.already_read, &project).started_in(&cwd);
     disk.before_read = provided.before_read;
     disk.scripts_of_page = provided.scripts_of_page;
+    disk.schema_extensions = (provided.schema_extensions).unwrap_or_else(|| vec![b".proto".into()]);
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
     disk.content_mapper_processes = provided.content_mapper_transport.map(Processes::new);
@@ -2550,6 +2576,13 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         processes.close();
     }
     let mut then = |mut report: Report| {
+        // Nobody can edit what a schema compiles to, so an old `target` or `lib` is not held against it.
+        report.drop_diagnostics(|it| disk.is_schema(&it.path) && it.found_at.is_none());
+        let mut by_schema = std::mem::take(&mut *disk.schema_errors.lock());
+        let in_programs = report.scripts_to_host_alone.iter();
+        let mut schema_errors = Vec::from_iter(in_programs.filter_map(|it| by_schema.remove(it)));
+        sort_and_deduplicate(&mut schema_errors);
+        report.diagnostics.splice(..0, schema_errors);
         report.is_case_sensitive = disk.is_case_sensitive();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
         report.not_installed =
@@ -4056,6 +4089,9 @@ impl Host for WithOutputs<'_> {
             None => self.disk.read(path),
         }
     }
+    fn read_uncompiled(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        self.disk.read_uncompiled(path)
+    }
     fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
         self.read(path).unwrap_or_else(|| {
             self.unreadable.lock().push(path.to_vec());
@@ -5511,9 +5547,11 @@ fn check_named_files(
     {
         let options = project.options.for_parsing();
         let is_case_sensitive = host.is_case_sensitive();
+        let mappers = &project.options.content_mapper_file_matcher;
         project.options.roots_read_when_named =
             find_files_others_cannot_see(host, &project.files, options, &|file| {
                 is_among(named, &to_path(file, is_case_sensitive))
+                    || is_script_to_host_alone(host, file) && mappers.find(file).is_some()
             });
     }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
@@ -5576,6 +5614,11 @@ fn check_named_files(
     let root = session.arena().alloc(Program::new(session, files));
     let program: &Program = root;
     report.files_loaded = program.files.modules.len();
+    let unmapped = (program.files.modules.iter()).filter(|it| it.content_mapped.is_none());
+    report.scripts_to_host_alone = (unmapped.map(|it| it.file_name()))
+        .filter(|it| is_script_to_host_alone(host, it))
+        .map(<[u8]>::to_vec)
+        .collect();
     report.load_time = started.elapsed();
     if includes_everything
         && let Some(named) = named

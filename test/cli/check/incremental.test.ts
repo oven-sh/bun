@@ -157,6 +157,7 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["an import that no longer decides whether a module has a default", disagreeing, { "user1.ts": prints("x", "./b") }],
     ["a file that another one decides for whether a module has a default", disagreeing, { "user2.ts": ["never", "1"] }],
     ["a file that begins to ask whether a module has a default", { ...disagreeing, "user1.ts": `import * as ns from "./b";\nns.x;` }, { "user1.ts": all("./b") }],
+    ["such a file that reads a private member of a file that also changes", { ...disagreeing, "tsconfig.json": config({ module: "esnext", moduleResolution: "bundler", noUnusedLocals: true }), "a1.ts": `import "./user1";\nexport class C { private p = 1 }`, "a2.ts": `import "./user2";\nexport class C { private p = 1 }`, "user1.ts": `// @ts-nocheck\nimport * as ns from "./b";\nimport { C } from "./a1";\nnew C();`, "user2.ts": `import { C } from "./a2";\nnew C().p;\n${all("./equals")}` }, { "a1.ts": ["1 }", "2 }"], "user1.ts": `import { C } from "./a1";\nnew C().p;\n${all("./b")}` }],
     ["an `export =` of a module that other files import", { ...disagreeing, "equals.ts": disagreeing["equals.ts"].replace("= b", "= other"), "user0.ts": all("./equals") }, { "equals.ts": ["export = other", "export = b"] }],
     ["an `export =` that becomes that of another module", { ...disagreeing, "user0.ts": all("./equals") }, { "equals.ts": ["export = b", "export = other"] }],
     ["another file that decides whether a module has a default", disagreeing, { "user0.ts": all("./equals") }],

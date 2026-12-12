@@ -747,9 +747,8 @@ impl Checker<'_, '_> {
             && !self.discard_if_ahead()
         {
             let mut sharing = self.p.files_that_share_errors.lock();
-            if sharing.insert(file) {
-                sharing.extend(self.files().files_disputing_synthetic_defaults());
-            }
+            sharing.insert(file);
+            sharing.extend(self.files().files_disputing_synthetic_defaults());
         }
     }
 

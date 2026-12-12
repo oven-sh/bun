@@ -297,7 +297,7 @@ const users = new Thread(() => {
 }).join();
 ```
 
-On macOS, or with SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
+With SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`. On macOS the same applies once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension.
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 

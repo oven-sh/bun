@@ -168,11 +168,92 @@ static void countHeldSqliteMutexes()
 #endif
 }
 
+static bool mayParkInSqlite(JSC::VM* vm)
+{
+    return vm && vm->isThreadVM() && vm->entryScope && !Bun::sqliteScriptIsForbidden
+        && !vm->exceptionForInspection() && vm->heap.mutatorState() == JSC::MutatorState::Running && !vm->heap.isDeferred();
+}
+
+#if LAZY_LOAD_SQLITE
+static thread_local bool assumesSharedCache;
+
+static void assumeSharedCache()
+{
+    assumesSharedCache = true;
+    // Those that are parked may have locks, for which this Thread could now only wait without parking.
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    while (Bun::numberOfThreadsParkedInSqlite && mayParkInSqlite(vm) && !vm->hasPendingTermination() && JSC::ThreadScheduler::waitForEvents(*vm, -1, 1_ms)) {
+    }
+}
+
+// The name of the file is an expression there, so it may be any URI.
+static bool mayAttachDatabase(const char* sql)
+{
+    if (!sql)
+        return false;
+    bool hasVacuum = false;
+    while (*sql) {
+        size_t length = 0;
+        while (isASCIIAlphanumeric(sql[length]) || sql[length] == '_')
+            ++length;
+        StringView word { std::span { sql, length } };
+        if (equalLettersIgnoringASCIICase(word, "attach"_s) || (hasVacuum && equalLettersIgnoringASCIICase(word, "into"_s)))
+            return true;
+        hasVacuum |= equalLettersIgnoringASCIICase(word, "vacuum"_s);
+        sql += std::max<size_t>(length, 1);
+    }
+    return false;
+}
+
+// The system's library may be in use already, which is too late to replace its mutexes. Only that of a shared cache is held
+// around a busy or progress handler, so those park until a Thread of the VM makes a call that may open such a cache.
+static void watchForSharedCaches()
+{
+    static auto* open = lazy_sqlite3_open_v2;
+    lazy_sqlite3_open_v2 = [](const char* path, sqlite3** db, int flags, const char* vfs) {
+        const char* parameters = path ? strchr(path, '?') : nullptr;
+        if ((flags & SQLITE_OPEN_SHAREDCACHE) || (parameters && (strstr(parameters, "cache=shared") || strchr(parameters, '%'))))
+            assumeSharedCache();
+        return open(path, db, flags, vfs);
+    };
+    static auto* exec = lazy_sqlite3_exec;
+    lazy_sqlite3_exec = [](sqlite3* db, const char* sql, auto... rest) {
+        if (mayAttachDatabase(sql))
+            assumeSharedCache();
+        return exec(db, sql, rest...);
+    };
+    // Not the text that is passed, which is all the rest of a script.
+    static constexpr auto didPrepare = [](int result, sqlite3_stmt** statement) {
+        if (result == SQLITE_OK && *statement && mayAttachDatabase(sqlite3_sql(*statement)))
+            assumeSharedCache();
+        return result;
+    };
+    static auto* prepareV2 = lazy_sqlite3_prepare_v2;
+    lazy_sqlite3_prepare_v2 = [](sqlite3* db, const char* sql, int size, sqlite3_stmt** statement, const char** tail) {
+        return didPrepare(prepareV2(db, sql, size, statement, tail), statement);
+    };
+    static auto* prepareV3 = lazy_sqlite3_prepare_v3;
+    lazy_sqlite3_prepare_v3 = [](sqlite3* db, const char* sql, int size, unsigned flags, sqlite3_stmt** statement, const char** tail) {
+        return didPrepare(prepareV3(db, sql, size, flags, statement, tail), statement);
+    };
+    static auto* loadExtension = lazy_sqlite3_load_extension;
+    if (!loadExtension)
+        return;
+    lazy_sqlite3_load_extension = [](auto... arguments) {
+        assumeSharedCache();
+        return loadExtension(arguments...);
+    };
+}
+#else
+static constexpr bool assumesSharedCache = false;
+static void watchForSharedCaches() {}
+#endif
+
 static bool tryLetOtherThreadsOfVMRun(Seconds duration)
 {
     JSC::VM* vm = JSC::VMGroup::currentVM();
-    if (LAZY_LOAD_SQLITE || !vm || !vm->isThreadVM() || !vm->entryScope || numberOfHeldSqliteMutexes || Bun::sqliteScriptIsForbidden
-        || vm->exceptionForInspection() || vm->heap.mutatorState() != JSC::MutatorState::Running || vm->heap.isDeferred())
+    if (assumesSharedCache || numberOfHeldSqliteMutexes || !mayParkInSqlite(vm))
+
         return false;
     ++Bun::numberOfThreadsParkedInSqlite;
     // An event ends the wait early, and the busy handler adds up what it has asked for.
@@ -188,7 +269,7 @@ int Bun::pollDuringSqliteQuery(void*)
     static thread_local MonotonicTime endOfTimeSlice;
     JSC::VM* vm = JSC::VMGroup::currentVM();
     auto* state = vm ? Bun::threadState(*vm) : nullptr;
-    if (state && !state->mayHaveSharedCacheOfSQLite && MonotonicTime::now() >= endOfTimeSlice && tryLetOtherThreadsOfVMRun(0_s))
+    if (state && (LAZY_LOAD_SQLITE || !state->mayHaveSharedCacheOfSQLite) && MonotonicTime::now() >= endOfTimeSlice && tryLetOtherThreadsOfVMRun(0_s))
         endOfTimeSlice = MonotonicTime::now() + Seconds::fromMicroseconds(JSC::Options::jsThreadTimeSlice());
     JSC::BlockingScope blocking;
     return state && vm->entryScope && vm->groupMember()->isTerminated.load();
@@ -208,6 +289,8 @@ extern "C" void Bun__initializeSQLite()
         enableFastMallocForSQLite();
         if (JSC::threadsEnabled()) {
             countHeldSqliteMutexes();
+            watchForSharedCaches();
+
             // The thread whose transaction a busy handler waits for may need this VM or a collection to finish it.
             sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
             static auto* sleep = vfs->xSleep;

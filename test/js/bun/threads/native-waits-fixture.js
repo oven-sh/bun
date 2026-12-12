@@ -32,6 +32,17 @@ function createDatabase() {
   return path;
 }
 
+async function queryTogether(open) {
+  const path = createDatabase();
+  const query = () => open(path).prepare(countTo(1e5, ", t")).get().count;
+  assert.deepStrictEqual(await together(...Array(10).fill(query)), Array(10).fill(1e5));
+}
+
+function attachShared(database, path) {
+  database.prepare("attach ? as other").run(`file:${path}?cache=shared`);
+  return database;
+}
+
 const library = () =>
   dlopen(process.env.LIBRARY, {
     address_of_errno: { returns: "ptr" },
@@ -92,6 +103,8 @@ const cases = {
   },
 
   async "SQLite: the other Threads run during a query"() {
+    // If this fails, the queries would outlive the test and keep the machine busy.
+    setTimeout(() => process.kill(process.pid, "SIGKILL"), 300_000).unref();
     const haveStarted = barrier(waysToOpen.length + 10);
     for (const open of waysToOpen) {
       new Thread(() => {
@@ -107,13 +120,24 @@ const cases = {
     await together(...Array(10).fill(nap));
   },
 
-  async "SQLite: long queries on a shared cache"() {
-    const path = createDatabase();
-    const query = () => openWith(SQLITE_OPEN_SHAREDCACHE)(path).prepare(countTo(1e5, ", t")).get().count;
-    assert.deepStrictEqual(await together(...Array(10).fill(query)), Array(10).fill(1e5));
-  },
+    "SQLite: long queries on a shared cache": () => queryTogether(openWith(SQLITE_OPEN_SHAREDCACHE)),
 
-  async "SQLite: a busy handler that cannot give way waits for a Thread that computes"() {
+
+    "SQLite: a shared cache from a URI": () => queryTogether(path => new DatabaseSync(`file:${path}?cache=shared`)),
+  "SQLite: a shared cache from an escaped URI": () =>
+    queryTogether(path => new DatabaseSync(`file:${path}?%63ache=shared`)),
+  "SQLite: a shared cache that a script attaches": () =>
+    queryTogether(path => {
+      const database = new DatabaseSync(":memory:");
+      database.exec(`select 1;/**/AtTaCh'file:${path}?cache=' || 'shared' as other`);
+      return database;
+    }),
+  "SQLite: a shared cache that a statement of node:sqlite attaches": () =>
+    queryTogether(path => attachShared(new DatabaseSync(":memory:"), path)),
+  "SQLite: a shared cache that a statement of bun:sqlite attaches": () =>
+    queryTogether(path => attachShared(openWith(constants.SQLITE_OPEN_URI)(":memory:"), path)),
+
+async "SQLite: a busy handler that cannot give way waits for a Thread that computes"() {
     const spin = () => {
       for (const end = Date.now() + 50; Date.now() < end;);
     };
@@ -138,7 +162,23 @@ const cases = {
     }
   },
 
-  async "FFI: a call waits for another Thread"() {
+    async "SQLite: the first shared cache is opened during the query of another Thread"() {
+    const [path, state] = [createDatabase(), { hasBegun: 0 }];
+    const hold = () => {
+      const database = new Database(path);
+      database.exec("pragma busy_timeout = 20000; pragma synchronous = off; begin immediate");
+      Atomics.store(state, "hasBegun", 1);
+      Atomics.notify(state, "hasBegun");
+      database.exec(`${countTo(2e5)}; commit`);
+    };
+    const wait = () => {
+      Atomics.wait(state, "hasBegun", 0);
+      openWith(SQLITE_OPEN_SHAREDCACHE)(path).exec("pragma busy_timeout = 20000; begin immediate; commit");
+    };
+    await together(hold, wait);
+  },
+
+async "FFI: a call waits for another Thread"() {
     const [{ wait_until }, turn] = [library(), new Int32Array(1)];
     const passOn = i => {
       for (let round = 0; round < 5; round++) {

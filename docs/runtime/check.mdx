@@ -291,6 +291,7 @@ As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` o
 | Nothing                                                                  | Nothing                                            |
 | The body of a function that has a return type or returns JSX elements    | That file                                          |
 | An export, or a declaration that it refers to                            | That file, and the files that depend on the export |
+| An import that changes the order in which files load                     | Every file                                         |
 | A global declaration, a module augmentation, an option, or Bun's version | Every file                                         |
 
 Pass `--timing` to see how many files Bun checked. Pass `--force` to check all of them.

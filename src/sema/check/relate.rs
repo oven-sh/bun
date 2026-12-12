@@ -6082,17 +6082,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 _ => false,
             };
-            // The members of a type without type parameters have one instantiation, which its first use has created.
-            let is_own_this = |pair: &(TypeId, TypeId)| match (self.data(pair.0), self.data(pair.1))
-            {
-                (TypeData::ThisParam(owner), TypeData::Ref { target, args }) => {
-                    owner == target && args.actual().is_some_and(|it| it.is_empty())
-                }
-                _ => false,
-            };
             is_argument
-                && (self.types().mapping(mapper).iter())
-                    .all(|pair| pair.0 == pair.1 || is_own_this(pair))
+                && (self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
                 && self.reports_semantic_errors(file)
         };
         stacks.into_iter().any(|stack| {

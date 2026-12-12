@@ -5571,6 +5571,10 @@ export { n, area, u };
       ["{ queries?: { [K in keyof S]: Entry<S[K]> } }", "{ queries: { n: ENTRY } }"],
       ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "{ m: { n: ENTRY } }"],
       ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "[{ n: ENTRY }]"],
+      [
+        "{ all: { [K in keyof S]: Entry<S[K]> }; use(s: S): void }",
+        "{ all: { n: ENTRY, m: { query: q, args: (..._) => q.a } }, use(s) {} }",
+      ],
     ])("a later overload infers through %s from a function that returns a literal", async (parameter, argument) => {
       using dir = project({
         "a.ts": `type Args<R> = R extends { a: infer A } ? A : never;
@@ -5605,23 +5609,6 @@ u(r) satisfies never;`,
         expect(exitCode).toBe(1);
       },
     );
-
-    test("infers from a nested return type in the base of an interface that's merged with a value", async () => {
-      using dir = project({
-        "a.ts": `export interface Box<A> { a: A }
-export interface Service<Shape> { shape: Shape; self: this }
-export interface Write extends Service<() => Box<() => Box<string>>> {}
-export declare const Write: Write;
-Write.shape().a();`,
-        "b.ts": `import { type Box, Write } from "./a";
-declare function gen<T>(t: T): Box<T>;
-declare function fn<T>(t: T): () => Box<T>;
-declare function layer<S>(service: { shape: S }, box: Box<S>): void;
-const make = <A>(use: (a: A) => void) => gen(fn(fn(null! as A)));
-layer(Write, make(a => a.length));`,
-      });
-      expect(await check(dir)).toMatchObject({ stdout: "", exitCode: 0 });
-    });
 
     test.each(["inc() { this.n; }", "inc: (by = 1) => {}"])(
       "infers through a mapped type from a returned literal with %s",

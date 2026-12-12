@@ -1259,7 +1259,7 @@ fn first_argument_of_last_call(hir: &File<'_>) -> ExprId {
     });
     let args = match hir[calls[calls.len() - 1]].kind {
         ExprKind::Call(call) => hir[call].args,
-        ExprKind::ImportCall { args } => args,
+        ExprKind::ImportCall { args, .. } => args,
         kind => panic!("{kind:?} is no call"),
     };
     hir.id_at(args, 0)
@@ -2750,6 +2750,8 @@ const ANSWERS_OF_RESOLVERS_THAT_ARE_NOT_FOLLOWED: &[&str] = &[
     "export {}; await import(new URL(x, import.meta.url));",
     "export {}; await import(new URL('/a.js', import.meta.url));",
     "export {}; await import(new URL('./a.js?b', import.meta.url));",
+    "export {}; await import(new URL('./%5Ba%5D.js', import.meta.url));",
+    "export {}; await import(new URL('./a%2Fb.js', import.meta.url));",
     "export {}; await import(new URL('https://a/' + x, import.meta.url));",
     "export {}; await import(new URL('./a.js', import.meta.url).search);",
     "export {}; await import(import.meta.resolve('a') + x);",
@@ -3325,6 +3327,11 @@ const MODULE_RELATIVE_READS: &[(&str, &str, &[&str])] = &[
         "a.mjs",
         "import { readFileSync } from 'node:fs'; import { join } from 'node:path'; readFileSync(join(process.cwd(), 'a.txt'));",
         &[],
+    ),
+    (
+        "a.mjs",
+        "import { readFileSync } from 'node:fs'; readFileSync(new URL('./[a].txt', import.meta.url).pathname); readFileSync(new URL('./b c.txt', import.meta.url)); readFileSync(new URL('./d%20e.txt', import.meta.url)); readFileSync(new URL('./f g.txt', import.meta.url).pathname); readFileSync(new URL('./h%20i.txt', import.meta.url).pathname);",
+        &["./[a].txt", "./b c.txt", "./d e.txt"],
     ),
     (
         "a.mjs",

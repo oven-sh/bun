@@ -6,14 +6,14 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use crate::arena::{self, Contents, Span};
 use crate::cell::{Link, Plain};
-use crate::class::{self, CLASSES, HUGE, PADDED_CLASSES, RUN_CLASSES, SLAB_CLASSES, SLABS};
+use crate::class::{self, CLASSES, HUGE, PADDED_CLASSES, SLAB_CLASSES, SLABS};
 use crate::heap::{Heap, MAIN};
 use crate::list::{List, Ring};
 use crate::meta::{Pool, PoolLinks, Pooled, Record};
 use crate::page::Page;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bitmap, bits, cpu, huge, orphans, os, run, slab};
+use crate::{bitmap, bits, cpu, domain, huge, orphans, os, run, slab};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
@@ -55,7 +55,7 @@ pub(crate) struct Shard {
     /// Slices that were not resident, since `will_grow` last went through the slabs.
     growth: AtomicUsize,
     pub(crate) pages_created: [AtomicU32; HUGE + 1],
-    pub(crate) large_bytes_allocated: [AtomicU64; RUN_CLASSES + 1],
+    pub(crate) large_bytes_allocated: [AtomicU64; HUGE - SLAB_CLASSES + 1],
 }
 
 impl Record for Shard {}
@@ -106,7 +106,10 @@ impl Shard {
 
     #[inline(always)]
     pub(crate) fn allocate(&self, size: usize, align: usize, zero: bool) -> Option<Block> {
-        let class = class::of(size, align);
+        let class = match self.heap().typed.get_relaxed() {
+            Some(_) if domain::ENABLED => class::of_typed(size, align),
+            _ => class::of(size, align),
+        };
         // A block of less than a unit would waste most of its gap.
         let in_gap = || (size >= class::UNIT).then(|| run::allocate_in_gap(self, size, align))?;
         match SLABS.get(class) {
@@ -198,19 +201,20 @@ impl Shard {
         least: usize,
         most: usize,
     ) -> Option<(&'static Page, Contents)> {
-        let (me, arena) = (os::tls::get(), self.heap().arena.get());
+        let (me, is_confined) = (os::tls::get(), self.heap().is_confined());
         let order = bitmap::order_for(class);
         let is_first = class < SLAB_CLASSES && self.cursor(class).pages_added.get() == 0;
         let is_light = is_first && me.heavy_classes.get() & (1 << class) == 0;
         // Other heaps come and go too fast to fault in new memory for each.
         let may_stay_empty = is_light && self.heap().is_main();
-        let spare = (most == 1 && arena.is_none())
-            .then(|| me.spares.take(order, is_light, !may_stay_empty));
+        let spare =
+            (most == 1 && !is_confined).then(|| me.spares.take(order, is_light, !may_stay_empty));
         let (span, contents) = match spare.flatten() {
             Some(spare) => spare,
             None => {
-                let has_last_resort = class < SLAB_CLASSES && arena.is_none();
-                let claim = arena::claim(arena, least, most, may_stay_empty)
+                let has_last_resort = class < SLAB_CLASSES && !is_confined;
+                let source = self.heap().source(class, least)?;
+                let claim = arena::claim(source, least, most, may_stay_empty)
                     .or_else(|| has_last_resort.then(arena::claim_as_last_resort)?)?;
                 (claim.span, claim.contents)
             }
@@ -331,8 +335,7 @@ impl Shard {
     /// Puts a page that is not current where it belongs now.
     pub(crate) fn file(&self, page: &'static Page) {
         loop {
-            let is_shared = page.merge_all();
-            if is_shared {
+            if page.merge_all() {
                 self.slices_filled.set(0);
             }
             let Some((list, countdown)) = page.destination().or_else(|| self.keep_empty(page))
@@ -341,9 +344,6 @@ impl Shard {
                 return;
             };
             self.put(page, list, countdown);
-            if !is_shared {
-                return;
-            }
             page.publish_list(list);
             if !page.has_remote.load(SeqCst) || page.destination().is_some_and(|it| it.0 == list) {
                 return;
@@ -354,6 +354,9 @@ impl Shard {
     #[inline]
     fn keep_empty(&self, page: &Page) -> Option<(List, usize)> {
         let class = Some(page.class()).filter(|&it| it > SLAB_CLASSES)?;
+        if class::fixed_index(class).is_some() {
+            return None;
+        }
         let list = List::of_runs(class, run::EMPTY_BIN);
         let size = (self.ring(list).len() + 1) * page.span().size();
         (size <= self.thread.get()?.buffers_to_keep()).then_some((list, 1))

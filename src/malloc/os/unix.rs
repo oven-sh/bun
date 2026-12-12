@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 
 use super::{ProcessInfo, Purged};
 use crate::cell::Plain;
+#[cfg(target_os = "linux")]
+use crate::domain;
 use crate::options::Opt;
 use crate::thread::Thread;
 
@@ -71,14 +73,40 @@ unsafe extern "C" {
     pub(crate) safe fn _IO_list_resetlock();
 }
 
+/// It does where the executable exports `malloc`.
+#[cfg(target_env = "gnu")]
+pub(crate) fn does_c_library_allocate_here() -> bool {
+    // Inside glibc, these only call `malloc` and `free`.
+    unsafe extern "C" {
+        safe fn __sched_cpualloc(count: usize) -> *mut c_void;
+        fn __sched_cpufree(set: *mut c_void);
+    }
+    let set = __sched_cpualloc(1);
+    let is_here = crate::mi_is_in_heap_region(set);
+    // SAFETY: it was just allocated.
+    unsafe { __sched_cpufree(set) };
+    is_here
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe extern "C" {
+    /// Preloaded libraries wrap the name without the underscores.
+    #[cfg_attr(target_env = "gnu", link_name = "__getauxval")]
+    safe fn getauxval(kind: libc::c_ulong) -> libc::c_ulong;
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn init() {
+    let _errno = keep_errno();
+    PAGE_SIZE.set(getauxval(libc::AT_PAGESZ) as usize);
+    // SAFETY: that is the value it asks for.
+    unsafe { super::vdso::init(getauxval(libc::AT_SYSINFO_EHDR) as usize) };
+}
+
+#[cfg(any(not(target_os = "linux"), miri))]
 pub(crate) fn init() {
     // SAFETY: no preconditions.
-    PAGE_SIZE.set(unsafe {
-        cfg_select! {
-            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
-            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
-        }
-    });
+    PAGE_SIZE.set(unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize });
 }
 
 pub(crate) fn create_exit_key() {
@@ -169,6 +197,11 @@ fn tag() -> c_int {
 }
 
 fn map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Option<usize> {
+    try_map(hint, size, protection, flags).ok()
+}
+
+/// Returns `errno` if it fails.
+fn try_map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Result<usize, c_int> {
     let _errno = keep_errno();
     // `PROT_MAX`, which may otherwise be implied to be `protection`.
     #[cfg(target_os = "freebsd")]
@@ -185,7 +218,10 @@ fn map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Option<usiz
             0,
         )
     };
-    (start != libc::MAP_FAILED).then(|| start.expose_provenance())
+    match start {
+        libc::MAP_FAILED => Err(errno().get()),
+        start => Ok(start.expose_provenance()),
+    }
 }
 
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
@@ -205,6 +241,144 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
         }
         _ => map(hint, size, protection, 0),
     }
+}
+
+/// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
+/// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
+#[cfg(target_os = "linux")]
+pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
+    const USUAL: usize = 128 << 20;
+    /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
+    static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+    let limit = |resource| {
+        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
+        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
+        let (is_known, limit) = unsafe {
+            let is_known = libc::getrlimit(resource, limit.as_mut_ptr()) == 0;
+            (is_known, limit.assume_init().rlim_cur)
+        };
+        (is_known && limit != libc::RLIM_INFINITY).then_some(limit as usize)
+    };
+    // With the fields of `/proc/self/statm` that count towards them.
+    let limits = [(limit(libc::RLIMIT_AS), 0), (limit(libc::RLIMIT_DATA), 5)];
+    if limits.iter().all(|(limit, _)| limit.is_none()) {
+        return usize::MAX;
+    }
+    let mut buffer = [0; 128];
+    let text = File::open(c"/proc/self/statm").map(|it| it.read(&mut buffer).len());
+    let text = text.and_then(|length| core::str::from_utf8(&buffer[..length]).ok());
+    let inside: usize = domain::MAPPED.iter().map(|it| it.get()).sum();
+    let left = |(limit, field): (Option<usize>, usize)| {
+        let (limit, outside) = (limit?, &OUTSIDE[field]);
+        let field = text.and_then(|it| it.split_ascii_whitespace().nth(field));
+        // Without `/proc`, or a file descriptor for it, what is in no domain counts as at least a quarter.
+        let used = match field.and_then(|it| it.parse::<usize>().ok()) {
+            Some(pages) => {
+                outside.set((pages * page_size()).saturating_sub(inside));
+                pages * page_size()
+            }
+            None => inside + outside.get().max(limit / 4),
+        };
+        let kept = USUAL.min(limit / 8).max(limit / 32);
+        let kept = match mapped {
+            None => kept / 2,
+            Some(mapped) if mapped <= kept / 2 => kept,
+            Some(_) => kept + kept.min(limit / 16),
+        };
+        Some(limit.saturating_sub(used + kept))
+    };
+    limits
+        .into_iter()
+        .filter_map(left)
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+/// Makes a range accessible in which nothing is mapped. One thread at a time calls this.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_at(
+    start: usize,
+    size: usize,
+    purpose: super::MapFor,
+) -> Result<(), super::MapError> {
+    use super::MapError::{NoMemory, Occupied};
+    use super::MapFor::{FirstOfSize, LargeBlocks};
+    /// How much to map before looking at the limits again.
+    const STEP: usize = 16 << 20;
+    /// The caller of `malloc` for a small block seldom copes with a failure. So when the limit is near, each domain still
+    /// gets this much for them, from a half of what is kept. What fills one domain leaves the others theirs.
+    const FOR_SMALL_BLOCKS: usize = 16 << 20;
+    static TAKEN: [AtomicUsize; domain::COUNT] = [const { AtomicUsize::new(0) }; domain::COUNT];
+    /// A domain that has less than this gets it if the system does: without its first blocks a process does not start.
+    const FOR_FIRST_BLOCKS: usize = 1 << 20;
+    /// All domains together get this much more for `FirstOfSize`, if the system has it.
+    const FOR_FIRST_OF_SIZE: usize = 16 << 20;
+    static TAKEN_FOR_FIRST: AtomicUsize = AtomicUsize::new(0);
+    /// What any domain may still map.
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let domain = domain::of(start).unwrap_or(0);
+    let mapped = domain::MAPPED[domain].get() + size;
+    if mapped > FOR_FIRST_BLOCKS && size > LEFT.get() {
+        if size <= address_space_left(Some(mapped)) {
+            TAKEN[domain].set(0);
+            TAKEN_FOR_FIRST.set(0);
+            LEFT.set((address_space_left(Some(usize::MAX)).min(STEP)).max(size));
+        } else if purpose == FirstOfSize && TAKEN_FOR_FIRST.get() + size <= FOR_FIRST_OF_SIZE {
+            TAKEN_FOR_FIRST.set(TAKEN_FOR_FIRST.get() + size);
+        } else {
+            let taken = TAKEN[domain].get() + size;
+            let room = address_space_left(None);
+            // More while there is plenty: the mark stack of a collection is small blocks.
+            let is_largest = domain::MAPPED.iter().all(|it| it.get() <= mapped);
+            let most = match is_largest {
+                true => FOR_SMALL_BLOCKS,
+                false => (room / 4).clamp(FOR_SMALL_BLOCKS, 2 * FOR_SMALL_BLOCKS),
+            };
+            if purpose == LargeBlocks || taken > most || size > room {
+                return Err(NoMemory);
+            }
+            TAKEN[domain].set(taken);
+            LEFT.set(size);
+        }
+    }
+    let flags = libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE;
+    let mapped = try_map(start, size, libc::PROT_READ | libc::PROT_WRITE, flags);
+    let mapped = mapped.map_err(|error| {
+        LEFT.set(0);
+        match error {
+            libc::EEXIST => Occupied,
+            _ => NoMemory,
+        }
+    })?;
+    if mapped != start {
+        LEFT.set(0);
+        // Linux before 4.17 does not know the flag.
+        // SAFETY: the mapping was just made.
+        unsafe { release(mapped, size) };
+        return Err(Occupied);
+    }
+    LEFT.set(LEFT.get().saturating_sub(size));
+    domain::MAPPED[domain].set(domain::MAPPED[domain].get() + size);
+    if !Opt::AllowThp.is_on() {
+        // SAFETY: the mapping was just made.
+        unsafe { advise(start, size, libc::MADV_NOHUGEPAGE) };
+    }
+    Ok(())
+}
+
+/// How many mappings the sparse arenas may have before they stop unmapping what is free. The system has a limit, and a
+/// mapping that is taken apart counts as two.
+#[cfg(target_os = "linux")]
+pub(crate) fn max_stretches() -> usize {
+    static ANSWER: AtomicUsize = AtomicUsize::new(0);
+    if ANSWER.get() == 0 {
+        let mut buffer = [0; 32];
+        let text = File::open(c"/proc/sys/vm/max_map_count").map(|it| it.read(&mut buffer));
+        let text = text.and_then(|it| core::str::from_utf8(it).ok());
+        let limit = text.and_then(|it| it.trim().parse().ok()).unwrap_or(65_530);
+        ANSWER.set((limit / 4usize).max(1));
+    }
+    ANSWER.get()
 }
 
 /// Committed.
@@ -237,6 +411,14 @@ pub(crate) fn reserve_large(_size: usize, _page_size: usize) -> Option<usize> {
     }
 }
 
+/// Fails if the process would have too many mappings.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn unmap(start: usize, size: usize) -> bool {
+    let _errno = keep_errno();
+    // SAFETY: the caller is done with the range.
+    unsafe { libc::munmap(at(start), size) == 0 }
+}
+
 pub(crate) unsafe fn release(start: usize, size: usize) {
     // Miri cannot unmap part of a mapping.
     if size != 0 && !cfg!(miri) {
@@ -249,7 +431,15 @@ pub(crate) unsafe fn release(start: usize, size: usize) {
 unsafe fn set_access(start: usize, size: usize, protection: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the range is the caller's.
-    cfg!(miri) || unsafe { libc::mprotect(at(start), size, protection) } == 0
+    let call = || unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => {
+                system_call(libc::SYS_mprotect, [start, size, protection as usize, 0])
+            }
+            _ => libc::mprotect(at(start), size, protection),
+        }
+    };
+    cfg!(miri) || call() == 0
 }
 
 pub(crate) unsafe fn commit(start: usize, size: usize, _may_wait: bool) -> bool {
@@ -265,7 +455,15 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
 unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the caller can do without the contents, unless the advice keeps them.
-    !cfg!(miri) && unsafe { libc::madvise(at(start), size, advice) } == 0
+    let call = || unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => {
+                system_call(libc::SYS_madvise, [start, size, advice as usize, 0])
+            }
+            _ => libc::madvise(at(start), size, advice),
+        }
+    };
+    !cfg!(miri) && call() == 0
 }
 
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
@@ -302,8 +500,36 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
     (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
+/// How many of `count` units, from the last on, seem to have no pages. Only a hint.
+/// It times a read of each, to tell a page fault without `mincore`.
+///
+/// # Safety
+/// The range must be whole system pages that are readable and the caller's.
+pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usize {
+    const FASTEST_FAULT_NS: u64 = 200;
+    if !cfg!(all(target_os = "linux", not(miri))) {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
+    let before = nanoseconds();
+    let zeros = (0..count).rev().take_while(is_zero).count();
+    if zeros == 0 {
+        return 0;
+    }
+    // Some clocks take longer to read than a fault does.
+    let (after, again) = (nanoseconds(), nanoseconds());
+    let did_fault = 2 * after > before + again + (zeros as u64 + 2) * FASTEST_FAULT_NS;
+    if did_fault { zeros } else { 0 }
+}
+
+pub(crate) fn may_have_room_to_commit(_size: usize) -> bool {
+    true
+}
+
 /// The range stays accessible.
 pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
+    debug_assert!((start | size).is_multiple_of(page_size()));
     // SAFETY: the caller can do without the contents.
     let is_zeroed = unsafe {
         cfg_select! {
@@ -344,20 +570,27 @@ pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
 
 /// Monotonic milliseconds.
 pub(crate) fn now() -> u64 {
+    nanoseconds() / 1_000_000
+}
+
+fn nanoseconds() -> u64 {
     let mut time = MaybeUninit::<libc::timespec>::zeroed();
     // SAFETY: `time` is writable, and all zeros is a `timespec`.
     let time = unsafe {
         let (clock, out) = (libc::CLOCK_MONOTONIC, time.as_mut_ptr());
         cfg_select! {
-            all(target_os = "linux", not(miri)) => system_call(
-                libc::SYS_clock_gettime,
-                [clock as usize, out.expose_provenance(), 0, 0],
-            ),
+            all(target_os = "linux", not(miri)) => match super::vdso::clock_gettime() {
+                Some(call) => call(clock, &mut *out) as isize,
+                None => system_call(
+                    libc::SYS_clock_gettime,
+                    [clock as usize, out.expose_provenance(), 0, 0],
+                ),
+            },
             _ => libc::clock_gettime(clock, out),
         };
         time.assume_init()
     };
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 /// Other threads run until the process is gone.
@@ -529,13 +762,15 @@ pub(crate) fn random() -> u64 {
 
 /// Whether the process has more rights than whoever made its environment.
 pub(crate) fn is_elevated() -> bool {
-    // SAFETY: no preconditions.
-    unsafe {
-        cfg_select! {
-            any(target_os = "linux", target_os = "android") => {
-                libc::getauxval(libc::AT_SECURE) != 0
-            }
-            _ => libc::issetugid() != 0,
+    cfg_select! {
+        all(target_os = "linux", not(miri)) => getauxval(libc::AT_SECURE) != 0,
+        any(target_os = "linux", target_os = "android") => {
+            // SAFETY: no preconditions.
+            unsafe { libc::getauxval(libc::AT_SECURE) != 0 }
+        }
+        _ => {
+            // SAFETY: no preconditions.
+            unsafe { libc::issetugid() != 0 }
         }
     }
 }

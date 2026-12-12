@@ -1150,6 +1150,8 @@ pub struct TypeChecked<'a, 'i> {
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
     /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
     pub values: &'i [(&'a [u8], Vec<u8>)],
+    /// The `Bun.build` that this is for, which its VM may cancel during the check.
+    pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
     /// `output_dir`
     pub outdir: &'a [u8],
     /// `None`: nothing is bundled.

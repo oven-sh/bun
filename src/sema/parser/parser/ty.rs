@@ -24,6 +24,14 @@ fn flags_of_type_member_name(name_token: T, name_kind: NameKind, key: PropKey) -
     }
 }
 
+/// `parseEntityName`'s `allowPrivateName`
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PrivateNames {
+    /// `typeof a.#b`
+    Allowed,
+    Rejected,
+}
+
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn add_type(&mut self, kind: TypeNodeKind, pos: u32, end: u32) -> TypeNodeId {
@@ -440,10 +448,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn type_operator(&mut self) -> TypeNodeId {
         let start = self.pos();
         match self.token() {
+            // `isContextualTypePrefixKeyword`: "A dot after a contextual type prefix starts a qualified name."
+            T::KeyOf | T::Unique | T::Readonly | T::Infer if self.is_before_dot() => {}
             T::KeyOf => {
                 self.next();
                 let operand = self.nested_type_operator();
-                self.finish_type(TypeNodeKind::Keyof(operand), start)
+                return self.finish_type(TypeNodeKind::Keyof(operand), start);
             }
             T::Readonly => {
                 self.next();
@@ -457,13 +467,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 {
                     oxc::readonly_type(&mut self.f.diagnostics, start);
                 }
-                self.finish_type(TypeNodeKind::Readonly(operand), start)
+                return self.finish_type(TypeNodeKind::Readonly(operand), start);
             }
             T::Unique => {
                 self.next();
                 let operand_start = self.pos();
                 let operand = self.nested_type_operator();
-                match self.f.types.last() {
+                return match self.f.types.last() {
                     Some(&TypeNode {
                         kind: TypeNodeKind::Keyword(Keyword::Symbol),
                         pos,
@@ -474,16 +484,21 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     }
                     // `checkGrammarTypeOperatorNode` reports it.
                     _ => self.finish_type(TypeNodeKind::Unique(operand), start),
-                }
+                };
             }
-            T::Infer => self.infer_type(),
-            _ => {
-                let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
-                let ty = self.postfix_type();
-                self.context = saved;
-                ty
-            }
+            T::Infer => return self.infer_type(),
+            _ => {}
         }
+        let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
+        let ty = self.postfix_type();
+        self.context = saved;
+        ty
+    }
+
+    /// `nextTokenIsDot`, in a `lookAhead`.
+    fn is_before_dot(&mut self) -> bool {
+        let can_be_dot = matches!(self.lx.first_byte_of_next(), 0 | b'.');
+        can_be_dot && self.peek() == T::Dot
     }
 
     fn nested_type_operator(&mut self) -> TypeNodeId {
@@ -903,7 +918,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         self.s.names.push(first);
         // `checkTypeReferenceNode`: `A.<T>`
-        if self.rest_of_entity_name() && !self.newline_before() {
+        if self.rest_of_entity_name(PrivateNames::Rejected) && !self.newline_before() {
             let dot = self.full_start().saturating_sub(1);
             self.flag(DiagnosticKind::Grammar, 8020, (dot, dot + 1), &[]);
         }
@@ -916,7 +931,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseEntityName`'s loop: pushes the names after the first on `s.names`. Returns true if it
     /// stopped between the dot and the `<` of `A.<T>`.
     #[inline]
-    fn rest_of_entity_name(&mut self) -> bool {
+    fn rest_of_entity_name(&mut self, private_names: PrivateNames) -> bool {
         while self.token() == T::Dot {
             self.next();
             let token = self.token();
@@ -931,7 +946,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.next_after_name();
                 continue;
             }
-            match self.name_after_dot_in_type() {
+            match self.name_after_dot_in_type(private_names) {
                 Some(name) => self.s.names.push(name),
                 None => return true,
             }
@@ -939,11 +954,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         false
     }
 
-    /// `parseRightSideOfDot(allowIdentifierNames, !allowPrivateIdentifiers)`. Returns `None` at a
+    /// `parseRightSideOfDot(allowIdentifierNames, allowPrivateIdentifiers)`. Returns `None` at a
     /// `<`, where `parseEntityName` doesn't call it.
     #[cold]
     #[inline(never)]
-    fn name_after_dot_in_type(&mut self) -> Option<(Atom, u32)> {
+    fn name_after_dot_in_type(&mut self, private_names: PrivateNames) -> Option<(Atom, u32)> {
         let token = self.token();
         // Flow's `typeof a.b` is parsed here too, and Flow has neither this rule nor the next one.
         if token == T::LessThan && !self.is_flow() {
@@ -962,6 +977,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 return Some(self.identifier_name());
             }
             // `parsePrivateIdentifier`
+            if private_names == PrivateNames::Allowed && !self.is_flow() {
+                let name = (self.lx.atom, self.lx.start);
+                self.next_after_name();
+                return Some(name);
+            }
             match self.recovers() {
                 true => self.next(),
                 false => self.fail(),
@@ -1542,7 +1562,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     pub(crate) fn type_query(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();
-        // `parseEntityName(allowReservedWords, nil)`
+        // `parseEntityName(allowReservedWords, allowPrivateName, nil)`
         let base = self.s.names.len();
         let first = match self.token().is_identifier_or_keyword() {
             true => self.identifier_name(),
@@ -1553,7 +1573,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
         };
         self.s.names.push(first);
-        self.rest_of_entity_name();
+        self.rest_of_entity_name(PrivateNames::Allowed);
         // Don't look up the atom of a missing name.
         if self.has_failed() {
             self.s.names.truncate(base);
@@ -1634,7 +1654,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 false => self.missing_qualifier_of_import_type(),
             }
-            self.rest_of_entity_name();
+            self.rest_of_entity_name(PrivateNames::Rejected);
             let names = self.s.names.get(base..).unwrap_or_default();
             if !names.is_empty() {
                 name = self.f.entity_name(names.iter().copied());
@@ -2072,7 +2092,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `parseTypeLiteral`
-    fn type_literal(&mut self) -> TypeNodeId {
+    pub(super) fn type_literal(&mut self) -> TypeNodeId {
         let start = self.pos();
         let members = self.object_type_members();
         self.finish_type(TypeNodeKind::Object(members), start)

@@ -3,6 +3,8 @@
 #[cfg(any(windows, all(test, not(miri))))]
 mod patience;
 pub(crate) mod tls;
+#[cfg(all(target_os = "linux", not(miri)))]
+mod vdso;
 
 #[cfg(unix)]
 mod unix;
@@ -73,6 +75,48 @@ fn weak_random() -> u64 {
 fn has_prefix(entry: &[u8], prefix: &[u8]) -> bool {
     (entry.get(..prefix.len())).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
+
+/// Decides how near to a limit `map_at` goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MapFor {
+    LargeBlocks,
+    SmallBlocks,
+    /// The first small blocks of one size in a typed heap, which no other memory can serve.
+    FirstOfSize,
+}
+
+#[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+pub(crate) enum MapError {
+    NoMemory,
+    Occupied,
+}
+
+#[cfg(not(target_os = "linux"))]
+mod sparse {
+    const _: () = assert!(!crate::domain::ENABLED, "domains need Linux");
+
+    pub(crate) fn map_at(
+        _start: usize,
+        _size: usize,
+        _purpose: super::MapFor,
+    ) -> Result<(), super::MapError> {
+        Err(super::MapError::NoMemory)
+    }
+
+    pub(crate) unsafe fn unmap(_start: usize, _size: usize) -> bool {
+        false
+    }
+
+    pub(crate) fn address_space_left(_: Option<usize>) -> usize {
+        usize::MAX
+    }
+
+    pub(crate) fn max_stretches() -> usize {
+        0
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) use sparse::*;
 
 pub(crate) mod asan {
     #[cfg(bun_asan)]

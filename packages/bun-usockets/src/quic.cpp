@@ -147,7 +147,8 @@ struct us_quic_socket_context_s : us_allocated_t {
     void (*on_stream_writable)(us_quic_stream_t *);
     void (*on_stream_close)(us_quic_stream_t *);
 
-    char read_buf[US_QUIC_READ_BUF];
+    /* What peers send: not in this block, behind the functions above (us_malloc_bytes). */
+    us_unique_ptr<char, us_free> read_buf;
     /* ext follows */
 };
 
@@ -616,7 +617,7 @@ static struct lsxpack_header *us_quic_hsi_prepare(void *hset_p, struct lsxpack_h
     if (need > h->cap) {
         size_t ncap = h->cap ? h->cap : 512;
         while (ncap < need) ncap *= 2;
-        if (!us_grow(h->buf, ncap)) return NULL;
+        if (!us_grow_bytes(h->buf, ncap)) return NULL;
         h->cap = (unsigned int) ncap;
     }
     /* The whole buffer, so that lsqpack doesn't come back for every few bytes. */
@@ -797,9 +798,9 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     do {
         /* lsquic queues each HEADERS block (1xx, the final response, trailers). Until it's claimed, a read fails and sets no errno. */
         if ((delivered = us_quic_deliver_hset(stream, s)) < 0) return;
-        r = lsquic_stream_read(stream, ctx->read_buf, US_QUIC_READ_BUF);
+        r = lsquic_stream_read(stream, ctx->read_buf.get(), US_QUIC_READ_BUF);
         if (r > 0 && ctx->on_stream_data)
-            ctx->on_stream_data(s, ctx->read_buf, (unsigned int) r, 0);
+            ctx->on_stream_data(s, ctx->read_buf.get(), (unsigned int) r, 0);
         if (!s->stream) return;
     } while (r > 0 || delivered);
     if (r == 0 && !s->fin_delivered) {
@@ -809,7 +810,7 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
         s->fin_delivered = 1;
         lsquic_stream_wantread(stream, 0);
         lsquic_stream_shutdown(stream, 0);
-        if (ctx->on_stream_data) ctx->on_stream_data(s, ctx->read_buf, 0, 1);
+        if (ctx->on_stream_data) ctx->on_stream_data(s, ctx->read_buf.get(), 0, 1);
     } else if (r < 0 && errno == ECONNRESET) {
         /* lsquic resets a request above the id of a GOAWAY without on_reset,
          * and calls on_read on every tick until the stream is closed. */
@@ -972,6 +973,8 @@ static us_quic_socket_context_t *us_quic_context_create(struct us_loop_t *loop, 
 {
     auto ctx = us_quic_new<us_quic_socket_context_t>(ext_size);
     if (!ctx) return NULL;
+    ctx->read_buf.reset((char *) us_malloc_bytes(US_QUIC_READ_BUF));
+    if (!ctx->read_buf) return NULL;
     us_quic_driver_t *d = us_quic_driver_create(loop, us_quic_context_pass, ctx.get());
     d->ssl_ctx = ssl.get();
     d->on_leave = us_quic_after_engine_call;
@@ -1337,7 +1340,7 @@ int us_quic_stream_send_headers(us_quic_stream_t *s,
         total += headers[i].name_len + headers[i].value_len;
 
     char stackbuf[1024];
-    us_unique_ptr<char, us_free> heapbuf{total <= sizeof(stackbuf) ? NULL : (char *) us_malloc(total)};
+    us_unique_ptr<char, us_free> heapbuf{total <= sizeof(stackbuf) ? NULL : (char *) us_malloc_bytes(total)};
     char *buf = total <= sizeof(stackbuf) ? stackbuf : heapbuf.get();
     struct lsxpack_header stackh[32];
     us_unique_ptr<struct lsxpack_header, us_free> heaph{

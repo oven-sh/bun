@@ -110,6 +110,7 @@ pub(crate) fn add_declaration_files(
                 let star = strings::last_index_of_char(&file.source, b'*').unwrap_or_default();
                 path_inside(root_directory, &[&file.source[..star], b".ts"].concat())
             }
+            _ if !file.beside_source.is_empty() => path_inside(root_directory, &file.beside_source),
             _ => path_inside(root_directory, &file.source),
         };
         placed.extend(declaration_path(&path).map(|path| Placed { path, file, reason }));

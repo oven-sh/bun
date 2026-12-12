@@ -374,16 +374,14 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
     test.serial.each([
       ["is kept", {}, "whole"],
       ["is removed", { remove: parts.map(({ remove }) => remove) }, "cut"],
-    ] as const)(
-      "where each %s: the names stay, and a call says whether the feature is there",
-      (_, trim, which) =>
-        withBuild(entry, trim, how, async built => {
-          expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
-          expect(await run([built.executable], folder, env)).toMatchObject({
-            stdout: parts.map(part => part[which]).join(""),
-            exitCode: 0,
-          });
-        }),
+    ] as const)("where each %s: the names stay, and a call says whether the feature is there", (_, trim, which) =>
+      withBuild(entry, trim, how, async built => {
+        expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
+        expect(await run([built.executable], folder, env)).toMatchObject({
+          stdout: parts.map(part => part[which]).join(""),
+          exitCode: 0,
+        });
+      }),
     );
   });
 
@@ -482,7 +480,8 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
   test.serial("without bun-info the request for /bun:info is the program's to answer", () =>
     withBuild("serves-bun-info.ts", { remove: ["bun-info"] }, "aot", async built => {
       expect(await run([built.executable], folder)).toEqual({ stdout: "fallback\n", stderr: "", exitCode: 0 });
-    }));
+    }),
+  );
 
   test.serial.each(["aot", "plain"] as const)(
     "%s: the GC and heap snapshots visit the objects that a program has, whatever was removed",

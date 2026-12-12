@@ -10,8 +10,8 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { built, spawned, told } from "./harness/commands";
-import { removedAtTheEnd } from "./harness/run";
 import { afterAll } from "./harness/default-timeout";
+import { removedAtTheEnd } from "./harness/run";
 import { describe, test } from "./supported";
 
 const kinds: Record<string, string[]> = {

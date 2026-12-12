@@ -140,17 +140,15 @@ test("every part of Bun that an option is declared to need has an option here", 
       }),
   );
 
-  test.each(formsOf(nameTheExecutable))(
-    "%s prints what the build of that executable printed: %s",
-    (name, form) =>
-      inRoot(async root => {
-        const [whole, trimmed] = await builtBothWaysWith(root, form);
-        expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
-        expect([await started(whole.folder, name), await started(trimmed.folder, name)]).toEqual([
-          printsTheIdOf(whole.build),
-          printsTheIdOf(trimmed.build),
-        ]);
-      }),
+  test.each(formsOf(nameTheExecutable))("%s prints what the build of that executable printed: %s", (name, form) =>
+    inRoot(async root => {
+      const [whole, trimmed] = await builtBothWaysWith(root, form);
+      expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
+      expect([await started(whole.folder, name), await started(trimmed.folder, name)]).toEqual([
+        printsTheIdOf(whole.build),
+        printsTheIdOf(trimmed.build),
+      ]);
+    }),
   );
 
   test.each(firstOfEachName([ignoredWithAWarning, loadCode].flatMap(formsOf)))(

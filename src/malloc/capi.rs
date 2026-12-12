@@ -20,20 +20,6 @@ pub use crate::heap::Heap;
 /// A block of more than 8 bytes is aligned to this without asking.
 pub const MI_MAX_ALIGN_SIZE: usize = 16;
 
-/// What `allocate` returns, for a caller that ends the process if that is null. Windows may refuse memory for a while, as
-/// when it grows the page file: there this repeats `allocate` before it returns null. It must not be called with a lock
-/// held that a thread needs to free memory.
-#[inline(always)]
-pub fn insist(size: usize, mut allocate: impl FnMut() -> *mut c_void) -> *mut c_void {
-    let block = allocate();
-    if !cfg!(windows) || !block.is_null() {
-        return block;
-    }
-    core::hint::cold_path();
-    let attempt = || ptr::NonNull::new(allocate());
-    os::outlast_refusal(size, attempt).map_or(ptr::null_mut(), ptr::NonNull::as_ptr)
-}
-
 /// The bodies of the hottest functions, for the crate that gives them the C library's and C++'s names too.
 pub mod inlined {
     use super::*;
@@ -97,7 +83,11 @@ pub fn mi_heap_malloc_auto_align(heap: &'static Heap, size: usize, align: usize)
 }
 
 #[inline(always)]
-fn allocate_aligned<const ZERO: bool>(heap: Target, size: usize, align: usize) -> *mut c_void {
+pub(crate) fn allocate_aligned<const ZERO: bool>(
+    heap: Target,
+    size: usize,
+    align: usize,
+) -> *mut c_void {
     match align.is_power_of_two() {
         true => block::allocate::<ZERO>(heap, size, align),
         false => block::fail(EINVAL),
@@ -105,7 +95,7 @@ fn allocate_aligned<const ZERO: bool>(heap: Target, size: usize, align: usize) -
 }
 
 #[inline(always)]
-unsafe fn reallocate_aligned(
+pub(crate) unsafe fn reallocate_aligned(
     heap: Target,
     p: *mut c_void,
     size: usize,

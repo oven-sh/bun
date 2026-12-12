@@ -1020,7 +1020,7 @@ pub(crate) fn bss_lazy_bytes(size: usize, align: usize) -> NonNull<u8> {
         // so the simpler eager allocation is kept. Use `mi_zalloc_aligned` (not
         // `mi_malloc`) so callers can uniformly rely on all-zeros — `init_at`
         // bodies skip writing zero-valued fields.
-        mimalloc::insist(size, || mimalloc::mi_zalloc_aligned(size, align)).cast::<u8>()
+        mimalloc::patient::mi_zalloc_aligned(size, align).cast::<u8>()
     };
     NonNull::new(ptr).expect("OOM")
 }

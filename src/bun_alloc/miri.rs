@@ -11,9 +11,17 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize};
 #[cfg(bun_locked_environment)]
 pub use bun_malloc::mi_is_read_from_environment;
 pub use bun_malloc::{
-    MI_MAX_ALIGN_SIZE, Opt, insist, mi_collect, mi_on_thread_idle, mi_on_thread_idle_end,
+    MI_MAX_ALIGN_SIZE, Opt, mi_collect, mi_on_thread_idle, mi_on_thread_idle_end,
     mi_on_thread_idle_start, mi_process_info, mi_stats,
 };
+
+/// Miri's memory is never refused for a while.
+pub mod patient {
+    pub use super::{
+        mi_heap_malloc_auto_align, mi_heap_realloc_aligned, mi_heap_zalloc_aligned,
+        mi_malloc_auto_align, mi_realloc_aligned, mi_zalloc_aligned, mi_zalloc_auto_align,
+    };
+}
 
 /// A heap's record of a block. Null and 0 once the block is freed.
 struct Slot {

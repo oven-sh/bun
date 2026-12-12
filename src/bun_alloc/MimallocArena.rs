@@ -582,10 +582,7 @@ impl MimallocArena {
     #[inline]
     fn aligned_alloc(&self, len: usize, align: usize) -> *mut u8 {
         self.assert_owning_thread();
-        mimalloc::insist(len, || {
-            mimalloc::mi_heap_malloc_auto_align(self.heap, len, align)
-        })
-        .cast()
+        mimalloc::patient::mi_heap_malloc_auto_align(self.heap, len, align).cast()
     }
 
     /// The allocator gives a larger block a page of its own, as long as the block.
@@ -660,14 +657,12 @@ impl MimallocArena {
         // allocated by this arena (caller contract). `mi_heap_realloc_aligned`
         // preserves the `min(old, new)` prefix.
         unsafe {
-            mimalloc::insist(new_len, || {
-                mimalloc::mi_heap_realloc_aligned(
-                    self.heap_ptr(),
-                    ptr.as_ptr().cast(),
-                    new_len,
-                    align,
-                )
-            })
+            mimalloc::patient::mi_heap_realloc_aligned(
+                self.heap_ptr(),
+                ptr.as_ptr().cast(),
+                new_len,
+                align,
+            )
             .cast()
         }
     }
@@ -825,9 +820,7 @@ unsafe impl Allocator for &MimallocArena {
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.assert_owning_thread();
         let (size, align) = (layout.size(), layout.align());
-        let p = mimalloc::insist(size, || {
-            mimalloc::mi_heap_zalloc_aligned(self.heap, size, align)
-        });
+        let p = mimalloc::patient::mi_heap_zalloc_aligned(self.heap, size, align);
         alloc_result(p.cast(), layout.size())
     }
 

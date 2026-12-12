@@ -2313,8 +2313,7 @@ describe("production headers and import.meta.env", () => {
       "bunfig.toml": `[serve.static]\n${option}\n`,
       "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
       "app.ts": `import "conditional";
-        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, process.env.ONLY_IN_PRODUCTION);`,
-      ".env.production": "ONLY_IN_PRODUCTION=from-the-file\n",
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV);`,
       "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
       "node_modules/conditional/development.js": `console.log("condition:development");`,
       "node_modules/conditional/default.js": `console.log("condition:default");`,
@@ -2325,7 +2324,6 @@ describe("production headers and import.meta.env", () => {
         const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
         console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
         console.log(js.match(/"condition:(\\w+)"/)[1]);
-        console.log(js.includes("from-the-file"));
       `,
     });
     await using proc = Bun.spawn({
@@ -2338,10 +2336,44 @@ describe("production headers and import.meta.env", () => {
     expect(stdout.trim().split(/\r?\n/)).toEqual([
       `${expected},${expected}`,
       development === "undefined" ? "default" : "development",
-      String(ambient === "production" && option.includes("inline")),
     ]);
     expect(exitCode).toBe(0);
   });
+
+  test.concurrent.each(
+    ["undefined", "{ hmr: false }", "true"].flatMap(development => [
+      [development, "development", [], "inlined:development"],
+      [development, "production", [], "inlined:production"],
+      [development, "production", ["--no-env-file"], ""],
+    ]),
+  )(
+    "development: %s under NODE_ENV=%s %j has the .env files of the server",
+    async (development, ambient, flags, expected) => {
+      using dir = tempDir("html-env-files", {
+        "bunfig.toml": `[serve.static]\nenv = "ONLY_IN_*"\n`,
+        ".env.development": "ONLY_IN_DEVELOPMENT=inlined:development\n",
+        ".env.production": "ONLY_IN_PRODUCTION=inlined:production\n",
+        "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
+        "app.ts": `console.log(process.env.ONLY_IN_DEVELOPMENT, process.env.ONLY_IN_PRODUCTION);`,
+        "serve.ts": /*js*/ `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
+        console.log((js.match(/inlined:\\w+/g) ?? []).join());
+      `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...flags, "serve.ts"],
+        env: { ...bunEnv, NODE_ENV: ambient },
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout.trim()).toBe(expected);
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test("distinct source maps get distinct ETags", async () => {
     const serveTs = /*js*/ `

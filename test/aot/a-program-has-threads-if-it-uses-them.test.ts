@@ -201,5 +201,5 @@ test.concurrent("threads bring no module into a program with a stream but their 
       return new Set((stdout + stderr).match(/(?<=uses module )\S+/g));
     });
   const [alone, withThreads] = await Promise.all([modulesOf(""), modulesOf("new Thread(() => {});")]);
-  expect([...withThreads.difference(alone)].sort()).toEqual(["internal/process/thread_ticks", "internal/threads"]);
+  expect([...withThreads.difference(alone)].sort()).toEqual(["%PrivateGlobals%", "internal/threads"]);
 });

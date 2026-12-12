@@ -717,6 +717,24 @@ describe("members of a decorated class", () => {
     expect(JSON.stringify({ ...A })).toBe('{"f":1,"g":2,"h":3}');
   });
 
+  test("a decorated static field sees the static members after it", () => {
+    let key = "computed";
+    class A {
+      @dec static instance = new A();
+      @dec static [key] = A.instance.values;
+      static field = 1;
+      static #hidden = 2;
+      values = [A.field, A.#hidden];
+    }
+    class B {
+      @dec static copy = B.fromBlock;
+      static {
+        this.fromBlock = 3;
+      }
+    }
+    expect([...A.computed, B.copy]).toEqual([1, 2, 3]);
+  });
+
   test("a decorated field does not hide the accessor that its decorator defines", () => {
     const log = [];
     const observe = (target, key) => void Object.defineProperty(target, key, { set: value => log.push(key, value) });
@@ -761,7 +779,7 @@ describe("members of a decorated class", () => {
     const make = () => new A();
     class A {
       @dec static instance = make();
-      static same = this.instance;
+      @dec static same = this.instance;
     }
     expect(A.instance).toBeInstanceOf(A);
     expect(A.same).toBe(A.instance);

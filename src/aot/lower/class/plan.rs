@@ -276,6 +276,30 @@ fn plan_field(
     }
 }
 
+/// Follows `may_read_later_static_member` of the transpiler.
+fn may_read_later_static_member(hir: &hir::File<'_>, class: ClassId) -> bool {
+    let is_static_field = |member: MemberId, is_decorated: bool| {
+        hir[member].kind == MemberKind::Property
+            && hir[member].flags.contains(Flags::STATIC)
+            && has_decorators(hir, hir[member].modifiers) == is_decorated
+    };
+    let may_read = |value: ExprId| {
+        !matches!(
+            hir[hir.skip_type_assertions(value)].kind,
+            ExprKind::Null
+                | ExprKind::True
+                | ExprKind::False
+                | ExprKind::Number(_)
+                | ExprKind::String(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::Fn(_)
+        )
+    };
+    let mut rest = runtime_members(hir, class);
+    rest.any(|it| is_static_field(it, true) && hir[it].init.some().is_some_and(may_read))
+        && rest.any(|it| hir[it].kind == MemberKind::StaticBlock || is_static_field(it, false))
+}
+
 fn plan_elements(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
@@ -297,10 +321,24 @@ fn plan_elements(
     }
     let has_setters =
         plan.transform == ClassTransform::Standard || hir::may_have_static_setters(hir, class);
+    let defers_static_fields =
+        plan.transform == ClassTransform::Legacy && may_read_later_static_member(hir, class);
+    let mut deferred = Vec::new();
     for member in runtime_members(hir, class) {
         match hir[member].kind {
             MemberKind::StaticBlock => plan.static_elements.push(ClassElement::StaticBlock(member)),
             MemberKind::Property if is_declaration_only(hir, member) => {}
+            MemberKind::Property
+                if defers_static_fields
+                    && hir[member].flags.contains(Flags::STATIC)
+                    && has_decorators(hir, hir[member].modifiers) =>
+            {
+                let start = plan.static_elements.len();
+                plan_field(hir, lists, member, true, plan);
+                if let Some(ClassElement::AssignedField { .. }) = plan.static_elements.get(start) {
+                    deferred.extend(plan.static_elements.pop());
+                }
+            }
             MemberKind::Property => plan_field(hir, lists, member, has_setters, plan),
             MemberKind::Method
             | MemberKind::Getter
@@ -311,6 +349,7 @@ fn plan_elements(
             | MemberKind::IndexSignature => {}
         }
     }
+    plan.static_elements.append(&mut deferred);
     if !defines_fields {
         plan.this_binding_elements.extend(method_initializers);
     }

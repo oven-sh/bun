@@ -44,6 +44,8 @@ struct ClassLoweringInfo {
     /// Without a setter to call, a static field does what an assignment does. It is kept then,
     /// so that the class can still be tree-shaken.
     may_have_static_setters: bool,
+    /// Static fields with experimental decorators are assigned last, like such instance fields.
+    defers_static_fields: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +130,8 @@ struct GeneratedCode<'a> {
     instance_members: BumpVec<'a, Expr>,
     /// A static block in front of the members that were written.
     static_prologue: BumpVec<'a, Expr>,
+    /// A static block behind them.
+    static_epilogue: BumpVec<'a, Expr>,
     prefix: BumpVec<'a, Stmt>,
     suffix: BumpVec<'a, Expr>,
     instance_experimental_decorators: BumpVec<'a, Expr>,
@@ -144,6 +148,7 @@ impl<'a> GeneratedCode<'a> {
             computed_property_chain: Expr::EMPTY,
             instance_members: BumpVec::new_in(arena),
             static_prologue: BumpVec::new_in(arena),
+            static_epilogue: BumpVec::new_in(arena),
             prefix: BumpVec::new_in(arena),
             suffix: BumpVec::new_in(arena),
             instance_experimental_decorators: BumpVec::new_in(arena),
@@ -211,6 +216,24 @@ fn has_only_plain_fields(class: &G::Class) -> bool {
         })
 }
 
+/// Whether an undecorated static field or block follows a decorated field whose value could depend on it.
+#[optimize(size)]
+fn may_read_later_static_member(class: &G::Class) -> bool {
+    let is_static_field =
+        |prop: &Property| prop.flags.contains(Flags::Property::IsStatic) && prop.value.is_none();
+    let may_read = |value: Expr| {
+        !value.is_primitive_literal()
+            && !matches!(value.data, ExprData::EArrow(_) | ExprData::EFunction(_))
+    };
+    let mut rest = class.properties.iter();
+    rest.any(|it| {
+        is_static_field(it) && !it.ts_decorators.is_empty() && it.initializer.is_some_and(may_read)
+    }) && rest.any(|it| {
+        it.kind == PropertyKind::ClassStaticBlock
+            || (is_static_field(it) && it.ts_decorators.is_empty())
+    })
+}
+
 impl ClassLoweringInfo {
     fn analyze_property(self, prop: &Property) -> PropertyAnalysis {
         let is_static = prop.flags.contains(Flags::Property::IsStatic);
@@ -260,10 +283,12 @@ impl ClassLoweringInfo {
             ElementKind::Field if is_static => {
                 // A class owns these two as read-only properties, so assigning them throws.
                 let is_read_only = |key| is_string(key, b"name") || is_string(key, b"length");
+                let is_deferred = self.defers_static_fields && is_decorated;
                 is_assigned
                     && private.is_none()
                     && (should_omit_field_initializer
-                        || (self.may_have_static_setters && !prop.key.is_some_and(is_read_only)))
+                        || ((self.may_have_static_setters || is_deferred)
+                            && !prop.key.is_some_and(is_read_only)))
             }
             ElementKind::Field => is_assigned,
             ElementKind::AutoAccessor => !is_static && !self.use_define_for_class_fields,
@@ -429,6 +454,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             use_define_for_static_fields,
             names_assigned_functions: !use_define && !has_only_plain_fields(class),
             may_have_static_setters,
+            defers_static_fields: decorators == Decorators::Experimental
+                && may_read_later_static_member(class),
         })
     }
 
@@ -649,6 +676,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if !self.out.static_prologue.is_empty() {
             let block = static_block(p.arena, &self.out.static_prologue, loc);
             self.out.properties.insert(static_prologue_index, block);
+        }
+        if !self.out.static_epilogue.is_empty() {
+            let block = static_block(p.arena, &self.out.static_epilogue, loc);
+            self.out.properties.push(block);
         }
         self.insert_initializers_into_constructor(p, class);
 
@@ -944,12 +975,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     fn append_member(&mut self, arena: &'a Arena, analysis: PropertyAnalysis, expr: Expr) {
-        if analysis.is_static {
+        if !analysis.is_static {
+            self.out.instance_members.push(expr);
+        } else if self.info.defers_static_fields && analysis.decorators != Decorators::None {
+            self.out.static_epilogue.push(expr);
+        } else {
             self.out
                 .properties
                 .push(static_block(arena, &[expr], expr.loc));
-        } else {
-            self.out.instance_members.push(expr);
         }
     }
 

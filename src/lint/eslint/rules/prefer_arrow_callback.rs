@@ -45,10 +45,10 @@ fn is_outermost_with_value<'a>(child: Node<'a>, parent: Node<'a>) -> Option<Node
             ..
         }) => true,
         // A conditional never evaluates to its test, but oxlint treats it as if it could.
-        Some(ExprKind::Cond { test, .. }) => Node::Expr(test) != child || parent.file().language().is_oxlint,
+        Some(ExprKind::Cond { test, .. }) => Node::Expr(test) != child || parent.file().language().is_oxlint(),
         // oxlint also continues from the last expression of a sequence.
         Some(ExprKind::Binary { op: BinOp::Comma, right, .. }) => {
-            Node::Expr(right) == child && parent.file().language().is_oxlint
+            Node::Expr(right) == child && parent.file().language().is_oxlint()
         }
         _ => false,
     };
@@ -241,23 +241,23 @@ impl Rule for PreferArrowCallback {
         {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let is_lexical_this = match is_callback_with_lexical_this(e, &mut cx.state.values) {
             Some(is_lexical_this) => is_lexical_this,
-            None if is_oxlint && e.is_parenthesized() && is_argument_of_await(e) => false,
+            None if tool == Tool::Oxlint && e.is_parenthesized() && is_argument_of_await(e) => false,
             None => return,
         };
         let file = cx.file();
         let own = match cx.state.has_keyword_in(file, e.span()) {
             false => OwnKeywords::default(),
-            true if is_oxlint => oxlint_own_keywords(func),
+            true if tool == Tool::Oxlint => oxlint_own_keywords(func),
             true => own_keywords(func, false),
         };
         if own.has_super
             || own.new_target
             || self.allow_unbound_this && own.this && !is_lexical_this
             // oxlint only looks for the name in the body.
-            || func.symbol().is_some_and(|name| match func.body_span().filter(|_| is_oxlint) {
+            || func.symbol().is_some_and(|name| match func.body_span().filter(|_| tool == Tool::Oxlint) {
                 Some(body) => name.references().any(|it| body.contains(it.span())),
                 None => name.references().len() > 0,
             })
@@ -270,9 +270,9 @@ impl Rule for PreferArrowCallback {
             if !is_lexical_this && own.this || has_duplicate_params(func) || func.this_param().is_some() {
                 return None;
             }
-            match is_oxlint {
-                true => fix_as_oxlint(fixer, e, func, is_lexical_this).map(|it| vec![it]),
-                false => fix(fixer, e, func, is_lexical_this),
+            match tool {
+                Tool::Oxlint => fix_as_oxlint(fixer, e, func, is_lexical_this).map(|it| vec![it]),
+                Tool::Eslint => fix(fixer, e, func, is_lexical_this),
             }
         });
     }

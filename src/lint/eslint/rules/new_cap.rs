@@ -181,11 +181,11 @@ impl NewCap {
 /// Returns the callee. oxlint also finds a name inside type-only wrappers: `(A as any)()`, `A!()`.
 fn callee_of(call: Call<'_>) -> Expr<'_> {
     let callee = call.callee();
-    match callee.file().language().is_oxlint {
-        true => Some(get_inner_expression(callee))
+    match callee.file().language().tool() {
+        Tool::Oxlint => Some(get_inner_expression(callee))
             .filter(|it| it.tag() == ExprTag::Ident)
             .unwrap_or(callee),
-        false => callee,
+        Tool::Eslint => callee,
     }
 }
 

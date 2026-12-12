@@ -5,7 +5,7 @@ use bun_core::lexer::end_of_run;
 use bun_core::{Output, Timespec, TimespecMockMode};
 use bun_core::strings;
 use bun_jsc::event_loop::TopLevelWaitError;
-use bun_jsc::virtual_machine::{VirtualMachine, runtime_hooks};
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine, runtime_hooks};
 use bun_jsc::{
     JSInternalPromise, JSPromise, JSValue, JsError, JsResult,
     StringJsc as _, Strong, bun_string_jsc, js_promise,
@@ -307,5 +307,5 @@ fn teardown(vm: &VirtualMachine, function: &Strong) {
         }
         Err(err) => global.take_exception(err),
     };
-    let _ = vm.uncaught_exception(global, error, false);
+    let _ = vm.uncaught_exception(global, error, ErrorOrigin::UncaughtException);
 }

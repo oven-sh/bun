@@ -1,7 +1,7 @@
 # Fault injection, testing=TreatEqualIntegersAsLess: the code generator compiles `<` of two integers as `<=`. So -1 passes `-1 < at`, after which the walk has proven that `at` is at least zero.
 # Because of that proof, a DataView access that is wider than a byte omits `offset >= 0`, and the unsigned comparison `offset + 3 < length` lets -1 pass.
 # The four bytes would begin one byte before the view's memory.
-# With CheckBoundsAtRunTime (which --aot-harden=ignore-told-ranges enables), the check that the proven range would have removed is emitted, and its failure crashes the process with a named error.
+# With CheckBoundsAtRunTime (which --aot-harden=bounds-checks enables), the check that the proven range would have removed is emitted, and its failure crashes the process with a named error.
 # A fallback to the engine's own call would return the right result, and the false range would go unnoticed.
 # CheckProofsAtRunTime is not in the runs, because it checks the range where the test lets the number pass.
 # The fault is not run without the switch, because it reads memory that does not belong to the program.

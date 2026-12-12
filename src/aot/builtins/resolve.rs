@@ -215,6 +215,14 @@ pub fn passes_every_assertion(
     true
 }
 
+/// How the members of the language that no name reaches are kept.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LanguageMembers {
+    Held,
+    AskedOfText,
+    LeftToUnseenCode,
+}
+
 pub struct ResolveInput<'a, 's> {
     pub hir: &'a hir::File<'s>,
     pub bound: &'a Bound<'s>,
@@ -227,8 +235,7 @@ pub struct ResolveInput<'a, 's> {
     pub dialect: SourceDialect,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
-    pub holds_language: bool,
-    pub is_text_asked: bool,
+    pub language_members: LanguageMembers,
 }
 
 #[derive(Copy, Clone, Default)]

@@ -173,12 +173,12 @@ impl Emitter<'_, '_> {
         let is_one_of_several_elements = parent.kind == K::Tuple && parent.len > 1;
         let should_indent = match parent.kind {
             K::Tuple | K::TypeArgs => false,
-            K::Conditional => self.is_oxfmt || (parent.c != id && parent.d != id),
+            K::Conditional => self.flavor == Flavor::Oxfmt || (parent.c != id && parent.d != id),
             _ => !is_indented_by_parent,
         };
         let printed = |e: &mut Self| {
-            e.group_if(!e.is_oxfmt, |e| {
-                match should_indent && e.is_oxfmt {
+            e.group_if(e.flavor == Flavor::Prettier, |e| {
+                match should_indent && e.flavor == Flavor::Oxfmt {
                     true => e.if_breaks(None, |e| {
                         e.line();
                         e.token("| ");
@@ -191,7 +191,7 @@ impl Emitter<'_, '_> {
         let content = |e: &mut Self| {
             if needs_parentheses {
                 e.indent(|e| {
-                    if !e.is_oxfmt {
+                    if e.flavor == Flavor::Prettier {
                         e.soft_line();
                     }
                     printed(e);
@@ -211,7 +211,7 @@ impl Emitter<'_, '_> {
                 printed(e);
             }
         };
-        if self.is_oxfmt {
+        if self.flavor == Flavor::Oxfmt {
             let is_indented = should_indent && !needs_parentheses;
             self.group(|e| e.indent_if(is_indented, |e| e.group(content)));
         } else if needs_parentheses || is_one_of_several_elements {

@@ -1,6 +1,8 @@
 //! The AST that `svelte/compiler` returns from `parse(text, { modern: true })`, limited to what
 //! `prettier-plugin-svelte` reads. JavaScript is stored only as spans.
 
+use crate::options::ScriptLanguage;
+use crate::text::CommentKind;
 use std::borrow::Cow;
 
 pub(crate) type Id = u32;
@@ -165,6 +167,15 @@ pub(crate) struct Element<'a> {
     pub(crate) start_tag_end: u32,
 }
 
+/// `context`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptContext {
+    /// `root.instance`
+    Instance,
+    /// `root.module`
+    Module,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Kind<'a> {
     /// The printer trims it and merges adjacent text nodes.
@@ -234,7 +245,7 @@ pub(crate) enum Kind<'a> {
         body: FragmentId,
     },
     Script {
-        is_module: bool,
+        script_context: ScriptContext,
         attributes: Vec<Id>,
         /// The text between the tags.
         content: Span,
@@ -256,7 +267,7 @@ pub(crate) struct Node<'a> {
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct Comment {
     pub(crate) span: Span,
-    pub(crate) is_block: bool,
+    pub(crate) kind: CommentKind,
 }
 
 #[derive(Debug, Default)]
@@ -273,7 +284,7 @@ pub(crate) struct Tree<'a> {
     /// Only the comments between attributes.
     pub(crate) comments: Vec<Comment>,
     /// The plugin's `_svelte_ts` (a `<script>` or `<style>` has `lang="ts"`), or Svelte's `ts`.
-    pub(crate) uses_typescript: bool,
+    pub(crate) language: ScriptLanguage,
 }
 
 impl<'a> Tree<'a> {

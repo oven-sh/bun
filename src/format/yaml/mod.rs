@@ -115,7 +115,7 @@ fn write_document(
         trailing_comma: !matches!(options.trailing_commas, TrailingCommas::None),
         // Without indentation there's no structure, so oxfmt uses at least 1.
         tab_width: (options.indent_width.value()).max(u32::from(options.flavor.is_oxfmt())),
-        is_oxfmt: options.flavor.is_oxfmt(),
+        flavor: options.flavor,
         is_last_document: true,
         is_first_item_ignored: false,
         comment_in_brackets: None,

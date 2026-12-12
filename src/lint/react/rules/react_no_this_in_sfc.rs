@@ -41,13 +41,13 @@ impl Rule for NoThisInSfc {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::This]);
         // For upstream, whether a function is a component depends on what comes before it.
-        if file.language().is_oxlint { on } else { on.finish() }
+        if file.language().is_oxlint() { on } else { on.finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_candidate = match file.language().is_oxlint {
-            true => is_jsx(file),
-            false => {
+        let is_candidate = match file.language().tool() {
+            Tool::Oxlint => is_jsx(file),
+            Tool::Eslint => {
                 file.has_exprs([ExprTag::This])
                     && (file.has_exprs([ExprTag::Jsx, ExprTag::Null]) || file.mentions("createElement"))
             }
@@ -66,7 +66,7 @@ impl Rule for NoThisInSfc {
         let Node::Expr(member) = this.parent() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // oxlint's AST has a node for the parentheses, and it also accepts the `this` in `a[this]`.
         let is_object = if is_oxlint { !this.is_parenthesized() } else { member.object() == Some(this) };
         if !is_object || !ast_utils::is_member_expression(member) {

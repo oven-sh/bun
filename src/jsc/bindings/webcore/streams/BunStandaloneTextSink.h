@@ -32,7 +32,7 @@ namespace WebStreams {
 // parameter (cellLock() is non-recursive — see StreamQueue.h's discipline comment).
 struct BunTextAccumulator {
     // string + typed-array-view pieces (the mixed path).
-    WTF::Vector<JSC::WriteBarrier<JSC::Unknown>> pieces;
+    WTF::Vector<JSC::WriteBarrier<JSC::Unknown>, 0, WTF::CrashOnOverflow, 16, WTF::ValuesMalloc> pieces;
     double estimatedLength { 0 };
     bool hasString { false };
     bool hasBuffer { false };

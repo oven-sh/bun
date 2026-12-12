@@ -24,8 +24,7 @@ pub(crate) struct KeptAnswers {
     pub(super) hand_on_of_lowering: Option<HandOn>,
 }
 
-pub type HandOn =
-    fn(Box<dyn core::any::Any + Send>) -> Option<Box<dyn core::any::Any + Send>>;
+pub type HandOn = fn(Box<dyn core::any::Any + Send>) -> Option<Box<dyn core::any::Any + Send>>;
 
 impl KeptAnswers {
     pub(super) fn take<'c>(&mut self) -> (KeptMemo<'c>, Box<Arena>) {

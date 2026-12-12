@@ -481,6 +481,8 @@ buf; // => Uint8Array(500)
 compressed; // => Uint8Array(30)
 ```
 
+The gzip header has no file name, no extra data, no comment and no header CRC. Its modification time is zero.
+
 Optionally, pass a parameters object as the second argument:
 
 <Accordion title="zlib compression options">
@@ -506,14 +508,9 @@ export type ZlibCompressionOptions = {
   /**
    * The base 2 logarithm of the window size (the size of the history buffer).
    *
-   * Larger values of this parameter result in better compression at the expense of memory usage.
-   *
-   * The following value ranges are supported:
-   * - `9..15`: The output will have a zlib header and footer (Deflate)
-   * - `-9..-15`: The output will **not** have a zlib header or footer (Raw Deflate)
-   * - `25..31` (16+`9..15`): The output will have a gzip header and footer (gzip)
-   *
-   * The gzip header will have no file name, no extra data, no comment, no modification time (set to zero) and no header CRC.
+   * `Bun.deflateSync` and `Bun.gzipSync` do not use this value at present
+   * (https://github.com/oven-sh/bun/issues/30276). The output is raw DEFLATE or gzip with a 32 KB window,
+   * whatever the value is.
    */
   windowBits?:
     -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
@@ -554,6 +551,47 @@ dec.decode(uncompressed);
 // => "hellohellohello..."
 ```
 
+Optionally, pass a parameters object as the second argument. `windowBits` sets the format of the data that `Bun.gunzipSync` reads:
+
+<Accordion title="zlib decompression options">
+
+```ts expandable
+export type ZlibDecompressionOptions = {
+  /**
+   * The format of the compressed data. The values are those of `windowBits` in zlib's `inflateInit2()`:
+   *
+   * - `-8..-15`: raw DEFLATE, with no header and no checksum. `Bun.deflateSync`, `deflateRawSync` of
+   *   `node:zlib` and `CompressionStream("deflate-raw")` write it.
+   * - `0`, `8..15`: a zlib stream. `deflateSync` of `node:zlib` and `CompressionStream("deflate")` write it.
+   * - `16`, `24..31`: gzip
+   * - `32`, `40..47`: a zlib stream or gzip. The header of the data says which.
+   *
+   * Any other integer throws. No value reads both raw DEFLATE and a zlib stream.
+   *
+   * A zlib stream declares the size of its window (history buffer) in its header. With `8..15` or `40..47`,
+   * a stream that declares a window of more than `2 ** (windowBits % 16)` bytes throws. `0` and `32` accept
+   * every size. For raw DEFLATE and gzip, the window part of the value changes nothing.
+   *
+   * @default -15 for `Bun.inflateSync`, 31 for `Bun.gunzipSync`
+   */
+  windowBits?:
+    | (-15 | -14 | -13 | -12 | -11 | -10 | -9 | -8)
+    | (0 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15)
+    | (16 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31)
+    | (32 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47);
+  /** Accepted for parity with the options of `Bun.deflateSync` and `Bun.gzipSync`, but ignored. */
+  level?: ZlibCompressionOptions["level"];
+  /** Accepted for parity with the options of `Bun.deflateSync` and `Bun.gzipSync`, but ignored. */
+  memLevel?: ZlibCompressionOptions["memLevel"];
+  /** Accepted for parity with the options of `Bun.deflateSync` and `Bun.gzipSync`, but ignored. */
+  strategy?: ZlibCompressionOptions["strategy"];
+};
+```
+
+</Accordion>
+
+`Bun.gunzipSync` reads gzip by default. To read gzip or a zlib stream, as `unzipSync` from `node:zlib` does, pass `windowBits: 47`.
+
 ---
 
 ## `Bun.deflateSync()`
@@ -567,6 +605,8 @@ const compressed = Bun.deflateSync(buf);
 buf; // => Buffer(500)
 compressed; // => Uint8Array(12)
 ```
+
+The output is raw DEFLATE, with no zlib header and no checksum. To write a zlib stream, use `deflateSync` from `node:zlib`.
 
 The second argument supports the same set of configuration options as [`Bun.gzipSync`](#bun-gzipsync).
 
@@ -582,6 +622,21 @@ const compressed = Bun.deflateSync(buf);
 
 const dec = new TextDecoder();
 const decompressed = Bun.inflateSync(compressed);
+dec.decode(decompressed);
+// => "hellohellohello..."
+```
+
+The second argument supports the same set of configuration options as [`Bun.gunzipSync`](#bun-gunzipsync).
+
+`Bun.inflateSync` reads raw DEFLATE by default, which is what `Bun.deflateSync` writes. `deflateSync` from `node:zlib` and `CompressionStream("deflate")` write a zlib stream. To read a zlib stream, pass `windowBits: 15`:
+
+```ts
+import { deflateSync } from "node:zlib";
+
+const zlibStream = deflateSync("hello".repeat(100));
+
+const dec = new TextDecoder();
+const decompressed = Bun.inflateSync(zlibStream, { windowBits: 15 });
 dec.decode(decompressed);
 // => "hellohellohello..."
 ```

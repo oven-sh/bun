@@ -13,6 +13,8 @@ on:
       - "src/cli/init/tsconfig.default.json"
       - "src/**/*.bind.ts"
       - "src/codegen/**"
+      # The test compares a copy of a type in this page with bun.d.ts. Buildkite runs no test for a change to docs only.
+      - "docs/runtime/utils.mdx"
       - ".github/workflows/bun-types.yml"
   pull_request:
     paths:
@@ -21,6 +23,7 @@ on:
       - "src/cli/init/tsconfig.default.json"
       - "src/**/*.bind.ts"
       - "src/codegen/**"
+      - "docs/runtime/utils.mdx"
       - ".github/workflows/bun-types.yml"
 
 env:

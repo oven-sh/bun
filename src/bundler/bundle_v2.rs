@@ -3965,6 +3965,9 @@ pub mod bv2_impl {
                 None
             };
 
+            drop((chunks, linker));
+            this.graph.drop_css_rules();
+
             // Markdown is generated later by the CLI build command
             Ok(BuildResult {
                 output_files,
@@ -5013,6 +5016,9 @@ pub mod bv2_impl {
             } else {
                 None
             };
+
+            drop((chunks, linker));
+            self.graph.drop_css_rules();
 
             // Generate markdown if metafile was generated and path specified
             let metafile_markdown: Option<Box<[u8]>> = match &metafile {

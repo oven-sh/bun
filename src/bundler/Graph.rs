@@ -232,6 +232,23 @@ impl<'a> Graph<'a> {
         &self.pool
     }
 
+    /// Rules own many small allocations. One thread takes longer to free them than the pool to print them.
+    #[optimize(size)]
+    pub(crate) fn drop_css_rules(&mut self) {
+        const CSS_RULES_PER_TASK: usize = 2048;
+        let mut tasks = Vec::new();
+        for sheet in self.css_asts.0.iter_mut().flatten() {
+            tasks.extend(sheet.rules.v.chunks_mut(CSS_RULES_PER_TASK));
+        }
+        if tasks.iter().map(|rules| rules.len()).sum::<usize>() > CSS_RULES_PER_TASK {
+            self.pool.worker_pool().each_ptr(
+                (),
+                |(), rules, _| rules.fill_with(|| bun_css::css_parser::BundlerCssRule::Ignored),
+                &mut tasks,
+            );
+        }
+    }
+
     #[inline]
     pub(crate) fn path_to_source_index_map(
         &mut self,

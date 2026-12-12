@@ -37,7 +37,6 @@
 #include "JSDOMConvertNumbers.h"
 #include "JSDOMConvertObject.h"
 #include "JSDOMConvertOptional.h"
-#include "JSDOMConvertRecord.h"
 #include "JSDOMConvertSequences.h"
 #include "JSDOMConvertStrings.h"
 #include "JSDOMConvertUnion.h"

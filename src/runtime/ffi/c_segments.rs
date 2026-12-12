@@ -119,7 +119,13 @@ mod os {
     }
 
     fn random_address() -> usize {
-        const RANGE: core::ops::Range<usize> = 64 << 30..124 << 40;
+        // As in c-bindings.cpp: above the domains of the allocator.
+        const LOWEST: usize = if cfg!(bun_hardened_malloc) {
+            74 << 40
+        } else {
+            64 << 30
+        };
+        const RANGE: core::ops::Range<usize> = LOWEST..124 << 40;
         let mut bytes = [0; 8];
         match bun_core::os_entropy(&mut bytes) {
             true => (RANGE.start + usize::from_ne_bytes(bytes) % RANGE.len()) & !0xffff,

@@ -4910,8 +4910,8 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_runsWhenProcessExits);
     {
         Locker locker { thisObject->cellLock() };
-        for (auto& message : thisObject->m_heldChannelMessages)
-            visitor.append(message);
+        for (auto& held : thisObject->m_heldChannelMessages)
+            visitor.append(held.value);
     }
 
     thisObject->m_cpuUsageStructure.visit(visitor);
@@ -6214,8 +6214,8 @@ bool Process::holdMessage(JSValue message, JSValue fd)
     if (isInternalIpcMessage(vm(), fd.isUndefined() ? message : asObject(message)->getDirect(vm(), Identifier::fromString(vm(), "msg"_s))))
         return false;
     Locker locker { cellLock() };
-    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, message));
-    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, fd));
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, fd) });
     return true;
 }
 
@@ -6241,8 +6241,8 @@ void Process::releaseChannelEvents()
         JSValue message, fd;
         {
             Locker locker { process->cellLock() };
-            message = process->m_heldChannelMessages.takeFirst().get();
-            fd = process->m_heldChannelMessages.takeFirst().get();
+            message = process->m_heldChannelMessages.takeFirst().value.get();
+            fd = process->m_heldChannelMessages.takeFirst().value.get();
         }
         process->releaseChannelEvents();
         JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__deliverHeldIPCMessage>(global, JSValue::encode(message), JSValue::encode(fd));

@@ -26,8 +26,6 @@ pub enum Error {
     JSError,
     #[error("InvalidPath")]
     InvalidPath,
-    #[error("failed to parse multipart data")]
-    FailedToParseMultipartData,
     #[error("boundary is too long")]
     BoundaryIsTooLong,
     #[error("missing final boundary")]
@@ -300,7 +298,6 @@ impl Error {
             Self::SyntaxError => "SyntaxError",
             Self::JSError => "JSError",
             Self::InvalidPath => "InvalidPath",
-            Self::FailedToParseMultipartData => "failed to parse multipart data",
             Self::BoundaryIsTooLong => "boundary is too long",
             Self::MissingFinalBoundary => "missing final boundary",
             Self::IsMissingHeaderEnd => "is missing header end",

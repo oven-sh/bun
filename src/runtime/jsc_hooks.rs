@@ -1612,7 +1612,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast(&value).is_some() {
+    if value.is::<bun_jsc::webcore::Headers>() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1635,6 +1635,24 @@ fn console_print_runtime_object_inner<const C: bool>(
             return Ok(true);
         }
         // Spec falls through (no `return`) when `toJSON` is absent.
+    }
+    if value.is::<crate::webcore::DOMFormData>() {
+        use bun_jsc::console_object::formatter::{TagPayload, TagResult};
+        let (tag, printed, cell) = match value.get(global, "toJSON")? {
+            Some(to_json) => {
+                let json = to_json.call(global, value, &[])?;
+                (TagPayload::Object, json, bun_jsc::JSType::Object)
+            }
+            None => (
+                TagPayload::Undefined,
+                JSValue::UNDEFINED,
+                bun_jsc::JSType::Cell,
+            ),
+        };
+        let prev_quote_keys = core::mem::replace(&mut formatter.quote_keys, true);
+        let result = formatter.format::<C>(TagResult { tag, cell }, writer_, printed, global);
+        formatter.quote_keys = prev_quote_keys;
+        return result.map(|()| true);
     }
     if let Some((id, repeats)) = timeout_id_and_repeats(value) {
         formatter.add_for_new_line("Timeout(# ) ".len() + bun_core::fmt::digit_count(id));

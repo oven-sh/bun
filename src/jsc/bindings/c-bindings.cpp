@@ -41,6 +41,9 @@
 #include <new>
 #include <wtf/Threading.h>
 #endif // !OS(WINDOWS)
+#if BUSE(HARDENED_MALLOC)
+#include <bmalloc/MimallocDomains.h>
+#endif
 
 // Runs before Output and the Windows env block are initialized, so it uses the CRT.
 extern "C" [[noreturn]] void bun_abort_missing_simd()
@@ -473,6 +476,14 @@ extern "C" int __real_execve(const char*, char* const[], char* const[]);
 extern "C" bool CrashHandler__isReloadingProcess();
 extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
 
+// The addresses that this file draws lie above.
+[[maybe_unused]] constexpr uintptr_t lowestRandomAddress =
+#if BUSE(HARDENED_MALLOC)
+    74ull << 40; // the allocator places its arenas between 48 TB and 74 TB (on arm64: 38 TB and 64 TB). Nothing of Bun or WebKit maps there: a convention that this code keeps, which the kernel does not enforce.
+#else
+    64ull << 30;
+#endif
+
 #if defined(BUN_SAFE_STACK)
 extern "C" __attribute__((visibility("default"))) thread_local void* __safestack_unsafe_stack_ptr = nullptr;
 
@@ -502,7 +513,6 @@ UnsafeStack* retiredUnsafeStacks = nullptr;
 // Runs before the C library's own initializers too: it asks the kernel itself for the random number.
 void* mapAtRandomAddress(size_t mappingSize)
 {
-    constexpr uintptr_t lowestRandomAddress = 64ull << 30;
     constexpr uintptr_t highestRandomAddress = 124ull << 40;
     constexpr unsigned maxDraws = 16;
     if (WTF::isAddressRandomizationDisabled())
@@ -891,6 +901,14 @@ extern "C" void bun_give_back_file_descriptors()
 }
 #endif
 
+#if BUSE(HARDENED_MALLOC)
+// bun_global_allocator defines the first and WebKit's library (MimallocDomains.cpp) the second, which refers to the other two as well: a build with one of the three switched off does not link.
+extern "C" const uint8_t Bun__rustSortsIntoDomains;
+extern "C" const uint8_t Bun__webkitSortsIntoDomains;
+extern "C" const uint8_t Bun__bindingsSortIntoDomains;
+const uint8_t Bun__bindingsSortIntoDomains = 1;
+#endif
+
 extern "C" void bun_initialize_process()
 {
 #if OS(DARWIN)
@@ -913,6 +931,14 @@ extern "C" void bun_initialize_process()
     bun_close_range(4, ~0U, CLOSE_RANGE_CLOEXEC);
 
     execve_counting_pid = getpid();
+#if BUSE(HARDENED_MALLOC)
+    asm volatile("" ::"r"(&Bun__rustSortsIntoDomains), "r"(&Bun__webkitSortsIntoDomains));
+    if (bmalloc::MimallocDomains::endOfWindows() > lowestRandomAddress) [[unlikely]] {
+        static constexpr char lastWords[] = "error: the allocator places its arenas where Bun draws addresses at random.\n";
+        (void)write(STDERR_FILENO, lastWords, sizeof(lastWords) - 1);
+        abort();
+    }
+#endif
 #endif
 
 #if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
@@ -1320,6 +1346,21 @@ extern "C" uint8_t* Bun__getStandaloneModuleGraphPEData()
 {
     if (!initializePESection()) return nullptr;
     return pe_section_data;
+}
+
+#endif
+
+#if BUSE(HARDENED_MALLOC) && !ASAN_ENABLED
+
+// For C and C++ that has no allocator of WTF's (us_malloc_bytes). mi_free() frees them.
+extern "C" void* Bun__allocateBytes(size_t size)
+{
+    return bmalloc::MimallocDomains::tryMalloc(bmalloc::MimallocHeap::PrimitiveBytes, size);
+}
+
+extern "C" void* Bun__reallocateBytes(void* block, size_t size)
+{
+    return bmalloc::MimallocDomains::tryRealloc(bmalloc::MimallocHeap::PrimitiveBytes, block, size);
 }
 
 #endif

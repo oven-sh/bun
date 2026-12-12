@@ -19,10 +19,6 @@ fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
     unsafe { core::mem::transmute::<usize, jsc::JSTypedArrayBytesDeallocator>(addr) }
 }
 
-/// Frees nothing. `JSBuffer__bufferFromPointerAndLengthAndDeinit` asserts a non-null
-/// deallocator for `len > 0`, so a borrowed view supplies this instead of `None`.
-extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
-
 // ── Put helpers from ZigGeneratedCode.cpp; each installs a host fn over its `*__slowpath` export ──
 unsafe extern "C" {
     safe fn FFI__ptr__put(global: &JSGlobalObject, object: &JSObject);
@@ -569,7 +565,7 @@ pub(crate) fn to_buffer<'a>(
     deallocator: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
     unsafe extern "C" {
-        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
+        fn JSBuffer__bufferFromPointerInPlace(
             global: *const JSGlobalObject,
             ptr: *mut u8,
             len: usize,
@@ -614,15 +610,13 @@ pub(crate) fn to_buffer<'a>(
         }
     }
 
-    // No finalizer means borrow: the noop deallocator keeps GC from freeing
-    // caller-owned storage (oven-sh/bun#35405).
-    let callback = callback.or(Some(noop_bytes_deallocator));
+    // No finalizer means borrow: GC never frees caller-owned storage (oven-sh/bun#35405).
     // SAFETY: ptr/len came from get_ptr_slice; the `bun:ffi` user asserts that this
     // caller-owned FFI memory stays valid for the Buffer's lifetime. `callback`
-    // controls disposal (a no-op when the storage stays caller-owned).
+    // controls disposal (`None` when the storage stays caller-owned).
     // The user also asserts that their callback is sound to invoke once with `ctx`.
     jsc::call_zero_is_throw(global_this, || unsafe {
-        JSBuffer__bufferFromPointerAndLengthAndDeinit(
+        JSBuffer__bufferFromPointerInPlace(
             global_this,
             ptr,
             len,

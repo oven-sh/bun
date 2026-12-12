@@ -177,7 +177,6 @@ public:
     // collectable (Node stores the callback in an internal field on the
     // wrapper object for the same reason).
     JSC::WriteBarrier<JSC::JSObject> m_authorizer;
-    bool m_hasSharedCache = false;
     // It has had an authorizer, or it is a Thread's.
     bool m_mayOrphanStatements { false };
     JSC::WriteBarrier<JSNodeSqliteLimits> m_limits;

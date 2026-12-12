@@ -23,6 +23,9 @@ extern "C" void Bun__VmHandle__refKeepAliveOf(const BunVmHandleRef*, const void*
 
 namespace Bun {
 
+// For ThreadScheduler::tryRunElsewhere().
+constexpr WTF::Seconds patienceWithBriefCall = WTF::Seconds::fromMilliseconds(5);
+
 // The members of Zig::GlobalObject that a thread started by `new Thread` has its own of.
 struct ThreadState {
     RefPtr<WebCore::ScriptExecutionContext> context;

@@ -43,6 +43,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #endif
 
 #include "NodeSqlite.h"
+#include "SqliteSharedCache.h"
 #include "SqliteUserFunction.h"
 
 #include "ZigGlobalObject.h"
@@ -143,6 +144,7 @@ extern "C" const char* Bun__sqlite3_version()
 namespace Bun {
 
 using namespace JSC;
+using SqliteSharedCache::CheckedSQL;
 using namespace WebCore;
 
 // Adopt a sqlite3_malloc'd buffer (serialize/changeset/patchset output) as a
@@ -396,7 +398,6 @@ static SqliteFromJS sqliteFromJS(JSGlobalObject* globalObject, ThrowScope& scope
 struct NodeSqliteCallbacks {
     JSGlobalObject* globalObject;
     bool useBigInts;
-    bool isOfSharedCache;
 
     JSValue toJS(sqlite3_value* value) const { return sqliteToJS(globalObject, SqliteArgument { value }, useBigInts); }
 
@@ -421,7 +422,6 @@ struct NodeSqliteCallbacks {
     struct CallbackScope {
         explicit CallbackScope(const NodeSqliteCallbacks&) {}
     };
-    bool hasSharedCache() const { return isOfSharedCache; }
     static constexpr bool undefinedKeepsAccumulator = false;
     static JSValue thisOfStartAndResult() { return jsNull(); }
 };
@@ -687,7 +687,7 @@ int JSDatabaseSync::didFinishQuery(unsigned, void* database, void* statement, vo
     auto* stmt = static_cast<sqlite3_stmt*>(statement);
     SqlitePtr<char> expanded { sqlite3_expanded_sql(stmt) };
     if (const char* sql = expanded ? expanded.get() : sqlite3_sql(stmt))
-        db->m_finishedQueries.append({ sqliteText(sql), *static_cast<sqlite3_int64*>(nanoseconds) });
+        db->m_finishedQueries.append({ CheckedSQL::withoutCheck(sql), *static_cast<sqlite3_int64*>(nanoseconds) });
     return 0;
 }
 
@@ -831,8 +831,12 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
 
     auto utf8 = tryUTF8(globalObject, scope, m_location);
     RETURN_IF_EXCEPTION(scope, false);
+    if (SqliteSharedCache::refusesToOpen(utf8.legacyCStringPointer(), flags)) [[unlikely]] {
+        throwSqliteMessage(globalObject, scope, SQLITE_ERROR, SqliteSharedCache::refusal);
+        return false;
+    }
     SqlitePtr<sqlite3> db;
-    int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), flags, nullptr);
+    int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), SqliteSharedCache::withoutDefault(flags), nullptr);
     if (r != SQLITE_OK) {
         if (db) {
             throwSqliteError(globalObject, scope, db.get());
@@ -874,7 +878,7 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
     }
 
     Bun::letOtherThreadsRunDuringQueries(db.get());
-    m_hasSharedCache = Bun::opensSharedSqliteCache(utf8.legacyCStringPointer(), flags);
+    SqliteSharedCache::addCheck(db.get());
 
     if (int r = sqlite3_busy_timeout(db.get(), m_config.timeout); r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, db.get(), r);
@@ -1000,7 +1004,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncExec, (JSGlobalObject * globalObject, Cal
     // m_db (deferred close) but the handle itself stays valid until this
     // frame's BusyScope unwinds, so read the error from it.
     sqlite3* conn = self->connection();
-    int r = sqlite3_exec(conn, utf8.legacyCStringPointer(), nullptr, nullptr, nullptr);
+    int r = sqlite3_exec(conn, CheckedSQL(utf8.legacyCStringPointer(), CheckedSQL::Script).text(), nullptr, nullptr, nullptr);
     CHECK_UDF_EXCEPTION(scope);
     if (r != SQLITE_OK) {
         throwSqliteError(globalObject, scope, conn);
@@ -1053,7 +1057,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
     // length and avoids narrowing a size_t into int. Capture the connection
     // before the call for the error path (see jsDatabaseSyncExec).
     sqlite3* conn = self->connection();
-    int r = sqlite3_prepare_v2(conn, utf8.legacyCStringPointer(), -1, outPtr(stmt), nullptr);
+    int r = sqlite3_prepare_v2(conn, CheckedSQL(utf8.legacyCStringPointer(), CheckedSQL::FirstStatement).text(), -1, outPtr(stmt), nullptr);
     // prepare() runs the authorizer callback (if any), which may
     // throw — surface that over SQLite's generic "not authorized".
     CHECK_UDF_EXCEPTION(scope);
@@ -1224,7 +1228,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs, self->m_hasSharedCache }, fn);
+    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, fn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -1313,7 +1317,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs, self->m_hasSharedCache }, startV, stepFn, inverseFn, resultFn);
+    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, startV, stepFn, inverseFn, resultFn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -1576,6 +1580,8 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
 {
     if (sqliteScriptIsForbidden) [[unlikely]]
         return SQLITE_DENY;
+    if (actionCode == SQLITE_FUNCTION && SqliteSharedCache::isRefusedHere() && !strcmp(p2, SqliteSharedCache::nameOfCheck.characters())) [[unlikely]]
+        return SQLITE_OK;
     auto* db = static_cast<JSDatabaseSync*>(userData);
     auto* globalObject = db->globalObject();
     auto& vm = getVM(globalObject);
@@ -1602,7 +1608,6 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
     args.append(toJS(p3));
     args.append(toJS(p4));
 
-    Bun::SqliteSharedCacheScope sharedCacheScope { vm, db->m_hasSharedCache };
     auto callData = JSC::getCallData(fn);
     JSValue result = JSC::call(globalObject, fn, callData, jsUndefined(), args);
     if (scope.exception()) [[unlikely]] {
@@ -2673,7 +2678,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncSourceSQL, (JSGlobalObject * globalObjec
         return throwNodeState(globalObject, scope, "statement has been finalized"_s);
     }
     const char* sql = sqlite3_sql(self->statement());
-    return JSValue::encode(jsString(vm, sqliteText(sql ? sql : "")));
+    return JSValue::encode(jsString(vm, CheckedSQL::withoutCheck(sql ? sql : "")));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
@@ -2692,7 +2697,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObj
         throwSqliteMessage(globalObject, scope, SQLITE_NOMEM, "Expanded SQL text would exceed configured limits"_s);
         return {};
     }
-    return JSValue::encode(jsString(vm, sqliteText(expanded.get())));
+    return JSValue::encode(jsString(vm, CheckedSQL::withoutCheck(expanded.get())));
 }
 
 static const HashTableValue JSStatementSyncPrototypeTableValues[] = {
@@ -3355,7 +3360,7 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         // Intentional divergence from Node (which uses prepare_v2) — the
         // hint is allocator-only, not observable behavior.
         sqlite3* conn = db->connection();
-        int r = sqlite3_prepare_v3(conn, utf8.legacyCStringPointer(), -1, SQLITE_PREPARE_PERSISTENT, outPtr(stmt), nullptr);
+        int r = sqlite3_prepare_v3(conn, CheckedSQL(utf8.legacyCStringPointer(), CheckedSQL::FirstStatement).text(), -1, SQLITE_PREPARE_PERSISTENT, outPtr(stmt), nullptr);
         // prepare() runs the authorizer callback (if any), which may
         // throw — surface that over SQLite's generic "not authorized"
         // so we don't overwrite the user's exception. Mirrors
@@ -3686,7 +3691,11 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
     // The source db is already open (so this can never be the process's first
     // open), but keep the "config before any open" invariant local and free.
     Bun__initializeSQLite();
-    int r = sqlite3_open_v2(destPathUtf8.legacyCStringPointer(), outPtr(dest), SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr);
+    if (SqliteSharedCache::refusesToOpen(destPathUtf8.legacyCStringPointer(), SQLITE_OPEN_URI)) [[unlikely]] {
+        throwSqliteMessage(globalObject, scope, SQLITE_ERROR, SqliteSharedCache::refusal);
+        return rejectWithPending();
+    }
+    int r = sqlite3_open_v2(destPathUtf8.legacyCStringPointer(), outPtr(dest), SqliteSharedCache::withoutDefault(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI), nullptr);
     if (r != SQLITE_OK) {
         if (dest) {
             throwSqliteError(globalObject, scope, dest.get());

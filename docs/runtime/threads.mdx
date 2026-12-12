@@ -275,7 +275,7 @@ A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()`
 
 That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created.
 
-`console` messages from different threads don't interleave. All threads share the counters, timers and groups of `console`.
+`console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
 
@@ -326,11 +326,11 @@ const users = new Thread(() => {
 }).join();
 ```
 
-With SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`. On macOS the same applies once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension.
+A `Thread` can't use SQLite's shared cache. Opening or attaching a database with `cache=shared` or `SQLITE_OPEN_SHAREDCACHE` throws there. Use a database file in WAL mode instead. A `Thread` ignores `sqlite3_enable_shared_cache()`. Bun doesn't see what a native extension attaches by itself, and a shared cache attached that way can hang.
 
-With a shared cache (`cache=shared`), SQLite keeps other connections out while it runs a user function, a hook or an authorizer. On a `Thread`, such a callback can't wait: `join()`, `Atomics.wait()`, `condition.wait()` and `Bun.sleepSync()` throw a `TypeError`, and a wait in WebAssembly traps. `lock.hold()` can throw when another thread has the lock, so prefer `Atomics`. `require()` and `error.stack` wait up to ten seconds for another thread that is loading the same module or reading the same stack, and then throw. An ES module that fails this way stays failed for every thread, so load modules before the query. Other threads may not run until the query returns, so don't spin or do I/O there that depends on them.
+The main thread can still use a shared cache. Close each connection to it: a callback hangs if one is garbage collected while the callback runs.
 
-A thread that waits for a shared cache can't be paused. Garbage collection can stall for seconds meanwhile, and a callback hangs if it has to pause the other threads, for example to transfer or shrink an `ArrayBuffer`. Prefer WAL mode to a shared cache.
+On macOS, once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 

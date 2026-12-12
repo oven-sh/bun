@@ -754,7 +754,7 @@ pub(crate) fn run_scripts_with_filter(
     post_script_name[0..4].copy_from_slice(b"post");
     post_script_name[4..].copy_from_slice(script_name);
 
-    let _ = bun_resolver::fs::FileSystem::init(None)?;
+    bun_resolver::fs::FileSystem::init(None)?;
     let fsinstance = bun_resolver::fs::FileSystem::get();
 
     let mut transpiler_slot = None;
@@ -858,12 +858,8 @@ pub(crate) fn run_scripts_with_filter(
         selected.error_script_not_found(&*ctx, &quoted);
     }
 
-    // SAFETY: Transpiler::init always sets `env` to the process-lifetime singleton.
     let env_ptr: *mut bun_dotenv::Loader = this_transpiler.env;
-    let event_loop = MiniEventLoopMod::init_global(
-        // SAFETY: see above; `&'static mut` reborrow of the singleton for first-init only.
-        Some(unsafe { &mut *env_ptr }),
-    );
+    let event_loop = MiniEventLoopMod::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
     // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();

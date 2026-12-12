@@ -456,7 +456,7 @@ impl<'a> Cmd<'a> {
             (core::mem::take(&mut me.args), js_redirect)
         });
         let arena = bun_alloc::Arena::new();
-        let mut spawn_args = SpawnArgs::default::<false>(&arena, interp.event_loop);
+        let mut spawn_args = SpawnArgs::default::<false>(&arena, interp);
         let mut shellio = ShellIO::default();
         let mut redirection_fd = None;
         if let Some(y) = interp.with_mut(|interp| {

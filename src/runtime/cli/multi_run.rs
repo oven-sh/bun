@@ -704,7 +704,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     }
 
     // Set up the transpiler/environment
-    let _ = bun_resolver::fs::FileSystem::init(None)?;
+    bun_resolver::fs::FileSystem::init(None)?;
     let mut this_transpiler_slot = None;
     let (this_transpiler, _) = RunCommand::configure_env_for_run(
         ctx,
@@ -717,12 +717,8 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     )?;
     let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    // SAFETY: transpiler.env is a process-lifetime *mut Loader set in init.
     let env_ptr: *mut DotEnvLoader = this_transpiler.env;
-    let event_loop = bun_event_loop::MiniEventLoop::init_global(
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; no other borrow of it is live yet.
-        Some(unsafe { &mut *env_ptr }),
-    );
+    let event_loop = bun_event_loop::MiniEventLoop::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
     // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
@@ -733,8 +729,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         EventLoopHandle::init_mini(event_loop),
     ));
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; the &mut borrow passed to
-        // init_global above has been released, so this read does not alias a live &mut.
+        // SAFETY: env_ptr is the live process-lifetime DotEnv loader.
         let path_env = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
         Some(RunCommand::find_shell(path_env, cwd).ok_or(crate::Error::MissingShell)?)
     } else {

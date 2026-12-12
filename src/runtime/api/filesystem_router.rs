@@ -111,8 +111,8 @@ impl FileSystemRouter {
             // (other threads rewrite the map in place under that lock), then drop
             // the guard: `bust_dir_cache` / the recursion below re-acquire it.
             let entries: Vec<&Fs::Entry> = {
-                let _entries_lock = Fs::FileSystem::get().fs.entries_mutex.lock_guard();
-                match dir_ref.get_entries_const() {
+                let mut cache = Fs::FileSystem::get().fs.entries_mutex.lock();
+                match dir_ref.get_entries_const(&mut cache) {
                     Some(entries) => entries.data.values().copied().collect(),
                     None => Vec::new(),
                 }

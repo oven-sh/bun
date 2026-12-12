@@ -95,24 +95,23 @@ impl DirInfo {
 
     pub(crate) fn get_file_descriptor(&self) -> Fd {
         if FeatureFlags::STORE_FILE_DESCRIPTORS {
-            // Scalar field read; see `get_entries_const` for the contract.
-            return self.get_entries_const().map_or(Fd::INVALID, |e| e.fd);
+            let mut cache = fs::FileSystem::get().fs.entries_mutex.lock();
+            return self
+                .get_entries_const(&mut cache)
+                .map_or(Fd::INVALID, |e| e.fd);
         }
         Fd::INVALID
     }
 
-    /// Generation-checked listing accessor for call sites that already hold
-    /// `entries_mutex` (the mutex is non-recursive); see
-    /// [`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked). The
-    /// `DirEntry` is a slot in the BSSMap-backed `EntriesOptionMap` singleton
-    /// (ARENA — process lifetime), so a `&'static` reborrow of the
-    /// `&'static` returned by `entries_at_locked` is sound and needs no
-    /// `unsafe` here. The `.data` map must only be probed/iterated while the
-    /// lock is held; use [`get_entry`](Self::get_entry) for one-shot lookups.
-    pub fn get_entries_ref_locked(&self, generation: Generation) -> Option<&'static fs::DirEntry> {
-        fs::FileSystem::instance()
+    /// Generation-checked listing; see [`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked).
+    pub fn get_entries_ref_locked<'l>(
+        &self,
+        cache: &'l mut fs::EntriesMap,
+        generation: Generation,
+    ) -> Option<&'l fs::DirEntry> {
+        fs::FileSystem::get()
             .fs
-            .entries_at_locked(self.entries, generation)?
+            .entries_at_locked(cache, self.entries, generation)?
             .as_entries()
     }
 
@@ -127,25 +126,15 @@ impl DirInfo {
         generation: Generation,
         query: &[u8],
     ) -> Option<fs::EntryLookup> {
-        let rfs = &mut fs::FileSystem::instance().fs;
-        // `MutexGuard` stores the mutex by raw pointer, so holding it does not
-        // keep `rfs` borrowed.
-        let _lock = rfs.entries_mutex.lock_guard();
-        rfs.entries_at_locked(self.entries, generation)?
+        let rfs = &fs::FileSystem::get().fs;
+        rfs.entries_at_locked(&mut rfs.entries_mutex.lock(), self.entries, generation)?
             .as_entries()?
             .get(query)
     }
 
-    /// As-cached listing access with no generation check and no locking.
-    /// Scalar fields (`fd`, `dir`) may be read through this unlocked; the
-    /// `.data` map must only be probed/iterated while `entries_mutex` is held
-    /// (a concurrent stale-generation re-read rewrites it in place).
-    pub fn get_entries_const(&self) -> Option<&fs::DirEntry> {
-        fs::FileSystem::instance()
-            .fs
-            .entries
-            .at_index(self.entries)?
-            .as_entries()
+    /// As-cached listing access with no generation check.
+    pub fn get_entries_const<'l>(&self, cache: &'l mut fs::EntriesMap) -> Option<&'l fs::DirEntry> {
+        cache.at_index(self.entries)?.as_entries()
     }
 
     /// The enclosing browser scope, which can be this directory.

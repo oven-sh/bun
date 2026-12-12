@@ -518,11 +518,8 @@ impl<'a> Transpiler<'a> {
                 // place under that lock, and `dot_env::Loader::load` does
                 // file I/O between probes.
                 let dir = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
-                    match dir_info.get_entries_ref_locked(self.resolver.generation) {
+                    let mut cache = Fs::FileSystem::get().fs.entries_mutex.lock();
+                    match dir_info.get_entries_ref_locked(&mut cache, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
                             entries.data.iter().map(|(k, _)| Box::from(&**k)).collect(),
                         ),
@@ -722,25 +719,6 @@ fn to_parser_module_type(
     m
 }
 
-/// The inline `bun_resolver::fs` module exposes the `FileSystem`
-/// struct + `INSTANCE`/`INSTANCE_LOADED` statics (resolver/lib.rs:120,129) but
-/// not the `init` constructor (that lives in the still-gated file-backed
-/// `resolver/fs.rs`). All fields are `pub` and `EntriesMap`/`Mutex` have
-/// public constructors, so reproduce the singleton-init here:
-/// first call sets `top_level_dir` (defaulting to getcwd),
-/// subsequent calls return the existing instance untouched.
-fn init_file_system(top_level_dir: Option<&'static [u8]>) -> crate::Result<*mut Fs::FileSystem> {
-    // `FileSystem` initialization calls `adjustUlimit()`
-    // to raise RLIMIT_NOFILE and stores the returned limit in
-    // `file_limit`/`file_quota`, and touches the `DirEntry.EntryStore`
-    // singleton. The previous hand-built `Implementation { file_limit: 0, .. }`
-    // skipped both, so `RealFS::need_to_close_files` (resolver/lib.rs:1594)
-    // evaluated `!(0 > 254 && ..)` → always `true`, defeating directory-fd
-    // caching, and the process never had its fd ulimit raised — large module
-    // graphs could hit EMFILE where the spec build does not.
-    Fs::FileSystem::init(top_level_dir).map_err(Into::into)
-}
-
 /// Project this crate's `options::BundleOptions<'a>` into the
 /// resolver-crate FORWARD_DECL subset (`bun_resolver::options::BundleOptions`).
 /// The two are nominally distinct until MOVE_DOWN to `bun_options_types`
@@ -823,9 +801,6 @@ pub(crate) fn resolver_bundle_options_subset(
             }
         }),
         global_cache: src.global_cache,
-        // Both sides store
-        // `Option<NonNull<api::BunInstall>>`, so this is a straight copy.
-        install: src.install,
         load_package_json: src.load_package_json,
         load_tsconfig_json: src.load_tsconfig_json,
         main_field_extension_order: ropts::owned_string_list(src.main_field_extension_order),
@@ -899,7 +874,7 @@ impl<'a> Transpiler<'a> {
             Some(s) => Some(Fs::DirnameStore::instance().append_slice(s)?),
             None => None,
         };
-        let fs: *mut Fs::FileSystem = init_file_system(cwd)?;
+        Fs::FileSystem::init(cwd)?;
 
         let env_loader: *mut dot_env::Loader = match env_loader_ {
             Some(l) => l,
@@ -909,7 +884,7 @@ impl<'a> Transpiler<'a> {
                     // PORTING.md §Forbidden bars `Box::leak` even for
                     // process-lifetime singletons. Transfer ownership into the
                     // global singleton via `heap::alloc` (the AtomicPtr becomes
-                    // the owner; matches `MiniEventLoop::init_global`).
+                    // the owner).
                     bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
                 }
             },
@@ -950,7 +925,7 @@ impl<'a> Transpiler<'a> {
                 outbase,
                 ..Default::default()
             },
-            resolver: Resolver::init1(log, fs, resolver_opts),
+            resolver: Resolver::init1(log, resolver_opts),
             output_files: Vec::new(),
             resolve_results,
             resolve_queue: ResolveQueue::default(),

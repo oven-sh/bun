@@ -702,9 +702,6 @@ impl Options {
         log: &bun_ast::Log,
         env: &mut DotEnvLoader,
         cli: &CommandLineArguments,
-        // Every access below is a read of `config.*`; no field is ever written.
-        // Taking `&` (not `&mut`) keeps provenance coherent with the bundler/
-        // resolver storage (`Option<NonNull<api::BunInstall>>`).
         bun_install_ref: Option<&Api::BunInstall>,
         // The `.npmrc` for runtime auto-install. Only the registries and their credentials are read
         // from it.

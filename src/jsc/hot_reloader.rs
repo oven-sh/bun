@@ -10,9 +10,9 @@ use bun_paths::Path;
 #[cfg(not(windows))]
 use bun_ptr::BackRef;
 use bun_resolver::Resolver;
+use bun_resolver::fs::FileSystem;
 #[cfg(not(windows))]
-use bun_resolver::fs::PathName;
-use bun_resolver::fs::{self as Fs, FileSystem};
+use bun_resolver::fs::{self as Fs, PathName};
 use bun_sys::Fd;
 use bun_watcher::WatchItemColumns as _;
 use bun_watcher::{Op as WatchOp, OwnedWatcher, Watcher};
@@ -350,11 +350,10 @@ impl HotReloader {
     /// Resolver threads rewrite the cache under `entries_mutex`. The slot is never freed.
     #[cfg(not(windows))]
     fn cached_dir_entry(
-        rfs: &mut Fs::file_system::RealFS,
+        rfs: &Fs::file_system::RealFS,
         key: &[u8],
     ) -> Option<BackRef<Fs::EntriesOption>> {
-        let _entries_lock = rfs.entries_mutex.lock_guard();
-        match rfs.entries.get(key) {
+        match rfs.entries_mutex.lock().get(key) {
             Some(existing @ Fs::EntriesOption::Entries(_)) => Some(BackRef::new(existing)),
             _ => None,
         }
@@ -383,9 +382,9 @@ impl bun_watcher::WatcherContext for HotReloader {
         let parents = watchlist.items_parent_hash();
         let files = watchlist.items_file();
         let mut changed = false;
-        let fs: &mut FileSystem = FileSystem::instance();
+        let fs = FileSystem::get();
         let top_level_dir = fs.top_level_dir();
-        let rfs: &mut Fs::file_system::RealFS = &mut fs.fs;
+        let rfs = &fs.fs;
         #[cfg(windows)]
         let _ = (changed_files, parents, files);
         #[cfg(not(windows))]
@@ -584,7 +583,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                         // entry stays valid after unlock
                                         // (EntryStore-owned).
                                         let looked_up = {
-                                            let _entries_lock = rfs.entries_mutex.lock_guard();
+                                            let _entries_lock = rfs.entries_mutex.lock();
                                             (dir_ent.try_entries().ok())
                                                 .and_then(|it| it.get(changed_name))
                                         };

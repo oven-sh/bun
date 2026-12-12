@@ -1976,7 +1976,7 @@ impl<'a> Printer<'a> {
         }
 
         // An entry point (`bun bun.lockb`): the resolver FS singleton may not exist yet.
-        let _ = FileSystem::init(None)?;
+        FileSystem::init(None)?;
 
         let mut lockfile = Box::<Lockfile>::default();
 

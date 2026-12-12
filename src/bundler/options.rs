@@ -1281,14 +1281,6 @@ pub struct BundleOptions<'a> {
 
     pub global_cache: GlobalCache,
     pub install_preference: OfflineMode,
-    /// Stored as a raw
-    /// `NonNull` (not `Option<&'a _>`) because every CLI caller borrows the
-    /// process-lifetime `ctx.install: Box<BunInstall>` whose lifetime is
-    /// unrelated to `'a`; a typed reference forced an `unsafe { &*(p as *const _) }`
-    /// lifetime-extension cast at every call site (PORTING.md §Forbidden).
-    /// The sole consumer (`PackageManager::init_with_runtime` via the resolver's
-    /// `BundleOptions.install`) only reads through it.
-    pub install: Option<core::ptr::NonNull<api::BunInstall>>,
 
     pub inlining: bool,
     pub inline_entrypoint_import_meta_main: bool,
@@ -1523,7 +1515,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: self.disable_transpilation,
             global_cache: self.global_cache,
             install_preference: self.install_preference,
-            install: self.install,
             inlining: self.inlining,
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
@@ -1756,7 +1747,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: false,
             global_cache: GlobalCache::disable,
             install_preference: OfflineMode::Online,
-            install: None,
             inlining: false,
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,

@@ -229,7 +229,7 @@ fn run_io_thread(inbox: &Guarded<Inbox>) {
     // `Output`'s writers are per-thread state, and this thread isn't from Bun's pool. So are the bounds of the stack,
     // which the JSON parser asks for.
     Output::Source::configure_thread();
-    let mini = mini_event_loop::init_global(None);
+    let mini = mini_event_loop::init_global();
     let event_loop = EventLoopHandle::init_mini(mini);
     inbox.lock().event_loop = Some(LoopToWake(core::ptr::from_ref(event_loop.loop_())));
     let mut children: Vec<AliasableBox<Child>> = Vec::new();

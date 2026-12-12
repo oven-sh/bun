@@ -1479,7 +1479,7 @@ impl Map {
 // the *call site*, not here — manufacturing `&'static mut` inside an accessor
 // is aliased-&mut UB the moment two callers hold results simultaneously
 // (PORTING.md §Forbidden: lifetime-extension via `unsafe { &*(p as *const _) }`).
-pub static INSTANCE: AtomicPtr<Loader> = AtomicPtr::new(core::ptr::null_mut());
+static INSTANCE: AtomicPtr<Loader> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Read the global singleton as a raw pointer — `Some(ptr)` once `set_instance` has been called.
 /// Callers must `unsafe { &mut *ptr }` at point of use under the single-thread

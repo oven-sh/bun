@@ -28,9 +28,7 @@ pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, Impor
 // (`bun_runtime::cli::*`, `linker_context::*`) reference items as
 // `bundle_v2::Foo` rather than naming the implementation submodule.
 use self::bake_types as bake;
-pub use bv2_impl::{
-    BuildResult, DependenciesScanner, DependenciesScannerResult, OnDependenciesAnalyze,
-};
+pub use bv2_impl::{BuildResult, DependenciesScannerResult};
 
 use crate::DeferredBatchTask::DeferredBatchTask;
 use crate::Graph::Graph;
@@ -3660,10 +3658,8 @@ pub mod bv2_impl {
         }
     }
 
-    pub struct DependenciesScanner<'s> {
-        pub analyzer: &'s mut dyn OnDependenciesAnalyze,
-        pub entry_points: Box<[Box<[u8]>]>,
-    }
+    type AnalyzeCallback<'s> =
+        &'s mut dyn FnMut(&mut DependenciesScannerResult<'_, '_>) -> Result<(), Error>;
 
     pub struct DependenciesScannerResult<'r, 'a> {
         pub dependencies: bun_collections::StringSet,
@@ -3672,20 +3668,12 @@ pub mod bv2_impl {
         pub linker_graph: &'r LinkerGraph<'a>,
     }
 
-    /// Callback contract for [`DependenciesScanner`].
-    pub trait OnDependenciesAnalyze {
-        fn on_analyze(
-            &mut self,
-            result: &mut DependenciesScannerResult<'_, '_>,
-        ) -> Result<(), Error>;
-    }
-
     impl<'a> BundleV2<'a> {
         pub(crate) fn get_all_dependencies(
             &mut self,
             linker_graph: &LinkerGraph<'a>,
             reachable_files: &[Index],
-            fetcher: &mut DependenciesScanner<'_>,
+            analyze: AnalyzeCallback<'_>,
         ) -> Result<(), Error> {
             // Find all external dependencies from reachable files
             let mut external_deps = bun_collections::StringSet::new();
@@ -3744,7 +3732,7 @@ pub mod bv2_impl {
                 linker_graph,
                 reachable_files,
             };
-            fetcher.analyzer.on_analyze(&mut result)
+            analyze(&mut result)
         }
 
         pub fn generate_from_cli(
@@ -3754,7 +3742,7 @@ pub mod bv2_impl {
             reachable_files_count: &mut usize,
             minify_duration: &mut u64,
             source_code_size: &mut u64,
-            fetcher: Option<&mut DependenciesScanner<'_>>,
+            analyze: Option<AnalyzeCallback<'_>>,
         ) -> Result<BuildResult, Error> {
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
             this.unique_key = generate_unique_key();
@@ -3806,10 +3794,10 @@ pub mod bv2_impl {
             this.dump_pool_stats("link");
 
             // Do this at the very end, after processing all the imports/exports so that we can follow exports as needed.
-            if let Some(fetch) = fetcher {
+            if let Some(analyze) = analyze {
                 drop(chunks);
                 let linker_graph = linker.into_graph();
-                this.get_all_dependencies(&linker_graph, &reachable_files, fetch)?;
+                this.get_all_dependencies(&linker_graph, &reachable_files, analyze)?;
                 return Ok(BuildResult {
                     output_files: Vec::new(),
                     metafile: None,

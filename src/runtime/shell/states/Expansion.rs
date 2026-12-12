@@ -6,7 +6,7 @@
 
 use crate::shell::ast;
 use crate::shell::interpreter::{
-    EnvId, Interpreter, Node, NodeId, ShellExecEnv, StateKind, VarArgv, log,
+    EnvId, EventLoopHandle, Interpreter, Node, NodeId, ShellExecEnv, StateKind, VarArgv, log,
 };
 use crate::shell::io::{IO, OutKind};
 use crate::shell::states::base::Base;
@@ -164,6 +164,7 @@ impl<'a> Expansion<'a> {
                     &mut me.has_quoted_empty,
                     true,
                     &mut interp.var_argv,
+                    interp.event_loop,
                 );
                 if !is_cmd_subst {
                     me.word_idx += 1;
@@ -434,6 +435,7 @@ impl<'a> Expansion<'a> {
         has_quoted_empty: &mut bool,
         expand_tilde: bool,
         var_argv: &mut VarArgv,
+        event_loop: EventLoopHandle,
     ) -> bool {
         match atom {
             ast::SimpleAtom::Text(txt) => out.extend_from_slice(txt),
@@ -454,7 +456,7 @@ impl<'a> Expansion<'a> {
                     out.extend_from_slice(v);
                 }
             }
-            ast::SimpleAtom::VarArgv(int) => var_argv.append(out, *int),
+            ast::SimpleAtom::VarArgv(int) => var_argv.append(event_loop, out, *int),
             ast::SimpleAtom::Asterisk => {
                 meta_offsets.push(out.len() as u32);
                 out.push(b'*');

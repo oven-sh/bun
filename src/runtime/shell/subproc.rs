@@ -450,8 +450,17 @@ pub(crate) struct SpawnArgs<'a> {
 impl<'a> SpawnArgs<'a> {
     pub(crate) fn default<const IS_SYNC: bool>(
         arena: &'a Arena,
-        event_loop: EventLoopHandle,
+        interp: &'a ShellInterpreter,
     ) -> SpawnArgs<'a> {
+        let path = match interp.event_loop {
+            // SAFETY: the VM's loader outlives the spawn.
+            EventLoopHandle::Js { owner } => unsafe { &*owner.env() }.get(b"PATH"),
+            #[cfg(windows)]
+            EventLoopHandle::Mini(_) => interp.inherited_path(),
+            // `fill_env` reads `PATH` from `export_env`.
+            #[cfg(not(windows))]
+            EventLoopHandle::Mini(_) => None,
+        };
         let mut out = SpawnArgs {
             arena,
             argv: Vec::new(),
@@ -466,16 +475,10 @@ impl<'a> SpawnArgs<'a> {
             // has no PATH). PATH="" (explicit empty) is preserved — that's a
             // deliberate "search nothing" and substituting a default would
             // change argv[0] resolution on existing platforms.
-            // SAFETY: `event_loop.env()` returns the long-lived `*mut Loader`
-            // owned by the VM (valid for the lifetime of the spawn args).
-            path: unsafe {
-                if let Some(p) = (*event_loop.env()).get(b"PATH") {
-                    p
-                } else if cfg!(unix) {
-                    BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes()
-                } else {
-                    b""
-                }
+            path: match path {
+                Some(path) => path,
+                None if cfg!(unix) => BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes(),
+                None => b"",
             },
             // .ipc_mode = IPCMode.none,
             // .ipc_callback = .zero,

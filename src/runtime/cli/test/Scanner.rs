@@ -28,7 +28,6 @@ pub(crate) struct Scanner<'a> {
     pub(crate) dirs_to_scan: Fifo,
     /// Paths to test files found while scanning.
     pub(crate) test_files: Vec<Interned>,
-    pub(crate) fs: *mut FileSystem,
     pub(crate) options: &'a BundleOptions<'a>,
     pub(crate) has_iterated: bool,
     pub(crate) search_count: usize,
@@ -76,7 +75,6 @@ impl<'a> Scanner<'a> {
             path_ignore_patterns: &[],
             dirs_to_scan: Fifo::new(),
             options: &transpiler.options,
-            fs: transpiler.resolver.fs(),
             test_files: results,
             has_iterated: false,
             search_count: 0,
@@ -84,7 +82,6 @@ impl<'a> Scanner<'a> {
         })
     }
 
-    /// Not from `next`: it runs under `read_dir_with_name`'s `&mut RealFS`.
     #[inline]
     pub(crate) fn fs(&self) -> &'static FileSystem {
         FileSystem::get()
@@ -208,9 +205,8 @@ impl<'a> Scanner<'a> {
         name: &[u8],
         handle: Option<Fd>,
     ) -> crate::Result<&'static EntriesOption> {
-        let fs_ptr = self.fs;
-        // SAFETY: borrows only the `fs` field; re-entrant access is serialised by `RealFS.entries_mutex`.
-        unsafe { &mut (*fs_ptr).fs }
+        self.fs()
+            .fs
             .read_directory_with_iterator(name, handle, 0, false, self)
             .map_err(Into::into)
     }

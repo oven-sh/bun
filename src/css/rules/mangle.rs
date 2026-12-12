@@ -5,7 +5,6 @@ use bun_core::StackCheck;
 use bun_wyhash::Wyhash;
 
 use crate::css_rules::layer::LayerStatementRule;
-use crate::css_rules::nesting::NestedDeclarationsRule;
 use crate::css_rules::style::StyleRule;
 use crate::css_rules::{CssRule, CssRuleList};
 use crate::media_query::MediaList;
@@ -17,8 +16,6 @@ struct Context<'a, 'bump> {
     stack_check: StackCheck,
     enclosing_at_media: Option<(&'a MediaList<'bump>, &'a Context<'a, 'bump>)>,
     is_in_style_rule: bool,
-    /// Whether `&` matches what the enclosing style rule does, with the same specificity.
-    can_inline_no_op_nesting: bool,
 }
 
 impl<'bump> Context<'_, 'bump> {
@@ -35,7 +32,6 @@ pub(crate) fn mangle_style_sheet<R>(rules: &mut CssRuleList<R>) {
         stack_check: StackCheck::init(),
         enclosing_at_media: None,
         is_in_style_rule: false,
-        can_inline_no_op_nesting: false,
     };
     mangle_rules(rules, &context);
 }
@@ -44,37 +40,51 @@ fn mangle_rules<'bump, R>(list: &mut CssRuleList<'bump, R>, context: &Context<'_
     if list.v.is_empty() || !context.stack_check.is_safe_to_recurse() {
         return;
     }
-    let mut mangled = Vec::with_capacity(list.v.len());
-    for mut rule in list.v.drain(..) {
-        mangle_contents(&mut rule, context);
+    // Declarations that end up in one block count as each other's fallbacks, and get no others.
+    if context.enclosing_at_media.is_some() && !context.is_in_style_rule {
+        unwrap_repeated_at_media(&mut list.v, context);
+    }
+    list.v.retain_mut(|rule| {
+        mangle_contents(rule, context);
         match rule {
-            CssRule::Media(media) if context.is_in_at_media(&media.query) => {
-                mangled.extend(media.rules.v);
+            CssRule::Style(style) => !style.is_empty() && !is_dead(style),
+            // `minify` starts over on the rules that it merges across one that it drops.
+            CssRule::Media(media) => !media.rules.v.is_empty() && !media.query.never_matches(),
+            CssRule::Supports(supports) => !supports.rules.v.is_empty(),
+            CssRule::LayerBlock(layer) if layer.rules.v.is_empty() => {
+                let Some(name) = layer.name.take_if(|_| !context.is_in_style_rule) else {
+                    return layer.name.is_some();
+                };
+                // "@layer a {}" => "@layer a;"
+                *rule = CssRule::LayerStatement(LayerStatementRule {
+                    names: SmallList::with_one(name),
+                    loc: layer.loc,
+                });
+                true
             }
-            CssRule::Style(style) if style.is_empty() || is_dead(&style) => {}
-            // "a { & { x: y } }" => "a { x: y }"
-            CssRule::Style(style)
-                if context.can_inline_no_op_nesting && is_single_ampersand(&style.selectors) =>
-            {
-                mangled.push(CssRule::NestedDeclarations(NestedDeclarationsRule {
-                    declarations: style.declarations,
-                    loc: style.loc,
-                }));
-                mangled.extend(style.rules.v);
+            _ => true,
+        }
+    });
+}
+
+/// From the outside in, so that a rule does not move again for each level around it.
+fn unwrap_repeated_at_media<'bump, R>(
+    rules: &mut Vec<CssRule<'bump, R>>,
+    context: &Context<'_, 'bump>,
+) {
+    if !rules.iter().any(|rule| matches!(rule, CssRule::Media(_))) {
+        return;
+    }
+    let mut pending = vec![core::mem::take(rules).into_iter()];
+    while let Some(innermost) = pending.last_mut() {
+        match innermost.next() {
+            Some(CssRule::Media(media)) if context.is_in_at_media(&media.query) => {
+                pending.push(media.rules.v.into_iter());
             }
-            // "@layer a {}" => "@layer a;"
-            CssRule::LayerBlock(layer) if layer.rules.v.is_empty() && !context.is_in_style_rule => {
-                mangled.extend(layer.name.map(|name| {
-                    CssRule::LayerStatement(LayerStatementRule {
-                        names: SmallList::with_one(name),
-                        loc: layer.loc,
-                    })
-                }));
-            }
-            rule => mangled.push(rule),
+            Some(rule) => rules.push(rule),
+            None => drop(pending.pop()),
         }
     }
-    list.v = mangled;
 }
 
 fn mangle_contents<'bump, R>(rule: &mut CssRule<'bump, R>, context: &Context<'_, 'bump>) {
@@ -89,15 +99,7 @@ fn mangle_contents<'bump, R>(rule: &mut CssRule<'bump, R>, context: &Context<'_,
         CssRule::Style(style) => {
             remove_duplicate_selectors(&mut style.selectors);
             inner.is_in_style_rule = true;
-            inner.can_inline_no_op_nesting = matches!(style.selectors.v.slice(), [one] if one.specificity_and_flags.flags.is_empty());
             mangle_rules(&mut style.rules, &inner);
-
-            let mut inlined = 0;
-            while let Some(CssRule::NestedDeclarations(nested)) = style.rules.v.get_mut(inlined) {
-                style.declarations.append(&mut nested.declarations);
-                inlined += 1;
-            }
-            style.rules.v.drain(..inlined);
         }
         CssRule::LayerBlock(layer) => {
             mangle_rules(&mut layer.rules, context);
@@ -118,10 +120,7 @@ fn mangle_contents<'bump, R>(rule: &mut CssRule<'bump, R>, context: &Context<'_,
                 layer.rules.v.clear();
             }
         }
-        CssRule::Scope(scope) => {
-            inner.can_inline_no_op_nesting = false;
-            mangle_rules(&mut scope.rules, &inner);
-        }
+        CssRule::Scope(rule) => mangle_rules(&mut rule.rules, context),
         CssRule::Supports(rule) => mangle_rules(&mut rule.rules, context),
         CssRule::Container(rule) => mangle_rules(&mut rule.rules, context),
         CssRule::MozDocument(rule) => mangle_rules(&mut rule.rules, context),
@@ -176,10 +175,6 @@ impl<R> CssRule<'_, R> {
     }
 }
 
-fn is_single_ampersand(selectors: &SelectorList) -> bool {
-    matches!(selectors.v.slice(), [one] if matches!(one.components[..], [Component::Nesting]))
-}
-
 /// `:is()` and `:where()` match nothing. A nested `:not(&)` still would.
 fn is_dead<R>(rule: &StyleRule<R>) -> bool {
     let matches_nothing = |component: &Component| matches!(component, Component::Is(list) | Component::Where(list) if list.is_empty());
@@ -188,7 +183,15 @@ fn is_dead<R>(rule: &StyleRule<R>) -> bool {
 }
 
 fn remove_duplicate_selectors(list: &mut SelectorList) {
-    if list.v.len() < 2 {
+    // A few selectors are compared faster than they are hashed.
+    let mut unchecked: &[Selector] = list.v.slice();
+    while let [first, rest @ ..] = unchecked
+        && rest.len() < 16
+        && !rest.iter().any(|other| first.eql(other))
+    {
+        unchecked = rest;
+    }
+    if unchecked.is_empty() {
         return;
     }
     let mut first_with_hash: HashMap<u64, usize> = HashMap::default();

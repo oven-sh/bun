@@ -880,14 +880,27 @@ describe("css parser", () => {
     ["@media print { a { top: 0 } @media print { b { top: 0 } } }", "@media print{a,b{top:0}}"],
     [
       "@media print { @media (color) { a { top: 0; @media print { left: 0 } } } }",
-      "@media print{@media (color){a{top:0;left:0}}}",
+      "@media print{@media (color){a{top:0}@media print{a{left:0}}}}",
     ],
     ["a, b, a, .a { top: 0 }", "a,b,.a{top:0}"],
-    ["a { top: 0; & { left: 0; b { top: 1px } } }", "a{top:0;left:0}a b{top:1px}"],
+    ["a { top: 0; & { left: 0; b { top: 1px } } }", "a{top:0}a{left:0}a b{top:1px}"],
+    [
+      "a { color: red; & { color: lab(50% 40 59) } }",
+      "a{color:red}a{color:#bf5702;color:color(display-p3 .697529 .364974 .135177);color:lab(50% 40 59)}",
+    ],
+    ["a { &, & { & { top: 0 } & {} } } b { & { c {} } }", "a{top:0}"],
+    ["@layer a { @media print { :is() { top: 0 } } @supports (top: 0) {} }", "@layer a;"],
+    ["@layer a { @media not all { b { top: 0 } } c { @layer {} } }", "@layer a;"],
     ["a, #b { & { top: 0 } }", ":is(a,#b){top:0}"],
     [":is() { top: 0 } a :where(), b:is() { top: 0 } :not(:is()) { top: 0 }", ":not(:is()){top:0}"],
     [":is() { :not(&) { top: 0 } }", ":not(:is()){top:0}"],
   ]);
+
+  test.concurrent("one @media is not minified again without limit", async () => {
+    const rules = Array.from({ length: 70 }, (_, i) => `@media print{--a${i}:0} border-start-start-radius:${i}px;`);
+    const { css } = await minify(`a{${rules.join("")}}`);
+    expect([css!.match(/@media/g)!.length, css!.match(/--a\d/g)!.length]).toEqual([2, 70]);
+  });
 
   expectMinified("property typos", [
     ["a{marign-left:0}", "a{marign-left:0}", '"marign-left" is not a known CSS property. Did you mean "margin-left"?'],

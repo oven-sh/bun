@@ -114,8 +114,7 @@ function compileCommand(target: GypTarget, nodeDir: string, objectDir: string, o
     ];
   }
   return [
-    // The one on PATH is an x64 program on ARM64 too (scripts/vs-shell.ps1).
-    join(process.env.VCToolsInstallDir!, "bin", `Host${process.arch}`, process.arch, "cl.exe"),
+    "cl.exe",
     // What these sources need of addon.gypi and common.gypi. win_delay_load_hook.cc is not
     // among it: src/jsc/bindings/NodeExeImportsWindows.cpp leaves it with nothing to do.
     "/nologo",

@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, longLimit, spawn } from "../children";
 import { env as plainOutput } from "./differential";
+import { isRunning } from "./process-name.js";
 
 afterAll(endChildren);
 
@@ -18,6 +19,13 @@ const env = {
   npm_package_json: undefined,
   BUN_INTERNAL_SCRIPTS_OF_COMMANDS: undefined,
   BUN_INTERNAL_CHECK_SCRIPTS: undefined,
+};
+
+const processName = `require(${JSON.stringify(join(import.meta.dir, "process-name.js"))})`;
+const recordsName = `fs.appendFileSync(__dirname + "/names.txt", ${processName}.takeName() + "\\n");`;
+const namesOf = (dir: { toString(): string }) => {
+  const path = join(String(dir), "node_modules/m/names.txt");
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").slice(0, -1) : [];
 };
 
 // What every mapper starts with. `serve` answers each request with the result of its handler, or with nothing if that's
@@ -493,11 +501,10 @@ main.ts(2,7): error TS2345: Argument of type 'number' is not assignable to param
   });
 
   test("it has exited when the check ends", async () => {
-    using dir = project({ mapper: `fs.writeFileSync(__dirname + "/pid.txt", String(process.pid)); serve();` });
+    using dir = project({ mapper: `${recordsName} serve();` });
     const { stdout } = await check(dir, ["--runExternalCode"]);
     expect(stdout).toBe(errorsOfApp);
-    const pid = Number(await Bun.file(join(String(dir), "node_modules/m/pid.txt")).text());
-    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    expect(namesOf(dir).map(isRunning)).toEqual([false]);
   });
 
   test("a file larger than a pipe's buffer", async () => {
@@ -729,15 +736,13 @@ describe.concurrent("a mapper's process", () => {
   // The second mapper answers once the process of the first one is gone, so this never ends if that process is only
   // killed at the end of the check.
   test("is killed as soon as the first request has failed", async () => {
-    const first = `fs.writeFileSync(__dirname + "/pid.txt", String(process.pid));
+    const first = `${recordsName}
     serve({ initialize: () => ({ positionEncoding: "utf-32", diagnosticSource: "a" }) });`;
     const second = `serve({ transform: (params, id) => {
       const wait = () => {
-        try {
-          process.kill(Number(fs.readFileSync(__dirname + "/../a/pid.txt", "utf8")), 0);
-        } catch (error) {
-          if (error.code === "ESRCH") return send({ id, result: script(params.content) });
-        }
+        const path = __dirname + "/../a/names.txt";
+        const names = fs.existsSync(path) ? fs.readFileSync(path, "utf8").split("\\n").slice(0, -1) : [];
+        if (names.length && !names.some(${processName}.isRunning)) return send({ id, result: script(params.content) });
         setTimeout(wait, 5);
       };
       wait();
@@ -775,8 +780,14 @@ describe.concurrent("a mapper's process", () => {
   });
 
   test("writes a lot to standard error", async () => {
-    // The mapper is killed when the check ends, so it only answers once all of it is written.
-    using dir = project({ mapper: `process.stderr.write(Buffer.alloc(1 << 20, "e"), () => serve());` });
+    // The mapper is killed when the check ends, so it only answers once all of it is written. Not ahead of the first
+    // request, which has a time limit.
+    using dir = project({
+      mapper: `serve({ transform: ({ content }, id) => {
+        process.stderr.write(Buffer.alloc(1 << 20, "e"), () => send({ id, result: script(content) }));
+        return SKIP;
+      } });`,
+    });
     const { stdout, stderr } = await check(dir, ["--runExternalCode"]);
     expect(stderr.length).toBeGreaterThan(1 << 20);
     expect(stdout).toBe(errorsOfApp);
@@ -931,12 +942,8 @@ ${withoutPlace}`,
 
 // `tsc` has no counterpart to any of these.
 describe.concurrent("--check", () => {
-  // The mapper adds its process id to a file, which is how a test knows that it has run.
-  const mapper = `fs.appendFileSync(__dirname + "/pids.txt", process.pid + "\\n"); serve();`;
-  const pidsOf = (dir: { toString(): string }) => {
-    const path = join(String(dir), "node_modules/m/pids.txt");
-    return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map(Number) : [];
-  };
+  // The mapper adds its name to a file, which is how a test knows that it has run.
+  const mapper = `${recordsName} serve();`;
   // Only the types of `App.vue` are imported, because nothing here teaches the runtime or the bundler to load it.
   const files = {
     "App.vue": `<script>\nexport type Count = number;\n</script>\n`,
@@ -981,7 +988,7 @@ describe.concurrent("--check", () => {
       using dir = project({ mapper, files });
       const { stdout, output, exitCode } = await run(dir, command(["--runExternalCode"]));
       expect(output).not.toContain("error");
-      expect({ mappers: pidsOf(dir).length, hasRun: hasRun(dir, stdout), exitCode }).toEqual({
+      expect({ mappers: namesOf(dir).length, hasRun: hasRun(dir, stdout), exitCode }).toEqual({
         mappers: 1,
         hasRun: true,
         exitCode: 0,
@@ -994,12 +1001,12 @@ describe.concurrent("--check", () => {
       expect(output).toContain(isWrong);
       expect(output).toMatch(/App\.vue[(:]3[,:]7\b/);
       expect(output).not.toContain("TS18068");
-      expect({ mappers: pidsOf(dir).length, hasRun: hasRun(dir, stdout), exitCode }).toEqual({
+      expect({ mappers: namesOf(dir).length, hasRun: hasRun(dir, stdout), exitCode }).toEqual({
         mappers: 1,
         hasRun: false,
         exitCode: 1,
       });
-      expect(() => process.kill(pidsOf(dir)[0], 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      expect(isRunning(namesOf(dir)[0])).toBe(false);
     });
 
     test.each([
@@ -1019,7 +1026,7 @@ describe.concurrent("--check", () => {
       // To `bun build`, what follows `--` is an entry point.
       const isEntryPoint = name.startsWith("bun build") && where.endsWith("after `--`");
       expect(output).toContain(isEntryPoint ? `Could not find the entry point "--runExternalCode"` : notAllowed);
-      expect({ mappers: pidsOf(dir), hasRun: hasRun(dir, stdout), exitCode }).toEqual({
+      expect({ mappers: namesOf(dir), hasRun: hasRun(dir, stdout), exitCode }).toEqual({
         mappers: [],
         hasRun: false,
         exitCode: 1,
@@ -1030,7 +1037,7 @@ describe.concurrent("--check", () => {
       using dir = project({ mapper, files });
       const cmd = command(["--runExternalCode"]).filter(arg => arg !== "--check");
       const { stdout, exitCode } = await run(dir, cmd);
-      expect({ mappers: pidsOf(dir), hasRun: hasRun(dir, stdout), exitCode }).toEqual({
+      expect({ mappers: namesOf(dir), hasRun: hasRun(dir, stdout), exitCode }).toEqual({
         mappers: [],
         hasRun: true,
         exitCode: 0,
@@ -1048,7 +1055,7 @@ describe.concurrent("--check", () => {
     const error = `App.vue(3,7): error ${isWrong}\n`;
     expect([alone.stdout, afterRun.stdout]).toEqual([error, error]);
     expect(inOptions.stdout).toContain(notAllowed);
-    expect(pidsOf(dir)).toHaveLength(2);
+    expect(namesOf(dir)).toHaveLength(2);
   });
 
   test.each([
@@ -1063,7 +1070,7 @@ describe.concurrent("--check", () => {
     ]);
     expect(checked.output).toContain(notAllowed);
     expect(alsoInOptions.output).toContain(notAllowed);
-    expect(pidsOf(dir)).toEqual([]);
+    expect(namesOf(dir)).toEqual([]);
     const unchecked = await run(
       dir,
       cmd.filter(arg => arg !== "--check"),
@@ -1088,7 +1095,7 @@ console.log("the child exited with", child.exitCode);
     const { stdout, output } = await run(dir, ["--check", "--runExternalCode", "parent.ts", "argument"]);
     expect(stdout).toBe("ran 1 argument --check --runExternalCode\nthe child exited with 1\n");
     expect(output).toContain(notAllowed);
-    expect(pidsOf(dir)).toHaveLength(1);
+    expect(namesOf(dir)).toHaveLength(1);
   });
 
   // `fork` passes `process.execArgv` on.
@@ -1110,7 +1117,7 @@ child.on("exit", code => console.log("the child exited with", code));
     const { stdout, output } = await run(dir, ["--check", "--runExternalCode", "parent.ts"]);
     expect(stdout).toBe("ran 1\nran 1\nthe child exited with 0\n");
     expect(output).not.toContain(notAllowed);
-    expect(pidsOf(dir)).toHaveLength(2);
+    expect(namesOf(dir)).toHaveLength(2);
   });
 
   test("a process that the program forks doesn't get a flag that didn't count", async () => {
@@ -1133,7 +1140,7 @@ child.on("exit", code => console.log("the child exited with", code));
     const { stdout, output } = await run(outer, ["--check", "parent.ts"], { BUN_OPTIONS: "--runExternalCode" });
     expect(stdout).toBe("ran --check\nthe child exited with 1\n");
     expect(output).toContain(notAllowed);
-    expect(pidsOf(dir)).toEqual([]);
+    expect(namesOf(dir)).toEqual([]);
   });
 
   test.each(["--watch", "--hot"])(
@@ -1166,15 +1173,15 @@ child.on("exit", code => console.log("the child exited with", code));
       };
       await until(/ran 1|error/);
       expect(output).toBe("ran 1\n");
-      const [first] = pidsOf(dir);
-      expect(() => process.kill(first, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      const [first] = namesOf(dir);
+      expect(isRunning(first)).toBe(false);
       await Bun.write(join(String(dir), "App.vue"), wrong["App.vue"]);
       // A check can begin while the file is being written. The next one sees all of it.
       await until(/TS2322/);
       expect(output).toContain(isWrong);
-      const pids = pidsOf(dir);
-      expect(pids[0]).toBe(first);
-      expect(pids.length).toBeGreaterThan(1);
+      const names = namesOf(dir);
+      expect(names[0]).toBe(first);
+      expect(names.length).toBeGreaterThan(1);
       proc.kill();
       await closed;
     },
@@ -1218,7 +1225,7 @@ child.on("exit", code => console.log("the child exited with", code));
     };
     await Promise.all([read(proc.stdout), read(proc.stderr)]);
     expect(output).toContain(expected);
-    expect(pidsOf(dir)).toHaveLength(mappers);
+    expect(namesOf(dir)).toHaveLength(mappers);
   });
 });
 
@@ -1228,31 +1235,23 @@ describe.concurrent("Bun.build", () => {
     "main.ts": `import type { Count } from "./App.vue";\nexport const one: Count = 1;\n`,
   };
   const wrong = { "App.vue": `<script>\nexport type Count = number;\nconst wrong: Count = "one";\n</script>\n` };
-  const recordsPid = `fs.appendFileSync(__dirname + "/pids.txt", process.pid + "\\n");`;
   // What each program starts with. `build` returns what a test compares. The mappers that have started by then are in
   // `running` if they're still there.
   const start = String.raw`
 const fs = require("fs");
-const pids = () => {
+const names = () => {
   try {
-    return fs.readFileSync("node_modules/m/pids.txt", "utf8").trim().split("\n").map(Number);
+    // A mapper that is killed in time leaves the file empty.
+    return fs.readFileSync("node_modules/m/names.txt", "utf8").split("\n").slice(0, -1);
   } catch {
     return [];
   }
 };
-const isRunning = pid => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error.code !== "ESRCH") throw error;
-    return false;
-  }
-};
+const { isRunning } = ${processName};
 async function build(check, entrypoint = "./main.ts", more = {}) {
   const { success, logs } = await Bun.build({ entrypoints: [entrypoint], check, throw: false, ...more });
   const messages = logs.map(log => log.message.split("\n")[0]);
-  return { success, messages, started: pids().length, running: pids().filter(isRunning) };
+  return { success, messages, started: names().length, running: names().filter(isRunning) };
 }
 `;
 
@@ -1282,7 +1281,7 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
   const notAllowed = "TS18068: Content mappers require the '--runExternalCode' command line flag to be enabled.";
 
   test("check: { runExternalCode: true } runs the mapper", async () => {
-    expect(await run({ mapper: `${recordsPid} serve();` }, allowed)).toEqual({
+    expect(await run({ mapper: `${recordsName} serve();` }, allowed)).toEqual({
       success: true,
       messages: [],
       started: 1,
@@ -1291,7 +1290,7 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
   });
 
   test("the errors in App.vue fail the build", async () => {
-    expect(await run({ mapper: `${recordsPid} serve();`, files: wrong }, allowed)).toEqual({
+    expect(await run({ mapper: `${recordsName} serve();`, files: wrong }, allowed)).toEqual({
       success: false,
       messages: ["TS2322: Type 'string' is not assignable to type 'number'."],
       started: 1,
@@ -1306,7 +1305,7 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
   });
 
   test("a mapper that exits in the middle of a request", async () => {
-    expect(await run({ mapper: `${recordsPid} serve({ transform: () => process.exit(3) });` }, allowed)).toEqual({
+    expect(await run({ mapper: `${recordsName} serve({ transform: () => process.exit(3) });` }, allowed)).toEqual({
       success: false,
       messages: ["TS18069: The content mapper 'm' failed to transform this file."],
       started: 1,
@@ -1315,7 +1314,7 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
   });
 
   test("a mapper that never answers", async () => {
-    const mapper = `${recordsPid} setInterval(() => {}, 1000);`;
+    const mapper = `${recordsName} setInterval(() => {}, 1000);`;
     const result = await run({ mapper }, allowed, { BUN_DEBUG_TEST_CONTENT_MAPPER_TIMEOUT_MS: "1" });
     expect(result).toEqual({
       success: false,
@@ -1333,7 +1332,7 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
     ["{ runExternalCode: undefined }", "{ runExternalCode: undefined }"],
     ["an object that inherits it", "(Object.prototype.runExternalCode = true, {})"],
   ])("check: %s starts nothing", async (_, check) => {
-    const result = await run({ mapper: `${recordsPid} serve();` }, `done(await build(${check}));`);
+    const result = await run({ mapper: `${recordsName} serve();` }, `done(await build(${check}));`);
     expect(result).toEqual({
       success: false,
       messages: expect.arrayContaining([notAllowed]),
@@ -1343,8 +1342,8 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
   });
 
   test("the flags of the process don't count", async () => {
-    const program = `const before = pids().length;\ndone({ ...(await build(true)), started: pids().length - before });`;
-    const result = await run({ mapper: `${recordsPid} serve();` }, program, {}, ["--check", "--runExternalCode"]);
+    const program = `const before = names().length;\ndone({ ...(await build(true)), started: names().length - before });`;
+    const result = await run({ mapper: `${recordsName} serve();` }, program, {}, ["--check", "--runExternalCode"]);
     expect(result).toEqual({
       success: false,
       messages: expect.arrayContaining([notAllowed]),
@@ -1361,7 +1360,7 @@ async function build(check, entrypoint = "./main.ts", more = {}) {
 const { messages, ...built } = await build({ runExternalCode: true }, ${dts});
 const read = name => fs.readFileSync("out/" + name, "utf8");
 done({ ...built, declarations: fs.readdirSync("out").filter(name => name.endsWith(".ts")).sort().map(name => [name, read(name)]) });`;
-      expect(await run({ mapper: `${recordsPid} serve();` }, program)).toEqual({
+      expect(await run({ mapper: `${recordsName} serve();` }, program)).toEqual({
         success: true,
         started: 1,
         running: [],
@@ -1376,7 +1375,7 @@ done({ ...built, declarations: fs.readdirSync("out").filter(name => name.endsWit
     test("the mapper runs again for a file that only the type of a global leads to", async () => {
       const program = `done(await build({ runExternalCode: true }, ${dts}));`;
       const options = {
-        mapper: `${recordsPid} serve();`,
+        mapper: `${recordsName} serve();`,
         files: {
           "globals.ts": `export interface Settings { a: 1 }\ndeclare global { var settings: Settings }\n`,
           "main.ts": `export type { Count } from "./App.vue";\nexport const copy = settings;\n`,
@@ -1424,7 +1423,7 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
 
     test("the errors in App.vue fail the build", async () => {
       const program = `done(await build({ runExternalCode: true }, ${dts}));`;
-      expect(await run({ mapper: `${recordsPid} serve();`, files: wrong }, program)).toEqual({
+      expect(await run({ mapper: `${recordsName} serve();`, files: wrong }, program)).toEqual({
         success: false,
         messages: ["TS2322: Type 'string' is not assignable to type 'number'."],
         started: 1,
@@ -1435,7 +1434,7 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
     test.each(["undefined", "true", "false", "{}", "{ runExternalCode: false }"])(
       "check: %s starts nothing",
       async check => {
-        const result = await run({ mapper: `${recordsPid} serve();` }, `done(await build(${check}, ${dts}));`);
+        const result = await run({ mapper: `${recordsName} serve();` }, `done(await build(${check}, ${dts}));`);
         expect(result).toEqual({
           success: false,
           messages: expect.arrayContaining([notAllowed]),
@@ -1446,8 +1445,8 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
     );
 
     test("the flags of the process don't count", async () => {
-      const program = `const before = pids().length;\ndone({ ...(await build(undefined, ${dts})), started: pids().length - before });`;
-      const result = await run({ mapper: `${recordsPid} serve();` }, program, {}, ["--check", "--runExternalCode"]);
+      const program = `const before = names().length;\ndone({ ...(await build(undefined, ${dts})), started: names().length - before });`;
+      const result = await run({ mapper: `${recordsName} serve();` }, program, {}, ["--check", "--runExternalCode"]);
       expect(result).toEqual({
         success: false,
         messages: expect.arrayContaining([notAllowed]),
@@ -1458,8 +1457,8 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
   });
 
   test.each([`"true"`, "1", "null", "{}"])("check: { runExternalCode: %s } throws", async value => {
-    const program = `done(await build({ runExternalCode: ${value} }).catch(error => [error.name, error.message, pids()]));`;
-    expect(await run({ mapper: `${recordsPid} serve();` }, program)).toEqual([
+    const program = `done(await build({ runExternalCode: ${value} }).catch(error => [error.name, error.message, names()]));`;
+    expect(await run({ mapper: `${recordsName} serve();` }, program)).toEqual([
       "TypeError",
       expect.stringContaining("runExternalCode"),
       [],
@@ -1469,8 +1468,8 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
   test("two builds at the same time", async () => {
     const program = `
 const builds = await Promise.all([build({ runExternalCode: true }), build({ runExternalCode: true })]);
-done({ builds: builds.map(it => [it.success, it.messages]), started: pids().length, running: pids().filter(isRunning) });`;
-    expect(await run({ mapper: `${recordsPid} serve();` }, program)).toEqual({
+done({ builds: builds.map(it => [it.success, it.messages]), started: names().length, running: names().filter(isRunning) });`;
+    expect(await run({ mapper: `${recordsName} serve();` }, program)).toEqual({
       builds: [
         [true, []],
         [true, []],
@@ -1482,7 +1481,7 @@ done({ builds: builds.map(it => [it.success, it.messages]), started: pids().leng
 
   // The mapper never answers for `Stuck.vue`, and there's no limit to how long a check waits for an answer.
   const stuck = {
-    mapper: `${recordsPid}
+    mapper: `${recordsName}
 serve({ transform: ({ fileName, content }) =>
   fileName.endsWith("Stuck.vue") ? (fs.writeFileSync(__dirname + "/working.txt", ""), SKIP) : script(content) });`,
     files: {
@@ -1537,7 +1536,7 @@ const worker = new Worker("./worker.js");
 await starts(worker, "./stuck/main.ts");
 await mapperIsWorking();
 await terminated(worker);
-done({ running: pids().filter(isRunning), withMappers: await build({ runExternalCode: true }), without: await build(false) });`;
+done({ running: names().filter(isRunning), withMappers: await build({ runExternalCode: true }), without: await build(false) });`;
     expect(await run(stuck, program)).toEqual({
       running: [],
       withMappers: { ...built, started: 2 },
@@ -1580,8 +1579,8 @@ for (let i = 1; i <= 50; i++) {
   if (!success) throw new Error("build " + i + " failed: " + messages.join(", "));
   if (i === 5) early = count();
 }
-done({ early, late: count(), started: pids().length, running: pids().filter(isRunning) });`;
-    const { early, late, started, running } = await run({ mapper: `${recordsPid} serve();` }, program);
+done({ early, late: count(), started: names().length, running: names().filter(isRunning) });`;
+    const { early, late, started, running } = await run({ mapper: `${recordsName} serve();` }, program);
     expect({ started, running }).toEqual({ started: 50, running: [] });
     expect(late.files - early.files).toBeLessThan(45);
     expect(late.threads - early.threads).toBeLessThan(45);

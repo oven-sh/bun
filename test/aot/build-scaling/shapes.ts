@@ -82,6 +82,17 @@ function modulesInARow(size: number, first: string, next: (index: number) => str
   return files;
 }
 
+/** `levels` modules, each of which imports a CommonJS file that requires the next module. The last CommonJS file is `lowest`, and the last module reads `read` from it. */
+const levelsAbove = (levels: number, lowest: string, read: string) => ({
+  "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+  ...Object.fromEntries(
+    upTo(levels, index => [`e${index}.mjs`, `import below from "./r${index}.cjs";\nexport const level = ${index + 1 < levels ? "below.level" : read};\n`]),
+  ),
+  ...Object.fromEntries(
+    upTo(levels, index => [`r${index}.cjs`, index + 1 < levels ? `module.exports = { level: require("./e${index + 1}.mjs").level + 1 };\n` : lowest]),
+  ),
+});
+
 const aFloat64Array = (size: number) =>
   `const list = new Float64Array(${size + 1});\nfor (let i = 0; i < list.length; i++) list[i] = i % 3 ? i % 5 : i % 5 + 0.5;\n`;
 
@@ -8513,6 +8524,163 @@ export {};
       "main.js": `export const f = ({ a0 = 1${upTo(size, index => `, p${index}: { a${index + 1} = ${index}, inner: { c${index} = ${index} } = {} } = {}`).join("")} } = {}) => [a0, a1];\nconsole.log(f({}).length);\n`,
     }),
   })),
+  // The lowest module reads what its file does not have, or spreads what is no list. A type error for that is made at the end of a file's check, and no check reports one for these
+  // files. A question of the compiler that found it stored nothing that was in progress, so each level evaluated the levels below it again: 200 levels took 155 G instructions, and
+  // 0.4 G without the error. One level is there at size 0, so the error is in every size.
+  ...(
+    [
+      ["a require() that throws", `throw new Error("nothing here");\n`, "below.level"],
+      ["a spread of a number", `module.exports = 1;\n`, "[...below].length"],
+    ] as const
+  ).map(
+    ([lowest, text, read]): Shape => ({
+      name: `modules that each import a CommonJS file which requires the next module, above ${lowest}`,
+      counted: "levels",
+      size: 25,
+      entry: "main.cjs",
+      write: size => levelsAbove(size + 1, text, read),
+    }),
+  ),
+  {
+    // The same, and the module that reads from the file that throws is the last file of the program: each module imports the next one first.
+    name: "modules that each import the next module and a CommonJS file which requires the module before, the first above a require() that throws",
+    counted: "levels",
+    size: 25,
+    entry: "main.cjs",
+    write: size => ({
+      "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : ""}import below from "./r${index}.cjs";\nexport const level = below.level;\n`]),
+      ),
+      ...Object.fromEntries(
+        upTo(size + 1, index => [`r${index}.cjs`, index > 0 ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n` : `throw new Error("nothing here");\n`]),
+      ),
+    }),
+  },
+  {
+    // The number is declared in the body of a loop and tested behind its assignments. Each reference of it walked back through all earlier assignments, as in "compound assignments after consecutive branches".
+    name: "compound assignments after consecutive branches, to a number that the body of a loop declares and tests behind them",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function count(from: { [name: string]: string | number | undefined }): number {\n  let all = 0;\n  for (let round = 0; round < 2; round++) {\n    let found = 0;\n` +
+        lines(size, index => `    const v${index} = from.k${index};\n    if (typeof v${index} === "string") found += 1;\n    else if (typeof v${index} === "number") found += 1;`) +
+        `    if (found > 1) all += found;\n  }\n  return all;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
+    }),
+  },
+  {
+    // Each read of the parameter walked back through all earlier assertions, none of which is about it: 800 of these took 1.1 G instructions.
+    name: "reads of a parameter behind assertions about other names",
+    counted: "assertions",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function must(value: unknown): asserts value {\n  if (value === null) throw new Error("none");\n}\nfunction count(from: { [name: string]: string | number | undefined }, base: number): number {\n  let seen = 0;\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  must(v${index});\n  seen = base;`) +
+        `  return seen;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, 1));\n`,
+    }),
+  },
+  // "compound assignments after consecutive branches" behind one statement that is about seven names. What a flow node is about was kept for six names, and behind a node with more
+  // each reference of the number walked back again.
+  {
+    name: "compound assignments after consecutive branches, behind a switch over six members of an enum",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `enum Kind { A, B, C, D, E, F, G }\nfunction count(from: { [name: string]: string | number | undefined }, kind: Kind): number {\n  let found = 0;\n` +
+        `  switch (kind) {\n    case Kind.A:\n    case Kind.B:\n    case Kind.C:\n    case Kind.D:\n    case Kind.E:\n    case Kind.F:\n      found = 1;\n      break;\n  }\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, Kind.G));\n`,
+    }),
+  },
+  {
+    name: "compound assignments after consecutive branches, behind a condition that calls with seven names",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function any(...values: number[]): boolean {\n  return values.length > 7;\n}\n` +
+        `function count(from: { [name: string]: string | number | undefined }, a: number, b: number, c: number, d: number, e: number, f: number, g: number): number {\n  let found = 0;\n` +
+        `  if (any(a, b, c, d, e, f, g)) found = 1;\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, 0, 1, 2, 3, 4, 5, 6));\n`,
+    }),
+  },
+  {
+    // The test of the number is in another function than the assignments, so none of their references has it on its way back.
+    name: "compound assignments after consecutive branches, to a number that a function in front of them tests",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function count(from: { [name: string]: string | number | undefined }): string {\n  let found = 0;\n  const early = () => (found ? "some" : "none");\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return early() + found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
+    }),
+  },
+  {
+    // Each argument is a name that the condition may narrow, so its one flow node is about all of them.
+    name: "arguments of one call that a condition asks",
+    counted: "arguments",
+    size: 4000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `${declaredConsole}interface Part {\n${lines(size, index => `  k${index}?: number;`)}  last?: number;\n}\n` +
+        `function isOk(...values: (number | undefined)[]): boolean {\n  return values.length > 0;\n}\n` +
+        `function whole(part: Part): number {\n  if (isOk(${upTo(size, index => `part.k${index}`).join(",\n    ") || "part.last"})) return 1;\n  return 0;\n}\nconsole.log(whole({ last: 1 }));\n`,
+    }),
+  },
+  // The question of what is called on the way back from a read calls itself at every join. One that gave up a thousand joins deep did so for every read behind the arm, and each was
+  // walked: 4,000 reads behind 1,100 conditions took 3.9 G instructions, and 1.0 G without the arm.
+  ...([undefined, true] as const).map((isCheckedAlone): Shape => ({
+    name: `conditions in one arm of a branch, and eight reads of a constant behind it for each${isCheckedAlone ? ", in a check" : ""}`,
+    counted: "conditions",
+    size: 700,
+    entry: "main.ts",
+    isCheckedAlone,
+    write: size => ({
+      ...(isCheckedAlone && { "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n` }),
+      "main.ts":
+        (isCheckedAlone ? `declare function ready(): boolean;\nexport ` : `function ready(): boolean {\n  return Date.now() > 0;\n}\n`) +
+        `function last(flag: boolean, text: string): number {\n  const length = text.length;\n  let seen = 0;\n  if (flag) {\n    seen = -1;\n  } else {\n` +
+        lines(size, index => `    if (ready()) seen = ${index};`) +
+        `  }\n` +
+        lines(size * 8, () => `  seen = length;`) +
+        `  return seen;\n}\n` +
+        (isCheckedAlone ? "" : `console.log(last(Date.now() > 0, "ab"));\n`),
+    }),
+  })),
+  // Nothing in the function names the parameter or the property. Each read of it walked back through every switch in front of it: 800 of these took 3.9 times as long as 400.
+  ...(
+    [
+      ["a parameter", "base: number", "base"],
+      ["a property", "holder: { base: number }", "holder.base"],
+    ] as const
+  ).map(
+    ([what, parameter, read]): Shape => ({
+      name: `reads of ${what} behind switches on the types of other names, in a check`,
+      counted: "switches",
+      size: 400,
+      entry: "main.ts",
+      isCheckedAlone: true,
+      write: size => ({
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n`,
+        "main.ts":
+          `declare function pick(index: number): string | number | undefined;\nexport function count(${parameter}): number {\n` +
+          lines(size, index => `  const v${index} = pick(${index});\n  switch (typeof v${index}) {\n    case "string":\n      void ${read};\n      break;\n    case "number":\n      void ${read};\n      break;\n  }`) +
+          `  return ${read};\n}\n`,
+      }),
+    }),
+  ),
 ];
 
 if (import.meta.main) {

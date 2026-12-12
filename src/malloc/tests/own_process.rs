@@ -120,7 +120,11 @@ fn a_gap_is_reused_behind_a_page_with_a_shorter_one() {
 
 /// Of two units. They fit in a gap that is too short for any block without an alignment.
 fn allocate_aligned(count: usize, unit: usize) -> Vec<usize> {
-    let block = |_| mi_malloc_aligned(unit + 1, unit).expose_provenance();
+    let block = |_| {
+        let p = mi_malloc_aligned(unit + 1, unit);
+        assert!(!p.is_null());
+        p.expose_provenance()
+    };
     (0..count).map(block).collect()
 }
 

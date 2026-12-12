@@ -51935,8 +51935,8 @@
     "asan": 14000
   },
   "aot/files-required-late-are-found-as-far-as-they-have-run-as-in-plain-bun.test.ts": {
-    "default": 6000,
-    "asan": 20000
+    "default": 5000,
+    "asan": 14000
   },
   "aot/the-length-of-a-subclass-of-a-typed-array-is-what-plain-bun-says.test.ts": {
     "default": 5000,

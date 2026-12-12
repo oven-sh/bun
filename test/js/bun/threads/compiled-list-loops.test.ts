@@ -51,6 +51,8 @@ describe.each([
     "readOfOwnerFindsOnlyElements",
     "callbacksGetOnlyElements",
     "loopOverPropertiesLosesNoStore",
+    "unrolledLoopOverPropertiesSeesGrowth",
+    "unrolledLoopOverPropertiesSeesOtherKind",
     "lookupInPauseWaitsForWriter",
     "loopSeesOtherProperty",
     "loopSeesOtherFactor",

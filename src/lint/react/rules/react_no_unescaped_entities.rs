@@ -118,7 +118,8 @@ impl Entities {
                     continue;
                 };
                 // oxlint prints `a or b`.
-                let (quote, separator): (&[u8], &[u8]) = if tool == Tool::Oxlint { (b"", b" or ") } else { (b"`", b", ") };
+                let (quote, separator): (&[u8], &[u8]) =
+                    if tool == Tool::Oxlint { (b"", b" or ") } else { (b"`", b", ") };
                 let alts: Vec<Vec<u8>> = alternatives.iter().map(|alt| [quote, &**alt, quote].concat()).collect();
                 // oxlint reports the character, and its suggestion only replaces that.
                 let character = Span::new(start, start + char.len() as u32);

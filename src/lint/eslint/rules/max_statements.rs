@@ -101,7 +101,8 @@ impl Rule for MaxStatements {
         }
         let tool = cx.language().tool();
         // For oxlint, code inside a class isn't at the top level either.
-        let encloses = |it: Node<'a>| matches!(it, Node::Func(_)) || tool == Tool::Oxlint && matches!(it, Node::Class(_));
+        let encloses =
+            |it: Node<'a>| matches!(it, Node::Func(_)) || tool == Tool::Oxlint && matches!(it, Node::Class(_));
         let is_top_level = self.ignore_top_level_functions
             && cx.state.enclosed.find(Node::Func(func), |_, it| encloses(it).then_some(())).is_none();
         if is_top_level {

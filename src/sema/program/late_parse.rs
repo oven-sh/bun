@@ -2,7 +2,9 @@
 //! checks the file parses, binds and links all of it, so its trees exist for no longer than that task.
 
 use super::{
-    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Phase, Sym, TransientKind, WHOLE_COMPONENT, add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested, keep_list, rename_private_names, slice_in,
+    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Phase, Sym, TransientKind,
+    WHOLE_COMPONENT, add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested,
+    keep_list, rename_private_names, slice_in,
 };
 use crate::bind::{BindExtent, Decl, SymFlags, SymbolId};
 use crate::hir::ArenaFew;

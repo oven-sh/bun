@@ -130,7 +130,10 @@ impl NoChildrenProp {
             Some((children_prop, _)) if children_prop.value().is_some_and(|it| !self.is_function(it)) => {
                 cx.report(e, PASS_CHILDREN_AS_ARGS);
             }
-            None if tool == Tool::Eslint && arguments.len() == 3 && arguments.get(2).is_some_and(|it| self.is_function(it)) => {
+            None if tool == Tool::Eslint
+                && arguments.len() == 3
+                && arguments.get(2).is_some_and(|it| self.is_function(it)) =>
+            {
                 cx.report(e, PASS_FUNCTION_AS_ARGS);
             }
             _ => {}

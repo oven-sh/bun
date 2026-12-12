@@ -55,8 +55,7 @@ enum ModuleOperation {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum SiteCall {
-    /// Looks in no cache.
-    GetBuiltinModule,
+    SkipsCache,
     AsWritten,
     ReadByTranspiler,
     /// An arm of the name is for the transpiler alone.
@@ -740,7 +739,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ),
             resolved_from,
             form: if matches!(site.kind, ImportSiteKind::GetBuiltinModule(_)) {
-                SiteCall::GetBuiltinModule
+                SiteCall::SkipsCache
             } else if matches!(site.kind, ImportSiteKind::Require(_))
                 && require_call.is_none_or(|found| matches!(found.form, RequireCallForm::Direct))
                 && self.file.is_read_by_transpiler(callee, site.specifier_node)
@@ -1400,7 +1399,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             answer: SiteAnswer::Computed(Candidates::Modules(&spelled_modules)),
             plan: None,
             resolved_from: None,
-            form: SiteCall::GetBuiltinModule,
+            form: SiteCall::SkipsCache,
             maker_of_asked_require: None,
         };
         let test = match self.file.classify_callee(hir[id].callee) {
@@ -1864,7 +1863,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         else {
             return self.emit_require_that_build_answers(site, specifier);
         };
-        let is_call_of_require = site.form != SiteCall::GetBuiltinModule
+        let is_call_of_require = site.form != SiteCall::SkipsCache
             && !matches!(
                 module,
                 ModuleRef::Runtime(RuntimeModule::Bun | RuntimeModule::BunTest)
@@ -1966,14 +1965,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let referrer = self.referrer_of(site);
             return self.emit_require_by_name(whole_path, referrer);
         }
-        if site.form == SiteCall::GetBuiltinModule
+        if site.form == SiteCall::SkipsCache
             && let (SiteAnswer::Module(module), ImportSpecifier::Constant(written)) =
                 (site.answer, site.specifier)
             && let Some(found) = self.try_emit_call_of_get_builtin_module(module, written)
         {
             return found;
         }
-        if site.form != SiteCall::GetBuiltinModule
+        if site.form != SiteCall::SkipsCache
             && let (SiteAnswer::Module(module), ImportSpecifier::Constant(written)) =
                 (site.answer, site.specifier)
             && let Some(name) = self.try_emit_name_that_entry_in_cache_may_answer(module, written)
@@ -2410,7 +2409,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             load,
             ComputedLoad::Import { .. }
                 | ComputedLoad::Require {
-                    form: SiteCall::GetBuiltinModule
+                    form: SiteCall::SkipsCache
                 }
         );
         // `require(flag ? "./a" : "node:os")`: the transpiler reads each name as it reads a single literal. A library module's stays a call of require().
@@ -2635,12 +2634,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         match load {
             ComputedLoad::Require { form } => {
                 let (module, written) = (spelled.module, spelled.spelling);
-                if form == SiteCall::GetBuiltinModule
+                if form == SiteCall::SkipsCache
                     && let Some(found) = self.try_emit_call_of_get_builtin_module(module, written)
                 {
                     return found;
                 }
-                if form != SiteCall::GetBuiltinModule
+                if form != SiteCall::SkipsCache
                     && let Some(name) =
                         self.try_emit_name_that_entry_in_cache_may_answer(module, written)
                 {
@@ -3273,7 +3272,7 @@ fn lower_tested_call(
             let others = arguments.map(|argument| lowering.lower_expression(argument));
             Arguments::Values(std::iter::once(name).chain(others).collect())
         }
-        SiteCall::GetBuiltinModule | SiteCall::AsWritten | SiteCall::ReadByTranspiler => {
+        SiteCall::SkipsCache | SiteCall::AsWritten | SiteCall::ReadByTranspiler => {
             lowering.lower_arguments(hir[id].args)
         }
     };

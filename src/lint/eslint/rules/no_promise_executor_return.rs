@@ -1,6 +1,6 @@
 use super::array_callback_return::{is_expression_void, void_prepend_fixer};
-use bun_lint::prelude::*;
 use crate::rules::array_callback_return::ReturnForm;
+use bun_lint::prelude::*;
 
 /// Disallow returning values from Promise executor functions.
 pub struct NoPromiseExecutorReturn {
@@ -66,7 +66,9 @@ impl Rule for NoPromiseExecutorReturn {
             };
             // oxlint includes the parentheses in the body.
             cx.report(if cx.language().is_oxlint() { body.outer_span() } else { body.span() }, RETURNS_VALUE)
-                .suggest(PREPEND_VOID, |fixer| allow_void.then(|| void_prepend_fixer(fixer, body, arrow, ReturnForm::Arrow)))
+                .suggest(PREPEND_VOID, |fixer| {
+                    allow_void.then(|| void_prepend_fixer(fixer, body, arrow, ReturnForm::Arrow))
+                })
                 .suggest(WRAP_BRACES, |fixer| can_wrap.then(|| curly_wrap_fixer(fixer, executor, arrow)));
             return;
         }

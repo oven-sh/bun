@@ -70,7 +70,8 @@ impl Rule for JsxPascalCase {
         }
         for split_name in strings::split(&name, separator) {
             // oxlint counts bytes.
-            let length = if tool == Tool::Oxlint { split_name.len() } else { strings::wtf8_len_utf16(split_name) as usize };
+            let length =
+                if tool == Tool::Oxlint { split_name.len() } else { strings::wtf8_len_utf16(split_name) as usize };
             if length == 1 {
                 return;
             }
@@ -106,7 +107,8 @@ impl Ignored {
     /// upstream's `ignoreCheck`
     fn matches(&self, name: &[u8], tool: Tool) -> bool {
         // oxlint uses the `fast-glob` crate.
-        *self.entry == *name || if tool == Tool::Oxlint { glob_match(&self.entry, name) } else { self.minimatch.matches(name) }
+        *self.entry == *name
+            || if tool == Tool::Oxlint { glob_match(&self.entry, name) } else { self.minimatch.matches(name) }
     }
 }
 

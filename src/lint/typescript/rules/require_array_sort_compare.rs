@@ -36,7 +36,10 @@ impl RequireArraySortCompare {
         // `(a?.sort)()` calls a `ChainExpression`.
         let is_sort = !callee.is_chain_root()
             && match tool {
-                Tool::Oxlint => matches!(callee.file().type_checker().get_accessed_property_name(callee), Some(b"sort" | b"toSorted")),
+                Tool::Oxlint => matches!(
+                    callee.file().type_checker().get_accessed_property_name(callee),
+                    Some(b"sort" | b"toSorted")
+                ),
                 Tool::Eslint => is_static_member_access_of_value(callee, &["sort", "toSorted"]),
             };
         if !is_sort {

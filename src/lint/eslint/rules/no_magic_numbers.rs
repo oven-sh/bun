@@ -1,6 +1,6 @@
+use crate::rules::no_shadow::Dialect;
 use bun_lint::prelude::*;
 use std::borrow::Cow;
-use crate::rules::no_shadow::Dialect;
 
 /// Disallow magic numbers.
 pub struct NoMagicNumbers(Checker);

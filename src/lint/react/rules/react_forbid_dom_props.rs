@@ -69,7 +69,8 @@ impl Rule for ForbidDomProps {
                 continue;
             };
             // oxlint treats an empty list like a missing one.
-            let disallowed_for = options.disallowed_for.as_deref().filter(|all| tool == Tool::Eslint || !all.is_empty());
+            let disallowed_for =
+                options.disallowed_for.as_deref().filter(|all| tool == Tool::Eslint || !all.is_empty());
             if disallowed_for.is_some_and(|all| !all.iter().any(|it| **it == *tag_name)) {
                 continue;
             }

@@ -240,7 +240,14 @@ impl JsxNoTargetBlank {
         // oxlint reports `target`'s value.
         match target.and_then(get_prop_value) {
             Some(value) if tool == Tool::Oxlint => self.report(value.span(), oxlint_message, help, jsx, component, cx),
-            _ => self.report(jsx.opening_span(), if tool == Tool::Oxlint { oxlint_message } else { message }, help, jsx, component, cx),
+            _ => self.report(
+                jsx.opening_span(),
+                if tool == Tool::Oxlint { oxlint_message } else { message },
+                help,
+                jsx,
+                component,
+                cx,
+            ),
         }
     }
 
@@ -272,7 +279,9 @@ impl JsxNoTargetBlank {
                 spread_index = Some(index);
             } else if attribute.key().is_some_and(|key| key.is("target")) {
                 target_index = Some(index);
-            } else if attribute.key().is_some_and(|key| key.is("rel")) && (tool == Tool::Oxlint || rel_attribute.is_none()) {
+            } else if attribute.key().is_some_and(|key| key.is("rel"))
+                && (tool == Tool::Oxlint || rel_attribute.is_none())
+            {
                 rel_attribute = Some(attribute);
             }
         }
@@ -291,7 +300,9 @@ impl JsxNoTargetBlank {
                 Some(fixer.replace(literal.span, append_noreferrer(rel_attribute.value()?, tool)))
             }
             // oxlint ignores anything parenthesized.
-            Some(AttributeValue::ExpressionContainer(e)) if !(tool == Tool::Oxlint && e.is_parenthesized()) => match e.tag() {
+            Some(AttributeValue::ExpressionContainer(e)) if !(tool == Tool::Oxlint && e.is_parenthesized()) => match e
+                .tag()
+            {
                 ExprTag::String => Some(fixer.replace(e, append_noreferrer(e, tool))),
                 ExprTag::True
                 | ExprTag::False
@@ -333,7 +344,9 @@ fn for_each_branch<'a>(expr: Expr<'a>, tool: Tool, mut visit: impl FnMut(Expr<'a
     let mut pending: SmallVec<[Expr<'a>; 4]> = smallvec![expr];
     while let Some(expr) = pending.pop() {
         match expr.kind() {
-            ExprKind::Cond { yes, no, .. } if tool == Tool::Oxlint && !expr.is_parenthesized() => pending.extend([no, yes]),
+            ExprKind::Cond { yes, no, .. } if tool == Tool::Oxlint && !expr.is_parenthesized() => {
+                pending.extend([no, yes])
+            }
             _ => visit(expr),
         }
     }

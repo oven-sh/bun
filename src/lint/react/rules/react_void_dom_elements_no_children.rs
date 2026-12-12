@@ -111,7 +111,9 @@ fn call<'a>(e: Expr<'a>, cx: &Cx<'a, VoidDomElementsNoChildren>) {
         let has_children_prop_or_danger = properties.iter().filter_map(Prop::key).any(|key| match tool {
             // oxlint doesn't match `[children]: ..`.
             Tool::Oxlint => matches!(key.kind(), KeyKind::Ident(name) if name.is_any(&CHILDREN_OR_DANGER)),
-            Tool::Eslint => name_of_key(key).is_some_and(|it| CHILDREN_OR_DANGER.iter().any(|name| name.as_bytes() == it)),
+            Tool::Eslint => {
+                name_of_key(key).is_some_and(|it| CHILDREN_OR_DANGER.iter().any(|name| name.as_bytes() == it))
+            }
         });
         report(e, element_name, name, [arguments.len() > 2, has_children_prop_or_danger], cx);
     }

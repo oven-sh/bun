@@ -55,7 +55,9 @@ impl Rule for StateInConstructor {
             return None;
         }
         // Anything oxlint treats as a component extends one of these.
-        if file.language().is_oxlint() && file.find_name("Component").or_else(|| file.find_name("PureComponent")).is_none() {
+        if file.language().is_oxlint()
+            && file.find_name("Component").or_else(|| file.find_name("PureComponent")).is_none()
+        {
             return None;
         }
         Some(State::default())

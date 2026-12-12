@@ -1,7 +1,7 @@
+use bun_lint::linter::globals::Meaning;
 use bun_lint::prelude::*;
 use bun_lint::utils::ast_utils::get_static_property_name;
 use bun_lint::utils::estree_type_name;
-use bun_lint::linter::globals::Meaning;
 use rustc_hash::FxHashMap;
 
 /// Disallow specified global variables.

@@ -583,7 +583,9 @@ impl Rule for NoUnnecessaryTypeParameters {
         let start_of_body = match node.body() {
             FnBody::Block(_) => node.body_span().map(|body| body.start),
             // For tsgolint whatever a returned function mentions is part of the signature.
-            FnBody::Expr(body) if cx.language().is_oxlint() && body.as_fn().is_some() && !body.is_parenthesized() => None,
+            FnBody::Expr(body) if cx.language().is_oxlint() && body.as_fn().is_some() && !body.is_parenthesized() => {
+                None
+            }
             FnBody::Expr(body) => Some(body.span().start),
             FnBody::None => node.return_type().map(|return_type| return_type.annotation_span().end),
         };

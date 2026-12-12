@@ -3,7 +3,9 @@ mod tests;
 
 use super::ModuleRef;
 use super::bindings::{
-    AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse, Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer, SpelledModule, StarExport, SyntheticExport, SyntheticExportId,
+    AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse,
+    Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer,
+    SpelledModule, StarExport, SyntheticExport, SyntheticExportId,
 };
 use super::commonjs_exports::CommonJsExports;
 use super::compare_code_units;

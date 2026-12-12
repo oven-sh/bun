@@ -158,7 +158,8 @@ impl JsxCurlyBracePresence {
     /// `inner`: the `a` in `{a}`.
     fn check_expression_container<'a>(&self, inner: Expr<'a>, place: Place, tool: Tool, cx: &Cx<'a, Self>) {
         // oxlint's AST has a node for parentheses.
-        let Some(container) = inner.jsx_container_span().filter(|_| tool == Tool::Eslint || !inner.is_parenthesized()) else {
+        let Some(container) = inner.jsx_container_span().filter(|_| tool == Tool::Eslint || !inner.is_parenthesized())
+        else {
             return;
         };
         let (allowed, has_adjacent) = match place {
@@ -275,7 +276,8 @@ fn escaped_in_braces(text: &[u8]) -> Vec<u8> {
 fn is_allowed_string_like_in_container(s: &[u8], kind: StringLike, place: Place, file: &File) -> bool {
     let tool = file.language().tool();
     // oxlint uses Rust's definition of whitespace, ESLint uses JavaScript's.
-    let trimmed = if tool == Tool::Oxlint { strings::trim_unicode_whitespace(s) } else { strings::trim_js_whitespace(s) };
+    let trimmed =
+        if tool == Tool::Oxlint { strings::trim_unicode_whitespace(s) } else { strings::trim_js_whitespace(s) };
     // typescript-estree keeps `\r` in a template's text, and upstream only looks for `\n`.
     let line_breaks: &[u8] = if tool == Tool::Eslint && file.uses_typescript_parser() { b"\n" } else { b"\n\r" };
     let has = |it: u8| strings::contains_char(s, it);

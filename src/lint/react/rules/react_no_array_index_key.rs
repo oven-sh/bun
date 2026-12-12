@@ -95,7 +95,9 @@ impl Rule for NoArrayIndexKey {
                 };
                 let is_creation = properties.iter().any(|it| is_key(&it))
                     && match tool {
-                        Tool::Oxlint => is_method_call(call, Some(&["React"]), Some(&["cloneElement"]), Some(2), Some(3)),
+                        Tool::Oxlint => {
+                            is_method_call(call, Some(&["React"]), Some(&["cloneElement"]), Some(2), Some(3))
+                        }
                         Tool::Eslint => is_create_clone_element(call.callee(), cx),
                     };
                 if is_creation {
@@ -134,7 +136,8 @@ impl Rule for NoArrayIndexKey {
                 enclosing_calls.push(call);
             }
             enclosing_calls.close_until(at);
-            let innermost = enclosing_calls.calls.last().filter(|_| tool == Tool::Oxlint).and_then(|it| it.index?.symbol());
+            let innermost =
+                enclosing_calls.calls.last().filter(|_| tool == Tool::Oxlint).and_then(|it| it.index?.symbol());
             let is_array_index = |it: Expr<'a>| match tool {
                 // oxlint only accepts the innermost call's parameter, and looks through TypeScript wrappers.
                 Tool::Oxlint => innermost.is_some() && get_inner_expression(it).symbol() == innermost,

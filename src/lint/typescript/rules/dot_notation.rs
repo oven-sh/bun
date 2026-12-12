@@ -61,7 +61,8 @@ impl DotNotation {
         let is_write_access = is_updated || (utils::is_assignment_target(node) && !is_spread_operand);
         // tsgolint's `getRelevantDeclaration`
         let declaration = property_symbol.and_then(|symbol| {
-            let accessor = |kind: SyntaxKind| symbol.declarations().find(|it| tool == Tool::Oxlint && it.kind() == kind);
+            let accessor =
+                |kind: SyntaxKind| symbol.declarations().find(|it| tool == Tool::Oxlint && it.kind() == kind);
             let (getter, setter) = (accessor(SyntaxKind::GetAccessor), accessor(SyntaxKind::SetAccessor));
             let used = if is_write_access { setter.or(getter) } else { getter.or(setter) };
             used.or_else(|| symbol.declarations().next())

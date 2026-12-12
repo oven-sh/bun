@@ -148,7 +148,7 @@ impl<'a> Context<'a, '_> {
 
     /// `parseVue`
     fn parse_vue(&mut self, range: Span, options: ParseOptions) -> Result<'a, (ParseOptions, Id)> {
-        let parser::ParseResult { root, errors, .. } =
+        let parser::ParseResult { root, errors } =
             self.angular_html_parser_parse(range, &options, true)?;
         // A top-level void element makes Prettier report the second result's errors.
         let mut reports_second_result_errors = false;

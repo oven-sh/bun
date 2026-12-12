@@ -419,7 +419,9 @@ impl NoRedundantTypeConstituents {
                     let tool = cx.language().tool();
                     // For every union, tsgolint prints the parts of the first one it reported.
                     let literal = match tool {
-                        Tool::Oxlint => type_values_literal.get_or_insert_with(|| join(type_values.iter().copied())).clone(),
+                        Tool::Oxlint => {
+                            type_values_literal.get_or_insert_with(|| join(type_values.iter().copied())).clone()
+                        }
                         Tool::Eslint => join(type_values.iter().copied()),
                     };
                     let report = cx.report(report_span(type_ref), PRIMITIVE_OVERRIDDEN);

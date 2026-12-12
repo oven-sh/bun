@@ -193,10 +193,13 @@ fn is_context_provider(name: Expr, tool: Tool) -> bool {
     match name.kind() {
         ExprKind::Dot { name, .. } => name.name().is("Provider"),
         // For oxlint `<a>` is an HTML element's name.
-        ExprKind::Ident(ident) if tool == Tool::Oxlint && ident.bytes().first().is_some_and(u8::is_ascii_lowercase) => false,
+        ExprKind::Ident(ident) if tool == Tool::Oxlint && ident.bytes().first().is_some_and(u8::is_ascii_lowercase) => {
+            false
+        }
         ExprKind::Ident(ident) => {
             // upstream looks the name up, even if it's a type's name.
-            let variable = if tool == Tool::Oxlint { name.symbol() } else { Node::Expr(name).scope().resolve_name(ident) };
+            let variable =
+                if tool == Tool::Oxlint { name.symbol() } else { Node::Expr(name).scope().resolve_name(ident) };
             let is_created = |init: Expr| is_create_context_call(init, tool);
             matches!(variable.and_then(|it| it.declarations().next()).and_then(Declaration::node),
             Some(Node::VarDecl(declarator)) if declarator.init().is_some_and(is_created))
@@ -230,7 +233,8 @@ impl<'a> State<'a> {
     fn is_construction(&mut self, value: Expr<'a>, element: Expr<'a>, tool: Tool) -> Option<Construction<'a>> {
         let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, tool);
         let (trace, scope) = (Trace { expr: value, usage: None, kind: None }, Node::Expr(element).scope());
-        let Found { trace, variable } = trace.find_construction(Origin::Value, scope, tool, &mut is_constructed_variable)?;
+        let Found { trace, variable } =
+            trace.find_construction(Origin::Value, scope, tool, &mut is_constructed_variable)?;
         let end = match variable.filter(|_| tool == Tool::Eslint) {
             None => End { kind: "", node: normalize(Node::Expr(trace.expr)) },
             Some(variable) => self.end_of(variable)?,
@@ -260,7 +264,9 @@ impl<'a> State<'a> {
                 }
                 Some(Definition::Init(init)) => Trace { expr: init, usage: None, kind: None },
             };
-            let Some(found) = init.find_construction(Origin::Init, variable.scope(), tool, &mut is_constructed_variable) else {
+            let Some(found) =
+                init.find_construction(Origin::Init, variable.scope(), tool, &mut is_constructed_variable)
+            else {
                 break None;
             };
             path.push(Step { variable, kind: found.trace.kind });
@@ -349,7 +355,9 @@ impl<'a> Trace<'a> {
                     pending.push(Trace { expr: inner, ..trace });
                     continue;
                 }
-                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if tool == Tool::Eslint && !expr.is_chain_root() => {
+                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
+                    if tool == Tool::Eslint && !expr.is_chain_root() =>
+                {
                     pending.push(Trace { expr: obj, usage: trace.usage.or(Some(obj)), ..trace });
                     continue;
                 }
@@ -379,7 +387,9 @@ fn definition_of(variable: Symbol<'_>, tool: Tool) -> Option<Definition<'_>> {
     let declaration = if tool == Tool::Oxlint { declarations.next() } else { declarations.next_back() }?;
     match declaration {
         // For upstream a `TSDeclareFunction` isn't a function, and a class isn't handled.
-        Declaration::Fn(function) if tool == Tool::Oxlint || function.has_body() => Some(Definition::FunctionOrClass(Node::Func(function))),
+        Declaration::Fn(function) if tool == Tool::Oxlint || function.has_body() => {
+            Some(Definition::FunctionOrClass(Node::Func(function)))
+        }
         Declaration::Class(class) if tool == Tool::Oxlint => Some(Definition::FunctionOrClass(Node::Class(class))),
         Declaration::Var(_) => match declaration.node() {
             Some(Node::VarDecl(declarator)) => declarator.init().map(Definition::Init),

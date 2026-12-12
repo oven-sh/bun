@@ -151,11 +151,7 @@ fn decorate_member(
     }
 
     let decorators = lowering.builder.new_array(TypeTable::ANYTHING, &[], &list);
-    let side = if node.flags.contains(Flags::STATIC) {
-        ClassSide::Static
-    } else {
-        ClassSide::Instance
-    };
+    let side = ClassSide::of(node.flags);
     let target = lowering.emit_holder(evaluation.class_object, side);
     let key = emit_key_as_written(lowering, evaluation, member);
     let helper = if is_method_or_accessor {

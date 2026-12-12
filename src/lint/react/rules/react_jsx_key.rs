@@ -149,7 +149,10 @@ impl Rule for JsxKey {
                     && (tool == Tool::Oxlint || !cx.state.is_within_children_to_array(cx.file(), e.span()))
                 {
                     // In oxlint's AST a parenthesized element isn't an element.
-                    check_duplicate_keys(&mut elements.iter().filter(|it| tool == Tool::Eslint || !it.is_parenthesized()), cx);
+                    check_duplicate_keys(
+                        &mut elements.iter().filter(|it| tool == Tool::Eslint || !it.is_parenthesized()),
+                        cx,
+                    );
                 }
             }
             _ => {}
@@ -179,7 +182,8 @@ fn check_element_or_fragment<'a>(e: Expr<'a>, cx: &mut Cx<'a, JsxKey>) {
     } else if checks.key_must_before_spread {
         check_jsx_element_is_key_before_spread(e, jsx, cx);
     }
-    if !cx.state.mentions_key || !(checks.warn_on_duplicates || (checks.key_must_before_spread && tool == Tool::Eslint)) {
+    if !cx.state.mentions_key || !(checks.warn_on_duplicates || (checks.key_must_before_spread && tool == Tool::Eslint))
+    {
         return;
     }
     let children = || jsx.children().iter().filter(|it| it.jsx_container_span().is_none());

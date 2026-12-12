@@ -169,7 +169,9 @@ fn props_of_variable<'a>(variable: Symbol<'a>, known: &mut VariableFlags<'a>, to
 
 fn declared_with(variable: Symbol<'_>, tool: Tool) -> (u8, Variables<'_>) {
     let init = match variable.declarations().next().and_then(Declaration::node) {
-        Some(Node::VarDecl(declarator)) => declarator.init().filter(|it| !(tool == Tool::Oxlint && it.is_parenthesized())),
+        Some(Node::VarDecl(declarator)) => {
+            declarator.init().filter(|it| !(tool == Tool::Oxlint && it.is_parenthesized()))
+        }
         _ => None,
     };
     match init.map(|it| (it, it.kind())) {

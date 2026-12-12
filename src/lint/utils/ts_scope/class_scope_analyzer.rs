@@ -261,10 +261,7 @@ impl<'a> ClassMemberUsage<'a> {
                 key: MemberKey {
                     name,
                     is_private,
-                    side: match flags.contains(Flags::STATIC) {
-                        true => ClassSide::Static,
-                        false => ClassSide::Instance,
-                    },
+                    side: ClassSide::of(flags),
                 },
                 node,
                 name: extracted,

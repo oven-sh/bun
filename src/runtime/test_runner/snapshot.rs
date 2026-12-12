@@ -1028,7 +1028,8 @@ impl Snapshots {
                             // regular line. indent.
                             re_indented_string.extend_from_slice(start_indent);
                             if needs_more_spaces {
-                                let by_tab = ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
+                                let by_tab =
+                                    ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
                                 re_indented_string.extend_from_slice(if by_tab { b"\t" } else { b"  " });
                             }
                         }

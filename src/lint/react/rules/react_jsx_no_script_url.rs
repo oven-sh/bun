@@ -61,8 +61,10 @@ impl Rule for JsxNoScriptUrl {
         let link_props = self.components.iter().rev().find(|it| *it.0 == *component_name).map(|it| &it.1);
         let include_from_settings = self.include_from_settings && link_props.is_none();
         // oxlint reads the components from `settings.react`, and always checks `<a>`.
-        let oxlint_settings_props =
-            || get_component_attrs_by_name(cx.state, component_name).filter(|_| include_from_settings && tool == Tool::Oxlint);
+        let oxlint_settings_props = || {
+            get_component_attrs_by_name(cx.state, component_name)
+                .filter(|_| include_from_settings && tool == Tool::Oxlint)
+        };
         let settings_props = if include_from_settings && tool == Tool::Eslint {
             get_link_component(cx.file(), component_name)
         } else {

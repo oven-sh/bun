@@ -410,9 +410,12 @@ impl ArrowBodyStyle {
                 {
                     // For oxlint the parentheses are part of the body.
                     match cx.language().tool() {
-                        Tool::Oxlint => (cx.report(body.outer_span(), EXPECTED_BLOCK))
-                            .fix(|fixer| add_block_as_oxlint(fixer, body)),
-                        Tool::Eslint => cx.report(body, EXPECTED_BLOCK).fix(|fixer| add_block(fixer, &cx.state, e, func)),
+                        Tool::Oxlint => {
+                            (cx.report(body.outer_span(), EXPECTED_BLOCK)).fix(|fixer| add_block_as_oxlint(fixer, body))
+                        }
+                        Tool::Eslint => {
+                            cx.report(body, EXPECTED_BLOCK).fix(|fixer| add_block(fixer, &cx.state, e, func))
+                        }
                     };
                 }
             }

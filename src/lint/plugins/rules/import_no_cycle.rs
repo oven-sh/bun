@@ -297,7 +297,9 @@ impl NoCycle {
             if !seen.insert(request.specifier) || self.ignore_types && request.kind == RequestKind::StaticTypes {
                 continue;
             }
-            let Some(imported) = modules.resolve(file.path(), request.specifier, ModuleSystem::Import).map(|it| it.module) else {
+            let Some(imported) =
+                modules.resolve(file.path(), request.specifier, ModuleSystem::Import).map(|it| it.module)
+            else {
                 continue;
             };
             let is_cyclic = if is_in_node_modules(modules.path(imported)) {

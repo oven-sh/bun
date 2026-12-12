@@ -67,7 +67,9 @@ impl Rule for PreferObjectHasOwn {
             let start = callee.span().start;
             let needs_space = match file.language().tool() {
                 // oxlint goes by the previous character.
-                Tool::Oxlint => start > 1 && !matches!(file.text().get(start as usize - 1), Some(b' ' | b'=' | b'/' | b'(')),
+                Tool::Oxlint => {
+                    start > 1 && !matches!(file.text().get(start as usize - 1), Some(b' ' | b'=' | b'/' | b'('))
+                }
                 Tool::Eslint => file.tokens_before(callee).with_comments().next().is_some_and(|before| {
                     before.end() == start && !ast_utils::can_tokens_be_adjacent(before, "Object.hasOwn")
                 }),

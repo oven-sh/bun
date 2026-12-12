@@ -221,7 +221,7 @@ impl<'a> ClassScope<'a> {
         if is_oxlint && member_name.is_empty() {
             return;
         }
-        let side = if flags.contains(Flags::STATIC) { ClassSide::Static } else { ClassSide::Instance };
+        let side = ClassSide::of(flags);
         let existing = self.position(member_name, side);
         match existing.and_then(|i| self.private_modifiables.get_mut(i)) {
             Some(existing) => existing.node = node,

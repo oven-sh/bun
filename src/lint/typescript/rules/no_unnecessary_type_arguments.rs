@@ -196,7 +196,9 @@ impl NoUnnecessaryTypeArguments {
         let sig_decl = node.resolved_signature().and_then(|sig| sig.declaration());
         let type_parameters = match sig_decl {
             // A constructor has none. tsgolint falls back to the class's.
-            Some(sig_decl) => type_parameters_of(sig_decl).or_else(|| class_type_parameters().filter(|_| tool == Tool::Oxlint)),
+            Some(sig_decl) => {
+                type_parameters_of(sig_decl).or_else(|| class_type_parameters().filter(|_| tool == Tool::Oxlint))
+            }
             None => class_type_parameters(),
         };
         let Some(type_parameters) = type_parameters else {

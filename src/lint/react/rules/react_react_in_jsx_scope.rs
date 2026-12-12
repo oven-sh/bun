@@ -28,7 +28,11 @@ impl<'a> Pragma<'a> {
             return false;
         }
         // oxlint resolves the name from the node's scope.
-        if tool == Tool::Oxlint { self.is_declared_in(node.scope()) } else { get_variable_from_context(node, self.name).is_some() }
+        if tool == Tool::Oxlint {
+            self.is_declared_in(node.scope())
+        } else {
+            get_variable_from_context(node, self.name).is_some()
+        }
     }
 }
 

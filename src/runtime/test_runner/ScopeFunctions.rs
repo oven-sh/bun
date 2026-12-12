@@ -154,7 +154,8 @@ impl ScopeFunctions {
         value: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let fixtures = self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], FixtureMethod::Extend)?;
+        let fixtures =
+            self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], FixtureMethod::Extend)?;
         let cfg = BaseScopeCfg { flavor: Flavor::Vitest, ..Default::default() };
         create_bound(global, ScopeFunctions { fixtures, ..ScopeFunctions::new(Mode::Test, cfg) }, "test")
     }

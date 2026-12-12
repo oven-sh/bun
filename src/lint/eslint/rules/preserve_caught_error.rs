@@ -86,7 +86,9 @@ fn get_error_cause<'a>(args: List<'a, Expr<'a>>, options_index: usize, tool: Too
             return Cause::Unknown;
         }
         let is_cause = match tool {
-            Tool::Oxlint => matches!(property.key().map(|key| key.kind()), Some(KeyKind::Ident(name)) if name.is("cause")),
+            Tool::Oxlint => {
+                matches!(property.key().map(|key| key.kind()), Some(KeyKind::Ident(name)) if name.is("cause"))
+            }
             Tool::Eslint => ast_utils::get_static_property_name(property).is_some_and(|name| *name == *b"cause"),
         };
         if is_cause {
@@ -282,14 +284,14 @@ impl PreserveCaughtError {
             return;
         };
         // For oxlint a type-only declaration doesn't shadow the class.
-        let is_global = if tool == Tool::Oxlint { is_global_reference(callee) } else { ast_utils::is_global_reference(callee) };
-        let (options_index, placeholders) =
-            match (can_be_built_in && is_global, configured) {
-                (true, _) if class_name.is("AggregateError") => (2, AGGREGATE_ERROR_PLACEHOLDERS),
-                (true, _) => (1, ERROR_PLACEHOLDERS),
-                (false, Some(options_index)) => (options_index, NO_PLACEHOLDERS),
-                (false, None) => return,
-            };
+        let is_global =
+            if tool == Tool::Oxlint { is_global_reference(callee) } else { ast_utils::is_global_reference(callee) };
+        let (options_index, placeholders) = match (can_be_built_in && is_global, configured) {
+            (true, _) if class_name.is("AggregateError") => (2, AGGREGATE_ERROR_PLACEHOLDERS),
+            (true, _) => (1, ERROR_PLACEHOLDERS),
+            (false, Some(options_index)) => (options_index, NO_PLACEHOLDERS),
+            (false, None) => return,
+        };
 
         let param_span = param.map_or_else(Span::default, |param| param.pat().span());
         let caught = match param.map(|param| param.pat().kind()) {

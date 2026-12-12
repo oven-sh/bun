@@ -8,7 +8,7 @@ use crate::paths::PathKind;
 
 pub(super) struct IgnoreLines {
     rules: IgnoreRules,
-    /// They're from an `.oxlintrc.json`.
+    /// `Oxlint` only for the lines of an `.oxlintrc.json`.
     tool: Tool,
 }
 

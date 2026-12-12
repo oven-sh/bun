@@ -72,7 +72,9 @@ impl NoAwaitInLoop {
             // oxlint reports at the keyword, which it assumes is four bytes after the start of a `for`.
             let report_span = match (cx.language().tool(), await_node) {
                 (Tool::Eslint, _) => whole,
-                (Tool::Oxlint, Node::Stmt(it)) if it.tag() == StmtTag::ForOf => Span::new(whole.start + 4, whole.start + 9),
+                (Tool::Oxlint, Node::Stmt(it)) if it.tag() == StmtTag::ForOf => {
+                    Span::new(whole.start + 4, whole.start + 9)
+                }
                 (Tool::Oxlint, _) => Span::new(whole.start, whole.start + 5),
             };
             cx.report(report_span, UNEXPECTED_AWAIT);

@@ -1,5 +1,5 @@
-use bun_lint::linter::globals::config_globals_in_order;
 use bun_lint::linter::globals::Meaning;
+use bun_lint::linter::globals::config_globals_in_order;
 use bun_lint::prelude::*;
 use bun_lint::source::ByName;
 use bun_lint_oxlint::hash_order::UnresolvedOrder;

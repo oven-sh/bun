@@ -114,7 +114,9 @@ impl ButtonHasType {
         };
         let tool = cx.language().tool();
         // oxlint doesn't look into `{...{ type: .. }}`.
-        let Some(type_prop) = (if tool == Tool::Oxlint { has_jsx_prop_ignore_case(jsx, "type") } else { get_prop(jsx) }) else {
+        let Some(type_prop) =
+            (if tool == Tool::Oxlint { has_jsx_prop_ignore_case(jsx, "type") } else { get_prop(jsx) })
+        else {
             report_missing(e, identifier.span(), cx);
             return;
         };
@@ -123,7 +125,9 @@ impl ButtonHasType {
             None => Some(Cow::Borrowed(&b"true"[..])),
             Some(value) if value.jsx_container_span().is_some() => None,
             // oxlint keeps `&amp;` as written, and only accepts a string.
-            Some(_) if tool == Tool::Oxlint => Some(Cow::Borrowed(get_string_literal_prop_value(type_prop).unwrap_or_default())),
+            Some(_) if tool == Tool::Oxlint => {
+                Some(Cow::Borrowed(get_string_literal_prop_value(type_prop).unwrap_or_default()))
+            }
             Some(value) => get_literal_prop_value(value, type_prop.is_jsx_attribute()),
         };
         match (literal, type_prop.value()) {
@@ -215,7 +219,9 @@ impl ButtonHasType {
                     continue;
                 }
                 // oxlint uses the cooked value, upstream the raw text.
-                ExprKind::Template(template) if tool == Tool::Oxlint => template.as_static().map(|it| Cow::Borrowed(it.bytes())),
+                ExprKind::Template(template) if tool == Tool::Oxlint => {
+                    template.as_static().map(|it| Cow::Borrowed(it.bytes()))
+                }
                 ExprKind::Template(template) if !template.exprs().is_empty() => None,
                 // In espree's `raw` every line break is a line feed.
                 ExprKind::Template(template) if cx.is_javascript() && cx.language().parser != Parser::TypeScript => {

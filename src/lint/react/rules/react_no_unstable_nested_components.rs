@@ -102,7 +102,8 @@ impl Rule for NoUnstableNestedComponents {
         }
         // For oxlint, a wrapper only makes a component out of a function that contains JSX.
         if has_related
-            || (has_jsx || tool == Tool::Eslint) && (has_wrapper_functions || file.mentions_any(&["memo", "forwardRef"]))
+            || (has_jsx || tool == Tool::Eslint)
+                && (has_wrapper_functions || file.mentions_any(&["memo", "forwardRef"]))
         {
             on = on.exprs(&[ExprTag::Call]);
         }
@@ -268,8 +269,9 @@ fn check<'a>(
     // `is_return_statement_of_hook`
     let as_call = |node: Node<'a>| node.as_expr().filter(|it| it.tag() == ExprTag::Call);
     if matches!(parent, Some(Node::Stmt(statement)) if statement.tag() == StmtTag::Return)
-        && (state.nearest_call.find(outer, |_, ancestor| as_call(ancestor)).and_then(Expr::callee))
-            .is_some_and(|callee| if tool == Tool::Oxlint { is_react_hook(callee) } else { is_called_as_a_hook(callee) })
+        && (state.nearest_call.find(outer, |_, ancestor| as_call(ancestor)).and_then(Expr::callee)).is_some_and(
+            |callee| if tool == Tool::Oxlint { is_react_hook(callee) } else { is_called_as_a_hook(callee) },
+        )
     {
         return;
     }

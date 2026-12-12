@@ -4,24 +4,24 @@ use core::num::NonZeroU32;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
-use bun_core::{Output, Timespec};
-use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
-use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
-use bun_jsc::js_promise::Status as PromiseStatus;
-use bun_ptr::{CellExt as _, RefPtr};
-use bun_sema::util::SmallLocalVec;
+use super::execution::TimespecExt as _;
 use super::jest::{File, Jest};
-use crate::jsc_hooks::timer_all;
-use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag, OwnedTimer};
+use super::test_context::{self, Deferred};
+use super::test_context_fixtures::TestFixtures;
+use super::test_context_parameter::SharedContextParameter;
 use crate::cli::test_command::{CommandLineReporter, TestFailure};
 use crate::generated_bindgen::bun_test::{
     Bun__BunTest__hook, Bun__TestScope__Describe2__bunTestCatch, Bun__TestScope__Describe2__bunTestThen,
 };
-use super::execution::TimespecExt as _;
-use super::test_context::{self, Deferred};
-use super::test_context_fixtures::TestFixtures;
-use super::test_context_parameter::SharedContextParameter;
+use crate::jsc_hooks::timer_all;
+use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag, OwnedTimer};
+use bun_core::{Output, Timespec};
+use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::js_promise::Status as PromiseStatus;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
+use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
+use bun_ptr::{CellExt as _, RefPtr};
+use bun_sema::util::SmallLocalVec;
 
 bun_core::declare_scope!(bun_test_group, hidden);
 // Callers use `group_log!` / `group_begin!` / `group_end!` below.

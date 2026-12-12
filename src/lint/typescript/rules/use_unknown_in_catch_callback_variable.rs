@@ -112,7 +112,9 @@ fn report<'a>(argument: Func<'a>, info: PromiseMethod, cx: &Cx<'a, UseUnknownInC
             // tsgolint only treats `a => b`, where the `=>` follows the parameter, as having no parentheses.
             // `(a,) => b` has them.
             let is_parenless = match file.language().tool() {
-                Tool::Oxlint => argument.arrow_span().is_some_and(|arrow| skip_trivia(file.text(), inner.end) == arrow.start),
+                Tool::Oxlint => {
+                    argument.arrow_span().is_some_and(|arrow| skip_trivia(file.text(), inner.end) == arrow.start)
+                }
                 Tool::Eslint => argument.is_arrow() && is_parenless_arrow_function(argument),
             };
             if is_parenless {

@@ -38,10 +38,13 @@ impl Rule for NoIsMounted {
         };
         // oxlint accepts `this["isMounted"]` but not `this[isMounted]`. Its AST has a node for parentheses.
         let is_called = match tool {
-            Tool::Oxlint => as_member_expression(callee).and_then(static_property_name).is_some_and(|it| it.is("isMounted")),
+            Tool::Oxlint => {
+                as_member_expression(callee).and_then(static_property_name).is_some_and(|it| it.is("isMounted"))
+            }
             Tool::Eslint => is_member_called(callee, "isMounted"),
         };
-        let is_this = |object: Expr| object.tag() == ExprTag::This && !(tool == Tool::Oxlint && object.is_parenthesized());
+        let is_this =
+            |object: Expr| object.tag() == ExprTag::This && !(tool == Tool::Oxlint && object.is_parenthesized());
         if !is_called || !callee.object().is_some_and(is_this) {
             return;
         }

@@ -28,7 +28,9 @@ use crate::load::{PerProject, ProgramFile, ProjectId, SourceKind};
 use crate::lower::{KeptBetweenWays, find_file_that_asks_mock};
 use crate::module_keys::{has_form_suffix, type_attribute_of};
 use crate::modules::{
-    self, AskingExport, ExportBinding, ExportLookup, ExportOrigin, ImportBinding, Interop, ModuleFailureKind, ModuleGraph, ModuleKind, ModuleRef, RequestForm, Shape, Spelling, SyntheticExportRule, compare_code_units,
+    self, AskingExport, ExportBinding, ExportLookup, ExportOrigin, ImportBinding, Interop,
+    ModuleFailureKind, ModuleGraph, ModuleKind, ModuleRef, RequestForm, Shape, Spelling,
+    SyntheticExportRule, compare_code_units,
 };
 use bun_ast::Loader;
 use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;

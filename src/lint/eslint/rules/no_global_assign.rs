@@ -1,5 +1,5 @@
-use bun_lint::prelude::*;
 use bun_lint::linter::globals::Meaning;
+use bun_lint::prelude::*;
 
 /// Disallow assignments to native objects or read-only global variables.
 pub struct NoAssign<const IS_NATIVE_REASSIGN: bool> {

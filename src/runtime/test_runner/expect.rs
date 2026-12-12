@@ -810,7 +810,9 @@ impl Expect {
                 // Jest and Vitest print a plain value identically, so trying one covers both.
                 match (received, flavor) {
                     (Received::Value(_), Flavor::Vitest) => &[],
-                    (Received::Value(_), Flavor::Jest) | (Received::Thrown(_), Flavor::Vitest) => &[SnapshotFormat::Jest],
+                    (Received::Value(_), Flavor::Jest) | (Received::Thrown(_), Flavor::Vitest) => {
+                        &[SnapshotFormat::Jest]
+                    }
                     (Received::Thrown(_), Flavor::Jest) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
                 },
                 !same_as_older_bun || property_matchers.is_some(),

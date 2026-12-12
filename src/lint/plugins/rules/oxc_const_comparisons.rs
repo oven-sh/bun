@@ -198,7 +198,12 @@ enum LogicalOp {
     Or,
 }
 
-fn check_redundant_logical_expression<'a>(left: Expr<'a>, right: Expr<'a>, op: LogicalOp, cx: &Cx<'a, ConstComparisons>) {
+fn check_redundant_logical_expression<'a>(
+    left: Expr<'a>,
+    right: Expr<'a>,
+    op: LogicalOp,
+    cx: &Cx<'a, ConstComparisons>,
+) {
     let complementary = || {
         let (help, left_label, right_label) = match op {
             LogicalOp::Or => (

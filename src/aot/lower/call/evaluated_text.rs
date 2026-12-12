@@ -3,7 +3,8 @@ use bun_sema::bind::{Binding, BindingKind, Decl, ScopeId, ScopeKind};
 use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    CallId, EvaluatingKind, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData, ReplacedEvaluation, Strictness,
+    CallId, EvaluatingKind, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData,
+    ReplacedEvaluation, Strictness,
 };
 use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;

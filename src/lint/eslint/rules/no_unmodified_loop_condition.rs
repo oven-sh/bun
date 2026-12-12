@@ -119,7 +119,8 @@ impl<'a> Modifiers<'a> {
                     && seen.insert(variable)
                 {
                     // oxlint requires the function to be called.
-                    calls.extend(variable.references().filter(|it| functions.tool == Tool::Eslint || is_invocation(it)));
+                    calls
+                        .extend(variable.references().filter(|it| functions.tool == Tool::Eslint || is_invocation(it)));
                 }
             }
             functions.sorted(&calls)

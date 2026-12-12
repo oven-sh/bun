@@ -1309,7 +1309,9 @@ fn is_valid_last_chain_operand(operator: BinOp, comparison_value: Expr, comparis
             TypeFlags::ANY | TypeFlags::UNKNOWN | TypeFlags::UNDEFINED | TypeFlags::VOID,
             TypeFlags::UNDEFINED | TypeFlags::VOID,
         ),
-        Tool::Eslint => (get_constrained_type_at_location(comparison_value), MAYBE_UNDEFINED_FLAGS, TypeFlags::UNDEFINED),
+        Tool::Eslint => {
+            (get_constrained_type_at_location(comparison_value), MAYBE_UNDEFINED_FLAGS, TypeFlags::UNDEFINED)
+        }
     };
     let types = union_constituents(ty);
     let some = |flags: TypeFlags| types.iter().any(|ty| is_type_flag_set(ty, flags));
@@ -2048,7 +2050,8 @@ impl PreferOptionalChain {
                     self.report_chain(cx, node, operator, &sub_chain.operands, ChainEnd::Truncated);
                     return true;
                 }
-                if continues_chain && cx.language().is_oxlint() && tsgolint_skips_chain_before(operator, first, operand) {
+                if continues_chain && cx.language().is_oxlint() && tsgolint_skips_chain_before(operator, first, operand)
+                {
                     if builds_one_chain {
                         return true;
                     }

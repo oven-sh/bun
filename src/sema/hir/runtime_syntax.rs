@@ -1,7 +1,8 @@
 use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
     Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
-    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, ScriptContent, Span, Stmt, StmtId, StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
+    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, ScriptContent, Span, Stmt, StmtId,
+    StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
 use bun_core::strings;

@@ -1,5 +1,6 @@
 use super::{
-    BindInput, ExportBinding, ExportOrigin, ImportPhase, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest, RequestForm, bind_modules,
+    BindInput, ExportBinding, ExportOrigin, ImportPhase, ModuleExport, ModuleGraph, ModuleRef,
+    ModuleRequest, RequestForm, bind_modules,
 };
 use crate::compile::testing::{
     default_settings, with_bind_input, with_bind_input_of_test_files, with_runtime_bind_input,

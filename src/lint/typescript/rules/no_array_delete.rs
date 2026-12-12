@@ -114,8 +114,11 @@ impl Rule for NoArrayDelete {
                 labels.push(keyword, "");
             });
         match tool {
-            Tool::Oxlint => report.suggest_behavior_change(USE_SPLICE, &[], |fixer| use_splice_as_tsgolint(fixer, node, keyword, object, argument)),
-            Tool::Eslint => report.suggest_behavior_change(USE_SPLICE, &[], |fixer| use_splice(fixer, node, object, key, is_sequence)),
+            Tool::Oxlint => report.suggest_behavior_change(USE_SPLICE, &[], |fixer| {
+                use_splice_as_tsgolint(fixer, node, keyword, object, argument)
+            }),
+            Tool::Eslint => report
+                .suggest_behavior_change(USE_SPLICE, &[], |fixer| use_splice(fixer, node, object, key, is_sequence)),
         };
     }
 }

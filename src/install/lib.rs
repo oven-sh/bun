@@ -105,6 +105,7 @@ pub mod hoisted_install;
 pub mod isolated_install;
 pub mod lifecycle_script_runner;
 pub mod migration;
+pub(crate) mod name_glob;
 #[path = "PackageInstall.rs"]
 pub mod package_install;
 #[path = "PackageInstaller.rs"]

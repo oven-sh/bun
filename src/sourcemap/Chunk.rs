@@ -1,4 +1,4 @@
-use bun_ast::{Loc, Source};
+use bun_ast::{Loc, Ref, Source};
 use bun_core::{MutableString, strings};
 use bun_paths::fs::FileSystem;
 use bun_ptr::RawSlice;
@@ -38,18 +38,24 @@ pub struct ChunkNames {
     pub last_index: i32,
 }
 
+/// A name is hashed for every mapping and copied for every part of the file.
+pub(crate) const MAX_NAME_LEN: usize = 256;
+
 #[derive(Default)]
 pub struct NamesBuilder<'a> {
     names: Option<ChunkNames>,
-    names_map: bun_hash::FxHashMap<&'a [u8], i32>,
+    /// Comparing the names as well would read from all over the source.
+    index_by_hash: bun_hash::FxHashMap<u64, i32>,
+    /// The name and the index last seen for each `id`, modulo the length, which is a power of two.
+    recent: Vec<(&'a [u8], i32)>,
     /// Where the last name index ends in the mappings.
     last_name_end: usize,
 }
 
 impl<'a> NamesBuilder<'a> {
     /// Adds the fifth field to the mapping at the end of `mappings`, unless it has one.
-    fn append(&mut self, mappings: &mut Vec<u8>, name: &'a [u8]) {
-        if name.is_empty() || self.last_name_end == mappings.len() {
+    fn append(&mut self, mappings: &mut Vec<u8>, name: &'a [u8], id: u32) {
+        if name.is_empty() || name.len() > MAX_NAME_LEN || self.last_name_end == mappings.len() {
             return;
         }
         let names = self.names.get_or_insert_with(|| ChunkNames {
@@ -58,15 +64,26 @@ impl<'a> NamesBuilder<'a> {
             first_name_offset: mappings.len(),
             last_index: 0,
         });
-        let index = *self.names_map.entry(name).or_insert_with(|| {
-            if names.count > 0 {
-                names.quoted.list.extend_from_slice(b", ");
-            }
-            bun_core::handle_oom(bun_core::quote_for_json(name, &mut names.quoted, false));
-            names.count += 1;
-            names.count - 1
-        });
-        mappings.extend_from_slice(crate::VLQ::encode(index - names.last_index).slice());
+        if self.recent.len() <= names.count as usize {
+            self.recent
+                .resize((self.recent.len() * 2).max(32), (b"", 0));
+        }
+        let slot = id as usize & (self.recent.len() - 1);
+        let recent = &mut self.recent[slot];
+        if !core::ptr::eq(recent.0, name) {
+            let hash = bun_hash::RapidHash::hash(0, name);
+            let index = *self.index_by_hash.entry(hash).or_insert_with(|| {
+                if names.count > 0 {
+                    names.quoted.list.extend_from_slice(b", ");
+                }
+                bun_core::handle_oom(bun_core::quote_for_json(name, &mut names.quoted, false));
+                names.count += 1;
+                names.count - 1
+            });
+            *recent = (name, index);
+        }
+        let index = recent.1;
+        crate::append_vlq(mappings, index - names.last_index);
         names.last_index = index;
         self.last_name_end = mappings.len();
     }
@@ -365,6 +382,9 @@ pub struct NewBuilder<'a, T: SourceMapFormatCtx> {
     pub line_offset_tables: LineOffsetTables<'a>,
     pub names: NamesBuilder<'a>,
     pub input_source_map: Option<&'a InputSourceMap>,
+    /// Where the last searches of `line_offset_tables` and `input_source_map` ended.
+    pub line_hint: u32,
+    pub input_mapping_hint: usize,
 
     pub prev_state: SourceMapState,
     pub last_generated_update: u32,
@@ -402,6 +422,8 @@ impl<T: SourceMapFormatCtx + Default> Default for NewBuilder<'_, T> {
             line_offset_tables: LineOffsetTables::None,
             names: NamesBuilder::default(),
             input_source_map: None,
+            line_hint: 0,
+            input_mapping_hint: 0,
             prev_state: SourceMapState::default(),
             last_generated_update: 0,
             generated_column: 0,
@@ -480,17 +502,13 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
     //
     // ASCII fast path: the window between two source mappings is almost always
     // pure printable ASCII with no `\r`/`\n` (e.g. eslint and most JS sources).
-    // `index_of_newline_or_non_ascii` flags any byte `< 0x20` (except `\t`) or
-    // `> 127`, so a `None` result means every byte in the window — including
-    // any `\t` — advances the generated column by exactly 1 and never crosses a
-    // line boundary. This `#[inline]` shim handles only that case so it folds
-    // into the per-token callers (see the impl-level PERF note); the per-rune
-    // WTF-8 decode loop is out of line in `_slow` and reached only when a
-    // newline or non-ASCII byte actually exists in the window.
+    // This `#[inline]` shim handles only that case, for a short window, so it
+    // folds into the per-token callers (see the impl-level PERF note); the
+    // per-rune WTF-8 decode loop is out of line in `_slow`.
     #[inline]
     pub(crate) fn update_generated_line_and_column(&mut self, output: &[u8]) {
         let slice = &output[self.last_generated_update as usize..];
-        if index_of_newline_or_non_ascii(slice, 0).is_none() {
+        if slice.len() <= printable_ascii_at_end(output) {
             debug_assert!(slice.len() <= i32::MAX as usize);
             self.generated_column += slice.len() as i32;
             self.last_generated_update = output.len() as u32;
@@ -512,16 +530,21 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         let n: usize = slice.len();
         let mut c: i32;
         while i < n {
-            let len = strings::wtf8_byte_sequence_length_with_invalid(slice[i]);
-            let mut cp_bytes = [0u8; 4];
-            let take = (len as usize).min(n - i);
-            cp_bytes[..take].copy_from_slice(&slice[i..i + take]);
-            c = strings::decode_wtf8_rune_t::<i32>(
-                cp_bytes,
-                len,
-                strings::UNICODE_REPLACEMENT as i32,
-            );
-            i += len as usize;
+            if slice[i].is_ascii() {
+                c = i32::from(slice[i]);
+                i += 1;
+            } else {
+                let len = strings::wtf8_byte_sequence_length_with_invalid(slice[i]);
+                let mut cp_bytes = [0u8; 4];
+                let take = (len as usize).min(n - i);
+                cp_bytes[..take].copy_from_slice(&slice[i..i + take]);
+                c = strings::decode_wtf8_rune_t::<i32>(
+                    cp_bytes,
+                    len,
+                    strings::UNICODE_REPLACEMENT as i32,
+                );
+                i += len as usize;
+            }
 
             match c {
                 14..=127 => {
@@ -598,7 +621,8 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
     /// Maps all the way back to the original, for the locations that have one.
     #[inline(never)]
     fn append_remapped(&mut self, input_source_map: &'a InputSourceMap, state: SourceMapState) {
-        let Some(mapping) = input_source_map.find(state.original_line, state.original_column)
+        let hint = &mut self.input_mapping_hint;
+        let Some(mapping) = input_source_map.find(state.original_line, state.original_column, hint)
         else {
             return;
         };
@@ -609,7 +633,9 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
             ..state
         });
         if let Some(name) = input_source_map.original_name(mapping) {
-            self.names.append(&mut self.source_map.ctx.data.list, name);
+            let mappings = &mut self.source_map.ctx.data.list;
+            self.names
+                .append(mappings, name, mapping.original_name as u32);
         }
     }
 
@@ -634,6 +660,7 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         &mut self,
         loc: Loc,
         original_name: &'a [u8],
+        symbol: Ref,
         output: &[u8],
     ) {
         if loc.start == Loc::EMPTY.start {
@@ -650,7 +677,32 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         let has_mapping_here = self.prev_state.generated_column == self.generated_column
             && mappings.last().is_some_and(|&last| last != b';');
         if has_mapping_here {
-            self.names.append(mappings, original_name);
+            self.names
+                .append(mappings, original_name, symbol.inner_index());
+        }
+    }
+
+    #[inline(never)]
+    fn cache_line_offsets(&mut self) {
+        if let LineOffsetTables::Deferred {
+            contents,
+            approximate_line_count,
+        } = self.line_offset_tables
+        {
+            self.line_offset_tables = LineOffsetTables::Owned(OwnedLineOffsetTables(
+                LineOffsetTable::generate(contents, approximate_line_count).unwrap_or_default(),
+            ));
+        }
+
+        // `Borrowed` (`AstAlloc`) and `Owned` (`Global`) are different `List<A>`
+        // instantiations, so we can't unify them behind one `&List`. Instead,
+        // cache the two `u32` columns the hot path reads (both are `&[u32]`
+        // regardless of `A`) and re-dispatch only for the rare
+        // `columns_for_non_ascii` lookup.
+        if self.line_offset_tables.len() > 0 {
+            let (start, first_na) = self.line_offset_tables.columns();
+            self.line_offset_table_byte_offset_list = RawSlice::new(start);
+            self.line_offset_table_first_non_ascii = RawSlice::new(first_na);
         }
     }
 
@@ -667,37 +719,18 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
 
         self.prev_loc = loc;
 
-        if let LineOffsetTables::Deferred {
-            contents,
-            approximate_line_count,
-        } = self.line_offset_tables
-        {
-            self.line_offset_tables = LineOffsetTables::Owned(OwnedLineOffsetTables(
-                LineOffsetTable::generate(contents, approximate_line_count).unwrap_or_default(),
-            ));
-        }
+        if self.line_offset_table_byte_offset_list.is_empty() {
+            self.cache_line_offsets();
 
-        // `Borrowed` (`AstAlloc`) and `Owned` (`Global`) are different `List<A>`
-        // instantiations, so we can't unify them behind one `&List`. Instead,
-        // cache the two `u32` columns the hot path reads (both are `&[u32]`
-        // regardless of `A`) and re-dispatch only for the rare
-        // `columns_for_non_ascii` lookup below.
-        let list_len = self.line_offset_tables.len();
-
-        // We have no sourcemappings.
-        // This happens for example when importing an asset which does not support sourcemaps
-        // like a png or a jpg
-        //
-        // import foo from "./foo.png";
-        //
-        if list_len == 0 {
-            return;
-        }
-
-        if self.line_offset_table_byte_offset_list.len() != list_len {
-            let (start, first_na) = self.line_offset_tables.columns();
-            self.line_offset_table_byte_offset_list = RawSlice::new(start);
-            self.line_offset_table_first_non_ascii = RawSlice::new(first_na);
+            // We have no sourcemappings.
+            // This happens for example when importing an asset which does not support sourcemaps
+            // like a png or a jpg
+            //
+            // import foo from "./foo.png";
+            //
+            if self.line_offset_table_byte_offset_list.is_empty() {
+                return;
+            }
         }
         let byte_offsets = self.line_offset_table_byte_offset_list.slice();
 
@@ -705,11 +738,8 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         // call's `original_line` is the right answer or one/two lines before
         // it >95% of the time. Seed `find_line_with_hint` with it; the
         // fallback is the same binary search as before.
-        let original_line = LineOffsetTable::find_line_with_hint(
-            byte_offsets,
-            loc,
-            self.prev_state.original_line as u32,
-        );
+        let original_line = LineOffsetTable::find_line_with_hint(byte_offsets, loc, self.line_hint);
+        self.line_hint = original_line as u32;
         let idx = original_line.max(0) as usize;
 
         // PERF: read the three columns directly instead of `list.get(idx)`.
@@ -773,6 +803,15 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
 }
 
 pub type Builder<'a> = NewBuilder<'a, VLQSourceMap>;
+
+/// How many of the last 16 bytes follow the last one that is `> 127 || < 0x20`.
+#[inline]
+fn printable_ascii_at_end(output: &[u8]) -> usize {
+    const EACH: u128 = u128::MAX / 0xFF;
+    let bytes = output.last_chunk().map_or(0, |it| u128::from_le_bytes(*it));
+    let from_space_up = (bytes & (EACH * 0x7F)) + EACH * 0x60;
+    ((bytes | !from_space_up) & (EACH * 0x80)).leading_zeros() as usize / 8
+}
 
 /// The window between consecutive mappings is usually a handful of bytes
 /// (one token, often less under --minify). Below the narrowest highway

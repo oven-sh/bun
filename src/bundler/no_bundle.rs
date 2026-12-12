@@ -216,6 +216,7 @@ pub(crate) fn post_process(
                 sources_are_urls: true,
                 debug_id,
                 can_have_shifts: false,
+                omit_contents: false,
             },
         )?;
         let source_map = pieces.finalize(&[])?;

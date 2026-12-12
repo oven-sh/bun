@@ -85,11 +85,36 @@ impl OutputFile {
 }
 
 /// The umask decides the permissions of a new file.
-pub(crate) fn write(dir: Fd, path: &[u8], bytes: &[u8], is_executable: bool) -> bun_sys::Maybe<()> {
+fn create(dir: Fd, path: &[u8], is_executable: bool) -> bun_sys::Maybe<bun_sys::File> {
     use bun_sys::O;
     let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
     let mode = if is_executable { 0o777 } else { 0o666 };
-    bun_sys::File::openat(dir, path, flags, mode)?.write_all(bytes)
+    bun_sys::File::openat(dir, path, flags, mode)
+}
+
+pub(crate) fn write(dir: Fd, path: &[u8], bytes: &[u8], is_executable: bool) -> bun_sys::Maybe<()> {
+    create(dir, path, is_executable)?.write_all(bytes)
+}
+
+/// Joins one block at a time, so that the whole file is never in memory.
+pub(crate) fn write_pieces(
+    dir: Fd,
+    path: &[u8],
+    pieces: &bun_core::string_joiner::StringJoiner,
+) -> bun_sys::Maybe<bun_sys::File> {
+    const BLOCK_SIZE: usize = 512 << 10;
+    let file = create(dir, path, false)?;
+    let mut block = Vec::with_capacity(pieces.len.min(BLOCK_SIZE));
+    for mut piece in pieces.node_slices() {
+        while let Some(end_of_block) = piece.split_off(..BLOCK_SIZE - block.len()) {
+            block.extend_from_slice(end_of_block);
+            file.write_all(&block)?;
+            block.clear();
+        }
+        block.extend_from_slice(piece);
+    }
+    file.write_all(&block)?;
+    Ok(file)
 }
 
 #[derive(Default, Clone, Copy)]

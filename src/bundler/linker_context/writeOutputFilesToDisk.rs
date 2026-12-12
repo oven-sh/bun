@@ -22,6 +22,7 @@ use crate::source_map::SidecarLink;
 
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
+#[optimize(size)]
 pub(crate) fn write_output_files_to_disk(
     c: &mut LinkerContext,
     log: &bun_ast::Log,
@@ -256,15 +257,13 @@ pub(crate) fn write_output_files_to_disk(
         });
 
         let link = SidecarLink::new(public_path, &chunk.final_rel_path);
+        // Closing a file that was truncated starts to flush it, which the next truncation can wait for.
+        let _source_map_file;
         if let Some(output_source_map) = chunk.finish_code(c, &mut code_result, &link)? {
             let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
-            match output_file::write(
-                root_dir.fd,
-                &source_map_final_rel_path,
-                &output_source_map,
-                false,
-            ) {
+            let pieces = chunk.source_map_with_contents(c, &output_source_map);
+            match output_file::write_pieces(root_dir.fd, &source_map_final_rel_path, &pieces) {
                 Err(e) => {
                     log.add_sys_error(
                         &e,
@@ -275,7 +274,7 @@ pub(crate) fn write_output_files_to_disk(
                     );
                     return Err(crate::Error::WriteFailed);
                 }
-                Ok(_) => {}
+                Ok(file) => _source_map_file = file,
             }
 
             source_map_output_file = Some(OutputFile::init(OutputFileInit {
@@ -284,7 +283,7 @@ pub(crate) fn write_output_files_to_disk(
                 loader: Loader::Json,
                 input_loader: Loader::File,
                 output_kind: options::OutputKind::Sourcemap,
-                size: Some(output_source_map.len()),
+                size: Some(pieces.len),
                 data: OutputFileData::Saved(0),
                 side: Some(options::Side::Client),
                 entry_point_index: None,

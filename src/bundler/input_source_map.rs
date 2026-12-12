@@ -136,6 +136,7 @@ fn file_path_from_url(dir: &[u8], url: &[u8]) -> Option<Path> {
 }
 
 /// `Err` is the reason why the map that `comment` links to is invalid. A missing map is not an error.
+#[optimize(size)]
 pub(crate) fn load(
     source: &Source,
     comment: Range,

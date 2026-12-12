@@ -2478,6 +2478,7 @@ pub(crate) mod __gated_printer {
                     self.source_map_builder.add_source_mapping_for_name(
                         location,
                         symbol.original_name,
+                        ref_,
                         self.writer.slice(),
                     )
                 }

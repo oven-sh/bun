@@ -105,7 +105,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
     }
 
     if c.options.full_source_maps {
-        c.load_input_source_maps(log);
+        c.finish_loading_input_source_maps(log);
     }
 
     if !c.source_maps.line_offsets.is_empty() {
@@ -166,10 +166,11 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             debug!("  DONE {} compiling part ranges", total_count);
         }
 
-        if !c.source_maps.quoted_contents.is_empty() {
+        if !c.source_maps.quoted_contents.is_empty() || c.options.full_source_maps {
             debug!(" START {} source maps (quoted contents)", chunks.len());
             let column = c.graph.files.items_quoted_source_contents_mut();
             c.source_maps.quoted_contents.finish(column);
+            c.source_maps.late_quoted_contents.finish(column);
             debug!("  DONE {} source maps (quoted contents)", chunks.len());
         }
 
@@ -691,9 +692,8 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         .map(options::OutputFile::clone_without_contents)
         .collect();
 
-    // Don't write to disk if compile mode is enabled - we need buffer values for compilation
     let is_compile = c.options.compile_mode.is_executable();
-    if root_path.len() > 0 && !is_compile {
+    if c.writes_to_disk() {
         write_output_files_to_disk(
             c,
             log,

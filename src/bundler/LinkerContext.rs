@@ -355,6 +355,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             source_maps: SourceMapData {
                 line_offsets: SourceMapTasks::new(&bundle.line_offset_wait_group),
                 quoted_contents: SourceMapTasks::new(&bundle.quoted_contents_wait_group),
+                loaded_maps: SourceMapTasks::new(&bundle.line_offset_wait_group),
+                late_quoted_contents: SourceMapTasks::new(&bundle.quoted_contents_wait_group),
                 input_source_maps: HashMap::default(),
             },
             dev_server: bundle.dev_server,
@@ -414,50 +416,53 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             .source_maps
             .line_offsets
             .create_batch(self.bundle, reachable);
-        batch.push(
-            self.source_maps
-                .quoted_contents
-                .create_batch(self.bundle, reachable),
-        );
+        let mut files = reachable.to_vec();
+        files.retain(|index| !self.expects_contents_from_map(index.get()));
+        batch.push((self.source_maps.quoted_contents).create_batch(self.bundle, &files));
         self.worker_pool().schedule(batch);
     }
 
+    /// Not for a stylesheet, which can be printed without being live.
+    fn expects_contents_from_map(&self, index: crate::IndexInt) -> bool {
+        self.options.full_source_maps
+            && self.parse_graph().css_asts[index as usize].is_none()
+            && source_map_comment(self.parse_graph(), index).is_some()
+    }
+
     /// Runs after tree shaking, so that the map of an unused file is not read.
-    pub(crate) fn load_input_source_maps(&mut self, log: &Log) {
-        let comment_of = |index: usize| match &self.parse_graph().css_asts[index] {
-            Some(sheet) => sheet.comments.source_map_comment,
-            None => self.graph.ast.items_trivia()[index].source_map_comment,
-        };
-        // A map file is for the text on disk, not for what a plugin made of it.
-        let is_current = |index: u32, comment: Range| {
-            !self.parse_graph().input_files.items_flags()[index as usize]
-                .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
-                || (self.get_source(index).text_for_range(comment)).starts_with(b"data:")
-        };
-        let mut tasks: Vec<_> = (self.graph.reachable_files.iter())
-            .map(|index| index.get())
-            .filter(|&index| self.graph.files_live.is_set(index as usize))
-            .filter_map(|index| Some((index, comment_of(index as usize)?, Ok(None))))
-            .filter(|&(index, comment, _)| is_current(index, comment))
-            .collect();
-        self.worker_pool().each_ptr(
-            &*self,
-            |c, (index, comment, result), _| {
-                let _worker = crate::thread_pool::Worker::get(c.bundle);
-                *result = crate::input_source_map::load(c.get_source(*index), *comment);
-            },
-            &mut tasks,
-        );
-        for (index, comment, result) in tasks {
-            match result {
-                Ok(None) => {}
-                Ok(Some(map)) => drop(self.source_maps.input_source_maps.insert(index, map)),
-                Err(reason) => {
+    #[optimize(size)]
+    fn start_loading_input_source_maps(&mut self) {
+        let mut files = self.graph.reachable_files.clone();
+        files.retain(|index| {
+            self.graph.files_live.is_set(index.get() as usize)
+                && source_map_comment(self.parse_graph(), index.get()).is_some()
+        });
+        let batch = (self.source_maps.loaded_maps).create_batch(self.bundle, &files);
+        self.worker_pool().schedule(batch);
+    }
+
+    #[optimize(size)]
+    pub(crate) fn finish_loading_input_source_maps(&mut self, log: &Log) {
+        let mut without_map = Vec::new();
+        for task in self.source_maps.loaded_maps.wait() {
+            let index = task.source_index;
+            match task.result {
+                None => {}
+                Some(Ok(map)) => {
+                    self.source_maps.input_source_maps.insert(index, map);
+                    continue;
+                }
+                Some(Err((comment, reason))) => {
                     let source = self.get_source(index);
                     crate::input_source_map::warn_about_invalid_map(log, source, comment, reason);
                 }
             }
+            if self.expects_contents_from_map(index) {
+                without_map.push(Index::init(index));
+            }
         }
+        let batch = (self.source_maps.late_quoted_contents).create_batch(self.bundle, &without_map);
+        self.worker_pool().schedule(batch);
     }
 
     pub(crate) fn input_source_map(
@@ -647,6 +652,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         self.tree_shaking_and_code_splitting()?;
+        if self.options.full_source_maps {
+            self.start_loading_input_source_maps();
+        }
         self.warn_about_ignored_bare_imports(log);
         if self.options.keep_names {
             self.check_for_pinned_naming_globals();
@@ -873,6 +881,22 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         (self.bundle.transpiler().options).destination_dir(chunks.iter().any(has_map_file))
     }
 
+    /// An executable is made from buffers, and the development server serves them.
+    pub(crate) fn writes_to_disk(&self) -> bool {
+        !self.resolver.opts.output_dir.is_empty()
+            && !self.options.compile_mode.is_executable()
+            && self.dev_server.is_none()
+    }
+
+    pub(crate) fn data_for_source_map(&self, index: crate::IndexInt) -> DataForSourceMap<'_> {
+        let quoted_contents = self.graph.files.items_quoted_source_contents();
+        DataForSourceMap {
+            path: &self.get_source(index).path,
+            quoted_contents: quoted_contents[index as usize].as_deref(),
+            input_source_map: self.input_source_map(index),
+        }
+    }
+
     pub(crate) fn generate_source_map_for_chunk(
         &self,
         chunk: &Chunk,
@@ -890,15 +914,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
         }
 
-        let sources = self.parse_graph().input_files.items_source();
-        let quoted_contents = self.graph.files.items_quoted_source_contents();
         results.generate_source_map(
-            &|source_index| DataForSourceMap {
-                path: &sources[source_index as usize].path,
-                quoted_contents: quoted_contents[source_index as usize].as_deref(),
-                input_source_map: self.input_source_map(source_index),
-            },
+            &|source_index| self.data_for_source_map(source_index),
             SourceMapOptions {
+                omit_contents: self.writes_to_disk()
+                    && !self.options.compile_mode.is_standalone_html()
+                    && chunk.content.sourcemap(&self.options).has_external_files(),
                 chunk_abs_dir: &chunk_abs_dir,
                 sources_are_urls: self.options.full_source_maps,
                 debug_id: chunk.debug_id(),
@@ -1089,11 +1110,15 @@ pub enum LinkerOptionsMode {
 pub(crate) struct SourceMapData<'l, 'a> {
     pub(crate) line_offsets: SourceMapTasks<'l, 'a, LineOffsets>,
     pub(crate) quoted_contents: SourceMapTasks<'l, 'a, QuotedContents>,
+    loaded_maps: SourceMapTasks<'l, 'a, LoadedMap>,
+    /// For the files that turn out not to have the map that they link to.
+    pub(crate) late_quoted_contents: SourceMapTasks<'l, 'a, QuotedContents>,
     input_source_maps: HashMap<crate::IndexInt, InputSourceMap>,
 }
 
 type LineOffsets = SourceMap::line_offset_table::List<bun_alloc::AstAlloc>;
 type QuotedContents = Option<bun_alloc::AstVec<u8>>;
+type LoadedMap = Option<Result<InputSourceMap, (Range, &'static str)>>;
 
 /// One task per file. They run while the link goes on, so each keeps its result to itself.
 pub(crate) struct SourceMapTasks<'l, 'a, T> {
@@ -1122,6 +1147,7 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
         }
     }
 
+    #[optimize(size)]
     fn create_batch(
         &mut self,
         bundle: &'l BundleV2<'a>,
@@ -1159,10 +1185,14 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
         self.tasks.is_empty()
     }
 
+    fn wait(&mut self) -> Vec<SourceMapTask<'l, 'a, T>> {
+        self.wait_group.wait();
+        core::mem::take(&mut self.tasks)
+    }
+
     /// Waits for the tasks and moves their results to `column`, which is indexed by source index.
     pub(crate) fn finish(&mut self, column: &mut [T]) {
-        self.wait_group.wait();
-        for task in core::mem::take(&mut self.tasks) {
+        for task in self.wait() {
             column[task.source_index as usize] = task.result;
         }
     }
@@ -1195,6 +1225,28 @@ impl SourceMapColumn for LineOffsets {
     }
 }
 
+fn source_map_comment(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Option<Range> {
+    let (files, index) = (&parse_graph.input_files, source_index as usize);
+    let comment = match &parse_graph.css_asts[index] {
+        Some(sheet) => sheet.comments.source_map_comment,
+        None => parse_graph.ast.items_trivia()[index].source_map_comment,
+    };
+    // A map file is for the text on disk, not for what a plugin made of it.
+    comment.filter(|&comment| {
+        !files.items_flags()[index].contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+            || (files.items_source()[index].text_for_range(comment)).starts_with(b"data:")
+    })
+}
+
+impl SourceMapColumn for LoadedMap {
+    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
+        let source = &parse_graph.input_files.items_source()[source_index as usize];
+        let comment = source_map_comment(parse_graph, source_index)?;
+        let loaded = crate::input_source_map::load(source, comment);
+        loaded.map_err(|reason| (comment, reason)).transpose()
+    }
+}
+
 impl SourceMapColumn for QuotedContents {
     fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
         debug!("Computing Quoted Source Contents: {}", source_index);
@@ -1214,10 +1266,7 @@ impl SourceMapColumn for QuotedContents {
             contents.len() + (contents.len() >> 3) + 8,
         );
         buf.push(b'"');
-        js_printer::write_pre_quoted_string_inner::<_, { js_printer::Encoding::Utf8 }>(
-            contents, &mut buf, b'"', false, true,
-        )
-        .expect("OOM");
+        crate::source_map::escape_contents(contents, &mut buf).expect("OOM");
         buf.push(b'"');
         Some(buf)
     }

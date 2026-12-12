@@ -4,7 +4,8 @@ use std::io::Write as _;
 
 use bun_collections::ArrayHashMap;
 use bun_core::string_joiner::StringJoiner;
-use bun_core::{FeatureFlags, MutableString};
+use bun_core::{FeatureFlags, MutableString, strings};
+use bun_js_printer::{Encoding, write_pre_quoted_string_inner};
 use bun_paths::Path;
 use bun_sourcemap::input_source_map::{InputSourceMap, SourceLocation};
 use bun_sourcemap::{
@@ -39,6 +40,8 @@ pub(crate) struct SourceMapOptions<'r> {
     pub(crate) sources_are_urls: bool,
     pub(crate) debug_id: Option<u64>,
     pub(crate) can_have_shifts: bool,
+    /// `sourcesContent` is most of a map. See `Chunk::source_map_with_contents`.
+    pub(crate) omit_contents: bool,
 }
 
 impl SourceMapOptions<'_> {
@@ -87,7 +90,7 @@ impl<'r> CompileResultsForSourceMap<'r> {
 
         // A file can have several results, but its sources are only written once.
         let mut source_index_to_sources_index: ArrayHashMap<u32, i32> = ArrayHashMap::new();
-        let mut items: Vec<(Vec<u8>, Option<&[u8]>)> = Vec::new();
+        let mut items: Vec<Vec<u8>> = Vec::new();
         for result in self.0.iter().filter(|r| r.source_map_chunk.is_some()) {
             let entry = source_index_to_sources_index.get_or_put(result.source_index)?;
             if entry.found_existing {
@@ -97,25 +100,21 @@ impl<'r> CompileResultsForSourceMap<'r> {
 
             let data = data_for_source_map(result.source_index);
             if let Some(input_source_map) = data.input_source_map {
-                items.extend(input_source_map.sources.iter().map(|source| {
-                    let url = match &source.location {
+                for source in &input_source_map.sources {
+                    items.push(match &source.location {
                         SourceLocation::File(path) => options.source_for_file(path),
                         SourceLocation::Url(url) => url.to_vec(),
-                    };
-                    (url, source.quoted_contents.as_deref())
-                }));
+                    });
+                }
             } else if data.path.is_file() {
-                items.push((
-                    options.source_for_file(data.path.text),
-                    data.quoted_contents,
-                ));
+                items.push(options.source_for_file(data.path.text));
             } else {
-                items.push((data.path.pretty.to_vec(), data.quoted_contents));
+                items.push(data.path.pretty.to_vec());
             }
         }
 
         let mut sources = MutableString::init_empty();
-        for (i, (source, _)) in items.iter().enumerate() {
+        for (i, source) in items.iter().enumerate() {
             if i != 0 {
                 sources.list.extend_from_slice(b", ");
             }
@@ -126,9 +125,13 @@ impl<'r> CompileResultsForSourceMap<'r> {
         j.push_static(b"{\n  \"version\": 3,\n  \"sources\": [");
         j.push(&sources.list);
         j.push_static(b"],\n  \"sourcesContent\": [");
-        for (i, (_, quoted_contents)) in items.iter().enumerate() {
-            j.push_static(if i == 0 { b"\n    " } else { b",\n    " });
-            j.push(quoted_contents.unwrap_or(b"null"));
+        let mut pieces = SourceMapPieces::init();
+        pieces.contents_offset = j.len;
+        let files = source_index_to_sources_index.keys();
+        if options.omit_contents {
+            pieces.omitted_contents = files.to_vec();
+        } else {
+            push_contents(&mut j, files, data_for_source_map);
         }
         j.push_static(b"\n  ],\n  \"mappings\": \"");
 
@@ -196,7 +199,6 @@ impl<'r> CompileResultsForSourceMap<'r> {
         }
         j.push_static(b"]\n}");
 
-        let mut pieces = SourceMapPieces::init();
         pieces.prefix = j.done()?.into_vec();
         if options.can_have_shifts {
             pieces.suffix = pieces.prefix.split_off(mappings_end);
@@ -206,11 +208,77 @@ impl<'r> CompileResultsForSourceMap<'r> {
     }
 }
 
+/// For a JSON string. Code has an escape every few bytes, too close for a search and a copy each.
+pub(crate) fn escape_contents(
+    mut text: &[u8],
+    out: &mut bun_alloc::AstVec<u8>,
+) -> bun_js_printer::Result<()> {
+    const EACH: u64 = u64::MAX / 0xFF;
+    while !text.is_empty() {
+        while let Some((block, rest)) = text.split_first_chunk::<8>() {
+            let bytes = u64::from_le_bytes(*block);
+            let equal_to = |byte: u8| (bytes ^ (EACH * u64::from(byte))).wrapping_sub(EACH);
+            let below_space = bytes.wrapping_sub(EACH * 0x20);
+            // A borrow can only set wrong bits after the first right one.
+            let special = (bytes | below_space | equal_to(b'"') | equal_to(b'\\')) & (EACH * 0x80);
+            out.extend_from_slice(block);
+            if special != 0 {
+                let plain = special.trailing_zeros() as usize / 8;
+                out.truncate(out.len() - block.len() + plain);
+                text = &text[plain..];
+                break;
+            }
+            text = rest;
+        }
+        let (escape, rest) = match text {
+            [b'\n', rest @ ..] => (b'n', rest),
+            [b'\r', rest @ ..] => (b'r', rest),
+            [b'\t', rest @ ..] => (b't', rest),
+            [byte @ (b'"' | b'\\'), rest @ ..] => (*byte, rest),
+            _ => {
+                let end = strings::index_of_char_usize(text, b'\n').unwrap_or(text.len());
+                let (line, rest) = text.split_at(end);
+                write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
+                    line, out, b'"', false, true,
+                )?;
+                text = rest;
+                continue;
+            }
+        };
+        out.extend_from_slice(&[b'\\', escape]);
+        text = rest;
+    }
+    Ok(())
+}
+
+#[optimize(size)]
+fn push_contents<'j, 'd: 'j>(
+    j: &mut StringJoiner<'j>,
+    files: &[u32],
+    data_for_source_map: &dyn Fn(u32) -> DataForSourceMap<'d>,
+) {
+    let mut separator: &[u8] = b"\n    ";
+    let mut push = |quoted_contents: Option<&'d [u8]>| {
+        j.push(core::mem::replace(&mut separator, b",\n    "));
+        j.push(quoted_contents.unwrap_or(b"null"));
+    };
+    for &source_index in files {
+        let data = data_for_source_map(source_index);
+        match data.input_source_map {
+            Some(map) => (map.sources.iter()).for_each(|it| push(it.quoted_contents.as_deref())),
+            None => push(data.quoted_contents),
+        }
+    }
+}
+
 pub(crate) fn css_source_map_chunk(
     code: &[u8],
     mappings: &[bun_css::printer::Mapping],
     input_source_map: Option<&InputSourceMap>,
 ) -> Option<bun_sourcemap::Chunk> {
+    if mappings.is_empty() {
+        return None;
+    }
     let mut builder = bun_sourcemap::chunk::Builder {
         input_source_map,
         // This maps each declaration to its rule.
@@ -290,6 +358,23 @@ impl crate::Chunk<'_> {
     pub(crate) fn debug_id(&self) -> Option<u64> {
         (FeatureFlags::SOURCE_MAP_DEBUG_ID && self.content.is_javascript())
             .then_some(self.isolated_hash)
+    }
+
+    /// Completes what `finish_code` returned for a chunk that goes straight to disk.
+    pub(crate) fn source_map_with_contents<'j>(
+        &self,
+        c: &'j crate::LinkerContext,
+        source_map: &'j [u8],
+    ) -> StringJoiner<'j> {
+        let pieces = &self.output_source_map;
+        let (before, after) = source_map.split_at(pieces.contents_offset);
+        let mut j = StringJoiner::default();
+        j.push(before);
+        push_contents(&mut j, &pieces.omitted_contents, &|index| {
+            c.data_for_source_map(index)
+        });
+        j.push(after);
+        j
     }
 
     /// Ends `code` with the comments that link to other files. Returns the contents of the `.map`

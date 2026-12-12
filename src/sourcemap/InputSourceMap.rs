@@ -2,21 +2,35 @@
 //!
 //! https://tc39.es/ecma426/
 
+use core::ops::Range;
+
 use bun_ast::E::{JsonValue, ObjectJSON};
 use bun_core::{MutableString, strings};
 use bun_sort::SortByNumber;
 
 use crate::Error;
+use crate::chunk::MAX_NAME_LEN;
 
 #[derive(Clone, Copy)]
 pub(crate) struct InputMapping {
-    generated_line: i32,
     generated_column: i32,
+    generated_line: i32,
     pub(crate) source_index: i32,
     pub(crate) original_line: i32,
     pub(crate) original_column: i32,
     /// Negative if there is none.
-    original_name: i32,
+    pub(crate) original_name: i32,
+}
+
+/// Neither is negative.
+fn sort_key(line: i32, column: i32) -> u64 {
+    (u64::from(line as u32) << 32) | u64::from(column as u32)
+}
+
+impl InputMapping {
+    fn position(&self) -> u64 {
+        sort_key(self.generated_line, self.generated_column)
+    }
 }
 
 pub enum SourceLocation {
@@ -43,7 +57,9 @@ impl InputSource {
 #[derive(Default)]
 pub struct InputSourceMap {
     pub sources: Vec<InputSource>,
-    names: Vec<Box<[u8]>>,
+    /// In `name_bytes`.
+    names: Vec<Range<usize>>,
+    name_bytes: Vec<u8>,
     /// Sorted by generated position.
     mappings: Vec<InputMapping>,
 }
@@ -57,9 +73,6 @@ impl Budget {
         Ok(())
     }
 }
-
-/// A name is hashed for every mapping and copied for every part of the file.
-const MAX_NAME_LEN: usize = 256;
 
 /// A decoder that uses signed 32-bit integers cannot read a larger VLQ.
 const MAX_POSITION: i32 = 1 << 30;
@@ -80,15 +93,11 @@ fn integer(object: &ObjectJSON, key: &[u8]) -> i32 {
 }
 
 /// Adds the VLQ at the start of `rest` to `value`, which has to stay in `valid`.
-fn read_field(rest: &mut &[u8], value: &mut i32, valid: core::ops::Range<i32>) -> Option<()> {
-    let delta = crate::vlq::decode(rest, 0);
-    let (digits, after) = rest.split_at_checked(delta.start)?;
-    let is_base64 = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/');
-    if digits.is_empty() || !digits.iter().all(is_base64) {
-        return None;
-    }
+#[inline(always)]
+fn read_field(rest: &mut &[u8], value: &mut i32, valid: Range<i32>) -> Option<()> {
+    let (delta, after) = crate::vlq::decode_strict(rest)?;
     *rest = after;
-    *value = value.checked_add(delta.value)?;
+    *value = value.checked_add(delta)?;
     valid.contains(value).then_some(())
 }
 
@@ -121,10 +130,8 @@ impl InputSourceMap {
             }
         }
 
-        let position =
-            |m: &InputMapping| ((m.generated_line as u64) << 32) | m.generated_column as u64;
-        if !map.mappings.is_sorted_by_key(position) {
-            map.mappings.sort_by_number(position);
+        if !map.mappings.is_sorted_by_key(InputMapping::position) {
+            map.mappings.sort_by_number(InputMapping::position);
         }
         Ok((!map.mappings.is_empty()).then_some(map))
     }
@@ -177,11 +184,14 @@ impl InputSourceMap {
         }
         for name in array(section, b"names") {
             let name = name.as_str().filter(|name| name.len() <= MAX_NAME_LEN);
-            self.names.push(name.unwrap_or_default().into());
+            let start = self.name_bytes.len();
+            self.name_bytes.extend_from_slice(name.unwrap_or_default());
+            self.names.push(start..self.name_bytes.len());
         }
 
         let source_indices = state.source_index..self.sources.len() as i32;
         let name_indices = state.original_name..self.names.len() as i32;
+        self.mappings.reserve(rest.len().div_ceil(b"AAAA,".len()));
         while let [first, after @ ..] = rest {
             if *first == b';' {
                 state.generated_line = state.generated_line.saturating_add(1);
@@ -223,17 +233,15 @@ impl InputSourceMap {
     }
 
     /// The last mapping on `line` that is not after `column`, like Mozilla's "source-map" library.
-    pub(crate) fn find(&self, line: i32, column: i32) -> Option<&InputMapping> {
-        let end = (self.mappings)
-            .partition_point(|m| (m.generated_line, m.generated_column) <= (line, column));
-        let mapping = self.mappings.get(end.checked_sub(1)?)?;
+    pub(crate) fn find(&self, line: i32, column: i32, hint: &mut usize) -> Option<&InputMapping> {
+        let position = sort_key(line, column);
+        *hint = crate::partition_point_near(&self.mappings, *hint, |m| m.position() <= position);
+        let mapping = self.mappings.get(hint.checked_sub(1)?)?;
         (mapping.generated_line == line).then_some(mapping)
     }
 
     pub(crate) fn original_name(&self, mapping: &InputMapping) -> Option<&[u8]> {
-        Some(
-            self.names
-                .get(usize::try_from(mapping.original_name).ok()?)?,
-        )
+        let index = usize::try_from(mapping.original_name).ok()?;
+        self.name_bytes.get(self.names.get(index)?.clone())
     }
 }

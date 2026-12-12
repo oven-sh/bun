@@ -171,6 +171,13 @@ describe.concurrent("names", () => {
     expect(map.names).toEqual(["same"]);
     expect(await origins("same2", "other")).toEqual(["../a.js:2:4 same", "../a.js:2:18"]);
   });
+
+  test("a name of more than 256 bytes is left out", async () => {
+    const [kept, long] = [256, 257].map(length => Buffer.alloc(length, "a").toString());
+    using dir = tempDir("sourcemap", { "a.js": `use((${kept}, ${long}) => ${kept} + ${long});` });
+    await build(dir, "a.js", "--sourcemap", "--outdir=out", "--minify");
+    expect((await load(dir, "out/a.js")).map.names).toEqual([kept]);
+  });
 });
 
 test.concurrent("each artifact has its own map", async () => {
@@ -196,6 +203,28 @@ test.concurrent.each([undefined, "out"])("the map of a stylesheet is the last ou
   });
   expect(outputs.map(it => basename(it.path))).toEqual(["a.js", "a.css", "a.js.map", "b.png", "a.css.map"]);
   expect(outputs[1].sourcemap).toBe(outputs[4]);
+});
+
+test.concurrent("sourcesContent has every character, at any offset", async () => {
+  const characters = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), "é", " ", "😀"];
+  const lines = characters.flatMap(it => Array.from({ length: 10 }, (_, i) => `${it.padStart(i)} "${it}\\`));
+  const source = `/*${lines.join("\n")}*/ use("a")`;
+  using dir = tempDir("sourcemap", { "a.js": source });
+  await build(dir, "a.js", "--sourcemap", "--outdir=out");
+  expect((await load(dir, "out/a.js")).map.sourcesContent).toEqual([source]);
+});
+
+test.concurrent("a large map file is the same as the inline map", async () => {
+  using dir = tempDir("sourcemap", {
+    "a.js": `import "./b.js"; import url from "./c.png"; use(url); /* ${Buffer.alloc(600_000, "abcdefg")} */`,
+    "b.js": `use("b"); /* ${Buffer.alloc(1_100_000, "hijklmn")} */`,
+    "c.png": "c",
+  });
+  const options = { entrypoints: [join(String(dir), "a.js")], outdir: join(String(dir), "out") };
+  await Bun.build({ ...options, sourcemap: "inline" });
+  const inline = await load(dir, "out/a.js");
+  await Bun.build({ ...options, sourcemap: "linked" });
+  expect((await load(dir, "out/a.js")).map).toEqual(inline.map);
 });
 
 test.concurrent("closing braces have mappings", async () => {
@@ -263,6 +292,22 @@ describe.concurrent.each([[[]], [["--minify"]]])("CSS %j", flags => {
     using dir = tempDir("sourcemap", { "a.css": `a { top: 0 }` });
     expect(await build(dir, "a.css", "--sourcemap", ...flags)).toEndWith("}\n");
   });
+});
+
+test.concurrent.each([
+  [[], ".b{top:1px}.d{top:3px}.a{top:0}@media print{.c{top:2px}}\n"],
+  [["--line-limit=22"], ".b{top:1px}.d{top:3px}\n.a{top:0}@media print{\n.c{top:2px}}\n"],
+])("CSS rules after a duplicate that is removed %j", async (flags, expected) => {
+  using dir = tempDir("sourcemap", {
+    "a.css": `@import "./b.css";\n.a { top: 0 }\n@media print { .c { top: 2px } }`,
+    "b.css": `.a { top: 0 }\n.b { top: 1px }\n@media print { .c { top: 2px } }\n.d { top: 3px }`,
+  });
+  await build(dir, "a.css", "--sourcemap", "--outdir=out", "--minify", ...flags);
+  const { code, origins } = await load(dir, "out/a.css");
+  expect(code).toStartWith(expected);
+  expect(await origins(".b", ".d", ".a", ".c")).toEqual(
+    ["b.css:2:0", "b.css:4:0", "a.css:2:0", "a.css:3:15"].map(it => `../${it}`),
+  );
 });
 
 test.concurrent.each([
@@ -470,6 +515,11 @@ describe.concurrent("input source maps", () => {
     });
     const { logs, map } = await bundle(dir, "node_modules/pkg/lib.js");
     expect([logs, map.sources]).toEqual([[], ["node_modules/pkg/lib.js"]]);
+  });
+
+  test("a file whose map is missing keeps its own contents", async () => {
+    using dir = tempDir("sourcemap", { "lib.js": lib("missing.map") });
+    expect((await bundle(dir, "lib.js")).map.sourcesContent).toEqual([lib("missing.map")]);
   });
 
   test.each([

@@ -51882,6 +51882,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/an-objects-prototype-is-that-of-new-target-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/the-length-of-a-subclass-of-a-typed-array-is-what-plain-bun-says.test.ts": {
     "default": 5000,
     "asan": 14000

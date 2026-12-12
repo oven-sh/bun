@@ -683,11 +683,8 @@ impl<'p, 's> Checker<'p, 's> {
         let order: Vec<_> = (properties.iter())
             .map(|prop| self.order_of_property(prop))
             .collect();
-        // `getCandidateName`
-        let get_name = |i: usize| match self.written_name(properties[i].name) {
-            [b'"' | 0xFE, ..] => &[][..],
-            name => name,
-        };
+        let get_name =
+            |i: usize| (self.spelling_candidate_name(&properties[i])).unwrap_or_default();
         let compare = |a: usize, b: usize| (order[a], get_name(a)).cmp(&(order[b], get_name(b)));
         get_spelling_suggestion(name, 0..properties.len(), get_name, compare)
     }
@@ -1214,7 +1211,7 @@ impl<'p, 's> Checker<'p, 's> {
         let first = unmatched[0];
         // Two `#x` with the same spelling are distinct members. `getSymbolNameForPrivateIdentifier` has the id of the
         // class's symbol, which isn't the binder's if a declaration in another file merges with it.
-        if self.atoms().is_private_name(first.name)
+        if self.private_value_declaration(first).is_some()
             && let TypeData::Ref { target: class, .. } = *self.data(source)
             && let class_flags = self.files().flags(class)
             && class_flags.contains(SymFlags::CLASS)
@@ -1222,7 +1219,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             let private_text = self.written_name(first.name);
             let declares_same_private_name = sm.shape().props.iter().any(|p| {
-                self.written_name(p.name) == private_text
+                self.atoms().is_private_symbol_name(p.name)
+                    && self.written_name(p.name) == private_text
                     && matches!(p.source, PropSource::Symbol(sym) if members_among(&self.files().decls_of(sym)).iter().any(|&(file, m)| {
                         let bound = self.bound(file);
                         matches!(bound.member_owner[m.idx()], crate::bind::MemberOwner::Class(c) if self.files().sym(file, bound.class_symbol[c.idx()]) == class)

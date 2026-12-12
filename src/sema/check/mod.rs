@@ -424,6 +424,8 @@ pub struct Program<'s> {
     imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
     /// `autoArrayType`
     auto_array_type: TypeId,
+    /// See `Checker::private_name_classes_bound_before`. Indexed by `FileId`. Built on first use.
+    private_name_classes_bound_before: std::sync::OnceLock<&'s [u32]>,
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
     /// See `Checker::modules_that_export`. The first task that has built one and commits after its file publishes it.
@@ -927,6 +929,7 @@ impl<'s> Program<'s> {
             generators_compared: Default::default(),
             only_checked_file,
             auto_array_type,
+            private_name_classes_bound_before: Default::default(),
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),

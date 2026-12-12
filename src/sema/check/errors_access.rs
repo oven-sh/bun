@@ -189,19 +189,6 @@ impl<'p> Checker<'p, '_> {
         self.source_text(file, pos, self.end_of_name_at(file, pos))
     }
 
-    /// The name of a property whose declaration can't be read: a `#x` as written in the source, or `[Symbol.iterator]`
-    /// for a symbol-named property.
-    fn name_of_unread_property(&self, name: Atom) -> Vec<u8> {
-        let bytes = self.atoms().bytes(name);
-        let Some(symbol) = bytes.strip_prefix(crate::atom::SYMBOL_NAME_PREFIX) else {
-            return written_name(bytes).to_vec();
-        };
-        match strings::index_of_char_usize(symbol, b'@') {
-            Some(at) => cat!(b"[", symbol[..at], b"]"),
-            None => cat!(b"[Symbol.", symbol, b"]"),
-        }
-    }
-
     /// `checkPrivateIdentifier` of binder.go, 18012, for every `PrivateIdentifier` in the file. The binder visits every
     /// node of the tree, whether or not the checker does. `parsePrivateIdentifier`: it's an expression, the name in
     /// `a.#x`, or the name of a member, an object literal property, the property a binding element reads, or an enum
@@ -338,7 +325,8 @@ impl<'p> Checker<'p, '_> {
         } else if let Some(name) = name
             && let Some(suggestion) = self.spelling_suggestion_for_property(object, name, None)
         {
-            let suggestion = self.name_of_unread_property(suggestion);
+            // `getSuggestionForNonexistentProperty` returns `symbol.Name`.
+            let suggestion = self.name_of_symbol(suggestion);
             let args = [Arg::Atom(name), Arg::Type(object), Arg::Bytes(&suggestion)];
             let subject = self.member_container_of_type(object);
             self.error_at(at_index, 2551, &args).subject = subject;
@@ -620,13 +608,14 @@ impl<'p> Checker<'p, '_> {
         object: TypeId,
         name: Atom,
         access: Option<(FileId, ExprId)>,
-    ) -> Option<Atom> {
+    ) -> Option<&'p Prop<'p>> {
         let text = written_name(self.atoms().bytes(name));
         let access = access.and_then(|(file, e)| match self.hir(file).checked_kind(e) {
             ExprKind::Dot { obj, chain, .. } => Some((file, e, obj, chain)),
             _ => None,
         });
-        let mut candidates: Vec<(((u8, (bool, u32, u32)), &[u8]), Atom)> = Vec::new();
+        let mut candidates: Vec<(((u8, (bool, u32, u32)), &[u8]), &'p Prop<'p>)> = Vec::new();
+        let is_union = self.is_union(object);
         // `getPropertiesOfUnionOrIntersectionType`: for a union, the properties that all its members have, which are
         // among those of the member that stands for them.
         for &member in self.constituents_naming_properties(object) {
@@ -635,32 +624,42 @@ impl<'p> Checker<'p, '_> {
                 continue;
             };
             for prop in &members.shape().props {
-                let candidate = written_name(self.atoms().bytes(prop.name));
-                let is_candidate = !candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
-                    && is_close(text, candidate);
+                // `createUnionOrIntersectionProperty`: the property of a union has a `ValueDeclaration` only if its
+                // members share one, and an `#x` is called by that declaration.
+                let prop = match is_union && self.atoms().is_private_symbol_name(prop.name) {
+                    true => match self.get_property_of_type(object, prop.name) {
+                        Some((of_union, _)) => of_union,
+                        None => continue,
+                    },
+                    false => prop,
+                };
+                let candidate = self.spelling_candidate_name(prop);
+                let is_candidate = candidate.is_some_and(|candidate| is_close(text, candidate));
                 // `isValidPropertyAccessForCompletions` comes before the names are compared. For a protected property it
                 // requests the base types of the classes around the access.
                 let requests_base_types =
                     access.is_some() && prop.flags.contains(PropFlags::PROTECTED);
                 if !is_candidate && !requests_base_types
-                    || self.is_union(object)
-                        && !self.get_property_of_type(object, prop.name).is_some()
+                    || is_union && !self.get_property_of_type(object, prop.name).is_some()
                 {
                     continue;
                 }
                 let is_within_reach = match access {
                     None => true,
                     Some((file, e, obj, chain)) => {
-                        // `isPropertyAccessible`: a `#x` is accessible inside the class that declares it, but not in an
-                        // optional chain.
-                        let is_private_name = matches!(self.value_declaration_of_prop(prop), Some((f, Decl::Member(m)))
-                            if matches!(self.hir(f)[m].key, PropKey::Private(_)));
-                        if is_private_name {
+                        // `isPropertyAccessible`: a `#x` is accessible inside the class around its declaration, but not in
+                        // an optional chain.
+                        let private_element = match candidate {
+                            Some([b'#', ..]) => self.private_class_element(prop),
+                            _ => None,
+                        };
+                        if let Some((declared_in, declaration)) = private_element {
+                            let declaring = &self.trees_of_any_file(declared_in).hir;
+                            let class = declaring.get_containing_class(declaring.node(declaration));
+                            let class = declaring.class_of(class);
                             chain == Chain::No
-                                && self.declaring_class(prop).is_some_and(|class| {
-                                    self.enclosing_classes(file, e)
-                                        .any(|c| self.class_sym(file, c) == class)
-                                })
+                                && declared_in == file
+                                && self.enclosing_classes(file, e).any(|c| c == class)
                         } else {
                             let is_super = matches!(self.hir(file)[obj].kind, ExprKind::Super);
                             self.check_property_accessibility_at_location(
@@ -678,11 +677,11 @@ impl<'p> Checker<'p, '_> {
                         }
                     }
                 };
-                if !is_candidate || !is_within_reach {
+                let Some(candidate) = candidate.filter(|_| is_candidate && is_within_reach) else {
                     continue;
-                }
+                };
                 // `compareSymbols` breaks ties between equally close candidates.
-                candidates.push(((self.order_of_property(prop), candidate), prop.name));
+                candidates.push(((self.order_of_property(prop), candidate), prop));
             }
         }
         get_spelling_suggestion(text, candidates.iter(), |c| c.0.1, |a, b| a.0.cmp(&b.0))
@@ -1041,7 +1040,7 @@ impl<'p> Checker<'p, '_> {
         } else if let Some((suggestion, declared_at)) =
             self.suggested_symbol_for_nonexistent_property(file, e, name, apparent)
         {
-            let suggested = self.name_of_unread_property(suggestion);
+            let suggested = self.symbol_name(suggestion);
             let args = [args[0], args[1], Arg::Bytes(&suggested)];
             let code = if is_unchecked_js { 2568 } else { 2551 };
             let mut diagnostic = self.new_diagnostic_chain(chain, at, code, &args);
@@ -1074,7 +1073,7 @@ impl<'p> Checker<'p, '_> {
         e: ExprId,
         name: Atom,
         apparent: TypeId,
-    ) -> Option<(Atom, Option<(FileId, u32, u32)>)> {
+    ) -> Option<(&'p Prop<'p>, Option<(FileId, u32, u32)>)> {
         let is_access = matches!(self.hir(file).checked_kind(e), ExprKind::Dot { .. })
             && !self.bound(file).is_in_type_query(e);
         let inspected = self.reduced(apparent);
@@ -1082,7 +1081,7 @@ impl<'p> Checker<'p, '_> {
             self.spelling_suggestion_for_property(inspected, name, is_access.then_some((file, e)))?;
         Some((
             suggestion,
-            self.span_of_suggested_property(inspected, suggestion),
+            self.span_of_suggested_property(inspected, suggestion.name),
         ))
     }
 
@@ -1267,11 +1266,16 @@ impl<'p> Checker<'p, '_> {
         known.1.get(&name).copied()
     }
 
-    /// The class that declares the first property of `ty` whose private name has the same source text as `name`.
-    fn class_of_private_property(&mut self, ty: TypeId, name: Atom) -> Option<(FileId, ClassId)> {
+    /// The value declaration of the first property of `ty` that a private identifier with the same source text as `name`
+    /// names, and `GetContainingClass` of it.
+    fn class_of_private_property(
+        &mut self,
+        ty: TypeId,
+        name: Atom,
+    ) -> Option<(FileId, Decl, ClassId)> {
         let ty = self.apparent_type(ty);
         if let TypeData::Union(parts) = self.data(ty) {
-            // A property common to all members is declared by a single class.
+            // `createUnionOrIntersectionProperty`: the property has a value declaration if all members have the same.
             let first = self.class_of_private_property(*parts.first()?, name)?;
             return parts[1..]
                 .iter()
@@ -1285,18 +1289,20 @@ impl<'p> Checker<'p, '_> {
             if written_name(atoms.bytes(prop.name)) != source_name {
                 continue;
             }
-            let Some((file, Decl::Member(m))) = self.value_declaration_of_prop(prop) else {
+            let Some((file, declaration)) = self.private_value_declaration(prop) else {
                 continue;
             };
-            let MemberOwner::Class(c) = self.bound(file).member_owner[m.idx()] else {
+            let hir = self.hir(file);
+            let class = hir.get_containing_class(hir.node(declaration));
+            let Some(c) = Self::classes_from(hir, class).next() else {
                 continue;
             };
-            let member = &self.hir(file)[m];
             // Static private members aren't inherited.
-            let is_inherited_static = member.flags.contains(Flags::STATIC)
+            let is_inherited_static = matches!(declaration, Decl::Member(m) if hir[m].flags.contains(Flags::STATIC)
+                    && matches!(self.bound(file).member_owner[m.idx()], MemberOwner::Class(_)))
                 && !matches!(self.data(ty), TypeData::Anon { origin: Origin::ClassStatic(sym), .. } if *sym == self.class_sym(file, c));
-            if matches!(member.key, PropKey::Private(_)) && !is_inherited_static {
-                return Some((file, c));
+            if !is_inherited_static {
+                return Some((file, declaration, c));
             }
         }
         None
@@ -1313,7 +1319,9 @@ impl<'p> Checker<'p, '_> {
         start: u32,
         lexical: Option<(ClassId, MemberId)>,
     ) -> bool {
-        let Some((declared_in, type_class)) = self.class_of_private_property(left, name) else {
+        let Some((declared_in, type_declaration, type_class)) =
+            self.class_of_private_property(left, name)
+        else {
             return false;
         };
         let hir = self.hir(file);
@@ -1327,16 +1335,16 @@ impl<'p> Checker<'p, '_> {
                 .skip_while(|&class| class != lexical_class)
                 .any(|class| class == type_class)
         {
-            // Private names with the same source text get a distinct name per class.
-            let atoms = &self.atoms();
-            let source_name = written_name(atoms.bytes(name));
-            let suggestion = hir[type_class].members.iter().find(|&m| {
-                matches!(hir[m].key, PropKey::Private(key) if written_name(atoms.bytes(key)) == source_name)
-            });
+            // `typeValueDecl`
+            let suggestion = match type_declaration {
+                Decl::Member(m) => Some(hir[m].name_pos),
+                Decl::Property(p) => Some(hir[p].pos),
+                _ => None,
+            };
             let args = [Arg::Bytes(&diag_name)];
             let shadowing = self.span_of_token(file, hir[shadowing].name_pos);
             let shadowing = self.new_diagnostic(shadowing, 18017, &args);
-            let suggestion = suggestion.map(|m| self.span_of_token(file, hir[m].name_pos));
+            let suggestion = suggestion.map(|pos| self.span_of_token(file, pos));
             let suggestion = suggestion
                 .map(|declaration_span| self.new_diagnostic(declaration_span, 18018, &args));
             let diagnostic = self.error_at(at, 18014, &[args[0], Arg::Type(left)]);

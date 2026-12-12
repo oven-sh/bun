@@ -559,7 +559,7 @@ pub fn is_reserved_member_name(name: &[u8]) -> bool {
     matches!(name, [0xFE, next, ..] if !matches!(next, b'@' | b'#'))
 }
 
-/// `SymbolName`: returns the `#x` of a private name, which is stored as `\xFE#x@<class>`. Returns
+/// Returns the `#x` of a private name as the source has it, which is stored as `\xFE#x@<class>`. Returns
 /// any other name unchanged.
 pub fn written_name(name: &[u8]) -> &[u8] {
     if !matches!(name, [0xFE, b'#', ..]) {

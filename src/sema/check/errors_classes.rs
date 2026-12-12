@@ -481,12 +481,12 @@ impl<'p> Checker<'p, '_> {
         let members = self.members(apparent)?;
         let mut candidates = Vec::new();
         for prop in &members.shape().props {
-            // `getCandidateName`: an internal name is never suggested, and only `SymbolFlagsClassMember` counts, which
-            // excludes the exports of a namespace merged with the class.
-            let candidate = self.written_name(prop.name);
-            if matches!(candidate.first(), Some(b'"' | 0xFE))
-                || matches!(prop.source, PropSource::Symbol(sym) if !self.is_member_symbol(sym))
-            {
+            // `getCandidateName`: only `SymbolFlagsClassMember` counts, which excludes the exports of a namespace
+            // merged with the class.
+            let Some(candidate) = self.spelling_candidate_name(prop) else {
+                continue;
+            };
+            if matches!(prop.source, PropSource::Symbol(sym) if !self.is_member_symbol(sym)) {
                 continue;
             }
             candidates.push((self.order_of_property(prop), candidate, prop));

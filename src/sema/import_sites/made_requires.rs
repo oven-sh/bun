@@ -350,7 +350,11 @@ fn is_only_called_or_read(
             let member = outermost_cast(user);
             let is_deleted = matches!(bound.parent_of_expr(member), Parent::Expr(above)
                 if matches!(expr_kind(hir, above), Some(ExprKind::Unary { op: UnOp::Delete, .. })));
-            !is_deleted && bound.get_assignment_target(hir, member).is_none()
+            let may_define_accessor = matches!(hir.member_key(user), Some((_, MemberKey::Name(name)))
+                if name == known::__defineGetter__ || name == known::__defineSetter__);
+            !is_deleted
+                && !may_define_accessor
+                && bound.get_assignment_target(hir, member).is_none()
         }
         _ => false,
     }

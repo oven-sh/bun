@@ -439,6 +439,8 @@ known_atoms! {
     caller = "caller",
     __proto__ = "__proto__",
     __iterator__ = "__iterator__",
+    __defineGetter__ = "__defineGetter__",
+    __defineSetter__ = "__defineSetter__",
     hasOwnProperty = "hasOwnProperty",
     isPrototypeOf = "isPrototypeOf",
     propertyIsEnumerable = "propertyIsEnumerable",

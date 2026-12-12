@@ -401,6 +401,8 @@ impl Route {
         config.define.put(b"import.meta.env.DEV", dev_bool)?;
         config.define.put(b"import.meta.env.PROD", prod_bool)?;
         config.define.put(b"import.meta.env.MODE", mode_str)?;
+        config.define.put(b"process.env.NODE_ENV", mode_str)?;
+        config.define.put(b"process.env.BUN_ENV", mode_str)?;
         config.define.put(b"import.meta.env.SSR", b"false")?;
         config.define.put(b"import.meta.env.STATIC", b"false")?;
 

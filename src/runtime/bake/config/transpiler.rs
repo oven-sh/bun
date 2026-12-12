@@ -106,6 +106,10 @@ impl Framework {
         out.configure_defines()?;
 
         out.options.jsx.development = mode == Mode::Development;
+        out.options.force_node_env = match mode {
+            Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
+            Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,
+        };
 
         add_import_meta_defines(
             &mut out.options.define,
@@ -174,13 +178,19 @@ pub(crate) fn add_import_meta_defines(
         b"import.meta.env.PROD",
         DefineData::init_boolean(mode != Mode::Development),
     )?;
-    define.insert(
-        b"import.meta.env.MODE",
-        DefineData::init_static_string(match mode {
-            Mode::Development => &MODE_DEVELOPMENT,
-            Mode::ProductionStatic => &MODE_PRODUCTION,
-        }),
-    )?;
+    for key in [
+        &b"import.meta.env.MODE"[..],
+        b"process.env.NODE_ENV",
+        b"process.env.BUN_ENV",
+    ] {
+        define.insert(
+            key,
+            DefineData::init_static_string(match mode {
+                Mode::Development => &MODE_DEVELOPMENT,
+                Mode::ProductionStatic => &MODE_PRODUCTION,
+            }),
+        )?;
+    }
     define.insert(
         b"import.meta.env.SSR",
         DefineData::init_boolean(side == Side::Server),

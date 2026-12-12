@@ -16,13 +16,15 @@ Bun.serve({
 });
 ```
 
-Without the `development` option, the command decides.
+Only this option turns it on. `NODE_ENV`, `bun --hot` and `bun --watch` don't. To follow an environment variable, read it yourself.
 
-```bash terminal icon="terminal"
-bun server.ts                           # production
-bun --hot server.ts                     # development, also with --watch
-NODE_ENV=development bun server.ts      # development
-NODE_ENV=production bun --hot server.ts # production
+```ts title="server.ts" icon="/icons/typescript.svg"
+Bun.serve({
+  development: Bun.env.NODE_ENV === "development", // [!code ++]
+  fetch(req) {
+    throw new Error("woops!");
+  },
+});
 ```
 
 In development mode, when a request handler throws and no `error` handler returns a response, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
@@ -30,9 +32,8 @@ In development mode, when a request handler throws and no `error` handler return
 <Frame>![Bun's built-in 500 page](/images/exception_page.png)</Frame>
 
 <Warning>
-  The development error page sends source code and file paths to whoever made the request. Set `NODE_ENV=production`
-  when deploying: it wins over a `.env` file that says `development`, and it loads `.env.production`. Don't deploy with
-  `development: true`, which wins over `NODE_ENV`.
+  The development error page sends source code and file paths to whoever made the request. Don't deploy with
+  `development: true`.
 </Warning>
 
 ### `error` callback
@@ -48,7 +49,7 @@ Bun.serve({
   },
   error(error) {
     console.error(error);
-    if (process.env.NODE_ENV === "production") {
+    if (Bun.env.NODE_ENV !== "development") {
       return new Response("Internal Server Error", { status: 500 });
     }
     return new Response(`<pre>${Bun.escapeHTML(`${error}\n${error.stack}`)}</pre>`, {

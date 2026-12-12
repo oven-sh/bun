@@ -1400,6 +1400,12 @@ impl<const SSL: bool> NewServer<SSL> {
     ) -> JsResult<()> {
         httplog!("onReload");
 
+        if new_config.development != self.config.get().development {
+            bun_core::warn!(
+                "A running server keeps its `development` option. Restart it to change that."
+            );
+        }
+
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
 
@@ -2096,8 +2102,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        self.is_development
-            && !self.config.get().has_idle_timeout
+        !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
     }

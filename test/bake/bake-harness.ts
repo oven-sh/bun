@@ -2042,6 +2042,7 @@ function testImpl<T extends DevServerTest>(
         routes['/_dev_server_test_set'] = async (req, server) => (extractedServer = server, new Response(""));
         
         export default {
+          development: ${NODE_ENV === "development"},
           ...appConfig,
           port: ${interactive ? 3000 : 0},
         };

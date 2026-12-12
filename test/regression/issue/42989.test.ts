@@ -20,7 +20,7 @@ test("Bun.serve prints the idle timeout warning when the timeout fires, not at e
       const server = Bun.serve({
         port: 0,
         hostname: "127.0.0.1",
-        development: true,
+        development: false,
         fetch(req) {
           req.signal.addEventListener("abort", () => (aborted = true));
           arrived.resolve();

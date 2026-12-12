@@ -458,82 +458,25 @@ describe("Bun.serve development options", () => {
     server.stop();
   });
 
-  describe.each(["NODE_ENV", "BUN_ENV"])("the default follows process.env.%s at the time of the call", key => {
-    async function run(atLaunch: string | undefined) {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `const key = ${JSON.stringify(key)};
-           const development = options => {
-             using server = Bun.serve({ port: 0, fetch: () => new Response("ok"), ...options });
-             return server.development;
-           };
-           const results = { atLaunch: development() };
-           process.env[key] = "production";
-           results.production = development();
-           results.productionWithOption = development({ development: true });
-           process.env[key] = "development";
-           results.development = development();
-           delete process.env[key];
-           results.deleted = development();
-           console.log(JSON.stringify(results));`,
-        ],
-        env: { ...bunEnv, NODE_ENV: undefined, BUN_ENV: undefined, [key]: atLaunch },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout: stdout && JSON.parse(stdout), stderr, exitCode };
-    }
-
-    test.concurrent("when it's unset at launch", async () => {
-      expect(await run(undefined)).toEqual({
-        stdout: { atLaunch: false, production: false, productionWithOption: true, development: true, deleted: false },
-        stderr: "",
-        exitCode: 0,
-      });
-    });
-
-    test.concurrent("when it's development at launch", async () => {
-      expect(await run("development")).toEqual({
-        stdout: { atLaunch: true, production: false, productionWithOption: true, development: true, deleted: false },
-        stderr: "",
-        exitCode: 0,
-      });
-    });
-
-    test.concurrent("but a process launched in production stays in production", async () => {
-      expect(await run("production")).toEqual({
-        stdout: { atLaunch: false, production: false, productionWithOption: true, development: false, deleted: false },
-        stderr: "",
-        exitCode: 0,
-      });
-    });
-  });
-
   const errorPage = "development, the error page";
   const plainError = "production, Something went wrong!";
   test.concurrent.each([
     [[], {}, plainError],
-    [[], { NODE_ENV: "staging" }, plainError],
-    [[], { NODE_ENV: "development", BUN_ENV: "staging" }, plainError],
-    [[], { NODE_ENV: "development", BUN_ENV: "" }, errorPage],
-    [[], { NODE_ENV: "production", BUN_ENV: "development" }, plainError],
-    [["--env-file=development.env"], {}, errorPage],
-    [['--define=process.env.NODE_ENV="development"'], {}, errorPage],
-    [["--hot"], {}, errorPage],
-    [["--watch"], {}, errorPage],
-    [["--hot"], { NODE_ENV: "production" }, plainError],
+    [[], { NODE_ENV: "development" }, plainError],
+    [[], { BUN_ENV: "development" }, plainError],
+    [[], { SET_BY_SCRIPT: "development" }, plainError],
+    [["--env-file=development.env"], {}, plainError],
+    [['--define=process.env.NODE_ENV="development"'], {}, plainError],
+    [["--hot"], {}, plainError],
+    [["--watch"], {}, plainError],
     [["test"], {}, plainError],
-    [["test", "--watch"], {}, plainError],
-    [["--watch"], { SCRIPT: "worker" }, errorPage],
-    [["test", "--watch"], { SCRIPT: "worker" }, plainError],
-  ])("the default under bun %j with %j", async (flags, env, expected) => {
+    [[], { OPTION: "true" }, errorPage],
+    [[], { OPTION: "true", NODE_ENV: "production" }, errorPage],
+  ])("only the option chooses the mode: bun %j with %j", async (flags, env, expected) => {
     using dir = tempDir("serve-default-mode", {
-      "server.test.js": `if (process.env.SCRIPT) await new Promise(done => (new Worker("./server.js").onclose = done));
-        else await import("./server.js");`,
-      "server.js": `using server = Bun.serve({ port: 0, fetch() { throw new Error("private"); } });
+      "server.test.js": `if (process.env.SET_BY_SCRIPT) process.env.NODE_ENV = process.env.SET_BY_SCRIPT;
+        const options = process.env.OPTION ? { development: true } : {};
+        using server = Bun.serve({ port: 0, ...options, fetch() { throw new Error("private"); } });
         const text = await (await fetch(server.url)).text();
         const mode = server.development ? "development" : "production";
         console.log(mode + ", " + (text.includes("private") ? "the error page" : text));`,
@@ -553,7 +496,7 @@ describe("Bun.serve development options", () => {
   });
 
   test.concurrent("app needs development mode", async () => {
-    const { stdout } = await bunRun(
+    const { stdout, exitCode } = await bunRun(
       [
         "-e",
         `try { Bun.serve({ port: 0, app: { framework: "react" } }) } catch (error) { console.log(error.message) }`,
@@ -563,10 +506,11 @@ describe("Bun.serve development options", () => {
     expect(stdout).toBe(
       "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
     );
+    expect(exitCode).toBe(0);
   });
 
   test.concurrent.skipIf(!isLinux)("development: true leaves the workers of a cluster sharing a port", async () => {
-    const { stdout } = await bunRun(
+    const { stdout, exitCode } = await bunRun(
       [
         "-e",
         `using first = Bun.serve({ port: 0, development: true, fetch() {} });
@@ -576,6 +520,21 @@ describe("Bun.serve development options", () => {
       { NODE_UNIQUE_ID: "1" },
     );
     expect(stdout).toBe("true");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["{}", ""],
+    ["{ development: false }", ""],
+    ["{ development: true }", "warn: A running server keeps its `development` option. Restart it to change that."],
+  ])("reload(%s) of a production server", async (options, warning) => {
+    const { stdout, stderr, exitCode } = await bunRun([
+      "-e",
+      `using server = Bun.serve({ port: 0, fetch() {} });
+       server.reload({ fetch() {}, ...${options} });
+       console.log(server.development);`,
+    ]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false", stderr: warning, exitCode: 0 });
   });
 });
 

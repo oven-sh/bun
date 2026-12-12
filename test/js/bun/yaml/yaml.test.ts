@@ -2276,19 +2276,41 @@ folded: >
           expect(YAML.parse(doc)).toEqual(JSON.parse(doc));
           // `\U` 32-bit escapes for the same code point still work.
           expect(YAML.parse('"\\U0001F600"')).toBe("😀");
-          // Lone or mis-ordered surrogates are rejected.
-          expect(() => YAML.parse('"\\uD83D"')).toThrow(SyntaxError);
-          expect(() => YAML.parse('"\\uD83Dx"')).toThrow(SyntaxError);
-          expect(() => YAML.parse('"\\uDE00"')).toThrow(SyntaxError);
-          expect(() => YAML.parse('"\\uDE00\\uD83D"')).toThrow(SyntaxError);
-          expect(() => YAML.parse('"\\uD83D\\uD83D"')).toThrow(SyntaxError);
-          expect(() => YAML.parse('"\\uD83D\\u0041"')).toThrow(SyntaxError);
-          expect(() => YAML.parse('"\\uD83D\\n"')).toThrow(SyntaxError);
           // `\U` ([60] ns-esc-32-bit) names a Unicode character; surrogate
           // code points are not characters and are never combined.
           expect(() => YAML.parse('"\\U0000D83D"')).toThrow(SyntaxError);
           expect(() => YAML.parse('"\\U0000D83D\\uDE00"')).toThrow(SyntaxError);
           expect(() => YAML.parse('"\\U0000D83D\\U0000DE00"')).toThrow(SyntaxError);
+        });
+
+        test("`\\uHHHH` unpaired surrogates are kept as lone code units, like JSON.parse", () => {
+          // JSON allows an unpaired `\uD83D` and `JSON.parse` keeps it as one
+          // UTF-16 code unit (RFC 8259 §8.2). js-yaml and eemeli/yaml do the
+          // same, and so does `YAML.stringify` when it writes such a string.
+          for (const doc of [
+            '"\\uD83D"',
+            '"\\uDE00"',
+            '"\\uD83Dx"',
+            '"\\uD83D\\u0041"',
+            '"\\uDE00\\uD83D"',
+            '"\\uD83D\\uD83D"',
+            '"\\uD83D\\uD83D\\uDE00"',
+            '"\\uD83D\\n"',
+            '"a\\ud800b"',
+            '{"a\\ud800b": 1, "a\\udc00b": 2, "a\\ufffdb": 3}',
+          ]) {
+            expect(YAML.parse(doc)).toEqual(JSON.parse(doc));
+          }
+          expect(YAML.parse('"\\uD83D"')).toHaveLength(1);
+          expect(YAML.parse('"\\uD83D\\uD83D\\uDE00"')).toBe("\uD83D😀");
+          expect(Object.keys(YAML.parse('{"a\\ud800b": 1, "a\\udc00b": 2, "a\\ufffdb": 3}'))).toEqual([
+            "a\uD800b",
+            "a\uDC00b",
+            "a\uFFFDb",
+          ]);
+          // The escape still needs four hex digits.
+          expect(() => YAML.parse('"\\uD83D\\uDE0"')).toThrow(SyntaxError);
+          expect(() => YAML.parse('"\\uD83D\\uZZZZ"')).toThrow(SyntaxError);
         });
 
         test.todo("s-separate required after tag ([97] c-ns-tag-property)", () => {
@@ -2327,10 +2349,46 @@ folded: >
           expect(() => YAML.parse("- &a 1\n- !!str\n  *a")).toThrow();
         });
 
-        test.todo("block-scalar header rejects whitespace before chomp/indent indicator", () => {
-          // [162] c-b-block-header: no s-separate between `|`/`>` and indicators.
-          expect(() => YAML.parse("| 1\n  text")).toThrow();
+        test.each(["| 1\n  text", "| -\n  text", "a: | foo\n  bar", "a: >- foo\n  bar", "|2 -\n   x", "|\t-\n  x"])(
+          "only a comment may follow the white space of a block-scalar header: %j",
+          doc => {
+            // [162] c-b-block-header
+            expect(() => YAML.parse(doc)).toThrow("Unexpected character");
+          },
+        );
+
+        test("white space and a comment after a block-scalar header are ignored", () => {
+          for (const [header, bare] of [
+            ["| ", "|"],
+            ["|\t", "|"],
+            ["| # foo", "|"],
+            ["|- \t# foo", "|-"],
+            ["|2  # - 1", "|2"],
+          ]) {
+            for (const newline of ["\n", "\r\n", "\r"]) {
+              expect(YAML.parse(`a: ${header}${newline}    x\n`)).toEqual(YAML.parse(`a: ${bare}\n    x\n`));
+            }
+          }
         });
+
+        test.each([",", ", a", "- , a", "a: , b", ",a: b", "? ,"])(
+          "a plain scalar cannot start with a comma: %j",
+          doc => {
+            // [126] ns-plain-first
+            expect(() => YAML.parse(doc)).toThrow("Unexpected character");
+          },
+        );
+
+        test("a comma inside a plain scalar is part of it", () => {
+          expect(YAML.parse("- a, b\n- -,\n- a,")).toEqual(["a, b", "-,", "a,"]);
+        });
+
+        test.each(["!!str b", "! b", "!local b", '!!str "b"', "!!str 'b'"])(
+          "a tag on a value does not change the type of the next key: %s",
+          value => {
+            expect(YAML.parse(`a: ${value}\n0x10: x\n~: y`)).toEqual({ a: "b", 16: "x", null: "y" });
+          },
+        );
       });
 
       describe("flow comma/separator placement", () => {
@@ -2873,6 +2931,148 @@ config:
           },
         });
       });
+
+      // yaml.org/type/merge.html: only a plain `<<` resolves to !!merge. Once
+      // quoted or tagged it is the two-character string key that
+      // YAML.stringify emits for a "<<" property.
+      describe.each(['"<<"', "'<<'", "!!str <<", "! <<"])("%s is an ordinary string key", key => {
+        test("as the first key of a block mapping", () => {
+          expect(YAML.parse(`${key}: {a: 1}\nb: 2`)).toEqual({ "<<": { a: 1 }, b: 2 });
+        });
+
+        test("as a later key of a block mapping", () => {
+          expect(YAML.parse(`b: 2\n${key}: {a: 1}`)).toEqual({ b: 2, "<<": { a: 1 } });
+        });
+
+        test("in a flow mapping", () => {
+          expect(YAML.parse(`{${key}: {a: 1}, b: 2}`)).toEqual({ "<<": { a: 1 }, b: 2 });
+        });
+
+        test("as an explicit key", () => {
+          expect(YAML.parse(`? ${key}\n: {a: 1}\nb: 2`)).toEqual({ "<<": { a: 1 }, b: 2 });
+        });
+
+        test("as a flow sequence pair", () => {
+          expect(YAML.parse(`[${key}: {a: 1}]`)).toEqual([{ "<<": { a: 1 } }]);
+          expect(YAML.parse(`[? ${key} : {a: 1}]`)).toEqual([{ "<<": { a: 1 } }]);
+        });
+
+        test("with a sequence value", () => {
+          expect(YAML.parse(`${key}: [{a: 1}, {c: 3}]\nb: 2`)).toEqual({ "<<": [{ a: 1 }, { c: 3 }], b: 2 });
+          expect(YAML.parse(`${key}: [1, 2]`)).toEqual({ "<<": [1, 2] });
+        });
+      });
+
+      test("a quoted key is not affected by merge keys inside its value, and vice versa", () => {
+        expect(YAML.parse('x:\n  "<<":\n    <<: {a: 1}\n    b: 2\n  c: 3')).toEqual({
+          x: { "<<": { a: 1, b: 2 }, c: 3 },
+        });
+        expect(YAML.parse('x:\n  <<:\n    "<<": {a: 1}\n    b: 2\n  c: 3')).toEqual({
+          x: { "<<": { a: 1 }, b: 2, c: 3 },
+        });
+        expect(YAML.parse('<<: {a: 1}\n"<<": {b: 2}')).toEqual({ a: 1, "<<": { b: 2 } });
+      });
+
+      test("a quoted key may hold an alias to the mapping being defined", () => {
+        const doc = YAML.parse('&a\nx: 1\n"<<": *a');
+        expect(doc["<<"]).toBe(doc);
+        expect(() => YAML.parse("&a\nx: 1\n<<: *a")).toThrow("Merge key cannot reference an enclosing node");
+      });
+
+      test("an alias to a `<<` scalar is an ordinary key", () => {
+        expect(YAML.parse("- &m <<\n- *m : {a: 1}")).toEqual(["<<", { "<<": { a: 1 } }]);
+      });
+
+      test("a plain `<<` merges in every key position", () => {
+        const merged = { base: { a: 1 }, d: { a: 1, c: 3 } };
+        expect(YAML.parse("base: &b {a: 1}\nd:\n  <<: *b\n  c: 3")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd:\n  c: 3\n  <<: *b")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd: {<<: *b, c: 3}")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd: {!!merge <<: *b, c: 3}")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd: {!<tag:yaml.org,2002:merge> <<: *b, c: 3}")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd:\n  ? <<\n  : *b\n  c: 3")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd:\n  &k <<: *b\n  c: 3")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd: [<<: *b, ? << : *b]")).toEqual({
+          base: { a: 1 },
+          d: [{ a: 1 }, { a: 1 }],
+        });
+        // A tag on the value's own line belongs to the mapping, not to its
+        // first key.
+        expect(YAML.parse("base: &b {a: 1}\nd: !custom\n  <<: *b\n  c: 3")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd: !!map\n  <<: *b\n  c: 3")).toEqual(merged);
+        expect(YAML.parse("base: &b {a: 1}\nd:\n  - !custom\n    <<: *b\n    c: 3")).toEqual({
+          base: { a: 1 },
+          d: [{ a: 1, c: 3 }],
+        });
+        expect(YAML.parse("!!map\n<<: {a: 1}\nb: 2")).toEqual({ a: 1, b: 2 });
+        expect(YAML.parse("--- !custom\n<<: {a: 1}\nb: 2")).toEqual({ a: 1, b: 2 });
+        // A tag on the previous entry's value does not reach the next key.
+        expect(YAML.parse("base: &b {a: 1}\nd:\n  c: !!str 3\n  <<: *b")).toEqual({
+          base: { a: 1 },
+          d: { a: 1, c: "3" },
+        });
+      });
+
+      test("an explicit !!merge tag merges regardless of style", () => {
+        expect(YAML.parse("base: &b {a: 1}\n!!merge <<: *b\nc: 3")).toEqual({ base: { a: 1 }, a: 1, c: 3 });
+        expect(YAML.parse('base: &b {a: 1}\n!!merge "<<": *b\nc: 3')).toEqual({ base: { a: 1 }, a: 1, c: 3 });
+        // flow mapping
+        expect(YAML.parse('base: &b {a: 1}\nd: {!!merge "<<": *b, c: 3}')).toEqual({
+          base: { a: 1 },
+          d: { a: 1, c: 3 },
+        });
+        // block explicit key
+        expect(YAML.parse('base: &b {a: 1}\nd:\n  ? !!merge "<<"\n  : *b\n  c: 3')).toEqual({
+          base: { a: 1 },
+          d: { a: 1, c: 3 },
+        });
+        // flow sequence pairs
+        expect(YAML.parse('base: &b {a: 1}\nd: [!!merge "<<": *b, ? !!merge "<<" : *b]')).toEqual({
+          base: { a: 1 },
+          d: [{ a: 1 }, { a: 1 }],
+        });
+      });
+
+      test("a tag on its own line in a flow sequence pair stays on the key", () => {
+        expect(YAML.parse("[!!str\n<<: {a: 1}]")).toEqual([{ "<<": { a: 1 } }]);
+        expect(YAML.parse('base: &b {a: 1}\nd: [!!merge\n  "<<": *b]')).toEqual({ base: { a: 1 }, d: [{ a: 1 }] });
+      });
+
+      test('a "<<" property round-trips through stringify', () => {
+        for (const value of [
+          { "<<": { admin: true }, user: "x" },
+          { "<<": [1, 2] },
+          { "<<": [{ a: 1 }] },
+          { nested: { "<<": { a: 1 } }, "<<": "s" },
+        ]) {
+          expect(YAML.parse(YAML.stringify(value))).toEqual(value);
+        }
+      });
+
+      test('the .yaml loader keeps a quoted "<<" key too', async () => {
+        using dir = tempDir("yaml-quoted-merge-key", {
+          "config.yaml": 'base: &base {a: 1}\nquoted:\n  "<<": *base\n  b: 2\nmerged:\n  <<: *base\n  b: 2\n',
+          "index.ts": `
+            import config from "./config.yaml";
+            console.log(JSON.stringify(config));
+          `,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "index.ts"],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stderr).toBe("");
+        expect(JSON.parse(stdout)).toEqual({
+          base: { a: 1 },
+          quoted: { "<<": { a: 1 }, b: 2 },
+          merged: { a: 1, b: 2 },
+        });
+        expect(exitCode).toBe(0);
+      });
     });
   });
 
@@ -2954,6 +3154,72 @@ config:
     test("space parameter with boxed String", () => {
       expect(YAML.stringify({ a: 1 }, null, new String("\t") as any)).toEqual(YAML.stringify({ a: 1 }, null, "\t"));
       expect(YAML.stringify({ a: 1 }, null, new String("") as any)).toEqual(YAML.stringify({ a: 1 }, null, ""));
+    });
+
+    // Only spaces can indent YAML, so a string `space` counts as its length and none of its characters are written.
+    describe("space parameter with a string", () => {
+      const value = {
+        order: { item: ["Tea", "Mug"], paid: null },
+        records: [
+          { name: "a", tags: ["x", "y"] },
+          { name: "b", nested: { deep: [1, [2, 3]] } },
+        ],
+      };
+
+      test.each([
+        ["\t", 1],
+        ["x", 1],
+        ["#", 1],
+        // a digit string counts as its length too, not as its value
+        ["4", 1],
+        ["- ", 2],
+        [" \t", 2],
+        ["\n\n\n", 3],
+        ["é✓", 2],
+        // one astral character is two UTF-16 code units, as in `.length`
+        ["😀", 2],
+        ["\t\t\t\t\t\t\t\t\t\t", 10],
+        ["0123456789abcdef", 10],
+      ])("%j indents like %d", (space, width) => {
+        const text = YAML.stringify(value, null, space);
+        expect(text).toBe(YAML.stringify(value, null, width));
+        expect(YAML.parse(text)).toEqual(value);
+      });
+
+      test("a tab, the JSON.stringify habit, gives one space for each level", () => {
+        const text = YAML.stringify({ order: { item: ["Tea", "Mug"], paid: null } }, null, "\t");
+        // This test is about indentation, so each line is compared without its trailing whitespace.
+        expect(text.split("\n").map(line => line.trimEnd())).toEqual([
+          "order:",
+          " item:",
+          "  - Tea",
+          "  - Mug",
+          " paid: null",
+        ]);
+      });
+
+      test("a string of spaces indents by that many spaces, at most 10", () => {
+        for (let width = 1; width <= 12; width++) {
+          const spaces = Buffer.alloc(width, " ").toString();
+          expect(YAML.stringify(value, null, spaces)).toBe(YAML.stringify(value, null, Math.min(width, 10)));
+        }
+      });
+
+      test("the empty string gives flow style", () => {
+        expect(YAML.stringify({ a: { b: [1] } }, null, "")).toBe("{a: {b: [1]}}");
+        expect(YAML.stringify({ a: { b: [1] } }, null, new String("") as any)).toBe("{a: {b: [1]}}");
+      });
+
+      test("a boxed String and a concatenated string count as their length", () => {
+        class Indent extends String {}
+        let concatenated = "";
+        for (const part of ["\t", "-", "#"]) concatenated += part;
+
+        const expected = YAML.stringify(value, null, 3);
+        expect(YAML.stringify(value, null, new String("\t-#") as any)).toBe(expected);
+        expect(YAML.stringify(value, null, new Indent("\t-#") as any)).toBe(expected);
+        expect(YAML.stringify(value, null, concatenated)).toBe(expected);
+      });
     });
 
     test("all-undefined properties produces empty object", () => {
@@ -3038,6 +3304,108 @@ config:
       expect(YAML.stringify(obj, null, 2)).toBe(expected);
     });
 
+    // `- ` is two columns wide whatever `space` is, so the entries of a collection that starts on the
+    // dash line are two columns after the dash. Only a mapping value is indented by `space`.
+    describe("collections nested in a sequence item, at every indent width", () => {
+      // These tests are about indentation, so each line is compared without its trailing whitespace.
+      const lines = (value: unknown, space: number | string) =>
+        YAML.stringify(value, null, space)
+          .split("\n")
+          .map(line => line.trimEnd());
+
+      test("a nested sequence lines up with its first item", () => {
+        for (const space of [1, 2, 3, 4, 8]) {
+          expect(lines([[1, 2], 3], space)).toEqual(["- - 1", "  - 2", "- 3"]);
+          expect(lines([[[1, 2], 3], 4], space)).toEqual(["- - - 1", "    - 2", "  - 3", "- 4"]);
+        }
+        expect(lines({ k: [[1, 2], 3] }, 4)).toEqual(["k:", "    - - 1", "      - 2", "    - 3"]);
+      });
+
+      test("a nested mapping lines up with its first key", () => {
+        for (const space of [1, 2, 3, 4, 8]) {
+          expect(lines([{ a: 1, b: 2 }], space)).toEqual(["- a: 1", "  b: 2"]);
+        }
+        expect(lines({ k: [{ a: 1, b: 2 }] }, 1)).toEqual(["k:", " - a: 1", "   b: 2"]);
+        expect(lines({ k: [{ a: 1, b: 2 }] }, 3)).toEqual(["k:", "   - a: 1", "     b: 2"]);
+        expect(lines({ k: [{ a: 1, b: 2 }] }, 4)).toEqual(["k:", "    - a: 1", "      b: 2"]);
+        expect(lines({ k: [{ a: 1, b: 2 }] }, "    ")).toEqual(["k:", "    - a: 1", "      b: 2"]);
+      });
+
+      test("a mapping value inside the item is indented by `space` from its key", () => {
+        expect(lines([{ a: [1, 2], b: { c: 1, d: 2 } }], 4)).toEqual([
+          "- a:",
+          "      - 1",
+          "      - 2",
+          "  b:",
+          "      c: 1",
+          "      d: 2",
+        ]);
+        expect(lines([{ a: [1, 2], b: { c: 1, d: 2 } }], 1)).toEqual([
+          "- a:",
+          "   - 1",
+          "   - 2",
+          "  b:",
+          "   c: 1",
+          "   d: 2",
+        ]);
+      });
+
+      test("an anchored collection starts on the line after the dash, two columns in", () => {
+        const shared = { a: 1, b: [1, 2] };
+        expect(lines([shared, shared], 4)).toEqual([
+          "- &item0",
+          "  a: 1",
+          "  b:",
+          "      - 1",
+          "      - 2",
+          "- *item0",
+        ]);
+      });
+
+      test("the dash indent is spaces even when `space` is another string", () => {
+        expect(lines([[1, 2], { a: 1, b: 2 }], "\t")).toEqual(["- - 1", "  - 2", "- a: 1", "  b: 2"]);
+      });
+
+      const shared = { x: 1, y: [1, 2] };
+      const values: unknown[] = [
+        [[1, 2], 3],
+        [{ a: 1, b: 2 }],
+        { k: [{ a: 1, b: 2 }] },
+        { k: { j: [[1, 2], [3]] } },
+        [[[[1, 2], { a: 1, b: 2 }], 3], 4],
+        [{ a: [1, 2], b: { c: [{ d: 1, e: 2 }], f: [[]] } }, {}],
+        [shared, { again: shared }, [shared, 1]],
+        {
+          apiVersion: "apps/v1",
+          kind: "Deployment",
+          spec: {
+            template: {
+              spec: {
+                containers: [
+                  {
+                    name: "web",
+                    image: "nginx:1.27",
+                    ports: [{ containerPort: 80, protocol: "TCP" }],
+                    env: [
+                      { name: "A", value: "1" },
+                      { name: "B", value: "2" },
+                    ],
+                  },
+                  { name: "sidecar", args: ["--port", "9000"] },
+                ],
+              },
+            },
+          },
+        },
+      ];
+
+      test.each([1, 2, 3, 4, 5, 8, 10, " ", "   ", "    "])("round-trips with space %j", space => {
+        for (const value of values) {
+          expect(YAML.parse(YAML.stringify(value, null, space))).toEqual(value);
+        }
+      });
+    });
+
     test("stringifies objects with special keys", () => {
       expect(YAML.stringify({ "special-key": "value" }, null, 2)).toBe("special-key: value");
       expect(YAML.stringify({ "123": "numeric" }, null, 2)).toBe('"123": numeric');
@@ -3118,6 +3486,71 @@ config:
         expect(YAML.parse(YAML.stringify("\u2028"))).toBe("\u2028");
         expect(YAML.parse(YAML.stringify("\u2029"))).toBe("\u2029");
         expect(YAML.parse(YAML.stringify("a\u2028b\u2029c"))).toBe("a\u2028b\u2029c");
+      });
+
+      test("escapes unpaired surrogates as \\uHHHH, like JSON.stringify", () => {
+        // An unpaired surrogate is not a Unicode character. Written as is, it
+        // becomes U+FFFD at the next string to UTF-8 boundary (a file, stdout,
+        // or `YAML.parse` itself). A surrogate pair is a character and is
+        // written as is.
+        expect(YAML.stringify("\uD800")).toBe('"\\ud800"');
+        expect(YAML.stringify("\uDC00")).toBe('"\\udc00"');
+        expect(YAML.stringify("x\uD800y")).toBe('"x\\ud800y"');
+        expect(YAML.stringify("\uDC00\uD800")).toBe('"\\udc00\\ud800"');
+        expect(YAML.stringify("\uD83D\uD83D\uDE00")).toBe('"\\ud83d😀"');
+        expect(YAML.stringify("\uD83D\uDE00")).toBe("😀");
+        expect(YAML.stringify(["\uD800", "a\uD800", "\uD83D\uDE00"])).toBe('["\\ud800","a\\ud800",😀]');
+        expect(YAML.stringify({ ["a\uD800b"]: 1, ["a\uDC00b"]: 2, ["a\uFFFDb"]: 3 })).toBe(
+          '{"a\\ud800b": 1,"a\\udc00b": 2,a\uFFFDb: 3}',
+        );
+        expect(YAML.stringify({ ["a\uD800b"]: 1 }, null, 2)).toBe('"a\\ud800b": 1');
+      });
+
+      test("round-trips unpaired surrogates in values and keys", () => {
+        const obj = { ["a\uD800b"]: 1, ["a\uDC00b"]: 2, ["a\uFFFDb"]: 3 };
+        expect(YAML.parse(YAML.stringify(obj))).toEqual(obj);
+        expect(YAML.parse(YAML.stringify(obj, null, 2))).toEqual(obj);
+        expect(Object.keys(YAML.parse(YAML.stringify(obj)))).toEqual(Object.keys(JSON.parse(JSON.stringify(obj))));
+
+        const values = {
+          lead: "x\uD800y",
+          trail: "x\uDC00y",
+          reversed: "\uDC00\uD800",
+          pair: "\uD83D\uDE00",
+          leadThenPair: "\uD83D\uD83D\uDE00",
+          leadAtEnd: "abc\uDBFF",
+          trailAtStart: "\uDFFFabc",
+          list: ["\uD800", "\uDC00", "a\uD800"],
+        };
+        expect(YAML.parse(YAML.stringify(values))).toEqual(values);
+        expect(YAML.parse(YAML.stringify(values, null, 2))).toEqual(values);
+      });
+
+      test("round-trips every surrogate code unit", () => {
+        let all = "";
+        for (let cp = 0xd800; cp <= 0xdfff; cp++) {
+          // Separated so that no lead is followed by a trail.
+          all += String.fromCharCode(cp) + "|";
+        }
+        const back = YAML.parse(YAML.stringify(all));
+        expect(typeof back).toBe("string");
+        expect(back.length).toBe(all.length);
+        for (let i = 0; i < all.length; i++) {
+          if (back.charCodeAt(i) !== all.charCodeAt(i)) {
+            throw new Error(
+              `U+${all.charCodeAt(i).toString(16).padStart(4, "0")} did not round-trip: ` +
+                `got U+${back.charCodeAt(i).toString(16).padStart(4, "0")}`,
+            );
+          }
+        }
+      });
+
+      test("escapes the characters that YAML does not allow as they are", () => {
+        // c-printable (YAML 1.2 §5.1)
+        expect(YAML.stringify("\x80")).toBe('"\\x80"');
+        expect(YAML.stringify("a\x9fb")).toBe('"a\\x9fb"');
+        expect(YAML.stringify("\uFFFE")).toBe('"\\ufffe"');
+        expect(YAML.stringify({ "\uFFFF": 1 })).toBe('{"\\uffff": 1}');
       });
 
       test("round-trips every non-surrogate BMP code point", () => {

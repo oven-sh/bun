@@ -248,8 +248,6 @@ struct Context<'c, 'a> {
     pending: Vec<Id>,
     /// True if there's a tag or an anchor.
     has_properties: bool,
-    /// Message and position of an `Unexpected` error, if it has them.
-    recorded_error: Option<SyntaxError>,
     stack: &'c Stack,
 }
 
@@ -574,8 +572,6 @@ impl<'a> Context<'_, 'a> {
             Some(b'>') => return self.transform_block_scalar(Kind::BlockFolded, token, props),
             Some(b'"') => (Kind::QuoteDouble, token.end),
             Some(b'\'') => (Kind::QuoteSingle, token.end),
-            // Bun's parser accepts this outside of brackets.
-            Some(b',') => return Err(Unexpected),
             _ => {
                 let source = self.text.get(token.start as usize..token.end as usize);
                 let len = source
@@ -629,17 +625,6 @@ impl<'a> Context<'_, 'a> {
     ) -> Result<Id> {
         let rest = self.text.get(token.start as usize..).unwrap_or_default();
         let header = &rest[..strings::index_of_any(rest, b" \t\n").unwrap_or(rest.len())];
-        // Bun's parser reads `| 2` and `|2 -` as `|2` and `|2-`. In YAML only a comment can follow the whitespace.
-        let after_header = &rest[header.len()..];
-        let whitespace_len = after_header
-            .iter()
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        if !matches!(after_header.get(whitespace_len), None | Some(b'\n' | b'#')) {
-            let at = token.start + (header.len() + whitespace_len) as u32;
-            self.recorded_error = Some(SyntaxError(Message::UnexpectedCharacter, at));
-            return Err(Unexpected);
-        }
         let indicator_comment = self
             .peek()
             .filter(|it| it.kind == TokenKind::Comment && it.start < token.end)
@@ -1544,20 +1529,17 @@ pub(crate) fn build<'a>(
         comments: Vec::new(),
         pending: Vec::new(),
         has_properties: false,
-        recorded_error: None,
         stack,
     };
     // The last node created is next to the one that failed, so report its position.
     let children = context
         .transform_documents(documents)
         .map_err(|Unexpected| {
-            context.recorded_error.unwrap_or_else(|| {
-                let last = context.nodes.last();
-                SyntaxError(
-                    Message::CannotBeFormatted,
-                    last.map_or(0, |it| it.position.start.offset),
-                )
-            })
+            let last = context.nodes.last();
+            SyntaxError(
+                Message::CannotBeFormatted,
+                last.map_or(0, |it| it.position.start.offset),
+            )
         })?;
     let root = context.new_node(Kind::Root, context.position(0, text.len() as u32));
     for &child in &children {

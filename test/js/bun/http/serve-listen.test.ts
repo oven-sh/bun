@@ -180,8 +180,12 @@ test("throws EADDRINUSE when another server holds the port on localhost", () => 
 test.skipIf(!isLinux || !hasIPv6)(
   "without a hostname, falls back to 0.0.0.0 when the port is only taken on IPv6",
   () => {
-    using occupant = Bun.listen({ hostname: "::1", port: 0, socket: { data() {} } });
-    using server = serve({ port: occupant.port, fetch: () => new Response() });
+    // One that is picked for ::1 can be taken on IPv4.
+    const both = Bun.listen({ hostname: "::", port: 0, socket: { data() {} } });
+    const { port } = both;
+    both.stop(true);
+    using occupant = Bun.listen({ hostname: "::1", port, socket: { data() {} } });
+    using server = serve({ port, fetch: () => new Response() });
     expect((server as any).address).toEqual({ address: "0.0.0.0", family: "IPv4", port: occupant.port });
   },
 );

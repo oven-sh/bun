@@ -5289,6 +5289,9 @@ impl VirtualMachine {
             return;
         }
 
+        // What the file assigned to `Module._extensions` belongs to the outgoing realm. A preload assigns again in the new realm.
+        crate::node_module_module::reset_require_extensions(self);
+
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);

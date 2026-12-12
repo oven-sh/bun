@@ -6130,6 +6130,17 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
         }
     }
     for (const auto& patch : patches) {
+        // The fetch of a file that imports what the mock patches.
+        auto* mock = uncheckedDowncast<JSModuleMock>(patch.mock.get());
+        JSC::AOT::ModuleID file(patch.module);
+        if (requester == JSC::AOT::PendingFactoryRequester::Loader && isPatchAwaited(patch) && isInGraph(file) && !mayFactoryAwaitFetch(globalObject, mock, keyOfFetch)) {
+            auto fetched = Bun::compiledModuleForPath(keyOfFetch);
+            if (fetched && JSC::AOT::isImportedByLoad(globalObject, *fetched, file)) {
+                JSC::JSPromise* settled = waitForPatch(globalObject, patch.patched.get());
+                list->putDirect(JSC::getVM(globalObject), JSC::getVM(globalObject).propertyNames->value, settled);
+                return settled;
+            }
+        }
         if (requester != JSC::AOT::PendingFactoryRequester::ImportCall || !isPatchAwaited(patch) || isCaller(patch.mock.get()))
             continue;
         if (!import || !import->importTarget || JSC::AOT::moduleFilePath(import->importTarget) != uncheckedDowncast<JSModuleMock>(patch.mock.get())->specifier->tryGetValue().data)
@@ -7224,6 +7235,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         mock->replacesRequiredDataFile = loaded.compiledModule && !endedMockModule && JSC::AOT::hasOnlyBeenRequired(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule);
         JSValue factoryOfProgram = mock->factory.get();
         if (loaded.compiledModule && !endedMockModule && (factoryOfProgram ? factoryOfProgram.isCallable() && JSC::AOT::isESModule(*loaded.compiledModule) : !mock->spy && previous && previous->factory.get()) && JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && !JSC::AOT::wasImportedUnderActiveMock(globalObject, *loaded.compiledModule))
+            fileWithRequiredMock = loaded.compiledModule;
+        // Nor has anything imported a CommonJS module that only require() has loaded.
+        if (loaded.compiledModule && !endedMockModule && factoryOfProgram && factoryOfProgram.isCallable() && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && !JSC::AOT::wasLoadedByImport(globalObject, *loaded.compiledModule))
             fileWithRequiredMock = loaded.compiledModule;
         pendingFactory = mock->run(globalObject, endedMockModule && !mock->factory.get());
         // As in Vitest and Jest, a hoisted factory that reads a variable declared below the call waits for the first import.

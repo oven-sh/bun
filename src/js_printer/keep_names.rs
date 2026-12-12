@@ -181,9 +181,21 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
 
     /// The first member, so that static initializers see the name.
     #[cold]
-    pub(crate) fn print_class_name_block(&mut self, name: &[u8]) {
+    pub(crate) fn print_class_name_block(&mut self, class: &G::Class, name: &[u8]) {
         self.print_indent();
         self.print_whitespacer(ws!(b"static { "));
+        let may_define_name = |property: &G::Property| {
+            property.value.is_some()
+                && (property.flags)
+                    .is_superset(flags::Property::IsStatic | flags::Property::IsComputed)
+        };
+        if class.properties.iter().any(may_define_name) {
+            // Not so for a method or an accessor.
+            self.print_global(b"Object");
+            self.print_whitespacer(ws!(
+                b".getOwnPropertyDescriptor(this, \"name\").writable === false && "
+            ));
+        }
         self.print_name_call(b"Object", name, |p| p.print(b"this"));
         self.print_whitespacer(ws!(b" }"));
         self.print_newline();

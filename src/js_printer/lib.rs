@@ -2597,7 +2597,7 @@ pub(crate) mod __gated_printer {
             self.indent();
 
             if let Some(name) = name_to_keep {
-                self.print_class_name_block(name);
+                self.print_class_name_block(class, name);
             }
 
             for item in slice_of(class.properties).iter() {

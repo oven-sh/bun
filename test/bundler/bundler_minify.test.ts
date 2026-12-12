@@ -703,6 +703,21 @@ describe("bundler", () => {
     keepNames: true,
     run: { stdout: "false other" },
   });
+  itBundled("minify/KeepNamesWithComputedStaticName", {
+    files: {
+      "/entry.js": /* js */ `
+        let key = "name";
+        class Method { static [key]() { return "method"; } }
+        class Getter { static get [key]() { return "getter"; } }
+        class Other { static [Symbol.iterator]() {} }
+        console.log(Method.name(), Getter.name, Other.name);
+      `,
+    },
+    minifyIdentifiers: true,
+    minifyWhitespace: true,
+    keepNames: true,
+    run: { stdout: "method getter Other" },
+  });
   itBundled("minify/KeepNamesDefinesADataProperty", {
     files: {
       "/entry.js": /* js */ `

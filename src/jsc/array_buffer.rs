@@ -317,6 +317,10 @@ impl ArrayBuffer {
         } else {
             bytes.leak()
         };
+        // Leak checks are off on the thread of the macro VM, but another thread can have allocated this.
+        if bun_core::env::ENABLE_ASAN && global.bun_vm().runs_macros() {
+            bun_core::asan::ignore_object(bytes.as_ptr().cast());
+        }
         // SAFETY: a buffer of the default allocator, whose ownership transfers to JSC.
         crate::call_zero_is_throw(global, || unsafe {
             adopt(global, bytes.as_mut_ptr(), bytes.len())

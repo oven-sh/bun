@@ -359,11 +359,11 @@ export default b.declarations(
   }),
   b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink"), writesToStandardDescriptor),
   b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink"), writesToStandardDescriptor),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionTickQueueOfSpawnedThread"), {
-    returns: b.union(b.object, b.undefined),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionCreateTickQueue"), {
+    returns: b.object,
     capability: "heap",
     uses: { this: [b.returnedFrom(tickQueueOfThreadCell)] },
-    reads: externalState,
+    writes: externalState,
     implementation: b.hostCall,
   }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), {
@@ -378,7 +378,18 @@ export default b.declarations(
     reads: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), { ...testsKindOfCell, reads: externalState }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), {
+    ...testsKindOfCell,
+    args: { value: b.any.optional, owningThread: b.any.optional },
+    uses: { value: b.inspected, owningThread: b.inspected },
+    reads: externalState,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionBecomeOwner"), {
+    returns: b.f64,
+    capability: "heap",
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionTakeOwnership"), {
     args: { object: b.any },
     returns: b.undefined,

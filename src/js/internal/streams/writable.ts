@@ -357,7 +357,7 @@ function Writable(options): void {
     // [destroyImpl.kDestroy]: undefined,
   };
 
-  if (USES_THREADS) require("internal/threads").takeOwnership(this);
+  if (USES_THREADS) this.$owningThread = require("internal/threads").becomeOwner();
   this._writableState = new WritableState(options, this, false);
 
   if (options) {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/duplex.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf2af957ecec8c5faf81b5759b263202d0813415f3f6147425ce820aa69e85a9.
+// Written against that file with the SHA-256 ced1301f31167017737aa2193436260e71115b9f2f3e9052138daed18e2bfa16.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a duplex stream is just a stream that is both readable and writable.
@@ -11,6 +11,7 @@
 
 const Stream = require("internal/streams/legacy").Stream;
 const Readable = require("internal/streams/readable");
+const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const Writable = require("internal/streams/writable");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const destroyImpl = require("internal/streams/destroy");
@@ -98,7 +99,7 @@ function Duplex(this: $Node.Duplex, options?: $Node.DuplexOptions): void {
 
   this._events ??= preallocatedEvents();
 
-  if (USES_THREADS) require("internal/threads").takeOwnership(this);
+  if (USES_THREADS) this.$owningThread = becomeOwner();
   const StateOfReadables = Readable.ReadableState;
   this._readableState =
     StateOfReadables === ReadableState

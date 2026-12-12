@@ -1,11 +1,14 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6caf2b702303738696ad3275f0ec572cdfea00b991e2c87a70a4d185029a1db5.
+// Written against that file with the SHA-256 fe6499dbc501c296c7e0133af193ed2b4fd3118a1a973be82ed9aa9e9610bb7a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
 // This is a port of Node.js's lib/_http_outgoing.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js
 const { Stream: streamOfProgram } = require("internal/stream");
+const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
 const { Stream } = require("internal/streams/legacy");
 // The other text takes what lies under `Stream` on node:stream when it is loaded. Here the class above OutgoingMessage is written into the compiled program.
 if (streamOfProgram !== Stream)
@@ -285,7 +288,7 @@ function OutgoingMessage(this: $Node.OutgoingMessage, options?: $Node.OutgoingMe
   const kept = this.$exchange;
   if (kept !== undefined) http.responseRoad.spillStateReachedThrough!(this);
   Stream.$call(this, options);
-  if (USES_THREADS) require("internal/threads").takeOwnership(this);
+  if (USES_THREADS) this.$owningThread = becomeOwner();
 
   // Queue that holds all currently pending data, until the response will be
   // assigned to the socket (until it will its turn in the HTTP pipeline).
@@ -589,7 +592,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(
 // any messages, before ever calling this.  In that case, just skip
 // it, since something else is destroying this connection anyway.
 OutgoingMessage.prototype.destroy = function destroy(this: $Node.OutgoingMessage, error?: Error | null) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -1065,6 +1068,21 @@ declare global {
 
 const noHeadersShape = new HeaderShape(null, "", "", 0);
 const spilledHeadersShape = new HeaderShape(null, "", "", 0);
+
+/** A shape remembers what it was last asked, so each thread has a tree of its own. */
+interface ShapesOfThread {
+  root: HeaderShape;
+  count: number;
+}
+function newShapesOfThread(): ShapesOfThread {
+  return { root: new HeaderShape(null, "", "", 0), count: 0 };
+}
+function shapesOfThread(): ShapesOfThread {
+  return (currentThread().ofHttpOutgoing ??= newShapesOfThread()) as ShapesOfThread;
+}
+function hasShapeOfAnotherThread(exchange: Exchange): boolean {
+  return exchange.response.$owningThread !== currentThread().owner;
+}
 // A response without a header is handed it as long as it is empty: what somebody has put into it goes out with no response.
 const noHeaders: unknown[] = [];
 
@@ -1078,7 +1096,7 @@ function makeExchange(
   return {
     flags: 0,
     headerBits: IS_COMPILED_AHEAD_OF_TIME ? 0 : HEADER_SPILLED,
-    shape: IS_COMPILED_AHEAD_OF_TIME ? noHeadersShape : spilledHeadersShape,
+    shape: IS_COMPILED_AHEAD_OF_TIME ? (USES_THREADS ? shapesOfThread().root : noHeadersShape) : spilledHeadersShape,
     value0: 0,
     value1: 0,
     value2: 0,
@@ -1213,15 +1231,17 @@ function childOf(parent: HeaderShape, name: string, key: string): HeaderShape | 
   for (let i = 0; i < children.length; i++) {
     if (children[i].name === name) return children[i];
   }
-  if (headerShapeCount === kMaxHeaderShapes || isArrayIndex(key)) return null;
-  headerShapeCount++;
+  if ((USES_THREADS ? shapesOfThread().count : headerShapeCount) === kMaxHeaderShapes || isArrayIndex(key)) return null;
+  if (USES_THREADS) shapesOfThread().count++;
+  else headerShapeCount++;
   const child = new HeaderShape(parent, name, key, bitsOfHeaderKey(key));
   children.push(child);
   return child;
 }
 
 function shapeWithout(shape: HeaderShape, index: number): HeaderShape | null {
-  let node: HeaderShape | null = index === 0 ? noHeadersShape : shapeAt(shape, index - 1);
+  let node: HeaderShape | null =
+    index === 0 ? (USES_THREADS ? shapesOfThread().root : noHeadersShape) : shapeAt(shape, index - 1);
   for (let i = index + 1; i < shape.count && node !== null; i++) {
     const old = shapeAt(shape, i);
     node = childOf(node, old.name, old.key);
@@ -1230,7 +1250,11 @@ function shapeWithout(shape: HeaderShape, index: number): HeaderShape | null {
 }
 
 function shapeRespelled(shape: HeaderShape, index: number, name: string, key: string): HeaderShape | null {
-  let node: HeaderShape | null = childOf(index === 0 ? noHeadersShape : shapeAt(shape, index - 1), name, key);
+  let node: HeaderShape | null = childOf(
+    index === 0 ? (USES_THREADS ? shapesOfThread().root : noHeadersShape) : shapeAt(shape, index - 1),
+    name,
+    key,
+  );
   for (let i = index + 1; i < shape.count && node !== null; i++) {
     const old = shapeAt(shape, i);
     node = childOf(node, old.name, old.key);
@@ -1241,10 +1265,10 @@ function shapeRespelled(shape: HeaderShape, index: number, name: string, key: st
 function removeShapedHeader(exchange: Exchange, name: string, key: string): void {
   const shape = exchange.shape;
   if (shape.count === 0) return;
-  const index = indexOfShapedHeader(shape, name);
+  const index = USES_THREADS ? indexOnAnyThread(exchange, shape, name) : indexOfShapedHeader(shape, name);
   if (index < 0) return;
   let without: HeaderShape | null = null;
-  if (exchange.oddMask === 0 && !(USES_THREADS && require("internal/threads").onSpawnedThread())) {
+  if (exchange.oddMask === 0 && !(USES_THREADS && hasShapeOfAnotherThread(exchange))) {
     if (shape.withoutIndex === index) {
       without = shape.without;
     } else {
@@ -1489,8 +1513,7 @@ function storeUnexpectedHeader(
 function storeShapedHeader(exchange: Exchange, name: string, value: $Node.HttpHeaderValue): void {
   if (
     !IS_COMPILED_AHEAD_OF_TIME ||
-    // What a shape remembers is the main thread's.
-    (USES_THREADS && require("internal/threads").onSpawnedThread()) ||
+    (USES_THREADS && hasShapeOfAnotherThread(exchange)) ||
     exchange.response._isLenientHeaderValidation !== outgoingIsLenientHeaderValidation
   ) {
     storeSpilledHeader(exchange, name, value);
@@ -1561,24 +1584,31 @@ function findUnexpectedHeader(shape: HeaderShape, name: string): number {
 }
 
 function indexOfShapedHeader(shape: HeaderShape, name: string): number {
-  if (USES_THREADS && require("internal/threads").onSpawnedThread())
-    return indexInShape(shape, lowercaseHeaderName(name));
   if (shape.foundName0 === name) return shape.foundIndex0;
   if (shape.foundName1 === name) return shape.foundIndex1;
   if (shape.foundName2 === name) return shape.foundIndex2;
   return findUnexpectedHeader(shape, name);
 }
 
+function indexOnAnyThread(exchange: Exchange, shape: HeaderShape, name: string): number {
+  return hasShapeOfAnotherThread(exchange)
+    ? indexInShape(shape, lowercaseHeaderName(name))
+    : indexOfShapedHeader(shape, name);
+}
+
 function shapedHeaderOf(exchange: Exchange, name: string): $Node.HttpHeaderValue | undefined {
   const shape = exchange.shape;
   if (shape.count === 0) return;
-  const index = indexOfShapedHeader(shape, name);
+  const index = USES_THREADS ? indexOnAnyThread(exchange, shape, name) : indexOfShapedHeader(shape, name);
   return index >= 0 ? shapedValue(exchange, index) : undefined;
 }
 
 function hasShapedHeader(exchange: Exchange, name: string): boolean {
   const shape = exchange.shape;
-  return shape.count !== 0 && indexOfShapedHeader(shape, name) >= 0;
+  return (
+    shape.count !== 0 &&
+    (USES_THREADS ? indexOnAnyThread(exchange, shape, name) : indexOfShapedHeader(shape, name)) >= 0
+  );
 }
 
 function pushRenderedHeader(
@@ -2027,7 +2057,7 @@ OutgoingMessage.prototype.write = function write(
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -2244,7 +2274,7 @@ OutgoingMessage.prototype.end = function end(
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;
@@ -2401,7 +2431,7 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(this: $Node.Outgo
 };
 
 OutgoingMessage.prototype.flushHeaders = function flushHeaders(this: $Node.OutgoingMessage) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (!this._header) {
     this._implicitHeader();
   }

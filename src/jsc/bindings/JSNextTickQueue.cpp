@@ -73,18 +73,6 @@ JSNextTickQueue* JSNextTickQueue::ofSpawnedThread(JSC::ThreadRealmState& state)
     return queue.isCell() ? uncheckedDowncast<JSNextTickQueue>(queue.asCell()) : nullptr;
 }
 
-JSNextTickQueue* JSNextTickQueue::ensureOfSpawnedThread(JSC::JSGlobalObject* globalObject, JSC::ThreadRealmState& state)
-{
-    if (auto* queue = ofSpawnedThread(state)) [[likely]]
-        return queue;
-    auto& vm = JSC::getVM(globalObject);
-    auto* queue = create(globalObject);
-    queue->internalField(1).set(vm, queue, jsUndefined());
-    queue->discard(vm);
-    state.asyncContextData->putInternalField(vm, 1, queue);
-    return queue;
-}
-
 void JSNextTickQueue::discard(JSC::VM& vm)
 {
     internalField(0).set(vm, this, jsNumber(0));
@@ -117,16 +105,8 @@ void JSNextTickQueue::drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
         MarkedArgumentBuffer drainArgs;
         JSC::call(globalObject, drainFn, drainArgs, "Failed to drain next tick queue"_s);
         auto* exception = scope.exception();
-        if (!exception) {
-            if (!JSC::threadsEnabled() || !vm.isThreadVM()) [[likely]]
-                return;
-            // The function of internal/process/thread_ticks leaves the microtasks to its caller.
-            vm.drainMicrotasks();
-            RETURN_IF_EXCEPTION(scope, );
-            if (isEmpty())
-                return;
-            continue;
-        }
+        if (!exception)
+            return;
         // A termination stays pending for the caller.
         if (!scope.tryClearException())
             return;

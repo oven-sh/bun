@@ -2,7 +2,8 @@
 
 /** False on the thread that made the realm, which may be a Worker's. */
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread", 0);
-/** Without this, an object that is not native is of all Threads that share the VM that allocated it. */
+const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsFunctionBecomeOwner", 0);
+/** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
 const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionTakeOwnership", 1);
 /** `takeOwnership` of an object that `callOnThreadOf` may be given. */
 const markAsOfThisThread: (object: object) => void = $newCppFunction(
@@ -10,7 +11,7 @@ const markAsOfThisThread: (object: object) => void = $newCppFunction(
   "jsFunctionMarkAsOfThisThread",
   1,
 );
-const isOfAnotherThread: (value: unknown) => boolean = $newCppFunction(
+const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $newCppFunction(
   "InternalThreads.cpp",
   "jsFunctionIsOfAnotherThread",
   1,
@@ -27,57 +28,96 @@ const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
   1,
 );
 /** A JSNextTickQueue, whose field 1 is for this module. */
-const tickQueueOfSpawnedThread: () => any = $newCppFunction(
-  "InternalThreads.cpp",
-  "jsFunctionTickQueueOfSpawnedThread",
-  0,
-);
+const createTickQueue: () => any = $newCppFunction("InternalThreads.cpp", "jsFunctionCreateTickQueue", 0);
 /** In place of a change to Error.prepareStackTrace and Error.stackTraceLimit, which other threads would see. */
 const captureCallSites: (limit: number, below: Function) => any[] = $newCppFunction(
   "FormatStackTraceForJS.cpp",
   "jsFunctionCaptureCallSites",
   2,
 );
+const callLock: (object: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionLockForBuiltinModule", 1);
+const callUnlock: typeof callLock = $newCppFunction("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule", 1);
+const asyncContextOfMainThread: typeof $asyncContext = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsFunctionAsyncContextOfMainThread",
+  0,
+)();
+
 /** Many objects have the same lock. Until `unlock`: call nothing of the program, load no module, lock no other object. */
-const lock: (object: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionLockForBuiltinModule", 1);
-const unlock: (object: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule", 1);
+const lock = IS_COMPILED_AHEAD_OF_TIME ? (object: unknown): void => $lockForLibrary(object) : callLock;
+const unlock = IS_COMPILED_AHEAD_OF_TIME ? (object: unknown): void => $unlockForLibrary(object) : callUnlock;
 
 const SafeWeakMap = WeakMap;
 const WeakMapPrototypeGet = WeakMap.prototype.get;
 const WeakMapPrototypeSet = WeakMap.prototype.set;
 
-/** It is dropped when the thread ends. */
-interface SpawnedThread {
+const kOwnsNothing = -1;
+
+/** Only its thread uses it, and it is dropped when that ends. What is not needed for each tick or request goes into `values`. */
+class ThreadState {
+  /** The main thread gets its own with the first tick. */
   tickQueue: any;
-  asyncContext: typeof $asyncContext;
-  firstTick: import("./process/thread_ticks").QueuedTick | undefined;
-  lastTick: import("./process/thread_ticks").QueuedTick | undefined;
-  values: WeakMap<object, object>;
+  ring: import("./process/tick_ring").Ring;
+  owner: number;
+  values: WeakMap<object, object> | undefined;
+  ofHttpOutgoing: object | undefined;
+  ofHttpServer: object | undefined;
+
+  constructor(tickQueue: any) {
+    this.tickQueue = tickQueue;
+    this.ring = {
+      read: undefined,
+      write: undefined,
+      spare: 0,
+      willDropFreeTicks: false,
+      beforeRead: undefined,
+      pushWithInitHooks: undefined,
+    };
+    this.owner = kOwnsNothing;
+    this.values = undefined;
+    this.ofHttpOutgoing = undefined;
+    this.ofHttpServer = undefined;
+  }
 }
 
-const valuesOfMainThread = new SafeWeakMap<object, object>();
+const mainThread = new ThreadState(undefined);
 const objectsOfEveryThread = new SafeWeakMap<object, true>();
 
-function spawnedThread(): SpawnedThread | undefined {
-  const tickQueue = tickQueueOfSpawnedThread();
-  if (tickQueue === undefined) return undefined;
-  let thread = $getInternalField(tickQueue, 1) as SpawnedThread | undefined;
-  if (thread === undefined) {
-    thread = {
-      tickQueue,
-      asyncContext: $asyncContext,
-      firstTick: undefined,
-      lastTick: undefined,
-      values: new SafeWeakMap(),
-    };
-    $putInternalField(tickQueue, 1, thread);
+function currentThread(): ThreadState {
+  const context: any = $asyncContext;
+  if (context === asyncContextOfMainThread) return mainThread;
+  const tickQueue: any = $getInternalField(context, 1);
+  if (tickQueue === undefined) {
+    ("unlikely");
+    return createStateOfThread();
   }
+  return $getInternalField(tickQueue, 1) as ThreadState;
+}
+
+function createStateOfThread(): ThreadState {
+  const tickQueue = createTickQueue();
+  const thread = new ThreadState(tickQueue);
+  $putInternalField(tickQueue, 1, thread);
+  // The scheduler sets this field aside with its Thread, and native code finds the queue there.
+  $putInternalField($asyncContext as any, 1, tickQueue);
   return thread;
+}
+
+function noTickWaits(): boolean {
+  const { ring } = currentThread();
+  return ring.read === ring.write;
+}
+
+/** For `$owningThread` of a new object, which `checkOwner` tests faster than what `takeOwnership` notes. */
+function becomeOwner(): number {
+  const thread = currentThread();
+  const { owner } = thread;
+  return owner !== kOwnsNothing ? owner : (thread.owner = ownerOfNewObjects());
 }
 
 /** What `create` answered when this thread first asked with it. */
 function ofThread<T extends object>(create: () => T): T {
-  const values = spawnedThread()?.values ?? valuesOfMainThread;
+  const values = (currentThread().values ??= new SafeWeakMap());
   let value = WeakMapPrototypeGet.$call(values, create);
   if (value === undefined) WeakMapPrototypeSet.$call(values, create, (value = create()));
   return value;
@@ -113,8 +153,16 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
 }
 
 /** For what goes on working from an event loop, where no Lock of the program can cover it. */
-function checkOwner(object: unknown, what: string): void {
-  if (isOfAnotherThread(object) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
+function checkOwner(object: any, what: string): void {
+  const owner = object?.$owningThread;
+  if (owner !== currentThread().owner) {
+    ("unlikely");
+    checkOtherOwner(object, owner, what);
+  }
+}
+
+function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
+  if (isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 
@@ -128,7 +176,7 @@ const threadsInListen = new SafeWeakMap<object, object | undefined>();
 function guardListen(prototype: { listen: (...args: any[]) => any }): void {
   const unguarded = prototype.listen;
   function listen(this: object, ...args: any[]) {
-    const self = spawnedThread() ?? valuesOfMainThread;
+    const self = currentThread();
     const earlier = exclusively(() => {
       const found = WeakMapPrototypeGet.$call(threadsInListen, this);
       if (found === undefined) WeakMapPrototypeSet.$call(threadsInListen, this, self);
@@ -148,6 +196,8 @@ function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
 
+export type { ThreadState };
+
 export default {
   onSpawnedThread,
   takeOwnership,
@@ -155,7 +205,11 @@ export default {
   isOfAnotherThread,
   callOnThreadOf,
   leavesCallToItsThread,
-  spawnedThread,
+  mainThread,
+  asyncContextOfMainThread,
+  currentThread,
+  noTickWaits,
+  becomeOwner,
   ofThread,
   perThread,
   lock,

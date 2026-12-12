@@ -132,6 +132,15 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject*
         }
         if (objectPrototype->getDirect(vm, identifier)) [[unlikely]]
             return JSValue::encode(jsUndefined());
+        // putDirect() would lock an object that no other thread has yet.
+        if (JSC::threadsEnabled() && index < inlineCapacity && !headers->structure()->isDictionary()) [[unlikely]] {
+            PropertyOffset offset;
+            if (Structure* next = Structure::addPropertyTransitionToExistingStructure(headers->structure(), identifier, 0, offset)) {
+                headers->putDirectOffset(vm, offset, value);
+                headers->setStructure(vm, next);
+                continue;
+            }
+        }
         headers->putDirect(vm, identifier, value, 0);
     }
 

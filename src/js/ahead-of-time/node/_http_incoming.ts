@@ -29,6 +29,9 @@ const {
   asyncContext,
   ticksAreUnseen,
 } = require("internal/process/next_tick_queue");
+const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
+const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
+const noTickWaits = USES_THREADS ? require("internal/threads").noTickWaits : (undefined as never);
 
 const http = require("internal/http");
 const {
@@ -247,7 +250,7 @@ function IncomingMessage(
   nativeSocket: $Node.HttpServerSocket | undefined = undefined,
   nativeHighWaterMark: number | undefined = undefined,
 ) {
-  if (USES_THREADS) require("internal/threads").takeOwnership(this);
+  if (USES_THREADS) this.$owningThread = becomeOwner();
   const isFromNativeServer = socket === kMadeOverHandle;
   const isUnreadFromNativeServer =
     isFromNativeServer &&
@@ -1190,7 +1193,7 @@ function resumeUnwatched(req: $Node.IncomingMessage, state: $Node.ReadableState)
     return finishResume(req, state);
   }
   state[kState] = kFlagsReading | 0;
-  if (ring.read === ring.write) endUnwatched(req);
+  if (USES_THREADS ? noTickWaits() : ring.read === ring.write) endUnwatched(req);
   else enqueueTick1(endUnwatched, req);
 }
 
@@ -1226,7 +1229,7 @@ function endUnwatched(req: $Node.IncomingMessage) {
     queueTick3(destroyUnwatched, req, state, undefined);
     throw error;
   }
-  if (ring.read === ring.write && ticksAreUnseen()) destroyUnwatched(req, state, held);
+  if ((USES_THREADS ? noTickWaits() : ring.read === ring.write) && ticksAreUnseen()) destroyUnwatched(req, state, held);
   else queueTick3(destroyUnwatched, req, state, held);
 }
 
@@ -1381,7 +1384,8 @@ function closeUnwatched(self: $Node.IncomingMessage) {
   if (ProcessNextTick !== originalNextTick) {
     ("unlikely");
     ProcessNextTick(emitCloseUnwatched, self);
-  } else if (ring.read === ring.write && ticksAreUnhooked()) emitCloseAsked(self, state);
+  } else if ((USES_THREADS ? noTickWaits() : ring.read === ring.write) && ticksAreUnhooked())
+    emitCloseAsked(self, state);
   else enqueueTick1(emitCloseUnwatched, self);
 }
 
@@ -1405,10 +1409,11 @@ function emitCloseAsked(req: $Node.IncomingMessage, state: $Node.ReadableState) 
 }
 
 function takeCloseTick(req: $Node.IncomingMessage): boolean {
-  const tick = ring.read!;
+  const ticks = USES_THREADS ? currentThread().ring : ring;
+  const tick = ticks.read!;
   if (
-    tick === ring.write ||
-    tick.next !== ring.write ||
+    tick === ticks.write ||
+    tick.next !== ticks.write ||
     tick.callback !== closeUnwatched ||
     tick.first !== req ||
     ProcessNextTick !== originalNextTick ||
@@ -1426,7 +1431,7 @@ function takeCloseTick(req: $Node.IncomingMessage): boolean {
   if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state))) return false;
   if (!isCloseUnheard(req)) return false;
   state[kState] |= kClosed | kCloseEmitted;
-  ring.read = tick.next;
+  ticks.read = tick.next;
   tick.callback = undefined;
   tick.frame = undefined;
   tick.first = undefined;
@@ -1729,7 +1734,7 @@ function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
     return releaseParserOnNextTick(req);
   }
   state[kState] = (flags & kDecoding) | kBodyEnded;
-  if (ring.read === ring.write && ticksAreUnseen()) {
+  if ((USES_THREADS ? noTickWaits() : ring.read === ring.write) && ticksAreUnseen()) {
     try {
       releaseParserOnNextTick(req);
     } catch (error) {
@@ -1795,13 +1800,14 @@ function destroyEndedRequest(state: $Node.ReadableState, stream: $Node.Readable)
     closeAsDestroyDoes(req, state);
     return true;
   }
-  const tick = ring.read!;
+  const ticks = USES_THREADS ? currentThread().ring : ring;
+  const tick = ticks.read!;
   if (
-    tick !== ring.write &&
-    tick.next === ring.write &&
+    tick !== ticks.write &&
+    tick.next === ticks.write &&
     tick.callback === clearServerParserIncoming &&
     tick.second === req &&
-    tick.frame === $getInternalField(asyncContext, 0)
+    tick.frame === $getInternalField(USES_THREADS ? $asyncContext : asyncContext, 0)
   ) {
     tick.callback = releaseParserThenClose;
   } else {

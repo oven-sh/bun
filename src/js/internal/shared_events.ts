@@ -13,6 +13,31 @@ function reset(emitter: any): any {
   return events;
 }
 
+function listWith(list: $Node.Listener[], listener: $Node.Listener, prepend: boolean): ListenerList {
+  const count = list.length;
+  const copy = $newArrayWithSize<$Node.Listener>(count + 1);
+  const shift = prepend ? 1 : 0;
+  copy[prepend ? 0 : count] = listener;
+  for (let i = 0; i < count; i++) copy[i + shift] = list[i];
+  if ((list as ListenerList).warned) (copy as ListenerList).warned = true;
+  return copy;
+}
+
+/** Undefined if it is not in the list. */
+function listWithout(list: $Node.Listener[], listener: $Node.Listener): Listeners {
+  let position = list.length - 1;
+  while (position >= 0 && list[position] !== listener && list[position].listener !== listener) position--;
+  if (position < 0) return undefined;
+  const count = list.length;
+  // As ahead-of-time/node/events.ts does without threads.
+  if (IS_COMPILED_AHEAD_OF_TIME && count === 2) return list[1 - position];
+  const copy = $newArrayWithSize<$Node.Listener>(count - 1);
+  for (let i = 0; i < position; i++) copy[i] = list[i];
+  for (let i = position + 1; i < count; i++) copy[i - 1] = list[i];
+  if ((list as ListenerList).warned) (copy as ListenerList).warned = true;
+  return count === 2 ? copy[0] : copy;
+}
+
 /** Answers the list of `type` if it has more than one listener now, or false if "newListener" has to be emitted first. */
 function add(
   emitter: any,
@@ -21,7 +46,8 @@ function add(
   prepend: boolean,
   isAnnounced: boolean,
 ): ListenerList | undefined | false {
-  lock(emitter);
+  if (IS_COMPILED_AHEAD_OF_TIME) $lockForLibrary(emitter);
+  else lock(emitter);
   try {
     let events = emitter._events;
     if (!events) events = reset(emitter);
@@ -32,16 +58,11 @@ function add(
       emitter._eventsCount++;
       return undefined;
     }
-    const list: ListenerList = prepend ? [listener] : [];
-    if (typeof existing === "function") $arrayPush(list, existing);
-    else {
-      for (let i = 0; i < existing.length; i++) $arrayPush(list, existing[i]);
-      if (existing.warned) list.warned = true;
-    }
-    if (!prepend) $arrayPush(list, listener);
-    return (events[type] = list);
+    if (typeof existing === "function") return (events[type] = prepend ? [listener, existing] : [existing, listener]);
+    return (events[type] = listWith(existing, listener, prepend));
   } finally {
-    unlock(emitter);
+    if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);
+    else unlock(emitter);
   }
 }
 
@@ -52,7 +73,8 @@ function remove(
   listener: $Node.Listener,
   keepsKeys: (emitter: any) => unknown,
 ): Function | undefined {
-  lock(emitter);
+  if (IS_COMPILED_AHEAD_OF_TIME) $lockForLibrary(emitter);
+  else lock(emitter);
   try {
     const events = emitter._events;
     if (events === undefined) return undefined;
@@ -66,16 +88,13 @@ function remove(
       else delete events[type];
       return events.removeListener !== undefined ? (existing.listener ?? listener) : undefined;
     }
-    let position = existing.length - 1;
-    while (position >= 0 && existing[position] !== listener && existing[position].listener !== listener) position--;
-    if (position < 0) return undefined;
-    const list: ListenerList = [];
-    for (let i = 0; i < existing.length; i++) if (i !== position) $arrayPush(list, existing[i]);
-    if (existing.warned) list.warned = true;
-    events[type] = list.length === 1 ? list[0] : list;
+    const rest = listWithout(existing, listener);
+    if (rest === undefined) return undefined;
+    events[type] = rest;
     return events.removeListener !== undefined ? (listener.listener ?? listener) : undefined;
   } finally {
-    unlock(emitter);
+    if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);
+    else unlock(emitter);
   }
 }
 

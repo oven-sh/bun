@@ -39,6 +39,8 @@ const {
 const { addAbortListener } = require("internal/abort_listener");
 const shared = require("internal/shared");
 const { resistStopPropagation } = shared;
+const addUnderLock = USES_THREADS ? require("internal/shared_events").add : (undefined as never);
+const removeUnderLock = USES_THREADS ? require("internal/shared_events").remove : (undefined as never);
 
 const types = require("node:util/types");
 let inspect: ((value: unknown, opts?: object) => string) | undefined;
@@ -569,11 +571,10 @@ function addListenerAmongThreads(
   fn: $Node.Listener,
   prepend: boolean,
 ): void {
-  const { add } = require("internal/shared_events");
-  let handlers = add(target, type, fn, prepend, false);
+  let handlers = addUnderLock(target, type, fn, prepend, false);
   if (handlers === false) {
     target.emit("newListener", type, fn.listener ?? fn);
-    handlers = add(target, type, fn, prepend, true);
+    handlers = addUnderLock(target, type, fn, prepend, true);
   }
   if (!handlers) return;
   const m = _getMaxListeners(target);
@@ -694,11 +695,10 @@ function _onceWrap(
   const wrapped = function onceWrapper() {
     if (!fired) {
       if (USES_THREADS) {
-        const { lock, unlock } = require("internal/threads");
-        lock(wrapped);
+        $lockForLibrary(wrapped);
         const hasFiredMeanwhile = fired;
         fired = true;
-        unlock(wrapped);
+        $unlockForLibrary(wrapped);
         if (hasFiredMeanwhile) return;
       }
       fired = true;
@@ -781,7 +781,7 @@ const removeListener = function removeListener(
   }
 
   if (USES_THREADS) {
-    const removed = require("internal/shared_events").remove(this, type, listener, keepsKeys);
+    const removed = removeUnderLock(this, type, listener, keepsKeys);
     if (removed !== undefined) this.emit("removeListener", type, removed);
     return this;
   }

@@ -54,6 +54,8 @@ pub(in crate::check) struct WrittenStores<'s> {
     prototype_functions: &'s [(FnId, SymbolId)],
     /// Literals that become prototype objects by a name: `methods` of `constructor.prototype = methods`.
     named_prototype_literals: &'s [ExprId],
+    /// The keys of `constructor.prototype[key] = value`.
+    computed_prototype_keys: &'s [(SymbolId, ExprId)],
 }
 
 impl<'s> Program<'s> {
@@ -174,6 +176,16 @@ impl<'s> WrittenStores<'s> {
         self.binding_stores
     }
 
+    pub(super) fn computed_prototype_keys_of(
+        &self,
+        constructor: SymbolId,
+    ) -> &'s [(SymbolId, ExprId)] {
+        let keys = self.computed_prototype_keys;
+        let start = keys.partition_point(|key| key.0 < constructor);
+        let len = keys[start..].partition_point(|key| key.0 == constructor);
+        &keys[start..start + len]
+    }
+
     fn find_only_constructor_of(&self, function: FnId) -> Option<SymbolId> {
         let functions = self.prototype_functions;
         let start = functions.partition_point(|held| held.0 < function);
@@ -201,6 +213,7 @@ impl<'s> Checker<'_, 's> {
         let mut stored_into_this = Vec::new();
         let mut binding_stores = Vec::new();
         let mut named_prototype_literals = Vec::new();
+        let mut computed_prototype_keys = Vec::new();
         for &assign in expressions.of(ExprTag::Assign) {
             let ExprKind::Assign { op, target, value } = hir[assign].kind else {
                 continue;
@@ -209,8 +222,18 @@ impl<'s> Checker<'_, 's> {
             if is_unreached || self.is_dead_expression(file, assign) {
                 continue;
             }
-            let Some((object, MemberKey::Name(name))) = hir.member_key(target) else {
-                continue;
+            let (object, name) = match hir.member_key(target) {
+                Some((object, MemberKey::Name(name))) => (object, name),
+                Some((object, MemberKey::Computed(key))) => {
+                    let object = hir.skip_type_assertions(object);
+                    let object =
+                        find_prototype_object_held_by(hir, bound, object).unwrap_or(object);
+                    if let Some(symbol) = prototype_object_symbol(hir, bound, object) {
+                        computed_prototype_keys.push((symbol, key));
+                    }
+                    continue;
+                }
+                Some((_, MemberKey::PrivateName(_))) | None => continue,
             };
             if name == known::__proto__ {
                 continue;
@@ -282,6 +305,7 @@ impl<'s> Checker<'_, 's> {
         prototype_functions.dedup();
         named_prototype_literals.sort_numbers();
         named_prototype_literals.dedup();
+        computed_prototype_keys.shared_sort_unstable_by_key(|&key| key);
         *self
             .p
             .aot_written_stores_of(file)
@@ -290,6 +314,7 @@ impl<'s> Checker<'_, 's> {
                 binding_stores: list_in(self.arena, &binding_stores),
                 prototype_functions: list_in(self.arena, &prototype_functions),
                 named_prototype_literals: list_in(self.arena, &named_prototype_literals),
+                computed_prototype_keys: list_in(self.arena, &computed_prototype_keys),
             })
     }
 }
@@ -1761,7 +1786,7 @@ pub(super) fn bound_symbol(hir: &hir::File<'_>, bound: &Bound<'_>, e: ExprId) ->
     }
 }
 
-pub(super) fn prototype_object_symbol(
+fn prototype_object_symbol(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     object: ExprId,

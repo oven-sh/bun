@@ -5,14 +5,13 @@ use super::answers::{
 use super::class_stores::{
     BindingStore, BindingStoreKind, DefinedName, StoreForm, StoreIndex, ThisOwner, WrittenStores,
     find_prototype_object_held_by, find_stored_function, is_prototype_property,
-    prototype_object_symbol,
 };
 use super::queries::Queries;
 use crate::atom::{Atom, known};
 use crate::bind::decorator_metadata::is_legacy_decorated_member;
 use crate::bind::{Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, ExprTag, Flags, FnId, FnKind, MemberId, MemberKey, MemberKind,
+    self, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKey, MemberKind,
     ModifierKind, PatKind, PropKey, TypeNodeId, has_body,
 };
 use crate::program::{FileId, Sym};
@@ -160,21 +159,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         constructor: Option<SymbolId>,
     ) -> FxHashSet<Atom> {
         let mut names = FxHashSet::default();
-        let Some(constructor) = constructor else {
-            return names;
-        };
-        let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        let expressions = self.c.exprs_by_kind(file);
-        for &assign in expressions.of(ExprTag::Assign) {
-            let ExprKind::Assign { target, .. } = hir[assign].kind else {
-                continue;
-            };
-            let Some((object, MemberKey::Computed(key))) = hir.member_key(target) else {
-                continue;
-            };
-            let object = hir.skip_type_assertions(object);
-            let object = find_prototype_object_held_by(hir, bound, object).unwrap_or(object);
-            if prototype_object_symbol(hir, bound, object) == Some(constructor) {
+        if let Some(constructor) = constructor {
+            let stores = self.c.written_stores(file);
+            for &(_, key) in stores.computed_prototype_keys_of(constructor) {
                 names.extend(self.symbol_member_name(file, key));
             }
         }

@@ -344,6 +344,9 @@ impl FlowIndexes {
 struct FlowRuns {
     file: Option<FileId>,
     index: Arc<FlowRunsIndex>,
+    /// For the keys that concern names, and for those that concern accesses: how many of the first n keys are left without the
+    /// settled ones at their end. Keys only become settled, so an entry only moves down.
+    unsettled_keys: [Vec<u32>; 2],
     /// Indexed like `FlowRunsIndex::nodes`: the last node at or before this one in its run that can be a call
     /// that isn't idle, or `u32::MAX`, each combined with its own index by an exclusive or, so that the list begins with zeros.
     /// Calls only become idle, so an entry only moves down.
@@ -379,9 +382,9 @@ pub(super) struct FlowRunsIndex {
     /// lead up to it in its run, with nothing else that concerns `x` in between, calls aside. For
     /// any other entry: the entry itself. See `skip_compound_assignments`.
     first_compound_assignment: Vec<u32>,
-    /// The assignments at which a walk resolves the name of a key, in ascending order.
-    computed_key_nodes: Vec<u32>,
-    computed_key_nodes_about_names: Vec<u32>,
+    /// The assignments at which a walk resolves the name of a key, in ascending order, and the key.
+    computed_key_nodes: Vec<(u32, ExprId)>,
+    computed_key_nodes_about_names: Vec<(u32, ExprId)>,
     /// The array mutations, sorted: the `root_key` of the array, or 0 if that doesn't tell whose it
     /// is, and the node. A walk for a reference of an automatic type may have something to do at
     /// each with its root, and at each with 0.
@@ -423,7 +426,7 @@ impl FlowRunsIndex {
     }
 
     /// The last node up to `flow` and the first node after it at which a walk for `reference` has
-    /// something to do, calls aside. 0 and `u32::MAX` if there is none.
+    /// something to do, calls and `keys_around` aside. 0 and `u32::MAX` if there is none.
     fn nodes_about(&self, root: u32, reference: &Reference, flow: FlowId) -> (u32, u32) {
         let (mut last, mut next) = (0, u32::MAX);
         let mut look_at = |first: u32| {
@@ -474,18 +477,24 @@ impl FlowRunsIndex {
                 next = next.min(node);
             }
         }
-        let keys = match reference.path.is_empty() {
-            true => &self.computed_key_nodes_about_names,
-            false => &self.computed_key_nodes,
-        };
-        let after = keys.partition_point(|&node| node <= flow.0);
-        if let Some(&node) = keys[..after].last() {
-            last = last.max(node);
-        }
-        if let Some(&node) = keys.get(after) {
-            next = next.min(node);
-        }
         (last, next)
+    }
+
+    /// The last assignment up to `flow` and the first one after it at which a walk for `reference` has a key to name.
+    /// 0 and `u32::MAX` if there is none.
+    fn keys_around(&self, reference: &Reference, flow: FlowId) -> (u32, u32) {
+        let keys = self.computed_keys(!reference.path.is_empty());
+        let after = keys.partition_point(|key| key.0 <= flow.0);
+        let last = keys[..after].last().map_or(0, |key| key.0);
+        let next = keys.get(after).map_or(u32::MAX, |key| key.0);
+        (last, next)
+    }
+
+    fn computed_keys(&self, concern_accesses: bool) -> &[(u32, ExprId)] {
+        match concern_accesses {
+            true => &self.computed_key_nodes,
+            false => &self.computed_key_nodes_about_names,
+        }
     }
 }
 
@@ -1050,7 +1059,7 @@ trait NarrowingSubjects {
     }
     /// Called for a key whose name can only be resolved by a query (`is_computed_key`). Returns
     /// true to bail out.
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool;
+    fn bails_on_computed_key(&mut self, key: ExprId, resolves: ResolvesKey) -> bool;
     /// Called when the test has a `&&` or `||`, for which `narrow` returns the union of two types
     /// narrowed from its input. For a reference that isn't a subject, that's
     /// `getUnionType([t, t])`, which is errorType if `t` is a name's error type and neverType if
@@ -1088,7 +1097,7 @@ impl NarrowingSubjects for TestSubjects {
         self.state & TestSubjects::ANYTHING != 0
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self, _: ExprId, _: ResolvesKey) -> bool {
         self.state |= TestSubjects::ANYTHING;
         true
     }
@@ -1133,7 +1142,7 @@ impl NarrowingSubjects for FirstNarrowingNodes<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self, _: ExprId, resolves: ResolvesKey) -> bool {
         self.5.state |= TestSubjects::ANYTHING;
         self.2 = self.2.max(resolves);
         false
@@ -1164,7 +1173,7 @@ impl NarrowingSubjects for CallStatementSubjects<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self, _: ExprId, resolves: ResolvesKey) -> bool {
         self.3 = self.3.max(resolves);
         false
     }
@@ -1180,8 +1189,8 @@ struct AssignmentSubjects<'a> {
     assignments: &'a mut Vec<(u32, u32, u32)>,
     /// The node concerns the root whatever the reference's first property is.
     ignores_property: bool,
-    resolves_key: bool,
-    resolves_key_for_names: bool,
+    keys: &'a mut Vec<(u32, ExprId)>,
+    keys_about_names: &'a mut Vec<(u32, ExprId)>,
 }
 
 impl NarrowingSubjects for AssignmentSubjects<'_> {
@@ -1196,9 +1205,11 @@ impl NarrowingSubjects for AssignmentSubjects<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
-        self.resolves_key = true;
-        self.resolves_key_for_names |= resolves == ResolvesKey::Always;
+    fn bails_on_computed_key(&mut self, key: ExprId, resolves: ResolvesKey) -> bool {
+        self.keys.push((self.node, key));
+        if resolves == ResolvesKey::Always {
+            self.keys_about_names.push((self.node, key));
+        }
         false
     }
 
@@ -1219,7 +1230,7 @@ impl NarrowingSubjects for MutationSubjects<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self, _: ExprId, _: ResolvesKey) -> bool {
         self.concerns_anything = true;
         true
     }
@@ -2408,7 +2419,17 @@ impl<'p, 's> Checker<'p, 's> {
                     self.hir(decl_file)[initializer].kind,
                     ExprKind::String(_) | ExprKind::Number(_)
                 )
+                || constant.annotation.is_none()
+                    && constant.variable.is_some()
+                    && self.is_symbol_or_symbol_for_call(decl_file, initializer)
                 || self.cached_type_of_expr(decl_file, initializer).is_some())
+    }
+
+    /// Not in tsgo. True if `literal_key` of `index` resolves nothing.
+    fn is_name_of_key_settled(&mut self, file: FileId, index: ExprId) -> bool {
+        is_parenthesized(self.hir(file), index)
+            || (self.key_constant(file, index))
+                .is_none_or(|constant| self.is_name_of_key_constant_settled(&constant))
     }
 
     /// The rest of `tryGetNameFromEntityNameExpression`.
@@ -3763,7 +3784,7 @@ impl<'p, 's> Checker<'p, 's> {
                     for (side, other) in [(l, r), (r, l)] {
                         if let ExprKind::Index { index, .. } = hir.checked_kind(side)
                             && Self::is_computed_key(trees, index)
-                            && about.bails_on_computed_key(ResolvesKey::Always)
+                            && about.bails_on_computed_key(index, ResolvesKey::Always)
                         {
                             return;
                         }
@@ -4015,7 +4036,8 @@ impl<'p, 's> Checker<'p, 's> {
                     } else {
                         ResolvesKey::ForAccess
                     };
-                    if Self::is_computed_key(trees, index) && about.bails_on_computed_key(resolves)
+                    if Self::is_computed_key(trees, index)
+                        && about.bails_on_computed_key(index, resolves)
                     {
                         return;
                     }
@@ -10138,6 +10160,9 @@ impl<'p, 's> Checker<'p, 's> {
         if is_automatic {
             last_related = last_related.max(runs.last_mutation_about(root, flow.0));
         }
+        let last_key = self.find_last_unsettled_key(file, !reference.path.is_empty(), flow.0);
+        last_related = last_related.max(last_key);
+        let runs = &self.flow_memo.runs;
         let position = runs.position[flow.idx()];
         let start = runs.nodes[position as usize].run_start;
         let up_to_here = &runs.nodes[start as usize..=position as usize];
@@ -10316,6 +10341,7 @@ impl<'p, 's> Checker<'p, 's> {
             return 0;
         };
         let (_, next_related) = runs.nodes_about(root, reference, edge);
+        let next_related = next_related.min(runs.keys_around(reference, edge).1);
         let mut count = later.partition_point(|later| later.0 < next_related);
         let position = runs.position[edge.idx()];
         let start = runs.nodes[position as usize].run_start;
@@ -10376,6 +10402,38 @@ impl<'p, 's> Checker<'p, 's> {
         (found != u32::MAX).then_some(found)
     }
 
+    /// FOR SPEED. Returns the last assignment up to `up_to` at which a walk has a key to name whose name isn't settled, or 0.
+    /// Where it is settled, only the walks that `FlowRunsIndex::nodes_about` finds have something to do. Without this, n
+    /// assignments `F.prototype[k] = ..` take n * n steps.
+    fn find_last_unsettled_key(&mut self, file: FileId, concern_accesses: bool, up_to: u32) -> u32 {
+        let list = usize::from(concern_accesses);
+        let keys = self.flow_memo.runs.computed_keys(concern_accesses);
+        let count = keys.partition_point(|key| key.0 <= up_to);
+        let mut left = count;
+        let found = loop {
+            let runs = &self.flow_memo.runs;
+            let known = runs.unsettled_keys[list][left] as usize;
+            if known != left {
+                left = known;
+                continue;
+            }
+            let Some(last) = left.checked_sub(1) else {
+                break 0;
+            };
+            let (node, key) = runs.computed_keys(concern_accesses)[last];
+            if !self.is_name_of_key_settled(file, key) {
+                break node;
+            }
+            self.flow_memo.runs.unsettled_keys[list][left] = last as u32;
+        };
+        let mut at = count;
+        while at != left {
+            let known = &mut self.flow_memo.runs.unsettled_keys[list][at];
+            at = std::mem::replace(known, left as u32) as usize;
+        }
+        found
+    }
+
     #[inline(never)]
     fn index_flow_runs(&mut self, file: FileId) {
         let index = match self.indexes_of_parts(file) {
@@ -10385,6 +10443,9 @@ impl<'p, 's> Checker<'p, 's> {
         self.flow_memo.runs = FlowRuns {
             file: Some(file),
             last_busy_call: vec![0; index.nodes.len()],
+            unsettled_keys: [false, true].map(|concern_accesses| {
+                (0..=index.computed_keys(concern_accesses).len() as u32).collect()
+            }),
             index,
         };
     }
@@ -10461,8 +10522,8 @@ impl<'p, 's> Checker<'p, 's> {
                 node: i as u32,
                 assignments: &mut assignments,
                 ignores_property: false,
-                resolves_key: false,
-                resolves_key_for_names: false,
+                keys: &mut computed_key_nodes,
+                keys_about_names: &mut computed_key_nodes_about_names,
             };
             let declared = match target {
                 FlowTarget::Expr(e) => {
@@ -10487,12 +10548,6 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 about.ignores_property = true;
                 self.note_chain(trees, expr, false, TestSubjects::NO_PROPERTY, about);
-            }
-            if about.resolves_key {
-                computed_key_nodes.push(i as u32);
-            }
-            if about.resolves_key_for_names {
-                computed_key_nodes_about_names.push(i as u32);
             }
         }
         assignments.sort_by_u64(|&(root, first, _)| number_of_pair(root, first));
@@ -10544,7 +10599,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let earlier = assignments[at - 1];
                 let (from, to) = (position[earlier.2 as usize], position[node as usize]);
                 let count_up_to = |node| assignments.partition_point(|&it| it <= (root, 0, node));
-                let count_keys_up_to = |node| computed_key_nodes.partition_point(|&it| it <= node);
+                let count_keys_up_to = |node| computed_key_nodes.partition_point(|it| it.0 <= node);
                 if earlier.0 == root
                     && from < to
                     && nodes[from as usize].run_start == nodes[to as usize].run_start

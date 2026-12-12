@@ -80,7 +80,7 @@ impl NarrowingSubjects for TestRoots {
         }
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self, _: ExprId, _: ResolvesKey) -> bool {
         self.concerns_anything = true;
         true
     }
@@ -580,8 +580,12 @@ impl Checker<'_, '_> {
         let around = |flow: u32| {
             let (last_assignment, next_assignment) =
                 runs.nodes_about(root, reference, FlowId(flow));
+            let (last_key, next_key) = runs.keys_around(reference, FlowId(flow));
             let (last, next) = index.find_tests_and_calls_around(root, start, flow);
-            (last.max(last_assignment), next.min(next_assignment))
+            (
+                last.max(last_assignment).max(last_key),
+                next.min(next_assignment).min(next_key),
+            )
         };
         let (mut least, next) = around(edge.0);
         let mut label = index.enclosing_loop[edge.idx()];
@@ -662,6 +666,8 @@ impl Checker<'_, '_> {
         };
         let (last_assignment, _) =
             (self.flow_memo.runs).nodes_about(root, reference, FlowId(up_to));
+        let last_key = self.find_last_unsettled_key(file, !reference.path.is_empty(), up_to);
+        let last_assignment = last_assignment.max(last_key);
         let is_automatic = self.is_automatic_type(walk.declared);
         let last_change = match is_automatic {
             true => last_assignment.max(self.flow_memo.runs.last_mutation_about(root, up_to)),

@@ -477,6 +477,26 @@ fn read_from_bun_check<T: Send + Sync>(
     result.into_inner().expect("`bun check` loads the program")
 }
 
+/// How many flow walks `bun check` of the project takes on one thread, and the codes of what it reports.
+pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let walks = AtomicU64::new(0);
+    // One task checks the files, and its count is that of all of them so far.
+    let after_file = |checker: &mut Checker<'_, '_>, _: FileId| {
+        walks.fetch_max(checker.count_walks(), Ordering::Relaxed);
+    };
+    let request = Request {
+        after_file: Some(&after_file),
+        ..check_request()
+    };
+    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let codes = report.diagnostics.iter().map(|it| it.code).collect();
+    (walks.into_inner(), codes)
+}
+
 pub(super) fn from_bun_check<T: Send + Sync>(
     files: &[(&str, &str)],
     read: impl Fn(&Files<'_>) -> T + Sync,

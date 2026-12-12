@@ -4,6 +4,7 @@
 //! the main thread or the Worker that started the first of them. JavaScriptCore runs many Threads
 //! on each, and runs the event loop only for one that has started something on it.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -21,10 +22,11 @@ use super::settings::SharedSettings;
 use super::{Blocking, Owner};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{
-    ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine, isBunTest, runtime_hooks,
+    ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine, isBunTest,
+    runtime_hooks,
 };
 use crate::webcore::DomContext;
-use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
+use crate::{ContextId, JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
 
 unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
@@ -534,39 +536,71 @@ unsafe extern "C" fn Bun__JSThreads__setThreadAside(function: *const c_void) {
 }
 
 pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
-    let flags = [
-        &vm.is_inside_deferred_task_queue,
-        &vm.suppress_microtask_drain,
-        &vm.is_handling_uncaught_exception,
-        &vm.is_in_on_resolve,
-        &vm.is_ending_js_thread,
-        &vm.had_errors,
-    ];
-    let values = flags.map(|flag| flag.take());
-    let context = vm.entered_context.take();
-    let count = vm.event_loop().entered_event_loop_count.replace(1);
-    let shell_depth = cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take());
-    let error_handler = UnhandledRejectionScope {
-        ctx: vm.on_unhandled_rejection_ctx.take(),
-        on_unhandled_rejection: vm.on_unhandled_rejection.replace(on_unhandled_error),
-        count: vm.unhandled_error_counter.take(),
-    };
-    let exception_list = vm.on_unhandled_rejection_exception_list.take();
-    let replace_pass = |pass| runtime_hooks().map_or(pass, |it| (it.replace_matcher_pass)(pass));
-    let pass = replace_pass(core::ptr::null());
+    let state = StateSetAside::take(vm);
     let result = f();
-    replace_pass(pass);
-    vm.on_unhandled_rejection_exception_list.set(exception_list);
-    error_handler.apply(vm);
-    if let Some(depth) = shell_depth {
-        super::DEBUG_SHELL_DEPTH.set(depth);
-    }
-    vm.event_loop().entered_event_loop_count.set(count);
-    vm.entered_context.set(context);
-    for (flag, value) in flags.into_iter().zip(values) {
-        flag.set(value);
-    }
+    state.put_back(vm);
     result
+}
+
+/// What the running Thread has in the `VirtualMachine` that it shares with others.
+struct StateSetAside {
+    flags: [bool; 6],
+    entered_context: Option<ContextId>,
+    entered_event_loop_count: isize,
+    shell_depth: Option<usize>,
+    error_handler: UnhandledRejectionScope,
+    exception_list: Option<NonNull<ExceptionList>>,
+    matcher_pass: *const (),
+}
+
+impl StateSetAside {
+    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 6] {
+        [
+            &vm.is_inside_deferred_task_queue,
+            &vm.suppress_microtask_drain,
+            &vm.is_handling_uncaught_exception,
+            &vm.is_in_on_resolve,
+            &vm.is_ending_js_thread,
+            &vm.had_errors,
+        ]
+    }
+
+    fn replace_matcher_pass(pass: *const ()) -> *const () {
+        runtime_hooks().map_or(pass, |it| (it.replace_matcher_pass)(pass))
+    }
+
+    fn take(vm: &VirtualMachine) -> Self {
+        Self {
+            flags: Self::flags_of(vm).map(Cell::take),
+            entered_context: vm.entered_context.take(),
+            entered_event_loop_count: vm.event_loop().entered_event_loop_count.replace(1),
+            shell_depth: cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take()),
+            error_handler: UnhandledRejectionScope {
+                ctx: vm.on_unhandled_rejection_ctx.take(),
+                on_unhandled_rejection: vm.on_unhandled_rejection.replace(on_unhandled_error),
+                count: vm.unhandled_error_counter.take(),
+            },
+            exception_list: vm.on_unhandled_rejection_exception_list.take(),
+            matcher_pass: Self::replace_matcher_pass(core::ptr::null()),
+        }
+    }
+
+    fn put_back(self, vm: &VirtualMachine) {
+        Self::replace_matcher_pass(self.matcher_pass);
+        vm.on_unhandled_rejection_exception_list
+            .set(self.exception_list);
+        self.error_handler.apply(vm);
+        if let Some(depth) = self.shell_depth {
+            super::DEBUG_SHELL_DEPTH.set(depth);
+        }
+        vm.event_loop()
+            .entered_event_loop_count
+            .set(self.entered_event_loop_count);
+        vm.entered_context.set(self.entered_context);
+        for (flag, value) in Self::flags_of(vm).into_iter().zip(self.flags) {
+            flag.set(value);
+        }
+    }
 }
 
 // HOST_EXPORT(Bun__JSThreads__runEventLoop, c)

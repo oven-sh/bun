@@ -1063,6 +1063,12 @@ impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
     /// `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to, until the poll
     /// is dropped or has another owner.
     pub unsafe fn new(event_loop: EventLoopCtx, fd: Fd, owner: Owner) -> Self {
+        Self(FilePoll::new_in_store(event_loop, fd, owner))
+    }
+}
+
+impl FilePoll {
+    fn new_in_store(event_loop: EventLoopCtx, fd: Fd, owner: Owner) -> ptr::NonNull<FilePoll> {
         if bun_core::js_threads::enabled() && event_loop.is(EventLoopCtxKind::Js) {
             bun_core::js_threads::DID_MAKE_FILE_POLL.set(true);
             event_loop.loop_().try_open();
@@ -1082,14 +1088,15 @@ impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
             #[cfg(not(all(target_os = "macos", debug_assertions)))]
             generation_number: 0,
         };
-        let this = Self(event_loop.file_polls().hive.get_init(poll));
+        let generation_number = poll.generation_number;
+        let slot = event_loop.file_polls().hive.get_init(poll);
         syslog!(
             "FilePoll.init(0x{:x}, generation_number={}, fd={})",
-            this.0.addr(),
-            this.generation_number,
+            slot.addr(),
+            generation_number,
             fd
         );
-        this
+        slot
     }
 }
 

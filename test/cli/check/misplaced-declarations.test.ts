@@ -14,7 +14,8 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 
-// The errors are those of TypeScript 7.0.2, and those of missing names that it doesn't look up.
+// The errors are those of TypeScript 7.1. It checks what a misplaced `return` or `export default` contains, and under
+// `noEmit` it reports the errors of declaration files only if there are no other errors.
 test.concurrent.each<[string, object, Record<string, string>, string[]]>([
   [
     "unused exports in a block",
@@ -55,6 +56,7 @@ N;
     },
     ["main.ts(3,66) TS6196"],
   ],
+  // TypeScript 7.0.2 also reports TS9011 for each parameter, at (1,30) and (2,19).
   [
     "a parameter without a name",
     { isolatedDeclarations: true, declaration: true },
@@ -63,8 +65,10 @@ N;
 export function f(/* a */ "b"): void {}
 `,
     },
-    ["main.ts(1,30) TS9011", "main.ts(1,32) TS1003", "main.ts(2,19) TS9011", "main.ts(2,27) TS1003"],
+    ["main.ts(1,32) TS1003", "main.ts(2,27) TS1003"],
   ],
+  // TypeScript 7.0.2 doesn't report `third`: it looks at the value of a misplaced `return` only to infer a return
+  // type, and nothing asks for that of `g`.
   [
     "a return statement in an ambient function",
     {},
@@ -87,6 +91,7 @@ export {};
       "main.ts(3,34) TS2304",
       "main.ts(4,16) TS1183",
       "main.ts(4,20) TS1036",
+      "main.ts(4,27) TS2304",
     ],
   ],
   [
@@ -119,6 +124,7 @@ export {};
     },
     ["main.ts(1,16) TS1109"],
   ],
+  // TypeScript 7.0.2 also reports TS9039 for `missing`, at (1,30).
   [
     "two implementations, one behind the other",
     { isolatedDeclarations: true, declaration: true },
@@ -131,7 +137,6 @@ export function f() { return [1, f] }
       "main.ts(1,17) TS2323",
       "main.ts(1,17) TS2393",
       "main.ts(1,30) TS2304",
-      "main.ts(1,30) TS9039",
       "main.ts(2,17) TS2323",
       "main.ts(2,17) TS2393",
     ],
@@ -153,6 +158,7 @@ export function f() { return [1, between] }
       "main.ts(3,17) TS2393",
     ],
   ],
+  // TypeScript 7.0.2 also reports TS9039 for `missing`, at (1,31).
   [
     "two implementations of a method",
     { isolatedDeclarations: true, declaration: true },
@@ -160,7 +166,7 @@ export function f() { return [1, between] }
       "main.ts": `export class C { m() { return missing } m() { return [1, 2] } }
 `,
     },
-    ["main.ts(1,18) TS2393", "main.ts(1,31) TS2304", "main.ts(1,31) TS9039", "main.ts(1,41) TS2393"],
+    ["main.ts(1,18) TS2393", "main.ts(1,31) TS2304", "main.ts(1,41) TS2393"],
   ],
   [
     "an implementation behind an overload",

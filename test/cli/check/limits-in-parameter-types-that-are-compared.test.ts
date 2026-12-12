@@ -50,7 +50,7 @@ export const value: Found = 1;
 `;
 const one = "call: (x: IsBee<Ant<string>>) => IsBee<Ant<T>>;";
 const none = "export const none: () => void = (null! as Ant<string>).none;\n";
-const limit = ["value.ts(3,14): error TS2322", "value.ts(3,21): error TS2589"];
+const limit = ["value.ts(3,14): error TS2322", "value.ts(3,21): error TS5114"];
 
 describe("a limit in the type of a parameter that is compared is reported once", () => {
   test.each([

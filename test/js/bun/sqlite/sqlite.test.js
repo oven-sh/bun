@@ -2190,6 +2190,23 @@ it("should close with WAL enabled", () => {
   expect(readdirSync(dir).sort()).toEqual(["empty.txt", "my.db"]);
 });
 
+// macOS loads the system SQLite, which has its own compile-time ceiling.
+it.skipIf(isMacOS)("PRAGMA mmap_size accepts a limit above 2 GiB", () => {
+  using dir = tempDir("sqlite-mmap-size", {});
+  using db = new Database(path.join(String(dir), "mmap.db"));
+  const GiB = 2 ** 30;
+  const setMmapSize = bytes => db.prepare(`PRAGMA mmap_size = ${bytes}`).get().mmap_size;
+
+  expect(db.query("PRAGMA mmap_size").get()).toEqual({ mmap_size: 0 });
+  expect([1 * GiB, 4 * GiB, 16 * GiB, 1024 * GiB, 2048 * GiB].map(setMmapSize)).toEqual([
+    1 * GiB,
+    4 * GiB,
+    16 * GiB,
+    1024 * GiB,
+    1024 * GiB,
+  ]);
+});
+
 it("close(true) finalizes outstanding prepared statements instead of throwing", () => {
   const db = new Database(":memory:");
   db.exec("CREATE TABLE foo (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");

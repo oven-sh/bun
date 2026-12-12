@@ -15,9 +15,6 @@ use crate::api::bun_process::{Dup2 as ProcessDup2, Stdio as SpawnOptionsStdio, S
 // re-exported through `bun_sys`.
 use sys::Stdio as FdStdio;
 
-// `const log = bun.sys.syslog;`
-bun_output::define_scoped_log!(log, SYS, visible);
-
 /// Payload of `Stdio::Dup2`.
 #[derive(Clone, Copy)]
 pub(crate) struct Dup2 {

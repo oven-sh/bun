@@ -404,7 +404,7 @@ interface TextDecoder {
   decode(input?: ArrayBufferView | ArrayBuffer | SharedArrayBuffer, options?: { stream?: boolean }): string;
 }
 
-// src/jsc/bindings/webcore/JSTextEncoder.cpp
+// src/runtime/webcore/TextEncoder.bind.ts
 interface TextEncoder {
   readonly encoding: "utf-8";
   encode(input?: string): Uint8Array<ArrayBuffer>;
@@ -647,7 +647,7 @@ declare var WebSocket: {
   readonly CLOSED: 3;
 };
 
-// src/jsc/bindings/webcore/JSFetchHeaders.cpp
+// src/jsc/webcore/FetchHeaders.bind.ts
 interface Headers {
   readonly count: number;
   append(name: string, value: string): void;
@@ -2259,7 +2259,7 @@ declare var Blob: {
   prototype: Blob;
 };
 
-// src/jsc/bindings/webcore/JSDOMURL.cpp
+// src/jsc/webcore/DOMURL.bind.ts
 interface URL {
   href: string;
   readonly origin: string;
@@ -2286,7 +2286,7 @@ declare var URL: {
   revokeObjectURL(url: string): void;
 };
 
-// src/jsc/bindings/webcore/JSURLSearchParams.cpp
+// src/jsc/webcore/DOMURL.bind.ts
 interface URLSearchParams {
   append(name: string, value: string): void;
   delete(name: string, value?: string): void;

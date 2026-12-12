@@ -31,13 +31,19 @@ pub type SizeType = u64;
 /// Maximum blob size (52 bits).
 pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
 
+/// Behind the counts of an `Arc<[u8]>` the text, which input chooses, would lie among Rust's objects. With domains it has a block of its own.
+#[cfg(bun_hardened_malloc)]
+type OwnedContentType = std::sync::Arc<Box<[u8]>>;
+#[cfg(not(bun_hardened_malloc))]
+type OwnedContentType = std::sync::Arc<[u8]>;
+
 /// A Blob's `type` string with ownership encoded in the variant, so assigning
 /// a new value drops the old one and a static pointer can never be freed.
 /// `Owned` is `Arc` so `clone()` just bumps a refcount.
 #[derive(Clone)]
 pub enum BlobContentType {
     Static(&'static [u8]),
-    Owned(std::sync::Arc<[u8]>),
+    Owned(OwnedContentType),
     /// Script named a type that Bun sends with a charset: `type` is `given`, a `Content-Type` header is `header`.
     Named {
         given: &'static [u8],
@@ -53,6 +59,18 @@ impl Default for BlobContentType {
 }
 
 impl BlobContentType {
+    #[cfg(bun_hardened_malloc)]
+    #[inline]
+    pub fn owned(text: impl Into<Box<[u8]>>) -> Self {
+        Self::Owned(OwnedContentType::new(text.into()))
+    }
+
+    #[cfg(not(bun_hardened_malloc))]
+    #[inline]
+    pub fn owned(text: impl Into<OwnedContentType>) -> Self {
+        Self::Owned(text.into())
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -86,7 +104,7 @@ impl BlobContentType {
     pub fn from_mime(mime: &MimeType) -> Self {
         match &mime.value {
             std::borrow::Cow::Borrowed(s) => Self::Static(s),
-            std::borrow::Cow::Owned(v) => Self::Owned(std::sync::Arc::from(v.as_slice())),
+            std::borrow::Cow::Owned(v) => Self::owned(v.as_slice()),
         }
     }
 
@@ -99,7 +117,7 @@ impl BlobContentType {
     pub fn from_clone(given: &[u8]) -> Self {
         Self::from_known_name(given)
             .filter(|known| known.given() == given)
-            .unwrap_or_else(|| Self::Owned(std::sync::Arc::from(given)))
+            .unwrap_or_else(|| Self::owned(given))
     }
 
     fn from_known_name(slice: &[u8]) -> Option<Self> {
@@ -119,7 +137,7 @@ impl BlobContentType {
     pub fn from_lowercased(slice: &[u8]) -> Self {
         let mut buf = vec![0u8; slice.len()];
         bun_core::strings::copy_lowercase(slice, &mut buf);
-        Self::Owned(std::sync::Arc::from(buf))
+        Self::owned(buf)
     }
 }
 
@@ -128,7 +146,7 @@ impl From<MimeType> for BlobContentType {
     fn from(mime: MimeType) -> Self {
         match mime.value {
             std::borrow::Cow::Borrowed(s) => Self::Static(s),
-            std::borrow::Cow::Owned(v) => Self::Owned(std::sync::Arc::from(v)),
+            std::borrow::Cow::Owned(v) => Self::owned(v),
         }
     }
 }
@@ -476,7 +494,7 @@ impl Blob {
     }
 }
 
-/// The pointee of a `JSBlob` and of a `BlobRefPtr`. `Blob::from_js` and `Blob__dupe` read the pointer as `&Blob`.
+/// The pointee of a `JSBlob` and of an `IDLBlobRef`. `Blob::from_js` reads the pointer as `&Blob`.
 #[repr(C)]
 #[derive(bun_ptr::RefCounted)]
 pub struct RefCountedBlob {

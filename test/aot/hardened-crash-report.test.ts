@@ -38,6 +38,7 @@ describe.skipIf(!isHardened)("an executable of a Bun built with --hardened=on", 
       const calls = join(String(dir), name);
       const { stderr } = await run([executable], undefined, {
         ...bunEnv,
+        BUN_CRASH_REPORT_URL: undefined,
         BUN_ENABLE_CRASH_REPORTING: undefined,
         DO_NOT_TRACK: undefined,
         PATH: join(String(dir), "bin") + ":" + process.env.PATH,

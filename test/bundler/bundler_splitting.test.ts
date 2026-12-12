@@ -2257,6 +2257,66 @@ describe("bundler", () => {
       run: runEachEntry,
     });
 
+    // pkg is a "sideEffects": false package. src/b.ts gets x through src/a.ts, which
+    // only re-exports it from pkg/p.js, and pkg/p.js imports src/setup.js. The chunk of
+    // src/b.ts imports the chunk of src/setup.js, in either order of its own files.
+    for (const [name, entryPoints] of Object.entries({
+      "": ["/src/index.ts", "/src/page.ts", "/src/signin.ts", "/src/q.ts"],
+      "EntriesSwapped": ["/src/q.ts", "/src/signin.ts", "/src/page.ts", "/src/index.ts"],
+    })) {
+      itBundled("splitting/ChunkImportsWhatSideEffectFreeReExportLoads" + name, {
+        files: {
+          "/node_modules/pkg/package.json": JSON.stringify({ name: "pkg", sideEffects: false }),
+          "/node_modules/pkg/p.js": `import "../../src/setup.js"; export { x } from "./q.js";`,
+          "/node_modules/pkg/q.js": `export const x = 1;`,
+          "/src/setup.js": `globalThis.setup = "setup";`,
+          "/src/a.ts": `export * from "pkg/p.js";`,
+          "/src/b.ts": `import { x } from "./a"; export const seen = [globalThis.setup, x].join();`,
+          "/src/page.ts": `import { seen } from "./b"; export const page = () => seen; console.log("page", seen);`,
+          "/src/index.ts": `import { page } from "./page"; console.log("index", page());`,
+          "/src/signin.ts": `import "./setup.js"; console.log("signin", globalThis.setup);`,
+          "/src/q.ts": `import { x } from "pkg/q.js"; console.log("q", x);`,
+        },
+        ...entries,
+        entryPoints,
+        run: [
+          { file: "/out/index.js", stdout: "page setup,1\nindex setup,1" },
+          { file: "/out/page.js", stdout: "page setup,1" },
+        ],
+      });
+    }
+
+    // src/a.js runs nothing and is in a chunk of its own. It re-exports x from pkg/s.js,
+    // which imports src/y.js. src/a.js does not use x itself, so its chunk does not
+    // import the chunk of src/y.js: the chunk of src/b.ts does.
+    itBundled("splitting/ChunkImportsWhatItUsesBehindChunkOfReExporter", {
+      files: {
+        "/node_modules/pkg/package.json": JSON.stringify({ name: "pkg", sideEffects: false }),
+        "/node_modules/pkg/s.js": `export { x } from "./t.js"; import "../../src/y.js";`,
+        "/node_modules/pkg/t.js": `export const x = 1;`,
+        "/src/y.js": `globalThis.y = "y";`,
+        "/src/a.js": `export { x } from "pkg/s.js"; export function helper() { return "helper"; }`,
+        "/src/b.ts": `import { x } from "./a.js"; export const seen = [globalThis.y, x].join();`,
+        "/src/page.ts": `import { seen } from "./b"; export const page = () => seen; console.log("page", seen);`,
+        "/src/index.ts": `import { page } from "./page"; console.log("index", page());`,
+        "/src/e3.ts": `import { helper } from "./a.js"; console.log("e3", helper());`,
+        "/src/e5.ts": `import { x } from "pkg/t.js"; console.log("e5", x);`,
+        "/src/e6.ts": `import "./y.js"; console.log("e6", globalThis.y);`,
+      },
+      ...entries,
+      entryPoints: ["/src/index.ts", "/src/page.ts", "/src/e3.ts", "/src/e5.ts", "/src/e6.ts"],
+      onAfterBundle(api) {
+        const y = chunkContaining(api, "globalThis.y =");
+        expect(chunkImportsIn(api, chunkContaining(api, "seen ="))).toContain(y);
+        expect(chunkImportsIn(api, chunkContaining(api, "function helper"))).not.toContain(y);
+      },
+      run: [
+        { file: "/out/index.js", stdout: "page y,1\nindex y,1" },
+        { file: "/out/page.js", stdout: "page y,1" },
+        { file: "/out/e3.js", stdout: "e3 helper" },
+      ],
+    });
+
     // The chunk of src/valuation.ts has a file with a side effect ahead of it.
     itBundled("splitting/ChunkImportsInitBehindEarlierFile", {
       files: {

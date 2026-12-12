@@ -49,7 +49,13 @@ add(
 );
 add("spread entries", ["list(5)"], ["Object.seal(c)"], [["[...c.entries()][4][1]"]], 1);
 add("apply", ["{ ...list(5), length: 5 }"], ["Object.seal(c)"], [["Math.max.apply(null, c)"]], 1);
-add("steps of for-in", ["{ a: 1, field: 2 }"], ["delete c.field"], [["listsDeletedField(c)"]], 1);
+add(
+  "steps of for-in",
+  ["{ a: 1, field: 2 }", "{ __proto__: { b: 1 }, a: 1, field: 2 }"],
+  ["delete c.field"],
+  [["listsDeletedField(c)"]],
+  1,
+);
 add(
   "collections",
   ["new Map(list(4).entries())", "new Map(list(600).entries())"],
@@ -76,6 +82,13 @@ for (const way of [
   add("keys", ["{ a: 1, field: 2 }"], ["delete c.field"], [["c.field", way]], 1);
   add("keys", ["{ a: 1 }"], ["c.field = v"], [["c.field", way]], 1);
 }
+add(
+  "inherited keys",
+  ["{ __proto__: { b: 1 }, a: 1 }", "Object.setPrototypeOf(structuredClone({ a: 1 }), { b: 1 })"],
+  ["Object.getPrototypeOf(c).field = v; c.a = v; c.a = -v"],
+  [["listsField(c)"]],
+  20,
+);
 
 export const groups = Object.groupBy(cases, ({ group }) => group);
 
@@ -114,7 +127,11 @@ function textOfCase({ group, make, steps, readers, repeats }) {
       ${length > 1 ? "Atomics.add(fence, 0, 0);" : ""}
       {
         const seen = ${way}, history = histories[${ways.indexOf(way)}];
-        if (seen !== history[at] && (at = history.indexOf(seen, at)) < 0) return ${JSON.stringify(way)} + " gave " + seen;
+        if (seen !== history[at]) {
+          at = history.indexOf(seen, at);
+          // Where values repeat, a stale one passes for a later one.
+          if (at < 0 || (round & 2 && at > Atomics.add(done, 0, 0) + 1)) return ${JSON.stringify(way)} + " gave " + seen;
+        }
       }`;
   const readMany = (reader, index) => `
     if ((round + me) % ${readers.length} === ${index}) for (let i = 0; i < 40; i++) {${reader.map(readOnce).join("")}
@@ -137,18 +154,16 @@ if (group === ${JSON.stringify(group)}) {
     ${ways.map((way, index) => `histories[${index}].push(${way});`).join(" ")}
   }
 
-  const box = { latest: fresh(0) }, isOver = new Int32Array(1), hasBegun = new Int32Array(1);
+  const box = { latest: fresh(0) }, isOver = new Int32Array(1), roundBeingRead = new Int32Array(1);
   const read = ({ c, round, done }, me, fence) => {
     let at = Atomics.load(done, 0);${readers.map(readMany).join("")}
-    // Where values repeat, a stale one passes for a later one.
-    if (round & 2 && at > Atomics.add(done, 0, 0) + 1) return "a value was stale";
   };
   const threads = [0, 1].map(me => new Thread(() => {
     const fence = new Int32Array(32);
     let wrong;
     while (!Atomics.load(isOver, 0)) {
       const latest = box.latest;
-      Atomics.store(hasBegun, 0, 1);
+      Atomics.store(roundBeingRead, 0, latest.round);
       try {
         wrong ??= read(latest, me, fence);
       } catch (error) {
@@ -159,7 +174,7 @@ if (group === ${JSON.stringify(group)}) {
   }));
   for (let round = 1, end = performance.now() + Number(milliseconds); round < 4 || performance.now() < end; round++) {
     const { c, done } = (box.latest = fresh(round));
-    for (Atomics.store(hasBegun, 0, 0); !Atomics.load(hasBegun, 0); );
+    while (Atomics.load(roundBeingRead, 0) !== round);
     for (let step = 0; step < numberOfSteps; step++) {
       change(c, step);
       if (round & 2) Atomics.store(done, 0, step + 1);

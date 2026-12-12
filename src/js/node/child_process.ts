@@ -681,7 +681,7 @@ function spawnSync(file, args, options?): SpawnSyncResult {
 
   return result;
 }
-const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+const moduleToForkInExecutable: (path: string, cwd: string | undefined) => string | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "moduleToForkInExecutable",
 );
@@ -840,10 +840,11 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
   }
 
   const env = options.env || process.env;
+  const cwd = options.cwd != null ? getValidatedPath(options.cwd, "options.cwd") : undefined;
   // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
   const ownModule =
     typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
-      ? moduleToForkInExecutable(modulePath)
+      ? moduleToForkInExecutable(modulePath, typeof cwd === "string" ? cwd : undefined)
       : undefined;
   if (ownModule) {
     args = ["--bun-fork=" + ownModule, ...(args as string[])];

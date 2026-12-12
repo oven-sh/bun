@@ -184,3 +184,64 @@ test.skipIf(!!unsupported).concurrent.each<string[]>([
   },
   TIMEOUT,
 );
+
+describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+  "fork() in an executable finds a relative path from the working directory of the child %p",
+  (...flags: string[]) => {
+    test.each([
+      ["a relative cwd", `fork("./kid.js", { cwd: "sub" })`, "kid of sub"],
+      ["a bare name", `fork("kid.js", { cwd: "./sub" })`, "kid of sub"],
+      ["an absolute cwd", `fork("./kid.js", { cwd: path.resolve("sub") })`, "kid of sub"],
+      ["a URL", `fork("./kid.js", { cwd: pathToFileURL(path.resolve("sub")) })`, "kid of sub"],
+      ["a path that leaves it", `fork("../kid.js", { cwd: "sub" })`, "kid"],
+      ["the cwd of the parent", `fork("./kid.js", { cwd: process.cwd() })`, "kid"],
+      ["cluster", `cluster.setupPrimary({ exec: "kid.js", cwd: "sub" });\ncluster.fork()`, "kid of sub"],
+    ])(
+      "%s",
+      async (_, text, said) => {
+        const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
+        using source = tempDir("compile-fork-cwd", {
+          "main.mjs": `import { fork } from "node:child_process";
+import cluster from "node:cluster";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+${text}.on("exit", code => console.log("exit", code));
+`,
+          "kid.js": kid("kid"),
+          "sub/kid.js": kid("kid of sub"),
+        });
+        using elsewhere = tempDir("compile-fork-elsewhere", { "sub/.keep": "" });
+        const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+        await using build = Bun.spawn({
+          cmd: [
+            bunExe(),
+            "build",
+            "--compile",
+            ...flags,
+            "./main.mjs",
+            "./kid.js",
+            "./sub/kid.js",
+            "--outfile",
+            executable,
+          ],
+          cwd: String(source),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+        if (code !== 0) throw new Error(built + warned);
+        await using proc = Bun.spawn({
+          cmd: [executable],
+          cwd: String(elsewhere),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${said}\nexit 0\n`, stderr: "", exitCode: 0 });
+      },
+      TIMEOUT,
+    );
+  },
+);

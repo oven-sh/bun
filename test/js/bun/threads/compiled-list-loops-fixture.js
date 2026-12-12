@@ -116,6 +116,12 @@ const loops = {
 function addDigits(from, to, count) {
   for (let i = 0; i < count; i++) to.data[i] = (from.data[i] + to.data[i]) & 0xfffffff;
 }
+function addHalves(to, count) {
+  for (let i = 0; i < count; i++) to.data[i] = to.data[i] * 1 + 0.5 + 0.5;
+}
+function addStep(list, step, count) {
+  for (let i = 0; i < count; i++) list[i] += step.data;
+}
 function waitForDigit(table, holder) {
   let sum = 0;
   for (let i = 0; sum < 1; i = (i + 1) & 7) sum = table.data[i] * holder.data[i];
@@ -303,6 +309,32 @@ const sums = {
 for (const name of "forEach map filter flatMap some every find findIndex findLast findLastIndex".split(" "))
   sums[name + "ThroughCall"] = throughCall(name);
 
+// The lookups of a pause take longer in a holder whose properties come and go.
+function raceWithUnrolledLoops(change) {
+  const length = 17_000;
+  const zeros = doubles(length + 1);
+  const slowHolderOf = data => {
+    const holder = holderOf(data);
+    for (let i = 0; i < 3; i++) holder["key" + i] = i;
+    delete holder[opaque("key0")];
+    return holder;
+  };
+  const one = slowHolderOf(1);
+  for (const use of [to => addHalves(to, length), to => addStep(to.data, one, length)]) {
+    race({
+      make: round => (round & 1 ? holderOf : slowHolderOf)(zeros.slice()),
+      use,
+      disturb(to, round) {
+        for (let i = (round * 7919) % 8000; i > 0; i--) Atomics.load(word, 96);
+        change(to.data);
+      },
+      check(to, uses) {
+        for (let i = 0; i < length; i += 100) same(to.data[i], uses);
+      },
+    });
+  }
+}
+
 const cases = {
   answers() {
     for (const [kind, make] of Object.entries(lists)) {
@@ -415,6 +447,12 @@ const cases = {
         check: (to, uses) => to.data.forEach(digit => same(digit, uses)),
       });
     }
+  },
+  unrolledLoopOverPropertiesSeesGrowth() {
+    raceWithUnrolledLoops(list => (list.length *= 2));
+  },
+  unrolledLoopOverPropertiesSeesOtherKind() {
+    raceWithUnrolledLoops(list => (list[list.length - 1] = "text"));
   },
   // A pause of the loop looks `data` up again, for which it may wait for a lock, even that of its own list.
   lookupInPauseWaitsForWriter() {

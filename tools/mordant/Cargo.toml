@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Alistair Smith"]
 description = "Lints that find code where the type system is not enforcing the invariants the code depends on"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 publish = false
 
 # Links the compiler's own crates, so it stays out of the workspace that it lints.

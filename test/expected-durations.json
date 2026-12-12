@@ -60,6 +60,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/import-of-a-mocked-file-that-imports-a-mocked-file.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/mocked-file-that-imports-a-missing-file.test.ts": {
     "default": 5000,
     "asan": 14000

@@ -5,7 +5,7 @@ use bun_sema::check::aot::{
 };
 use bun_sema::hir::{
     ClassId, ExprId, ExprKind, Flags, FnId, FnKind, Member, MemberId, MemberKey, MemberKind,
-    StmtKind,
+    PropKey, StmtKind,
 };
 
 use smallvec::SmallVec;
@@ -134,6 +134,20 @@ impl FileLowering<'_, '_, '_, '_> {
             FnOwner::Member(member) => Some((self.bound.member_class(member)?, member)),
             FnOwner::None | FnOwner::Expr(_) | FnOwner::Stmt(_) | FnOwner::Type(_) => None,
         }
+    }
+
+    pub(in crate::lower) fn find_layout_of_plain_receiver(
+        &mut self,
+        function: FnId,
+    ) -> Option<LayoutId> {
+        if let Some((class, _)) = self.find_class_member(function) {
+            let hir = self.hir;
+            let mut keys = (hir[class].members.iter()).map(|it| hir.runtime_member_key(it));
+            if keys.any(|key| matches!(key, PropKey::Private(_))) {
+                return None;
+            }
+        }
+        find_layout_of_receiver(self, function)
     }
 
     fn is_receiver_tested(&self, function: FnId) -> bool {

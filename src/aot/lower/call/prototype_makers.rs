@@ -3,7 +3,7 @@ use bun_sema::bind::{
     Binding, BindingInitializer, BindingKind, CodeUnit, CommonJsVariable, FnOwner, Parent, ScopeId,
     SymbolId,
 };
-use bun_sema::check::aot::function_of_this;
+use bun_sema::check::aot::{FunctionRef, function_of_this};
 use bun_sema::fold::FoldedValue;
 use bun_sema::hir::{
     Call, Chain, ExprId, ExprKind, FnBody, FnId, MemberKey, NodeData, PatKind, PropKey, PropKind,
@@ -19,11 +19,15 @@ use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{
     ECMAMode, Field, FunctionFlags, FunctionKind, FunctionSyntax, Layout, LayoutFlags, LayoutKind,
-    LimitId,
+    LimitId, OperandKind,
 };
-use crate::ir::{DeclaredType, FunctionId, FunctionKey, LayoutKey, ValueId, VariableKey};
+use crate::ir::{
+    DeclaredType, Edge, FunctionId, FunctionKey, LayoutId, LayoutKey, TypeTable, ValueId,
+    VariableKey,
+};
 use crate::lower::layouts::can_be_field;
 use crate::lower::member::PropertyName;
+use crate::lower::scope::{BindingRef, Storage};
 use crate::lower::{FileLowering, FunctionLowering, function, object};
 
 pub(in crate::lower) struct PrototypeMaker {
@@ -39,7 +43,139 @@ pub(in crate::lower) struct PrototypeMakers {
     variables_of_prototypes: FxHashMap<ExprId, SymbolId>,
 }
 
+struct PrototypeOfFunction {
+    function: FnId,
+    owner: ExprId,
+    is_held_in_variable: bool,
+}
+
 impl FileLowering<'_, '_, '_, '_> {
+    fn find_function_held(&self, expression: ExprId, depth: u32) -> Option<FnId> {
+        let (hir, bound) = (self.hir, self.bound);
+        let value = self.skip_type_syntax(expression);
+        match hir[value].kind {
+            ExprKind::Fn(function) => Some(function),
+            ExprKind::Ident(_) if depth < 4 => {
+                let Binding::Symbol(variable) = bound.static_binding(value)? else {
+                    return None;
+                };
+                if !bound.is_stable_binding(variable) {
+                    return None;
+                }
+                match bound.binding_initializer(hir, variable) {
+                    BindingInitializer::Function(function) => Some(function),
+                    BindingInitializer::Expression(value) => {
+                        self.find_function_held(value, depth + 1)
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Call(number) => {
+                let callee = self.skip_type_syntax(hir[number].callee);
+                let ExprKind::Fn(factory) = hir[callee].kind else {
+                    return None;
+                };
+                let mut returns = bound.ids(bound.fns[factory.idx()].returns);
+                let (Some(statement), None) = (returns.next(), returns.next()) else {
+                    return None;
+                };
+                let StmtKind::Return(returned) = hir[statement].kind else {
+                    return None;
+                };
+                if returned == ExprId::NONE || depth >= 4 {
+                    return None;
+                }
+                self.find_function_held(returned, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn find_owner_of_prototype(&self, expression: ExprId) -> Option<(ExprId, FnId)> {
+        let value = self.skip_type_syntax(expression);
+        if !matches!(self.hir[value].kind, ExprKind::Dot { .. }) {
+            return None;
+        }
+        let (owner, MemberKey::Name(name)) = self.hir.member_key(value)? else {
+            return None;
+        };
+        let owner = self.skip_type_syntax(owner);
+        if name != known::prototype || !matches!(self.hir[owner].kind, ExprKind::Ident(_)) {
+            return None;
+        }
+        Some((owner, self.find_function_held(owner, 0)?))
+    }
+
+    fn is_prototype_of_receiver(&self, user: FnId, expression: ExprId) -> bool {
+        let hir = self.hir;
+        let ExprKind::Call(number) = hir[self.skip_type_syntax(expression)].kind else {
+            return false;
+        };
+        let site = hir[number];
+        if site.args.len() != 1 || site.chain != Chain::No {
+            return false;
+        }
+        let receiver = self.skip_type_syntax(hir.id_at(site.args, 0));
+        matches!(hir[receiver].kind, ExprKind::This)
+            && function_of_this(hir, receiver) == Some(user)
+            && matches!(
+                find_locked_builtin(self, site.callee),
+                Some(BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf)
+            )
+    }
+
+    fn find_prototype_of_function(
+        &self,
+        user: FnId,
+        call: ExprId,
+        site: Call,
+    ) -> Option<PrototypeOfFunction> {
+        let (hir, bound) = (self.hir, self.bound);
+        if self.is_checked()
+            || site.args.len() != 1
+            || site.chain != Chain::No
+            || self.is_evaluated_once(bound.fns[user.idx()].scope)
+            || self.find_member_stored(call) == Some(known::prototype)
+        {
+            return None;
+        }
+        let parent = hir.id_at(site.args, 0);
+        if let Some((owner, function)) = self.find_owner_of_prototype(parent) {
+            return Some(PrototypeOfFunction {
+                function,
+                owner,
+                is_held_in_variable: false,
+            });
+        }
+        let variable = self.find_variable_named(parent)?;
+        if !bound.is_stable_binding(variable) {
+            return None;
+        }
+        let BindingInitializer::Expression(value) = bound.binding_initializer(hir, variable) else {
+            return None;
+        };
+        let (owner, function) = self.find_owner_of_prototype(value)?;
+        let owner_variable = self.find_variable_named(owner)?;
+        let is_of_file = |variable: SymbolId| {
+            matches!(
+                bound.code_unit(bound.symbol_scope(variable)),
+                CodeUnit::File
+            )
+        };
+        let is_shared = |variable: SymbolId| {
+            let placement = self.scopes.placement(BindingRef::Symbol(variable));
+            placement.is_some_and(|it| matches!(it.storage, Storage::Variable(_)))
+        };
+        let is_visible = bound.symbol_scope(variable) == bound.symbol_scope(owner_variable)
+            && is_of_file(variable)
+            && is_shared(owner_variable);
+        is_visible.then_some(PrototypeOfFunction {
+            function,
+            owner,
+            is_held_in_variable: true,
+        })
+    }
+
     fn prototype_makers(&self) -> &PrototypeMakers {
         self.lists
             .prototype_makers
@@ -910,6 +1046,131 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         self.set_position(self.file.hir[call].pos);
         Some(self.claim_call_result(call, made))
+    }
+
+    pub(super) fn lower_object_below_constructor(
+        &mut self,
+        call: ExprId,
+        site: Call,
+    ) -> Option<ValueId> {
+        let FunctionKey::Source(user) = self.key else {
+            return None;
+        };
+        if let Some(layout) = self.find_layout_of_receiver_copied(user.function, call, site) {
+            return Some(self.emit_object_below_prototype_of_receiver(call, site, layout));
+        }
+        let found = self
+            .file
+            .find_prototype_of_function(user.function, call, site)?;
+        let constructor = FunctionRef {
+            file: self.file.file,
+            function: found.function,
+        };
+        let layout = self.file.constructor_function_layout(constructor)?;
+        let ExprKind::Ident(name) = self.file.hir[found.owner].kind else {
+            return None;
+        };
+        let owner = self.file.find_variable_named(found.owner)?;
+
+        self.lower_expression(site.callee);
+        let parent = self.file.hir.id_at(site.args, 0);
+        let (other, made, done) = (
+            self.create_unlikely_block(),
+            self.create_block(),
+            self.create_block(),
+        );
+        let (constructor, prototype) = if found.is_held_in_variable {
+            let prototype = self.lower_expression(parent);
+            self.branch_if_undefined(prototype, other);
+            let constructor = self.get_binding(Binding::Symbol(owner), name);
+            (constructor, prototype)
+        } else {
+            let constructor = self.lower_expression(found.owner);
+            self.set_position(self.file.hir[parent].pos);
+            let name = PropertyName::Constant(self.file.name_key(known::prototype));
+            (constructor, self.emit_get(constructor, name))
+        };
+        let result = self.builder.create_variable(None);
+        let constructor = self.claim_operand_kind(constructor, OperandKind::Object);
+        let own = self.builder.get_construct_prototype(constructor, layout);
+        let is_unchanged = self.builder.strict_eq(own, prototype);
+        self.builder
+            .branch(is_unchanged, Edge::to(made), Edge::to(other));
+
+        self.continue_in(made);
+        let object = self.builder.new_object(layout, &[], Some(own), &[]);
+        self.file.fragment.note_allocation(layout);
+        self.builder.write_variable(result, object);
+        self.jump(done);
+
+        self.continue_in(other);
+        self.set_position(self.file.call_position(site));
+        self.quote_if_next_fails(call);
+        let object = self.emit_builtin_call(BuiltinId::ObjectCreate, &[prototype]);
+        self.builder.write_variable(result, object);
+        self.jump(done);
+
+        self.continue_in(done);
+        self.set_position(self.file.hir[call].pos);
+        let object = self.builder.read_variable(result);
+        Some(self.claim_call_result(call, object))
+    }
+
+    fn find_layout_of_receiver_copied(
+        &mut self,
+        user: FnId,
+        call: ExprId,
+        site: Call,
+    ) -> Option<LayoutId> {
+        let file = &mut *self.file;
+        if file.is_checked()
+            || site.args.len() != 1
+            || site.chain != Chain::No
+            || file.find_member_stored(call) == Some(known::prototype)
+            || !file.is_prototype_of_receiver(user, file.hir.id_at(site.args, 0))
+        {
+            return None;
+        }
+        file.find_layout_of_plain_receiver(user)
+    }
+
+    fn emit_object_below_prototype_of_receiver(
+        &mut self,
+        call: ExprId,
+        site: Call,
+        layout: LayoutId,
+    ) -> ValueId {
+        self.lower_expression(site.callee);
+        let parent = self.file.hir.id_at(site.args, 0);
+        let prototype = self.lower_expression(parent);
+        let (made, other, done) = (
+            self.create_block(),
+            self.create_unlikely_block(),
+            self.create_block(),
+        );
+        let result = self.builder.create_variable(None);
+        let is_object = self.builder.type_test(prototype, TypeTable::OBJECT);
+        self.builder
+            .branch(is_object, Edge::to(made), Edge::to(other));
+
+        self.continue_in(made);
+        let above = self.claim_operand_kind(prototype, OperandKind::Object);
+        let object = self.builder.new_object(layout, &[], Some(above), &[]);
+        self.file.fragment.note_allocation(layout);
+        self.builder.write_variable(result, object);
+        self.jump(done);
+
+        self.continue_in(other);
+        self.set_position(self.file.call_position(site));
+        self.quote_if_next_fails(call);
+        let object = self.emit_builtin_call(BuiltinId::ObjectCreate, &[prototype]);
+        self.builder.write_variable(result, object);
+        self.jump(done);
+
+        self.continue_in(done);
+        self.set_position(self.file.hir[call].pos);
+        let object = self.builder.read_variable(result);
+        self.claim_call_result(call, object)
     }
 
     pub(super) fn lower_literal_below_prototype(

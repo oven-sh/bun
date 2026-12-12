@@ -19,8 +19,8 @@ use bun_sema::json::Json;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::{
-    Host, basename, displayed_path, get_relative_path_from_directory, join, parent_directory,
-    typescript_path,
+    CaseSensitivity, Host, basename, displayed_path, get_relative_path_from_directory, join,
+    parent_directory, typescript_path,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
@@ -100,7 +100,7 @@ fn hash_in_project(project: &Project, text: &[u8]) -> u64 {
     };
     hash_of(&(
         true,
-        get_relative_path_from_directory(directory, &path, true),
+        get_relative_path_from_directory(directory, &path, CaseSensitivity::Sensitive),
     ))
 }
 
@@ -205,7 +205,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
             (
                 hash_in_project(&project, &host::from_native(request.cwd)),
                 request.threads,
-                host.is_case_sensitive(),
+                host.case_sensitivity() == CaseSensitivity::Sensitive,
             ),
             (
                 options.is_build,
@@ -536,6 +536,10 @@ impl Check<'_> {
         found: &Found,
         index_of: &[u32],
     ) -> Option<Report> {
+        enum DiagnosticList {
+            Semantic,
+            Declaration,
+        }
         let files = &mut state.files;
         let reported_once: Vec<u64> = files.iter().map(|it| it.facts.reported_once).collect();
         let is_repeated = files.iter().any(|it| it.has(IS_PENDING));
@@ -567,7 +571,10 @@ impl Check<'_> {
             let facts = &mut files.get_mut(index_of[id.idx()] as usize)?.facts;
             facts.reported_once = hash_of(&(facts.reported_once, REPORTS_ONCE));
         }
-        for (lists, is_semantic) in [(&found.semantic, true), (&found.declaration, false)] {
+        for (lists, kind) in [
+            (&found.semantic, DiagnosticList::Semantic),
+            (&found.declaration, DiagnosticList::Declaration),
+        ] {
             let encode = |at: usize| state::encode_diagnostics(&lists[at]);
             for (list, bytes) in
                 lists
@@ -588,9 +595,9 @@ impl Check<'_> {
                     .extend(related.map(|it| hash_of_bytes(&it.path)));
                 results.related.shared_sort_unstable();
                 results.related.dedup();
-                match is_semantic {
-                    true => results.semantic.to_mut().extend(bytes),
-                    false => results.declaration.to_mut().extend(bytes),
+                match kind {
+                    DiagnosticList::Semantic => results.semantic.to_mut().extend(bytes),
+                    DiagnosticList::Declaration => results.declaration.to_mut().extend(bytes),
                 }
             }
         }

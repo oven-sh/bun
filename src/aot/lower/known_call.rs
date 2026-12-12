@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::call::{Arguments, Callee};
 use super::captures::Capture;
-use super::expression::Tail;
+use super::expression::{Stepped, Tail, UpdateStep, UpdateValue};
 use super::function::EntryArguments;
 use super::member::PropertyName;
 use super::scope::{BindingForm, BindingRef, Storage};
@@ -21,7 +21,8 @@ use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{ECMAMode, IllTypedCause, OperandKind};
 use crate::ir::{
-    BlockId, DeclaredType, Edge, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId,
+    BlockId, DeclaredType, Edge, FunctionId, FunctionKey, LocalVariable, PropertyKeyId, TypeTable,
+    ValueId,
 };
 use crate::known_helpers::{
     HeldFunction, Helper, KnownCallee, PrivateFieldAccess, PrivateMemberKind, PrivateStateKind,
@@ -46,6 +47,12 @@ pub(super) struct LoweredCall {
     declaration: Option<FnId>,
     pub(super) arguments: SmallVec<[ValueId; 4]>,
     pub(super) slow_path: BlockId,
+}
+
+/// Where the slow path of a call meets the fast one again.
+pub(super) struct JoinOfSlowPath {
+    result: LocalVariable,
+    done: BlockId,
 }
 
 pub(in crate::lower) type BuiltinPathExpr = (ExprId, BuiltinId);
@@ -173,8 +180,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn try_lower_update_of_private_state(
         &mut self,
         stepped: ExprId,
-        is_increment: bool,
-        is_old_kept: bool,
+        step: UpdateStep,
+        yielded: UpdateValue,
     ) -> Option<ValueId> {
         let hir = self.file.hir;
         let (call, MemberKey::Name(name)) = hir.member_key(self.file.skip_type_syntax(stepped))?
@@ -206,9 +213,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let done = self.create_block();
         let read = self.emit_state_get(access);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_state_set(access, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
         self.file.known_helpers_lowered.calls += 1;
@@ -219,12 +226,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             lowered.callee,
             lowered.declaration,
             lowered.arguments,
+            Tail::No,
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_set(wrapper, name, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
 
@@ -232,21 +240,21 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(self.builder.read_variable(result))
     }
 
-    fn emit_step(
+    pub(in crate::lower) fn emit_step(
         &mut self,
         read: ValueId,
-        is_increment: bool,
-        is_old_kept: bool,
-    ) -> (ValueId, ValueId) {
-        let old = match is_old_kept {
-            true => self.builder.to_numeric(read),
-            false => read,
+        step: UpdateStep,
+        yielded: UpdateValue,
+    ) -> Stepped {
+        let old = match yielded {
+            UpdateValue::Old => self.builder.to_numeric(read),
+            UpdateValue::New => read,
         };
-        let updated = match is_increment {
-            true => self.builder.increment(old),
-            false => self.builder.decrement(old),
+        let updated = match step {
+            UpdateStep::Increment => self.builder.increment(old),
+            UpdateStep::Decrement => self.builder.decrement(old),
         };
-        (old, updated)
+        Stepped { old, updated }
     }
 
     fn emit_slow_call(
@@ -255,11 +263,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         callee: Callee,
         declaration: Option<FnId>,
         arguments: SmallVec<[ValueId; 4]>,
+        tail: Tail<'_>,
     ) -> ValueId {
         let arguments = Arguments::Values(arguments);
         match declaration {
             Some(declaration) => self.emit_call_of_declaration(call, declaration, arguments),
-            None => self.emit_call_expression(call, callee, arguments, Tail::No),
+            None => self.emit_call_expression(call, callee, arguments, tail),
         }
     }
 
@@ -389,20 +398,27 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn lower_call_operands(&mut self, call: ExprId, site: Call) -> LoweredCall {
+        let mut lowered = self.lower_called_function(call, site);
+        let Arguments::Values(arguments) = self.lower_arguments(site.args) else {
+            unreachable!("a call with a spread argument is not a known call");
+        };
+        lowered.arguments = arguments;
+        self.set_position(self.file.hir[call].pos);
+        lowered
+    }
+
+    /// The caller fills in the arguments.
+    pub(super) fn lower_called_function(&mut self, call: ExprId, site: Call) -> LoweredCall {
         let declaration = self.file.scopes.function_called_by_name(call);
         let callee = match declaration {
             Some(_) => Callee::without_key(self.builder.undefined(), None, None),
             None => self.lower_callee(site.callee, None, None),
         };
-        let Arguments::Values(arguments) = self.lower_arguments(site.args) else {
-            unreachable!("a call with a spread argument is not a known call");
-        };
-        self.set_position(self.file.hir[call].pos);
         LoweredCall {
             call,
             callee,
             declaration,
-            arguments,
+            arguments: SmallVec::new(),
             slow_path: self.create_block(),
         }
     }
@@ -412,6 +428,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         lowered: LoweredCall,
         fast_result: ValueId,
     ) -> ValueId {
+        let joined = self.begin_slow_path(&lowered, fast_result);
+        self.finish_slow_path(lowered, joined, Tail::No)
+    }
+
+    /// Goes on in the slow path, where the caller may complete the arguments.
+    pub(super) fn begin_slow_path(
+        &mut self,
+        lowered: &LoweredCall,
+        fast_result: ValueId,
+    ) -> JoinOfSlowPath {
         self.file.known_helpers_lowered.calls += 1;
         let result = self.builder.create_variable(None);
         let done = self.create_block();
@@ -419,6 +445,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(done);
 
         self.continue_in(lowered.slow_path);
+        JoinOfSlowPath { result, done }
+    }
+
+    pub(super) fn finish_slow_path(
+        &mut self,
+        lowered: LoweredCall,
+        JoinOfSlowPath { result, done }: JoinOfSlowPath,
+        tail: Tail<'_>,
+    ) -> ValueId {
         let LoweredCall {
             call,
             callee,
@@ -426,7 +461,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             arguments,
             ..
         } = lowered;
-        let returned = self.emit_slow_call(call, callee, declaration, arguments);
+        let returned = self.emit_slow_call(call, callee, declaration, arguments, tail);
         self.builder.write_variable(result, returned);
         self.jump(done);
 

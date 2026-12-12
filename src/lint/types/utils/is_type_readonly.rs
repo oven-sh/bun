@@ -130,7 +130,8 @@ impl<'a> Recurser<'_, 'a> {
                 continue;
             }
             // tsgolint 7.0 treats a mapped type's property as readonly, because it has no value declaration.
-            if ty.file().language().is_oxlint && property.check_flags().contains(CheckFlags::MAPPED)
+            if ty.file().language().is_oxlint()
+                && property.check_flags().contains(CheckFlags::MAPPED)
             {
                 continue;
             }
@@ -207,7 +208,7 @@ impl<'a> Recurser<'_, 'a> {
 
         // tsgolint 7.0 doesn't look into a conditional type: it isn't an object, so it's readonly.
         if is_conditional_type(ty)
-            && !ty.file().language().is_oxlint
+            && !ty.file().language().is_oxlint()
             && let Some(branches) = branches_of_conditional_type(ty)
         {
             return readonly_if(branches.into_iter().all(|t| self.is_seen_or_readonly(t)));

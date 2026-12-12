@@ -432,19 +432,33 @@ pub enum Origin {
     Module(Sym),
     /// The type of the symbol `cloneTypeAsModuleType` creates for an `import * as ns` that doesn't
     /// resolve to the module itself (`resolveESModuleSymbol`): the properties and index signatures
-    /// of `module` (a module, or its `export =` target), no call or construct signatures, and, if
-    /// `with_default`, a `default` that overrides theirs and is `module` itself.
-    /// With `is_default_only` it has only that `default` (`getTypeWithSyntheticDefaultOnly`).
+    /// of `module` (a module, or its `export =` target), and no call or construct signatures.
     /// `originating_import` is the alias `ns`. Each such import creates its own symbol, and so its
     /// own type.
     Namespace {
         module: Sym,
-        with_default: bool,
-        is_default_only: bool,
+        default: SyntheticDefault,
         originating_import: Sym,
     },
     /// `globalThis`
     GlobalThis,
+}
+
+/// The `default` of an `Origin::Namespace` that is `module` itself.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SyntheticDefault {
+    Absent,
+    /// It overrides the `default` of `module`.
+    Overrides,
+    /// `getTypeWithSyntheticDefaultOnly`
+    Only,
+}
+
+impl SyntheticDefault {
+    #[inline]
+    fn key_words(self) -> (bool, bool) {
+        (self != Self::Absent, self == Self::Only)
+    }
 }
 
 /// `UniqueESSymbolType.symbol`
@@ -1480,23 +1494,50 @@ impl<'s> Shape<'s> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Rest {
+    No,
+    MayBeEmpty,
+    /// `Signature.minArgumentCount` is beyond its position, so it takes at least one argument.
+    /// `combineUnionOrIntersectionMemberSignatures` stores the greater of two minimum argument counts, and the
+    /// parameter at that position may be the rest parameter of the other signature:
+    /// `((...a: number[]) => void) | ((a: string) => void)`.
+    Required,
+}
+
+impl Rest {
+    /// For a declared parameter with these modifiers.
+    #[inline]
+    pub fn of(flags: crate::hir::Flags) -> Rest {
+        match flags.contains(crate::hir::Flags::REST) {
+            true => Rest::MayBeEmpty,
+            false => Rest::No,
+        }
+    }
+
+    #[inline]
+    fn key_words(self) -> (bool, bool) {
+        (self != Self::No, self == Self::Required)
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SigParam {
     pub name: Atom,
     pub ty: TypeId,
     pub optional: bool,
-    pub rest: bool,
-    /// For a rest parameter. True if `Signature.minArgumentCount` is beyond its position, so it takes
-    /// at least one argument. `combineUnionOrIntersectionMemberSignatures` stores the greater of two
-    /// minimum argument counts, and the parameter at that position may be the rest parameter of
-    /// the other signature: `((...a: number[]) => void) | ((a: string) => void)`.
-    pub is_required_rest: bool,
+    pub rest: Rest,
     /// `symbol.ValueDeclaration`, or `None` for a parameter that the checker synthesizes
     /// (`combineUnionOrIntersectionParameters`, `newParameter`), which has a name but no declaration.
     pub declaration: Option<(FileId, ParamId)>,
 }
 
 impl SigParam {
+    #[inline]
+    pub fn is_rest(&self) -> bool {
+        self.rest != Rest::No
+    }
+
     /// `ast.IsBindingPattern(symbol.ValueDeclaration.Name())`, or the name is missing.
     #[inline]
     pub fn is_named_by_pattern(&self) -> bool {
@@ -1506,9 +1547,8 @@ impl SigParam {
 
 /// Synthesized. `this` is its `this` type. The first entry of `of` is the signature it's a clone
 /// of, whose declaration it shares. With more than one entry, `of` is `Signature.composite`
-/// (`createUnionSignature`, `combineUnionOrIntersectionMemberSignatures`) and `is_union` is
-/// `composite.isUnion`. Then `ret` is `TypeId::UNRESOLVED`, and `sig_return` resolves it from
-/// their return types.
+/// (`createUnionSignature`, `combineUnionOrIntersectionMemberSignatures`). Then `ret` is
+/// `TypeId::UNRESOLVED`, and `sig_return` resolves it from their return types.
 #[derive(PartialEq, Eq, Hash, Debug)]
 pub struct SynthSig<'s> {
     pub type_params: List<'s, TypeId>,
@@ -1516,7 +1556,21 @@ pub struct SynthSig<'s> {
     pub ret: TypeId,
     pub this: Option<TypeId>,
     pub of: List<'s, SigId>,
-    pub is_union: bool,
+    pub composite: CompositeKind,
+}
+
+/// `composite.isUnion`
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CompositeKind {
+    Intersection,
+    Union,
+}
+
+impl CompositeKind {
+    #[inline]
+    fn key_words(self) -> bool {
+        self == Self::Union
+    }
 }
 
 #[derive(PartialEq, Eq, Hash, Debug)]
@@ -1738,12 +1792,7 @@ pub struct Provenance<'s> {
     /// that's a union, couldn't contain type variables and has a member with `ObjectFlags::HAS_OTHER_INSTANTIATION`,
     /// and for a mapped type that's no longer under its key (`InstantiationKey::nesting`).
     pub stored_under: Option<InstantiationKey>,
-    /// `ObjectFlagsArrayLiteral`: the clone of a type reference that `createArrayLiteralType`
-    /// creates (`cloneTypeReference`), once per reference.
-    pub is_array_literal: bool,
-    /// `patternForType[t] != nil` for the clone of a tuple type that
-    /// `getTypeFromArrayBindingPattern` creates with `includePatternInType`.
-    pub is_array_pattern: bool,
+    pub array_clone: ArrayClone,
     /// `couldContainTypeVariables`, for a union that `getUnionTypeWorker` creates with an alias and
     /// an `origin` of one type, a named union that has every member. `instantiateTypeWorker` doesn't
     /// return it unchanged, because it doesn't compare any alias with `alias`, and `getUnionTypeEx`
@@ -1751,6 +1800,25 @@ pub struct Provenance<'s> {
     /// `ObjectFlags::HAS_OTHER_INSTANTIATION`, if `alias` has no type arguments and isn't declared at
     /// the top level of a file (`isNonGenericTopLevelType`).
     pub has_other_instantiation: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum ArrayClone {
+    #[default]
+    No,
+    /// `ObjectFlagsArrayLiteral`: the clone of a type reference that `createArrayLiteralType`
+    /// creates (`cloneTypeReference`), once per reference.
+    OfLiteral,
+    /// `patternForType[t] != nil` for the clone of a tuple type that
+    /// `getTypeFromArrayBindingPattern` creates with `includePatternInType`.
+    OfPattern,
+}
+
+impl ArrayClone {
+    #[inline]
+    fn key_words(self) -> (bool, bool) {
+        (self == Self::OfLiteral, self == Self::OfPattern)
+    }
 }
 
 /// `getTypeInstantiationKey`, for `ObjectType.instantiations` of a mapped type.
@@ -1997,8 +2065,7 @@ pub struct ProvenanceKey<'a> {
     pub origin: OriginKey<'a>,
     pub is_enum: bool,
     pub stored_under: Option<InstantiationKey>,
-    pub is_array_literal: bool,
-    pub is_array_pattern: bool,
+    pub array_clone: ArrayClone,
     pub has_other_instantiation: bool,
 }
 
@@ -2008,8 +2075,7 @@ impl ProvenanceKey<'_> {
             && matches!(self.origin, OriginKey::None)
             && !self.is_enum
             && self.stored_under.is_none()
-            && !self.is_array_literal
-            && !self.is_array_pattern
+            && self.array_clone == ArrayClone::No
             && !self.has_other_instantiation
     }
 
@@ -2032,8 +2098,7 @@ impl ProvenanceKey<'_> {
             && is_same_origin
             && self.is_enum == provenance.is_enum
             && self.stored_under == provenance.stored_under
-            && self.is_array_literal == provenance.is_array_literal
-            && self.is_array_pattern == provenance.is_array_pattern
+            && self.array_clone == provenance.array_clone
             && self.has_other_instantiation == provenance.has_other_instantiation
     }
 
@@ -2075,8 +2140,7 @@ impl ProvenanceKey<'_> {
             },
             is_enum: self.is_enum,
             stored_under: self.stored_under,
-            is_array_literal: self.is_array_literal,
-            is_array_pattern: self.is_array_pattern,
+            array_clone: self.array_clone,
             has_other_instantiation: self.has_other_instantiation,
         }
     }
@@ -4558,7 +4622,7 @@ impl<'p, 's> Types<'p, 's> {
                 flags |= ObjectFlags::HAS_OTHER_INSTANTIATION;
             }
             // `createArrayLiteralType`, `getTypeFromArrayBindingPattern`
-            if provenance.is_array_literal || provenance.is_array_pattern {
+            if provenance.array_clone != ArrayClone::No {
                 flags |= ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL;
             }
         }
@@ -4916,14 +4980,14 @@ impl<'p, 's> Types<'p, 's> {
     #[inline]
     pub fn is_array_literal(&self, id: TypeId) -> bool {
         self.provenance(id)
-            .is_some_and(|provenance| provenance.is_array_literal)
+            .is_some_and(|provenance| provenance.array_clone == ArrayClone::OfLiteral)
     }
 
-    /// See `Provenance::is_array_pattern`.
+    /// See `ArrayClone::OfPattern`.
     #[inline]
     pub fn is_array_pattern(&self, id: TypeId) -> bool {
         self.provenance(id)
-            .is_some_and(|provenance| provenance.is_array_pattern)
+            .is_some_and(|provenance| provenance.array_clone == ArrayClone::OfPattern)
     }
 
     fn intern_new(&self, created: OwnedTypeKey<'s>) -> TypeId {
@@ -5507,6 +5571,26 @@ has_no_references!(
     Literalness,
 );
 
+/// The number and the values of these words take part in the order of a union's members (`compare_contents`).
+macro_rules! follow_key_words {
+    ($($name:ty),* $(,)?) => {$(
+        impl Hash for $name {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.key_words().hash(state);
+            }
+        }
+
+        impl Follow for $name {
+            #[inline]
+            fn visit<V: Visitor>(&self, visitor: &mut V) {
+                self.key_words().visit(visitor);
+            }
+        }
+    )*};
+}
+follow_key_words!(SyntheticDefault, Rest, CompositeKind, ArrayClone);
+
 /// The label is a declared name, so it's published and needs no remapping
 /// (`ElemFlags::with_label`). It's reported as an atom.
 impl Follow for ElemFlags {
@@ -5535,7 +5619,7 @@ follow_enum!(Origin {
     Origin::Function(a) => (a),
     Origin::EnumObject(a) => (a),
     Origin::Module(a) => (a),
-    Origin::Namespace { module, with_default, is_default_only, originating_import } => (module, with_default, is_default_only, originating_import),
+    Origin::Namespace { module, default, originating_import } => (module, default, originating_import),
     Origin::GlobalThis => (),
 });
 follow_enum!(UniqueSymbolDeclaration {
@@ -5718,14 +5802,13 @@ follow_struct!(SigParam {
     ty,
     optional,
     rest,
-    is_required_rest,
     declaration
 });
 follow_enum!(SigData<'_> {
     SigData::Decl { file, func, mapper } => (file, func, mapper),
     SigData::DefaultConstruct { class, base, mapper } => (class, base, mapper),
     SigData::Construct { class, file, func, mapper } => (class, file, func, mapper),
-    SigData::Synth(SynthSig { type_params, params, ret, this, of, is_union }) => (type_params, params, ret, this, of, is_union),
+    SigData::Synth(SynthSig { type_params, params, ret, this, of, composite }) => (type_params, params, ret, this, of, composite),
     SigData::WithReturn { sig, ret } => (sig, ret),
 });
 follow_struct!(Provenance<'_> {
@@ -5733,8 +5816,7 @@ follow_struct!(Provenance<'_> {
     origin,
     is_enum,
     stored_under,
-    is_array_literal,
-    is_array_pattern,
+    array_clone,
     has_other_instantiation
 });
 follow_struct!(InstantiationKey {
@@ -5802,6 +5884,8 @@ clone_in_is_copy!(
     InstantiationExpression,
     DeferredTypeArguments,
     InstantiationKey,
+    CompositeKind,
+    ArrayClone,
 );
 
 impl<T: CloneIn> CloneIn for Option<T> {
@@ -6013,7 +6097,7 @@ clone_in_struct!(SynthSig {
     ret,
     this,
     of,
-    is_union
+    composite
 });
 
 impl CloneIn for &SynthSig<'_> {
@@ -6027,8 +6111,7 @@ clone_in_struct!(Provenance {
     origin,
     is_enum,
     stored_under,
-    is_array_literal,
-    is_array_pattern,
+    array_clone,
     has_other_instantiation
 });
 clone_in_enum!(UnionOrigin {
@@ -6246,8 +6329,7 @@ fn visit_type_as_content<V: Hashing>(created: &OwnedTypeKey, content: &mut V) {
             origin,
             is_enum,
             stored_under,
-            is_array_literal,
-            is_array_pattern,
+            array_clone,
             has_other_instantiation,
         } = &**provenance;
         alias.visit(content);
@@ -6260,8 +6342,7 @@ fn visit_type_as_content<V: Hashing>(created: &OwnedTypeKey, content: &mut V) {
         }
         is_enum.visit(content);
         stored_under.visit(content);
-        is_array_literal.visit(content);
-        is_array_pattern.visit(content);
+        array_clone.visit(content);
         has_other_instantiation.visit(content);
     }
 }
@@ -6606,8 +6687,7 @@ mod tests {
             origin: OriginKey::None,
             is_enum: false,
             stored_under: None,
-            is_array_literal: false,
-            is_array_pattern: false,
+            array_clone: ArrayClone::No,
             has_other_instantiation: false,
         };
         let under = InstantiationKey {

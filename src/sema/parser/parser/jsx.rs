@@ -23,6 +23,16 @@ fn text_between(src: &[u8], (start, end): (u32, u32)) -> &[u8] {
     src.get(start as usize..end as usize).unwrap_or_default()
 }
 
+/// Where an element stands.
+#[derive(Copy, Clone)]
+enum JsxContext {
+    Expression,
+    Child {
+        /// `Jsx::tag` of `openingTag`.
+        parent_tag: ExprId,
+    },
+}
+
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// What `parseUpdateExpression` does at a `<`.
     pub(crate) fn jsx_element_or_fragment(&mut self) -> ExprId {
@@ -67,7 +77,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `parseJsxElementOrSelfClosingElementOrFragment` in an expression context.
     pub(crate) fn jsx_elements(&mut self, must_be_unary: bool) -> ExprId {
-        let (element, _) = self.jsx_element(true, ExprId::NONE);
+        let (element, _) = self.jsx_element(JsxContext::Expression);
         if self.token() == T::LessThan && !must_be_unary {
             return self.jsx_elements_without_parent(element);
         }
@@ -85,7 +95,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let base = self.s.ids.len();
         self.s.ids.push(first.0);
         while self.token() == T::LessThan {
-            let (element, _) = self.jsx_element(true, ExprId::NONE);
+            let (element, _) = self.jsx_element(JsxContext::Expression);
             self.s.ids.push(element.0);
         }
         let end = self.prev_end();
@@ -115,14 +125,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// Consumes the `>` that ends a tag. `tag` is the element's name, or `NONE` for a fragment. Returns the end of the
     /// tag.
     #[inline(always)]
-    fn end_of_jsx_tag(&mut self, is_in_expression: bool, tag: ExprId) -> u32 {
+    fn end_of_jsx_tag(&mut self, context: JsxContext, tag: ExprId) -> u32 {
         if self.token() != T::GreaterThan {
-            return self.missing_end_of_jsx_tag(is_in_expression, tag);
+            return self.missing_end_of_jsx_tag(context, tag);
         }
         let end = self.lx.end;
-        match is_in_expression {
-            true => self.next(),
-            false => self.lx.next_jsx_child(),
+        match context {
+            JsxContext::Expression => self.next(),
+            JsxContext::Child { .. } => self.lx.next_jsx_child(),
         }
         end
     }
@@ -130,13 +140,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseExpectedWithDiagnostic(KindGreaterThanToken, ..)`, at another token.
     #[cold]
     #[inline(never)]
-    fn missing_end_of_jsx_tag(&mut self, is_in_expression: bool, tag: ExprId) -> u32 {
+    fn missing_end_of_jsx_tag(&mut self, context: JsxContext, tag: ExprId) -> u32 {
         match tag.is_none() {
             true => self.error_at_token(17015, &[]),
             false => self.expected(T::GreaterThan),
         }
         let end = self.full_start();
-        if !is_in_expression {
+        if let JsxContext::Child { .. } = context {
             self.rescan_jsx_child();
         }
         end
@@ -167,19 +177,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
-    /// `parseJsxElementOrSelfClosingElementOrFragment`, at the `<`. `parent` is the name of `openingTag`, if that's an
-    /// element. The returned flag is true if the closing tag belongs to `parent`.
-    fn jsx_element(&mut self, is_in_expression: bool, parent: ExprId) -> (ExprId, bool) {
+    /// `parseJsxElementOrSelfClosingElementOrFragment`, at the `<`. The returned flag is true if the closing tag
+    /// belongs to the parent.
+    fn jsx_element(&mut self, context: JsxContext) -> (ExprId, bool) {
         if self.is_too_deep() {
             return (ExprId::NONE, false);
         }
         let start = self.pos();
         // `nodePos()`: there's nothing between children except text, which is a child itself.
-        let full_start = match is_in_expression {
-            true => self.full_start(),
-            false => start,
+        let full_start = match context {
+            JsxContext::Expression => self.full_start(),
+            JsxContext::Child { .. } => start,
         };
-        match self.recovers() && !is_in_expression && self.jsx_child_with_stale_token == start {
+        match self.recovers()
+            && matches!(context, JsxContext::Child { .. })
+            && self.jsx_child_with_stale_token == start
+        {
             // `parseExpected(KindLessThanToken)` fails, and `scanJsxIdentifier` finds the `<`, so type arguments start
             // there.
             true => {
@@ -203,7 +216,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             name.0 = self.pos();
             jsx.tag = self.jsx_element_name();
             name.1 = self.prev_end();
-            if self.has_type_arguments_in_expressions
+            if self.has_type_arguments_in_expressions()
                 && self.is_at_type_arguments_of_heritage_element()
             {
                 jsx.type_args = self.type_arguments();
@@ -214,7 +227,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 if !self.eat(T::Slash) {
                     self.error_at_token(1005, &[b"/"]);
                 }
-                jsx.end = self.end_of_jsx_tag(is_in_expression, jsx.tag);
+                jsx.end = self.end_of_jsx_tag(context, jsx.tag);
                 jsx.opening_end = jsx.end;
                 let id = self.f.add_jsx(jsx);
                 return (self.add_expr(ExprKind::Jsx(id), start, jsx.end), false);
@@ -236,23 +249,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::OpenBrace => self.jsx_expression_child(start),
                 // For acorn and oxc, `<` and `/` are two tokens.
                 T::LessThan
-                    if (self.is_ecmascript || self.options.dialect.oxc)
+                    if (self.is_ecmascript || self.options.dialect.is_oxc())
                         && self.peek() == T::Slash =>
                 {
                     break;
                 }
                 T::LessThan => {
-                    let (child, closes_this) = self.jsx_element(false, jsx.tag);
+                    let parent_tag = jsx.tag;
+                    let (child, closes_this) = self.jsx_element(JsxContext::Child { parent_tag });
                     if closes_this {
                         self.leave_list(lists);
                         self.s.ids.push(child.0);
-                        return self.jsx_element_closed_by_child(
-                            jsx,
-                            start,
-                            child,
-                            base,
-                            is_in_expression,
-                        );
+                        return self.jsx_element_closed_by_child(jsx, start, child, base, context);
                     }
                     child
                 }
@@ -260,7 +268,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 _ => {
                     self.leave_list(lists);
                     return self.jsx_element_without_closing_tag(
-                        jsx, base, start, full_start, name, parent,
+                        jsx, base, start, full_start, name, context,
                     );
                 }
             };
@@ -283,16 +291,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if text_at(name) != text_at((closing, self.prev_end()))
                 && !self.are_tag_names_equivalent(jsx.tag, jsx.close_tag)
             {
-                return self.jsx_element_with_mismatched_closing_tag(
-                    jsx,
-                    start,
-                    name,
-                    parent,
-                    is_in_expression,
-                );
+                return self.jsx_element_with_mismatched_closing_tag(jsx, start, name, context);
             }
         }
-        jsx.end = self.end_of_jsx_tag(is_in_expression, jsx.tag);
+        jsx.end = self.end_of_jsx_tag(context, jsx.tag);
         let id = self.f.add_jsx(jsx);
         (self.add_expr(ExprKind::Jsx(id), start, jsx.end), false)
     }
@@ -307,7 +309,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         start: u32,
         child: ExprId,
         base: usize,
-        is_in_expression: bool,
+        context: JsxContext,
     ) -> (ExprId, bool) {
         jsx.children = self.take_ids(base);
         jsx.end = self.full_start();
@@ -328,7 +330,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 child.end = end;
             }
         }
-        if !is_in_expression {
+        if let JsxContext::Child { .. } = context {
             self.rescan_jsx_child();
         }
         let id = self.f.add_jsx(jsx);
@@ -346,7 +348,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         start: u32,
         full_start: u32,
         name: (u32, u32),
-        parent: ExprId,
+        context: JsxContext,
     ) -> (ExprId, bool) {
         if !self.recovers() {
             self.fail();
@@ -373,9 +375,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let mut closes_parent = false;
         if jsx.tag.is_some() {
             jsx.close_tag = self.add_expr(ExprKind::Missing, at, at);
-            closes_parent = parent.is_some()
-                && !self.are_tag_names_equivalent(jsx.tag, jsx.close_tag)
-                && self.are_tag_names_equivalent(jsx.close_tag, parent);
+            closes_parent = self.is_closing_tag_of_parent(jsx.close_tag, context)
+                && !self.are_tag_names_equivalent(jsx.tag, jsx.close_tag);
             if closes_parent {
                 self.error(17008, range(name_pos, name.1), &[tag_text]);
             }
@@ -393,8 +394,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         mut jsx: Jsx,
         start: u32,
         name: (u32, u32),
-        parent: ExprId,
-        is_in_expression: bool,
+        context: JsxContext,
     ) -> (ExprId, bool) {
         if !self.recovers() {
             self.reject(Rejection::Reported);
@@ -408,8 +408,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         jsx.end = self.full_start();
         let (name, name_pos) = self.opening_tag_name(jsx.tag, start, name);
         let tag_text = text_between(self.lx.src, name);
-        let closes_parent =
-            parent.is_some() && self.are_tag_names_equivalent(jsx.close_tag, parent);
+        let closes_parent = self.is_closing_tag_of_parent(jsx.close_tag, context);
         match closes_parent {
             true => self.error(17008, range(name_pos, name.1), &[tag_text]),
             false => {
@@ -421,7 +420,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.error(17002, range(closing_pos, end_of_name), &[tag_text]);
             }
         }
-        if !closes_parent && !is_in_expression {
+        if !closes_parent && matches!(context, JsxContext::Child { .. }) {
             self.rescan_jsx_child();
         }
         let id = self.f.add_jsx(jsx);
@@ -429,6 +428,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.add_expr(ExprKind::Jsx(id), start, jsx.end),
             closes_parent,
         )
+    }
+
+    fn is_closing_tag_of_parent(&self, close_tag: ExprId, context: JsxContext) -> bool {
+        matches!(context, JsxContext::Child { parent_tag }
+            if parent_tag.is_some() && self.are_tag_names_equivalent(close_tag, parent_tag))
     }
 
     /// True if the tag name `tag` is a missing identifier. It has no text, and `TagName().Loc` is where the token
@@ -485,7 +489,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// took a private identifier for an identifier.
     #[inline(always)]
     fn reads_private_names_as_jsx_names(&self) -> bool {
-        self.options.dialect.typescript_5 || self.options.is_before_typescript_7_1
+        self.options.dialect.is_typescript_5() || self.options.is_before_typescript_7_1
     }
 
     /// `scanJsxIdentifier`
@@ -509,7 +513,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // For oxc the name is the source text as is: `<X\u0065 />` doesn't refer to `Xe`. It rejects an escape in a
         // keyword.
         let is_escaped_keyword = self.lx.has_escape && self.token() != T::Identifier;
-        let keeps_source_text = self.options.dialect.oxc && !is_escaped_keyword;
+        let keeps_source_text = self.options.dialect.is_oxc() && !is_escaped_keyword;
         if !self.recovers() && !(keeps_source_text && self.lx.has_escape) {
             return self.report();
         }
@@ -682,7 +686,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             // oxc accepts `a-b.c`.
             true if self.token() == T::Dot
-                && self.options.dialect.oxc
+                && self.options.dialect.is_oxc()
                 && !bun_core::strings::contains_char(self.lx.text_of(name), b':') =>
             {
                 self.finish_expr(ExprKind::Ident(name), start)
@@ -698,7 +702,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let (name, name_pos) = match self.recovers() {
                 true => self.jsx_member_name(),
                 false => {
-                    if self.lx.has_escape && !self.options.dialect.oxc {
+                    if self.lx.has_escape && !self.options.dialect.is_oxc() {
                         self.report();
                     }
                     self.identifier_name()
@@ -732,7 +736,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let at = self.full_start();
             return (self.missing_identifier(0, 0).0, at);
         }
-        if self.lx.has_escape && !self.options.dialect.oxc {
+        if self.lx.has_escape && !self.options.dialect.is_oxc() {
             self.error_at_token(17021, &[]);
         }
         if self.is_followed_by(b"-") && self.is_for_oxc() {
@@ -814,7 +818,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         self.expect(T::CloseBrace);
                     }
                     T::LessThan if self.recovers() => value = self.jsx_element_after_equals(),
-                    T::LessThan => (value, _) = self.jsx_element(true, ExprId::NONE),
+                    T::LessThan => (value, _) = self.jsx_element(JsxContext::Expression),
                     _ => self.missing_jsx_attribute_value(),
                 }
             }

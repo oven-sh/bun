@@ -123,8 +123,7 @@ fn finished(j: &Job) -> Option<u64> {
     }
 }
 
-// Flagged: depth 1 is only ever reached through `+= 1`, never spelled out,
-// and `href` is set and read only there.
+// Missed: a test of an integer is not followed.
 struct Nest {
     depth: u32,
     href: Option<u8>,
@@ -249,8 +248,7 @@ fn port_again(a: &Addr) -> u16 {
     a.port
 }
 
-// Fine: the test is on a copy of the sibling, which proves nothing about the
-// place the read goes through.
+// Flagged: the test is on a copy of the sibling, which has not changed since.
 struct Slot {
     live: bool,
     value: u64,
@@ -301,8 +299,7 @@ fn extra(o: &Opts) -> u32 {
     *extra
 }
 
-// Fine: the reads sit under tests of `tag` against different variants, so no
-// single case owns `count`.
+// Flagged: read under two variants, of which only `Pipe` is ever built.
 struct Tally {
     tag: Tag,
     count: u32,

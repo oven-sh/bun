@@ -113,8 +113,10 @@ impl Unit {
         dir.join(format!("{}.refs", self.stem()))
     }
 
+    /// In `world`, beside the directory of the `.refs` and `.defs` files.
     pub fn facts(&self, dir: &Path) -> PathBuf {
-        dir.join(format!("{}.facts", self.stem()))
+        dir.with_file_name("world")
+            .join(format!("{}.facts", self.stem()))
     }
 
     /// `dir` is the directory of the `.refs` and `.defs` files; the `.over`

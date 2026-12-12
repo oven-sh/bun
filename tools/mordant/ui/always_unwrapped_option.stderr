@@ -51,15 +51,15 @@ LL |     tag: Option<u32>,
    |     ^^^
    |
 note: `tag` can be `Some` from here
-  --> $DIR/always_unwrapped_option.rs:47:13
+  --> $DIR/always_unwrapped_option.rs:45:5
    |
-LL |     let _ = c.ready() + c.doubled() + c.tag_or_zero() + c.tag_forced() + c.alt_once();
-   |             ^^^^^^^^^
+LL |     c.tag = Some(2);
+   |     ^^^^^^^^^^^^^^^
 note: `alt` can be `Some` from here
-  --> $DIR/always_unwrapped_option.rs:47:13
+  --> $DIR/always_unwrapped_option.rs:46:5
    |
-LL |     let _ = c.ready() + c.doubled() + c.tag_or_zero() + c.tag_forced() + c.alt_once();
-   |             ^^^^^^^^^
+LL |     c.alt = Some(3);
+   |     ^^^^^^^^^^^^^^^
    = help: replace them with an enum of the 2 of 4 combinations that occur: none, `tag` + `alt`
    = note: `#[warn(options_as_enum)]` on by default
 

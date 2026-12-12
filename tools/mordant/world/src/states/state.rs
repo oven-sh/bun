@@ -64,6 +64,14 @@ impl State {
         }
     }
 
+    /// The keys that some path is an alias of.
+    pub fn aliased(&self) -> impl Iterator<Item = Key> {
+        self.vals.0.iter().filter_map(|it| match it.1 {
+            Val::Alias(key, _) => Some(key),
+            Val::Own => None,
+        })
+    }
+
     pub fn aliases(&self, key: Key) -> Vec<(Path, Map)> {
         let of_key = |&(path, val): &(Path, Val)| match val {
             Val::Alias(to, map) if to == key => Some((path, map)),

@@ -39,10 +39,14 @@ LL |     remaining: Option<u32>,
    |     ^^^^^^^^^
    |
 note: `remaining` can be `Some` from here
-  --> $DIR/derived_field.rs:77:2
+  --> $DIR/derived_field.rs:72:5
    |
-LL | }
-   |  ^
+LL | /     Entries {
+LL | |         buf,
+LL | |         header: Header::Wide,
+LL | |         remaining: Some(count),
+LL | |     }
+   | |_____^
    = help: make `header` an enum that carries `remaining` in that case
    = note: `#[warn(field_valid_only_when)]` on by default
 
@@ -53,10 +57,14 @@ LL |     remaining: Option<u32>,
    |     ^^^^^^^^^
    |
 note: `remaining` can be `Some` from here
-  --> $DIR/derived_field.rs:360:2
+  --> $DIR/derived_field.rs:355:5
    |
-LL | }
-   |  ^
+LL | /     EntriesTwin {
+LL | |         buf,
+LL | |         header: HeaderTwin::Wide,
+LL | |         remaining: Some(count),
+LL | |     }
+   | |_____^
    = help: make `header` an enum that carries `remaining` in that case
 
 warning: 4 warnings emitted

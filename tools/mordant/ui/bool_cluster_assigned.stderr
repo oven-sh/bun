@@ -5,15 +5,15 @@ LL |     running: bool,
    |     ^^^^^^^
    |
 note: `running` can be `true` from here
-  --> $DIR/bool_cluster_assigned.rs:15:6
+  --> $DIR/bool_cluster_assigned.rs:13:9
    |
-LL |     }
-   |      ^
+LL |         self.running = true;
+   |         ^^^^^^^^^^^^^^^^^^^
 note: `done` can be `true` from here
-  --> $DIR/bool_cluster_assigned.rs:20:6
+  --> $DIR/bool_cluster_assigned.rs:19:9
    |
-LL |     }
-   |      ^
+LL |         self.done = true;
+   |         ^^^^^^^^^^^^^^^^
    = help: replace them with an enum of the 3 of 4 combinations that occur: none, `running`, `done`
    = note: `#[warn(bool_cluster)]` on by default
 
@@ -24,15 +24,15 @@ LL |     running: bool,
    |     ^^^^^^^
    |
 note: `running` can be `true` from here
-  --> $DIR/bool_cluster_assigned.rs:96:6
+  --> $DIR/bool_cluster_assigned.rs:94:9
    |
-LL |     }
-   |      ^
+LL |         self.running = true;
+   |         ^^^^^^^^^^^^^^^^^^^
 note: `done` can be `true` from here
-  --> $DIR/bool_cluster_assigned.rs:101:6
+  --> $DIR/bool_cluster_assigned.rs:100:9
    |
-LL |     }
-   |      ^
+LL |         self.done = true;
+   |         ^^^^^^^^^^^^^^^^
    = help: replace them with an enum of the 3 of 4 combinations that occur: none, `running`, `done`
 
 warning: 2 warnings emitted

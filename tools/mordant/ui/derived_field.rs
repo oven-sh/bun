@@ -44,8 +44,8 @@ pub fn blocks(wanted: u32) -> Exceeded {
 }
 
 // ---------------------------------------------------------------------------
-// The `Option`-beside-an-enum shape: `remaining` is meaningful for exactly one
-// variant of `header`, and the two are written independently.
+// The `Option`-beside-an-enum shape, which `field_valid_only_when` reports:
+// `remaining` is meaningful for exactly one variant of `header`.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]

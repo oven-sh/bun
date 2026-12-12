@@ -18,9 +18,9 @@ pub struct Table {
     tested_reads: Vec<bool>,
     /// At `a * len + b`, whether some code decides the two slots together.
     linked: Vec<bool>,
-    /// For each class of each slot, code that leaves the slot in it.
-    set_at: Vec<Option<Span>>,
-    pub read_at: Vec<Option<Span>>,
+    /// For each class of each slot, code that can put the slot in it, and how vague that is.
+    set_at: Vec<Option<(u32, Span)>>,
+    pub read_at: Vec<Option<(u32, Span)>>,
     changed_at: u64,
 }
 
@@ -45,15 +45,15 @@ impl Table {
         }
     }
 
-    fn at(&self, slot: u32, class: u32, other: u32) -> usize {
-        (self.first_row[slot as usize] + class as usize) * self.slots.len() + other as usize
+    fn at(&self, a: u32, class: u32, b: u32) -> usize {
+        (self.first_row[a as usize] + class as usize) * self.slots.len() + b as usize
     }
 
-    /// The classes of `other` while `slot` is in `class`.
-    pub fn beside(&self, slot: u32, class: u32, other: u32) -> Set {
-        match self.is_paired(slot, other) {
-            true => self.pairs[self.at(slot, class, other)],
-            false => self.seen[other as usize],
+    /// The classes of slot `b` while slot `a` is in `class`.
+    pub fn beside(&self, a: u32, class: u32, b: u32) -> Set {
+        match self.is_paired(a, b) {
+            true => self.pairs[self.at(a, class, b)],
+            false => self.seen[b as usize],
         }
     }
 
@@ -117,7 +117,7 @@ impl Table {
     }
 
     pub fn set_at(&self, slot: u32, class: u32) -> Option<Span> {
-        self.set_at[self.first_row[slot as usize] + class as usize]
+        Some(self.set_at[self.first_row[slot as usize] + class as usize]?.1)
     }
 
     fn is_paired(&self, a: u32, b: u32) -> bool {
@@ -209,15 +209,21 @@ impl Solver {
                 table.reads[slot as usize * len..][..len].copy_from_slice(&table.seen);
             }
         }
-        let keep_first = |known: &mut Option<Span>, span: Span| {
-            let place = |it: Span| (shapes.world.str(it.file), it.lo);
-            if known.is_none_or(|it| place(span) < place(it)) {
-                *known = Some(span);
+        let keep_first = |known: &mut Option<(u32, Span)>, new: (u32, Span)| {
+            let rank = |(rank, at): (u32, Span)| (rank, shapes.world.str(at.file), at.lo, at.hi);
+            if known.is_none_or(|it| rank(new) < rank(it)) {
+                *known = Some(new);
             }
         };
+        for (&(node, slot, class), &at) in outcomes.iter().flat_map(|it| &it.set_at) {
+            if let Some(table) = solver.tables.get_mut(&node) {
+                let row = table.first_row[slot as usize] + class as usize;
+                keep_first(&mut table.set_at[row], at);
+            }
+        }
         for (&(node, slot), &span) in outcomes.iter().flat_map(|it| &it.tested_reads) {
             if let Some(table) = solver.tables.get_mut(&node) {
-                keep_first(&mut table.read_at[slot as usize], span);
+                keep_first(&mut table.read_at[slot as usize], (0, span));
             }
         }
         let mut places: FastMap<(Node, Span), Vec<&Record>> = FastMap::default();
@@ -230,25 +236,6 @@ impl Solver {
         for ((node, _), records) in &places {
             if let Some(table) = solver.tables.get_mut(node) {
                 table.link(records);
-            }
-        }
-        for record in records().filter(|it| it.effect == Effect::Shows) {
-            let Some(table) = solver.tables.get_mut(&record.node) else {
-                continue;
-            };
-            for &(slot, expr) in &record.exprs {
-                let all = table.slots[slot as usize].domain.all();
-                let set = match expr {
-                    Expr::Set(set) => set & all,
-                    Expr::Of {
-                        map: Map::In(_), ..
-                    } => all,
-                    Expr::Of { map: Map::Same, .. } => 0,
-                };
-                for class in classes(set) {
-                    let row = table.first_row[slot as usize] + class as usize;
-                    keep_first(&mut table.set_at[row], record.span);
-                }
             }
         }
         solver

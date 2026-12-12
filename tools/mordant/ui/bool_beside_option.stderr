@@ -5,10 +5,10 @@ LL |     connected: bool,
    |     ^^^^^^^^^
    |
 note: `connected` can be `true` from here
-  --> $DIR/bool_beside_option.rs:24:6
+  --> $DIR/bool_beside_option.rs:23:9
    |
-LL |     }
-   |      ^
+LL |         self.connected = true;
+   |         ^^^^^^^^^^^^^^^^^^^^^
    = help: delete `connected` and call `is_some()` where it was read
    = note: `#[warn(bool_beside_option)]` on by default
 
@@ -19,10 +19,10 @@ LL |     stale: bool,
    |     ^^^^^
    |
 note: `stale` can be `true` from here
-  --> $DIR/bool_beside_option.rs:59:6
+  --> $DIR/bool_beside_option.rs:58:9
    |
-LL |     }
-   |      ^
+LL |         self.stale = true;
+   |         ^^^^^^^^^^^^^^^^^
    = help: delete `stale` and call `is_none()` where it was read
 
 warning: `linked` of `Link` is always `is_some()` of `up`
@@ -32,23 +32,23 @@ LL |     linked: bool,
    |     ^^^^^^
    |
 note: `linked` can be `true` from here
-  --> $DIR/bool_beside_option.rs:86:6
+  --> $DIR/bool_beside_option.rs:85:9
    |
-LL |     }
-   |      ^
+LL |         self.linked = true;
+   |         ^^^^^^^^^^^^^^^^^^
    = help: delete `linked` and call `is_some()` where it was read
 
 warning: `connected` of `ConnTwin` is always `is_some()` of `peer`
-  --> $DIR/bool_beside_option.rs:429:5
+  --> $DIR/bool_beside_option.rs:428:5
    |
 LL |     connected: bool,
    |     ^^^^^^^^^
    |
 note: `connected` can be `true` from here
-  --> $DIR/bool_beside_option.rs:443:6
+  --> $DIR/bool_beside_option.rs:441:9
    |
-LL |     }
-   |      ^
+LL |         self.connected = true;
+   |         ^^^^^^^^^^^^^^^^^^^^^
    = help: delete `connected` and call `is_some()` where it was read
 
 warning: 4 warnings emitted

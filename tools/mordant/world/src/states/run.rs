@@ -30,6 +30,8 @@ pub struct Outcome {
     pub calls: FastSet<Def>,
     /// For each field, a read of it that comes after a test of its object.
     pub tested_reads: FastMap<(Node, u32), Span>,
+    /// For each class of each slot, code that can put it there, after how many classes it can put.
+    pub set_at: FastMap<(Node, u32, u32), (u32, Span)>,
     /// The groups that a body too tangled to follow can get at.
     pub lost: Vec<Node>,
 }
@@ -549,6 +551,11 @@ impl Run<'_> {
                 self.forget_fields(state, to);
                 self.forget_within(state, &|paths, it| it != to && paths.is_within(it, to));
                 self.write(state, to, value);
+                if let Some((object, slot)) = self.paths[to].slot
+                    && let Some(node) = self.paths[object].node
+                {
+                    self.note_set(node, slot, self.possible(state, to));
+                }
             }
             Op::Blur(path) => self.write(state, path, Src::Set(Set::MAX)),
             Op::Maybe(path, set) => {
@@ -577,17 +584,17 @@ impl Run<'_> {
                 state.objects.insert(object, Object::Built);
             }
             Op::Carry { to, from, how } => self.carry(state, to, from, how),
-            Op::Escape(path, m) => {
-                self.flush_where(state, |paths, it| paths.is_within(it, path));
+            Op::Escape(outer, m) => {
+                self.flush_where(state, |paths, it| paths.is_within(it, outer));
                 let changes = |paths: &Paths<'_>, it: Path| {
-                    m == Mutability::Mut || paths[it].in_cell || paths.is_shared_below(it, path)
+                    m == Mutability::Mut || paths[it].in_cell || paths.is_shared_below(it, outer)
                 };
-                if changes(&self.paths, path) {
-                    state.objects.remove(path);
-                    self.forget_fields(state, path);
+                if changes(&self.paths, outer) {
+                    state.objects.remove(outer);
+                    self.forget_fields(state, outer);
                 }
                 self.forget_within(state, &|paths, it| {
-                    it != path && paths.is_within(it, path) && changes(paths, it)
+                    it != outer && paths.is_within(it, outer) && changes(paths, it)
                 });
             }
             Op::Reenter => {
@@ -598,10 +605,7 @@ impl Run<'_> {
                 let in_cell = |key: &Key| {
                     key.1 != OWN && key.0 != PARAMS && self.slots(key.0)[key.1 as usize].is_cell
                 };
-                let aliased = state.vals.0.iter().filter_map(|it| match it.1 {
-                    Val::Alias(key, _) => Some(key),
-                    Val::Own => None,
-                });
+                let aliased = state.aliased();
                 let cells: Vec<Key> = (state.guards.0.iter().map(|it| it.0))
                     .chain(aliased)
                     .filter(in_cell)
@@ -651,7 +655,11 @@ impl Run<'_> {
                         Ok((key, map.then(then)))
                     }
                 };
-                let values = (0..).zip(srcs.iter().map(value)).collect();
+                let values: Vec<(u32, Value)> = (0..).zip(srcs.iter().map(value)).collect();
+                for &(slot, value) in &values {
+                    let set = value.map(|(key, map)| map.apply(self.guard(state, key)));
+                    self.note_set(node, slot, set.unwrap_or_else(|set| set));
+                }
                 self.record(state, Effect::Shows, node, None, values);
             }
             Op::Forward { to, from } => {
@@ -684,6 +692,16 @@ impl Run<'_> {
             }
         }
         true
+    }
+
+    fn note_set(&mut self, node: Node, slot: u32, set: Set) {
+        let slots = self.shapes.node(node).unwrap_or_default();
+        let set = set & slots[slot as usize].domain.all();
+        for class in classes(set) {
+            let here = (set.count_ones(), self.span);
+            let known = self.out.set_at.entry((node, slot, class)).or_insert(here);
+            *known = here.min(*known);
+        }
     }
 
     fn is_plain(&self, state: &State, object: Path) -> bool {
@@ -851,10 +869,7 @@ impl Run<'_> {
     }
 
     fn forget_keys(&self, state: &mut State, test: &dyn Fn(Key) -> bool) {
-        let aliased = state.vals.0.iter().filter_map(|it| match it.1 {
-            Val::Alias(key, _) => Some(key),
-            Val::Own => None,
-        });
+        let aliased = state.aliased();
         let keys = state.guards.0.iter().map(|it| it.0).chain(aliased);
         let keys: Vec<Key> = keys.filter(|&it| it.0 != PARAMS && test(it)).collect();
         keys.into_iter().for_each(|it| self.release(state, it));
@@ -886,10 +901,7 @@ impl Run<'_> {
         state.vals.0.retain(|it| !is_dead(it.0));
         state.objects.0.retain(|it| !is_dead(it.0));
         let mut ghosts: Vec<Key> = state.guards.0.iter().map(|it| it.0).collect();
-        ghosts.extend(state.vals.0.iter().filter_map(|it| match it.1 {
-            Val::Alias(key, _) => Some(key),
-            Val::Own => None,
-        }));
+        ghosts.extend(state.aliased());
         for key in ghosts {
             if key.1 != OWN {
                 if (key.0 == PARAMS || is_dead(key.0)) && !state.refers_to(key.0) {

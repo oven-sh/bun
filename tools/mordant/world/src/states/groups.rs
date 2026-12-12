@@ -24,13 +24,17 @@ pub enum Shape {
     Data,
 }
 
+pub struct Class {
+    pub name: String,
+    /// Code that can put the member in it.
+    pub set_at: Option<Location>,
+}
+
 pub struct Member {
     pub name: String,
     pub at: Location,
     pub shape: Shape,
-    pub classes: Vec<String>,
-    /// For each class, code that leaves the member in it.
-    pub set_at: Vec<Option<Location>>,
+    pub classes: Vec<Class>,
     /// A read that comes after a test of the group.
     pub read_at: Option<Location>,
 }
@@ -183,24 +187,26 @@ impl Group {
                     at,
                     shape,
                     classes: Vec::new(),
-                    set_at: Vec::new(),
                     read_at: None,
                 });
             }
             let member = &mut self.members[index];
             let mut numbers = Vec::new();
             for (class, name) in (0..).zip(names) {
-                let known = member.classes.iter().position(|it| it == name);
+                let known = member.classes.iter().position(|it| it.name == name);
                 let number = known.unwrap_or(member.classes.len().min(Set::BITS as usize - 1));
                 if number == member.classes.len() {
-                    member.classes.push(name.to_string());
-                    member.set_at.push(None);
+                    member.classes.push(Class {
+                        name: name.to_string(),
+                        set_at: None,
+                    });
                 }
                 let at = || table.set_at(slot, class).map(|it| world.location(it));
-                member.set_at[number] = member.set_at[number].take().or_else(at);
+                let known = &mut member.classes[number].set_at;
+                *known = known.take().or_else(at);
                 numbers.push(number as u32);
             }
-            let at = || table.read_at[slot as usize].map(|it| world.location(it));
+            let at = || table.read_at[slot as usize].map(|it| world.location(it.1));
             member.read_at = member.read_at.take().or_else(at);
             mapped.push((index, numbers));
         }

@@ -1,5 +1,5 @@
 // compile-flags: --crate-type=lib
-// Bool fields only ever assigned together encode one state.
+// Bool fields that change after the build.
 
 // Flagged: running/done are co-assigned in two methods and nowhere else.
 struct Task {

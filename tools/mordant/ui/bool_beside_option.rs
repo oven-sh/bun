@@ -211,8 +211,7 @@ impl Drain {
     }
 }
 
-// Fine: positional fields are built through the constructor fn, whose calls
-// are not followed.
+// Fine: `new` puts `false` beside `Some`.
 struct Pair(Option<u32>, bool);
 
 impl Pair {

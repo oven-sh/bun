@@ -1,4 +1,4 @@
-//! Works on the facts that a run of `cargo mordant` left in `target/mordant/unused_pub`, without
+//! Works on the facts that a run of `cargo mordant` left in `target/mordant/world`, without
 //! compiling the workspace again. Run it in the root of that workspace.
 //!
 //!     cargo run --release -p mordant_world --example world -- <facts directory> judge [lint]..

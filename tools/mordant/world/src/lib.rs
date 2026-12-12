@@ -2,6 +2,14 @@
 //! control flow ([`unit`]), a [`World`] joins the records of one target, and a lint reads them
 //! all. Nothing here links the compiler.
 
+#![cfg_attr(
+    mordant,
+    allow(
+        wildcard_over_own_enum,
+        reason = "an analysis picks the few shapes of code that it knows"
+    )
+)]
+
 mod body;
 pub mod calls;
 mod codec;

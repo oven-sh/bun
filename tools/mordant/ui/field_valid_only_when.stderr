@@ -39,39 +39,39 @@ LL |         State::Done => Some(j.result),
    = help: make `state` an enum that carries `result` in that case
 
 warning: `value` of `Slot` is a placeholder unless `live` is `true`, and only read then
-  --> $DIR/field_valid_only_when.rs:256:5
+  --> $DIR/field_valid_only_when.rs:254:5
    |
 LL |     value: u64,
    |     ^^^^^
    |
 note: one of the reads of `value`
-  --> $DIR/field_valid_only_when.rs:274:15
+  --> $DIR/field_valid_only_when.rs:272:15
    |
 LL |     if live { s.value } else { 0 }
    |               ^^^^^^^
    = help: make `live` an enum that carries `value` in that case
 
 warning: `count` of `Tally` is a placeholder unless `tag` is `Pipe`, and only read then
-  --> $DIR/field_valid_only_when.rs:308:5
+  --> $DIR/field_valid_only_when.rs:305:5
    |
 LL |     count: u32,
    |     ^^^^^
    |
 note: one of the reads of `count`
-  --> $DIR/field_valid_only_when.rs:327:25
+  --> $DIR/field_valid_only_when.rs:324:25
    |
 LL |         Tag::Subproc => t.count + 1,
    |                         ^^^^^^^
    = help: make `tag` an enum that carries `count` in that case
 
 warning: `result` of `JobTwin` is a placeholder unless `state` is `Running` or `Done`, and only read then
-  --> $DIR/field_valid_only_when.rs:455:5
+  --> $DIR/field_valid_only_when.rs:452:5
    |
 LL |     result: u64,
    |     ^^^^^^
    |
 note: one of the reads of `result`
-  --> $DIR/field_valid_only_when.rs:491:33
+  --> $DIR/field_valid_only_when.rs:488:33
    |
 LL |         StateTwin::Done => Some(j.result),
    |                                 ^^^^^^^^

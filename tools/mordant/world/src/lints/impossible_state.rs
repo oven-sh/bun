@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::states::{Group, Groups, Kind, Member, Pair, Set, Shape, classes};
-use crate::{Config, Finding, Lint, Pass, World};
+use crate::{Config, Finding, Lint, Location, Pass, World};
 
 /// Flags `bool` fields, parameters or items of a returned tuple of which some combination
 /// never occurs: never both true, one only true while another is, always equal, always
@@ -149,17 +149,17 @@ fn list(items: impl Iterator<Item = String>, last: &str) -> String {
 }
 
 fn show_classes(member: &Member, set: Set) -> String {
-    let name = |class: u32| format!("`{}`", member.classes[class as usize]);
+    let name = |class: u32| format!("`{}`", member.classes[class as usize].name);
     list(classes(set).map(name), "or")
 }
 
-fn set_here(group: &Group, member: &Member, class: usize) -> Option<(crate::Location, String)> {
-    let note = format!(
-        "{} can be `{}` from here",
-        show(group, member),
-        member.classes[class]
-    );
-    Some((member.set_at[class].clone()?, note))
+fn set_here(group: &Group, member: &Member) -> Option<(Location, String)> {
+    let class = member
+        .classes
+        .get(1)
+        .filter(|_| !matches!(member.shape, Shape::Enum(..)))?;
+    let note = format!("{} can be `{}` from here", show(group, member), class.name);
+    Some((class.set_at.clone()?, note))
 }
 
 /// `a` decides what `b` is.
@@ -203,7 +203,7 @@ fn decided(group: &Group, a: usize, b: usize, pair: &Pair) -> Option<Finding> {
         lint: lint.name,
         at: copy.at.clone(),
         message,
-        notes: set_here(group, copy, 1).into_iter().collect(),
+        notes: set_here(group, copy).into_iter().collect(),
         help,
     })
 }
@@ -252,7 +252,7 @@ fn payloads(group: &Group, explained: &mut Vec<(usize, usize)>, found: &mut Vec<
         };
         let note = |it: &&Member| match it.read_at.clone().filter(|_| is_guarded) {
             Some(at) => Some((at, format!("one of the reads of {}", show(group, it)))),
-            None => set_here(group, it, 1),
+            None => set_here(group, it),
         };
         found.push(Finding {
             lint: FIELD_VALID_ONLY_WHEN.name,
@@ -308,7 +308,7 @@ fn clusters(
                 owner(group),
                 facts.join(", ")
             ),
-            notes: members().filter_map(|it| set_here(group, it, 1)).collect(),
+            notes: members().filter_map(|it| set_here(group, it)).collect(),
             help: match states {
                 Some(states) => format!("replace them with an enum of the {states}"),
                 None => "replace them with an enum of the combinations that occur".to_string(),

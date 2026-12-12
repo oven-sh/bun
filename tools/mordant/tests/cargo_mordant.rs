@@ -1694,3 +1694,109 @@ fn unused_pub_counts_a_proc_macro_built_only_for_its_dependent() {
         );
     }
 }
+
+const FLAGS: &str = "pub struct Flags {\n    pub is_open: bool,\n    pub is_closed: bool,\n}\n\n\
+                     pub fn open() -> Flags {\n    Flags { is_open: true, is_closed: false }\n}\n";
+const CLOSES: &str = "fn main() {\n    let closed = a::Flags { is_open: false, is_closed: true };\n    \
+                      #[cfg(windows)]\n    let closed = a::Flags { is_open: true, ..closed };\n    \
+                      std::hint::black_box((a::open(), closed));\n}\n";
+const ONE_STATE: &str = "`is_open` and `is_closed` of `Flags` hold one state";
+
+fn flags(name: &str, config: &str) -> PathBuf {
+    let root = members(name, FLAGS, CLOSES);
+    let config = format!("[mordant]\ndisabled = [\"unused_pub\"]\n{config}");
+    fs::write(root.join("mordant.toml"), config).expect("write the config");
+    root
+}
+
+const LINUX: [&str; 3] = ["--workspace", "--target", "x86_64-unknown-linux-gnu"];
+
+#[test]
+fn workspace_lints_join_what_the_members_build() {
+    let root = flags("world_closed", "closed-workspace = true\n");
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert_eq!(out.matches(ONE_STATE).count(), 1, "{out}");
+    assert!(out.contains("--> a/src/lib.rs:2:"), "{out}");
+    assert!(out.contains("--> b/src/main.rs:2:"), "{out}");
+    // The same from the records alone.
+    let again = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert_eq!(again.matches(ONE_STATE).count(), 1, "{again}");
+}
+
+#[test]
+fn workspace_lints_leave_what_a_published_library_exports() {
+    let root = flags("world_open", "");
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert!(!out.contains(ONE_STATE), "{out}");
+    let manifest = root.join("a/Cargo.toml");
+    let text = fs::read_to_string(&manifest).expect("read the manifest");
+    let text = text.replace("[package]\n", "[package]\npublish = false\n");
+    fs::write(&manifest, text).expect("write the manifest");
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert!(out.contains(ONE_STATE), "{out}");
+}
+
+#[test]
+fn workspace_lints_count_a_state_that_one_target_builds() {
+    let root = flags("world_targets", "closed-workspace = true\n");
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert!(
+        out.contains("`is_open` or `is_closed` is always `true`"),
+        "{out}"
+    );
+}
+
+#[test]
+fn workspace_lints_leave_a_member_whose_users_are_left_out() {
+    let root = flags("world_partial", "closed-workspace = true\n");
+    let out = stderr(&cargo_mordant_with(&root, &["-p", "a"], &[]));
+    assert!(!out.contains("hold one state"), "{out}");
+}
+
+#[test]
+fn workspace_lints_are_held_to_the_baseline() {
+    let config = "closed-workspace = true\nbaseline = \"mordant-baseline.toml\"\n";
+    let root = flags("world_baseline", config);
+    let baseline = root.join("mordant-baseline.toml");
+    fs::write(&baseline, "").expect("write the baseline");
+    let over = cargo_mordant_with(&root, &LINUX, &[]);
+    assert_eq!(over.status.code(), Some(101));
+    stderr(&cargo_mordant_with(
+        &root,
+        &LINUX,
+        &[("MORDANT_BASELINE_WRITE", "1")],
+    ));
+    let written = fs::read_to_string(&baseline).expect("read the baseline");
+    assert!(
+        written.contains("\"bool_cluster:a/src/lib.rs\" = 1"),
+        "{written}"
+    );
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert!(!out.contains(ONE_STATE), "{out}");
+}
+
+#[test]
+fn workspace_lints_obey_allow_and_the_old_name() {
+    for lint in ["bool_cluster", "mordant_state", "parallel_bools"] {
+        let root = flags("world_allow", "closed-workspace = true\n");
+        let text = format!("#[allow({lint})]\n{FLAGS}");
+        fs::write(root.join("a/src/lib.rs"), text).expect("write the library");
+        let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+        assert!(!out.contains(ONE_STATE), "{lint}: {out}");
+    }
+}
+
+#[test]
+fn workspace_lints_name_the_units_whose_records_are_missing() {
+    let root = flags("world_missing", "");
+    stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    fs::remove_dir_all(root.join("target/mordant/world")).expect("remove the records");
+    let out = cargo_mordant_with(&root, &LINUX, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the workspace lints did not judge the workspace"),
+        "{stderr}"
+    );
+}

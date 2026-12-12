@@ -274,7 +274,8 @@ class ThreadHost final : public ThreadScheduler::Client {
             keep(entry.rejectionOwner.get());
         }
         setCallsAside(vm, function);
-        stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
+        auto leftByOthers = stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
+        ASSERT_UNUSED(leftByOthers, leftByOthers.isEmpty());
         for (auto [promise, owner] : rejections)
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
     }

@@ -94,6 +94,14 @@ impl HotMap {
         });
     }
 
+    pub fn remove_entry_of(&self, ptr: *const ()) {
+        self._map.with_mut(|map| {
+            if let Some(i) = (map.values().iter()).position(|entry| core::ptr::eq(entry.ptr, ptr)) {
+                map.swap_remove_at(i);
+            }
+        });
+    }
+
     pub fn remove(&self, key: &[u8]) {
         // The map owns the Box<[u8]> key and `swap_remove` drops it. The
         // aliasing assert below means the caller must not pass the map's own
@@ -829,10 +837,12 @@ impl RareData {
     }
 
     // ── socket groups: lazy init ──────────────────────────────────────────
-    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+    pub(crate) fn current_ipc_group(&self) -> &uws::SocketGroup {
         let of_thread = crate::js_threads::seats::socket_groups();
-        let group = of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1);
-        lazy_group(group, loop_, None, core::ptr::null_mut())
+        of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1)
+    }
+    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+        lazy_group(self.current_ipc_group(), loop_, None, core::ptr::null_mut())
     }
     pub fn test_parallel_ipc_group(
         &self,

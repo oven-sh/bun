@@ -3978,6 +3978,18 @@ fn write_short<const IS_NONBLOCKING: bool>(
     file: &bun_sys::File,
     bytes: &[u8],
 ) -> bun_sys::Result<usize> {
+    let is_brief = || {
+        #[cfg(target_os = "linux")]
+        if node::node_fs_binding::is_short_and_local(file.fd(), Some(bytes.len() as u64)) {
+            return true;
+        }
+        bytes.len() <= libc::PIPE_BUF
+            && bun_core::is_writable(file.fd()) == bun_core::Pollable::Ready
+    };
+    if !IS_NONBLOCKING && jsc::js_threads::shares_vm() && !is_brief() {
+        // SAFETY: it only makes a system call.
+        return unsafe { jsc::js_threads::blocking_elsewhere(|| bun_sys::write(file.fd(), bytes)) };
+    }
     let _blocking = (!IS_NONBLOCKING).then(bun_core::js_threads::Blocking::enter);
     bun_sys::write(file.fd(), bytes)
 }

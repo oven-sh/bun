@@ -26,6 +26,7 @@ mod shared_cell;
 use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 
 unsafe extern "C" {
+    fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
     safe fn Bun__JSThreads__areEnabled() -> bool;
     safe fn Bun__JSThreads__enterBlocking() -> u64;
     safe fn Bun__JSThreads__sharesVM() -> bool;
@@ -240,6 +241,16 @@ pub fn keep_to_this_thread(global: &JSGlobalObject, function: JSValue) -> JsResu
 #[cold]
 pub fn throw_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JsError {
     global.throw_value(create_concurrent_access_error(global, message))
+}
+
+/// What the methods of `value` act on when this thread calls them.
+pub(crate) fn as_receiver(value: JSValue) -> JSValue {
+    if !enabled() || !value.is_cell() {
+        return value;
+    }
+    // SAFETY: it is a cell.
+    let receiver = unsafe { Bun__Bindgen__forThisThread(value) };
+    if receiver.is_empty() { value } else { receiver }
 }
 
 pub(crate) fn create_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JSValue {

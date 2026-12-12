@@ -1111,7 +1111,12 @@ impl<const SSL: bool> NewServer<SSL> {
     pub(crate) fn stop(&self, connections: Connections) {
         if self.config.get().allow_hot && !self.config.get().id.is_empty() {
             if let Some(hot) = self.vm().hot_map() {
-                hot.remove(&self.config.get().id);
+                // Its key names its Thread, which need not be the one that stops it.
+                if self.vm().is_js_thread() {
+                    hot.remove_entry_of(core::ptr::from_ref(self).cast());
+                } else {
+                    hot.remove(&self.config.get().id);
+                }
             }
         }
 

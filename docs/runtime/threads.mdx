@@ -242,6 +242,8 @@ for (let i = 0; i < 4; i++) {
 
 `Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
 
+With `--hot`, `Bun.serve()` only reloads a server that the same thread started. Use `--watch` if each run starts new threads.
+
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`. `Bun.redis` opens one connection for each thread that uses it.
 
 That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created.

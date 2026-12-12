@@ -800,7 +800,6 @@ fn auto_tick(vm: &VirtualMachine) {
         state.timer.update_date_header_timer_if_necessary(loop_, vm);
     }
     el.run_imminent_gc_timer();
-    let loop_ = el.usockets_loop();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
     let Some(state) = state else {
@@ -808,7 +807,7 @@ fn auto_tick(vm: &VirtualMachine) {
         // poll. The uws loop must always be polled
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
         // drain JS tasks and never touch kqueue/epoll.
-        loop_.tick_without_idle();
+        el.usockets_loop().tick_without_idle();
         // Still run the post-poll hooks.
         vm.on_after_event_loop();
         // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
@@ -819,6 +818,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
+    let loop_ = el.usockets_loop();
 
     // Call `ctx.timer.getTimeout(..)` ONLY inside
     // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
@@ -850,7 +850,7 @@ fn auto_tick(vm: &VirtualMachine) {
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             (el.usockets_loop()).tick_with_timeout(have_timeout.then_some(&timespec), now_ns);
         } else {
-            loop_.tick_without_idle();
+            el.usockets_loop().tick_without_idle();
         }
     }
 
@@ -907,6 +907,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
     let uv_idle_started = state.uv_loop.before_poll(vm);
+    let loop_ = el.usockets_loop();
 
     {
         let has_pending_immediate = has_yielded_tasks
@@ -953,7 +954,14 @@ fn print_exception(
     // (the `had_errors` save/restore lives in the low-tier caller). Route via
     // the buffered error writer; `defer writer.flush()` becomes a tail call —
     // no early returns below.
-    let writer = &mut bun_core::Output::error_writer_buffered();
+    let mut stderr = bun_core::Output::error_writer_buffered();
+    // Formatting runs getters, in which another Thread can get this native thread and its buffer.
+    let mut collected = Vec::new();
+    let writer: &mut dyn bun_io::Write = if vm_ref.is_js_thread() {
+        &mut collected
+    } else {
+        &mut stderr
+    };
 
     let global = vm_ref.global();
 
@@ -979,7 +987,10 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = writer.flush();
+    if !collected.is_empty() {
+        let _ = stderr.write_all(&collected);
+    }
+    let _ = stderr.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in

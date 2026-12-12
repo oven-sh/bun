@@ -115,9 +115,7 @@ fn original_name_for_symbol<'a>(
             [ref_.source_index() as usize..(ref_.source_index() + ref_.inner_index()) as usize];
     }
 
-    let resolved = symbols.follow(ref_);
-
-    if let Some(symbol) = symbols.get_const(resolved) {
+    if let (_, Some(symbol)) = symbols.follow_and_get(ref_) {
         symbol.original_name
     } else {
         Output::panic(format_args!(
@@ -253,8 +251,8 @@ impl MinifyRenamer {
     }
 
     fn name_for_symbol<'a>(&'a self, symbols: &'a symbol::Map<'a>, ref_: Ref) -> &'a [u8] {
-        let ref_ = symbols.follow(ref_);
-        let symbol: &Symbol = symbols.get_const(ref_).unwrap();
+        let (ref_, symbol) = symbols.follow_and_get(ref_);
+        let symbol = symbol.unwrap();
 
         let ns = symbol.slot_namespace();
         if ns == SlotNamespace::MustNotBeRenamed {
@@ -1225,18 +1223,7 @@ impl<'r> NestedRenamer<'r> {
 /// word remap, handled by the caller) but still allocates.
 #[inline]
 fn is_simple_ascii_identifier(s: &[u8]) -> bool {
-    let Some((&first, rest)) = s.split_first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
-        return false;
-    }
-    for &c in rest {
-        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$') {
-            return false;
-        }
-    }
-    true
+    s.is_ascii() && js_lexer::is_identifier(s)
 }
 
 /// One file's `Ast::scope_uses`, indexed on first use so the number renamer

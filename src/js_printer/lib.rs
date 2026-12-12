@@ -954,6 +954,20 @@ where
     b'"'
 }
 
+/// Whether `text` is printed as it is, in double quotes.
+fn is_short_plain_text(text: &[u8]) -> bool {
+    static IS_PLAIN: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut c = b' ';
+        while c <= b'~' {
+            table[c as usize] = !matches!(c, b'"' | b'\\' | b'<');
+            c += 1;
+        }
+        table
+    };
+    text.len() <= 256 && text.iter().all(|&c| IS_PLAIN[usize::from(c)])
+}
+
 #[derive(Clone, Copy)]
 pub struct Whitespacer {
     pub normal: &'static [u8],
@@ -2666,7 +2680,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn print_non_negative_float(&mut self, float: f64) {
             if self.options.minify_whitespace
                 && self.dialect != Dialect::Json
-                && (float >= 1000.0 || float.fract() != 0.0)
+                && js_ast::number_literal::may_have_shorter_literal(float)
                 && let Some(text) = js_ast::number_literal::shortest_literal(&mut [0; 32], float)
             {
                 self.print(text);
@@ -2760,8 +2774,7 @@ pub(crate) mod __gated_printer {
                     if ident.ref_.is_source_contents_slice() {
                         return false;
                     }
-                    let Some(symbol) = self.symbols().get_const(self.symbols().follow(ident.ref_))
-                    else {
+                    let (_, Some(symbol)) = self.symbols().follow_and_get(ident.ref_) else {
                         return false;
                     };
                     symbol.kind == js_ast::symbol::Kind::Unbound && symbol.original_name == b"eval"
@@ -3251,6 +3264,15 @@ pub(crate) mod __gated_printer {
             str: &E::String,
             allow_backtick: bool,
         ) {
+            if self.options.line_limit.bytes == 0
+                && str.is_utf8()
+                && is_short_plain_text(str.slice8())
+            {
+                self.print(b"\"");
+                self.print(str.slice8());
+                self.print(b"\"");
+                return;
+            }
             let quote = self.best_quote_char_for_e_string(str, allow_backtick);
             self.print(quote);
             self.print_string_characters_e_string(str, quote);
@@ -7394,7 +7416,10 @@ impl PrintArg for &[u8] {
 }
 impl<const N: usize> PrintArg for &[u8; N] {
     fn print_into<W: WriterTrait>(self, w: &mut W) {
-        w.print_slice(self);
+        match *self.as_slice() {
+            [byte] => w.print_byte(byte),
+            _ => w.print_slice(self),
+        }
     }
 }
 

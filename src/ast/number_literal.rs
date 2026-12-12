@@ -1,5 +1,12 @@
 use bun_core::fmt::{buf_print, digit_count};
 
+/// False for the integers that are shortest as plain digits.
+#[inline]
+pub fn may_have_shorter_literal(value: f64) -> bool {
+    let int = value as u32;
+    f64::from(int) != value || (int != 0 && int.is_multiple_of(1000))
+}
+
 /// The shortest literal for a finite number that is not negative.
 pub fn shortest_literal(buf: &mut [u8; 32], value: f64) -> Option<&[u8]> {
     // "1.25e2"

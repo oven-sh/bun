@@ -762,6 +762,18 @@ impl<'a> Map<'a> {
 
         root
     }
+
+    /// `follow` and `get_const`, with one lookup for a symbol that has no link.
+    #[inline]
+    pub fn follow_and_get(&self, ref_: Ref) -> (Ref, Option<&Symbol<'a>>) {
+        match self.get_const(ref_) {
+            Some(symbol) if symbol.has_link() => {
+                let root = self.follow(ref_);
+                (root, self.get_const(root))
+            }
+            symbol => (ref_, symbol),
+        }
+    }
 }
 
 impl Symbol<'_> {

@@ -6,13 +6,17 @@ use crate::common::loclikely::ulocimp_get_region_for_supplemental_data;
 use crate::common::memory::{Appendable, fail_on_oom, try_to_vec};
 use crate::common::slice_ext::{SoftUnwrap, to_index};
 use crate::common::ucurr_data::CURRENCY_LIST;
+use crate::common::udata::searches_files;
 use crate::common::uenum::{Item, StringEnumeration};
 use crate::common::uinvchar::invariant_prefix;
-use crate::common::uloc::{Subtag, ulocimp_get_keyword_value_to, ulocimp_get_name_to};
+use crate::common::uloc::{
+    Subtag, is_plain_locale_id, ulocimp_get_keyword_value_to, ulocimp_get_name_to,
+};
 use crate::common::unicode::ucurr::*;
 use crate::common::uresdata::DataString;
 use crate::common::uresimp::*;
 use crate::common::utypes::*;
+use bun_icu_format::package::{CURRENCIES_WITH_FORMATS, CURRENCY_SYMBOLS};
 use std::ffi::CStr;
 
 /// Ends at the first character that is not invariant.
@@ -50,11 +54,49 @@ pub(crate) fn ucurr_get_name<'a>(
     locale: &[u8],
     style: UCurrNameStyle,
 ) -> Result<CurrencyName<'a>, UErrorCode> {
-    let name = find_name(&normalized_name(locale)?, &upper_key_of(currency), style);
+    name_in(b"Currencies", currency, locale, style)
+}
+
+/// Where symbols and formats are. It can lack a symbol that is the same as the code.
+pub(crate) fn table_of_symbols() -> Result<&'static [u8], UErrorCode> {
+    Ok(match searches_files()? {
+        true => b"Currencies",
+        false => CURRENCY_SYMBOLS.as_bytes(),
+    })
+}
+
+pub(crate) fn may_have_format(code: [u8; 3]) -> Result<bool, UErrorCode> {
+    Ok(CURRENCIES_WITH_FORMATS.contains(&code) || searches_files()?)
+}
+
+pub(crate) fn symbol_of(
+    currency: &[u16],
+    locale: &[u8],
+    style: UCurrNameStyle,
+) -> Result<Vec<u16>, UErrorCode> {
+    debug_assert!(style != UCURR_LONG_NAME && *key_of(currency) == *upper_key_of(currency));
+    name_in(table_of_symbols()?, currency, locale, style)?.try_to_vec()
+}
+
+fn name_in<'a>(
+    names: &[u8],
+    currency: &'a [u16],
+    locale: &[u8],
+    style: UCurrNameStyle,
+) -> Result<CurrencyName<'a>, UErrorCode> {
+    let normalized;
+    let locale = if is_plain_locale_id(locale) {
+        locale
+    } else {
+        normalized = normalized_name(locale)?;
+        &normalized
+    };
+    let name = find_name(names, locale, &upper_key_of(currency), style);
     Ok((name.ok().flatten()).map_or(CurrencyName::IsoCode(currency), CurrencyName::Name))
 }
 
 fn find_name(
+    names: &[u8],
     locale: &[u8],
     key: &[u8],
     mut style: UCurrNameStyle,
@@ -73,26 +115,47 @@ fn find_name(
             found => return found.map(Some),
         }
     }
-    let names = (bundle.get_by_key(b"Currencies")?).get_by_key_with_fallback(key)?;
+    if let Some(names) = bundle.find_linked_name(names, None, key) {
+        let names = names?;
+        let name = (names.get_array()).map_or(Some(names), |names| names.get(to_index(style)));
+        return Ok(name.and_then(|name| name.get_data_string().ok()));
+    }
+    let names = (bundle.get_by_key(names)?).get_by_key_with_fallback(key)?;
     names.get_data_string_by_index(to_index(style))
 }
 
-pub(crate) fn ucurr_get_plural_name<'a>(
+/// ICU4C: `ucurr_getPluralName`, which looks for the table again for each form.
+pub(crate) struct PluralNames<'a> {
     currency: &'a [u16],
-    locale: &[u8],
-    plural_count: &[u8],
-) -> Result<CurrencyName<'a>, UErrorCode> {
-    find_plural_name(&normalized_name(locale)?, &key_of(currency), plural_count)
-        .map(CurrencyName::Name)
-        .or_else(|_| ucurr_get_name(currency, locale, UCURR_LONG_NAME))
+    locale: &'a [u8],
+    names: Option<UResourceBundle>,
 }
 
-fn find_plural_name(locale: &[u8], key: &[u8], count: &[u8]) -> Result<DataString, UErrorCode> {
-    let plurals = ures_open(Some(U_ICUDATA_CURR), locale)?.get_by_key(b"CurrencyPlurals")?;
-    let names = plurals.get_by_key_with_fallback(key)?;
-    names
-        .get_string_by_key_with_fallback(count)
-        .or_else(|_| names.get_string_by_key_with_fallback(b"other"))
+/// Perf: a function that runs for the first time can take a page fault.
+impl<'a> PluralNames<'a> {
+    #[inline(always)]
+    pub(crate) fn new(currency: &'a [u16], locale: &'a [u8]) -> Result<Self, UErrorCode> {
+        let mut names = None;
+        if let Ok(bundle) = ures_open(Some(U_ICUDATA_CURR), &normalized_name(locale)?)
+            && let Ok(plurals) = bundle.get_by_key(b"CurrencyPlurals")
+        {
+            names = plurals.get_by_key_with_fallback(&key_of(currency)).ok();
+        }
+        Ok(Self {
+            currency,
+            locale,
+            names,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, count: &[u8]) -> Result<Vec<u16>, UErrorCode> {
+        let at = |count: &[u8]| (self.names.as_ref()?.get_string_by_key_with_fallback(count)).ok();
+        match at(count).or_else(|| at(b"other")) {
+            Some(name) => name.units().try_to_vec(),
+            None => ucurr_get_name(self.currency, self.locale, UCURR_LONG_NAME)?.try_to_vec(),
+        }
+    }
 }
 
 fn supplemental_data(key: &[u8]) -> Result<UResourceBundle, UErrorCode> {

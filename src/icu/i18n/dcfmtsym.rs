@@ -7,10 +7,10 @@ use crate::common::locid::Locale;
 use crate::common::memory::{Appendable, defer_oom};
 use crate::common::resource::ResourceValue;
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::ucurr::ucurr_for_locale;
+use crate::common::ucurr::{may_have_format, table_of_symbols, ucurr_for_locale};
 use crate::common::udata::searches_files;
 use crate::common::uinvchar::uchar_to_char;
-use crate::common::uloc::ulocimp_get_name_to;
+use crate::common::uloc::{is_plain_locale_id, ulocimp_get_name_to};
 use crate::common::unistr::SmallUString;
 use crate::common::uresdata::DataString;
 use crate::common::uresimp::*;
@@ -137,7 +137,12 @@ impl DecimalFormatSymbols {
     ) -> Result<Self, UErrorCode> {
         let mut this = Self::without_currency(locale, system)?;
         let currency = ucurr_for_locale(locale.get_name()).ok();
-        this.load_currency(currency.filter(|code| !matches!(code, [0, ..] | [_, 0, _] | [.., 0])))?;
+        let currency = currency.filter(|code| !matches!(code, [0, ..] | [_, 0, _] | [.., 0]));
+        if currency.is_some() {
+            this.check_name()?;
+        }
+        // Perf: the first date has time to spare for the symbol that the first amount needs.
+        this.load_currency(currency)?;
         Ok(this)
     }
 
@@ -148,13 +153,21 @@ impl DecimalFormatSymbols {
         currency: Option<CurrencyCode>,
     ) -> Result<Self, UErrorCode> {
         let mut locale = locale.clone();
-        locale.set_keyword_value(b"currency", b"XXX")?;
+        // Another name can fail with the keyword, or lead to another bundle.
+        let is_plain = is_plain_locale_id(locale.get_name());
+        if !is_plain {
+            locale.set_keyword_value(b"currency", b"XXX")?;
+        }
         let mut this = Self::without_currency(&locale, system)?;
+        if !is_plain {
+            this.check_name()?;
+        }
         // In the linked data only the patterns of currencies have a currency sign.
         if currency.is_some() || searches_files()? {
-            this.load_currency(currency.or(Some(NO_CURRENCY)))?;
+            let currency = currency.unwrap_or(NO_CURRENCY);
+            let needs_lookup = may_have_format(currency.map(uchar_to_char))?;
+            this.load_currency(needs_lookup.then_some(currency))?;
         } else {
-            this.check_name()?;
             ures_open(Some(U_ICUDATA_CURR), locale.get_name())?;
         }
         Ok(this)
@@ -238,7 +251,6 @@ impl DecimalFormatSymbols {
     fn load_currency(&mut self, currency: Option<CurrencyCode>) -> Result<(), UErrorCode> {
         let bundle = ures_open(Some(U_ICUDATA_CURR), self.locale.get_name())?;
         if let Some(currency) = currency {
-            self.check_name()?;
             self.set_currency(&bundle, currency)?;
         }
         self.load_spacing(&bundle)
@@ -250,7 +262,7 @@ impl DecimalFormatSymbols {
         bundle: &UResourceBundle,
         currency: CurrencyCode,
     ) -> Result<(), UErrorCode> {
-        let found = (bundle.get_by_key_with_fallback(b"Currencies"))
+        let found = (bundle.get_by_key_with_fallback(table_of_symbols()?))
             .and_then(|all| all.get_by_key_with_fallback(until_nul(&currency.map(uchar_to_char))));
         if let Ok(found) = found
             && found.get_size() > 2

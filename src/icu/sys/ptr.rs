@@ -1,12 +1,12 @@
 //! Safe wrappers of raw pointers.
 
-use bun_core::heap;
+use bun_core::{heap, try_cast_slice};
 use std::ffi::{CStr, c_char};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicPtr;
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32};
 
 /// A `Box` that does not assert unique access when it is moved: C keeps a pointer to the value and writes through it between calls.
 pub(crate) struct AliasableBox<T> {
@@ -81,6 +81,60 @@ impl<T> AtomicRef<T> {
         self.0.store(std::ptr::from_ref(value).cast_mut(), Release);
     }
 }
+
+/// 16-bit units that are set once. The first one is their number.
+#[derive(Default)]
+pub(crate) struct OnceUnits(AtomicPtr<u16>);
+
+impl OnceUnits {
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&'static [[u8; 2]]> {
+        let units = NonNull::new(self.0.load(Acquire))?;
+        // SAFETY: `set` has written the number.
+        Some(unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), units.read().into()) })
+    }
+
+    pub(crate) fn set(&self, units: &'static mut [u16]) {
+        if let (Ok(count), Some(first)) = (units.len().try_into(), units.first_mut()) {
+            crate::common::soft_assert!(*first == count);
+            *first = count;
+            let (null, new) = (std::ptr::null_mut(), units.as_mut_ptr());
+            _ = self.0.compare_exchange(null, new, Release, Relaxed);
+        }
+    }
+}
+
+/// An atomic integer that may be in read-only memory, where nothing but a relaxed load is allowed.
+#[repr(transparent)]
+pub(crate) struct LoadOnly<A>(A);
+
+impl<A> LoadOnly<A> {
+    pub(crate) fn slice_of(atomics: &[A]) -> &[Self] {
+        // SAFETY: `Self` is transparent.
+        unsafe { std::slice::from_raw_parts(atomics.as_ptr().cast(), atomics.len()) }
+    }
+}
+
+macro_rules! load_only {
+    ($($atomic:ident $int:ident,)*) => {$(
+        impl LoadOnly<$atomic> {
+            /// Returns `None` unless `bytes` is aligned.
+            pub(crate) fn slice_in(bytes: &[u8]) -> Option<&[Self]> {
+                let whole = bytes.as_chunks::<{ size_of::<$int>() }>().0.as_flattened();
+                let numbers = try_cast_slice::<u8, $int>(whole)?;
+                // SAFETY: `Self` has the size and the alignment of the number on all targets, and does not write.
+                Some(unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), numbers.len()) })
+            }
+
+            #[inline(always)]
+            pub(crate) fn load(&self) -> $int {
+                self.0.load(Relaxed)
+            }
+        }
+    )*};
+}
+
+load_only!(AtomicU16 u16, AtomicU32 u32,);
 
 /// Returns the bytes before the NUL.
 /// SAFETY: As for [`CStr::from_ptr`].

@@ -9,10 +9,12 @@ use crate::common::utypes::*;
 use crate::i18n::collationdata::CollationData;
 use crate::i18n::collationfcd::{self, CacheLookup, SegmentCache};
 use crate::i18n::collationiterator::{BufferId, INPUT_BUFFER, Text};
+use crate::i18n::collationtrie::Mapping;
+use std::hint::cold_path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckDirection {
-    /// `segment_start..pos` has passed the check. `limit` is the end of the input.
+    /// `segment_start..pos` has passed the check. `start` is `segment_start`, `limit` is the end of the input.
     Forward,
     /// `pos..segment_limit` has passed the check. `start` is 0.
     Backward,
@@ -75,6 +77,7 @@ impl<'a> FcdUtf16Text<'a> {
     }
 
     /// Called when checking backward or at the end of a segment.
+    #[inline(always)]
     fn switch_to_forward(&mut self) {
         if self.check == CheckDirection::Backward {
             (self.segment_start, self.start) = (self.pos, self.pos);
@@ -253,10 +256,14 @@ impl<'a> FcdUtf16Text<'a> {
                     self.pos += 1;
                     return Ok(Some(c));
                 }
+                cold_path();
                 self.next_segment()?;
-            } else if self.check == CheckDirection::Backward || self.pos == self.limit {
-                self.switch_to_forward();
-                continue;
+            } else {
+                cold_path();
+                if self.check == CheckDirection::Backward || self.pos == self.limit {
+                    self.switch_to_forward();
+                    continue;
+                }
             }
             self.pos += 1;
             return Ok(Some(self.unit(self.pos - 1)));
@@ -289,10 +296,10 @@ impl<'a> FcdUtf16Text<'a> {
 
 impl Text for FcdUtf16Text<'_> {
     #[inline(always)]
-    fn next_ce32(&mut self, data: &CollationData) -> Result<Option<(u32, u32)>, UErrorCode> {
+    fn next_ce32(&mut self, data: &CollationData) -> Result<Option<(u32, Mapping)>, UErrorCode> {
         Ok(self
             .next_unit()?
-            .map(|c| (u32::from(c), data.trie.get32_from_u16_single_lead(c))))
+            .map(|c| (u32::from(c), data.trie.mapping_of_u16_single_lead(c))))
     }
 
     fn next_trail_surrogate(&mut self) -> Option<u32> {
@@ -304,7 +311,7 @@ impl Text for FcdUtf16Text<'_> {
     }
 
     fn is_before_lccc_zero(&self) -> bool {
-        // Moving back would change `Forward` to `InSegment`, which reads the same units up to its limit.
+        // Moving back may change `Forward` to `InSegment`, which reads the same units up to its limit.
         let is_checked = |unit| match self.check {
             CheckDirection::Forward => !self.may_fail_fcd_after(unit),
             CheckDirection::InSegment => !self.in_normalized && self.pos != self.limit,
@@ -341,6 +348,33 @@ impl Text for FcdUtf16Text<'_> {
             }
         }
         Ok(Some(c))
+    }
+
+    #[inline(always)]
+    fn step_back_in_checked_text(&mut self) -> bool {
+        if self.check == CheckDirection::Backward || self.pos == self.start {
+            return false;
+        }
+        let (limit, is_forward) = (self.pos, self.check == CheckDirection::Forward);
+        self.pos -= 1;
+        let c = u32::from(self.unit(self.pos));
+        if !utf16::is_surrogate(c) {
+            // `next_unit` returns it without a check.
+            if !is_forward || !collationfcd::has_tccc(c) {
+                return true;
+            }
+        } else if utf16::is_trail(c)
+            && self.pos != self.start
+            && utf16::is_lead(self.unit(self.pos - 1).into())
+        {
+            self.pos -= 1;
+        }
+        // Perf: it would pass the check again.
+        if is_forward {
+            (self.segment_limit, self.limit) = (limit, limit);
+            self.check = CheckDirection::InSegment;
+        }
+        true
     }
 
     fn position(&self) -> (BufferId, usize) {

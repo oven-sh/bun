@@ -141,6 +141,16 @@ test("every trim feature has a description that ends with a period, and the size
   ).toEqual([]);
 });
 
+test("the model of a language, which goes with the class locale, stays as long as the names that are read with it", () => {
+  const lineOf = (itemClass: string) => model.icuData.find(line => line.itemClass === itemClass)!;
+  const locale = lineOf("locale");
+  for (const names of ["currency", "language-names", "region-names", "zone"].map(lineOf)) {
+    expect(locale.features).toEqual(expect.arrayContaining(names.features));
+    expect(names.byLocale).toBe(true);
+    expect(locale.exceptWindows || !names.exceptWindows).toBe(true);
+  }
+});
+
 const neverOffered: Record<string, string> = {
   "part of the language: a dependency may use it without the program naming it":
     "RegExp RegExpUnicodeProperties RegExpFromString Atomics WeakReferences DataView Int8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array TypedArraySort Uint8ArrayBase64 RareArrayMethods SetMethods MapGetOrInsert PromiseAll PromiseAllSettled PromiseAny PromiseRace JSONRawJSON MathSumPrecise NumberPrecisionMethods LegacyAccessors EscapeUnescape URICoding StringLocaleCase StringNormalize StringPadding StringRepeat StringHTML StringWellFormed StringLastIndexOf",

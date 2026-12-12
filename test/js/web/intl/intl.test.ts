@@ -1,16 +1,12 @@
-// ECMA-402 Intl coverage. Doubles as the regression net for the per-item zstd
-// repack of ICU's display-name trees (curr/ lang/ region/ unit/ zone/): every
-// non-en case in DisplayNames / NumberFormat(unit|currencyDisplay:"name") /
-// DateTimeFormat(timeZoneName) reads a zstd-decompressed item, while Collator /
-// Segmenter / default DateTimeFormat / default NumberFormat / normalize stay raw.
+// ECMA-402 Intl coverage. Doubles as the regression net for the data that
+// src/icu_pack packs.
 //
-// Snapshots are the ground truth: they capture uncompressed-ICU output. If a
-// decompressed item is wrong, the snapshot diff shows exactly which locale/tree.
-// When WEBKIT_VERSION bumps ICU/CLDR, regenerate with `-u` against a build that
-// links the unmodified libicudata.a.
+// Snapshots are the ground truth: they capture the output of ICU4C. When
+// WEBKIT_VERSION bumps ICU/CLDR, regenerate with `-u` against a build that
+// links ICU4C (src/icu/README.md).
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
 
 // Snapshots are CLDR-version-specific. Only check them where Bun bundles the
 // ICU they were generated against; macOS uses Apple's libicucore, so snapshot
@@ -22,7 +18,7 @@ const snapshotIf = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION ? t
 const LOCALES = ["en", "de", "fr", "ja", "ko", "ru", "zh", "zh-Hant", "ar", "th", "es-419", "pt-PT"] as const;
 
 // ---------------------------------------------------------------------------
-// DisplayNames — region/ lang/ curr/ script (non-en compressed)
+// DisplayNames — region/ lang/ curr/ script
 // ---------------------------------------------------------------------------
 
 describe("Intl.DisplayNames", () => {
@@ -46,7 +42,7 @@ describe("Intl.DisplayNames", () => {
 });
 
 // ---------------------------------------------------------------------------
-// NumberFormat — default/currency-symbol raw; unit + currencyDisplay:"name" compressed
+// NumberFormat — curr/ unit/
 // ---------------------------------------------------------------------------
 
 describe("Intl.NumberFormat", () => {
@@ -82,7 +78,7 @@ describe("Intl.NumberFormat", () => {
 });
 
 // ---------------------------------------------------------------------------
-// DateTimeFormat — default raw; timeZoneName (zone/<loc>.res) compressed
+// DateTimeFormat — zone/
 // ---------------------------------------------------------------------------
 
 describe("Intl.DateTimeFormat", () => {
@@ -107,7 +103,7 @@ describe("Intl.DateTimeFormat", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Collator — coll/* raw (incl. CJK tailorings)
+// Collator — coll/ (incl. CJK tailorings)
 // ---------------------------------------------------------------------------
 
 describe("Intl.Collator", () => {
@@ -135,6 +131,20 @@ describe("Intl.Collator", () => {
   test("sensitivity:'base' equates case and diacritics", () => {
     const c = new Intl.Collator("en", { sensitivity: "base" });
     expect([c.compare("a", "A"), c.compare("a", "á"), c.compare("a", "b"), c.compare("b", "a")]).toEqual([0, 0, -1, 1]);
+  });
+
+  // The start of a contraction and a digit read on, a prefix reads back. The first units differ, so nothing is skipped.
+  test.each([
+    ["en", "aเ\u0331\u{1d165}"],
+    ["cs", "ac\u0331\u{1d165}"],
+    ["km", "កក\u0331\u{1d165}"],
+    ["my", "ကင\u0331\u{1d165}"],
+    ["en-u-kn", "11\u0331\u{1d165}"],
+    ["ja", "かかが\u0334ー"],
+    ["sk", "c\u0301\u0323a"],
+    ["hu", "cc\u0301\u0323a"],
+  ])("steps back in text that it had to normalize: %s", (locale, text) => {
+    expect(new Intl.Collator(locale).compare("\u00e9" + text, "e\u0301" + text.normalize("NFD"))).toBe(0);
   });
 
   // The default locale must not be ICU's en_US_POSIX fallback (what an invalid
@@ -234,7 +244,7 @@ describe.skipIf(isWindows).concurrent("locale variables in the environment", () 
 });
 
 // ---------------------------------------------------------------------------
-// Segmenter — brkitr/* raw (incl. cjdict)
+// Segmenter — brkitr/ (incl. cjdict)
 // ---------------------------------------------------------------------------
 
 describe("Intl.Segmenter", () => {
@@ -256,7 +266,7 @@ describe("Intl.Segmenter", () => {
 });
 
 // ---------------------------------------------------------------------------
-// PluralRules / ListFormat / RelativeTimeFormat — supplemental, raw
+// PluralRules / ListFormat / RelativeTimeFormat — supplemental
 // ---------------------------------------------------------------------------
 
 describe("Intl.PluralRules", () => {
@@ -290,7 +300,7 @@ describe("Intl.RelativeTimeFormat", () => {
 });
 
 // ---------------------------------------------------------------------------
-// String / URL paths through ICU — raw
+// String / URL paths through ICU
 // ---------------------------------------------------------------------------
 
 describe("String.prototype.normalize", () => {
@@ -350,12 +360,12 @@ describe("Intl.getCanonicalLocales", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Exhaustive sweep — load EVERY compressed item.
+// Exhaustive sweep — load EVERY locale.
 //
 // icu-locales.txt is the full set of locales present in ICU's display-name
 // trees (extracted from the package at build time). Iterating each × the five
-// tree-touching APIs forces every region/ lang/ curr/ unit/ zone/ item through
-// the decompress hook. A corrupt item surfaces as a throw or empty string;
+// tree-touching APIs reads every region/ lang/ curr/ unit/ zone/ bundle.
+// A corrupt item surfaces as a throw or empty string;
 // "everything fell back to root" surfaces as low distinct-value count.
 //
 // Regenerate the fixture when WEBKIT_VERSION bumps ICU:
@@ -413,6 +423,23 @@ describe("exhaustive locale sweep (every compressed item)", () => {
       expect(seen.size).toBeGreaterThan(50);
     });
   }
+
+  // They read the symbols from different tables.
+  snapshotIf("NumberFormat and DisplayNames agree on currency symbols", () => {
+    const codes = isDebug
+      ? ["AUD", "NOK"]
+      : "AUD BRL CAD CNY CVE EUR GBP INR JPY NOK SEK TRY USD XAF XXX ZAR".split(" ");
+    const different: string[] = [];
+    for (const loc of locales) {
+      const names = new Intl.DisplayNames(loc, { type: "currency", style: "short" });
+      for (const currency of codes) {
+        const parts = new Intl.NumberFormat(loc, { style: "currency", currency }).formatToParts(1);
+        const symbol = parts.find(p => p.type === "currency")?.value;
+        if (symbol !== names.of(currency)?.replaceAll("\u200e", "")) different.push(`${loc} ${currency}`);
+      }
+    }
+    expect(different).toEqual([]);
+  });
 
   test("repeat calls return identical results (cache consistency)", () => {
     for (const loc of ["ko", "ru", "zh-Hant", "yo", "ar-EG"]) {

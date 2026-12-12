@@ -73,6 +73,7 @@ pub(super) struct DeclarationRead {
     pub(super) owner: WalkedFunctionId,
     pub(super) reader: WalkedFunctionId,
     pub(super) enclosing_loop: Option<u32>,
+    pub(super) is_conditional: bool,
     pub(super) time: u32,
 }
 

@@ -474,7 +474,10 @@ fn collect_loads(
                         }
                     }
                 }
-                ScannedSite::AllModules => of_file.push(load_of(Request::AnyFile)),
+                ScannedSite::AllModules => of_file.push(load_of(match finds_by_name_alone {
+                    true => Request::FileFoundByName,
+                    false => Request::AnyFile,
+                })),
                 ScannedSite::Module(_) | ScannedSite::Unresolved | ScannedSite::Erased => {}
             }
         }

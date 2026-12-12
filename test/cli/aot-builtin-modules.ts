@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
 import { join } from "node:path";
-import { run } from "../aot/harness/run";
+import { removedAtTheEnd, run } from "../aot/harness/run";
 
 // An executable has the built-in modules that are imported by a constant name, and a name made at run time finds those and no others.
 export function importingByName(module: string, programs: Record<string, string>): Record<string, string> {
@@ -28,6 +28,7 @@ export async function compileEachAlone(folder: string, entryPoints: string[]) {
     await Promise.all(
       entryPoints.map(async (entry, index) => {
         const outfile = join(folder, `programs-${index}${isWindows ? ".exe" : ""}`);
+        await using _ = removedAtTheEnd(outfile);
         const built = await run(
           [bunExe(), "build", "--compile", "--aot", "--root=.", "./" + entry, "--outfile", outfile],
           folder,
@@ -52,6 +53,7 @@ export async function builtInModulesOfEachAlone(folder: string, entryPoints: str
     await Promise.all(
       entryPoints.map(async (entry, index) => {
         const outfile = join(folder, `mapped-${index}${isWindows ? ".exe" : ""}`);
+        await using _ = removedAtTheEnd(outfile);
         const built = await run(
           [bunExe(), "build", "--compile", "--aot", "--obfuscate", "--root=.", "./" + entry, "--outfile", outfile],
           folder,

@@ -490,6 +490,151 @@ bun build ./app.tsx --outdir ./out
 
 </CodeGroup>
 
+### reactCompiler
+
+<Warning>The React Compiler integration is experimental.</Warning>
+
+Runs the [React Compiler](https://react.dev/learn/react-compiler) over `.js`, `.jsx`, and `.tsx` files while bundling. The compiler memoizes the values, callbacks, and JSX inside each component and hook it compiles, so you don't write `useMemo`, `useCallback`, or `React.memo` by hand. It is built into Bun: you don't install Babel or `babel-plugin-react-compiler`.
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ['./index.tsx'],
+      outdir: './out',
+      reactCompiler: true,
+    })
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./index.tsx --outdir ./out --react-compiler
+    ```
+  </Tab>
+</Tabs>
+
+For example, take this component:
+
+```tsx Counter.tsx icon="/icons/typescript.svg"
+import { useState } from "react";
+
+export function Counter() {
+  const [count, setCount] = useState(0);
+  return <button onClick={() => setCount(count + 1)}>{count}</button>;
+}
+```
+
+Build it with React marked as external, so that the output holds only the component:
+
+```bash terminal icon="terminal"
+NODE_ENV=production bun build ./Counter.tsx --outdir ./out --react-compiler --external react --external 'react/*'
+```
+
+The compiled function keeps the click handler and the element in a cache (`$`), and creates them again only when `count` changes:
+
+{/* prettier-ignore */}
+```js out/Counter.js icon="/icons/javascript.svg"
+// Counter.tsx
+import { useState } from "react";
+import { jsx } from "react/jsx-runtime";
+import { c as _c } from "react/compiler-runtime";
+function Counter() {
+  let $ = _c(5);
+  let [count, setCount] = useState(0);
+  let t0;
+  if ($[0] !== count)
+    t0 = () => setCount(count + 1), $[0] = count, $[1] = t0;
+  else
+    t0 = $[1];
+  let t1;
+  if ($[2] !== count || $[3] !== t0)
+    t1 = /* @__PURE__ */ jsx("button", {
+      onClick: t0,
+      children: count
+    }), $[2] = count, $[3] = t0, $[4] = t1;
+  else
+    t1 = $[4];
+  return t1;
+}
+export {
+  Counter
+};
+```
+
+This is the `"client"` [output mode](#reactcompileroutputmode). It imports `c` from `react/compiler-runtime`. That module is part of React 19. React 17 and 18 do not have it. A build that bundles React then fails with `Could not resolve: "react/compiler-runtime"`. A build that keeps React external, like the one above, succeeds, and the import fails when the output is loaded. The `"ssr"` output mode has no such import, so it does not need React 19.
+
+#### Which functions are compiled
+
+Bun uses the default `infer` mode of the compiler, the same as `babel-plugin-react-compiler`. The compiler picks a function that creates JSX or calls a hook, if the function is one of these:
+
+- A component: the name starts with a capital letter.
+- A hook: the name is `use` plus a capital letter or a digit, such as `useCart`.
+- The argument of `memo()`, `forwardRef()`, `React.memo()`, or `React.forwardRef()`.
+
+The name is the name of a function declaration, or of the variable that a declaration assigns the function to (`const Name = () => ...`). A function with a capital name is not a component for the compiler if it has parameters other than the props and a `ref`, or if it returns an object literal, a function, or a class.
+
+To compile a function that the compiler does not pick, start its body with the `"use memo"` directive.
+
+With or without `"use memo"`, the compiler skips:
+
+- A method of an object or a class.
+- A function whose body starts with the `"use no memo"` directive, and every function of a file that starts with `"use no memo"`.
+- A function that contains an `eslint-disable-next-line` comment for `react-hooks/rules-of-hooks` or `react-hooks/exhaustive-deps`. An `eslint-disable` comment for one of these rules skips every function in the file.
+- A function that it cannot compile, for example a function that calls a hook inside an `if`. Bun leaves that function as written, prints no message, and compiles the rest of the file.
+- A file that the `jsx` or `tsx` [loader](/bundler/loaders) does not handle. By default those loaders handle `.js`, `.jsx`, and `.tsx` files, so a hook in a `.ts` file is not compiled.
+- A file under `node_modules`.
+
+#### reactCompilerOutputMode
+
+The compiler has two output modes. The default depends on [`target`](#target).
+
+| Mode       | Default for               | Output                                             |
+| ---------- | ------------------------- | -------------------------------------------------- |
+| `"client"` | `target: "browser"`       | Memoized components and hooks, as in the example   |
+| `"ssr"`    | `target: "bun"`, `"node"` | Components reduced to what one server render needs |
+
+A standalone executable (`--compile`) and a bytecode build (`--bytecode`) use the `bun` target, so they select `"ssr"` too.
+
+`"ssr"` output has no memo cache and no `react/compiler-runtime` import. The compiler assumes one render in which no state changes:
+
+- `useState(x)` becomes `x` when the compiler can tell that `x` is a primitive, a plain object, or an array. Otherwise the call stays, as in `useState(props.initial)`. `useReducer(reducer, x)` becomes `x`.
+- Calls of `useEffect`, `useLayoutEffect`, and `useInsertionEffect` are removed.
+- A function that calls a state setter or `startTransition` becomes `undefined`, also when you pass it to one of your own components.
+- Built-in elements such as `<button>` lose their `ref` prop and their event handler props: each prop whose name is `on` plus a capital letter, such as `onClick`.
+
+With `--target=bun` added to the command above, the `Counter` function in `out/Counter.js` becomes:
+
+{/* prettier-ignore */}
+```js out/Counter.js icon="/icons/javascript.svg"
+function Counter() {
+  let count = 0;
+  return /* @__PURE__ */ jsx("button", {
+    children: count
+  });
+}
+```
+
+`"ssr"` output is for a single render on a server. Do not use it for a user interface that updates: not in a browser, and not in a standalone executable. To keep components interactive with `target: "bun"`, `target: "node"`, or `compile`, set the mode in the JavaScript API. The CLI has no flag for it: the mode follows `--target`.
+
+```ts title="build.ts" icon="/icons/typescript.svg"
+await Bun.build({
+  entrypoints: ["./Counter.tsx"],
+  outdir: "./out",
+  target: "bun",
+  external: ["react", "react/*"],
+  reactCompiler: true,
+  reactCompilerOutputMode: "client",
+});
+```
+
+Browser code that a server build reaches through an [HTML import](/bundler/fullstack) is always compiled in `"client"` mode.
+
+#### Other commands
+
+- `bun test` can run the compiler too. It has its own option, and it compiles `.ts` files as well. See [React Compiler](/test/configuration#react-compiler). `bun build` does not read the `[test] reactCompiler` key of `bunfig.toml`.
+- `bun build --no-bundle` accepts `--react-compiler` and ignores it.
+- `bun run` and the development server do not run the compiler.
+
 ### splitting
 
 Whether to enable code splitting.
@@ -1907,6 +2052,16 @@ interface BuildConfig {
     sideEffects?: boolean;
     development?: boolean;
   };
+  /**
+   * Run the React Compiler over `.js`/`.jsx`/`.tsx` source files. Experimental.
+   * @default false
+   */
+  reactCompiler?: boolean;
+  /**
+   * Output mode for the React Compiler. Only applies when `reactCompiler` is `true`.
+   * @default "client" when target is "browser"; "ssr" when target is "bun" or "node"
+   */
+  reactCompilerOutputMode?: "client" | "ssr";
   naming?:
     | string
     | {

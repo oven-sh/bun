@@ -1590,7 +1590,13 @@ impl PipelineTask {
         // can be over-shrunk and then upscaled, throwing away detail.
         // (flip/flop are pure mirrors that never change w/h, so the hint
         //  stays valid through them.)
-        let hint: codecs::DecodeHint = if let Some(r) = self.pipeline.resize {
+        let hint: codecs::DecodeHint = if matches!(self.kind, Kind::Placeholder) {
+            // It is of the source, whatever the pipeline does.
+            codecs::DecodeHint {
+                target_w: MAX_PLACEHOLDER_INPUT,
+                target_h: MAX_PLACEHOLDER_INPUT,
+            }
+        } else if let Some(r) = self.pipeline.resize {
             let mut tw = r.w;
             // r.h==0 means "preserve aspect" — constrain on width only.
             let mut th = if r.h != 0 { r.h } else { r.w };
@@ -1868,6 +1874,9 @@ impl PipelineTask {
     }
 }
 
+/// ThumbHash takes no more than this on a side.
+const MAX_PLACEHOLDER_INPUT: u32 = 100;
+
 /// `.placeholder()` body — runs on the worker. Input is the decoded RGBA
 /// at source size; output is a PNG of the ThumbHash render, ready for the
 /// `.dataurl` deliver. ThumbHash needs ≤100×100, so first downscale with
@@ -1875,19 +1884,18 @@ impl PipelineTask {
 /// cell" — Lanczos would ring into the DCT). The hash itself stays on
 /// the worker stack; only the rendered PNG crosses back.
 fn make_placeholder(rgba: &[u8], sw: u32, sh: u32) -> Result<TaskResult, codecs::Error> {
-    const MAX_IN: u32 = 100;
     let mut w = sw;
     let mut h = sh;
     let mut owned: Option<Vec<u8>> = None;
     let mut pixels: &[u8] = rgba;
-    if w > MAX_IN || h > MAX_IN {
+    if w > MAX_PLACEHOLDER_INPUT || h > MAX_PLACEHOLDER_INPUT {
         let r = (w as f32) / (h as f32);
         if r > 1.0 {
-            w = MAX_IN;
-            h = 1u32.max(((MAX_IN as f32) / r).round() as u32);
+            w = MAX_PLACEHOLDER_INPUT;
+            h = 1u32.max(((MAX_PLACEHOLDER_INPUT as f32) / r).round() as u32);
         } else {
-            h = MAX_IN;
-            w = 1u32.max(((MAX_IN as f32) * r).round() as u32);
+            h = MAX_PLACEHOLDER_INPUT;
+            w = 1u32.max(((MAX_PLACEHOLDER_INPUT as f32) * r).round() as u32);
         }
         owned = Some(codecs::resize(rgba, sw, sh, w, h, codecs::Filter::Box)?);
         pixels = owned.as_deref().unwrap();

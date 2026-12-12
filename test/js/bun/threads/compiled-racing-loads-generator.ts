@@ -254,6 +254,21 @@ function makeWideLoops() {
       "x[5] * 65536 + busy[i] + y[5 + zero]",
       "x[i] * 0 + busy[i] + y[i + 3] * 65536 + x[i + 3]",
     ].map(sums),
+    // The store to `x` is made behind the last test of the turn, and the last read takes its value.
+    ...[
+      "last = busy[i]; older += busy[i + 1] + y[i] - x[i]",
+      "if (busy[i] === undefined) last++; older += busy[i + 1] + y[i] - x[i]",
+      "word[150] = busy[i] | 0; older += busy[i + 1] + y[i] - x[i]",
+      "out[i] = busy[i] + y[i] - x[i]; older += out[i]",
+      "out[i] = busy[0] + busy[i] + y[i] - x[i]; older += out[i]",
+    ].map(rest =>
+      writeLoop(
+        ".wide",
+        "number[]",
+        `const out = one.out[0], busy = one.busy; for (let i = 0; i < 20 + zero; i++) { x[i] = busy[i] * 0.5; ${rest}; older = Math.max(older, 0); }`,
+        "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
+      ),
+    ),
     columns(
       "a = x.square, d = y.square, b = x.rowsOfSquare",
       "a[zero][k] * 65536 + x.busy[k] + d[0][k] + b[k][j]",

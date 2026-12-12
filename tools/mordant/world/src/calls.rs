@@ -231,14 +231,4 @@ impl World {
             && self.func(def).is_some_and(|it| it.implements.is_none())
             && !(self.calls().callers(def).iter()).any(|it| it.1 == Edge::Value)
     }
-
-    /// `a` → `b` → `c`, along the steps that [`Calls::reaching`] found.
-    pub fn show_way(&self, next: &FastMap<Def, Def>, mut from: Def) -> String {
-        let mut way = vec![format!("`{}`", self.path(from))];
-        while let Some(&to) = next.get(&from).filter(|&&to| to != from) {
-            way.push(format!("`{}`", self.path(to)));
-            from = to;
-        }
-        way.join(" → ")
-    }
 }

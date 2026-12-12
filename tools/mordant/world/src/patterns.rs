@@ -1,8 +1,5 @@
 //! How `mordant.toml` names items.
 
-use crate::ir::Def;
-use crate::{FastSet, World};
-
 /// Each entry is the end of a path, in whole segments: `Pool::release` names
 /// `app::pool::Pool::release`. A `*` at the end stands for the rest of the last segment. A method
 /// of a trait impl goes by its type and by its trait.
@@ -11,10 +8,6 @@ use crate::{FastSet, World};
 pub struct Patterns(Vec<String>);
 
 impl Patterns {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn matches(&self, path: &str) -> bool {
         let of_impl = path.strip_prefix('<').and_then(|it| {
             let (ty, rest) = it.split_once(" as ")?;
@@ -25,11 +18,6 @@ impl Patterns {
             Some(paths) => paths.iter().any(|it| ends_in(it, pattern)),
             None => ends_in(path, pattern),
         })
-    }
-
-    pub fn find(&self, world: &World) -> FastSet<Def> {
-        let matches = |def: &Def| self.matches(world.path(*def));
-        world.defs().filter(matches).collect()
     }
 }
 

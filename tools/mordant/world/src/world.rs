@@ -275,10 +275,6 @@ impl World {
         names.iter().map(|&it| self.str(it))
     }
 
-    pub fn in_macro(&self, span: Span, names: &[&str]) -> bool {
-        self.macros(span).any(|it| names.contains(&it))
-    }
-
     pub fn location(&self, span: Span) -> Location {
         Location {
             file: self.str(span.file).to_string(),

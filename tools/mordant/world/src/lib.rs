@@ -18,7 +18,6 @@ pub mod ir;
 mod lints;
 mod patterns;
 pub mod print;
-pub mod reentry;
 mod states;
 mod types;
 pub mod unit;

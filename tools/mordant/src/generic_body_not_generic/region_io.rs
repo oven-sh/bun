@@ -15,7 +15,9 @@ use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_mir_dataflow::Analysis;
 use rustc_mir_dataflow::impls::{LivenessTransferFunction, MaybeLiveLocals};
 
-use super::borrows::{Escaped, AfterExit, borrow_holders, can_hold_borrow, copies_borrow, owns_pointee};
+use super::borrows::{
+    AfterExit, Escaped, borrow_holders, can_hold_borrow, copies_borrow, owns_pointee,
+};
 use crate::mir_flow::{reaching, reads_any};
 
 /// `rustc_data_structures::work_queue::WorkQueue`, which rustc no longer has: a FIFO of indices in
@@ -278,7 +280,8 @@ pub(super) fn inner_signature<'tcx>(
     }
     if !owned_addressed.is_empty() {
         let holders = borrow_holders(tcx, body, blocks, &owned_addressed);
-        if holders.escaped != Escaped::No || returns.iter().any(|local| holders.any.contains(local)) {
+        if holders.escaped != Escaped::No || returns.iter().any(|local| holders.any.contains(local))
+        {
             return None;
         }
     }

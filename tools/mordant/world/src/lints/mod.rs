@@ -28,8 +28,6 @@ config! {
     cell_types: Patterns,
     /// Containers that store each field of their first type argument in a column of its own.
     column_types: Patterns,
-    /// Functions that run code the workspace does not control, which can call back into it.
-    reentry_points: Patterns,
 }
 
 pub const LINTS: &[Lint] = &[

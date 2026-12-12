@@ -163,7 +163,7 @@ impl Checker {
 
     /// Returns the class member function that `e`, a `this` or `super`, counts for.
     fn owner_of_this<'a>(&self, e: Expr<'a>, state: &mut State<'a>) -> Option<Func<'a>> {
-        let is_oxlint = e.file().language().is_oxlint;
+        let is_oxlint = e.file().language().is_oxlint();
         if e.is_jsx_tag_name() && !is_oxlint {
             return None;
         }
@@ -244,7 +244,7 @@ impl Checker {
             return;
         }
         // oxlint doesn't see a parenthesized function, or one in a key.
-        let is_oxlint = member.file().language().is_oxlint;
+        let is_oxlint = member.file().language().is_oxlint();
         let value = match is_field {
             true => member
                 .init()

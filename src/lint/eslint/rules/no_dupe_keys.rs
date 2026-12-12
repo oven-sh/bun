@@ -91,7 +91,7 @@ impl NoDupeKeys {
             if prop.kind() == PropKind::Init && !key.is_computed() && &*name == b"__proto__" {
                 continue;
             }
-            let (here, is_oxlint) = (key.inner_span(cx.file()), cx.language().is_oxlint);
+            let (here, is_oxlint) = (key.inner_span(cx.file()), cx.language().is_oxlint());
             let (defined, previous) = cx.state.entry(name).or_insert((0, here));
             let is_duplicate = *defined & defines != 0;
             *defined |= defines;

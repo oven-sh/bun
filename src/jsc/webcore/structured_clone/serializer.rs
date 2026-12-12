@@ -22,6 +22,7 @@ use crate::js_array::Elements;
 use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
+use crate::js_string::TextEncoding;
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{
@@ -237,10 +238,13 @@ impl Default for Pool {
 }
 
 fn is_same_text(a: Text<'_>, b: Text<'_>) -> bool {
-    if a.is_8bit == b.is_8bit {
+    if a.encoding == b.encoding {
         return a.bytes == b.bytes;
     }
-    let (narrow, wide) = if a.is_8bit { (a, b) } else { (b, a) };
+    let (narrow, wide) = match a.encoding {
+        TextEncoding::Latin1 => (a, b),
+        TextEncoding::Utf16 => (b, a),
+    };
     let wide = wide.bytes.as_chunks().0.iter();
     wide.copied().eq(narrow.bytes.iter().map(|&it| [it, 0]))
 }
@@ -250,7 +254,7 @@ impl Pooled {
     fn text(self, writer: &Writer) -> Option<Text<'_>> {
         let rest = writer.written().get(self.start as usize..)?;
         let bytes = rest.get(..format::byte_length(self.header))?;
-        Some(Text::new(bytes, self.header & format::IS_8BIT != 0))
+        Some(Text::new(bytes, format::encoding_in_header(self.header)))
     }
 
     #[inline(never)]
@@ -260,7 +264,10 @@ impl Pooled {
 
     #[cold]
     fn is_wide_form_of(self, writer: &Writer, packed: u128, length: usize) -> bool {
-        self.is(writer, Text::new(&packed.to_le_bytes()[..length], true))
+        self.is(
+            writer,
+            Text::new(&packed.to_le_bytes()[..length], TextEncoding::Latin1),
+        )
     }
 }
 
@@ -375,7 +382,10 @@ impl Pool {
         narrow: impl FnOnce() -> Option<WTFString>,
     ) -> u32 {
         let units: &[[u8; 2]] = text.bytes.as_chunks().0;
-        let hash = if !text.is_8bit && units.len() <= 16 && units.iter().all(|it| it[1] == 0) {
+        let hash = if text.encoding == TextEncoding::Utf16
+            && units.len() <= 16
+            && units.iter().all(|it| it[1] == 0)
+        {
             let packed = (units.iter().rev()).fold(0, |packed, it| packed << 8 | u128::from(it[0]));
             self.hash_short(packed, units.len())
         } else {
@@ -400,7 +410,7 @@ impl Pool {
         dialect: Dialect,
     ) -> u32 {
         let text = Text::of(string);
-        if text.is_8bit && text.bytes.len() <= 16 {
+        if text.encoding == TextEncoding::Latin1 && text.bytes.len() <= 16 {
             return self.short_latin1::<AS>(
                 writer,
                 format::pack(text.bytes.into()),
@@ -409,7 +419,7 @@ impl Pool {
         }
         // The encoding in the bytes has always been that of the atom.
         let narrow = || match dialect {
-            Dialect::Wire if !text.is_8bit => heap.latin1_atom_for(string),
+            Dialect::Wire if text.encoding == TextEncoding::Utf16 => heap.latin1_atom_for(string),
             _ => None,
         };
         self.other_text::<AS>(writer, text, || string.hash(), narrow)

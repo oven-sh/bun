@@ -194,13 +194,13 @@ fn describe_entry(bind: &BindInput<'_, '_>, entry: &NameEntry) -> String {
         u32::MAX => "?",
         _ => "",
     };
-    let target = match entry.getter.map(|getter| getter.target) {
+    let target = match entry.getter {
         None => String::new(),
-        Some(AliasTarget::Member { module, name }) => {
+        Some(AliasTarget::Member { module, name, .. }) => {
             let module = describe_module_ref(bind, module);
             format!(" = {module} {}", text_of(bind, name))
         }
-        Some(AliasTarget::Binding(symbol)) => {
+        Some(AliasTarget::Binding { symbol, .. }) => {
             format!(" = #{}", text_of(bind, bind.files.symbol(symbol).name))
         }
     };

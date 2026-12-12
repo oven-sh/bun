@@ -9,6 +9,7 @@
 //! | `ctx.nodes().ancestors(id)` from each of many nodes | [`AncestorWalk`], `bun_lint::utils::ancestor_memo::AncestorMemo` |
 
 use crate::jsx::Child;
+use crate::util_version::get_react_version_from_context;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::{IdMap, IdSet};
@@ -238,10 +239,13 @@ pub(crate) fn react_version(file: &File) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some((major, minor, patch))
 }
 
-/// `ctx.settings().react.version.as_ref().is_none_or(ReactVersion::supports_unsafe_lifecycle_prefix)`: React is 16.3 or
-/// later.
-pub(crate) fn supports_unsafe_lifecycle_prefix(file: &File) -> bool {
-    react_version(file).is_none_or(|version| version >= (16, 3, 0))
+/// React is 16.3 or later.
+pub(crate) fn supports_unsafe_lifecycle_prefix<'a>(file: &'a File<'a>) -> bool {
+    match file.language().tool() {
+        // `ctx.settings().react.version.as_ref().is_none_or(ReactVersion::supports_unsafe_lifecycle_prefix)`
+        Tool::Oxlint => react_version(file).is_none_or(|version| version >= (16, 3, 0)),
+        Tool::Eslint => get_react_version_from_context(file) >= (16, 3, 0),
+    }
 }
 
 /// `expected_call(..)`, `React.expected_call(..)`

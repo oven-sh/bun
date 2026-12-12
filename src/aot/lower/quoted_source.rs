@@ -182,12 +182,19 @@ fn level_and_text_of(op: BinOp) -> (Level, &'static [u8]) {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Purpose {
+    Quote,
+    QuoteOfAssignedPattern,
+    Functions,
+}
+
 struct Printer<'f, 'a, 'c, 'p, 's> {
     file: &'f FileLowering<'a, 'c, 'p, 's>,
     text: Vec<u8>,
     places: FxHashMap<ExprId, (u32, u32)>,
     places_of_patterns: PlacesOfPatterns,
-    is_assigned_pattern: bool,
+    purpose: Purpose,
     minifies_syntax: bool,
     gaps: u32,
     end_of_number: usize,
@@ -195,7 +202,6 @@ struct Printer<'f, 'a, 'c, 'p, 's> {
     start: usize,
     start_of_statement: usize,
     start_of_arrow_body: usize,
-    prints_functions: bool,
     whole: WholeFunctions<'f>,
 }
 
@@ -252,7 +258,7 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             text,
             places: core::mem::take(&mut file.quoted_sources.places),
             places_of_patterns: core::mem::take(&mut file.quoted_sources.places_of_patterns),
-            is_assigned_pattern: false,
+            purpose: Purpose::Quote,
             minifies_syntax: file.inputs.options.removable.minifies_syntax(),
             file,
             gaps: 0,
@@ -261,7 +267,6 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             start,
             start_of_statement: usize::MAX,
             start_of_arrow_body: usize::MAX,
-            prints_functions: false,
             whole: WholeFunctions::default(),
         }
     }
@@ -272,7 +277,7 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             text: Vec::new(),
             places: FxHashMap::default(),
             places_of_patterns: PlacesOfPatterns::default(),
-            is_assigned_pattern: false,
+            purpose: Purpose::Functions,
             minifies_syntax: false,
             gaps: 0,
             end_of_number: usize::MAX,
@@ -280,9 +285,12 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             start: 0,
             start_of_statement: usize::MAX,
             start_of_arrow_body: usize::MAX,
-            prints_functions: true,
             whole: WholeFunctions::default(),
         }
+    }
+
+    fn prints_functions(&self) -> bool {
+        self.purpose == Purpose::Functions
     }
 
     fn finish(self) -> PrintedSource {
@@ -325,7 +333,7 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     /// The text of a function is minified: a space stands only between two names.
     fn print(&mut self, text: &[u8]) {
-        if !self.prints_functions {
+        if !self.prints_functions() {
             return self.text.extend_from_slice(text);
         }
         for word in text.split(u8::is_ascii_whitespace) {
@@ -392,7 +400,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn is_hidden(&self, constant: Atom) -> bool {
-        self.prints_functions && self.file.may_hide_constant(constant)
+        self.prints_functions() && self.file.may_hide_constant(constant)
     }
 
     /// Prints an operation that gives a constant whose name a variable hides.
@@ -499,7 +507,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn pattern(&mut self, pattern: PatId) {
-        if self.prints_functions {
+        if self.prints_functions() {
             return self.pattern_of_function(pattern);
         }
         let hir = self.file.hir;
@@ -743,7 +751,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                             && self.constant_of(value).is_none()
                     }
                 };
-                if self.prints_functions
+                if self.prints_functions()
                     && property.kind == PropKind::Shorthand
                     && matches!(hir[value].kind, ExprKind::Assign { .. })
                 {
@@ -844,7 +852,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             };
             let is_constant =
                 |operand| (self.constant_of(self.file.skip_type_syntax(operand))).is_some();
-            if self.prints_functions
+            if self.prints_functions()
                 && matches!(
                     op,
                     BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
@@ -978,13 +986,13 @@ impl Printer<'_, '_, '_, '_, '_> {
             if operator.op != BinOp::Comma {
                 self.print(b" ");
             }
-            if self.prints_functions {
+            if self.prints_functions() {
                 self.space_before_operator(operator.op);
             }
             self.few_characters(level_and_text_of(operator.op).1);
             self.print(b" ");
             match operator.op == BinOp::NotEq && self.is_undefined(operator.right) {
-                true if self.prints_functions => self.word(b"null"),
+                true if self.prints_functions() => self.word(b"null"),
                 _ => self.expression(operator.right, operator.right_level, operator.beside),
             }
             let end = self.text.len();
@@ -993,7 +1001,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             if matches!(operator.op, BinOp::In | BinOp::Instanceof)
                 && self.gaps == operator.gaps
-                && !self.prints_functions
+                && !self.prints_functions()
             {
                 self.places
                     .insert(operator.expression, (operator.start as u32, end as u32));
@@ -1065,7 +1073,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     fn expression(&mut self, expression: ExprId, level: Level, mut around: Around) {
         let hir = self.file.hir;
         let expression = self.file.skip_to_written_expression(expression);
-        if self.prints_functions && self.expression_of_function(expression, level) {
+        if self.prints_functions() && self.expression_of_function(expression, level) {
             return;
         }
         let imported_name = self.file.written_name_of_hoisted_import(expression);
@@ -1093,7 +1101,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 } else {
                     self.space_before_name();
                     let start = whole(self);
-                    match self.prints_functions {
+                    match self.prints_functions() {
                         true => append_printed_name(written, &mut self.text),
                         false => {
                             let file = &self.file;
@@ -1129,7 +1137,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 start
             }
             ExprKind::Regex { .. } => {
-                if !self.prints_functions {
+                if !self.prints_functions() {
                     self.space_before_name();
                 }
                 if self.text.last() == Some(&b'/') {
@@ -1182,7 +1190,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     }
                 });
                 self.member_name(name, chain == Chain::Start, quote);
-                if self.prints_functions {
+                if self.prints_functions() {
                     let name = hir.name_pos(expression);
                     self.find_replaced_text(name, hir[expression].end);
                 }
@@ -1237,7 +1245,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let callee = Around {
                     forbids_call: true,
                     start_of_new: Some(start),
-                    has_parent_outside_chain: self.prints_functions,
+                    has_parent_outside_chain: self.prints_functions(),
                     ..Around::default()
                 };
                 self.expression(site.callee, Level::New, callee);
@@ -1298,7 +1306,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     forbids_in: around.forbids_in && !wraps,
                     ..around
                 };
-                let test = match self.prints_functions {
+                let test = match self.prints_functions() {
                     true => self.simplify_test(test),
                     false => test,
                 };
@@ -1354,7 +1362,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let start = around.start_of_new.unwrap_or(self.text.len());
                 let tag = Around {
                     start_of_new: around.start_of_new,
-                    has_parent_outside_chain: self.prints_functions,
+                    has_parent_outside_chain: self.prints_functions(),
                     ..Around::default()
                 };
                 self.expression(hir[site].callee, Level::Postfix, tag);
@@ -1473,10 +1481,10 @@ impl Printer<'_, '_, '_, '_, '_> {
                     ..
                 }
         );
-        if is_quoted && self.gaps == gaps && !self.prints_functions {
+        if is_quoted && self.gaps == gaps && !self.prints_functions() {
             self.places.insert(expression, (start as u32, end as u32));
         }
-        let may_be_pattern = self.is_assigned_pattern && !wraps;
+        let may_be_pattern = self.purpose == Purpose::QuoteOfAssignedPattern && !wraps;
         if may_be_pattern
             && self.gaps == gaps
             && matches!(
@@ -1647,7 +1655,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             index += 1;
             let (hir, bound) = (files.hir(file), files.bound(file));
             let written = hir[function];
-            if !written.is_strict || written.flags.intersects(Flags::ASYNC | Flags::GENERATOR) {
+            if !written.is_strict() || written.flags.intersects(Flags::ASYNC | Flags::GENERATOR) {
                 continue;
             }
             let mut ends: SmallVec<[ExprId; 8]> = match written.body {
@@ -2024,7 +2032,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         match places.get(&pattern).copied() {
             Some(place) => self.quote_failing_place(place),
             None => self.quote_printed_if_next_fails(|printer| {
-                printer.is_assigned_pattern = true;
+                printer.purpose = Purpose::QuoteOfAssignedPattern;
                 printer.expression(pattern, Level::Assign, Around::default())
             }),
         }

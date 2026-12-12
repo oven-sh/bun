@@ -39,7 +39,7 @@ pub(crate) struct Ctx<'a, 'r> {
 /// Call this before reporting from a rule that oxlint runs on Jest calls. See [`File::jest_calls_in_oxlint_order`].
 #[inline]
 pub(crate) fn note_turns<'a>(file: &'a File<'a>, runner: Runner) {
-    if file.language().is_oxlint {
+    if file.language().is_oxlint() {
         file.jest_calls_in_oxlint_order(|| OxlintOrder::turns(file, runner));
     }
 }
@@ -319,10 +319,25 @@ struct PerRunner {
 
 /// The runners whose tables of valid calls apply.
 #[derive(Copy, Clone)]
-struct Frameworks {
-    is_jest: bool,
-    is_vitest: bool,
-    is_bun: bool,
+enum Frameworks {
+    Bun,
+    JestOrVitest { is_jest: bool, is_vitest: bool },
+}
+
+impl Frameworks {
+    fn is_bun(self) -> bool {
+        matches!(self, Frameworks::Bun)
+    }
+
+    fn is_vitest(self) -> bool {
+        matches!(
+            self,
+            Frameworks::JestOrVitest {
+                is_vitest: true,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Default)]
@@ -445,11 +460,12 @@ impl PerFile {
     }
 
     fn frameworks(&self, runner: Runner) -> Frameworks {
-        let is_bun = runner == Runner::Bun;
-        Frameworks {
-            is_jest: self.is_jest && !is_bun,
-            is_vitest: self.is_vitest && !is_bun,
-            is_bun,
+        match runner {
+            Runner::Bun => Frameworks::Bun,
+            Runner::Jest | Runner::Vitest => Frameworks::JestOrVitest {
+                is_jest: self.is_jest,
+                is_vitest: self.is_vitest,
+            },
         }
     }
 }
@@ -471,7 +487,7 @@ fn is_jest_or_vitest<'a>(file: &'a File<'a>) -> bool {
 
 /// `ctx.frameworks().is_vitest()`: the file imports something from Vitest. Its name doesn't matter.
 pub(crate) fn is_vitest<'a>(file: &'a File<'a>, runner: Runner) -> bool {
-    per_file(file).is_some_and(|it| it.frameworks(runner).is_vitest)
+    per_file(file).is_some_and(|it| it.frameworks(runner).is_vitest())
 }
 
 /// `ctx.frameworks().is_test()`: in other files oxlint doesn't call `run_on_jest_node`. `runner` is the rule's
@@ -615,15 +631,17 @@ fn collect_possible_jest_call_node<'a>(
 ) -> PossibleJestNodes {
     let mut found = PossibleJestNodes::default();
     let frameworks = per_file.frameworks(runner);
-    let imports_tests = frameworks.is_bun || mentions_any(file, &SOURCE_BITS);
+    let imports_tests = frameworks.is_bun() || mentions_any(file, &SOURCE_BITS);
     for (import_index, entry) in import_entries(file)
         .take_while(|_| imports_tests)
         .enumerate()
     {
         let source = entry.declaration.spec().bytes();
-        if match frameworks.is_bun {
-            true => source != BUN_TEST,
-            false => source != b"@jest/globals" && !is_vitest_import_source(source),
+        if match frameworks {
+            Frameworks::Bun => source != BUN_TEST,
+            Frameworks::JestOrVitest { .. } => {
+                source != b"@jest/globals" && !is_vitest_import_source(source)
+            }
         } {
             continue;
         }
@@ -641,7 +659,7 @@ fn collect_possible_jest_call_node<'a>(
         references.for_each(|it| found.add_calls_of(it, original, import_index as u32, frameworks));
     }
     for property in top_level_requires_of_bun_test(file)
-        .take_while(|_| frameworks.is_bun)
+        .take_while(|_| frameworks.is_bun())
         .filter_map(|it| match it.kind() {
             PatKind::Object(properties) => Some(properties),
             _ => None,
@@ -662,7 +680,7 @@ fn collect_possible_jest_call_node<'a>(
         parent_expression(*e).is_some_and(|it| {
             matches!(it.tag(), ExprTag::Call | ExprTag::TaggedTemplate) || is_member(it)
         }) && e.symbol().is_none()
-            && (!frameworks.is_bun || e.as_ident().is_some_and(|it| it.is_any(&BUN_GLOBALS)))
+            && (!frameworks.is_bun() || e.as_ident().is_some_and(|it| it.is_any(&BUN_GLOBALS)))
     };
     (per_file.named_like_jest(file).iter())
         .map(|id| Expr::from_raw(file, *id))
@@ -811,7 +829,7 @@ impl PossibleJestNodes {
                 // name.
                 ExprTag::Index
                     if parent.object() != Some(at)
-                        && !frameworks.is_bun
+                        && !frameworks.is_bun()
                         && original as usize >= self.originals.len() =>
                 {
                     let first = first_identifier_of_chain(parent);
@@ -1083,15 +1101,14 @@ fn is_valid_call(
     name: &[u8],
     members: &[KnownMemberExpressionProperty],
 ) -> bool {
-    let Frameworks {
-        is_jest,
-        is_vitest,
-        is_bun,
-    } = frameworks;
-    !is_jest && !is_vitest && !is_bun
-        || is_jest && is_valid_jest_call(name, members)
-        || is_vitest && is_valid_vitest_call(name, members)
-        || is_bun && is_valid_bun_call(name, members)
+    match frameworks {
+        Frameworks::Bun => is_valid_bun_call(name, members),
+        Frameworks::JestOrVitest { is_jest, is_vitest } => {
+            !is_jest && !is_vitest
+                || is_jest && is_valid_jest_call(name, members)
+                || is_vitest && is_valid_vitest_call(name, members)
+        }
+    }
 }
 
 /// Parses the call `call_expr`. The parent checks use `possible_jest_node`'s node, because some rules pass a node other
@@ -1205,7 +1222,7 @@ pub(crate) fn parse_jest_fn_call_in<'a>(
         if !is_valid_call(frameworks, name, &members) {
             return None;
         }
-        if frameworks.is_vitest
+        if frameworks.is_vitest()
             && members.iter().find_map(KnownMemberExpressionProperty::name)
                 == Some(b"extend".as_slice())
         {
@@ -1361,12 +1378,15 @@ fn is_valid_vitest_call(name: &[u8], members: &[KnownMemberExpressionProperty]) 
             .iter()
             .filter_map(KnownMemberExpressionProperty::name)
     };
-    // With `is_test`, the chain can start with `extend`. Unless `is_bench`, it can end with `each` or `for`.
-    let (valid, is_bench, is_test): (&[&str], bool, bool) = match name {
+    // A test's chain can start with `extend`. Any chain but a benchmark's can end with `each` or `for`.
+    let (valid, kind): (&[&str], JestGeneralFnKind) = match name {
         b"afterAll" | b"afterEach" | b"beforeAll" | b"beforeEach" => {
             return modifiers().next().is_none();
         }
-        b"bench" => (&["only", "runIf", "skip", "skipIf", "todo"], true, false),
+        b"bench" => (
+            &["only", "runIf", "skip", "skipIf", "todo"],
+            JestGeneralFnKind::Bench,
+        ),
         b"describe" | b"suite" => (
             &[
                 "concurrent",
@@ -1378,8 +1398,7 @@ fn is_valid_vitest_call(name: &[u8], members: &[KnownMemberExpressionProperty]) 
                 "skipIf",
                 "todo",
             ],
-            false,
-            false,
+            JestGeneralFnKind::Describe,
         ),
         b"it" | b"test" => (
             &[
@@ -1392,16 +1411,15 @@ fn is_valid_vitest_call(name: &[u8], members: &[KnownMemberExpressionProperty]) 
                 "skipIf",
                 "todo",
             ],
-            false,
-            true,
+            JestGeneralFnKind::Test,
         ),
         _ => return false,
     };
     let last = modifiers().count().wrapping_sub(1);
     let mut seen = 0u32;
     modifiers().enumerate().all(|(i, modifier)| match modifier {
-        b"each" | b"for" if !is_bench => i == last,
-        b"extend" if is_test => i == 0,
+        b"each" | b"for" if kind != JestGeneralFnKind::Bench => i == last,
+        b"extend" if kind == JestGeneralFnKind::Test => i == 0,
         // No modifier may appear twice.
         _ => valid
             .iter()

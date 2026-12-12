@@ -494,7 +494,7 @@ bun build ./app.tsx --outdir ./out
 
 <Warning>The React Compiler integration is experimental.</Warning>
 
-Runs the [React Compiler](https://react.dev/learn/react-compiler) over `.jsx` and `.tsx` files while bundling. The compiler memoizes the values, callbacks, and JSX inside each component and hook it compiles, so you don't write `useMemo`, `useCallback`, or `React.memo` by hand. It is built into Bun: you don't install Babel or `babel-plugin-react-compiler`.
+Runs the [React Compiler](https://react.dev/learn/react-compiler) over `.js`, `.jsx`, and `.tsx` files while bundling. The compiler memoizes the values, callbacks, and JSX inside each component and hook it compiles, so you don't write `useMemo`, `useCallback`, or `React.memo` by hand. It is built into Bun: you don't install Babel or `babel-plugin-react-compiler`.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -565,20 +565,23 @@ This is the `"client"` [output mode](#reactcompileroutputmode). It imports `c` f
 
 #### Which functions are compiled
 
-Bun uses the default `infer` mode of the compiler, the same as `babel-plugin-react-compiler`. It compiles a function that creates JSX or calls a hook, if the function is one of these:
+Bun uses the default `infer` mode of the compiler, the same as `babel-plugin-react-compiler`. The compiler picks a function that creates JSX or calls a hook, if the function is one of these:
 
 - A component: the name starts with a capital letter.
 - A hook: the name is `use` plus a capital letter or a digit, such as `useCart`.
 - The argument of `memo()`, `forwardRef()`, `React.memo()`, or `React.forwardRef()`.
 
-It also compiles each function whose body starts with the `"use memo"` directive.
+The name is the name of a function declaration, or of the variable that a declaration assigns the function to (`const Name = () => ...`). A function with a capital name is not a component for the compiler if it has parameters other than the props and a `ref`, or if it returns an object literal, a function, or a class.
 
-It skips:
+To compile a function that the compiler does not pick, start its body with the `"use memo"` directive.
 
+With or without `"use memo"`, the compiler skips:
+
+- A method of an object or a class.
 - A function whose body starts with the `"use no memo"` directive, and every function of a file that starts with `"use no memo"`.
-- A function that contains an `eslint-disable-next-line` comment for `react-hooks/rules-of-hooks` or `react-hooks/exhaustive-deps`. An `eslint-disable` comment for one of these rules skips every function after it in the file.
+- A function that contains an `eslint-disable-next-line` comment for `react-hooks/rules-of-hooks` or `react-hooks/exhaustive-deps`. An `eslint-disable` comment for one of these rules skips every function in the file.
 - A function that it cannot compile, for example a function that calls a hook inside an `if`. Bun leaves that function as written, prints no message, and compiles the rest of the file.
-- A file that the `jsx` or `tsx` [loader](/bundler/loaders) does not handle. A hook in a `.ts` or `.js` file is not compiled.
+- A file that the `jsx` or `tsx` [loader](/bundler/loaders) does not handle. By default those loaders handle `.js`, `.jsx`, and `.tsx` files, so a hook in a `.ts` file is not compiled.
 - A file under `node_modules`.
 
 #### reactCompilerOutputMode
@@ -617,10 +620,11 @@ await Bun.build({
 
 Browser code that a server build reaches through an [HTML import](/bundler/fullstack) is always compiled in `"client"` mode.
 
-#### Limits
+#### Other commands
 
+- `bun test` can run the compiler too. It has its own option, and it compiles `.ts` files as well. See [React Compiler](/test/configuration#react-compiler). `bun build` does not read the `[test] reactCompiler` key of `bunfig.toml`.
 - `bun build --no-bundle` accepts `--react-compiler` and ignores it.
-- Only `bun build` and `Bun.build()` run the compiler. `bun run`, `bun test`, and the development server do not, and `bunfig.toml` has no key for it.
+- `bun run` and the development server do not run the compiler.
 
 ### splitting
 

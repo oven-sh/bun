@@ -63,6 +63,7 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
     };
 
   test.concurrent.each(cases)("%s", passesWith({}, 0));
+  test.concurrent.each(cases)("kept apart: %s", passesWith({ BUN_JSC_jsThreadsKeptApart: "16" }, 0));
   test.concurrent
     .skipIf(!threadsCanMove || navigator.hardwareConcurrency < 2)
     .each(["a woken Thread does not wait for the one that runs on its VM"])(

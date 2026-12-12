@@ -12,6 +12,7 @@ const oneCarrier = {
   BUN_JSC_jsThreadTimeSlice: "50",
 };
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
+const keptApart = { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadsKeptApart: "16" };
 const moving = { BUN_JSC_useJSThreadMigration: "1", BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
 async function run(cmd: string[], env = {}) {
@@ -62,6 +63,7 @@ function testCases(command: () => string[], takesAnyOption = true) {
 
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
+  test.concurrent.each(cases)("kept apart: %s", passesWith(keptApart));
   test.concurrent.each([
     "state of a Thread",
     "preemption",
@@ -137,6 +139,7 @@ function testCases(command: () => string[], takesAnyOption = true) {
   describe.if(takesAnyOption)("moving at every wait", () => {
     test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...moving }));
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
+    test.concurrent.each(cases)("kept apart: %s", passesWith({ ...keptApart, ...moving }));
   });
 }
 

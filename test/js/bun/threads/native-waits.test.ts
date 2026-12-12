@@ -38,6 +38,7 @@ function testCases(command: () => string[]) {
   describe.each([
     ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
     ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
+    ["kept apart", { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadsKeptApart: "16" }],
   ])("%s", (_, env) => {
     for (const name of cases)
       test.concurrent.skipIf(name.startsWith("FFI") && !hasCompiler)(name, async () => {

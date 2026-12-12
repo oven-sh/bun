@@ -88,6 +88,7 @@ const harmlessValues: Record<string, string> = {
   jitMemoryReservationSize: String(2 ** 27),
   jsThreadCarriers: "2",
   jsThreadSpareCarriers: "2",
+  jsThreadsKeptApart: "2",
   jsThreadStacksPerCarrier: "0",
   jsThreadStealDelay: "5",
   jsThreadTimeSlice: "2000",

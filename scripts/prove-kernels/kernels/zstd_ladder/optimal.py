@@ -812,7 +812,7 @@ class Linger(WalkStep):
 
         def repeating(s):
             len_, distance = s.lanes("repeated", 8)
-            facts = {"left": ULE(s["left"], LShR(7, s["follows_match"])), "flag": ULE(s["follows_match"], 1)}
+            facts = {"left": ULE(s["left"], 7), "flag": ULE(s["follows_match"], 1)}
             return facts | {"repeated": And(ULE(len_, 255), w.reaches(distance, a.base + a.walk.at))} | walk(s)
 
         def looking(s):

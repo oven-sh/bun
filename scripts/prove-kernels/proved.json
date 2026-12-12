@@ -57,7 +57,7 @@
   },
   "zstd_ladder": {
     "src/highway/zstd_ladder.rs": "c7b7ef9495138c38",
-    "src/jsc/bindings/highway_zstd_ladder.cpp": "1b5791129492cd4f"
+    "src/jsc/bindings/highway_zstd_ladder.cpp": null
   },
   "zstd_(checksum|literals|rfc|rust|sequences)\\w*": {
     "src/highway/unzstd/checksum.rs": "c73d0a2083d013f7",

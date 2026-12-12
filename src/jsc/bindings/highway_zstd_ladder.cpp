@@ -845,20 +845,46 @@ static HWY_NOINLINE void Spread(const Chunk& c, size_t from, size_t to)
     }
 }
 
-// The state after a match of that kind from that node.
-static HWY_INLINE I32x4 After(const Node* node, size_t kind)
+// What can be repeated right after a match that leaves that state: the other two distances, and the recent one less one. For a
+// recent distance of 1, that is 1 again, which `Linger` leaves out.
+static HWY_INLINE I32x4 RepeatsAfter(I32x4 state)
 {
-    static constexpr uint32_t kLanes[8][4] = { { 4, 5, 1, 2 }, { 4, 6, 1, 2 }, { 4, 7, 1, 2 }, { 4, 4, 4, 4 }, { 4, 1, 2, 3 }, { 4, 2, 1, 3 }, { 4, 3, 1, 2 }, { 4, 4, 4, 4 } };
+    return Min(state.yzwy + I32x4 { 0, 0, 0, 1 }, I32x4 { 0, 0, 0, -1 });
+}
+
+struct Arrival {
+    I32x4 state, repeats;
+};
+
+// The state after a match of that kind from that node, and `RepeatsAfter` of it. The last kind is for the recent distance less one.
+// Where that is the second distance as well, it gets written as that, and the third distance is another: a check costs more than it saves.
+static HWY_INLINE Arrival After(const Node* node, size_t kind)
+{
+    static constexpr uint32_t kLanes[8][4] = { { 4, 5, 1, 2 }, { 4, 6, 1, 2 }, { 4, 7, 1, 2 }, { 4, 4, 4, 4 }, { 4, 1, 2, 3 }, { 4, 2, 1, 3 }, { 4, 3, 1, 2 }, { 4, 1, 1, 2 } };
 #if HWY_MAX_BYTES >= 32
-    alignas(64) static constexpr auto kIndices = Tabulate<8>([](size_t kind) { return uint64_t { kLanes[kind][0] | kLanes[kind][1] << 8 | kLanes[kind][2] << 16 | kLanes[kind][3] << 24 }; });
+    alignas(64) static constexpr auto kIndices = Tabulate<8>([](size_t kind) {
+        uint64_t lanes = 0;
+        for (size_t i = 0; i < 8; i++)
+            lanes |= uint64_t { kLanes[kind][i < 4 ? i : (i - 4) % 3 + 1] } << 8 * i;
+        return lanes;
+    });
+    alignas(64) static constexpr int32_t kNearer[8][8] = { { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 0, 0, 0, 0, 1 },
+        { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0, 1, 0, 0, 1, 0, 0, 2 } };
     const hn::Full256<int32_t> d;
     const auto indices = hn::PromoteTo(d, hn::LoadU(hn::Full64<uint8_t>(), reinterpret_cast<const uint8_t*>(&kIndices[kind])));
-    return As<I32x4>(hn::LowerHalf(hn::TableLookupLanes(hn::Load(d, reinterpret_cast<const int32_t*>(node)), hn::IndicesFromVec(d, indices))).raw);
+    const I32x8 lanes = As<I32x8>(hn::TableLookupLanes(hn::Load(d, reinterpret_cast<const int32_t*>(node)), hn::IndicesFromVec(d, indices)).raw);
+    // No distance is less than 0, even if `Linger` offered the last kind for a recent distance of 1.
+    const I32x8 both = Min(lanes + Load<I32x8>(kNearer[kind]), I32x8 { 0, 0, 0, 0, 0, 0, 0, -1 });
+    return { both.lo, both.hi };
 #else
     alignas(64) static constexpr auto kIndices = Tabulate<128>([](size_t i) { return static_cast<uint8_t>(4 * kLanes[i / 16][i / 4 % 4] + i % 4); });
+    alignas(64) static constexpr int32_t kNearer[8][4] = { {}, {}, {}, {}, {}, {}, {}, { 0, 1, 0, 0 } };
     const hn::Full128<uint8_t> d;
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(node);
-    return As<I32x4>(hn::TwoTablesLookupLanes(d, hn::Load(d, bytes), hn::Load(d, bytes + 16), hn::SetTableIndices(d, &kIndices[16 * kind])).raw);
+    const I32x4 lanes = As<I32x4>(hn::TwoTablesLookupLanes(d, hn::Load(d, bytes), hn::Load(d, bytes + 16), hn::SetTableIndices(d, &kIndices[16 * kind])).raw);
+    // No distance is less than 0, even if `Linger` offered the last kind for a recent distance of 1.
+    const I32x4 state = Min(lanes + Load<I32x4>(kNearer[kind]), I32x4(0));
+    return { state, RepeatsAfter(state) };
 #endif
 }
 
@@ -880,10 +906,11 @@ struct Walk {
         const size_t tag = static_cast<uint32_t>(by_match[0]);
         Node* node = w.graph.nodes + at;
         HWY_DASSERT(at + kLongest < kSpan && (tag >> 3 & kLongest) <= at);
-        match_state = After(reinterpret_cast<Node*>(reinterpret_cast<uint8_t*>(node) - (tag << 2 & kLongest << 5)), tag & 7);
+        const Arrival after = After(reinterpret_cast<Node*>(reinterpret_cast<uint8_t*>(node) - (tag << 2 & kLongest << 5)), tag & 7);
+        match_state = after.state;
         const I32x4 is_match = by_literal > by_match;
         node->state = is_match ? match_state : literal_state;
-        repeats = is_match ? match_state.yzww : literal_state;
+        repeats = is_match ? after.repeats : literal_state;
         w.tags[at] = tag;
         literal_price = by_literal, match_price = by_match & -(1 << kTagBits);
         price = Min(match_price, literal_price);
@@ -923,8 +950,10 @@ static HWY_NOINLINE Match Linger(const Chunk& c, Walk& walk, uint32_t hits, size
     const size_t at = walk.at;
     const uint32_t price = walk.price[0];
     const uint32_t follows_match = w.graph.nodes[at].state[0] == 0;
+    // Right after a match, the last of `walk.repeats` is the recent distance less one. A distance of 1 has none: 0 is not a distance.
+    const uint32_t has_nearer = w.graph.nodes[at].state[1] < -1;
     Match repeated = {};
-    for (uint32_t left = hits >> 1 & 7 >> follows_match; left; left &= left - 1) {
+    for (uint32_t left = hits >> 1 & 7 >> (follows_match & ~has_nearer); left; left &= left - 1) {
         const uint32_t number = __builtin_ctz(left);
         const size_t distance = -static_cast<ptrdiff_t>(walk.repeats[number + 1]), len = MatchLen(c.r, c.origin + at, distance, kLongest);
         const uint32_t base = price + (w.graph.prices.offset[0][(number + 1) / 2] | (4 + number + follows_match));
@@ -991,7 +1020,7 @@ static HWY_NOINLINE Match Parse(const Chunk& c, size_t from, size_t& to, I32x4 s
     constexpr int32_t kFirstPrice = 1 << 24;
     std::fill(w.graph.arrivals + from, w.graph.arrivals + to + kAhead, kNever);
     w.graph.nodes[from].state = state;
-    Walk walk = { kNever, kNever, kNever, kNever, kFirstPrice, kFirstPrice, kNever, state, state, state[0] ? state : state.yzww, from };
+    Walk walk = { kNever, kNever, kNever, kNever, kFirstPrice, kFirstPrice, kNever, state, state, state[0] ? state : RepeatsAfter(state), from };
     walk.repeats[0] = INT32_MIN;
     const uint8_t* bytes = c.r.prefix + static_cast<ptrdiff_t>(c.origin);
     const uint8_t* rows = reinterpret_cast<const uint8_t*>(w.graph.prices.near[1]);
@@ -1085,8 +1114,11 @@ struct Writer {
             end = ends[i];
             HWY_DASSERT(start + 3 <= end && origin + end <= r.end && distance - 1 < std::min<size_t>(origin + start + r.older_len, r.max_distance));
             out[i][0] = literals, out[i][1] = end - start - 3, unmatched += literals;
-            const bool is_recent = distance == (recent & -has_literals);
-            uint32_t value = Either(distance == third, 2 + has_literals, distance + 3);
+            // The recent distance is a repeat after literals, and one less than it is right after a match.
+            const uint32_t repeatable = recent & -has_literals;
+            const bool is_recent = distance == repeatable;
+            uint32_t value = Either(distance + 1 + repeatable == recent, 3u, distance + 3);
+            value = Either(distance == third, 2 + has_literals, value);
             value = Either(distance == second, 1 + has_literals, value);
             out[i][2] = Either(is_recent, 1u, value);
             third = Either(is_recent, third, Either(distance == second, third, second));
@@ -1109,7 +1141,9 @@ struct Writer {
             r.ladder->literals += stride * std::min(literals, 8u), r.ladder->shortest += stride * (base + 3 <= r.ladder->rungs[0].len);
             counts.literal_lens[kLiteralCodes[std::min(literals, 63u)]] += kWeight;
             counts.match_lens[kMatchCodes[std::min(base, 128u)]] += kWeight;
-            counts.offsets[Log2(value)] += kWeight;
+            // The linked parsers do not look for the recent distance less one, and price it as any other distance.
+            const bool is_priced = literals || value != 3 || r.parser >= kOptimalOfOne;
+            counts.offsets[Log2(HWY_LIKELY(is_priced) ? value : distances[i] + 3)] += kWeight;
         }
     }
 

@@ -103,8 +103,9 @@ const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_3
 // And with oven-sh/WebKit#1146, from 31,026,490 in front of #50217.
 // And with oven-sh/WebKit#1147, from 31,064,593.
 // And with oven-sh/WebKit#1160, to 31,101,760 before its last commits.
-// And with the code generators of the other processor (oven-sh/WebKit#1130), from 33,934,808 in a local link.
-const mostBytesOfCompiler = 33_980_000;
+// And with oven-sh/WebKit#1161, from 31,160,744.
+// And with the code generators of the other processor (oven-sh/WebKit#1130), from 33,982,944 in a local link.
+const mostBytesOfCompiler = 34_040_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

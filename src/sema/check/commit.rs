@@ -1580,9 +1580,8 @@ impl<'s> Checker<'_, 's> {
         // The last round's task commits once, when it ends. See `is_commit_due`. It's never discarded.
         let commits_later = self.task.is_trusted() && !is_last && !self.task.was_discarded();
         let is_kept = commits_later || self.commit(true);
-        // Before the file counts as checked: the task that is first after it reads them.
+        // Before the file counts as checked: the task that is first after it reads it.
         if is_kept && !commits_later {
-            (self.p).note_clones_created(self.clones_created.get_mut());
             self.publish_exporting_modules();
         }
         self.end_evaluations();
@@ -1753,7 +1752,6 @@ impl<'s> Checker<'_, 's> {
     /// Ends a task that `see_commits` was called for, after its last `commit_after_file`, on its own thread.
     pub fn end_task_after_commits(&mut self) {
         self.end_evaluations();
-        self.aot_answers.outlives_task = !self.task.was_discarded() && self.task.own.is_empty();
         self.task.end(self.p)
     }
 }
@@ -1938,7 +1936,7 @@ impl<'p, 's> Checker<'p, 's> {
         spare.signature_links.clear();
         spare.widened_types.clear();
         spare.apparent_types_of_intersections.clear();
-        spare.aot_answers.end_task();
+        spare.aot_answers.clear();
         spare
     }
 

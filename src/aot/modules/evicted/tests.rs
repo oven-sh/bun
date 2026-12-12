@@ -52,12 +52,15 @@ fn a_load_out_of_sight_may_ask_for_the_file_that_a_text_spells_behind_its_throw(
 }
 
 #[test]
-fn a_load_by_a_computed_name_may_ask_for_any_file() {
+fn a_load_by_a_computed_name_may_ask_for_a_file_that_a_text_spells() {
     let lib = ("lib.cjs", "if (globalThis.first) throw 0;");
-    let computed = "globalThis.load = (name) => require(name);\nrequire('./lib.cjs');";
-    let may_run_again = files_that_run_again(&[("main.cjs", computed), lib]);
+    let spelled = "globalThis.load = (name) => require(name);\nglobalThis.name = './lib.cjs';\nrequire('./lib.cjs');";
+    let may_run_again = files_that_run_again(&[("main.cjs", spelled), lib]);
     assert!(may_run_again.contains(&"lib.cjs"), "{may_run_again:?}");
-    let behind = "require('./lib.cjs');\nglobalThis.load = (name) => require(name);";
+    let unspelled = "globalThis.load = (name) => require(name);\nrequire('./lib.cjs');";
+    let may_run_again = files_that_run_again(&[("main.cjs", unspelled), lib]);
+    assert!(!may_run_again.contains(&"lib.cjs"), "{may_run_again:?}");
+    let behind = "require('./lib.cjs');\nglobalThis.load = (name) => require(name);\nglobalThis.name = './lib.cjs';";
     let may_run_again = files_that_run_again(&[("main.cjs", behind), lib]);
     assert!(!may_run_again.contains(&"lib.cjs"), "{may_run_again:?}");
 }
@@ -212,7 +215,7 @@ fn a_file_of_a_required_graph_may_run_again_for_one_behind_it() {
     );
     assert_eq!(
         files_that_run_again(&[main, graph, spells, first, by_a_name]),
-        ["spells.cjs", "first.cjs"]
+        ["first.cjs"]
     );
 }
 

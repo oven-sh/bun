@@ -2084,6 +2084,12 @@ impl<'a> Serializer<'_, 'a> {
                     }
                 }
             }
+            Class::Decimal(decimal) => {
+                if self.record(object) {
+                    self.out.writer.u8(tag::DECIMAL);
+                    self.out.writer.counted(decimal.text().latin1());
+                }
+            }
             Class::Other => return self.native_or_plain_object(object),
         }
         Ok(())

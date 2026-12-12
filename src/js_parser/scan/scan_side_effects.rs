@@ -715,6 +715,30 @@ impl SideEffects {
         }
     }
 
+    fn may_be_decimal(data: &ExprData) -> bool {
+        use Op::Code::*;
+        let is_arithmetic = match data {
+            ExprData::EUnary(e) => {
+                matches!(e.op, UnNeg | UnPreDec | UnPreInc | UnPostDec | UnPostInc)
+            }
+            ExprData::EBinary(e) => matches!(
+                e.op,
+                BinAdd
+                    | BinSub
+                    | BinMul
+                    | BinDiv
+                    | BinRem
+                    | BinAddAssign
+                    | BinSubAssign
+                    | BinMulAssign
+                    | BinDivAssign
+                    | BinRemAssign
+            ),
+            _ => false,
+        };
+        data.is_decimal_literal() || is_arithmetic && E::Decimal::has_operators()
+    }
+
     pub(crate) fn is_primitive_with_side_effects<'a, const TS: bool>(
         p: &P<'a, '_, TS>,
         loc: bun_ast::Loc,
@@ -733,7 +757,7 @@ impl SideEffects {
             | ExprData::EBigInt(_)
             | ExprData::EString(_)
             | ExprData::EInlinedEnum(_) => true,
-            _ if data.is_decimal_literal() => false,
+            _ if Self::may_be_decimal(data) => false,
             ExprData::EUnary(e) => matches!(
                 e.op,
                 // number or bigint

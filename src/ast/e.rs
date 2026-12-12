@@ -874,6 +874,11 @@ impl Decimal {
     pub fn is_enabled() -> bool {
         bun_core::decimal_options::DecimalOptions::of_process().has_literals()
     }
+
+    /// Whether `a + b` and `-a` can be one.
+    pub fn has_operators() -> bool {
+        bun_core::decimal_options::DecimalOptions::of_process().has_operators()
+    }
 }
 
 // ── immutable JSON nodes ───────────────────────────────────────────────────

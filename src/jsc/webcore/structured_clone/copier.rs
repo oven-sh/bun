@@ -404,6 +404,10 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                         (DOMException::create(heap, message, name).as_value()).as_value()
                     }
                     Class::Boxed(value) => self.copy_value(value)?.to_object(heap)?.as_value(),
+                    Class::Decimal(decimal) => heap
+                        .try_create_cloned_decimal(decimal.text().latin1().into())
+                        .ok_or(GAVE_UP)?
+                        .as_value(),
                     _ => return Err(GAVE_UP),
                 };
                 Ok(self.remember_complete(copy))

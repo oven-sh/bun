@@ -1,6 +1,6 @@
 // This file is the entrypoint to the hot-module-reloading runtime
 // In the browser, this uses a WebSocket to communicate with the bundler.
-import { editCssArray, editCssContent } from "./client/css-reloader";
+import { editCssArray, editCssContent, loadMissingCss } from "./client/css-reloader";
 import { DataViewReader } from "./client/data-view";
 import { inspect } from "./client/inspect";
 import { hasFatalError, onRuntimeError, onServerErrorPayload } from "./client/overlay";
@@ -201,6 +201,7 @@ const handlers = {
       // apply it, so Fast Refresh updates the page in place.
       if (!config.route) return;
     }
+    loadMissingCss();
     // JavaScript modules
     if (reader.hasMoreData()) {
       const sourceMapSize = reader.u32();

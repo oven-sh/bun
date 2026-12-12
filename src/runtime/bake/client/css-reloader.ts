@@ -123,6 +123,7 @@ function maybeAddCssLink(link: HTMLLinkElement) {
         if (linkSheet) linkSheet.disabled = true;
       }
       existing.link = link;
+      existing.active = true;
     } else {
       cssStore.set(id, {
         sheet: null,
@@ -152,7 +153,7 @@ export function editCssArray(array: string[]) {
     if (existing) {
       activateCss(existing);
     } else {
-      // This will be populated shortly by a call to `editCssContent`
+      // Populated by `editCssContent`, or by `loadMissingCss` if this update does not bundle it.
       cssStore.set(css, {
         sheet: null,
         link: null,
@@ -168,12 +169,32 @@ export function editCssArray(array: string[]) {
   }
 }
 
+/** Loads the stylesheets which are new on this page, but which the server already had bundled for another page. */
+export function loadMissingCss() {
+  for (const [id, css] of cssStore) {
+    if (css.active && !css.sheet && !css.link?.isConnected) {
+      // The next update tries again.
+      loadCss(id, css).catch(() => {});
+    }
+  }
+}
+
+async function loadCss(id: string, css: CSS) {
+  const response = await fetch(`/_bun/asset/${id}.css`);
+  // It may have failed to build.
+  if (!response.ok) return;
+  const content = await response.text();
+  // An update can come before the response.
+  if (!css.sheet) editCssContent(id, content);
+}
+
 export function editCssContent(id: string, newContent: string) {
   let entry = cssStore.get(id);
   if (!entry) return;
   let sheet = entry.sheet;
   if (!entry.sheet) {
     sheet = entry.sheet = new CSSStyleSheet();
+    sheet.disabled = !entry.active;
     sheet.replace(newContent);
     document.adoptedStyleSheets.push(sheet);
 

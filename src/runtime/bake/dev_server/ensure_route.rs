@@ -458,6 +458,13 @@ impl DevServer {
         &mut self,
         pattern: &[u8],
     ) -> Option<route_bundle::Index> {
+        // In the order in which the server tries them: the file system routes handle "/*".
+        if let Some(html) = self.html_router.get(pattern) {
+            return Some(
+                self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html))
+                    .expect("oom"),
+            );
+        }
         let matched = self.router.match_slow(pattern, &mut Default::default());
         if let Some(route_index) = matched {
             return Some(
@@ -465,7 +472,7 @@ impl DevServer {
                     .expect("oom"),
             );
         }
-        if let Some(html) = self.html_router.get(pattern) {
+        if let Some(html) = self.html_router.fallback.clone() {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html))
                     .expect("oom"),
@@ -490,8 +497,16 @@ impl HTMLRouter {
         }
     }
 
+    /// The route that the server picks for `path`, other than `fallback`.
     pub(crate) fn get(&self, path: &[u8]) -> Option<bun_ptr::RefPtr<HTMLBundleRoute>> {
-        self.map.get(path).or(self.fallback.as_ref()).cloned()
+        if let Some(route) = self.map.get(path) {
+            return Some(route.clone());
+        }
+        self.map
+            .iter()
+            .filter_map(|(pattern, route)| Some((match_pattern(pattern, path)?, pattern, route)))
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1[..].cmp(&a.1[..])))
+            .map(|(_, _, route)| route.clone())
     }
 
     pub(crate) fn put(
@@ -511,6 +526,27 @@ impl HTMLRouter {
         self.map.clear();
         self.fallback = None;
     }
+}
+
+/// How well a `routes` pattern matches `path`: one byte per segment, where more is more specific, so
+/// that the greatest of several matches is the one that the server picks.
+fn match_pattern(pattern: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    let mut path = strings::split(path, b"/");
+    let mut pattern = strings::split(pattern, b"/");
+    let mut ranks = Vec::new();
+    while let Some(segment) = pattern.next() {
+        let actual = path.next()?;
+        if segment.first() == Some(&b'*') {
+            ranks.push(0);
+            return pattern.next().is_none().then_some(ranks);
+        }
+        ranks.push(match segment {
+            [b':', ..] if !actual.is_empty() => 1,
+            _ if segment == actual => 2,
+            _ => return None,
+        });
+    }
+    path.next().is_none().then_some(ranks)
 }
 
 // HTMLRouter::deinit → Drop on map

@@ -541,3 +541,24 @@ devTest("html file and its scripts rebuilt together load by their module ids", {
     await dev.fetch("/").expect.toInclude("<h1>World</h1>");
   },
 });
+devTest("html files with characters in their names that have a meaning in a URL", {
+  htmlFiles: [],
+  files: {
+    "c#.html": emptyHtmlFile({ scripts: ["./index.ts"], body: "c#" }),
+    "100%.html": emptyHtmlFile({ scripts: ["./index.ts"], body: "100%" }),
+    "a&quot;b.html": emptyHtmlFile({ scripts: ["./index.ts"], body: "quot" }),
+    "index.ts": `console.log("hello");`,
+    "bun.app.ts": `
+      import csharp from "./c#.html";
+      import percent from "./100%.html";
+      import quot from "./a&quot;b.html";
+      export default { static: { "/csharp": csharp, "/percent": percent, "/quot": quot }, fetch: () => new Response() };
+    `,
+  },
+  async test(dev) {
+    for (const url of ["/csharp", "/percent", "/quot"]) {
+      await using c = await dev.client(url);
+      await c.expectMessage("hello");
+    }
+  },
+});

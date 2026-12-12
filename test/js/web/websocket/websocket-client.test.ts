@@ -18,7 +18,7 @@ import {
   startRecordingProxy,
   startRenegotiatingWssServer,
 } from "./proxy-test-utils";
-import { createPeer, OP, RawSocket, response101 } from "./raw-peer";
+import { createPeer, OP, RawSocket, response101, showFrame } from "./raw-peer";
 function test(
   label: string,
   fn: (ws: WebSocket, done: (err?: unknown) => void) => void,
@@ -388,6 +388,42 @@ describe.concurrent("WebSocket send(), ping() and pong() payloads", () => {
         ["binary", [7, 8]],
       ]);
     });
+  });
+
+  // The peer reads each frame with the key from its header. Text goes into the frame in three ways: ASCII is masked as
+  // it is copied, and other Latin-1 and UTF-16 are made UTF-8 in the frame and masked there.
+  it("masks text of every kind and length with the key in the frame", async () => {
+    await using peer = await createPeer();
+    const ws = new WebSocket(peer.url);
+    try {
+      await once(ws, "open");
+      const connection = await peer.connection();
+      const texts = {
+        "ASCII": (length: number) => Buffer.alloc(length, "abcdefg").toString("latin1"),
+        "Latin-1": (length: number) => Buffer.alloc(length, "\xe9abcdefg", "latin1").toString("latin1"),
+        "UTF-16": (length: number) => Buffer.alloc(length * 2, "\u2603abcdefg", "utf16le").toString("utf16le"),
+      };
+      // Both sides of the 16-, 32- and 64-byte steps of the mask, of the three forms of the length, and of what fits
+      // in the frame on the stack.
+      const lengths = [
+        0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 125, 126, 127, 1008, 1023, 1024, 65535, 65536,
+      ];
+      const wrong: string[] = [];
+      for (const [kind, make] of Object.entries(texts)) {
+        for (const length of lengths) {
+          const text = make(length);
+          const expected = Buffer.from(text);
+          ws.send(text);
+          const frame = (await connection.nextFrame())!;
+          if (frame.opcode !== OP.text || !frame.fin || !frame.masked || !frame.payload.equals(expected)) {
+            wrong.push(`${kind}, ${length} code units: ${showFrame(frame)}`);
+          }
+        }
+      }
+      expect(wrong).toEqual([]);
+    } finally {
+      ws.terminate();
+    }
   });
 
   it.each(["send", "ping", "pong"] as const)("%s() rejects shared and resizable buffers", async method => {

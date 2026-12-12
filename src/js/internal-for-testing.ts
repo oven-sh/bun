@@ -80,6 +80,7 @@ export const highwayStringsForTesting: (
     | "oddBlocks"
     | "byteBits"
     | "byteSetPrefixLength"
+    | "indexOfNewlineOrNonASCIIOrHashOrAt"
     | "zstdIsQuicker"
     | "zstdCountBytes"
     | "zstdWriteCodes",

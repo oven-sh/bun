@@ -717,6 +717,54 @@ describe("byteBits", () => {
   });
 });
 
+describe("indexOfNewlineOrNonASCIIOrHashOrAt", () => {
+  // What ends a run of plain bytes in a `//` comment. DEL (0x7f) is ASCII and does not.
+  const stops = (byte: number) => byte === 0x23 || byte === 0x40 || byte < 0x20 || byte > 0x7f;
+  const allBytes = Array.from({ length: 256 }, (_, byte) => byte);
+  const boundBytes = [0x00, 0x0a, 0x1f, 0x20, 0x22, 0x23, 0x24, 0x3f, 0x40, 0x41, 0x7e, 0x7f, 0x80, 0xff];
+
+  it("stops at the same bytes in the vector loop and in the scalar tail", () => {
+    for (const len of LENGTHS) {
+      for (const off of OFFSETS) {
+        const text = new Uint8Array(len + off).fill(0x61).subarray(off);
+        compare("plain", hw("indexOfNewlineOrNonASCIIOrHashOrAt", text, 0), len, `len=${len} off=${off}`);
+        // Each side of the first lane boundaries, and the last bytes. Every byte value where the text is at most two of
+        // the widest vectors, and both sides of each bound in a longer text.
+        const bytes = len <= 129 ? allBytes : boundBytes;
+        for (const pos of positions(len).filter(pos => pos < 70 || pos >= len - 2)) {
+          for (const byte of bytes) {
+            text[pos] = byte;
+            compare(
+              "one byte",
+              hw("indexOfNewlineOrNonASCIIOrHashOrAt", text, 0),
+              stops(byte) ? pos : len,
+              () => `len=${len} off=${off} pos=${pos} byte=0x${byte.toString(16)}`,
+            );
+          }
+          text[pos] = 0x61;
+        }
+      }
+    }
+  });
+
+  it("returns the first of two stops", () => {
+    for (const len of LENGTHS) {
+      const ps = positions(len);
+      for (let i = 0; i < ps.length; i++) {
+        const text = new Uint8Array(len).fill(0x7f);
+        text[ps[i]] = 0x23;
+        text[ps[ps.length - 1 - i]] = 0x0a;
+        compare(
+          "two stops",
+          hw("indexOfNewlineOrNonASCIIOrHashOrAt", text, 0),
+          Math.min(ps[i], ps[ps.length - 1 - i]),
+          `len=${len} pos=${ps[i]},${ps[ps.length - 1 - i]}`,
+        );
+      }
+    }
+  });
+});
+
 describe.skipIf(process.arch !== "x64")("highway_zstd.cpp", () => {
   const hasKernels = process.arch === "x64" && hw("zstdCountBytes", new Uint8Array(), new Uint8Array(1024)) === 1;
   const withKernels = it.skipIf(!hasKernels);

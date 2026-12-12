@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 
 use bun_websocket::frame::{Flags, Opcode, write_unmasked_head};
 use bun_websocket::handshake::{has_broken_compression, negotiate_compression};
-use bun_websocket::reader::{ControlFrameRoom, Failure, Reader, parse_close};
+use bun_websocket::reader::{ControlFrameRoom, Failure, Reader, parse_close, unmask};
 use bun_websocket::topics::{Message, Receiver, Topics};
 
 #[bun_core::define_linked(bun_alloc)]
@@ -120,6 +120,24 @@ mod reader {
             let expected = vec![(Opcode::Binary, false, payload.clone()); 2];
             let frame = frame(FIN | 2, &payload);
             assert_eq!(read(&[frame.clone(), frame], u32::MAX), (expected, None));
+        }
+    }
+
+    /// The client masks what it sends with this, at any place in a frame buffer.
+    #[test]
+    fn masks_one_slice_in_place() {
+        for key in [[0; 4], MASK, [0, 0, 0, 5]] {
+            for len in (0..=300).chain([65535, 65536]) {
+                for start in 0..8 {
+                    let mut buffer = bytes(start + len + 8);
+                    let mut expected = buffer.clone();
+                    for (index, byte) in expected[start..][..len].iter_mut().enumerate() {
+                        *byte ^= key[index % 4];
+                    }
+                    unmask(&mut buffer[start..][..len], u32::from_le_bytes(key));
+                    assert!(buffer == expected, "key {key:?}, {len} bytes at {start}");
+                }
+            }
         }
     }
 

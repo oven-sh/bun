@@ -34,6 +34,7 @@ extern "C" void highway_scanner_run_stops(const uint8_t* text, size_t text_len, 
 extern "C" void highway_odd_blocks(const uint8_t* text, size_t text_len, uint64_t* out);
 extern "C" void highway_byte_bits(const uint8_t* text, size_t text_len, uint8_t byte, uint64_t* out);
 extern "C" size_t highway_byte_set_prefix_length(const uint8_t* text, size_t len, const uint8_t* set);
+extern "C" size_t highway_index_of_newline_or_non_ascii_or_hash_or_at(const uint8_t* haystack, size_t haystack_len);
 #if CPU(X86_64)
 extern "C" bool highway_zstd_is_quicker();
 extern "C" bool highway_zstd_count_bytes(const uint8_t* bytes, size_t len, uint32_t* counts);
@@ -52,7 +53,8 @@ namespace Bun {
 // lineStarts writes uint32 offsets into `arg` and returns how many.
 // oddBlocks writes its uint64 words into `arg` and returns 0. So does byteBits, for the byte in a fourth argument.
 // byteSetPrefixLength takes the 16 rows and the 16 columns of the set in `arg`.
-// The kernels that look for slashes ignore `arg`. commonPrefixLength compares `haystack` with `arg`.
+// The kernels that look for slashes ignore `arg`, and so does indexOfNewlineOrNonASCIIOrHashOrAt.
+// commonPrefixLength compares `haystack` with `arg`.
 // zstdCountBytes adds to 256 uint32 in `arg`. zstdWriteCodes takes 3 uint64 to set, 256 uint16 and the room. Only on x64.
 BUN_DEFINE_HOST_FUNCTION(Bun__highwayStringsForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
@@ -163,6 +165,8 @@ BUN_DEFINE_HOST_FUNCTION(Bun__highwayStringsForTesting, (JSC::JSGlobalObject * g
             return {};
         }
         result = highway_byte_set_prefix_length(haystack, len, needle);
+    } else if (op == "indexOfNewlineOrNonASCIIOrHashOrAt"_s) {
+        result = len ? highway_index_of_newline_or_non_ascii_or_hash_or_at(haystack, len) : 0;
 #if CPU(X86_64)
     } else if (op == "zstdIsQuicker"_s) {
         result = highway_zstd_is_quicker();

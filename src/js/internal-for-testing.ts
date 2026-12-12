@@ -236,6 +236,13 @@ export const isOperatingSystemMatch: (operatingSystem: string[]) => boolean = $b
 
 export const createSocketPair = $bindgen("socket_body.bind.ts", "createSocketPair") as () => [number, number];
 
+/** `{ address, family, port }` as a `node:*` socket prints the kernel address `host`:`port`. A `%zone` sets the scope id. `fd` is the socket that is asked for the name of the interface. */
+export const formatSocketAddress = $bindgen("SocketAddress.bind.ts", "formatSocketAddress") as (
+  host: string,
+  port: number,
+  fd?: number,
+) => { address: string; family: string; port: number };
+
 export const isModuleResolveFilenameSlowPathEnabled: () => boolean = $newCppFunction(
   "NodeModuleModule.cpp",
   "jsFunctionIsModuleResolveFilenameSlowPathEnabled",

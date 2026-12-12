@@ -2533,9 +2533,7 @@ pub fn format_ip<'a>(
         start += 1;
         end -= 1;
     }
-    // Strip `%<zone>` — Node formats addresses via uv_inet_ntop on the bare
-    // in6_addr and never includes the zone identifier; the scope is exposed
-    // separately (e.g. `scopeid` in os.networkInterfaces()).
+    // Strip `%<zone>`: `os.networkInterfaces()` and Bun's own APIs print none. Node.js prints one for the address of a socket: `bun_sys::net::ZonedIpText`.
     if let Some(percent) = strings::index_of_char_usize(&into[start..end], b'%') {
         end = start + percent;
     }

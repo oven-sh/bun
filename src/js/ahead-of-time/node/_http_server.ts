@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8623a49b936608234b51c78142bf959e26fe0c5fe703b7c2676f24202ed3ac49.
+// Written against that file with the SHA-256 23a594316117795a1601cef7f88297b7d983807ff62a30ae41aa387f37f398ba.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -35,7 +35,7 @@ const kHasPaused = 1 << 25;
 const kPaused = 1 << 26;
 const kSocketFlowMask = kFlowing | kHasPaused | kPaused | (1 << 1) | (1 << 4) | (1 << 10);
 const kSocketFlows = kFlowing | kHasPaused;
-const { isIP } = require("internal/net/isIP");
+const { isIP, lacksZone } = require("internal/net/isIP");
 const {
   _checkInvalidHeaderChar: checkInvalidHeaderChar,
   chunkExpression,
@@ -279,6 +279,9 @@ const setServerMaxHeadersCount = $bindgen("node_http_binding.bind.ts", "setServe
   server: $Node.NativeHTTPServer,
   maxHeadersCount: number,
 ) => void;
+const getServerAddress = $bindgen("node_http_binding.bind.ts", "getServerAddress") as (
+  server: $Node.NativeHTTPServer,
+) => $Node.SocketAddressInfo | undefined;
 const setBunServerSocketHandlers = $bindgen("node_http_binding.bind.ts", "setBunServerSocketHandlers");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf") as (
   socket: unknown,
@@ -1280,7 +1283,11 @@ Server.prototype[Symbol.asyncDispose] = function (this: $Node.HttpServer) {
 
 Server.prototype.address = function (this: $Node.HttpServer) {
   if (!this[serverSymbol]) return null;
-  return this[serverSymbol].address;
+  const address = this[serverSymbol].address;
+  // Node.js prints a link-local address with its zone, which the object of Bun.serve does not have.
+  return typeof address === "object" && lacksZone(address?.address)
+    ? (getServerAddress(this[serverSymbol]) ?? address)
+    : address;
 };
 
 Server.prototype.listen = function (this: $Node.HttpServer) {

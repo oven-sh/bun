@@ -175,7 +175,7 @@ impl<'a, 'h, 'b, 'd> Text<'a, 'h, 'b, 'd> {
         let hir = self.hir;
         let (argument, face) = match expr_kind(hir, e)? {
             ExprKind::Await(promise) => match expr_kind(hir, hir.skip_type_assertions(promise))? {
-                ExprKind::ImportCall { args } => (hir.ids(args).next(), ModuleFace::Namespace),
+                ExprKind::ImportCall { args, .. } => (hir.ids(args).next(), ModuleFace::Namespace),
                 _ => return None,
             },
             ExprKind::Call(_) => {
@@ -350,7 +350,16 @@ fn is_only_called_or_read(
             let member = outermost_cast(user);
             let is_deleted = matches!(bound.parent_of_expr(member), Parent::Expr(above)
                 if matches!(expr_kind(hir, above), Some(ExprKind::Unary { op: UnOp::Delete, .. })));
-            !is_deleted && bound.get_assignment_target(hir, member).is_none()
+            let may_define_accessor = match hir.member_key(user) {
+                Some((_, MemberKey::Name(name))) => {
+                    name == known::__defineGetter__ || name == known::__defineSetter__
+                }
+                _ => matches!(bound.parent_of_expr(member), Parent::Expr(above)
+                    if matches!(expr_kind(hir, above), Some(ExprKind::Call(call)) if hir[call].callee == member)),
+            };
+            !is_deleted
+                && !may_define_accessor
+                && bound.get_assignment_target(hir, member).is_none()
         }
         _ => false,
     }

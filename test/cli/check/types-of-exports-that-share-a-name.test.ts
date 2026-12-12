@@ -55,9 +55,11 @@ describe("the type of an export that shares its name with another can be named",
 
 describe("other names", () => {
   test.each([
+    // TypeScript 7.0.2 also reports TS4078 at a.ts:3:22, for `X` in the type of `x`. Since 7.1, `tsc --noEmit` reports
+    // the errors of declaration files only if there are no other errors, and this program has TS2305.
     [
       "export { X } from './d';\nexport interface X { a: 1 }\nexport function f(x: X) { return x as any; }\n",
-      ["a.ts:1:10 TS2305", "a.ts:3:22 TS4078"],
+      ["a.ts:1:10 TS2305"],
     ],
     ["const X = 1;\nexport declare const v: typeof X;\n", []],
     ["namespace N { export const X = 1; }\nexport declare const v: typeof N.X;\n", []],

@@ -34,7 +34,7 @@ export const service = make(() => ({
   second: () => wrap(() => service.first()),
 }));
 `,
-    ["a.ts(5,14) TS7022", "a.ts(6,3) TS7023"],
+    ["a.ts(6,3) TS7023", "a.ts(7,22) TS7024", "a.ts(7,3) TS7023"],
   ],
   [
     "a call with the wrong argument after the cycle is found in a pattern's default",
@@ -408,7 +408,7 @@ export const n8 = { ...n7};
     [
       "m0.ts(2,17) TS2391",
       "m0.ts(2,17) TS7010",
-      "m2.ts(2,10) TS7023",
+      "m2.ts(2,25) TS2502",
       "m2.ts(3,12) TS7053",
       "m2.ts(3,24) TS7009",
       "m2.ts(3,7) TS7022",

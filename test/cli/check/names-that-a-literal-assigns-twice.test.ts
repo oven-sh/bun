@@ -17,40 +17,32 @@ const compilerOptions = {
 };
 
 type Case = { name: string; source: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1. Under `noEmit`, it prints the errors of declaration files only if there are
+// no other errors, so a literal that repeats a name has its TS1117 alone. TypeScript 7.0.2 prints them beside it.
 const cases: Case[] = [
   {
     name: "an array after a number",
     source: "export const v = { d: 1, d: [1] };\n",
-    errors: [
-      "a.ts(1,23): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,26): error TS1117: An object literal cannot have multiple properties with the same name.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (1,23).
+    errors: ["a.ts(1,26): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "in a nested literal",
     source: "export const v = { c: { d: 1, d: [1] } };\n",
-    errors: [
-      "a.ts(1,28): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,31): error TS1117: An object literal cannot have multiple properties with the same name.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (1,28).
+    errors: ["a.ts(1,31): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "two arrays",
     source: "export const v = { d: [1], d: [1] };\n",
-    errors: [
-      "a.ts(1,23): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.",
-      "a.ts(1,28): error TS1117: An object literal cannot have multiple properties with the same name.",
-      "a.ts(1,31): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.",
-    ],
+    // TypeScript 7.0.2 also prints TS9017 at (1,23) and (1,31).
+    errors: ["a.ts(1,28): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "a variable after a number",
     source: "const x = 1;\nexport const v = { d: 1, d: x };\n",
-    errors: [
-      "a.ts(2,26): error TS1117: An object literal cannot have multiple properties with the same name.",
-      "a.ts(2,29): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (2,29).
+    errors: ["a.ts(2,26): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "two numbers",
@@ -60,24 +52,20 @@ const cases: Case[] = [
   {
     name: "a quoted name",
     source: "export const v = { d: 1 as number, 'd': { a: 1 } };\n",
-    errors: [
-      "a.ts(1,23): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,36): error TS1117: An object literal cannot have multiple properties with the same name.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (1,23).
+    errors: ["a.ts(1,36): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "a number and a string that names it",
     source: "export const v = { 1: 1, '1': [1] };\n",
-    errors: [
-      "a.ts(1,23): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,26): error TS1117: An object literal cannot have multiple properties with the same name.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (1,23).
+    errors: ["a.ts(1,26): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "two names",
     source: "export const v = { a: 1, b: 2, a: [1], b: [2], a: 3 };\n",
+    // TypeScript 7.0.2 also prints TS9013 at (1,29).
     errors: [
-      "a.ts(1,29): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
       "a.ts(1,32): error TS1117: An object literal cannot have multiple properties with the same name.",
       "a.ts(1,40): error TS1117: An object literal cannot have multiple properties with the same name.",
       "a.ts(1,48): error TS1117: An object literal cannot have multiple properties with the same name.",
@@ -91,18 +79,14 @@ const cases: Case[] = [
   {
     name: "an empty literal before a string",
     source: 'const base: number = 1;\nexport const v = { a: { b: {}, b: "s" }, s: (base satisfies unknown) };\n',
-    errors: [
-      "a.ts(2,32): error TS1117: An object literal cannot have multiple properties with the same name.",
-      "a.ts(2,45): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (2,45).
+    errors: ["a.ts(2,32): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "an empty literal before undefined",
     source: "const base: number = 1;\nexport const v = { a: { b: {}, b: undefined }, s: (base satisfies unknown) };\n",
-    errors: [
-      "a.ts(2,32): error TS1117: An object literal cannot have multiple properties with the same name.",
-      "a.ts(2,57): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (2,57).
+    errors: ["a.ts(2,32): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "a literal before a literal that assigns a name twice",
@@ -116,20 +100,18 @@ const cases: Case[] = [
     name: "two literals that assign a name twice",
     source:
       "const base: number = 1;\nexport const v = { a: { b: { r: 1, r: 2 }, b: { r: 1, r: 2 }, s: (base satisfies unknown) } };\n",
+    // TypeScript 7.0.2 also prints TS9013 at (2,72).
     errors: [
       "a.ts(2,36): error TS1117: An object literal cannot have multiple properties with the same name.",
       "a.ts(2,44): error TS1117: An object literal cannot have multiple properties with the same name.",
       "a.ts(2,55): error TS1117: An object literal cannot have multiple properties with the same name.",
-      "a.ts(2,72): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
     ],
   },
   {
     name: "in a literal with a spread",
     source: 'export const v = { r: { ...{ a: 1 }, z: { b: {}, a: [], b: "a" } } };\n',
-    errors: [
-      "a.ts(1,25): error TS9015: Objects that contain spread assignments can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,57): error TS1117: An object literal cannot have multiple properties with the same name.",
-    ],
+    // TypeScript 7.0.2 also prints TS9015 at (1,25).
+    errors: ["a.ts(1,57): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "constants",
@@ -139,10 +121,8 @@ const cases: Case[] = [
   {
     name: "an array after undefined",
     source: "export const v = { a: { b: undefined, b: [] } } as const;\n",
-    errors: [
-      "a.ts(1,28): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,39): error TS1117: An object literal cannot have multiple properties with the same name.",
-    ],
+    // TypeScript 7.0.2 also prints TS9013 at (1,28).
+    errors: ["a.ts(1,39): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
 ];
 

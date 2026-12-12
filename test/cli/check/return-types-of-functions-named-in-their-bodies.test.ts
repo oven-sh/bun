@@ -42,29 +42,19 @@ describe("a missing property of the function before its first `return`", () => {
   });
 });
 
+// The errors are those of TypeScript 7.1, which reports TS2339 when the file has been checked. 7.0.2 reports it where
+// the property is read, here while the return type is inferred, so it also has TS7023 for the function.
 describe("after a `return`, or in a function whose return type is resolved first", () => {
   test.each([
     [
       "export function f(u: U) { if (!u) return 0; if (u.kind === f.a) { return u.kind; } return 2; }\n",
-      ["a.ts:2:17 TS7023", "a.ts:2:62 TS2339"],
+      ["a.ts:2:62 TS2339"],
     ],
-    ["export function f(u: U) { return u.kind === f.a ? u.kind : 3; }\n", ["a.ts:2:17 TS7023", "a.ts:2:47 TS2339"]],
-    [
-      "export const f = (u: U) => { if (u.kind === f.a) { return u.kind; } return 1; };\n",
-      ["a.ts:2:14 TS7023", "a.ts:2:47 TS2339"],
-    ],
-    [
-      "export const f = function g(u: U) { if (u.kind === g.a) { return u.kind; } return 1; };\n",
-      ["a.ts:2:27 TS7023", "a.ts:2:54 TS2339"],
-    ],
-    [
-      "export const o = { f(u: U) { if (u.kind === o.f.a) { return u.kind; } return 1; } };\n",
-      ["a.ts:2:20 TS7023", "a.ts:2:49 TS2339"],
-    ],
-    [
-      "export const f = (u: U) => { if (u.kind) { return f.a; } return 1; };\n",
-      ["a.ts:2:14 TS7023", "a.ts:2:53 TS2339"],
-    ],
+    ["export function f(u: U) { return u.kind === f.a ? u.kind : 3; }\n", ["a.ts:2:47 TS2339"]],
+    ["export const f = (u: U) => { if (u.kind === f.a) { return u.kind; } return 1; };\n", ["a.ts:2:47 TS2339"]],
+    ["export const f = function g(u: U) { if (u.kind === g.a) { return u.kind; } return 1; };\n", ["a.ts:2:54 TS2339"]],
+    ["export const o = { f(u: U) { if (u.kind === o.f.a) { return u.kind; } return 1; } };\n", ["a.ts:2:49 TS2339"]],
+    ["export const f = (u: U) => { if (u.kind) { return f.a; } return 1; };\n", ["a.ts:2:53 TS2339"]],
   ])("%j", async (text, errors) => {
     expect(await check({ "a.ts": union + text })).toEqual(expected(errors));
   });

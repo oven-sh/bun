@@ -166,10 +166,26 @@ impl FileLowering<'_, '_, '_, '_> {
             .find_shape_of_helper_called(call.callee)
             .map(Shape::helper)
         {
-            Some(Helper::MarkAsModule) => runs_no_code,
-            Some(Helper::Export) => runs_no_code && object != target,
+            Some(Helper::MarkAsModule) => {
+                runs_no_code && (object == target || self.begins_as_empty_object(object))
+            }
+            Some(Helper::Export) => {
+                runs_no_code && object != target && self.begins_as_empty_object(object)
+            }
             _ => false,
         }
+    }
+
+    /// Not a `Proxy`, which runs code when a helper defines a property.
+    fn begins_as_empty_object(&self, object: SymbolId) -> bool {
+        let BindingInitializer::Expression(value) =
+            self.bound.binding_initializer(self.hir, object)
+        else {
+            return false;
+        };
+        matches!(self.hir[value].kind, ExprKind::Object(properties) if properties.is_empty())
+            && self.bound.is_stable_binding(object)
+            && !self.bound.is_visible_to_eval(object)
     }
 
     fn leaves_names_alone(&self, statement: StmtId, target: SymbolId) -> bool {

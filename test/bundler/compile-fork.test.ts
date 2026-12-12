@@ -129,3 +129,128 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
     TIMEOUT,
   );
 });
+
+// The executable has no command line of Bun that could run the file.
+test.skipIf(!!unsupported).concurrent.each<string[]>([
+  ["a path", "main.mjs", `fork("./kid.js")`],
+  ["a path from its own folder", "main.mjs", `fork(path.join(import.meta.dirname, "kid.js"))`],
+  [
+    "a path from the working directory of a module that stays on disk",
+    "main.mjs",
+    `fork("./kid.js")`,
+    "--compile-in-place",
+  ],
+  [
+    "a path of a module that stays on disk",
+    "main.mjs",
+    `fork(path.join(import.meta.dirname, "kid.js"))`,
+    "--compile-in-place",
+  ],
+  ["a URL", "main.mjs", `fork(fileURLToPath(new URL("./kid.js", import.meta.url)))`],
+  ["a URL that import.meta.resolve() makes", "main.mjs", `fork(fileURLToPath(import.meta.resolve("./kid.js")))`],
+  ["a variable", "main.mjs", `const file = path.resolve(import.meta.dirname, "./kid.js");\nfork(file)`],
+  ["a path that require() resolves", "main.cjs", `fork(require.resolve("./kid.js"))`],
+  ["__dirname", "main.cjs", `fork(path.join(__dirname, "kid.js"))`],
+  ["cluster", "main.mjs", `cluster.setupPrimary({ exec: "./kid.js" });\ncluster.fork()`],
+])(
+  "fork() in an executable that is compiled with --aot starts a file that the program names: %s",
+  async (_, main, text, ...flags) => {
+    const imports = main.endsWith(".cjs")
+      ? `const { fork } = require("node:child_process");\nconst path = require("node:path");\n`
+      : `import { fork } from "node:child_process";\nimport cluster from "node:cluster";\nimport path from "node:path";\nimport { fileURLToPath } from "node:url";\n`;
+    using source = tempDir("compile-fork-named", {
+      [main]: `${imports}${text}.on("exit", code => console.log("exit", code));\n`,
+      "kid.js": `console.log("kid");\nprocess.disconnect();\n`,
+    });
+    using elsewhere = tempDir("compile-fork-elsewhere", {});
+    const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--aot", ...flags, `./${main}`, "--outfile", executable],
+      cwd: String(source),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    await using proc = Bun.spawn({
+      cmd: [executable],
+      cwd: String(flags.length ? source : elsewhere),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
+  },
+  TIMEOUT,
+);
+
+describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+  "fork() in an executable finds a relative path from the working directory of the child %p",
+  (...flags: string[]) => {
+    test.each([
+      ["a relative cwd", `fork("./kid.js", { cwd: "sub" })`, "kid of sub"],
+      ["a bare name", `fork("kid.js", { cwd: "./sub" })`, "kid of sub"],
+      ["an absolute cwd", `fork("./kid.js", { cwd: path.resolve("sub") })`, "kid of sub"],
+      ["a URL", `fork("./kid.js", { cwd: pathToFileURL(path.resolve("sub")) })`, "kid of sub"],
+      ["a path that leaves it", `fork("../kid.js", { cwd: "sub" })`, "kid"],
+      ["a Buffer", `fork("./kid.js", { cwd: Buffer.from("sub") })`, "kid of sub"],
+      ["arguments before the options", `fork("./kid.js", [], { cwd: "sub" })`, "kid of sub"],
+      [
+        "a path and a cwd that variables hold",
+        `const file = "./kid.js", cwd = "sub";\nfork(file, { cwd })`,
+        "kid of sub",
+      ],
+      ["the cwd of the parent", `fork("./kid.js", { cwd: process.cwd() })`, "kid"],
+      ["cluster", `cluster.setupPrimary({ exec: "kid.js", cwd: "sub" });\ncluster.fork()`, "kid of sub"],
+    ])(
+      "%s",
+      async (_, text, said) => {
+        const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
+        using source = tempDir("compile-fork-cwd", {
+          "main.mjs": `import { fork } from "node:child_process";
+import cluster from "node:cluster";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+${text}.on("exit", code => console.log("exit", code));
+`,
+          "kid.js": kid("kid"),
+          "sub/kid.js": kid("kid of sub"),
+        });
+        using elsewhere = tempDir("compile-fork-elsewhere", { "sub/.keep": "" });
+        // With --aot the build compiles the file that a constant cwd leads to.
+        const isFound = flags.includes("--aot") && !/resolve|Buffer/.test(text);
+        const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+        await using build = Bun.spawn({
+          cmd: [
+            bunExe(),
+            "build",
+            "--compile",
+            ...flags,
+            "./main.mjs",
+            ...(isFound ? [] : ["./kid.js", "./sub/kid.js"]),
+            "--outfile",
+            executable,
+          ],
+          cwd: String(source),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+        if (code !== 0) throw new Error(built + warned);
+        await using proc = Bun.spawn({
+          cmd: [executable],
+          cwd: String(elsewhere),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${said}\nexit 0\n`, stderr: "", exitCode: 0 });
+      },
+      TIMEOUT,
+    );
+  },
+);

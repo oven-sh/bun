@@ -128,3 +128,28 @@ test.skipIf(!tsc || isDebug || isASAN)(
     );
   },
 );
+
+test.skipIf(!tsc || isDebug || isASAN)(
+  "a condition narrows the error type of a walk that reaches the limit",
+  async () => {
+    using dir = tempDir("check-narrowed-at-the-flow-depth-limit", {
+      "tsconfig.json": tsconfig,
+      "a.ts": `declare let b: boolean;
+export const r: never = f();
+function f() {
+  let w: string | number = 0;
+  ${Array(1100).fill("if (b) {}").join("\n")}
+  if (typeof w === "number") return w;
+  throw 0;
+}
+`,
+    });
+    const root = String(dir);
+    const [theirs, ours] = await Promise.all([
+      linesOf([tsc!, "-p", ".", "--pretty", "false", "--singleThreaded"], root, root),
+      linesOf([bunExe(), "check", "--threads=1"], root, root),
+    ]);
+    expect(ours).toEqual(theirs);
+    expect(theirs.map(line => line.match(/TS\d+/)?.[0])).toEqual(["TS2322", "TS2563"]);
+  },
+);

@@ -3,6 +3,7 @@ import { tempDirWithBunTypes as tempDir } from "harness";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
+import { inFolderOfItsOwn } from "../aot/harness/shared-builds";
 import { canTrim } from "./compile-trim-features";
 import {
   built,
@@ -59,7 +60,6 @@ test("every option that a compiled executable reads is in one of the lists: it w
       whole: laidOut(join(root, "without-function-source"), "whole"),
       trimmed: laidOut(join(root, "without-function-source"), "trimmed"),
     };
-    let folders = 0;
     let finished: Awaited<ReturnType<typeof built>>[] = [];
 
     beforeAll(async () => {
@@ -161,14 +161,16 @@ test("every option that a compiled executable reads is in one of the lists: it w
       },
     );
 
-    test.each(formsByUse)("%s works where the program uses that client: %s, %s", async (name, form, program) => {
-      const folder = join(root, String(folders++));
-      const sides = [laidOut(folder, "whole"), laidOut(folder, "trimmed")];
-      expect(
-        await Promise.all([built(sides[0], "whole", [], program), built(sides[1], "trimmed", [], program)]),
-      ).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
-      expect(await started(sides[1], name, form)).toEqual(await started(sides[0], name, form));
-    });
+    // Those that build are one after the other: the disk of a machine may have room for few executables.
+    test.serial.each(formsByUse)("%s works where the program uses that client: %s, %s", (name, form, program) =>
+      inFolderOfItsOwn("compile-trim-runtime-options", async folder => {
+        const sides = [laidOut(folder, "whole"), laidOut(folder, "trimmed")];
+        expect(
+          await Promise.all([built(sides[0], "whole", [], program), built(sides[1], "trimmed", [], program)]),
+        ).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
+        expect(await started(sides[1], name, form)).toEqual(await started(sides[0], name, form));
+      }),
+    );
 
     test.each(formsByAllowing)(
       "%s fails at startup, with and without --trim, because the feature that it needs is part of the Bun command line: %s",
@@ -179,14 +181,15 @@ test("every option that a compiled executable reads is in one of the lists: it w
       },
     );
 
-    test.each(formsByAllowing)(
+    test.serial.each(formsByAllowing)(
       "%s is read where compile.trim.allow lists that feature: %s, %s",
-      async (name, form, allow) => {
-        const folder = laidOut(join(root, String(folders++)), "trimmed");
-        await builtAllowing(folder, allow);
-        const ran = await started(folder, name, form);
-        expect(ran).toEqual({ stdout: "hello world\n", stderr: "", exitCode: 0 });
-      },
+      (name, form, allow) =>
+        inFolderOfItsOwn("compile-trim-runtime-options", async root => {
+          const folder = laidOut(root, "trimmed");
+          await builtAllowing(folder, allow);
+          const ran = await started(folder, name, form);
+          expect(ran).toEqual({ stdout: "hello world\n", stderr: "", exitCode: 0 });
+        }),
     );
 
     test.each(formsThatNeedNothing)("%s needs nothing, and the program runs, with and without --trim", async form => {

@@ -181,23 +181,7 @@ impl FileLowering<'_, '_, '_, '_> {
             lowering.enter_scope_made_by(scope, scope::MakerOfScope::Instantiation);
             lowering.store_environment_made_ahead(scope);
         }
-        let mut requested: Vec<FileId> = Vec::new();
-        for request in modules.requests_of(ModuleRef::File(own_file)) {
-            if let ModuleRef::File(target) = request.target
-                && target != own_file
-                && modules.is_instantiated_ahead(target)
-                && !modules.has_instances(target)
-                && !modules.is_left_out(request.target)
-                && !requested.contains(&target)
-            {
-                requested.push(target);
-            }
-        }
-        for target in requested {
-            let target = FunctionKey::Instantiation(target);
-            let target = lowering.file.reference_function(target);
-            lowering.builder.call_direct(target, &[]);
-        }
+        lowering.emit_instantiation_of_imported_files();
         finish_body(lowering, makes_scope.then_some(scope));
     }
 
@@ -215,6 +199,10 @@ impl FileLowering<'_, '_, '_, '_> {
             let instance = lowering.emit_current_instance(own_file);
             // While the body awaits, another instance may become the current one.
             lowering.scopes.allocated_instance = awaits.then_some(instance);
+            if is_in_rerun_component {
+                // On a cycle, this body may run before the body of a file that has no instances.
+                lowering.emit_instantiation_of_imported_files();
+            }
         } else if is_in_rerun_component {
             lowering.emit_instantiation_of_own_file();
         }
@@ -402,6 +390,29 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn emit_current_instance(&mut self, file: FileId) -> ValueId {
         let variable = self.file.ensure_variable(VariableKey::InstanceOf(file));
         self.builder.get_module_variable(variable)
+    }
+
+    /// Those that have no instances: the link makes the instances of the others.
+    fn emit_instantiation_of_imported_files(&mut self) {
+        let modules = self.file.inputs.modules;
+        let own_file = self.file.file;
+        let mut imported: Vec<FileId> = Vec::new();
+        for request in modules.requests_of(ModuleRef::File(own_file)) {
+            if let ModuleRef::File(target) = request.target
+                && target != own_file
+                && modules.is_instantiated_ahead(target)
+                && !modules.has_instances(target)
+                && !modules.is_left_out(request.target)
+                && !imported.contains(&target)
+            {
+                imported.push(target);
+            }
+        }
+        for target in imported {
+            let target = FunctionKey::Instantiation(target);
+            let target = self.file.reference_function(target);
+            self.builder.call_direct(target, &[]);
+        }
     }
 
     fn emit_instantiation_of_own_file(&mut self) {

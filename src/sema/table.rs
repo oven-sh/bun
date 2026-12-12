@@ -22,6 +22,7 @@ use crate::util::memory::{Cells, FixedCells, ReplacedBlock, Zeroed};
 use crate::util::{AppendVec, Windowed, WindowedMap, spread_hash, spread_in_window};
 use std::alloc::{Allocator, Global};
 use std::hash::Hash;
+use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -156,6 +157,23 @@ impl Packed for () {
     }
     #[inline]
     fn unpack(_: u32) {}
+}
+
+/// A set of up to four flags. Flags are only ever added.
+#[derive(Copy, Clone)]
+pub struct FourFlags(u8);
+
+impl Packed for FourFlags {
+    type Cell = AtomicU32;
+    const BITS: u32 = 4;
+    #[inline]
+    fn pack(self) -> u32 {
+        u32::from(self.0)
+    }
+    #[inline]
+    fn unpack(raw: u32) -> FourFlags {
+        FourFlags(raw as u8)
+    }
 }
 
 impl Packed for u8 {
@@ -746,6 +764,44 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, Frozen, A> {
     }
 }
 
+impl<K: NodeKey, A: Alloc> ByNode<K, FourFlags, Frozen, A> {
+    /// `None` if the table has no room for `key`: the file had no such node when the bases were made.
+    #[inline]
+    pub fn flags(&self, key: K) -> Option<u8> {
+        let at = self.bases.at(key.file(), key.index())?;
+        Some((self.bits_at(at, Cell::load) & Self::MASK) as u8)
+    }
+
+    /// The flags of every key of `file` that the table has room for, in order.
+    pub fn flags_in(&self, file: FileId) -> Vec<u8> {
+        let keys = self.bases.range_of(file);
+        let mut flags = vec![0; keys.len()];
+        let cells = keys.start / Self::PER_CELL..keys.end.div_ceil(Self::PER_CELL);
+        for (cell, sets) in self.cells.written_in(cells) {
+            let (first, mut sets) = (cell * Self::PER_CELL, Cell::load(sets));
+            while sets != 0 {
+                let at = first + (sets.trailing_zeros() / FourFlags::BITS) as usize;
+                if keys.contains(&at) {
+                    flags[at - keys.start] = (sets >> Self::cell_and_shift(at).1) as u8 & 15;
+                }
+                sets &= !(15 << Self::cell_and_shift(at).1);
+            }
+        }
+        flags
+    }
+
+    /// Any thread may call it at any time. As with `get`, the caller orders it before another thread's read. Returns
+    /// false if the table has no room for `key`.
+    #[inline]
+    pub fn add(&self, key: K, flags: u8) -> bool {
+        let Some((cell, shift)) = self.field(key) else {
+            return false;
+        };
+        cell.fetch_or(u32::from(flags) << shift, Ordering::Relaxed);
+        true
+    }
+}
+
 impl<K: NodeKey, T, A: Alloc> ByNodeIndirect<K, T, Frozen, A> {
     #[inline]
     pub fn get_ref(&self, key: &K) -> Option<&T> {
@@ -883,7 +939,7 @@ impl<A: Alloc, const KEYS_IN_CELL: usize> PublishedNodes<'_, A, KEYS_IN_CELL> {
         let stamp = self.stamps.existing_acquire(at as u32);
         let marked_commit = stamp.map_or(0, |stamp| stamp.load(Ordering::Relaxed));
         let commit = marked_commit & !FOUND;
-        if commit > snapshot || view.hides(FileId(file), commit) {
+        if commit > snapshot || view.hides(FileId(file), snapshot, commit) {
             return 0;
         }
         if view.counts_found()
@@ -930,6 +986,8 @@ impl<A: Alloc, const KEYS_IN_CELL: usize> PublishedNodes<'_, A, KEYS_IN_CELL> {
 }
 
 impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V, Buffered<W>, A> {
+    /// For what's inlined into the callers. The functions that aren't inlined read `slot`, so tables that differ only in
+    /// their slot share the machine code.
     #[inline]
     fn own_slot(&self) -> u32 {
         known_slot::<Buffered<W>>(self.slot)
@@ -997,13 +1055,16 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
     /// `get` for when `Buffer::in_row` returns `None`.
     #[inline(never)]
     fn get_outside_the_row(&self, task: &Task, file: u32, index: u32) -> u32 {
-        let (slot, buffer) = (self.own_slot(), task.buffer());
+        let (slot, buffer) = (self.slot, task.buffer());
         if file == buffer.file() && has_a_whole_row(task, file) {
             self.adopt(task, buffer, file);
             return buffer.in_row(slot, file, index).unwrap_or(0);
         }
         match self.seen(task, file, index) {
-            (0, at) => buffer.node_anywhere(slot, file, index, at),
+            (0, at) => {
+                cold_path();
+                buffer.node_anywhere(slot, file, index, at)
+            }
             (raw, _) => raw,
         }
     }
@@ -1013,7 +1074,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
     /// below.
     #[inline]
     fn adopt(&self, task: &Task, buffer: &mut Buffer<'_>, file: u32) {
-        let slot = self.own_slot();
+        let slot = self.slot;
         match Self::PER_CELL {
             1 => self.published::<1>().adopt(task, buffer, slot, file),
             16 => self.published::<16>().adopt(task, buffer, slot, file),
@@ -1032,7 +1093,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
         file: u32,
         index: u32,
     ) -> Result<&'b mut u32, u32> {
-        let slot = self.own_slot();
+        let slot = self.slot;
         if file == buffer.file() {
             let is_adopted = match has_a_whole_row(task, file) {
                 true => buffer.has_whole_row(slot, file),
@@ -1066,7 +1127,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
             }
             Err(published) if !replaces => return published,
             Err(published) => {
-                buffer.shadow(self.own_slot(), file, index, raw);
+                buffer.shadow(self.slot, file, index, raw);
                 (published, true)
             }
         };
@@ -1074,7 +1135,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
             return current;
         }
         if is_stored {
-            buffer.log_node(self.own_slot(), file, index);
+            buffer.log_node(self.slot, file, index);
         }
         // The entry waits in the task-local part for a commit, unless `Bases` doesn't count the node. Nothing is ever
         // published under such a node, so no other task could find the entry.
@@ -1093,11 +1154,39 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
         V::unpack(self.put(task, key.file().0, key.index(), value.pack(), false))
     }
 
+    /// Sets or removes an entry that isn't published. Returns the old one.
+    #[cfg(feature = "baselines")]
+    pub(crate) fn replace(&self, task: &Task, key: K, value: Option<V>) -> Option<V> {
+        let old = self.get(task, &key);
+        if old.is_some() || value.is_some() {
+            self.put(
+                task,
+                key.file().0,
+                key.index(),
+                value.map_or(0, V::pack),
+                true,
+            );
+        }
+        old
+    }
+
     #[inline]
     pub fn rewrite(&self, task: &Task, key: K, value: V, _: Stored) -> V {
-        if key.index() != u32::MAX {
-            self.put(task, key.file().0, key.index(), value.pack(), true);
+        let (file, index, slot, buffer) =
+            (key.file().0, key.index(), self.own_slot(), task.buffer());
+        if index == u32::MAX {
+            return value;
         }
+        // FOR SPEED: what `put` does for nearly every expression.
+        if W::KEEPS_VISITED_FILE_LOCAL
+            && file == buffer.file()
+            && buffer.has_whole_row(slot, file)
+            && !buffer.has_seeds(slot)
+        {
+            *buffer.cell_in_row(slot, index) = value.pack();
+            return value;
+        }
+        self.put(task, file, index, value.pack(), true);
         value
     }
 }
@@ -1206,6 +1295,7 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32> + Follow, W: Location, A: Alloc
                 }
                 return self.put_value_immediately(task, key, value);
             }
+            cold_path();
             task.hold_back();
         }
         self.insert_in_task(task, key, value)
@@ -1297,6 +1387,12 @@ impl<'s, K: NodeKey, T: Follow + Send + 's, W: Location, A: Alloc>
     pub fn get_ref(&self, task: &Task<'s>, key: &K) -> Option<&T> {
         let handle = self.handles.get(task, key)?;
         Some(indirect_at(&self.values, &self.in_task, task, handle))
+    }
+
+    /// See `ByNode::replace`.
+    #[cfg(feature = "baselines")]
+    pub(crate) fn replace(&self, task: &Task<'s>, key: K, value: Option<Handle>) -> Option<Handle> {
+        self.handles.replace(task, key, value)
     }
 
     /// See `ByNode::commit_of`.
@@ -1432,6 +1528,7 @@ where
             return Err((true, None));
         }
         if !task.may_write_immediately(self.slot.number(), stored) {
+            cold_path();
             task.hold_back();
             return Err((true, None));
         }
@@ -1512,6 +1609,27 @@ where
             return Some(value);
         }
         (task.buffer().typed(&self.slot)?.get(spread, key)).copied()
+    }
+
+    /// `get`, for a table where a task that doesn't find an entry can compute something else than the task that has it.
+    /// If the entry isn't published and `is_missed` returns true for it, whatever the task is evaluating waits for a
+    /// commit too (`Task::hold_back`), and the commit stores it after the entry.
+    #[inline]
+    pub fn get_and_hold_back_if(
+        &self,
+        task: &Task<'s>,
+        key: &K,
+        is_missed: impl FnOnce(V) -> bool,
+    ) -> Option<V> {
+        let spread = spread_in_window(key);
+        if let Some(value) = self.published(task, spread, key) {
+            return Some(value);
+        }
+        let own = *task.buffer().typed(&self.slot)?.get(spread, key)?;
+        if is_missed(own) {
+            task.hold_back();
+        }
+        Some(own)
     }
 
     #[inline]

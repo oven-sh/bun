@@ -10,7 +10,7 @@ async function check(main: string, threads: number) {
   const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
   const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" }, 60_000);
   const errors = Array.from(
-    (stdout + stderr).matchAll(/main\.ts\((\d+),\d+\): error (TS\d+: '\w+')/g),
+    (stdout + stderr).matchAll(/main\.ts\((\d+),\d+\): error (TS\d+: [^'\n]*'[^'\n]+')/g),
     m => `${m[1]} ${m[2]}`,
   );
   return { errors: errors.sort(), exitCode };
@@ -21,6 +21,9 @@ declare function signal<T>(value: T): () => T;
 `;
 
 // Comparing two types `Billing<T>` reads the members of both classes, among them the one that's being resolved.
+// The errors are those of TypeScript 7.1. When the variances of a class are requested while they're measured, it
+// starts again from the first-declared class of the cycle, which evaluates once more what is still being resolved.
+// TypeScript 7.0.2 reports no error in the first six programs, and TS7022 for both fields in the last one.
 test.each([
   [
     "a field",
@@ -33,7 +36,7 @@ class Billing<T> {
   orders!: Orders<T>;
 }
 `,
-    [],
+    ["5 TS7022: 'billing'"],
   ],
   [
     "a getter",
@@ -48,7 +51,7 @@ class Billing<T> {
   orders!: Orders<T>;
 }
 `,
-    [],
+    ["5 TS7023: 'billing'"],
   ],
   [
     "fields of three classes",
@@ -65,7 +68,7 @@ class Billing<T> {
   users = inject(Users<T>);
 }
 `,
-    [],
+    ["5 TS7022: 'billing'"],
   ],
   [
     "a field that is made from an instance type",
@@ -104,7 +107,7 @@ class Billing<T> {
   users = inject(Users<T>);
 }
 `,
-    [],
+    ["13 TS2339: Property 'users'"],
   ],
   [
     "the name of a member",
@@ -128,7 +131,7 @@ class Billing<T> {
   users = inject(Users<T>);
 }
 `,
-    [],
+    [`15 TS2345: Argument of type '"users"'`],
   ],
   [
     "fields that are made from each other",
@@ -142,7 +145,7 @@ class Billing<T> {
   total = inject(Orders).total;
 }
 `,
-    ["10 TS7022: 'total'", "5 TS7022: 'total'"],
+    ["5 TS7022: 'total'"],
   ],
 ])("%s", async (_, main, errors) => {
   for (const threads of [1, 8]) {

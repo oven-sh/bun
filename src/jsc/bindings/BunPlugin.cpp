@@ -8458,6 +8458,9 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         // An import finds the key empty in `bun test` unless an import loaded the module.
         bool isOnlyRequired = compiled && !JSC::AOT::isESModule(*compiled) && !JSC::AOT::isDataFile(*compiled) && !JSC::AOT::wasLoadedByImport(globalObject, *compiled) && Bun::canRequireOriginalOfModuleMock(globalObject, mock);
         bool isKeyRetained = retainedCompiledFiles.contains(specifier) && !isOnlyRequired;
+        // What importActual() loaded is moved under the key of the package below, and the mock isn't called.
+        auto* original = compiled && mock->state == JSModuleMock::State::NotCalled && evict.packagesToRestore.contains(specifier) ? loadedOriginalRecord(globalObject, specifier) : nullptr;
+        bool isReplacedByOriginal = original && original->isCompiledOriginal();
         bool waitsOverEvaluatedModule = wasInstalledOverCompiledModule && mock->state == JSModuleMock::State::NotCalled && !isKeyRetained && JSC::AOT::tryKeepOriginalIntact(globalObject, *compiled, false, std::nullopt, !mock->importsOriginal);
         mock->keepsRequiredOriginal = waitsOverEvaluatedModule && retainedCompiledFiles.contains(specifier);
         if (scope.exception()) [[unlikely]]
@@ -8484,7 +8487,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
                 if (variant != *inPlace.compiledModule && !JSC::AOT::hasStartedLoading(globalObject, variant))
                     wait(variant);
             }
-        } else if (compiled && (!JSC::AOT::hasStartedLoading(globalObject, *compiled) || waitsOverEvaluatedModule || (mock->state == JSModuleMock::State::NotCalled && isBuiltinModuleKey(specifier)))) {
+        } else if (compiled && !isReplacedByOriginal && (!JSC::AOT::hasStartedLoading(globalObject, *compiled) || waitsOverEvaluatedModule || (mock->state == JSModuleMock::State::NotCalled && isBuiltinModuleKey(specifier)))) {
             wait(*compiled);
             for (JSC::AOT::ModuleID variant : otherFormsToMock(globalObject, specifier)) {
                 if (variant != *compiled)

@@ -6146,6 +6146,9 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
             continue;
         if (!import || !import->importTarget || JSC::AOT::moduleFilePath(import->importTarget) != uncheckedDowncast<JSModuleMock>(patch.mock.get())->specifier->tryGetValue().data)
             continue;
+        // The factory may wait for what its own file imports.
+        if (isWrittenIn(mock, import->callerModule))
+            continue;
         JSC::JSPromise* settled = waitForPatch(globalObject, patch.patched.get());
         list->putDirect(JSC::getVM(globalObject), JSC::getVM(globalObject).propertyNames->value, settled);
         return settled;

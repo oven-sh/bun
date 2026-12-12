@@ -1,5 +1,5 @@
 import type { Subprocess } from "bun";
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync, statSync } from "fs";
 import { cp, readdir } from "fs/promises";
 import { bunEnv, bunExe, isCI, isWindows, normalizeBunSnapshot, tempDir, tempDirWithFiles } from "harness";
@@ -54,6 +54,32 @@ async function checkBuildOutput(dir: string) {
   expect(files.some(f => f.endsWith(".html"))).toBe(true);
   expect(files.some(f => f.endsWith(".css"))).toBe(true);
 }
+
+// npm lists a version before it serves the tarball, so these are pinned: https://github.com/oven-sh/bun/pull/49757
+const pinnedPackages: Record<string, object> = JSON.parse(
+  readFileSync(path.join(import.meta.dir, "pinned-packages.json"), "utf8"),
+);
+const pinnedRegistry = Bun.serve({
+  port: 0,
+  fetch(request) {
+    const requested = decodeURIComponent(new URL(request.url).pathname.slice(1));
+    if (requested.includes("/-/")) return Response.redirect(`https://registry.npmjs.org/${requested}`);
+    return Object.hasOwn(pinnedPackages, requested)
+      ? Response.json(pinnedPackages[requested])
+      : new Response(null, { status: 404 });
+  },
+});
+function withPinnedHint(error: Error): never {
+  error.message += "\n\nIf bun asked for a package or a range that pinned-packages.json lacks, run pin-packages.ts.";
+  throw error;
+}
+// bun's cache keeps the packages of each registry URL apart, and this URL has a new port in every run.
+const pinnedCache = tempDir("create-jsx-cache", {});
+const pinnedEnv = { BUN_CONFIG_REGISTRY: pinnedRegistry.url.href, BUN_INSTALL_CACHE_DIR: String(pinnedCache) };
+afterAll(() => {
+  pinnedRegistry.stop(true);
+  pinnedCache[Symbol.dispose]();
+});
 
 let dir_with_happy_dom = tempDirWithFiles("happy-dom", {
   ["package.json"]: JSON.stringify({
@@ -165,12 +191,12 @@ for (const development of [true, false]) {
         {
           const process = Bun.spawn([bunExe(), "create", "./index.jsx"], {
             cwd: dir,
-            env: env,
+            env: { ...env, ...pinnedEnv },
             stdout: "pipe",
             stdin: "ignore",
           });
           const all = { text: "" };
-          const serverUrl = await getServerUrl(process, all);
+          const serverUrl = await getServerUrl(process, all).catch(withPinnedHint);
           process.kill();
         }
 
@@ -231,12 +257,12 @@ for (const development of [true, false]) {
         {
           const process = Bun.spawn([bunExe(), "create", "./index.tsx"], {
             cwd: dir,
-            env: env,
+            env: { ...env, ...pinnedEnv },
             stdout: "pipe",
             stdin: "ignore",
           });
           const all = { text: "" };
-          const serverUrl = await getServerUrl(process, all);
+          const serverUrl = await getServerUrl(process, all).catch(withPinnedHint);
           process.kill();
         }
 

@@ -12,6 +12,7 @@
 #include "JSEventEmitter.h"
 #include "JSEventListener.h"
 #include "NodeVM.h"
+#include "headers.h"
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/CachedTypes.h>
 #include <JavaScriptCore/ClonedArguments.h>
@@ -689,7 +690,7 @@ private:
         return isResizable ? globalObject->JSResizableOrGrowableSharedBufferSubclassStructure() : globalObject->JSBufferSubclassStructure();
     }
 
-    JSCell* createView()
+    __attribute__((minsize)) JSCell* createView()
     {
         auto type = typedArrayType(static_cast<JSC::JSType>(FirstTypedArrayType + readBelow(NumberOfTypedArrayTypes)));
         unsigned flags = readBelow(8);
@@ -751,7 +752,7 @@ private:
     }
 
     // The arguments beyond the parameters are ordinary properties.
-    JSCell* createScopedArguments()
+    __attribute__((minsize)) JSCell* createScopedArguments()
     {
         auto* callee = dynamicDowncast<JSFunction>(readValue());
         auto* environment = read<JSLexicalEnvironment>();
@@ -792,7 +793,7 @@ private:
         return arguments;
     }
 
-    JSValue callNatives(ASCIILiteral table, JSObject* object)
+    __attribute__((minsize)) JSValue callNatives(ASCIILiteral table, JSObject* object)
     {
         Identifier kind = readPropertyKey();
         MarkedArgumentBuffer arguments;
@@ -848,7 +849,7 @@ private:
         return function;
     }
 
-    void checkPromises()
+    __attribute__((minsize)) void checkPromises()
     {
         using Field = JSFunctionWithFields::Field;
         for (auto* function : m_resolvingFunctions) {
@@ -1181,7 +1182,7 @@ private:
         if (hasFailed())
             return;
         if (auto* map = dynamicDowncast<JSMap>(object))
-            map->set(globalObject, key, value);
+            JSC__JSMap__set(map, globalObject, JSValue::encode(key), JSValue::encode(value)); // JSMap::set() is inlined, and large.
         else if (auto* set = dynamicDowncast<JSSet>(object))
             set->add(globalObject, key);
         else if (auto* weakMap = dynamicDowncast<JSWeakMap>(object))

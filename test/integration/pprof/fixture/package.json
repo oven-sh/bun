@@ -1,0 +1,10 @@
+{
+  "name": "pprof-fixture",
+  "version": "0.0.0",
+  "dependencies": {
+    "pprof": "5.0.0"
+  },
+  "devDependencies": {
+    "node-gyp": "11.2.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "datadog-pprof-fixture",
+  "version": "0.0.0",
+  "dependencies": {
+    "@datadog/pprof": "5.17.0"
+  },
+  "trustedDependencies": [
+    "@datadog/pprof"
+  ]
+}

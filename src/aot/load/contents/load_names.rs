@@ -80,7 +80,7 @@ pub(crate) struct NamedLoads {
     pub written_arms_of_unknown_names: Vec<(Atom, bool)>,
     pub followed_names: Vec<(Atom, bool)>,
     pub guessed_arms: Vec<Atom>,
-    pub arms_of_makers_called_first: Vec<Atom>,
+    pub names_for_held_require: Vec<Atom>,
     pub files_missing_at_build_at: Vec<u32>,
     pub data_missing_at_build_at: Vec<u32>,
     pub under_parameters: Vec<LoadUnderParameter>,
@@ -1236,7 +1236,7 @@ impl ContentsScan<'_, '_> {
                 && gives_first_argument_to_own_require(hir, bound, decisions, hir[call]);
             let names = &mut self.found.names;
             match is_proven {
-                true => names.arms_of_makers_called_first.push(text),
+                true => names.names_for_held_require.push(text),
                 false => names.guessed_arms.push(text),
             }
         }
@@ -1447,9 +1447,9 @@ impl ContentsScan<'_, '_> {
                         )
                 }
             };
-            let guessed = &mut self.found.names.guessed_arms;
-            if calls_require && !guessed.contains(&text) {
-                guessed.push(text);
+            let names = &mut self.found.names.names_for_held_require;
+            if calls_require && !names.contains(&text) {
+                names.push(text);
             }
         }
     }

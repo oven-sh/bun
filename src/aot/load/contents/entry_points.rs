@@ -541,7 +541,7 @@ fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
         || !names.sought_from_unknown_folders.is_empty()
         || !names.written_arms_of_unknown_names.is_empty()
         || !names.guessed_arms.is_empty()
-        || !names.arms_of_makers_called_first.is_empty()
+        || !names.names_for_held_require.is_empty()
         || !names.followed_names.is_empty()
         || !names.under_parameters.is_empty()
 }
@@ -722,8 +722,8 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let arms = arms.map(|&(name, requires)| (name, requires, false, false));
                 let guessed = contents.names.guessed_arms.iter();
                 let arms = arms.chain(guessed.map(|&name| (name, true, true, false)));
-                let called_first = contents.names.arms_of_makers_called_first.iter();
-                let arms = arms.chain(called_first.map(|&name| (name, true, false, true)));
+                let held = contents.names.names_for_held_require.iter();
+                let arms = arms.chain(held.map(|&name| (name, true, false, true)));
                 let arms = arms.map(|it| (it, false));
                 let followed = contents.names.followed_names.iter();
                 let followed = followed.map(|&(name, requires)| (name, requires, false, true));

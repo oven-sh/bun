@@ -13,6 +13,7 @@ use bun_sys as sys;
 use bun_sys::Win32ErrorExt as _;
 use bun_sys::windows::{self as w, NT_SUCCESS, NTSTATUS, Win32Error};
 use bun_sys::windows_format::directory_changes::{self, Change};
+use bun_watcher::WatchItemKind;
 
 use super::node_fs_watcher::WatchEventKind;
 use crate::node::node_fs_watcher::{Event, FSWatcher};
@@ -151,7 +152,7 @@ impl PathWatcher {
         for change in changes {
             let Ok(change) = change else {
                 // Changes were lost. Forward `(event, null)` like node, unsuppressed.
-                self.enqueue_event(Event::NoFilename(WatchEventKind::Change), false);
+                self.enqueue_pathless_event(Event::NoFilename(WatchEventKind::Change));
                 continue;
             };
             let event_type = match change.action {
@@ -181,34 +182,45 @@ impl PathWatcher {
             let was_deleted = matches!(status, NTSTATUS::DELETE_PENDING | NTSTATUS::FILE_DELETED);
             if w::is_delete_pending(file.handle().raw()).unwrap_or(was_deleted) {
                 self.emit(path, WatchEventKind::Rename);
-                return self.enqueue_event(Event::Deleted(sys::E::ENOENT), false);
+                return self.enqueue_pathless_event(Event::Deleted(sys::E::ENOENT));
             }
             // The pending delete was cancelled, but the watch does not resume.
             if was_deleted {
-                return self.enqueue_event(Event::Deleted(sys::E::EPERM), false);
+                return self.enqueue_pathless_event(Event::Deleted(sys::E::EPERM));
             }
         }
         let err = sys::Error::from_code(error.to_node_errno(), sys::Tag::watch);
-        self.enqueue_event(Event::Error { err, close: true }, false);
+        self.enqueue_pathless_event(Event::Error { err, close: true });
     }
 
     /// One task per event, so that microtasks run between events.
-    fn enqueue_event(&self, event: Event, is_file: bool) {
-        FSWatcher::on_path_update(Some(self.owner), event, is_file);
+    fn enqueue_event(&self, event: Event, kind: WatchItemKind) {
+        FSWatcher::on_path_update(Some(self.owner), event, kind);
+        FSWatcher::on_update_end(Some(self.owner));
+    }
+
+    fn enqueue_pathless_event(&self, event: Event) {
+        FSWatcher::on_pathless_event(Some(self.owner), event);
         FSWatcher::on_update_end(Some(self.owner));
     }
 
     fn emit(&self, name: &[u16], event_type: WatchEventKind) {
         let path = bun_core::strings::wtf16_to_wtf8(name);
-        let is_file = matches!(self.target, Target::File { .. });
+        let kind = match self.target {
+            Target::File { .. } => WatchItemKind::File,
+            Target::Directory(_) => WatchItemKind::Directory,
+        };
         bun_output::scoped_log!(
             fs_watch,
             "emit({}, {}, {})",
             bstr::BStr::new(&path),
-            if is_file { "file" } else { "dir" },
+            match kind {
+                WatchItemKind::File => "file",
+                WatchItemKind::Directory => "dir",
+            },
             <&'static str>::from(event_type),
         );
-        self.enqueue_event(event_type.to_event(path.into()), is_file);
+        self.enqueue_event(event_type.to_event(path.into()), kind);
     }
 
     /// JS-thread entry point from `FSWatcher.detach()`.

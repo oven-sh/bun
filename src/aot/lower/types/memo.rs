@@ -1,4 +1,4 @@
-use bun_sema::check::aot::{Blocks, ClassRef, FunctionRef, RowsCarriedOver, ShapeKind};
+use bun_sema::check::aot::{Blocks, ClassRef, FunctionRef, ShapeKind};
 
 use super::shape_edges::collect_edges;
 use super::{ExploredType, MappedType};
@@ -90,8 +90,6 @@ pub(in crate::lower) struct TypeMemo {
     rows: Blocks<MemoEntry>,
     is_plain: Vec<bool>,
     function_types: Vec<FunctionId>,
-    /// The first ones of `function_types`: those of rows that earlier tasks handed on.
-    carried_function_types: usize,
 }
 
 impl TypeMemo {
@@ -155,45 +153,11 @@ impl TypeMemo {
         self.is_plain[ty.index()]
     }
 
-    pub(in crate::lower) fn hand_on(self, carried: Option<&RowsCarriedOver<'_>>) -> TypeMemo {
-        let mut next = self;
-        let Some(carried) = carried else {
-            next.rows.truncate(0);
-            next.function_types.clear();
-            next.carried_function_types = 0;
-            return next;
-        };
-        let carried_function_types = next.carried_function_types;
-        let mut function_types: Vec<FunctionId> = Vec::new();
-        let mut move_function_types = |entry: &mut MemoEntry, known: &[FunctionId]| {
-            let first = entry.first_function_type as usize;
-            if entry.function_type_count == 0 || first < carried_function_types {
-                return;
-            }
-            entry.first_function_type = (carried_function_types + function_types.len()) as u32;
-            let count = entry.function_type_count as usize;
-            function_types.extend_from_slice(&known[first..][..count]);
-        };
-        let carried_before = carried.count_before().min(next.rows.len());
-        for row in 0..carried_before {
-            move_function_types(&mut next.rows[row], &next.function_types);
+    pub(in crate::lower) fn hand_on(self) -> TypeMemo {
+        TypeMemo {
+            is_plain: self.is_plain,
+            ..TypeMemo::default()
         }
-        let mut carried_count = carried_before;
-        for old_row in carried_before..next.rows.len() {
-            let Some(new_row) = carried.new_row(old_row as u32) else {
-                continue;
-            };
-            debug_assert_eq!(new_row as usize, carried_count);
-            let mut entry = next.rows[old_row];
-            move_function_types(&mut entry, &next.function_types);
-            next.rows[new_row as usize] = entry;
-            carried_count = new_row as usize + 1;
-        }
-        next.rows.truncate(carried_count);
-        next.function_types.truncate(carried_function_types);
-        next.function_types.extend(function_types);
-        next.carried_function_types = next.function_types.len();
-        next
     }
 
     pub(in crate::lower) fn forget_types_from(&mut self, first: u32) {
@@ -515,28 +479,5 @@ mod tests {
         assert!((1..6).all(|row| !memo.is_alike_in_every_file(row)));
         assert!(memo.rows.iter().all(|entry| entry.shallow_seen_in == 0));
         assert_eq!(memo.is_plain.len(), first as usize);
-    }
-
-    #[test]
-    fn rows_cut_at_the_edge_of_a_block_grow_again_empty() {
-        let mut memo = TypeMemo::default();
-        memo.entry_at(2499);
-        for (entry, stamp) in memo.rows.iter_mut().zip(1..) {
-            entry.seen_in = stamp;
-        }
-        assert_eq!(memo.rows.iter().count(), 2500);
-
-        memo.rows.truncate(1024);
-
-        assert_eq!(memo.rows.len(), 1024);
-        let stamp_of = |memo: &TypeMemo, row: usize| memo.rows.get(row).map(|entry| entry.seen_in);
-        assert_eq!(stamp_of(&memo, 0), Some(1));
-        assert_eq!(stamp_of(&memo, 1023), Some(1024));
-        assert_eq!(stamp_of(&memo, 1024), None);
-        assert_eq!(memo.entry_at(2047).seen_in, 0);
-        assert_eq!(memo.rows.len(), 2048);
-        assert_eq!(stamp_of(&memo, 1023), Some(1024));
-        assert!(memo.rows.iter().skip(1024).all(|entry| entry.seen_in == 0));
-        assert_eq!(stamp_of(&memo, 2048), None);
     }
 }

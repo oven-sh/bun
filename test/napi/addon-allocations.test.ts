@@ -173,14 +173,21 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       expect(JSON.parse(result.stdout.split("\n")[0])).toEqual({ interrupted: 0, kept: 0 });
     });
 
-    test.concurrent.each(["clearMarks", "clearMeasures", "abort", "clone"])(
-      "the finalizer of an external string can use what has released it: %s",
-      async way => {
-        const result = await run("reentry.js", [way], { ...env, ADDON: addon });
-        expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
-        expect(result.stdout.split("\n")[0]).toBe("3");
-      },
-    );
+    test.concurrent.each([
+      ...["clearMarks", "clearMeasures", "abort", "clone"],
+      ...["headers", "searchParams", "formData", "cookieMap", "url", "urlAgain"],
+      ...["searchParamsInOrder", "formDataInOrder"],
+    ])("the finalizer of an external string can use what has released it: %s", async way => {
+      const result = await run("reentry.js", [way], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      expect(result.stdout.split("\n")[0]).toBe("3");
+    });
+
+    test.concurrent("the caller gets what the finalizer of an external string throws", async () => {
+      const result = await run("throws.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      expect(result.stdout.split("\n")[0]).toBe("none missed");
+    });
 
     // AddressSanitizer sees the allocations of the engine if Malloc is set.
     test.skipIf(!isASAN)("the environment is there for the last finalizer of an external string", async () => {

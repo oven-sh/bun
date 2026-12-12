@@ -19,6 +19,7 @@ import {
   type SchemaFile,
 } from "../bindgen-emit.ts";
 import {
+  Alias,
   AnyType,
   ArrayType,
   ClassType,
@@ -26,6 +27,7 @@ import {
   DictionaryType,
   FunctionDefinition,
   Getter,
+  ImportedFunction,
   InternalFieldAccessor,
   LocalStringType,
   Method,
@@ -758,7 +760,7 @@ type SymbolColumns = Pick<
 // The function takes its receiver for an instance without a test: the engine tests that before it enters a getter of the table.
 function symbolColumnsOfAccessor(type: ClassType, accessor: Getter | InternalFieldAccessor): SymbolColumns {
   const getter = accessor instanceof Getter ? accessor : null;
-  if (getter?.isStatic || !hasInstanceReceiver(type)) return {};
+  if (getter?.isStatic || getter?.invalidThis || !hasInstanceReceiver(type)) return {};
   const symbol = getterHostFunctionName(type, accessor);
   return {
     nativeSymbols: [...(getter?.columns.nativeSymbols ?? []), symbol],
@@ -803,6 +805,7 @@ const setterTakingAnything = (isRead: boolean, isStatic: boolean): b.SetterOptio
 // The field that a read of the property finds the answer in, once it is there. A property that can be redefined may be something else.
 function cachedFieldOf(type: ClassType, accessor: Getter | InternalFieldAccessor): string | null {
   if (accessor.internalField === undefined || !hasInstanceReceiver(type)) return null;
+  if (accessor instanceof Getter && accessor.invalidThis) return null;
   const isConfigurable = (accessor instanceof Getter ? accessor.configurable : undefined) ?? type.configurable;
   return isConfigurable ? null : accessor.internalField;
 }
@@ -822,29 +825,35 @@ function collectAccessor(type: ClassType, accessor: Getter | InternalFieldAccess
   const cachedField = cachedFieldOf(type, accessor);
   const typeOfField = accessor instanceof InternalFieldAccessor ? typeReadFromField(type, accessor) : null;
   const isRead = typeOfField !== null || (getter !== null && saysResult(getter.type));
-  const runsNoJavaScript = isRead || cachedField !== null || (getter !== null && getter.capability !== "js");
+  const throwsOwnError = getter?.invalidThis === "throwAsFunction";
+  const describesReceiver = throwsOwnError && !type.webIDL;
+  const runsNoJavaScript =
+    !describesReceiver && (isRead || cachedField !== null || (getter !== null && getter.capability !== "js"));
   const symbolColumns = symbolColumnsOfAccessor(type, accessor);
   if (!runsNoJavaScript && Object.keys(columns).length === 0) {
     return [createStructureMember(path, "Accessor", null, symbolColumns)];
   }
   const written = getter === null ? (typeOfField ?? b.any.spec) : getter.type.resultType;
-  const result = accessor.internalField === undefined ? written : computeCachedResult(written);
+  const ofInstance = accessor.internalField === undefined ? written : computeCachedResult(written);
+  const result =
+    getter?.invalidThis === "undefined" ? b.union(createStrictType(ofInstance), b.undefined).spec : ofInstance;
   const isPure = getter?.isPure ?? false;
-  const touchesNoCell = getter !== null && getter.capability === "none" && !getter.passThis && isImmediate(result);
+  const touchesNoCell =
+    getter !== null && getter.capability === "none" && !getter.passThis && !throwsOwnError && isImmediate(result);
   const isAssignable = accessor.hasSetter || (getter?.writable ?? false);
   const isGetterHeld = getter !== null && checkedWordsOf(getter.type) !== null;
   const usesOfReceiver = isPure ? [b.readsContents()] : usesOfGetterReceiver(getter?.passThis ?? false, result);
   return declareMember(path, isStatic, {
     ...columns,
     ...symbolColumns,
-    this: isStatic ? b.any : undefined,
+    this: isStatic || getter?.invalidThis ? b.any : undefined,
     getter: createStrictType(result),
     // A property that takes any value answers with it.
     resultIsDeclaredOnly: (getter !== null && getter.writable && checkedWordsOf(getter.type) !== null) || undefined,
     resultIsHeld: isGetterHeld || undefined,
     setter: isAssignable ? setterTakingAnything(isRead, isStatic) : undefined,
     capability: touchesNoCell ? "none" : runsNoJavaScript ? "heap" : "js",
-    throws: getter === null || getter.capability === "js" || getter.throws || isGetterHeld,
+    throws: getter === null || getter.capability === "js" || getter.throws || isGetterHeld || throwsOwnError,
     uses: isStatic
       ? { this: b.inspected, ...columns.uses }
       : runsNoJavaScript
@@ -881,7 +890,16 @@ function directEntryOfMethod(type: ClassType, fn: FunctionDefinition): DirectEnt
   };
 }
 
-function collectClassMember(type: ClassType, member: ClassMember, path: BuiltinPath, isStatic: boolean): Declaration[] {
+function collectClassMember(
+  type: ClassType,
+  member: ClassMember,
+  classPath: BuiltinPath,
+  side: "static" | "proto",
+): Declaration[] {
+  const path = pathOfMember(classPath, side, member.name);
+  const isStatic = side === "static";
+  if (member instanceof Alias) return b.same(path, pathOfMember(classPath, side, member.target));
+  if (member instanceof ImportedFunction) return declareFunction(member.definition, path);
   if (member instanceof Getter || member instanceof InternalFieldAccessor) return collectAccessor(type, member, path);
   if (member instanceof Constant) return collectConstant(type, member, path, isStatic);
   if (!(member instanceof FunctionDefinition)) return collectBuiltin(type, member, path);
@@ -908,7 +926,7 @@ const pathOfMember = (classPath: BuiltinPath, side: "static" | "proto", name: st
 
 function prototypeBaseOf(type: ClassType): BuiltinPath | null {
   if (type.forBind || type.callInstance) return "Function.prototype";
-  return type.prototypeBase === "Error" ? "Error.prototype" : null;
+  return type.prototypeBase === undefined ? null : `${type.prototypeBase}.prototype`;
 }
 
 // A class is written `%Name%`, whether or not something holds its constructor: declareRoots() in build-entries.ts finds the global or the member of a native module that has its name.
@@ -968,24 +986,24 @@ const partsOfConstructor = ({ construct }: ClassType): Pick<MemberDeclaration, "
   dispatches: construct === null ? [] : [{ mode: "Construct", root: dispatchOfConstructor(construct) }],
 });
 
-/** Of a global class that a file of the table declares. A row written by hand wins, and data/own-properties.txt has the method for util.inspect. */
-function completeWrittenClass(type: ClassType, { hasPrototype = true }: ClassColumns, joins: Joins): Declaration[] {
-  const { name } = type;
+/** Of a class that a file of the table declares. A row written by hand wins, and data/own-properties.txt has the method for util.inspect. */
+function completeWrittenClass(type: ClassType, name: BuiltinPath, joins: Joins): Declaration[] {
+  const { hasPrototype = true } = joins.writtenClasses.get(name)!;
   const isLeft = (path: BuiltinPath) => !joins.writtenMembers.has(path);
   const collectSide = (side: "static" | "proto", members: readonly ClassMember[]) =>
     members.toSorted(byName).flatMap(member => {
       const path = pathOfMember(name, side, member.name);
       const isCollected = isLeft(path) && member.name !== "@@inspectCustom";
-      return isCollected ? collectClassMember(type, member, path, side === "static") : [];
+      return isCollected ? collectClassMember(type, member, name, side) : [];
     });
   const tag = pathOfMember(name, "proto", "@@toStringTag");
   return [
     ...collectConstructorBinding(type, name, joins),
     // Where nothing is said of the instances, nothing is said of what making one starts.
-    ...(hasPrototype && isLeft(name)
+    ...(hasPrototype && type.construct && isLeft(name)
       ? setMemberParts(b.construction(name, collectConstructions(type)), partsOfConstructor(type))
       : []),
-    ...(hasPrototype && isLeft(tag) ? b.method(tag, b.property(b.enumeration([name]))) : []),
+    ...(hasPrototype && isLeft(tag) ? b.method(tag, b.property(b.enumeration([type.className]))) : []),
     ...(hasPrototype ? collectSide("proto", type.protoMembers) : []),
     ...collectSide("static", type.staticMembers),
   ];
@@ -993,9 +1011,9 @@ function completeWrittenClass(type: ClassType, { hasPrototype = true }: ClassCol
 
 function collectClass(type: ClassType, joins: Joins): Declaration[] {
   const { construct, name, cpp } = type;
-  const written = joins.writtenClasses.get(name);
-  if (written !== undefined) return completeWrittenClass(type, written, joins);
   const { path, constructorPath } = pathOfClass(type, joins);
+  const written = [name, path, constructorPath].find(path => path !== undefined && joins.writtenClasses.has(path));
+  if (written !== undefined) return completeWrittenClass(type, written, joins);
   const prototypeBase = prototypeBaseOf(type);
   const ofInstances = hasInstanceReceiver(type);
   const declared = b.class(path, {
@@ -1024,12 +1042,8 @@ function collectClass(type: ClassType, joins: Joins): Declaration[] {
       .map(member => pathOfMember(path, "proto", member))
       .filter(member => !joins.writtenMembers.has(member))
       .flatMap(member => b.method(member, b.property(b.string))),
-    ...type.protoMembers
-      .toSorted(byName)
-      .flatMap(member => collectClassMember(type, member, pathOfMember(path, "proto", member.name), false)),
-    ...type.staticMembers
-      .toSorted(byName)
-      .flatMap(member => collectClassMember(type, member, pathOfMember(path, "static", member.name), true)),
+    ...type.protoMembers.toSorted(byName).flatMap(member => collectClassMember(type, member, path, "proto")),
+    ...type.staticMembers.toSorted(byName).flatMap(member => collectClassMember(type, member, path, "static")),
   ];
 }
 

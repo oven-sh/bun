@@ -39,6 +39,13 @@ fn is_type_syntax(kind: ExprKind) -> bool {
     )
 }
 
+/// How the module was loaded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Import,
+    Require,
+}
+
 impl Summary<'_, '_> {
     pub(super) fn with_type_syntax(&self, mut node: ExprId) -> (ExprId, Parent) {
         loop {
@@ -330,7 +337,7 @@ impl Summary<'_, '_> {
         &self,
         object: ExprId,
         parent: Parent,
-        is_required: bool,
+        load: Load,
     ) -> Option<ObjectReads> {
         let hir = self.hir;
         if self.is_statement(object, parent) {
@@ -353,7 +360,7 @@ impl Summary<'_, '_> {
                 .find_member_read(object, parent)
                 .map(ObjectReads::of_name),
             ExprKind::Cond { test, .. } if test != object => self.find_reads_of_branch(parent),
-            ExprKind::Await(_) if is_required => {
+            ExprKind::Await(_) if load == Load::Require => {
                 let (awaited, parent) = self.with_type_syntax(parent);
                 self.is_statement(awaited, parent)
                     .then(|| ObjectReads::of_name(known::then))
@@ -374,7 +381,7 @@ impl Summary<'_, '_> {
         match hir[parent].kind {
             ExprKind::Await(_) => {
                 let (object, parent) = self.with_type_syntax(parent);
-                self.find_reads_of_object(object, parent, false)
+                self.find_reads_of_object(object, parent, Load::Import)
             }
             ExprKind::Dot { name, .. } if name == known::then => {
                 match self.find_then_parameter(parent)? {
@@ -404,7 +411,7 @@ impl Summary<'_, '_> {
             ImportSiteKind::ImportCall(call) => self.find_reads_of_promise(call),
             ImportSiteKind::Require(call) | ImportSiteKind::ImportMetaRequire(call) => {
                 let (object, parent) = self.with_type_syntax(call);
-                self.find_reads_of_object(object, parent, true)
+                self.find_reads_of_object(object, parent, Load::Require)
             }
             _ => None,
         }

@@ -25,7 +25,7 @@ fn estring_to_store_str(
     s: &E::EString,
     loc: Option<SourceLocation>,
 ) -> Result<StoreStr, CompilerError> {
-    Ok(if s.is_utf16 {
+    Ok(if s.is_utf16() {
         arena_utf8_from_utf16(s.slice16(), loc)?
     } else if s.next.is_some() {
         // `<a {...{ ["b" + "c"]: d }} />`: the parser inlines the spread, and joins the key into a rope.

@@ -1155,7 +1155,7 @@ pub(super) fn lower_object_property_key(
     match &key.data {
         // A rope, as in `{ ["a" + "b"]: x }`, is lowered like any other computed key.
         Data::EString(s) if s.next.is_none() => {
-            let name = if s.is_utf16 {
+            let name = if s.is_utf16() {
                 arena_utf8_from_utf16(s.slice16(), convert_loc(key.loc))?
             } else {
                 StoreStr::new(s.slice8())

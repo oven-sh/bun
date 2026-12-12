@@ -19,9 +19,14 @@ const REMOVE_UNUSED_PRIVATE_CLASS_MEMBER: &Message = &Message::new(
 struct PrivateMember<'a> {
     /// The last member with that name. For a getter and setter pair, that's the second one.
     declared: Member<'a>,
-    is_accessor: bool,
-    has_reference: bool,
-    is_used: bool,
+    usage: Usage,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Usage {
+    Unreferenced,
+    WriteOnly,
+    Used,
 }
 
 #[derive(Default)]
@@ -181,6 +186,8 @@ fn oxlint_is_read(access: Expr<'_>) -> bool {
                 && matches!(prop.key().map(Key::kind), Some(KeyKind::Computed(key)) if key == top)
                 && matches!(prop.parent(), Node::Expr(object) if object.is_assignment_target())
         }
+        // `typeof this.#x`
+        Node::Type(_) => true,
         _ => false,
     }
 }
@@ -287,7 +294,7 @@ fn remove_member<'a>(fixer: Fixer<'a>, member: Member<'a>) -> Option<Vec<Fix>> {
 
 impl NoUnusedPrivateClassMembers {
     fn collect_members<'a>(&self, class: Class<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             // oxlint doesn't count a method without a body or an `accessor`.
             let is_element = |member: &Member<'a>| {
                 !member.flags().contains(Flags::ACCESSOR)
@@ -312,9 +319,7 @@ impl NoUnusedPrivateClassMembers {
                 (class, name),
                 PrivateMember {
                     declared: member,
-                    is_accessor: matches!(member.kind(), MemberKind::Getter | MemberKind::Setter),
-                    has_reference: false,
-                    is_used: false,
+                    usage: Usage::Unreferenced,
                 },
             );
         }
@@ -397,7 +402,7 @@ impl Rule for NoUnusedPrivateClassMembers {
     }
 
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.finish_as_oxlint(cx);
             return;
         }
@@ -416,10 +421,10 @@ impl Rule for NoUnusedPrivateClassMembers {
             let mut inner = usage;
             while let Some(class) = classes.find(inner, class_of_member) {
                 if let Some(member) = members.get_mut(&(class, name)) {
-                    if !member.is_used {
-                        member.has_reference = true;
-                        member.is_used = member.is_accessor
+                    if member.usage != Usage::Used {
+                        let is_used = matches!(member.declared.kind(), MemberKind::Getter | MemberKind::Setter)
                             || !matches!(usage, Node::Expr(e) if e.tag() == ExprTag::Dot && is_write_only(e));
+                        member.usage = if is_used { Usage::Used } else { Usage::WriteOnly };
                     }
                     break;
                 }
@@ -429,8 +434,8 @@ impl Rule for NoUnusedPrivateClassMembers {
         for ((_, name), member) in
             utils::sort::collect_sorted_by_key(&members, |it| it.1.declared.span().start)
         {
-            let (declared, has_reference) = (member.declared, member.has_reference);
-            let Some(key) = declared.key().filter(|_| !member.is_used) else {
+            let (declared, usage) = (member.declared, member.usage);
+            let Some(key) = declared.key().filter(|_| usage != Usage::Used) else {
                 continue;
             };
             cx.report(key.span(cx.file()), UNUSED_PRIVATE_CLASS_MEMBER)
@@ -438,16 +443,16 @@ impl Rule for NoUnusedPrivateClassMembers {
                 .suggest_with(
                     REMOVE_UNUSED_PRIVATE_CLASS_MEMBER,
                     &[("classMemberName", name.bytes())],
-                    |fixer| match has_reference {
-                        true => None,
+                    |fixer| match usage {
+                        Usage::WriteOnly | Usage::Used => None,
                         // `--fix-suggestions` applies this without review, so keep `#sent = sendEmail()`.
-                        false
-                            if cx.language().has_no_foreign_config
+                        Usage::Unreferenced
+                            if cx.language().has_no_foreign_config()
                                 && !is_safe_to_remove(declared) =>
                         {
                             None
                         }
-                        false => remove_member(fixer, declared),
+                        Usage::Unreferenced => remove_member(fixer, declared),
                     },
                 );
         }

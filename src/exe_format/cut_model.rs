@@ -1,10 +1,17 @@
 use crate::cut_choice::choose_cuts;
 use crate::image::{AddressRange, ExecutableFormat};
 
+/// What a range of the executable holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contents {
+    Data,
+    Code,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct RemovableBytes {
     pub range: AddressRange,
-    pub is_code: bool,
+    pub contents: Contents,
     pub can_be_cut: bool,
     pub can_be_filled: bool,
 }
@@ -12,7 +19,7 @@ pub struct RemovableBytes {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Fill {
     pub range: AddressRange,
-    pub is_code: bool,
+    pub contents: Contents,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, strum::IntoStaticStr)]

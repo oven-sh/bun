@@ -21,7 +21,7 @@ pub(crate) struct Message {
     bytes: Bytes,
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, bun_hardened_malloc)))]
 const _: () = assert!(size_of::<Message>() == 128);
 
 pub(crate) type TransferList<'l, 'a> = Option<MarkedList<'l, JsLocal<'a, JSObject>>>;
@@ -30,9 +30,15 @@ pub(crate) type Ports<'p, 'a> = Option<&'p dyn Fn(usize) -> Option<JsLocal<'a>>>
 
 pub(super) type Attachments = SmallVec<[Attachment; 1]>;
 
+/// A script chooses them, and a queued message lies among Rust's objects (`global_allocator/sorted.rs`).
+#[cfg(bun_hardened_malloc)]
+type FewBytes = Box<[u8; Bytes::FEW]>;
+#[cfg(not(bun_hardened_malloc))]
+type FewBytes = [u8; Bytes::FEW];
+
 enum Bytes {
     /// What follows the value means nothing.
-    Few([u8; Bytes::FEW]),
+    Few(FewBytes),
     Many(Vec<u8>),
 }
 
@@ -44,6 +50,7 @@ impl Bytes {
     #[inline]
     fn take_from(&mut self, writer: &mut Writer) {
         if let (Self::Few(few), Some(written)) = (&mut *self, writer.padded(Self::PADDING)) {
+            let few: &mut [u8; Self::FEW] = few;
             *few = *written;
         } else {
             writer.u64(0);
@@ -54,7 +61,7 @@ impl Bytes {
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Few(few) => few,
+            Self::Few(few) => few.as_slice(),
             Self::Many(many) => many,
         }
     }
@@ -254,9 +261,16 @@ fn read<'a>(
 impl Message {
     #[inline]
     pub(crate) fn empty() -> Self {
+        #[cfg(not(bun_hardened_malloc))]
+        let bytes = Bytes::Few([0; Bytes::FEW]);
+        #[cfg(bun_hardened_malloc)]
+        let bytes = bun_core::vec::try_zeroed::<u8>(Bytes::FEW)
+            .ok()
+            .and_then(|few| few.try_into().ok())
+            .map_or(Bytes::Many(Vec::new()), Bytes::Few);
         Self {
             attachments: Attachments::new(),
-            bytes: Bytes::Few([0; Bytes::FEW]),
+            bytes,
         }
     }
 
@@ -270,6 +284,10 @@ impl Message {
         transfer_list: TransferList<'_, 'a>,
     ) -> Result<()> {
         let (attachments, bytes) = (&mut self.attachments, &mut self.bytes);
+        // `empty` found no memory.
+        if cfg!(bun_hardened_malloc) && bytes.as_slice().is_empty() {
+            return Err(Failure::OutOfMemory);
+        }
         if purpose.leaves_memory() || transfer_list.is_some() {
             return self.serialize_and_transfer(cx, value, purpose, transfer_list);
         }
@@ -335,8 +353,12 @@ impl Message {
         )
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
     pub(crate) fn memory_cost(&self) -> usize {
         let attached: usize = self.attachments.iter().map(Attachment::memory_cost).sum();
-        self.bytes.as_slice().len() + attached
+        self.bytes().len() + attached
     }
 }

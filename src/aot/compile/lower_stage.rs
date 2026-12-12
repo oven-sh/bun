@@ -43,9 +43,9 @@ use bun_sema::messages;
 use bun_sema::program::{FileId, FileRole, Files};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::{
-    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
-    RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
-    run_on_threads_while,
+    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, IncompleteBecause,
+    PartsOfVisit, RoleDecision, TextLocator, decide_roles, keep_verified_roles,
+    run_on_one_thread_while, run_on_threads_while,
 };
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
@@ -727,7 +727,7 @@ impl Build<'_> {
         let is_own_module = |file: FileId| {
             program.origin(file) == FileOrigin::ProgramSource
                 && roles.role(file) == FileRole::Checked
-                && !files.hir(file).is_script_for_project
+                && files.hir(file).script_for_project.is_none()
                 && !left_out_bodies.contains_file(file)
                 && parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
         };
@@ -752,7 +752,7 @@ impl Build<'_> {
             brings_declarations
                 || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
-                || file.is_some_and(|file| files.hir(file).is_script_for_project)
+                || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
         });
         self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
@@ -1083,6 +1083,7 @@ impl Build<'_> {
             minifies_identifiers: self.options.minifies_identifiers,
             minifies_whitespace: self.options.minifies_whitespace,
             obfuscates: self.options.aot.hides_names(),
+            lists_names_in_map: self.options.aot.obfuscates,
             counts_executions: self.options.aot.counts_executions,
             runs_tests: self.options.load.runs_tests,
             divides_small_files: self.options.aot.lowers_small_files_in_parts,
@@ -1426,12 +1427,12 @@ fn incomplete_record_of(files: &Files<'_>, file: FileId) -> Incomplete {
     let hir = files.hir(file);
     Incomplete {
         path: files.module(file).file_name().to_vec(),
-        is_nested_too_deeply: hir.ran_out_of_stack,
-        deepest_nesting: match hir.ran_out_of_stack {
-            true => 0,
-            false => hir.deepest_nesting(),
+        because: match hir.ran_out_of_stack {
+            true => IncompleteBecause::NestedTooDeeply { at: None },
+            false => IncompleteBecause::OutOfStack {
+                deepest_nesting: hir.deepest_nesting(),
+            },
         },
-        nested_too_deeply_at: None,
     }
 }
 

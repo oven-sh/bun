@@ -46,7 +46,7 @@ pub use arena_box::ArenaBox;
 /// allocator handle is kept inline for lifetime checking. Growth/free route
 /// through `<&MimallocArena as Allocator>` (= `mi_heap_realloc_aligned` /
 /// `mi_free`); reclaimed on arena `reset`/`Drop`.
-pub type ArenaVec<'a, T> = BabyVec<'a, T>;
+pub type ArenaVec<'a, T> = BabyVec<T, &'a MimallocArena>;
 pub use mimalloc_arena::{ArenaString, ArenaVecExt};
 
 /// `bumpalo::collections::Vec::from_iter_in` parity for [`ArenaVec`].
@@ -110,6 +110,24 @@ pub mod default_alloc {
             unsafe { libc::malloc(size) }
         } else {
             crate::mimalloc::mi_malloc(size)
+        }
+    }
+
+    /// Zeros, at a multiple of `align`, which is a power of two.
+    #[cfg(bun_hardened_malloc)]
+    pub(crate) fn zalloc_aligned(size: usize, align: usize) -> *mut c_void {
+        if cfg!(bun_asan) {
+            let mut block = core::ptr::null_mut();
+            // SAFETY: the alignment is a power of two and a multiple of a pointer's size, and a block that was allocated has `size` bytes.
+            unsafe {
+                if libc::posix_memalign(&raw mut block, align.max(size_of::<usize>()), size) != 0 {
+                    return core::ptr::null_mut();
+                }
+                block.write_bytes(0, size);
+            }
+            block
+        } else {
+            crate::mimalloc::mi_zalloc_auto_align(size, align)
         }
     }
 
@@ -386,6 +404,99 @@ macro_rules! oom_from_alloc {
     )+ };
 }
 
+#[cfg(bun_hardened_malloc)]
+use mimalloc::MI_MAX_ALIGN_SIZE;
+
+/// A `Box` for a value that has bytes of input in it, such as the state of a hash. With `bun_hardened_malloc` it lies outside of the domain of Rust's
+/// objects, among what C allocates: `GlobalAlloc` would take it for an object, by its alignment.
+#[cfg(not(bun_hardened_malloc))]
+pub type ApartBox<T> = Box<T>;
+
+#[cfg(bun_hardened_malloc)]
+pub struct ApartBox<T>(core::ptr::NonNull<T>);
+
+/// Zeros for a `T` in an [`ApartBox`], if there is memory.
+#[cfg(not(bun_hardened_malloc))]
+pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+    Box::try_new_zeroed().ok()
+}
+
+#[cfg(bun_hardened_malloc)]
+pub use apart_box::try_apart_zeroed;
+
+#[cfg(bun_hardened_malloc)]
+mod apart_box {
+    use super::{ApartBox, MI_MAX_ALIGN_SIZE, default_alloc};
+    use core::mem::MaybeUninit;
+    use core::ops::{Deref, DerefMut};
+    use core::ptr::NonNull;
+
+    impl<T> ApartBox<T> {
+        pub fn new(value: T) -> Self {
+            const { assert!(size_of::<T>() > 0 && align_of::<T>() <= MI_MAX_ALIGN_SIZE) };
+            let Some(block) = NonNull::new(default_alloc::malloc(size_of::<T>()).cast::<T>())
+            else {
+                crate::out_of_memory()
+            };
+            // SAFETY: the block was just allocated, with the size of `T` and at least its alignment.
+            unsafe { block.write(value) };
+            Self(block)
+        }
+    }
+
+    pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+        const { assert!(size_of::<T>() > 0) };
+        NonNull::new(default_alloc::zalloc_aligned(size_of::<T>(), align_of::<T>()).cast())
+            .map(ApartBox)
+    }
+
+    impl<T> ApartBox<MaybeUninit<T>> {
+        /// # Safety
+        /// As for `Box::assume_init`.
+        pub unsafe fn assume_init(self) -> ApartBox<T> {
+            ApartBox(core::mem::ManuallyDrop::new(self).0.cast())
+        }
+    }
+
+    impl<T> Deref for ApartBox<T> {
+        type Target = T;
+        #[inline]
+        fn deref(&self) -> &T {
+            // SAFETY: the value was written by `new`, or (of `MaybeUninit`) needs no writing, and it lives until `drop`.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl<T> DerefMut for ApartBox<T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: as in `deref`, and `self` is the only owner.
+            unsafe { self.0.as_mut() }
+        }
+    }
+
+    impl<T> Drop for ApartBox<T> {
+        fn drop(&mut self) {
+            // SAFETY: this is the only owner. The block came from `default_alloc`.
+            unsafe {
+                self.0.drop_in_place();
+                default_alloc::free(self.0.as_ptr().cast());
+            }
+        }
+    }
+
+    impl<T: Clone> Clone for ApartBox<T> {
+        fn clone(&self) -> Self {
+            Self::new((**self).clone())
+        }
+    }
+
+    // SAFETY: it owns a `T`, as a `Box` does.
+    unsafe impl<T: Send> Send for ApartBox<T> {}
+    // SAFETY: as above.
+    unsafe impl<T: Sync> Sync for ApartBox<T> {}
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Symbols hoisted DOWN into T0 so higher tiers can re-import without cycles.
 // ──────────────────────────────────────────────────────────────────────────
@@ -557,24 +668,27 @@ impl WTFStringImplStruct {
     }
     /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
     ///
-    /// Hot path is a single `lock xadd`; only the last-ref branch crosses FFI
+    /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
     #[inline]
     pub fn deref(&self) {
-        if self.is_static() {
+        let count = self.m_ref_count.load(Ordering::Relaxed);
+        if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        let old = self
-            .m_ref_count
-            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
-        debug_assert!(old > 0); // hasAtLeastOneRef
-        if old != Self::S_REF_COUNT_INCREMENT {
-            return;
+        // Nobody can add a reference while this is the only one.
+        if count != Self::S_REF_COUNT_INCREMENT {
+            let old = self
+                .m_ref_count
+                .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
+            debug_assert!(old > 0); // hasAtLeastOneRef
+            if old != Self::S_REF_COUNT_INCREMENT {
+                return;
+            }
         }
-        // Cold path: last reference dropped — hand the impl to C++ for
+        // Last reference dropped — hand the impl to C++ for
         // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: `old == s_refCountIncrement` ⇒ count is now 0 and we held
-        // the sole ref; `self` is not touched again after this call.
+        // SAFETY: we held the sole ref; `self` is not touched again after this call.
         unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`

@@ -15,6 +15,7 @@ mod listed_members;
 mod load;
 mod load_task;
 mod queue;
+mod rechecks;
 mod relation_budget;
 mod roles;
 mod symbol_names;

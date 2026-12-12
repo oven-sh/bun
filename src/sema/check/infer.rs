@@ -5,6 +5,7 @@
 //! `backticks` at the top of a function's doc comment is its name there. Not ported: what the
 //! language service blocks, and the arity a spread argument implies for `[...T, ...U]`.
 
+use super::relate::ByRequest;
 use super::*;
 use crate::bind::{Decl, ScopeKind};
 use crate::util::SharedSort;
@@ -55,6 +56,11 @@ const PRIORITY_CIRCULARITY: i32 = -1;
 const PRIORITY_IMPLIES_COMBINATION: u32 =
     PRIORITY_RETURN | PRIORITY_MAPPED_CONSTRAINT | PRIORITY_LITERAL_KEYOF;
 
+/// In `Inference::expanding`: `ExpandingFlags`.
+const EXPANDS_SOURCE: u8 = 1;
+const EXPANDS_TARGET: u8 = 2;
+const EXPANDS_BOTH: u8 = EXPANDS_SOURCE | EXPANDS_TARGET;
+
 /// `InferenceInfo`
 #[derive(Clone, Default)]
 pub(super) struct Candidate {
@@ -71,6 +77,24 @@ pub(super) struct Candidate {
     /// changes (`clearCachedInferences`). While that's in progress, it's the type before the
     /// parameter's constraint is applied.
     inferred: std::cell::Cell<Option<TypeId>>,
+}
+
+impl Candidate {
+    fn infers_like(&self, other: &Candidate) -> bool {
+        let key = |it: &Candidate| (it.priority, it.top_level, it.fixed, it.implied_arity);
+        key(self) == key(other)
+            && self.covariant == other.covariant
+            && self.contravariant == other.contravariant
+    }
+}
+
+/// See `Checker::finds_nothing_more`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Trial {
+    None,
+    /// It goes on at this many more places where it isn't decided whether it has to stop.
+    Left(u32),
+    Failed,
 }
 
 /// `InferenceContext` and `InferenceState` in one.
@@ -92,6 +116,11 @@ pub(super) struct Inference {
     source_stack: SmallVec<[(TypeId, u32); 8]>,
     target_stack: SmallVec<[(TypeId, u32); 8]>,
     expanding: u8,
+    /// `expanding`, and the sides that are only deeply nested if `ByRequest::Exactly` says so, which `undecided` has.
+    may_be_expanding: u8,
+    /// How many types were on the stacks, and the side.
+    undecided: SmallVec<[(u32, u8); 2]>,
+    trial: Trial,
     /// The parameter type an inference started from.
     original_target: TypeId,
     /// `InferenceFlagsAnyDefault`: the call is in a JavaScript file, where a parameter without
@@ -144,6 +173,9 @@ impl Inference {
             source_stack: SmallVec::new(),
             target_stack: SmallVec::new(),
             expanding: 0,
+            may_be_expanding: 0,
+            undecided: SmallVec::new(),
+            trial: Trial::None,
             original_target: TypeId::NEVER,
             any_default: false,
             source_outer_mapper: MapperId::IDENTITY,
@@ -185,6 +217,9 @@ impl Inference {
             source_stack,
             target_stack,
             expanding,
+            may_be_expanding,
+            undecided,
+            trial,
             original_target,
             any_default,
             source_outer_mapper,
@@ -215,7 +250,9 @@ impl Inference {
         (*no_constraint_checks, *is_state_only, *is_of_call) = (false, false, false);
         *level = 0;
         (*priority, *inference_priority) = (0, PRIORITY_MAX);
-        *expanding = 0;
+        (*expanding, *may_be_expanding) = (0, 0);
+        undecided.clear();
+        *trial = Trial::None;
         *original_target = TypeId::NEVER;
         (*source_outer_mapper, *conditional_outer_mapper) =
             (MapperId::IDENTITY, MapperId::IDENTITY);
@@ -313,7 +350,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         n.source_stack.clear();
         n.target_stack.clear();
-        n.expanding = 0;
+        (n.expanding, n.may_be_expanding) = (0, 0);
+        n.undecided.clear();
         n.original_target = target;
         // Fast path: `n.priority` only grows during inference and a candidate with a worse priority than the existing inference is
         // discarded, so nothing can be recorded. Limited to `InferencePriorityReturnType`: at other priorities inference can still
@@ -808,7 +846,7 @@ impl<'p, 's> Checker<'p, 's> {
             n.visited_index.insert(key, slot as u32);
         }
         let saved_priority = std::mem::replace(&mut n.inference_priority, PRIORITY_MAX);
-        let saved_expanding = n.expanding;
+        let saved_expanding = (n.expanding, n.may_be_expanding, n.undecided.len());
         let push = 2 * n.source_stack.len() as u32;
         n.source_stack.push((source, push + 1));
         n.target_stack.push((target, push));
@@ -818,17 +856,53 @@ impl<'p, 's> Checker<'p, 's> {
             self.note_member_type_asked(target);
             self.note_member_type_asked(source);
         }
+        let mut stops_here = false;
         if push != 0 {
             let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
-            if self.is_deeply_nested_type(source, stacks, true, 2, by_request) {
-                n.expanding |= 1;
+            let depth = n.source_stack.len() as u32;
+            for (ty, side) in [(source, EXPANDS_SOURCE), (target, EXPANDS_TARGET)] {
+                let mut is_nested = |assumed: bool| {
+                    let by_request = by_request.map(|_| ByRequest::Assuming(assumed));
+                    let is_source = side == EXPANDS_SOURCE;
+                    self.is_deeply_nested_type(ty, stacks, is_source, 2, by_request)
+                };
+                if n.expanding & side != 0 || !is_nested(true) {
+                    continue;
+                }
+                n.may_be_expanding |= side;
+                match by_request.is_none() || is_nested(false) {
+                    true => n.expanding |= side,
+                    false => n.undecided.push((depth, side)),
+                }
             }
-            if self.is_deeply_nested_type(target, stacks, false, 2, by_request) {
+            stops_here = n.expanding == EXPANDS_BOTH;
+            if let Some(callee) = by_request
+                && n.may_be_expanding == EXPANDS_BOTH
+                && n.expanding != EXPANDS_BOTH
+            {
                 cold_path();
-                n.expanding |= 2;
+                stops_here = match n.trial {
+                    Trial::None => {
+                        let knows_order = self.has_ordered_member_types || !self.task.commits();
+                        let makes_no_difference =
+                            !knows_order && self.finds_nothing_more(n, source, target, action);
+                        if !makes_no_difference {
+                            self.decide_expanding(n, callee);
+                        }
+                        makes_no_difference || n.expanding == EXPANDS_BOTH
+                    }
+                    Trial::Left(0) | Trial::Failed => {
+                        n.trial = Trial::Failed;
+                        true
+                    }
+                    Trial::Left(left) => {
+                        n.trial = Trial::Left(left - 1);
+                        false
+                    }
+                };
             }
         }
-        if n.expanding != 3 {
+        if !stops_here {
             action(self, n, source, target);
         } else {
             cold_path();
@@ -836,10 +910,68 @@ impl<'p, 's> Checker<'p, 's> {
         }
         n.target_stack.pop();
         n.source_stack.pop();
-        n.expanding = saved_expanding;
+        let undecided;
+        (n.expanding, n.may_be_expanding, undecided) = saved_expanding;
+        n.undecided.truncate(undecided);
         let visited: &mut [(InferenceKey, i32)] = &mut n.visited;
         visited[slot].1 = n.inference_priority;
         n.inference_priority = n.inference_priority.min(saved_priority);
+    }
+
+    /// True if the inference between `source` and `target`, which `invoke_once` has pushed, leaves `n` as it would be without
+    /// it: whatever it finds has been found further out on the stacks. That's so for `map: Map<K, V>` in the type of
+    /// `forEach`, in the inference from a type that extends `Map<string, number>` to `ReadonlyMap<K, V>`.
+    /// Otherwise it changes nothing.
+    fn finds_nothing_more(
+        &mut self,
+        n: &mut Inference,
+        source: TypeId,
+        target: TypeId,
+        action: fn(&mut Self, &mut Inference, TypeId, TypeId),
+    ) -> bool {
+        const MOST_UNDECIDED: u32 = 64;
+        let before = self.with_candidates(n, |_, n| n.candidates.clone());
+        let (visited, requests) = (n.visited.len(), self.requests_noted());
+        n.trial = Trial::Left(MOST_UNDECIDED);
+        action(self, n, source, target);
+        let has_failed = std::mem::replace(&mut n.trial, Trial::None) == Trial::Failed;
+        let finds_nothing = !has_failed
+            && n.inference_priority == PRIORITY_CIRCULARITY
+            && self.with_candidates(n, |_, n| {
+                (n.candidates.iter().zip(&before)).all(|(now, before)| now.infers_like(before))
+            });
+        for (key, _) in n.visited.drain(visited..) {
+            n.visited_index.remove(&key);
+        }
+        self.forget_requests_since(requests);
+        if !finds_nothing {
+            self.with_candidates(n, |_, n| n.candidates = before);
+            n.inference_priority = PRIORITY_MAX;
+        }
+        finds_nothing
+    }
+
+    /// Adds to `n.expanding` the sides of `n.undecided` that are deeply nested, unless one of them turns out not to be.
+    /// `ByRequest::Exactly` gets many tasks discarded, so it isn't asked before both sides may be.
+    #[cold]
+    fn decide_expanding(&mut self, n: &mut Inference, callee: SigId) {
+        for side in [EXPANDS_SOURCE, EXPANDS_TARGET] {
+            if n.expanding & side != 0 {
+                continue;
+            }
+            let is_nested = n.undecided.iter().filter(|it| it.1 == side).any(|&(depth, _)| {
+                let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
+                let stacks = stacks.map(|stack| &stack[..depth as usize]);
+                let is_source = side == EXPANDS_SOURCE;
+                let ty = stacks[usize::from(!is_source)][depth as usize - 1].0;
+                let by_request = Some(ByRequest::Exactly(callee));
+                self.is_deeply_nested_type(ty, stacks, is_source, 2, by_request)
+            });
+            if !is_nested {
+                return;
+            }
+            n.expanding |= side;
+        }
     }
 
     /// `inferFromMatchingTypes` with `isTypeIdenticalTo`. Infers between the pairs that match, and

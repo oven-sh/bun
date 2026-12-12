@@ -93,6 +93,15 @@ pub(super) const STATE_REGULAR: u8 = 4;
 pub(super) const REC_SOURCE: u8 = 1;
 pub(super) const REC_TARGET: u8 = 2;
 pub(super) const REC_BOTH: u8 = 3;
+/// How `Checker::is_asked_no_earlier` answers for a call.
+#[derive(Copy, Clone)]
+pub(super) enum ByRequest {
+    /// For a call of this signature. It discards a task that isn't first.
+    Exactly(SigId),
+    /// Always like this where it would have an answer, to find out whether that makes a difference.
+    Assuming(bool),
+}
+
 /// In `Relater::expanding`, a side expands from one declared alias to the next only. See `is_among_declared_aliases`.
 const REC_AMONG_ALIASES: u8 = 2;
 
@@ -5640,7 +5649,7 @@ impl<'p, 's> Checker<'p, 's> {
         stacks: [&[(TypeId, u32)]; 2],
         is_source: bool,
         max_depth: usize,
-        by_request: Option<SigId>,
+        by_request: Option<ByRequest>,
     ) -> bool {
         stacks[usize::from(!is_source)].len() >= max_depth
             && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth, by_request)
@@ -5680,7 +5689,7 @@ impl<'p, 's> Checker<'p, 's> {
         is_source: bool,
         known: &[OnStack],
         max_depth: usize,
-        by_request: Option<SigId>,
+        by_request: Option<ByRequest>,
     ) -> bool {
         let stack = stacks[usize::from(!is_source)];
         if stack.len() < max_depth {
@@ -5736,14 +5745,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// that kind which isn't built from it. The walk made it after `last`: `Exclude<A, 3>` for the constraint of
     /// `Exclude<Exclude<A, 2>, 3>`, or `then` of `Promise<string>` below `then` of `Promise<Promise<string>>`.
     ///
-    /// `by_request`: the stacks are those of the inference of the type arguments of a call of this signature, where
-    /// `is_asked_no_earlier` orders the instantiations of a function type.
+    /// `by_request`: the stacks are those of the inference of the type arguments of a call, where `is_asked_no_earlier`
+    /// orders the instantiations of a function type.
     fn is_at_least_as_new(
         &mut self,
         t: TypeId,
         last: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
-        by_request: Option<SigId>,
+        by_request: Option<ByRequest>,
     ) -> bool {
         if self.types().is_constant(t) || self.types().is_constant(last) {
             return t.0 >= last.0;
@@ -5762,8 +5771,8 @@ impl<'p, 's> Checker<'p, 's> {
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
             return t == last;
         }
-        if let Some(callee) = by_request
-            && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks, callee)
+        if let Some(by_request) = by_request
+            && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks, by_request)
         {
             return is_no_earlier;
         }
@@ -5841,6 +5850,13 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn requests_noted(&self) -> u32 {
         let noted = self.member_types_asked.len() + self.iterations_asked.len();
         (noted + self.generators_compared.len()) as u32
+    }
+
+    /// Makes `requests_noted` return `noted` again.
+    pub(super) fn forget_requests_since(&mut self, noted: u32) {
+        self.member_types_asked.retain(|_, asked| *asked < noted);
+        self.iterations_asked.retain(|_, asked| *asked < noted);
+        self.generators_compared.retain(|it| it.2 < noted);
     }
 
     /// Notes that the check of the visited file compares `generator`, the type of the generator `func`, with `annotation`,
@@ -5991,8 +6007,15 @@ impl<'p, 's> Checker<'p, 's> {
         t: TypeId,
         last: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
-        callee: SigId,
+        by_request: ByRequest,
     ) -> Option<bool> {
+        let callee = match by_request {
+            ByRequest::Exactly(callee) => callee,
+            ByRequest::Assuming(is_no_earlier) => {
+                let are_noted = [t, last].map(|it| self.member_types_asked.contains_key(&it));
+                return (are_noted == [true, true]).then_some(is_no_earlier);
+            }
+        };
         let of_t = self.first_request_for(t, stacks, callee)?;
         let of_last = self.first_request_for(last, stacks, callee)?;
         // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.

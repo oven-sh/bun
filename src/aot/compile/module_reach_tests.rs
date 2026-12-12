@@ -529,6 +529,32 @@ fn every_file_has_an_object_where_text_left_to_the_run_time_names_the_main_modul
 }
 
 #[test]
+fn every_file_has_an_object_where_a_program_that_evaluates_text_spells_the_main_module() {
+    for spelled in [
+        "f.constructor(`return process.mainModule`);",
+        "f.constructor('return process.main' + 'Module');",
+        "const read = `return process.mainModule.${f}`; f.constructor(read);",
+        "f.constructor('return process[\"mainModule\"]');",
+        "f.constructor('return process')()['mainModule'];",
+        "f.constructor('return process.getBuiltinModule(\"module\").createRequire(\"/\").main');",
+    ] {
+        for evaluator in ["new Function(f)();", "f instanceof Function;"] {
+            let code = format!("const {{ f }} = globalThis; {evaluator} {spelled}");
+            assert_eq!(describe_files_beside(&code), WITH_OBJECTS, "{code}");
+        }
+    }
+    for code in [
+        "const { f } = globalThis; new Function(f)();",
+        "const { f } = globalThis; (0, eval)(f);",
+        "const { f } = globalThis; f.constructor(f) instanceof Function;",
+        "const { f } = globalThis; Function.prototype.toString.call(f.constructor);",
+        "console.log('mainModule');",
+    ] {
+        assert_eq!(describe_files_beside(code), WITHOUT_OBJECTS, "{code}");
+    }
+}
+
+#[test]
 fn test_of_whether_there_is_a_main_module_costs_nothing() {
     assert_eq!(
         describe_files_beside("if (!require.main) console.log(2);"),

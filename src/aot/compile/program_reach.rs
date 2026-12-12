@@ -39,7 +39,10 @@ use crate::link::{Beside, run_steps_beside};
 use crate::load::Sources;
 use crate::load::loaders::{HostLoaderKind, host_loader_kind};
 use crate::load::react_compiler::POSITION;
-use crate::load::sources::{ParsedSource, SourceKind, may_evaluate_text, parsed_source};
+use crate::load::sources::{
+    ParsedSource, SourceKind, evaluated_text_may_reach_main_module, may_evaluate_text,
+    parsed_source,
+};
 use crate::lower::LeftOutDeclarations;
 use crate::module_keys::is_code;
 use crate::modules::{
@@ -2994,11 +2997,11 @@ impl<'a, 's> Walk<'a, 's> {
                 reacher.reach_every_export(module);
             }
         }
-        let is_read_by_evaluated_text = may_evaluate_text(input.files);
-        if is_read_by_evaluated_text || input.graph.runs_code_out_of_sight() {
+        if may_evaluate_text(input.files) || input.graph.runs_code_out_of_sight() {
             reacher.hand_on_data_objects();
         }
-        let is_read_by_code_from_disk = !input.files_started_by_runner.is_empty();
+        let hands_on_module_objects = !input.files_started_by_runner.is_empty()
+            || evaluated_text_may_reach_main_module(input.files);
         let mut waits_for_start: Vec<FileId> = Vec::new();
         for &(file, _, entry_point) in input.starts_of_workers {
             match self.files[file.idx()].is_some() {
@@ -3013,7 +3016,7 @@ impl<'a, 's> Walk<'a, 's> {
             if !waits_for_start.contains(&entry_point.file) {
                 reacher.reach_every_export(ModuleRef::File(entry_point.file));
             }
-            if is_read_by_code_from_disk || is_read_by_evaluated_text {
+            if hands_on_module_objects {
                 let owner = ModuleObjectOwner::EntryPoint;
                 reacher.reach_module_object(entry_point.file, owner, ModuleObjectUse::Escaped);
             }
@@ -3052,8 +3055,8 @@ impl<'a, 's> Walk<'a, 's> {
     fn reach_entry_points_seeded_last(&self, found: &mut Found, seeded_last: &[FileId]) {
         let input = self.input;
         let mut reacher = Reacher { walk: self, found };
-        let hands_on_module_objects =
-            !input.files_started_by_runner.is_empty() || may_evaluate_text(input.files);
+        let hands_on_module_objects = !input.files_started_by_runner.is_empty()
+            || evaluated_text_may_reach_main_module(input.files);
         for &file in seeded_last {
             reacher.reach_every_export(ModuleRef::File(file));
             if hands_on_module_objects {

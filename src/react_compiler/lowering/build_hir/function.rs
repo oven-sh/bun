@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use super::super::hir_builder::{HirBuilder, convert_loc};
 use super::FunctionNode;
+use super::expr::arena_utf8_from_utf16;
 use super::helpers::{lower_expression_to_temporary, lower_value_to_temporary};
 use super::{gather_captured_context, lower_inner};
 
@@ -363,7 +364,7 @@ fn lower_object_property_key(
         // the static-key path. Roped strings fall through to the
         // computed/unsupported arms below.
         Data::EString(s) if s.next.is_none() => {
-            let name = estring_to_store_str(s);
+            let name = estring_to_store_str(s, convert_loc(key.loc))?;
             // Bun stores non-computed identifier keys as `EString`; classify as
             // Identifier when the bytes form a valid identifier so the HIR
             // matches upstream's `Expression::Identifier` arm.
@@ -409,12 +410,15 @@ fn lower_object_property_key(
     }
 }
 
-fn estring_to_store_str(s: &E::EString) -> StoreStr {
+fn estring_to_store_str(
+    s: &E::EString,
+    loc: Option<SourceLocation>,
+) -> Result<StoreStr, CompilerError> {
     debug_assert!(s.next.is_none());
     if s.is_utf16 {
-        super::helpers::arena_str(bun_core::strings::to_utf8_alloc(s.slice16()).as_slice())
+        arena_utf8_from_utf16(s.slice16(), loc)
     } else {
-        StoreStr::new(s.slice8())
+        Ok(StoreStr::new(s.slice8()))
     }
 }
 

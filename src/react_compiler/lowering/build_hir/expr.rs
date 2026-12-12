@@ -1322,13 +1322,18 @@ fn convert_template_contents(
     }
 }
 
-fn arena_utf8_from_utf16(
+pub(super) fn arena_utf8_from_utf16(
     units: &[u16],
     loc: Option<SourceLocation>,
 ) -> Result<StoreStr, CompilerError> {
     let mut buf: HirVec<u8> = AstAlloc::vec_with_capacity(units.len() * 3);
     for r in char::decode_utf16(units.iter().copied()) {
-        let c = r.map_err(|_| cold_todo("non-utf16 template", loc))?;
+        let c = r.map_err(|_| {
+            cold_todo(
+                "Handle an unpaired surrogate in a template or a property name",
+                loc,
+            )
+        })?;
         let mut tmp = [0u8; 4];
         buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
     }

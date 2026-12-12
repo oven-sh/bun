@@ -4734,6 +4734,137 @@ describe("bundler", () => {
     run: { stdout: Array(4).fill(`[[0,1,2],2,"6"]`).join("\n") },
   });
 
+  // All cases of a switch are one block scope, and codegen prints a block for each. A function that names a local from
+  // another case threw a ReferenceError, and so did one that is called ahead of the `let` it captures.
+  itBundled("react-compiler/LocalsOfASwitch", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function Fallthrough({ n, m }) {
+          const out = [];
+          switch (n) {
+            case 1:
+              let x = m;
+              out.push(() => x);
+            case 2:
+              if (n === 1) out.push(x, () => x);
+          }
+          return <b out={out} />;
+        }
+        function NamedInATest({ n, m }) {
+          switch (n) {
+            case 1:
+              const x = m;
+              return <b out={[x]} />;
+            case (() => x)():
+          }
+          return null;
+        }
+        function ClosureAboveItsLocal({ n, m }) {
+          switch (n) {
+            case 1:
+              let x = m;
+              const call = () => add(x);
+              const add = y => x + y;
+              return <b out={[call]} />;
+          }
+          return null;
+        }
+        function FunctionBelowItsCall({ n, m }) {
+          switch (n) {
+            case 1:
+              let x = m;
+              const all = [read(), read()];
+              function read() {
+                return x;
+              }
+              return <b out={all} />;
+          }
+          return null;
+        }
+        // The same name in two cases' own blocks is no reason to leave a function as written.
+        function OwnBlocks({ n, m }) {
+          switch (n) {
+            case 1: {
+              const x = m;
+              return <b out={[x, () => x]} />;
+            }
+            case 2: {
+              const x = m + 1;
+              return <b out={[x, () => x]} />;
+            }
+          }
+          return null;
+        }
+        for (const Component of [Fallthrough, NamedInATest, ClosureAboveItsLocal, OwnBlocks, FunctionBelowItsCall]) {
+          const out = Component({ n: 1, m: 5 }).props.out.map(it => (typeof it === "function" ? it() : it));
+          console.log(Component.name, JSON.stringify(out), /\\$\\d*\\[0\\]/.test(Component));
+        }
+      `,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      "/node_modules/react/index.js": `exports.createElement = (type, props) => ({ type, props });`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+      "/node_modules/react/jsx-runtime.js": `exports.jsx = exports.jsxs = (type, props) => ({ type, props });`,
+      "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => ({ type, props });`,
+    },
+    reactCompiler: true,
+    target: "browser",
+    backend: "cli",
+    run: {
+      stdout: `
+        Fallthrough [5,5,5] false
+        NamedInATest [5] false
+        ClosureAboveItsLocal [10] true
+        OwnBlocks [5,5] true
+        FunctionBelowItsCall [5,5] false
+      `,
+    },
+  });
+
+  // A name is UTF-8 in the compiler, which has no form for half of a surrogate pair: the key became U+FFFD.
+  itBundled("react-compiler/KeyWithAnUnpairedSurrogate", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function Literal({ n }) {
+          return <b out={{ "\\ud83d": n, "\\ud83d\\ude00": n }} />;
+        }
+        function Computed({ n }) {
+          return <b out={{ ["\\ud83d"]: n }} />;
+        }
+        function Method({ n }) {
+          return <b out={{ "\\ud83d"() { return n; } }} />;
+        }
+        function Pattern({ it }) {
+          const { "\\ud83d": n } = it;
+          return <b out={{ n }} />;
+        }
+        function Spread({ n }) {
+          return <b {...{ "\\ud83d": n }} />;
+        }
+        for (const Component of [Literal, Computed, Method, Pattern, Spread]) {
+          const { out, ...props } = Component({ n: 1, it: { "\\ud83d": 1 } }).props;
+          console.log(Component.name, JSON.stringify(Object.keys(out ?? props)), out?.n);
+        }
+      `,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      "/node_modules/react/index.js": `exports.createElement = (type, props) => ({ type, props });`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+      "/node_modules/react/jsx-runtime.js": `exports.jsx = exports.jsxs = (type, props) => ({ type, props });`,
+      "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => ({ type, props });`,
+    },
+    reactCompiler: true,
+    target: "browser",
+    backend: "cli",
+    run: {
+      stdout: String.raw`
+        Literal ["\ud83d","😀"] undefined
+        Computed ["\ud83d"] undefined
+        Method ["\ud83d"] undefined
+        Pattern ["n"] 1
+        Spread ["\ud83d"] undefined
+      `,
+    },
+  });
+
   // The parser inlines a spread object literal into the props.
   itBundled("react-compiler/JsxSpreadWithAComputedKey", {
     files: {

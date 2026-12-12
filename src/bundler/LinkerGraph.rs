@@ -153,6 +153,19 @@ pub mod js_meta {
         pub(crate) needs_synthetic_default_export: bool,
         pub(crate) wrap: WrapKind,
     }
+    impl Flags {
+        /// Whether an `await` in the file's top-level statements parses where they are printed:
+        /// at the top level of a chunk, or in an `__esm` wrapper, which is async if the file is.
+        /// A `__commonJS` wrapper is a plain function.
+        #[inline]
+        pub(crate) fn can_await_at_top_level(self) -> bool {
+            match self.wrap {
+                WrapKind::None => true,
+                WrapKind::Cjs => false,
+                WrapKind::Esm => self.is_async_or_has_async_dependency,
+            }
+        }
+    }
     pub use crate::WrapKind as Wrap;
 
     pub struct JSMeta {

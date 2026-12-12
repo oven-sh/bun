@@ -106,7 +106,8 @@ test.concurrent.each(Object.entries(reads))(
 async function compileAndRun(files: Record<string, string>, ways: string[]) {
   using dir = tempDir("threads-compiled-lasting-writes", files);
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
-  const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
+  const main = Object.keys(files).find(name => name.startsWith("main."))!;
+  const compiled = await run([bunExe(), "compile", join(String(dir), main), "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
   const results = await Promise.all(ways.map(async way => ({ way, ...(await run([executable, way])) })));
   expect(results).toEqual(ways.map(way => ({ way, stdout: "ok\n", stderr: "", exitCode: 0 })));
@@ -218,5 +219,117 @@ test.concurrent.each([
       },
       [""],
     ),
+  120_000,
+);
+
+test.concurrent(
+  "a thread that waits for it sees a field of a view that was checked on both ways to the loop",
+  () =>
+    compileAndRun(
+      {
+        "main.ts": `
+      const word = new Int32Array(new SharedArrayBuffer(64)), one = word[9] + 1, common = [word[9], 0];
+      class Bytes extends Uint8Array { length = 1; }
+      const held = new Bytes(5), given = word[9] ? JSON.parse("1".repeat(one)) : held;
+      function wait(b: any, isFirst: boolean, old: number, list: number[]) {
+        if (isFirst) { const v: Bytes = b; word[4] = v[0]; } else { const v: Bytes = b; word[5] = v[1]; }
+        let i = 0;
+        for (; i < 2e9 && b.length + list[i & 1] === old; i++) word[i & 1] = i;
+        return i;
+      }
+      for (let i = 0; i < 20; i++) wait(given, i > 9, one + 7, common);
+      const writer = new Thread(() => {
+        common[0] = word[9];
+        Atomics.store(word, 3, 1);
+        while (Atomics.load(word, 1) < 9000);
+        held.length = 2;
+      });
+      while (!Atomics.load(word, 3));
+      const turns = wait(given, !word[9], one, common);
+      writer.join();
+      console.log(turns > 9000 && turns < 2e9 ? "ok" : turns);
+      export {};`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "an export that is stored once is not taken for a constant before that",
+  () =>
+    compileAndRun(
+      {
+        "main.mjs": `
+      import * as namespace from "./main.mjs";
+      const word = new Int32Array(new SharedArrayBuffer(64)), key = "late".repeat(word[9] + 1);
+      const read = () => { let last; for (let i = 0; i < 100; i++) last = namespace[key]; return last; };
+      function wait(exports) { let i = 0; for (; i < 5e8 && exports.late === undefined; i++) word[i & 1] = i; return i; }
+      const waiter = new Thread(() => wait(namespace)), before = read();
+      while (Atomics.load(word, 1) < 9000);
+      export var late = word[9] + 2;
+      const seen = [before, read(), waiter.join() < 5e8].join();
+      console.log(seen === ",2,true" ? "ok" : seen);`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "a loop reads a constant of a module that two threads require as fast as a variable",
+  () =>
+    compileAndRun(
+      {
+        "factors.mjs":
+          "export const constant = process.argv.length; export let variable = 1; export function bump() { variable++; }",
+        "main.mjs": `
+      const word = new Int32Array(new SharedArrayBuffer(64)), list = new Float64Array(4096 + word[9]), out = new Float64Array(list.length);
+      function overConstant(list, out, ns) { for (let i = 0; i < list.length; i++) out[i] = list[i] * ns.constant; }
+      function overVariable(list, out, ns) { for (let i = 0; i < list.length; i++) out[i] = list[i] * ns.variable; }
+      const other = new Thread(() => { const ns = require("./factors.mjs"); ns.bump(); return ns.constant; });
+      const ns = require("./factors.mjs");
+      let ofConstant = Infinity, ofVariable = Infinity;
+      for (let round = 0; round < 500; round++) {
+        const start = performance.now();
+        overConstant(list, out, ns);
+        const middle = performance.now();
+        overVariable(list, out, ns);
+        ofConstant = Math.min(ofConstant, middle - start);
+        ofVariable = Math.min(ofVariable, performance.now() - middle);
+      }
+      other.join();
+      // A lookup in every turn takes more than ten times as long.
+      console.log(ofConstant < 4 * ofVariable ? "ok" : ofConstant / ofVariable);`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+async function statisticOf(name: string, text: string) {
+  using dir = tempDir("threads-compiled-lasting-writes", { "main.mjs": text });
+  const [main, executable] = ["main.mjs", "main.exe"].map(file => join(String(dir), file));
+  const compiled = await run([bunExe(), "compile", main, "--explain=statistics", "--outfile", executable]);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  return Number((compiled.stdout + compiled.stderr).match(new RegExp(`^${name} (\\d+)`, "m"))![1]);
+}
+
+test.concurrent(
+  "Atomics under an index that may be a string are not taken to define the length of a view",
+  async () => {
+    const checksRemovedBeside = (operation: string) =>
+      statisticOf(
+        "RangeChecksRemoved",
+        `const counts = new Int32Array(new SharedArrayBuffer(64)), slot = counts[9] ? "x".repeat(counts[9]) : 1;
+        const a = new Int32Array(4096 + counts[9]), b = new Int32Array(a.length);
+        function copy(a, b) { for (let i = 0; i < a.length; i++) { b[i] = a[i] + 1; if (a[i] < 0) Atomics.load(counts, slot); } }
+        const thread = new Thread(() => { copy(a, b); Atomics.add(counts, slot, 1); ${operation}; });
+        copy(a, b);
+        thread.join();`,
+      );
+    const [alone, besideDefinition] = await Promise.all(["", defineLength("counts")].map(checksRemovedBeside));
+    expect(alone).toBeGreaterThan(besideDefinition);
+  },
   120_000,
 );

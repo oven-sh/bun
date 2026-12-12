@@ -7,7 +7,6 @@ use core::ptr;
 
 use crate::arena::{self, Traits};
 use crate::block::{self, EINVAL, ENOMEM, Target};
-use crate::cell::Plain;
 use crate::heap::MAIN;
 use crate::options::{Opt, Source};
 use crate::page::Page;
@@ -258,6 +257,88 @@ pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<
     Heap::new(arena)
 }
 
+/// Only a build with domains exports these, so that what sorts its allocations links with no other.
+#[cfg_attr(mordant, allow(unused_pub))] // Only that build calls them.
+mod domains {
+    use super::*;
+    use crate::domain;
+
+    fn new(domain: usize, is_typed: bool) -> Option<&'static Heap> {
+        let heap = domain::ENABLED.then(|| Heap::new(None))??;
+        if domain::enter(heap, domain, is_typed).is_none() {
+            // SAFETY: nobody else has it.
+            unsafe { heap.destroy() };
+            return None;
+        }
+        Some(heap)
+    }
+
+    /// A block of the heap is never at an address where one of another domain was. `None` where there is no such domain.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_heap_new_in_domain(domain: usize) -> Option<&'static Heap> {
+        new(domain, false)
+    }
+
+    /// Like `mi_heap_new_in_domain`. Nor is it where a block of another heap or another size class was. Has no blocks
+    /// that are aligned to more than 64 KiB, and cannot be destroyed.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_heap_new_typed(domain: usize) -> Option<&'static Heap> {
+        new(domain, true)
+    }
+
+    /// For a heap that lives as long as the process. Returns whether that makes it quicker to find.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_heap_make_permanent(heap: &'static Heap) -> bool {
+        heap.make_permanent()
+    }
+
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    #[inline(never)]
+    pub extern "C" fn mi_heap_zalloc(heap: &'static Heap, size: usize) -> *mut c_void {
+        block::allocate::<true>(Some(heap), size, 1)
+    }
+
+    #[cfg_attr(bun_hardened_malloc, unsafe(export_name = "mi_heap_zalloc_aligned"))]
+    pub extern "C" fn mi_heap_zalloc_aligned_for_c(
+        heap: &'static Heap,
+        size: usize,
+        align: usize,
+    ) -> *mut c_void {
+        mi_heap_zalloc_aligned(heap, size, align)
+    }
+
+    /// How many bytes a live block has from the address on, which need not be its start. 0 if no such block
+    /// starts in the 16 MiB before.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_usable_size_from(p: *const c_void) -> usize {
+        block::usable_size_from(p.addr())
+    }
+
+    /// The domain of an address, whether or not a block is there. -1 if it is not the allocator's.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_of(p: *const c_void) -> c_int {
+        match domain::of(p.addr()) {
+            Some(domain) => domain as c_int,
+            None if Page::containing(p.addr()).is_some() => 0,
+            None => -1,
+        }
+    }
+
+    /// How much more may be mapped under the limits of the process, for blocks of any size or only for small ones.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_room(for_small_blocks: bool) -> usize {
+        crate::os::address_space_left((!for_small_blocks).then_some(usize::MAX))
+    }
+
+    /// The addresses that nothing but the allocator may choose.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_windows(start: &mut *mut c_void, end: &mut *mut c_void) {
+        *start = ptr::without_provenance_mut(domain::START);
+        *end = ptr::without_provenance_mut(domain::END);
+    }
+}
+pub use domains::*;
+
 /// The heap of `mi_malloc`.
 pub fn mi_heap_main() -> &'static Heap {
     &MAIN
@@ -326,7 +407,12 @@ pub fn mi_heap_allocated_bytes(heap: &'static Heap) -> usize {
 /// Releases the calling thread's empty pages. With `force`, gives the system all free slices at once.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_collect(heap: &'static Heap, force: bool) {
-    heap.collect(force);
+    let me = os::tls::get();
+    if me.is_started() {
+        me.read_inbox();
+        heap.find_shard(me).inspect(|shard| shard.collect(force));
+        me.spares.release_all();
+    }
     match force {
         true => arena::purge(true),
         false => scavenger::purge_if_nobody_else_will(),
@@ -368,6 +454,7 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         is_pinned,
         is_zero,
         is_exclusive,
+        sparse_in: None,
     };
     // SAFETY: caller contract.
     *out = unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
@@ -422,11 +509,12 @@ pub fn mi_is_read_from_environment(name: &[u8]) -> bool {
     crate::options::is_read_from_environment(name)
 }
 
-/// For a program that collects garbage when such an arena is refused memory. From now on it does not wait for
-/// memory, nor take the last of what is committed and free, which the collector needs.
+/// For a program that collects garbage in such arenas. From now on they do not take the last of what can be committed,
+/// which the collector needs. Shortly before that, commits call `on_low_memory`, which must not allocate.
+/// If it returns false, the calling thread can do without the memory and is refused at once.
 #[unsafe(no_mangle)]
-extern "C" fn mi_let_exclusive_arenas_fail() {
-    arena::EXCLUSIVE_ONES_MAY_FAIL.set(true);
+extern "C" fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool) {
+    arena::ON_LOW_MEMORY.set(Some(on_low_memory));
 }
 
 #[unsafe(no_mangle)]

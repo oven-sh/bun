@@ -5,7 +5,7 @@ use core::ptr::{self, with_exposed_provenance_mut as at};
 
 use crate::arena::{self, Contents};
 use crate::cell::Plain;
-use crate::class::{self, MAX_SLAB_BLOCK, SLABS, Slab};
+use crate::class::{self, MAX_SLAB_BLOCK, SLABS, SLICE, Slab};
 use crate::heap::{Heap, MAIN};
 use crate::options::Opt;
 use crate::page::{Found, Kind, Page};
@@ -13,7 +13,7 @@ use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, free, huge, os, profile, sample};
+use crate::{bits, domain, free, huge, os, profile, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -192,18 +192,14 @@ fn allocate_slowly(
 #[inline(never)]
 fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mut c_void {
     if size < arena::ADDRESS_LIMIT {
-        let heap = heap.unwrap_or(&MAIN);
-        heap.collect(true);
-        let may_fail = heap.arena.get().is_some_and(|it| it.may_fail());
-        if !may_fail || arena::purgeable_bytes() >= 32 << 20 {
-            arena::purge(true);
-        }
+        crate::mi_heap_collect(heap.unwrap_or(&MAIN), true);
     }
     allocate_slowly(size, zero, heap, align, |size, _, _, _| out_of_memory(size))
 }
 
 #[cold]
 pub(crate) fn out_of_memory(size: usize) -> *mut c_void {
+    arena::HAS_FAILED.set(true);
     report::warn(format_args!("cannot allocate {size} bytes"));
     fail(ENOMEM)
 }
@@ -284,6 +280,25 @@ pub(crate) unsafe fn usable_size(block: *const c_void) -> usize {
     }
 }
 
+/// What the block that has the address has from there on. It is found if it starts at most 16 MiB before.
+pub(crate) fn usable_size_from(address: usize) -> usize {
+    // Not every slice of a page has a record.
+    let mut slices = (0..256).map_while(|back| address.checked_sub(back * SLICE));
+    let start = slices
+        .find_map(Page::containing)
+        .and_then(|page| page.start_of_block(address));
+    let Some(found) = start.and_then(Page::try_find_block) else {
+        return 0;
+    };
+    let start = start.unwrap_or(0);
+    let size = match IS_CHECKED {
+        // SAFETY: the block is live.
+        true => unsafe { Trailer::check(start, found.size) },
+        false => found.size,
+    };
+    (start + size).saturating_sub(address)
+}
+
 pub(crate) fn good_size(size: usize) -> usize {
     size.max(class::good_size(size.saturating_add(TRAILER)) - TRAILER)
 }
@@ -332,6 +347,12 @@ pub(crate) unsafe fn expand(block: *mut c_void, size: usize) -> bool {
     }
 }
 
+/// The heap of the page, if it is of a domain: a block stays there, whoever reallocates it.
+#[inline(always)]
+fn domain_of(page: &Page) -> Target {
+    (domain::ENABLED && page.heap().domain.get() != 0).then(|| page.heap())
+}
+
 /// If this fails, the block is left as it was.
 ///
 /// # Safety
@@ -344,6 +365,7 @@ pub(crate) unsafe fn reallocate(
     align: usize,
 ) -> *mut c_void {
     if let Some((page, slab)) = find_quickly(block.addr()) {
+        let heap = heap.or_else(|| domain_of(page));
         let stays = (slab.size() / 2..=slab.size()).contains(&size)
             && block.addr() & (align - 1) == 0
             && ptr::eq(page.heap(), heap.unwrap_or(&MAIN));
@@ -369,6 +391,7 @@ unsafe fn reallocate_slowly(
         return allocate::<false>(heap, size, align);
     }
     let found = Page::find_block(address);
+    let heap = heap.or_else(|| domain_of(found.page));
     // SAFETY: the caller's block is live, and has `old_size` bytes.
     unsafe {
         let old_size = if IS_CHECKED {

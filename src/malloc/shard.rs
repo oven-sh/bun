@@ -6,14 +6,14 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use crate::arena::{self, Contents, Span};
 use crate::cell::{Link, Plain};
-use crate::class::{self, CLASSES, HUGE, PADDED_CLASSES, RUN_CLASSES, SLAB_CLASSES, SLABS};
+use crate::class::{self, CLASSES, HUGE, PADDED_CLASSES, SLAB_CLASSES, SLABS};
 use crate::heap::{Heap, MAIN};
 use crate::list::{List, Ring};
 use crate::meta::{Pool, PoolLinks, Pooled, Record};
 use crate::page::Page;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bitmap, bits, cpu, huge, orphans, os, run, slab};
+use crate::{bitmap, bits, cpu, domain, huge, orphans, os, run, slab};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
@@ -45,6 +45,8 @@ pub(crate) struct Shard {
     active: AtomicU64,
     /// The current page was on a list of this shard.
     is_reusing: [AtomicBool; CLASSES],
+    /// Since the thread last saw a free in a page that is not current.
+    pub(crate) slices_filled: AtomicU32,
     rings: [Ring; List::IN_SHARD],
     /// The last orphan of each class that the thread freed in. The record may be another page's by now.
     pub(crate) last_foreign: [Link<Page>; CLASSES],
@@ -53,7 +55,7 @@ pub(crate) struct Shard {
     /// Slices that were not resident, since `will_grow` last went through the slabs.
     growth: AtomicUsize,
     pub(crate) pages_created: [AtomicU32; HUGE + 1],
-    pub(crate) large_bytes_allocated: [AtomicU64; RUN_CLASSES + 1],
+    pub(crate) large_bytes_allocated: [AtomicU64; HUGE - SLAB_CLASSES + 1],
 }
 
 impl Record for Shard {}
@@ -118,7 +120,12 @@ impl Shard {
 
     #[inline(always)]
     pub(crate) fn allocate(&self, size: usize, align: usize, zero: bool) -> Option<Block> {
-        let class = class::of(size, align);
+        let class = match self.heap().typed.get_relaxed() {
+            Some(_) if domain::ENABLED => class::of_typed(size, align),
+            _ => class::of(size, align),
+        };
+        // A block of less than a unit would waste most of its gap.
+        let in_gap = || (size >= class::UNIT).then(|| run::allocate_in_gap(self, size, align))?;
         match SLABS.get(class) {
             Some(&slab) => {
                 let cursor = self.cursor(class);
@@ -126,13 +133,15 @@ impl Shard {
                     // Zeros may never be touched, nor the end of a buffer. The garbage collector's blocks are aligned.
                     let is_touched =
                         !zero && (size <= class::UNIT || align == class::MAX_SLAB_BLOCK);
-                    slab::refill(self, class, slab, is_touched)?;
+                    if slab::refill(self, class, slab, is_touched).is_none() {
+                        return in_gap();
+                    }
                 }
                 let (address, is_zero) = cursor.pop::<true>()?;
                 Block::new(address, if is_zero { 0 } else { slab.size() })
             }
-            None if class == HUGE => huge::allocate(self, size, align, false),
-            None => run::allocate(self, class, size),
+            None if class == HUGE => huge::allocate(self, size, align, zero, false),
+            None => run::allocate(self, class, size).or_else(in_gap),
         }
     }
 
@@ -147,7 +156,10 @@ impl Shard {
         if let Some(page) = self.take_current(class) {
             // Another thread may free all of a page that was filled in one go, while this one sleeps.
             let is_filled = |(list, _)| class >= SLAB_CLASSES || list == List::FULL;
-            match !self.is_reusing[class].get() && page.destination().is_some_and(is_filled) {
+            let filled = (self.slices_filled.get()).saturating_add(page.slices.get().into());
+            self.slices_filled.set(filled);
+            let in_one_go = !self.is_reusing[class].get() || filled > 256;
+            match in_one_go && page.destination().is_some_and(is_filled) {
                 true => orphans::abandon_for_now(page, os::tls::get().number.get()),
                 false => self.file(page),
             }
@@ -203,19 +215,20 @@ impl Shard {
         least: usize,
         most: usize,
     ) -> Option<(&'static Page, Contents)> {
-        let (me, arena) = (os::tls::get(), self.heap().arena.get());
+        let (me, is_confined) = (os::tls::get(), self.heap().is_confined());
         let order = bitmap::order_for(class);
         let is_first = class < SLAB_CLASSES && self.cursor(class).pages_added.get() == 0;
         let is_light = is_first && me.heavy_classes.get() & (1 << class) == 0;
         // Other heaps come and go too fast to fault in new memory for each.
         let may_stay_empty = is_light && self.heap().is_main();
-        let spare = (most == 1 && arena.is_none())
-            .then(|| me.spares.take(order, is_light, !may_stay_empty));
+        let spare =
+            (most == 1 && !is_confined).then(|| me.spares.take(order, is_light, !may_stay_empty));
         let (span, contents) = match spare.flatten() {
             Some(spare) => spare,
             None => {
-                let has_last_resort = class < SLAB_CLASSES && arena.is_none();
-                let claim = arena::claim(arena, least, most, may_stay_empty)
+                let has_last_resort = class < SLAB_CLASSES && !is_confined;
+                let source = self.heap().source(class, least)?;
+                let claim = arena::claim(source, least, most, may_stay_empty)
                     .or_else(|| has_last_resort.then(arena::claim_as_last_resort)?)?;
                 (claim.span, claim.contents)
             }
@@ -323,6 +336,7 @@ impl Shard {
     /// Like `file`, but a full slab whose countdown ended need not be counted.
     #[inline(always)]
     pub(crate) fn refile(&self, page: &'static Page) {
+        self.slices_filled.set(0);
         match SLABS.get(page.class()) {
             Some(slab) if page.list() == List::FULL && !page.has_remote.get() => {
                 let used = slab.count() - slab::worthwhile(slab.count());
@@ -335,16 +349,15 @@ impl Shard {
     /// Puts a page that is not current where it belongs now.
     pub(crate) fn file(&self, page: &'static Page) {
         loop {
-            let is_shared = page.merge_all();
+            if page.merge_all() {
+                self.slices_filled.set(0);
+            }
             let Some((list, countdown)) = page.destination().or_else(|| self.keep_empty(page))
             else {
                 self.remove(page).release_if_empty();
                 return;
             };
             self.put(page, list, countdown);
-            if !is_shared {
-                return;
-            }
             page.publish_list(list);
             if !page.has_remote.load(SeqCst) || page.destination().is_some_and(|it| it.0 == list) {
                 return;
@@ -355,6 +368,9 @@ impl Shard {
     #[inline]
     fn keep_empty(&self, page: &Page) -> Option<(List, usize)> {
         let class = Some(page.class()).filter(|&it| it > SLAB_CLASSES)?;
+        if class::fixed_index(class).is_some() {
+            return None;
+        }
         let list = List::of_runs(class, run::EMPTY_BIN);
         let size = (self.ring(list).len() + 1) * page.span().size();
         (size <= self.thread.get()?.buffers_to_keep()).then_some((list, 1))

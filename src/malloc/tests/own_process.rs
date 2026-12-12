@@ -7,6 +7,7 @@
 )]
 
 use core::ptr::with_exposed_provenance_mut as at;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use core::time::Duration;
 use std::thread;
 
@@ -87,7 +88,11 @@ fn count_resident(blocks: &[usize]) -> usize {
     let is_resident = |address: &&usize| {
         let (page, mut state) = (at(**address & !(page_size() - 1)), 0);
         // SAFETY: the range is one page.
-        assert_eq!(unsafe { libc::mincore(page, 1, &raw mut state) }, 0);
+        if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
+            // With domains, free memory is unmapped.
+            let error = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
+        }
         state & 1 != 0
     };
     blocks.iter().filter(is_resident).count()
@@ -120,6 +125,60 @@ fn a_gap_is_reused_behind_a_page_with_a_shorter_one() {
                 free(&blocks);
                 mi_collect(true);
             }
+        }
+    });
+}
+
+#[test]
+fn a_page_that_another_thread_empties_while_it_is_put_down_is_not_kept() {
+    use core::sync::atomic::{AtomicUsize, Ordering::*};
+
+    const BLOCKS: usize = 100_000;
+    const PLACES: usize = 64;
+
+    fn wait_until(place: &AtomicUsize, is_wanted: impl Fn(usize) -> bool) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            for _ in 0..4096 {
+                let block = place.load(Acquire);
+                if is_wanted(block) {
+                    return block;
+                }
+                core::hint::spin_loop();
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::yield_now();
+        }
+    }
+
+    in_own_process(|| {
+        let rounds = if cfg!(bun_debug) { 2 } else { 15 };
+        for size in [5 * KIB, 8 * KIB, 12 * KIB, 16 * KIB, 20 * KIB].repeat(rounds) {
+            let places = [const { AtomicUsize::new(0) }; PLACES];
+            let freed = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    for place in places.iter().cycle().take(BLOCKS) {
+                        let block = wait_until(place, |it| it != 0);
+                        place.store(0, Release);
+                        free(&[block]);
+                    }
+                    freed.store(BLOCKS, Release);
+                });
+                for place in places.iter().cycle().take(BLOCKS) {
+                    let block = mi_malloc(size - TRAILER).expose_provenance();
+                    assert!(block != 0);
+                    wait_until(place, |it| it == 0);
+                    place.store(block, Release);
+                }
+                wait_until(&freed, |it| it == BLOCKS);
+            });
+            mi_collect(false);
+            let pages = statistic("pages");
+            assert!(
+                pages <= 4,
+                "{pages} pages are left of blocks of {size} bytes"
+            );
         }
     });
 }
@@ -259,6 +318,9 @@ fn the_blocks_of_short_lived_heaps_are_sampled_like_any_others() {
             unsafe { mi_heap_destroy(heap) };
         }
         let samples = statistic("malloc_guarded_count");
+        if cfg!(bun_hardened_malloc) {
+            return assert_eq!(samples, 0, "a guarded block is in no domain");
+        }
         assert!((30..300).contains(&samples), "{samples}, not about 100");
     });
 }
@@ -267,7 +329,7 @@ fn page_faults() -> usize {
     // SAFETY: zeros are a valid `rusage`, and the pointer outlives the call.
     unsafe {
         let mut usage = core::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage);
+        assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage), 0);
         usage.ru_minflt as usize
     }
 }
@@ -294,6 +356,10 @@ fn huge_blocks_do_not_leave_any_number_of_arenas_behind() {
     in_own_process(|| {
         for size in [64 * MIB, GIB] {
             free(&allocate_untouched(256 * GIB / size, size));
+            // With domains the arenas stay, and a purge unmaps them.
+            if cfg!(bun_hardened_malloc) {
+                mi_collect(true);
+            }
             assert!(statistic("reserved") < 100 * GIB, "blocks of {size} bytes");
         }
     });
@@ -303,7 +369,9 @@ fn huge_blocks_do_not_leave_any_number_of_arenas_behind() {
 fn a_block_outside_the_arenas_is_not_copied_for_each_slice_that_it_grows() {
     in_own_process(|| {
         Opt::ArenaMaxObjectSize.set(4096);
-        assert_few_moves_to_double(64 * MIB);
+        // With domains it is in an arena all the same, and grows in place.
+        let did_move = double_in_few_moves(64 * MIB) != 0;
+        assert_eq!(did_move, !cfg!(bun_hardened_malloc));
     });
 }
 
@@ -312,11 +380,11 @@ fn a_profiled_block_is_not_copied_for_each_slice_that_it_grows() {
     in_own_process(|| {
         // SAFETY: the only other thread waits for this one.
         unsafe { std::env::set_var("MIMALLOC_PROFILE", "/dev/null/unwritten") };
-        assert_few_moves_to_double(4 * MIB);
+        assert_ne!(double_in_few_moves(4 * MIB), 0);
     });
 }
 
-fn assert_few_moves_to_double(from: usize) {
+fn double_in_few_moves(from: usize) -> usize {
     let (mut block, mut moves) = (mi_malloc(from), 0);
     for size in (from..2 * from).step_by(SLICE) {
         // SAFETY: the block is live and has `size` bytes, and only the new one is used.
@@ -328,7 +396,7 @@ fn assert_few_moves_to_double(from: usize) {
         }
         assert!(moves < 8, "{moves} moves to {size} bytes");
     }
-    assert_ne!(moves, 0);
+    moves
 }
 
 #[test]
@@ -344,7 +412,9 @@ fn a_block_outside_the_arenas_does_without_room_to_grow_at_a_limit() {
             .unwrap()
             .parse()
             .unwrap();
-        let bytes = (pages * page_size() + 35 * MIB) as libc::rlim_t;
+        // Domains leave 3/16 of a limit unused.
+        let usable = if cfg!(bun_hardened_malloc) { 13 } else { 16 };
+        let bytes = ((pages * page_size() + 35 * MIB) * 16 / usable) as libc::rlim_t;
         let limit = libc::rlimit {
             rlim_cur: bytes,
             rlim_max: bytes,
@@ -352,7 +422,9 @@ fn a_block_outside_the_arenas_does_without_room_to_grow_at_a_limit() {
         // SAFETY: the pointer outlives the call.
         let result = unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
         // SAFETY: the block is live, and not used again.
-        assert!(result == 0 && !unsafe { mi_realloc(block, 33 * MIB) }.is_null());
+        let new = unsafe { mi_realloc(block, 33 * MIB) };
+        assert!(result == 0 && !new.is_null());
+        assert_eq!(new == block, cfg!(bun_hardened_malloc));
     });
 }
 
@@ -425,6 +497,8 @@ fn a_purge_takes_what_a_transparent_huge_page_made_resident() {
     in_own_process(|| {
         Opt::AllowThp.set(1);
         let block = allocate(1, MIB);
+        // With domains, this keeps the next 256 KiB mapped.
+        allocate(1, 16);
         let unused = [block[0] + MIB + 2 * SLICE];
         // SAFETY: it is in the arena, and stays zero. This stands in for a huge page where the system gives none.
         unsafe { at::<u8>(unused[0]).write_volatile(0) };
@@ -462,6 +536,9 @@ fn blocks_that_miss_the_fast_path_are_sampled_like_any_others() {
         // A thread only finds a few shards quickly in heaps where it was not the first.
         on_another_thread(|| assert!((0..3200).all(|_| allocate_in_each())));
         let samples = statistic("malloc_guarded_count");
+        if cfg!(bun_hardened_malloc) {
+            return assert_eq!(samples, 0, "a guarded block is in no domain");
+        }
         assert!((30..300).contains(&samples), "{samples}, not about 100");
     });
 }
@@ -475,15 +552,19 @@ mod with_system_pages_of_16_kib {
     use super::*;
 
     static PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+    static WAS_READ: AtomicBool = AtomicBool::new(false);
 
     #[unsafe(no_mangle)]
-    extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
+    extern "C" fn __getauxval(kind: c_ulong) -> c_ulong {
         unsafe extern "C" {
-            safe fn __getauxval(kind: c_ulong) -> c_ulong;
+            safe fn getauxval(kind: c_ulong) -> c_ulong;
         }
         match (kind, PAGE_SIZE.load(Relaxed)) {
-            (libc::AT_PAGESZ, size @ 1..) => size as c_ulong,
-            _ => __getauxval(kind),
+            (libc::AT_PAGESZ, size @ 1..) => {
+                WAS_READ.store(true, Relaxed);
+                size as c_ulong
+            }
+            _ => getauxval(kind),
         }
     }
 
@@ -500,6 +581,203 @@ mod with_system_pages_of_16_kib {
                 mi_on_thread_idle();
                 assert_eq!(count_resident(&end), 0, "blocks of {size} bytes");
             }
+            assert!(WAS_READ.load(Relaxed));
         });
     }
+}
+
+/// A filter that was made by tracing a program leaves out what the vDSO answers.
+#[test]
+fn the_clock_takes_no_system_call_where_the_c_library_takes_none() {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
+    in_own_process(|| {
+        let step = |code: u32, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let mut filter = [
+            step(BPF_LD | BPF_ABS, 0, 0),
+            step(BPF_JMP | BPF_JEQ, 1, libc::SYS_clock_gettime as u32),
+            step(BPF_RET, 0, libc::SECCOMP_RET_TRAP),
+            step(BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        static WAS_CALLED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_call(_: libc::c_int) {
+            WAS_CALLED.store(true, Relaxed);
+        }
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the pointers outlive the calls, and the handler only stores to an atomic.
+        unsafe {
+            libc::signal(libc::SIGSYS, on_call as *const () as libc::sighandler_t);
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+            let mode = libc::SECCOMP_MODE_FILTER as usize;
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program),
+                0
+            );
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time);
+        }
+        let by_c_library = WAS_CALLED.load(Relaxed);
+        free(&allocate(4, MIB));
+        mi_on_thread_idle();
+        assert_eq!(WAS_CALLED.load(Relaxed), by_c_library);
+    });
+}
+
+#[test]
+fn a_thread_can_start_after_buffers_ran_out_of_address_space() {
+    in_own_process(|| {
+        let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+        // SAFETY: the pointer outlives the call.
+        unsafe {
+            let bytes = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + (350 << 20);
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &raw const limit), 0);
+        }
+        while !mi_malloc(200_000).is_null() {}
+        let other = thread::Builder::new().stack_size(8 * MIB).spawn(|| ());
+        other.unwrap().join().unwrap();
+        // What was left is for any request from then on. Domains keep it for small blocks.
+        let size = if cfg!(bun_hardened_malloc) {
+            2_000
+        } else {
+            200_000
+        };
+        assert!(!mi_malloc(size).is_null());
+    });
+}
+
+#[test]
+fn a_zeroed_block_faults_once_for_each_page_where_an_untouched_one_was() {
+    in_own_process(|| {
+        let size = 16 * MIB;
+        free(&[mi_malloc(size).expose_provenance()]);
+        let before = page_faults();
+        let p = mi_zalloc(size);
+        assert!(!p.is_null());
+        // SAFETY: the block has that many bytes.
+        unsafe { core::hint::black_box(p).write_bytes(1, size) };
+        let (faults, pages) = (page_faults() - before, size / page_size());
+        assert!(
+            faults < pages * 3 / 2 + size / (64 * KIB),
+            "{faults} for {pages} pages"
+        );
+    });
+}
+
+unsafe extern "C" {
+    safe fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool);
+}
+
+fn set_data_limit(rlim_cur: libc::rlim_t) {
+    let limit = libc::rlimit {
+        rlim_cur,
+        rlim_max: 8 << 30,
+    };
+    // SAFETY: the pointer outlives the call.
+    let result = unsafe { libc::setrlimit(libc::RLIMIT_DATA, &raw const limit) };
+    assert_eq!(result, 0);
+}
+
+/// Before the first allocation.
+fn heap_in_uncommitted_arena() -> &'static Heap {
+    let (size, mut arena) = (1024 * MIB, None);
+    // SAFETY: no other thread reads the environment, and the mapping is new and is never unmapped.
+    unsafe {
+        libc::setenv(c"MIMALLOC_ARENA_EAGER_COMMIT".as_ptr(), c"0".as_ptr(), 1);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let start = libc::mmap(at(0), size, libc::PROT_NONE, flags, -1, 0);
+        mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
+    }
+    mi_heap_new_in_arena(arena).unwrap()
+}
+
+#[test]
+fn buffers_do_not_add_to_the_room_for_the_collector() {
+    extern "C" fn refuse() -> bool {
+        false
+    }
+    static REFUSE: extern "C" fn() -> bool = refuse;
+    in_own_process(|| {
+        let heap = heap_in_uncommitted_arena();
+        set_data_limit(4096 << 20);
+        mi_let_exclusive_arenas_fail(&REFUSE);
+        // A domain leaves 256 MiB of this limit to the others and to stacks.
+        let count = if cfg!(bun_hardened_malloc) { 38 } else { 40 };
+        let has_buffers = (0..count).all(|_| !mi_malloc(100 * MIB).is_null());
+        let has_objects = (0..1000).all(|_| !mi_heap_malloc(heap, 16_000).is_null());
+        set_data_limit(8 << 30);
+        assert!(has_buffers && has_objects, "{has_buffers} {has_objects}");
+    });
+}
+
+#[test]
+#[cfg(target_env = "gnu")]
+fn an_earlier_fork_handler_can_wait_for_a_thread_that_opens_a_stream() {
+    static STEP: std::sync::Barrier = std::sync::Barrier::new(2);
+    extern "C" fn prepare() {
+        STEP.wait();
+        STEP.wait();
+    }
+    // SAFETY: the strings are C strings, the stream is open, and the child exits at once.
+    in_own_process(|| unsafe {
+        libc::alarm(20);
+        libc::pthread_atfork(Some(prepare), None, None);
+        free(&allocate(1, KIB));
+        let other = thread::spawn(|| {
+            STEP.wait();
+            libc::fclose(libc::fopen(c"/dev/null".as_ptr(), c"r".as_ptr()));
+            STEP.wait();
+        });
+        match libc::fork() {
+            0 => libc::_exit(0),
+            child => assert_eq!(libc::waitpid(child, at(0), 0), child),
+        }
+        other.join().unwrap();
+    });
+}
+
+#[test]
+fn objects_are_not_refused_early_while_buffers_grow() {
+    extern "C" fn grant() -> bool {
+        true
+    }
+    static GRANT: extern "C" fn() -> bool = grant;
+    in_own_process(|| {
+        let heap = heap_in_uncommitted_arena();
+        set_data_limit(512 << 20);
+        mi_let_exclusive_arenas_fail(&GRANT);
+        while !mi_malloc(100_000).is_null() && !mi_heap_malloc(heap, 100_000).is_null() {}
+        let left = (0..1000).take_while(|_| !mi_malloc(100_000).is_null());
+        let left = left.count();
+        set_data_limit(8 << 30);
+        assert!(left < 50, "{left}");
+    });
+}
+
+#[test]
+fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
+    in_own_process(|| {
+        let heap = mi_heap_new().unwrap();
+        let block = |_| mi_heap_malloc(heap, 16 * KIB - TRAILER).expose_provenance();
+        let blocks: Vec<_> = (0..64).map(block).collect();
+        on_another_thread(|| {
+            assert!(!mi_heap_malloc(heap, 8).is_null());
+            free(&blocks[..1]);
+        });
+        assert!((0..64).map(block).any(|it| it == blocks[0]));
+    });
 }

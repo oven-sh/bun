@@ -2,10 +2,11 @@
 
 use core::ptr;
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicBool, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 
-use crate::arena::Arena;
+use crate::arena::{Arena, Source};
 use crate::cell::{Link, Plain};
+use crate::domain::{self, Binding, Cells};
 use crate::heap_pool::{self, Batch};
 use crate::lock::Lock;
 use crate::meta::Record;
@@ -26,12 +27,21 @@ pub struct Heap {
     others: Link<Shard>,
     /// The only one to allocate from, if any.
     pub(crate) arena: Link<Arena>,
+    pub(crate) domain: AtomicU8,
+    /// Set if an address may not change its block size.
+    pub(crate) typed: Link<Binding>,
+    /// The place in `Thread::recent` that no other heap has, or 0.
+    slot: AtomicUsize,
     pub(crate) sequence: AtomicUsize,
     pub(crate) batch: Link<Batch>,
     pub(crate) orphans: Orphans,
 }
 
 impl Record for Heap {}
+
+/// The places in `Thread::recent`: those that heaps share, and then one for each permanent heap.
+pub(crate) const PASSING: usize = 16;
+pub(crate) const RECENT: usize = PASSING + if domain::ENABLED { 48 } else { 0 };
 
 pub(crate) static MAIN: Heap = Heap::ZERO;
 pub(crate) static CREATED: AtomicUsize = AtomicUsize::new(1);
@@ -56,6 +66,8 @@ impl Heap {
         let spare = Thread::current()?.spare_heap.take();
         let heap = spare.or_else(heap_pool::take)?;
         heap.arena.set(arena);
+        heap.domain.set(0);
+        heap.typed.set(None);
         heap.sequence.set(CREATED.fetch_add(1, Relaxed));
         heap.is_alive.set(true);
         Some(heap)
@@ -64,6 +76,44 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn is_main(&self) -> bool {
         ptr::eq(self, &raw const MAIN)
+    }
+
+    /// Whether it does not share its slices with the main heap.
+    #[inline]
+    pub(crate) fn is_confined(&self) -> bool {
+        self.arena.get().is_some() || (domain::ENABLED && self.domain.get() != 0)
+    }
+
+    /// Where pages of the class and of so many slices come from.
+    #[inline]
+    pub(crate) fn source(&self, class: usize, slices: usize) -> Option<Source> {
+        if let Some(arena) = self.arena.get() {
+            return Some(Source::Arena(arena));
+        }
+        Some(match (self.domain.get(), self.typed.get()) {
+            (1.., Some(binding)) if domain::ENABLED => {
+                Source::Cells(Cells::of(binding, class, slices)?)
+            }
+            (domain @ 1.., None) if domain::ENABLED => Source::Domain(domain.into()),
+            _ => Source::Shared,
+        })
+    }
+
+    /// For a heap that is never destroyed: each thread that uses it remembers its shard. Returns false if too many are.
+    pub(crate) fn make_permanent(&self) -> bool {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        if self.is_main() {
+            return false;
+        }
+        if self.slot.get() == 0 {
+            let slot = PASSING + COUNT.fetch_add(1, Relaxed);
+            self.slot.set(slot);
+        }
+        self.slot.get() < RECENT
+    }
+
+    fn is_permanent(&self) -> bool {
+        self.is_main() || (domain::ENABLED && (self.slot.get() != 0 || self.typed.get().is_some()))
     }
 
     /// The caller has the lock.
@@ -75,7 +125,10 @@ impl Heap {
 
     #[inline(always)]
     fn recent_shard<'a>(&self, me: &'a Thread) -> &'a Link<Shard> {
-        &me.recent[self.sequence.get() % me.recent.len()]
+        match self.slot.get() {
+            slot @ 1..RECENT if domain::ENABLED => &me.recent[slot],
+            _ => &me.recent[self.sequence.get() % PASSING],
+        }
     }
 
     #[inline(always)]
@@ -118,6 +171,7 @@ impl Heap {
             }
         }
         let shard = SHARDS.take()?;
+        shard.slices_filled.set(0);
         let _guard = self.lock.lock();
         shard.next_of_heap.set(self.others.get());
         self.others.set(Some(shard));
@@ -131,23 +185,14 @@ impl Heap {
         }
     }
 
-    /// Releases this thread's empty pages.
-    pub(crate) fn collect(&'static self, force: bool) {
-        let me = os::tls::get();
-        if me.is_started() {
-            me.read_inbox();
-            self.find_shard(me).inspect(|shard| shard.collect(force));
-            me.spares.release_all();
-        }
-    }
-
     /// Makes orphans of the pages of an ending thread, unless the heap ended first.
     pub(crate) fn abandon(&'static self, shard: &'static Shard, thread: &'static Thread) {
-        let _no_purge = (!self.is_main()).then(|| heap_pool::LOCK.lock());
+        let _no_purge = (!self.is_permanent()).then(|| heap_pool::LOCK.lock());
         let guard = self.lock.lock();
         if !(shard.heap.is(self) && shard.thread.is(thread)) {
             return;
         }
+        crate::free::list_put_off(shard);
         thread.detach(shard, &orphans::abandon_for_good);
         let mut link = &self.others;
         while let Some(other) = link.get() {
@@ -171,7 +216,7 @@ impl Heap {
     /// No thread may use the heap or one of its blocks meanwhile or afterwards.
     #[expect(unsafe_code)]
     pub(crate) unsafe fn destroy(&'static self) {
-        if self.is_main() {
+        if self.is_permanent() {
             return;
         }
         self.check_alive();

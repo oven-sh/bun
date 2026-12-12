@@ -23,6 +23,8 @@ mod class;
 #[allow(unsafe_code)]
 mod cpu;
 #[forbid(unsafe_code)]
+mod domain;
+#[forbid(unsafe_code)]
 mod free;
 #[allow(unsafe_code)]
 mod global;

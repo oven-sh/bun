@@ -1,0 +1,80 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
+
+const fixture = join(import.meta.dir, "compiled-declared-types-fixture.ts");
+
+const run = (...cmd: string[]) => runWith({}, ...cmd);
+
+async function runWith(env: Record<string, string>, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("%s", (_, flags) => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled-declared-types", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  async function countStops(name: string) {
+    const { stdout, stderr, exitCode } = await runWith({ BUN_JSC_logGC: "1" }, executable, name);
+    expect({ stdout, exitCode }).toEqual({ stdout: name + "\n", exitCode: 0 });
+    return stderr.split("one stopped the others").length - 1;
+  }
+
+  // Otherwise the races below would pass for want of typed slots.
+  test("each field is held to its declared type", async () => {
+    expect(await countStops("breaksFewTypes")).toBe(7);
+  });
+
+  test("values of other types stop the other threads only at first", async () => {
+    expect(await countStops("breaksManyTypes")).toBeLessThan(200);
+  });
+
+  test.each([
+    "readsInteger",
+    "readsReference",
+    "readsReferenceOrUndefined",
+    "readsOptionalField",
+    "readsAmongOthers",
+    "readsInLoop",
+    "readsInLoopOverList",
+    "readsOffAnything",
+    "readsByKey",
+    "reflects",
+    "asksWithIn",
+    "asksByKey",
+    "asksForOwn",
+    "asksForOwnInLoop",
+    "listsValuesInLoop",
+    "spreadsInLoop",
+    "spreads",
+    "assigns",
+    "listsValues",
+    "enumerates",
+    "stringifies",
+    "loadsAtomically",
+    "stores",
+    "storesOptionalField",
+    "storesSeveral",
+    "storesInLoop",
+    "storesInLoopOverList",
+    "storesOptionalFieldInLoop",
+    "constructsAgain",
+    "storesByKey",
+    "storesAtomically",
+  ])("%s", async name => {
+    expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  });
+});

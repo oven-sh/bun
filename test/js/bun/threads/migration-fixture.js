@@ -82,6 +82,22 @@ const cases = {
     );
   },
 
+  // On ARM64 a callee keeps eight doubles and six integers for its caller.
+  "numbers stay in their registers"() {
+    function mix(seed, meet) {
+      let [a, b, c, d, e, f, g, h] = [seed / 2, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+      let [p, q, r, s] = [seed | 0, 1, 2, 3];
+      for (let round = 0; round < 20; round++) {
+        meet();
+        ((a -= h / 3), (b -= a), (c -= b), (d -= c), (e -= d), (f -= e), (g -= f), (h -= g / 7));
+        ((p ^= s << 1), (q ^= p), (r ^= q << 1), (s ^= r));
+      }
+      return a + b + c + d + e + f + g + h + p + q + r + s;
+    }
+    const expected = Array.from({ length: COUNT }, (_, i) => mix(i, () => {}));
+    assert.deepStrictEqual(withEachBarrier(mix), [expected, expected]);
+  },
+
   "frames of callbacks, iterators and spread calls"() {
     const add = (meet, ...terms) => (meet(), terms.reduce((a, b) => a + b));
     const run = (seed, meet) => {

@@ -70,8 +70,10 @@ describe.concurrent.each([
     "callbacks await a thread",
     "callbacks wait for the lock of a thread",
   ])("process.exit() keeps its code while %s", async name => {
-    const env = { BUN_DESTRUCT_VM_ON_EXIT: "1", BUN_JSC_jsThreadCarriers: "32" };
-    expect(await spawnWith(env, ...cmd, name)).toEqual({ stdout: "", stderr: "", exitCode: 42 });
+    for (const option of ["BUN_JSC_jsThreadCarriers", "BUN_JSC_jsThreadsKeptApart"]) {
+      const env = { BUN_DESTRUCT_VM_ON_EXIT: "1", [option]: "32" };
+      expect(await spawnWith(env, ...cmd, name)).toEqual({ stdout: "", stderr: "", exitCode: 42 });
+    }
   });
 
   test.each(["a thread fails while the main thread exits", "the main thread fails while a thread exits"])(

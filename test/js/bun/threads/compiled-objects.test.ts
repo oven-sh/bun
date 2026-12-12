@@ -146,3 +146,27 @@ describe.concurrent("compiled with everything shared", () => {
     expect(await run(executable)).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
   });
 });
+
+describe("short cuts of the runtime", () => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled-runtime-paths", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-runtime-paths-fixture.js");
+    expect(await run(bunExe(), "compile", fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  // One at a time, since the races need the cores.
+  test.each([
+    "readersMakeLazyProperties",
+    "ownerLocksWhileArrayIsTaken",
+    "structuresAreFiledAndFound",
+    "structuresAreFoundInOutgrownTable",
+  ])("%s", async name => {
+    expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  });
+});

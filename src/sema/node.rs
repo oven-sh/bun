@@ -19,7 +19,7 @@
 use crate::atom::{Atom, known};
 use crate::bind::{Decl, Parent};
 use crate::check::spans::{
-    jsx_identifier_end, skip_trivia, skip_trivia_back, start_of_token_before,
+    jsx_identifier_name_end, skip_trivia, skip_trivia_back, start_of_token_before,
 };
 use crate::hir::*;
 use crate::util::SharedSort;
@@ -60,11 +60,11 @@ kinds! {
     NewKeyword NullKeyword ReturnKeyword SuperKeyword SwitchKeyword ThisKeyword ThrowKeyword TrueKeyword TryKeyword TypeOfKeyword
     VarKeyword VoidKeyword WhileKeyword WithKeyword ImplementsKeyword InterfaceKeyword LetKeyword PackageKeyword PrivateKeyword
     ProtectedKeyword PublicKeyword StaticKeyword YieldKeyword AbstractKeyword AccessorKeyword AsKeyword AssertsKeyword
-    AssertKeyword AnyKeyword AsyncKeyword AwaitKeyword BooleanKeyword ConstructorKeyword DeclareKeyword GetKeyword ImmediateKeyword
+    AssertKeyword AnyKeyword AsyncKeyword AwaitKeyword BooleanKeyword ConstructorKeyword DeclareKeyword GetKeyword
     InferKeyword IntrinsicKeyword IsKeyword KeyOfKeyword ModuleKeyword NamespaceKeyword NeverKeyword OutKeyword ReadonlyKeyword
     RequireKeyword NumberKeyword ObjectKeyword SatisfiesKeyword SetKeyword StringKeyword SymbolKeyword TypeKeyword UndefinedKeyword
     UniqueKeyword UnknownKeyword UsingKeyword FromKeyword GlobalKeyword BigIntKeyword OverrideKeyword OfKeyword DeferKeyword
-    QualifiedName ComputedPropertyName TypeParameter Parameter Decorator PropertySignature PropertyDeclaration MethodSignature
+    SourceKeyword QualifiedName ComputedPropertyName TypeParameter Parameter Decorator PropertySignature PropertyDeclaration MethodSignature
     MethodDeclaration ClassStaticBlockDeclaration Constructor GetAccessor SetAccessor CallSignature ConstructSignature
     IndexSignature TypePredicate TypeReference FunctionType ConstructorType TypeQuery TypeLiteral ArrayType TupleType OptionalType
     RestType UnionType IntersectionType ConditionalType InferType ParenthesizedType ThisType TypeOperator IndexedAccessType
@@ -153,7 +153,6 @@ impl Kind {
                     | UndefinedKeyword
                     | NeverKeyword
                     | IntrinsicKeyword
-                    | ExpressionWithTypeArguments
                     | JSDocAllType
                     | JSDocNullableType
                     | JSDocNonNullableType
@@ -225,7 +224,7 @@ parts! {
     Extends = 6,
     /// The `HeritageClause` with the `implements` keyword.
     Implements = 7,
-    /// The `ExpressionWithTypeArguments` a class extends: `GetExtendsHeritageClauseElement`.
+    /// The `ExpressionWithTypeArguments` a class extends: `GetClassExtendsHeritageElement`.
     Base = 8,
     /// The `VariableDeclarationList`. In the head of a `for`, the statement it belongs to isn't a tsgo node.
     DeclarationList = 9,
@@ -250,8 +249,8 @@ parts! {
     NameLiteral = 19,
     /// `Namespace` of a `JsxNamespacedName`. It belongs to the HIR node of the tag name, or of the attribute.
     Namespace = 20,
-    /// The `QualifiedName` that ends with a name, which is a `PropertyAccessExpression` in a heritage clause. It
-    /// belongs to the HIR node of that name.
+    /// The `QualifiedName` that ends with a name, which is a `PropertyAccessExpression` in an
+    /// `ExpressionWithTypeArguments`. It belongs to the HIR node of that name.
     Qualified = 21,
     /// The literal of a `LiteralType`; the `SymbolKeyword` of `unique symbol`.
     Literal = 22,
@@ -1018,7 +1017,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
                         .any(|child| self.jsx_child(child))
                     || self.one(node.with(Part::Closing))
             }
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 self.one(node.with(Part::Keyword))
                     || self.list(file.type_args_of_import_call(args))
                     // `import()`: the placeholder for the specifier isn't a node.
@@ -1061,6 +1060,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
             StmtKind::Enum(e) => self.one(node.with(Part::Name)) || self.span(file[e].members),
             StmtKind::Module(m) => {
                 self.one(node.with(Part::Name))
+                    || self.one(file[m].attributes)
                     || match file.nested_namespace(m) {
                         Some(nested) => self.one(nested),
                         None => self.part(node, Part::Body, file[m].has_body),
@@ -1201,7 +1201,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
             | Part::Specifier
             | Part::Namespace
             | Part::LocalName => false,
-            Part::Keyword => self.part(row, Part::Name, file.is_deferred_import_call(row)),
+            Part::Keyword => self.part(row, Part::Name, file.is_import_call_with_phase(row)),
             Part::Literal => {
                 file.kind_of_part(part, row) == Kind::PrefixUnaryExpression
                     && self.one(row.with(Part::Operand))
@@ -1226,8 +1226,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
                     self.one(row.with(Part::NameLiteral))
                 }
                 (_, NameKind::Jsx) => {
-                    file.colon_of_jsx_name(file.start_of_part(part, row))
-                        .is_some()
+                    file.kind_of_name(part, row) == Kind::JsxNamespacedName
                         && (self.one(row.with(Part::Namespace))
                             || self.one(row.with(Part::LocalName)))
                 }
@@ -1741,17 +1740,37 @@ impl<'s> File<'s> {
     }
 
     /// Returns the position of the `:` of the `JsxNamespacedName` that starts at `pos`, or `None` if the name there is
-    /// a plain identifier.
+    /// a plain identifier. The name before the `:` can be missing, with or without a `#name` in its place.
     fn colon_of_jsx_name(&self, pos: u32) -> Option<u32> {
-        let colon = skip_trivia(&self.text, jsx_identifier_end(&self.text, pos as usize));
+        let end = jsx_identifier_name_end(&self.text, pos as usize);
+        let colon = skip_trivia(&self.text, end);
         (self.text.get(colon) == Some(&b':')).then_some(colon as u32)
+    }
+
+    /// Returns where the half `part` of the `JsxNamespacedName` of `row` is, and true if it's a missing identifier. A
+    /// missing one follows the `#name` that `parseJsxIdentifierName` consumed for it, or else is at a token that isn't
+    /// a name.
+    fn half_of_jsx_name(&self, part: Part, row: Node) -> (u32, bool) {
+        let name = self.start(self.parent_of_part(row.with(part)));
+        let token = match part {
+            Part::Namespace => name,
+            _ => match self.colon_of_jsx_name(name) {
+                Some(colon) => self.token_after(colon + 1),
+                None => return (0, false),
+            },
+        };
+        let end = jsx_identifier_name_end(&self.text, token as usize) as u32;
+        match self.text.get(token as usize) {
+            Some(b'#') if end > token => (end, true),
+            _ => (token, end == token),
+        }
     }
 
     /// True if `e` is a JSX tag name of the form `a:b`. Other strings are ruled out by position. A string literal
     /// starts with its quote, and `JsxText` starts after a `>` or a `}`.
     fn is_namespaced_tag_name(&self, e: ExprId) -> bool {
         let pos = self[e].pos as usize;
-        !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`' | b'#'))
+        !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`'))
             && matches!(
                 self.text[..skip_trivia_back(&self.text, pos)].last(),
                 Some(b'<' | b'/')
@@ -1768,11 +1787,10 @@ impl<'s> File<'s> {
                 .is_some_and(|rest| rest.starts_with(b"import"))
     }
 
-    /// `import.defer("m")`
-    fn is_deferred_import_call(&self, row: Node) -> bool {
-        !self.deferred_import_calls.is_empty()
-            && matches!(self.data(row), NodeData::Expr(e) if matches!(self[e].kind, ExprKind::ImportCall { args, .. }
-                if self.deferred_import_calls.iter().any(|call| call.0 == self.id_at(args, 0))))
+    /// `import.defer("m")`, `import.source("m")`
+    fn is_import_call_with_phase(&self, row: Node) -> bool {
+        matches!(self.data(row), NodeData::Expr(e) if matches!(self[e].kind, ExprKind::ImportCall { phase, .. }
+            if phase != ImportPhase::Evaluation))
     }
 
     fn is_self_closing(&self, j: JsxId) -> bool {
@@ -2242,7 +2260,7 @@ impl<'s> File<'s> {
             Part::JsxExpression => Kind::JsxExpression,
             Part::Specifier => Kind::StringLiteral,
             Part::Keyword => match self.data(row) {
-                NodeData::Expr(_) if self.is_deferred_import_call(row) => Kind::MetaProperty,
+                NodeData::Expr(_) if self.is_import_call_with_phase(row) => Kind::MetaProperty,
                 NodeData::Expr(_) => Kind::ImportKeyword,
                 NodeData::Type(_) => Kind::AssertsKeyword,
                 _ => Kind::AwaitKeyword,
@@ -2306,12 +2324,6 @@ impl<'s> File<'s> {
                 } => Kind::ThisType,
                 _ => Kind::Identifier,
             },
-            NodeData::Prop(p)
-                if self[p].name_kind == NameKind::Jsx
-                    && self.colon_of_jsx_name(self[p].pos).is_some() =>
-            {
-                Kind::JsxNamespacedName
-            }
             // `ModuleExportName`
             NodeData::ImportSpec(_) | NodeData::ExportSpec(_) => {
                 match self.text.get(self.start_of_part(part, row) as usize) {
@@ -2329,8 +2341,19 @@ impl<'s> File<'s> {
                 // `1n` as the name of a class member.
                 (PropKey::None, NameKind::NumericLiteral) => Kind::BigIntLiteral,
                 (_, NameKind::NumericLiteral) => Kind::NumericLiteral,
+                // The name of a JSX attribute. One that is a missing identifier isn't a `JsxNamespacedName`, whatever
+                // follows it.
+                (key, NameKind::Jsx) => {
+                    let start = self.start_of_part(part, row);
+                    match key != PropKey::Name(known::empty)
+                        && self.colon_of_jsx_name(start).is_some()
+                    {
+                        true => Kind::JsxNamespacedName,
+                        false => Kind::Identifier,
+                    }
+                }
                 // A name that doesn't declare anything (`getDeclarationName`) is stored as no name.
-                (_, NameKind::Identifier | NameKind::Jsx) => {
+                (_, NameKind::Identifier) => {
                     match self.text.get(self.start_of_part(part, row) as usize) {
                         Some(b'#') => Kind::PrivateIdentifier,
                         Some(b'0'..=b'9') => Kind::BigIntLiteral,
@@ -2349,10 +2372,6 @@ impl<'s> File<'s> {
         match self.checked_kind(e) {
             ExprKind::Missing if is_in(|parent| matches!(parent, ExprKind::Array(_))) => {
                 Kind::OmittedExpression
-            }
-            // `parseDecoratedExpression`: decorators before something that isn't a class.
-            ExprKind::Missing if self.text.get(self[e].pos as usize) == Some(&b'@') => {
-                Kind::MissingDeclaration
             }
             ExprKind::Missing | ExprKind::Ident(_) => Kind::Identifier,
             // `typeof this.a` is an entity name.
@@ -2484,6 +2503,16 @@ impl<'s> File<'s> {
         }
     }
 
+    /// True if there's a `?.` in the entity name `name`, which is an error.
+    pub fn is_optional_chain(&self, name: Span<NameId>) -> bool {
+        self.names[name.range()]
+            .array_windows()
+            .any(|[before, after]| {
+                let between = self.text.get(before.pos() as usize..after.pos() as usize);
+                between.is_some_and(|text| bun_core::strings::contains_char(text, b'?'))
+            })
+    }
+
     fn kind_of_type(&self, t: TypeNodeId, node: Node) -> Kind {
         match self[t].kind {
             TypeNodeKind::Error => Kind::Unknown,
@@ -2504,12 +2533,16 @@ impl<'s> File<'s> {
                 Keyword::This => Kind::ThisType,
                 Keyword::Intrinsic => Kind::IntrinsicKeyword,
             },
-            // An element of a heritage clause has the same syntax as a type reference.
-            TypeNodeKind::Ref { .. }
-                if matches!(
-                    self.parent(node).part(),
-                    Some(Part::Extends | Part::Implements)
-                ) =>
+            // `parseTypeHeritageClauseElement`, `isValidHeritageTypeReferenceExpression`: an element of a heritage clause
+            // is a type reference, unless its name has a `?.`. The class name of an `@implements` tag never has one
+            // (`parseJSDocHeritageTypeReference`). The name is tested first, because the parent needs the file's table
+            // of parents.
+            TypeNodeKind::Ref { name, .. }
+                if self.is_optional_chain(name)
+                    && matches!(
+                        self.parent(node).part(),
+                        Some(Part::Extends | Part::Implements)
+                    ) =>
             {
                 Kind::ExpressionWithTypeArguments
             }
@@ -2638,11 +2671,7 @@ impl<'s> File<'s> {
                 jsx_expression_around(self, e).map_or(0, |braces| braces.0)
             }
             (Part::Keyword, NodeData::Type(t)) => self[t].pos,
-            (Part::Namespace, _) => self.start(self.parent_of_part(row.with(part))),
-            (Part::LocalName, _) => {
-                let colon = self.colon_of_jsx_name(self.start(row.with(Part::Namespace)));
-                colon.map_or(0, |colon| self.token_after(colon + 1))
-            }
+            (Part::Namespace | Part::LocalName, _) => self.half_of_jsx_name(part, row).0,
             (Part::Qualified, NodeData::Name(mut first)) => {
                 while self[first].is_qualified() {
                     first = NameId(first.0 - 1);
@@ -2917,6 +2946,7 @@ impl File<'_> {
             NodeData::Expr(e) => match self[e].kind {
                 ExprKind::Fn(f) => self[f].flags,
                 ExprKind::Class(c) => self[c].flags,
+                ExprKind::Assign { .. } => self.jsdoc_modifiers_of(e),
                 _ => Flags::empty(),
             },
             NodeData::Type(_) | NodeData::Prop(_) => {
@@ -3149,9 +3179,8 @@ impl File<'_> {
                         ExprKind::Missing | ExprKind::Ident(known::empty)
                     )
                 }
-                NodeData::Part(Part::LocalName, _) => {
-                    let start = self.start(node) as usize;
-                    jsx_identifier_end(&self.text, start) == start
+                NodeData::Part(part @ (Part::Namespace | Part::LocalName), row) => {
+                    self.half_of_jsx_name(part, row).1
                 }
                 _ => self.text(node) == known::empty,
             }
@@ -3711,9 +3740,9 @@ impl File<'_> {
                 // `parseEnumDeclaration` exits both contexts for the members only. `parseModuleBlock` stays in the
                 // enclosing contexts.
                 Kind::EnumDeclaration if self.kind(below) == Kind::EnumMember => return Ok(false),
-                // `parseType` exits both contexts. The types a class implements are parsed as expressions.
+                // `parseType` exits both contexts. The elements of a heritage clause are parsed as expressions.
                 _ if matches!(self.data(above), NodeData::Type(_))
-                    && kind != Kind::ExpressionWithTypeArguments =>
+                    && self.kind(self.parent(above)) != Kind::HeritageClause =>
                 {
                     return Ok(false);
                 }
@@ -3732,12 +3761,22 @@ impl File<'_> {
                         return Ok(false);
                     }
                 }
-                // The part of an exported class after its type parameters.
+                // The part of an exported class after its type parameters, unless the class is in a block.
                 Kind::ClassDeclaration | Kind::ClassExpression
                     if is_await
                         && self.flags(above).contains(Flags::EXPORT)
                         && (matches!(self.data(below), NodeData::Member(_))
-                            || matches!(below.part(), Some(Part::Extends | Part::Implements))) =>
+                            || matches!(below.part(), Some(Part::Extends | Part::Implements)))
+                        && (self.find_ancestor(above, |n| {
+                            matches!(
+                                self.kind(n),
+                                Kind::Block
+                                    | Kind::ModuleBlock
+                                    | Kind::CaseClause
+                                    | Kind::DefaultClause
+                            )
+                        }))
+                        .is_none() =>
                 {
                     return Ok(true);
                 }
@@ -3900,7 +3939,18 @@ impl File<'_> {
             if !self.is_js {
                 return RangeSet::new(std::iter::empty()).into_boxed();
             }
-            let assigned = self.jsdoc_types.iter().map(|assigned| assigned.1);
+            let assigned = self.jsdoc_types.iter().filter_map(|&(owner, ty)| {
+                // `checkSourceElement(node.FunctionLikeData().FullSignature)`
+                (!matches!(owner, JsDocTypeOwner::Fn(_))).then_some(ty)
+            });
+            let class_names = self.augments_tags.iter().filter_map(|tag| {
+                // The `extends` clause has a copy of the type arguments, which is checked.
+                let name = &self[tag.class_name];
+                let mut moved = self.ids(self[tag.class].extends_args);
+                let is_moved = moved.any(|it| (name.pos..name.end).contains(&self[it].pos));
+                (!is_moved).then_some(tag.class_name)
+            });
+            let assigned = assigned.chain(class_names);
             let operands = self.types.iter().filter_map(|node| match node.kind {
                 TypeNodeKind::JSDoc {
                     ty,

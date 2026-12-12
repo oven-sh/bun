@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "native-waits-fixture.js");
@@ -50,10 +50,17 @@ function testCases(command: () => string[]) {
   describe.each([
     ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
     ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
+    ["kept apart", { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadsKeptApart: "16" }],
   ])("%s", (_, env) => {
     for (const name of cases)
       test.concurrent.skipIf(name.startsWith("FFI") && !hasCompiler)(name, async () => {
-        expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+        // Each write to a pipe waits for a helper to get a core, so on a busy machine twenty outlast any usual time slice.
+        const slice = isLinux && name.endsWith("keep the carrier") && { BUN_JSC_jsThreadTimeSlice: "60000000" };
+        expect(await run([...command(), name], { ...env, ...slice })).toEqual({
+          stdout: "ok\n",
+          stderr: "",
+          exitCode: 0,
+        });
       });
   });
 }

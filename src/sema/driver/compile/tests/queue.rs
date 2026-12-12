@@ -559,7 +559,7 @@ fn is_tree_freed(frees_trees: bool) -> bool {
     let text = "export const a = 1;";
     with_program(&[("main.ts", text)], &["./main.ts"], 1, |program| {
         let (files, main) = (program.files(), program.file("main.ts"));
-        assert!(files.module(main).is_leaf);
+        assert!(files.module(main).is_leaf());
         assert!(!files.hir(main).stmts.is_empty());
         let options = PassOptions {
             frees_trees,

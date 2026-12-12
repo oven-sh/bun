@@ -64,7 +64,6 @@ pub struct Import {
     pub statement: Option<(u32, u32)>,
     /// Nothing but statements like this one makes the file a module.
     pub makes_module: bool,
-    /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
     pub syntax: ImportSyntax,
     /// The `*` of an `export * from` that's an error, which JavaScript can have. It's written as `{}`.
     pub invalid_star: Option<u32>,
@@ -663,7 +662,6 @@ fn end_of_string_literal(text: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use bstr::BStr;
-    use bun_sema::module_format::ModuleFormat;
 
     fn import(start: u32, end: u32, statement: Option<(u32, u32)>) -> Import {
         Import {

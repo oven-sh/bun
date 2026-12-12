@@ -743,11 +743,14 @@ impl<'p, 's> Checker<'p, 's> {
                     self.keep_type_of_returned_expression_in_cycle(file, e, ty);
                 }
                 let (is_final, may_be_nested) = match self.frames.last() {
-                    Some(it) => (!it.has_read_members_in_place, it.next_of_class != 0),
+                    Some(it) => (
+                        it.in_place_members == InPlaceMembers::Unread,
+                        it.next_of_class != 0,
+                    ),
                     None => (true, true),
                 };
-                let is_checked_again =
-                    (self.frames.last()).is_some_and(|it| it.is_checked_again_by_next_pass);
+                let is_checked_again = (self.frames.last())
+                    .is_some_and(|it| it.in_place_members == InPlaceMembers::ReadAndCheckedAgain);
                 let left = self.leave(Query::Expr(file, e));
                 if let Err(open) = left {
                     cold_path();
@@ -6399,9 +6402,10 @@ impl<'p, 's> Checker<'p, 's> {
             };
         }
         let ty = self.type_of_literal_prop_uncached(file, p);
-        let is_final = !(self.frames.last()).is_some_and(|it| it.has_read_members_in_place);
-        let is_checked_again =
-            (self.frames.last()).is_some_and(|it| it.is_checked_again_by_next_pass);
+        let is_final =
+            (self.frames.last()).is_none_or(|it| it.in_place_members == InPlaceMembers::Unread);
+        let is_checked_again = (self.frames.last())
+            .is_some_and(|it| it.in_place_members == InPlaceMembers::ReadAndCheckedAgain);
         let left = self.leave(Query::LiteralProp(file, p));
         // `getTypeOfAccessors`: `if links.resolvedType == nil`. When two visits of an accessor nest, the inner one assigns.
         let is_accessor = matches!(self.hir(file)[p].kind, PropKind::Getter | PropKind::Setter);
@@ -6872,7 +6876,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let r = self.type_of_expr(file, right);
                 if !is_assignment {
                     self.precheck_with(|c| {
-                        c.check_testing_known_truthy_left_operand(file, e, true, left);
+                        c.check_testing_known_truthy_left_operand(file, e, BinOp::And, left);
                     });
                 }
                 // Without strictNullChecks, the falsy part is taken from the right side's base
@@ -6898,7 +6902,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let r = self.type_of_expr(file, right);
                 if !is_assignment {
                     self.precheck_with(|c| {
-                        c.check_testing_known_truthy_left_operand(file, e, false, left);
+                        c.check_testing_known_truthy_left_operand(file, e, BinOp::Or, left);
                     });
                 }
                 let truthy = self.remove_definitely_falsy(l);
@@ -6917,7 +6921,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let r = self.type_of_expr(file, right);
                 if !is_assignment {
                     self.precheck_with(|c| {
-                        c.check_testing_known_truthy_left_operand(file, e, false, left);
+                        c.check_testing_known_truthy_left_operand(file, e, BinOp::Nullish, left);
                     });
                 }
                 let present = self.non_nullable(l);

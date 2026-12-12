@@ -5931,7 +5931,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     // diagnostics gives its text up (`Files::free_text`).
     let text_of = |file: FileId| {
         let module = &program.files.modules[file.idx()];
-        if module.is_lib || module.is_leaf && program.files.hir(file).text.is_empty() {
+        if module.is_lib || module.is_leaf() && program.files.hir(file).text.is_empty() {
             host.read(module.file_name()).unwrap_or_default()
         } else {
             std::borrow::Cow::Borrowed(&program.files.hir(file).text[..])
@@ -6343,12 +6343,17 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let has_stopped = &AtomicBool::new(false);
     // A task that starts with a rechecked file gets its own round number, starting here, so task numbers stay unique.
     const FIRST_RECHECK_ROUND: usize = 2;
-    // Every thread takes files from one queue until it's empty. `files`: in program order. `is_last_round`: one thread
-    // checks them all in that order, in one task, which is trusted.
+    #[derive(Copy, Clone, PartialEq)]
+    enum Round {
+        Parallel = 0,
+        /// One thread checks all the files in program order, in one task, which is trusted.
+        Last = 1,
+    }
+    // Every thread takes files from one queue until it's empty. `files`: in program order.
     //
     // A file's check time is only known afterwards. So a thread only reserves the rest of its run, and a thread that
     // finds the queue empty takes half of another thread's run (`steal_run`).
-    let run_tasks = |round: usize, files: &[usize], expected: Requested, is_last_round: bool| {
+    let run_tasks = |round: Round, files: &[usize], expected: Requested| {
         #[cfg(test)]
         let tasks_before = tasks_run.load(Ordering::Relaxed);
         // For the lines that say where the threads of a round were. The tests print them too: trees are gone by then, and a
@@ -6383,19 +6388,18 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let cost: usize = files.iter().map(|&file| size_of(file)).sum();
         // A checker is replaced after this much cost, because its private tables grow with every file.
         let task_cost = match request.plan_options.task_size {
-            _ if is_last_round => usize::MAX,
+            _ if round == Round::Last => usize::MAX,
             TaskSize::ByCost => (cost / MIN_TASKS).max(1),
             TaskSize::ByCostAndThreads => (cost / MIN_TASKS.max(threads * TASKS_PER_THREAD)).max(1),
             TaskSize::OneFile => 1,
             TaskSize::Unlimited => usize::MAX,
         };
-        let workers = if is_last_round {
-            1
-        } else {
-            threads.min(files.len()).max(1)
+        let workers = match round {
+            Round::Last => 1,
+            Round::Parallel => threads.min(files.len()).max(1),
         };
         let to_infer = (to_infer.zip(visited_ahead))
-            .filter(|_| threads > 1 && !is_last_round && expected == Requested::All);
+            .filter(|_| threads > 1 && round == Round::Parallel && expected == Requested::All);
         (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
@@ -6404,7 +6408,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // about and commits that make a long task's invalid: with an eighth of the threshold, every second build of 13,000
         // files of packages did a file of 10 MB twice.
         let heavy_cost = match request.plan_options.task_size {
-            TaskSize::ByCostAndThreads if !is_last_round => (cost / MIN_TASKS).max(1),
+            TaskSize::ByCostAndThreads if round == Round::Parallel => (cost / MIN_TASKS).max(1),
             _ => task_cost,
         };
         let is_heavy = |file: &usize| workers != 1 && size_of(*file) >= heavy_cost;
@@ -6481,11 +6485,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 *cost_left = cost_left.saturating_sub(size_of(queue[*heavy_taken - 1]));
                 return *heavy_taken - 1..*heavy_taken;
             }
-            let share = match is_last_round {
-                true => usize::MAX,
+            let share = match round {
+                Round::Last => usize::MAX,
                 // Every thread gets some of them, so that they are soon done.
-                false if is_ahead_of_heavy => cost_ahead / (workers * runs_per_thread),
-                false => *cost_left / (workers * runs_per_thread),
+                Round::Parallel if is_ahead_of_heavy => cost_ahead / (workers * runs_per_thread),
+                Round::Parallel => *cost_left / (workers * runs_per_thread),
             };
             let end = match is_ahead_of_heavy {
                 true => heavy + ahead_of_heavy,
@@ -6622,7 +6626,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let keeps_trees = AtomicBool::new(false);
         let keep_the_trees_that_are_left = || {
             if let Some(work) = file_work
-                && !is_last_round
+                && round == Round::Parallel
                 && (work.is_last_pass)()
                 && !keeps_trees.swap(true, Ordering::Relaxed)
             {
@@ -6645,13 +6649,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let bytes_of_first = bytes_of(first);
             let mut checker = new_checker(expected, spare);
             // A task's index is the index of its first file, which is unique within the round.
-            let round = match visits.lock()[first].rechecks {
-                rechecks if rechecks != 0 && !is_last_round => FIRST_RECHECK_ROUND + rechecks,
-                _ => round,
+            let round_number = match visits.lock()[first].rechecks {
+                rechecks if rechecks != 0 && round == Round::Parallel => {
+                    FIRST_RECHECK_ROUND + rechecks
+                }
+                _ => round as usize,
             };
             let reading = bun_sema::program::ReadingTask::begin();
-            checker.begin_task(first_round + round as u32, first as u32);
-            checker.see_commits(is_last_round);
+            checker.begin_task(first_round + round_number as u32, first as u32);
+            checker.see_commits(round == Round::Last);
             if file_work.is_none() && request.after_file.is_none() {
                 checker.keep_bodies_private();
             }
@@ -6699,17 +6705,17 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         let reading = bun_sema::program::ReadingTask::begin();
                         // No other task of the round has that number: the index of each is that of a file.
                         let number = (first_part + part + 1) * to_check.len() + first;
-                        checker.begin_task(first_round + round as u32, number as u32);
-                        checker.see_commits(is_last_round);
+                        checker.begin_task(first_round + round_number as u32, number as u32);
+                        checker.see_commits(round == Round::Last);
                         checker.set_precedence(order.0);
                         checker.set_first_in_round(order.1);
                         checker.set_requested(work.requested_while_asked(program.files, file));
                         checker.begin_questions(file);
-                        checker.leave_depth_limit_unreported(is_last_round);
+                        checker.leave_depth_limit_unreported(round == Round::Last);
                         checker.allow_refused_instantiations_of_next_file();
                         loop {
                             ask(&mut checker, part);
-                            if !is_last_round
+                            if round == Round::Parallel
                                 || checker.compute_refused_instantiations()
                                     != RefusedInstantiations::Computed
                             {
@@ -6733,7 +6739,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         drop(reading);
                         bun_sema::session::give_back_free_memory();
                     };
-                    if is_last_round {
+                    if round == Round::Last {
                         (0..count).for_each(ask_part);
                         meanwhile();
                     } else {
@@ -6745,7 +6751,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     run: &run_parts,
                     in_parallel: &|count, work| host.parallel(count, work),
                 };
-                let passes_over_depth_limit = file_work.is_some() && is_last_round;
+                let passes_over_depth_limit = file_work.is_some() && round == Round::Last;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
                 checker.allow_refused_instantiations_of_next_file();
                 checker.wait_for_evaluations(workers > 1 || to_infer.is_some());
@@ -6773,7 +6779,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     checker.leave_depth_limit_unreported(false);
                 }
                 if request.plan_options.discards_first_visits
-                    && !is_last_round
+                    && round == Round::Parallel
                     && visits.lock()[index].rechecks == 0
                 {
                     checker.discard_until_recheck();
@@ -6889,7 +6895,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         keep_the_trees_that_are_left();
                     }
                     if (work.frees_tree)(file)
-                        && !is_last_round
+                        && round == Round::Parallel
                         && !keeps_trees.load(Ordering::Relaxed)
                     {
                         program.files.note_commit(file);
@@ -6899,7 +6905,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 if request.stops_like_tsc && checked.has_syntax_errors() && expected == wanted {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);
-                } else if program.files.modules[file.idx()].is_leaf
+                } else if program.files.modules[file.idx()].is_leaf()
                     && visited_ahead != Some(file)
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
@@ -7150,7 +7156,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             Some(_) if workers > 1 => {
                 run_with_current_helpers(host, 0, &mut worker(false), &work);
             }
-            _ if is_last_round && has_run_out_of_stack.load(Ordering::Relaxed) => {
+            _ if round == Round::Last && has_run_out_of_stack.load(Ordering::Relaxed) => {
                 run_with_stack_of_last_round(host, &work)
             }
             _ if to_infer.is_some() => host.parallel(threads, &|_| work()),
@@ -7161,9 +7167,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let (took, began, bytes, trees_gone_before_longest_task_ended) = *longest_task.lock();
             bun_core::print_errorln!(
                 "AOT round of the checker | {} | {} files, {} of them heavy, {} that those import go first | {} tasks | {} visits thrown away | wall {} ms | {}.{} of {} threads busy | the first thread found nothing to take at {} ms | the longest task {} ms, begun at {} ms with a file of {} KB | at most {} results stored between two idle moments of a task | the trees of {} files gone, {} before the longest task ended",
-                match is_last_round {
-                    true => "one thread, in order",
-                    false => "all threads",
+                match round {
+                    Round::Last => "one thread, in order",
+                    Round::Parallel => "all threads",
                 },
                 files.len(),
                 heavy,
@@ -7302,14 +7308,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // the files in that order. So one trusted task checks them all.
         #[cfg(feature = "baselines")]
         if !program.files.is_checked_in_program_order() {
-            run_tasks(1, &all, expected, true);
+            run_tasks(Round::Last, &all, expected);
             return session.clear_readers_are_tasks();
         }
-        run_tasks(0, &all, expected, false);
+        run_tasks(Round::Parallel, &all, expected);
         let mut again = std::mem::take(&mut *lost.lock());
         if !again.is_empty() && !has_stopped.load(Ordering::Relaxed) {
             again.shared_sort_unstable();
-            run_tasks(1, &again, expected, true);
+            run_tasks(Round::Last, &again, expected);
         }
         session.clear_readers_are_tasks();
     };

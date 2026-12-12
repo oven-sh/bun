@@ -30,11 +30,10 @@ struct LateBoundSymbol {
     declarations: Arc<Vec<(FileId, Decl)>>,
     /// `symbol.ValueDeclaration`
     value_declaration: Option<(FileId, Decl)>,
-    /// `getMergedSymbol(symbol).CheckFlags&CheckFlagsLate != 0`. `cloneSymbol` doesn't copy the flag.
-    is_late: bool,
     /// The declaration whose name is `links.nameType`: `lateBindMember` stores it in every call, so it is the one of
-    /// the last call, even if that one isn't in `symbol.Declarations`.
-    named_by: (FileId, Decl),
+    /// the last call, even if that one isn't in `symbol.Declarations`. `None` if `getMergedSymbol(symbol)` doesn't have
+    /// `CheckFlagsLate`, which `cloneSymbol` doesn't copy.
+    named_by: Option<(FileId, Decl)>,
     flags_of_declarations: std::cell::Cell<Option<SymFlags>>,
 }
 
@@ -322,7 +321,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `EmitResolver.IsLateBound`
     pub(super) fn is_late_bound(&mut self, file: FileId, m: MemberId) -> bool {
         match self.late_bound_symbol(file, Decl::Member(m)) {
-            Some((late, symbol)) => late.symbols[symbol].is_late,
+            Some((late, symbol)) => late.symbols[symbol].named_by.is_some(),
             None => self.is_late_bound_by_another_call(file, m),
         }
     }
@@ -336,8 +335,7 @@ impl<'p, 's> Checker<'p, 's> {
         declaration: Decl,
     ) -> Option<(FileId, Decl)> {
         let (late, symbol) = self.late_bound_symbol(file, declaration)?;
-        let symbol = &late.symbols[symbol];
-        symbol.is_late.then_some(symbol.named_by)
+        late.symbols[symbol].named_by
     }
 
     /// `symbol.Flags`, `symbol.ValueDeclaration` and `symbol.Declarations` of a property's symbol.
@@ -610,14 +608,13 @@ impl<'p, 's> Checker<'p, 's> {
                     flags: SymFlags::empty(),
                     declarations: Arc::default(),
                     value_declaration: None,
-                    is_late: true,
-                    named_by: (file, declaration),
+                    named_by: Some((file, declaration)),
                     flags_of_declarations: Default::default(),
                 });
             }
             let symbol = &mut late[index];
             // `setNameType`
-            symbol.named_by = (file, declaration);
+            symbol.named_by = Some((file, declaration));
             // `addDeclarationToLateBoundSymbol`
             if symbol.declarations.is_empty() || !flags.contains(SymFlags::REPLACEABLE_BY_METHOD) {
                 symbol.flags |= flags;
@@ -668,7 +665,7 @@ impl<'p, 's> Checker<'p, 's> {
             match resolved_target {
                 AliasTarget::Symbol(resolved) if resolved == target => {
                     let merged = &mut late[index];
-                    merged.is_late = false;
+                    merged.named_by = None;
                     merged.flags |= target_flags;
                     Arc::make_mut(&mut merged.declarations).splice(0..0, files.decls_of(target));
                     let target_value_declaration = files.value_declaration(target);
@@ -679,7 +676,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 AliasTarget::Symbol(resolved) if !is_excluded(files.flags(resolved)) => {
-                    late[index].is_late = false;
+                    late[index].named_by = None;
                     replaced_aliases.push((name, Some(resolved)));
                 }
                 // "return source"

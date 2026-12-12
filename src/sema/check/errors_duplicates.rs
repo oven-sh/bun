@@ -732,7 +732,7 @@ impl Checker<'_, '_> {
             // The trees of an earlier file may be gone, but never those of a file with an `export *`. Such a file isn't a
             // leaf either, and a leaf's data is freed after its task.
             let module = files.module(other);
-            !module.is_leaf
+            !module.is_leaf()
                 && module.facts.has_export_stars
                 && module.is_module()
                 && self.is_checked_no_later_than(other, file)

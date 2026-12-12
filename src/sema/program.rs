@@ -111,7 +111,16 @@ struct TransientSymbol {
     symbol: SymbolId,
     /// `exportTypeLinks.target`, or the type symbol.
     target: Sym,
-    is_combined: bool,
+    kind: TransientKind,
+}
+
+/// What created a transient symbol.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TransientKind {
+    /// `cloneTypeAsModuleType`
+    ModuleClone,
+    /// `combineValueAndTypeSymbols`
+    Combined,
 }
 
 /// An alias that may need a transient symbol, found by `Files::transient_candidates_of`.
@@ -194,6 +203,20 @@ fn few_in<T>(list: Vec<T>, arena: &Arena) -> ArenaFew<'_, T> {
         return ArenaFew::default();
     }
     ArenaFew::from_iter_in(list.into_iter(), arena)
+}
+
+/// The tasks that read a file's HIR.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TreeReaders {
+    /// Any task whose files refer to it or see its globals.
+    Referrers,
+    /// No file refers to it, and it adds no globally visible declarations. So only the task that
+    /// checks it reads its HIR, which is freed at the end of that task (`Files::free_tree`), and
+    /// nothing that mentions one of its nodes is published. Not with `Options::emits_first`.
+    OwnTask,
+    /// Only in a build. No file refers to it either, but lowering any file can read its declarations
+    /// (`BuiltinTypeSymbols`). So it's no leaf, and its HIR is freed once every file is lowered.
+    EveryTask,
 }
 
 /// What any task may read of any file. It stays as it is when the `ModuleTrees` are freed.
@@ -286,13 +309,7 @@ pub struct Module<'s> {
     /// `IsSourceFileFromExternalLibrary`: `lowestDepth > 0`, meaning every task for it was reached
     /// through a step into a `node_modules`.
     pub is_from_external_library: bool,
-    /// No file refers to it, and it adds no globally visible declarations. So only the task that
-    /// checks it reads its HIR, which is freed at the end of that task (`Files::free_tree`), and
-    /// nothing that mentions one of its nodes is published. Not with `Options::emits_first`.
-    pub is_leaf: bool,
-    /// Only in a build. No file refers to it either, but lowering any file can read its declarations
-    /// (`BuiltinTypeSymbols`). So it's no leaf, and its HIR is freed once every file is lowered.
-    pub is_read_by_every_task: bool,
+    pub tree_readers: TreeReaders,
     /// It imports from a file or an ambient module with an `export .. from` whose check doesn't resolve it (2439, 2858).
     /// Which names it imports is asked when that's checked: see `Checker::modules_is_imported_by_name`.
     pub imports_from_unresolved_reexports: bool,
@@ -720,6 +737,12 @@ impl<'s> Module<'s> {
 }
 
 impl Module<'_> {
+    /// `TreeReaders::OwnTask`
+    #[inline]
+    pub fn is_leaf(&self) -> bool {
+        self.tree_readers == TreeReaders::OwnTask
+    }
+
     /// Returns the name whose extension says what language the file is in: `VirtualFileName` for a file that a content
     /// mapper produced, and `FileName` for any other.
     pub fn language_file_name(&self) -> &[u8] {
@@ -1337,7 +1360,7 @@ struct ModuleSummary<'s> {
     /// The module is a leaf (`Module::is_leaf`) unless a file refers to it, or it imports from an ambient module that
     /// re-exports from a relative name.
     may_be_leaf: bool,
-    /// See `Module::is_read_by_every_task`.
+    /// See `TreeReaders::EveryTask`.
     lists_declarations_for_every_task: bool,
     may_be_unread: bool,
     /// And it imports from no ambient module that re-exports from a relative name.
@@ -7820,10 +7843,14 @@ impl<'s> Files<'s> {
             if summary.may_be_leaf && may_have_leaves && !is_referred_to[i].load(Ordering::Relaxed)
             {
                 let module = &mut modules[i];
-                let imports_from_one = module.imports_from_unresolved_reexports;
-                module.is_leaf = !imports_from_one && !summary.lists_declarations_for_every_task;
-                module.is_read_by_every_task =
-                    !imports_from_one && summary.lists_declarations_for_every_task;
+                module.tree_readers = match (
+                    module.imports_from_unresolved_reexports,
+                    summary.lists_declarations_for_every_task,
+                ) {
+                    (true, _) => TreeReaders::Referrers,
+                    (false, false) => TreeReaders::OwnTask,
+                    (false, true) => TreeReaders::EveryTask,
+                };
             }
         }
         let may_be_unread = summaries
@@ -7877,7 +7904,7 @@ impl<'s> Files<'s> {
         .zip(&mut summaries)
         .zip(is_read)
         .filter(|((module, _), is_read)| match module.trees().bound.extent {
-            BindExtent::Unbound => !(options.parses_leaves_when_checked && module.is_leaf),
+            BindExtent::Unbound => !(options.parses_leaves_when_checked && module.is_leaf()),
             BindExtent::Part => *is_read == Read::Whole,
             BindExtent::Whole => false,
         })
@@ -7900,7 +7927,7 @@ impl<'s> Files<'s> {
                 let stub = stub_of(&mut module.trees.get_mut().hir);
                 let no_tables = Bound::empty_in(stub.arena());
                 module.set_trees(stub, no_tables);
-                module.is_leaf = true;
+                module.tree_readers = TreeReaders::OwnTask;
                 return;
             }
             let for_parsing = match &build {
@@ -8229,7 +8256,9 @@ impl<'s> Files<'s> {
                 }
             }
             for (module, is_reached) in files.modules.iter_mut().zip(is_reached) {
-                module.is_leaf |= !is_reached;
+                if !is_reached {
+                    module.tree_readers = TreeReaders::OwnTask;
+                }
             }
         }
         let known_names = (0..known::sym_iterator.0).map(Atom);
@@ -8640,15 +8669,15 @@ impl<'s> Files<'s> {
         (package_jsons, linked_directories)
     }
 
-    /// Frees the HIR of `file`, which `is_leaf` or `is_read_by_every_task`. Its text is retained for the report.
+    /// Frees the HIR of `file`, which no file refers to (`TreeReaders`). Its text is retained for the report.
     ///
     /// # Safety
     /// Only the task that checks `file` may call this, and only at the end of the task, because an
-    /// entry of its buffer can hold a value that's bound to an earlier file of the task. If the file
-    /// `is_read_by_every_task`, every task must have ended. No reference into its `ModuleTrees` may be alive on any thread.
+    /// entry of its buffer can hold a value that's bound to an earlier file of the task. If its readers
+    /// are `EveryTask`, every task must have ended. No reference into its `ModuleTrees` may be alive on any thread.
     pub unsafe fn free_tree(&self, file: FileId) {
         let cell = &self.modules[file.idx()];
-        debug_assert!(cell.is_leaf || cell.is_read_by_every_task);
+        debug_assert!(cell.tree_readers != TreeReaders::Referrers);
         // SAFETY: caller contract.
         let trees = unsafe { &mut *cell.module.trees.get() };
         // The load has left a stub of a module that was never bound.
@@ -9326,9 +9355,8 @@ impl<'s> Files<'s> {
             project_reference_source: Atom::NONE,
             redirect_for_resolution,
             is_from_external_library: false,
-            is_leaf: false,
+            tree_readers: TreeReaders::Referrers,
             imports_from_unresolved_reexports: false,
-            is_read_by_every_task: false,
             adds_no_globals,
             is_closed,
             has_conditional_or_mapped_type,
@@ -9990,16 +10018,16 @@ impl<'s> Files<'s> {
         &self,
         alias: SymbolId,
         target: Sym,
-        is_combined: bool,
+        kind: TransientKind,
     ) -> (TransientSymbol, Symbol<'s>) {
         let links = TransientSymbol {
             alias,
             symbol: SymbolId::NONE,
             target,
-            is_combined,
+            kind,
         };
         let mut flags = self.flags(target) | SymFlags::MERGED | SymFlags::TRANSIENT;
-        if is_combined {
+        if kind == TransientKind::Combined {
             flags |= SymFlags::PROPERTY;
         }
         let symbol = Symbol {
@@ -10019,7 +10047,8 @@ impl<'s> Files<'s> {
     /// during the symbol merge, as a merge target: it gets a copy of the current contents of
     /// `symbol`. Unlike `clone_symbol` it leaves `symbol` unchanged, and no merge is recorded.
     fn clone_type_as_module_type(&mut self, symbol: Sym, originating_import: Sym) -> Sym {
-        let created = vec![self.transient_symbol_for(originating_import.id, symbol, false)];
+        let kind = TransientKind::ModuleClone;
+        let created = vec![self.transient_symbol_for(originating_import.id, symbol, kind)];
         let trees = self.modules[originating_import.file.idx()].trees_mut();
         add_transient_symbols(trees, created, self.arena);
         let clone = Sym {
@@ -10186,7 +10215,8 @@ impl<'s> Files<'s> {
             // Same as `module_value`, for a module without `export =`.
             let target = self.canonical(module);
             if !self.is_non_local_alias(target) {
-                let (links, symbol) = self.transient_symbol_for(id, target, false);
+                let (links, symbol) =
+                    self.transient_symbol_for(id, target, TransientKind::ModuleClone);
                 found.push(TransientCandidate::Known(links, symbol));
             }
         }
@@ -10202,15 +10232,16 @@ impl<'s> Files<'s> {
     ) -> Option<(TransientSymbol, Symbol<'s>)> {
         let alias = Sym { file, id };
         let import = self.namespace_import_of(alias);
-        let target = match import {
+        let (target, kind) = match import {
             Some(import) => {
                 let module = self.module_of_import(file, import);
-                module.map(|module| self.module_value(module))
+                let target = module.map(|module| self.module_value(module));
+                (target, TransientKind::ModuleClone)
             }
-            None => self.type_symbol_to_combine(alias),
+            None => (self.type_symbol_to_combine(alias), TransientKind::Combined),
         };
         let target = target.filter(|&target| !self.is_non_local_alias(target))?;
-        Some(self.transient_symbol_for(id, target, import.is_none()))
+        Some(self.transient_symbol_for(id, target, kind))
     }
 
     /// Returns the transient symbols to create for `file`, given its candidates in `found`.
@@ -10258,7 +10289,8 @@ impl<'s> Files<'s> {
             if created.is_empty() {
                 continue;
             }
-            *self.has_symbols_to_combine.get_mut() |= created.iter().any(|it| it.0.is_combined);
+            *self.has_symbols_to_combine.get_mut() |=
+                (created.iter()).any(|it| it.0.kind == TransientKind::Combined);
             counts[file.idx()] = counts[file.idx()].saturating_add(created.len());
             add_transient_symbols(self.modules[file.idx()].trees_mut(), created, self.arena);
         }
@@ -12030,7 +12062,7 @@ impl<'s> Files<'s> {
         // any file with two `export *` reads its declarations, so the importing file can't be a leaf.
         for module in &nested {
             let module = &mut self.modules[module.file.idx()];
-            (module.is_leaf, module.is_read_by_every_task) = (false, false);
+            module.tree_readers = TreeReaders::Referrers;
         }
         self.modules_with_nested_export_collisions = slice_in(&nested, self.arena);
         let rejected = self.rejected_merges.iter();
@@ -12885,10 +12917,9 @@ impl<'s> Files<'s> {
         created.find(|created| created.symbol == symbol.id).copied()
     }
 
-    fn transient_symbol_of_alias(&self, alias: Sym, is_combined: bool) -> Option<Sym> {
+    fn transient_symbol_of_alias(&self, alias: Sym, kind: TransientKind) -> Option<Sym> {
         let mut created = self.trees(alias.file).transient_symbols.iter();
-        let created = created
-            .find(|created| created.alias == alias.id && created.is_combined == is_combined)?;
+        let created = created.find(|created| created.alias == alias.id && created.kind == kind)?;
         Some(Sym {
             file: alias.file,
             id: created.symbol,
@@ -12898,13 +12929,13 @@ impl<'s> Files<'s> {
     /// The result of `resolveESModuleSymbol` for the alias of an `import * as ns`, if it isn't the
     /// module symbol itself.
     pub fn module_clone(&self, originating_import: Sym) -> Option<Sym> {
-        self.transient_symbol_of_alias(originating_import, false)
+        self.transient_symbol_of_alias(originating_import, TransientKind::ModuleClone)
     }
 
     /// The result of `combineValueAndTypeSymbols` for `alias`, if the `export =` value has a
     /// property of that name.
     pub fn combined_symbol(&self, alias: Sym) -> Option<Sym> {
-        self.transient_symbol_of_alias(alias, true)
+        self.transient_symbol_of_alias(alias, TransientKind::Combined)
     }
 
     /// True if `alias`, or an alias on the chain to its target, has a `combined_symbol`. In that
@@ -12936,18 +12967,17 @@ impl<'s> Files<'s> {
     /// `exportTypeLinks.target` of a symbol that `cloneTypeAsModuleType` created.
     pub fn target_of_module_clone(&self, symbol: Sym) -> Option<Sym> {
         let created = self.transient_symbol(symbol)?;
-        (!created.is_combined).then_some(created.target)
+        (created.kind == TransientKind::ModuleClone).then_some(created.target)
     }
 
-    /// The alias that `symbol` was synthesized for, and whether `combineValueAndTypeSymbols`
-    /// created it. Otherwise it is `exportTypeLinks.originatingImport`.
-    pub fn alias_of_transient_symbol(&self, symbol: Sym) -> Option<(Sym, bool)> {
+    /// The alias that `symbol` was synthesized for. For a module clone it is `exportTypeLinks.originatingImport`.
+    pub fn alias_of_transient_symbol(&self, symbol: Sym) -> Option<(Sym, TransientKind)> {
         let created = self.transient_symbol(symbol)?;
         let alias = Sym {
             file: symbol.file,
             id: created.alias,
         };
-        Some((alias, created.is_combined))
+        Some((alias, created.kind))
     }
 
     /// The module that `clone` was created from, unless something was merged into the clone. `getExportsOfModule` does

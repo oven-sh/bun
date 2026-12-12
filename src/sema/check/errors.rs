@@ -427,7 +427,7 @@ impl Checker<'_, '_> {
         self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file
-            && self.files().module(previous).is_leaf
+            && self.files().module(previous).is_leaf()
         {
             self.forget_nodes_of_leaf(previous);
         }
@@ -436,9 +436,9 @@ impl Checker<'_, '_> {
         }
         self.recent_symbol_types.begin_visit();
         self.task
-            .begin_file(file, !self.files().module(file).is_leaf);
+            .begin_file(file, !self.files().module(file).is_leaf());
         self.note_visited_trees(file);
-        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+        if self.keeps_bodies_private && !self.files().module(file).is_leaf() {
             let trees = self.module_trees(file);
             self.task.own.add_private_bodies(file, trees);
         }
@@ -1212,7 +1212,7 @@ impl Checker<'_, '_> {
         // A leaf's HIR is freed after its task.
         if files.options.no_check
             || matches!(decl, Decl::ImportDefault(_))
-            || self.task.file != Some(file) && files.module(file).is_leaf
+            || self.task.file != Some(file) && files.module(file).is_leaf()
             || self.aliases_without_module_member.contains(&alias)
         {
             return None;
@@ -2174,7 +2174,7 @@ impl Checker<'_, '_> {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
                     true => !is_only_alias(),
-                    false => !importer.is_leaf,
+                    false => !importer.is_leaf(),
                 };
                 may_resolve
                     && (importer.imports.iter()).any(|(&(spec, mode), &target)| {

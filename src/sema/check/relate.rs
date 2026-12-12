@@ -752,11 +752,11 @@ pub(super) enum DerivedSig {
     Base = 2,
 }
 
-/// One operand of a comparison.
+/// One operand of a comparison, as an index into the `stacks` of `is_deeply_nested_type`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelationSide {
-    Target,
-    Source,
+    Source = 0,
+    Target = 1,
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -5650,7 +5650,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isDeeplyNestedType`. True if `stack` contains `max_depth` instantiations of the declaration
     /// that `t` is an instantiation of, each created later than the previous one. A homomorphic
     /// mapped type is as deeply nested as the type it's applied to. `stacks` are the source stack
-    /// and the target stack, and `stack` is the source stack if `is_source`. `by_request`: see `is_at_least_as_new`.
+    /// and the target stack, and `stack` is the one of `side`. `by_request`: see `is_at_least_as_new`.
     #[inline]
     pub(super) fn is_deeply_nested_type(
         &mut self,
@@ -5660,7 +5660,7 @@ impl<'p, 's> Checker<'p, 's> {
         max_depth: usize,
         by_request: Option<SigId>,
     ) -> bool {
-        stacks[usize::from(side == RelationSide::Target)].len() >= max_depth
+        stacks[side as usize].len() >= max_depth
             && self.is_deeply_nested_among(t, stacks, side, &[], max_depth, by_request)
     }
 
@@ -5700,7 +5700,7 @@ impl<'p, 's> Checker<'p, 's> {
         max_depth: usize,
         by_request: Option<SigId>,
     ) -> bool {
-        let stack = stacks[usize::from(side == RelationSide::Target)];
+        let stack = stacks[side as usize];
         if stack.len() < max_depth {
             return false;
         }
@@ -6177,7 +6177,7 @@ impl<'p, 's> Checker<'p, 's> {
         side: RelationSide,
         identities: &mut Vec<OnStack>,
     ) -> bool {
-        let (stack, max_depth) = (stacks[usize::from(side == RelationSide::Target)], 3);
+        let (stack, max_depth) = (stacks[side as usize], 3);
         if stack.len() < max_depth {
             cold_path();
             return false;

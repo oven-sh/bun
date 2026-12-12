@@ -2376,8 +2376,7 @@ impl<'s> Checker<'_, 's> {
                     self.check_expression(file, right);
                     match op {
                         BinOp::And | BinOp::Or | BinOp::Nullish => {
-                            let is_and = op == BinOp::And;
-                            self.check_testing_known_truthy_left_operand(file, e, is_and, left)
+                            self.check_testing_known_truthy_left_operand(file, e, op, left)
                         }
                         BinOp::Comma => self.check_comma_operator(file, e, left, right),
                         BinOp::Instanceof => {

@@ -119,13 +119,18 @@ impl Checker<'_, '_> {
         file: FileId,
         s: StmtId,
     ) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Jump {
+            Break,
+            Continue,
+        }
         let hir = self.hir(file);
         if hir.rare_syntax & rare::ODD_JUMP == 0 {
             return false;
         }
-        let (target_label, is_break) = match hir[s].kind {
-            StmtKind::Break(label) => (label, true),
-            StmtKind::Continue(label) => (label, false),
+        let (target_label, jump) = match hir[s].kind {
+            StmtKind::Break(label) => (label, Jump::Break),
+            StmtKind::Continue(label) => (label, Jump::Continue),
             _ => return false,
         };
         let mut current = hir.node(s);
@@ -142,22 +147,24 @@ impl Checker<'_, '_> {
                         && label == target_label
                     {
                         // `continue` can only target labels that are on iteration statements.
-                        return !is_break
+                        return jump == Jump::Continue
                             && !is_iteration_statement(hir, body, true)
                             && self.early_grammar_error_on_node(file, s, 1115, &[]);
                     }
                 }
-                Kind::SwitchStatement if is_break && target_label.is_none() => return false,
+                Kind::SwitchStatement if jump == Jump::Break && target_label.is_none() => {
+                    return false;
+                }
                 _ if target_label.is_none() && kind.is_iteration_statement() => return false,
                 _ => {}
             }
             current = hir.parent(current);
         }
-        let code = match (target_label.is_some(), is_break) {
-            (true, true) => 1116,
-            (true, false) => 1115,
-            (false, true) => 1105,
-            (false, false) => 1104,
+        let code = match (target_label.is_some(), jump) {
+            (true, Jump::Break) => 1116,
+            (true, Jump::Continue) => 1115,
+            (false, Jump::Break) => 1105,
+            (false, Jump::Continue) => 1104,
         };
         self.early_grammar_error_on_node(file, s, code, &[])
     }

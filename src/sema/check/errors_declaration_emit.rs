@@ -2374,7 +2374,7 @@ impl<'p, 's> Checker<'p, 's> {
             .collect();
         // The file being checked is searched even if it's a leaf.
         if let Some(file) = self.task.file
-            && files.module(file).is_leaf
+            && files.module(file).is_leaf()
             && files.module(file).facts.has_module_syntax
         {
             let module = files.file_symbol(file);
@@ -2391,7 +2391,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn is_searched_for_exports(&self, file: FileId) -> bool {
         let module = self.files().module(file);
         // A leaf file doesn't export aliases. The task that checks it frees its HIR (`Files::free_tree`).
-        !module.is_leaf && module.facts.has_module_syntax
+        !module.is_leaf() && module.facts.has_module_syntax
     }
 
     /// `buildExternalModuleContainerIndex`, on the first call for the program.

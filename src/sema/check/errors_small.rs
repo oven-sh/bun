@@ -138,7 +138,7 @@ impl<'p> Checker<'p, '_> {
         &mut self,
         file: FileId,
         e: ExprId,
-        is_and: bool,
+        op: BinOp,
         left: ExprId,
     ) {
         if !self.reports_null_checks(file) {
@@ -152,10 +152,10 @@ impl<'p> Checker<'p, '_> {
             },
             _ => None,
         };
-        if is_and || body.is_some() {
+        if op == BinOp::And || body.is_some() {
             let body = body.unwrap_or(Node::NONE);
             // Each `||` and `??` of a chain in the condition of an `if` comes here with what stands to its left.
-            match !is_and && self.files().is_compile_build() {
+            match op != BinOp::And && self.files().is_compile_build() {
                 true => self.check_known_truthy_types_of_chain(file, left, body),
                 false => self.check_known_truthy_types(file, left, left, body),
             }

@@ -2192,13 +2192,14 @@ impl<'p> Printer<'_, 'p, '_> {
             .rev()
             .find(|local| local.0 == first && meaning == SymFlags::VALUE);
         let there = match parameter {
-            Some(&(_, Some(parameter), _)) => Some(parameter),
-            Some(&(_, None, is_expanded)) => {
-                if here.is_some() && !is_expanded {
+            Some(&(_, FakeScopeParameter::Declared(parameter))) => Some(parameter),
+            Some(&(_, FakeScopeParameter::Instantiated)) => {
+                if here.is_some() {
                     self.report_entity_name(file, node);
                 }
                 return here.is_some();
             }
+            Some(&(_, FakeScopeParameter::Expanded)) => return here.is_some(),
             None => {
                 self.c
                     .note_use_of_tracked_name(at.file, at.scope, first, meaning);

@@ -136,7 +136,8 @@ pub fn check_entry_point_dirs(cwd: &[u8], entry_points: &[Vec<u8>], log: &bun_as
         let path = Path::resolve(&[cwd, path]);
         // Where there is no such directory, the checker is right to read the `\` as a separator.
         let is_unreadable = |dir: &[u8]| {
-            name_with_backslash(dir).is_some() && is_directory(Fd::cwd(), dir).unwrap_or_default()
+            name_with_backslash(dir).is_some()
+                && kind_at(Fd::cwd(), dir) == Some(ExistsAtType::Directory)
         };
         if bun_paths::ancestors(&path).any(is_unreadable) {
             log.add_error_fmt(
@@ -309,7 +310,7 @@ struct Entry {
     len: u32,
     /// `case_insensitive_hash` of its name.
     hash: u32,
-    is_directory: bool,
+    kind: ExistsAtType,
     is_link: bool,
 }
 
@@ -344,7 +345,7 @@ enum Found<'a> {
 }
 
 impl Entries {
-    fn push(&mut self, name: &[u8], is_directory: bool, is_link: bool) {
+    fn push(&mut self, name: &[u8], kind: ExistsAtType, is_link: bool) {
         let (Ok(start), Ok(len)) = (self.names.len().try_into(), name.len().try_into()) else {
             return;
         };
@@ -353,7 +354,7 @@ impl Entries {
             start,
             len,
             hash: case_insensitive_hash(name) as u32,
-            is_directory,
+            kind,
             is_link,
         });
     }
@@ -364,11 +365,11 @@ impl Entries {
         entries.shared_sort_unstable_by(|a, b| {
             (a.hash.cmp(&b.hash))
                 .then_with(|| name(a).cmp(name(b)))
-                .then(a.is_directory.cmp(&b.is_directory))
+                .then((a.kind as u8).cmp(&(b.kind as u8)))
         });
         // An in-memory entry can have the same name as a link on disk.
         entries.dedup_by(|dropped, kept| {
-            let is_same = name(dropped) == name(kept) && dropped.is_directory == kept.is_directory;
+            let is_same = name(dropped) == name(kept) && dropped.kind == kept.kind;
             kept.is_link |= is_same && dropped.is_link;
             is_same
         });
@@ -392,9 +393,12 @@ impl Listing {
             names: self.names.into_vec(),
             entries: self.entries.into_vec(),
         };
-        for (names, is_directory) in [(&more.files, false), (&more.directories, true)] {
+        for (names, kind) in [
+            (&more.files, ExistsAtType::File),
+            (&more.directories, ExistsAtType::Directory),
+        ] {
             for name in names {
-                all.push(name, is_directory, false);
+                all.push(name, kind, false);
             }
         }
         all.finish()
@@ -426,16 +430,16 @@ impl Listing {
 
     /// Returns the files and the directories, each sorted by name.
     fn sorted(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let names_of_kind = |is_directory: bool| {
-            let entries = self
-                .entries
-                .iter()
-                .filter(|it| it.is_directory == is_directory);
+        let names_of_kind = |kind: ExistsAtType| {
+            let entries = self.entries.iter().filter(|it| it.kind == kind);
             let mut names: Vec<Vec<u8>> = entries.map(|it| self.name(it).to_vec()).collect();
             names.shared_sort_unstable();
             names
         };
-        (names_of_kind(false), names_of_kind(true))
+        (
+            names_of_kind(ExistsAtType::File),
+            names_of_kind(ExistsAtType::Directory),
+        )
     }
 }
 
@@ -706,17 +710,17 @@ fn split(path: &[u8]) -> Split<'_> {
     }
 }
 
-/// Returns true if `path` is a directory and false if it's a regular file, following symlinks. Returns `None` if it
-/// doesn't exist or is neither. `FileExists` and `GetAccessibleEntries` only accept regular files, because reading a
-/// FIFO or a device can block forever.
-fn is_directory(directory: Fd, path: &[u8]) -> Option<bool> {
+/// Returns whether `path` is a directory or a regular file, following symlinks. Returns `None` if it doesn't exist or
+/// is neither. `FileExists` and `GetAccessibleEntries` only accept regular files, because reading a FIFO or a device
+/// can block forever.
+fn kind_at(directory: Fd, path: &[u8]) -> Option<ExistsAtType> {
     let path = &Path::from(path);
     if cfg!(windows) {
-        return Some(bun_sys::exists_at_type(directory, path).ok()? == ExistsAtType::Directory);
+        return bun_sys::exists_at_type(directory, path).ok();
     }
     match bun_sys::kind_from_mode(bun_sys::fstatat(directory, path).ok()?.st_mode as _) {
-        EntryKind::Directory => Some(true),
-        EntryKind::File => Some(false),
+        EntryKind::Directory => Some(ExistsAtType::Directory),
+        EntryKind::File => Some(ExistsAtType::File),
         _ => None,
     }
 }
@@ -906,7 +910,7 @@ impl Disk {
         // An entry that its parent doesn't list doesn't exist, so no system call is needed.
         if let Directory::Listed(listing) = parent
             && let Some(found) = self.find_in(listing, split(path).name)
-            && !matches!(found, Some((_, true)))
+            && !matches!(found, Some((_, ExistsAtType::Directory)))
         {
             return Directory::Missing;
         }
@@ -925,31 +929,31 @@ impl Disk {
         }
     }
 
-    /// For a path that `already_read` adds, returns whether it's a directory.
-    fn find_in_memory(&self, path: &[u8]) -> Option<bool> {
+    /// For a path that `already_read` adds, returns its kind.
+    fn find_in_memory(&self, path: &[u8]) -> Option<ExistsAtType> {
         let Split { parent, name } = split(path);
         let names = self.in_memory_entries_of(parent)?;
         if name.is_empty() {
-            return Some(true);
+            return Some(ExistsAtType::Directory);
         }
         let has = |names: &[Vec<u8>]| {
             let mut names = names.iter();
             names.any(|it| is_same_path(it, name, self.case_sensitivity))
         };
         if has(&names.files) {
-            return Some(false);
+            return Some(ExistsAtType::File);
         }
-        has(&names.directories).then_some(true)
+        has(&names.directories).then_some(ExistsAtType::Directory)
     }
 
     /// Checks the in-memory entries first, then queries the system, which doesn't know about them.
-    fn query_is_directory(&self, path: &[u8]) -> Option<bool> {
+    fn query_kind(&self, path: &[u8]) -> Option<ExistsAtType> {
         self.find_in_memory(path)
-            .or_else(|| is_directory(Fd::cwd(), to_syscall_path(&with_root(path))?))
+            .or_else(|| kind_at(Fd::cwd(), to_syscall_path(&with_root(path))?))
     }
 
     /// `None`: the system has to be queried.
-    fn find(&self, path: &[u8]) -> Option<Option<(&[u8], bool)>> {
+    fn find(&self, path: &[u8]) -> Option<Option<(&[u8], ExistsAtType)>> {
         let Split { parent, name } = split(path);
         if name.is_empty() || Self::is_never_listed(parent) {
             return None;
@@ -966,11 +970,15 @@ impl Disk {
     /// file system does, since a project can span several. Or the name has non-ASCII letters, which a file system folds
     /// and normalizes by its own rules: for APFS, U+017F is `s`, and a composed letter equals the decomposed one,
     /// case-sensitive or not. Or it may be a short name.
-    fn find_in<'a>(&self, listing: &'a Listing, name: &[u8]) -> Option<Option<(&'a [u8], bool)>> {
+    fn find_in<'a>(
+        &self,
+        listing: &'a Listing,
+        name: &[u8],
+    ) -> Option<Option<(&'a [u8], ExistsAtType)>> {
         match listing.look_up(name) {
             Found::DifferentCase(_) if self.case_sensitivity == CaseSensitivity::Sensitive => None,
             Found::Exact(entry) | Found::DifferentCase(entry) => {
-                Some(Some((listing.name(entry), entry.is_directory)))
+                Some(Some((listing.name(entry), entry.kind)))
             }
             Found::Nothing if !name.is_ascii() || looks_like_short_name(name) => None,
             Found::Nothing => Some(None),
@@ -1109,21 +1117,24 @@ fn list(path: &[u8]) -> Directory {
             },
             _ => false,
         };
-        let is_dir = match entry.kind {
-            EntryKind::Directory => true,
+        let kind = match entry.kind {
+            EntryKind::Directory => ExistsAtType::Directory,
             // A symlink has to be followed, unless the listing already tells what it points to. It may be dangling.
             EntryKind::SymLink | EntryKind::Unknown => {
-                let known = entry.link_is_directory();
-                match known.or_else(|| is_directory(directory.fd(), name)) {
-                    Some(is_dir) => is_dir,
+                let known = entry.link_is_directory().map(|it| match it {
+                    true => ExistsAtType::Directory,
+                    false => ExistsAtType::File,
+                });
+                match known.or_else(|| kind_at(directory.fd(), name)) {
+                    Some(kind) => kind,
                     None => continue,
                 }
             }
-            EntryKind::File => false,
+            EntryKind::File => ExistsAtType::File,
             // A FIFO, socket or device.
             _ => continue,
         };
-        listing.push(name, is_dir, is_link);
+        listing.push(name, kind, is_link);
     }
     Directory::Listed(listing.finish())
 }
@@ -1639,8 +1650,8 @@ impl UncachedDisk<'_> {
         }
     }
 
-    fn is_directory(path: &[u8]) -> Option<bool> {
-        is_directory(Fd::cwd(), to_syscall_path(&with_root(path))?)
+    fn kind_at(path: &[u8]) -> Option<ExistsAtType> {
+        kind_at(Fd::cwd(), to_syscall_path(&with_root(path))?)
     }
 }
 
@@ -1657,10 +1668,10 @@ impl Host for UncachedDisk<'_> {
         }
     }
     fn is_file(&self, path: &[u8]) -> bool {
-        Self::is_directory(path) == Some(false)
+        Self::kind_at(path) == Some(ExistsAtType::File)
     }
     fn is_dir(&self, path: &[u8]) -> bool {
-        Self::is_directory(path) == Some(true)
+        Self::kind_at(path) == Some(ExistsAtType::Directory)
     }
     fn realpath(&self, path: &[u8]) -> Vec<u8> {
         Disk::query_real_path(path)
@@ -1813,8 +1824,8 @@ impl Host for Disk {
             return self.bundled(path).is_some();
         }
         match self.find(path) {
-            Some(found) => matches!(found, Some((_, false))),
-            None => self.query_is_directory(path) == Some(false),
+            Some(found) => matches!(found, Some((_, ExistsAtType::File))),
+            None => self.query_kind(path) == Some(ExistsAtType::File),
         }
     }
     fn is_dir(&self, path: &[u8]) -> bool {
@@ -1822,8 +1833,8 @@ impl Host for Disk {
             return path == BUNDLED_LIBS && self.bundled_libs.is_some();
         }
         match self.find(path) {
-            Some(found) => matches!(found, Some((_, true))),
-            None => self.query_is_directory(path) == Some(true),
+            Some(found) => matches!(found, Some((_, ExistsAtType::Directory))),
+            None => self.query_kind(path) == Some(ExistsAtType::Directory),
         }
     }
     fn realpath(&self, path: &[u8]) -> Vec<u8> {

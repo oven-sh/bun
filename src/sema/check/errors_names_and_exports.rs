@@ -9,7 +9,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
 use crate::bind::{PatParent, ScopeId, SymbolId};
-use crate::program::TypeOnlyKind;
+use crate::program::{TransientKind, TypeOnlyKind};
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -404,7 +404,7 @@ pub(super) fn fully_qualified_name(
     containing_location: Option<Enclosing>,
 ) -> Vec<u8> {
     // `combineValueAndTypeSymbols`: `result.Parent` is that of the value symbol, if it has one.
-    if let Some((alias, true)) = c.files().alias_of_transient_symbol(sym)
+    if let Some((alias, TransientKind::Combined)) = c.files().alias_of_transient_symbol(sym)
         && let Some((object, name)) = c.symbol_from_variable(alias)
         && let (qualified, true) = fully_qualified_name_of_property(c, object, name)
     {

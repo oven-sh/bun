@@ -6,8 +6,9 @@
 //!   body of an arrow function.
 //! - The message: something is missing, something is in excess, or just that the type isn't assignable.
 
+use super::errors_iteration::ContextualParamType;
 use super::explain::NOWHERE;
-use super::explain_relation::RelationDiagnostic;
+use super::explain_relation::{ExplainedRelation, RelationDiagnostic};
 use super::relate::Relation;
 use super::related::FileSpan;
 use super::*;
@@ -560,7 +561,9 @@ impl Checker<'_, '_> {
         // A binding pattern is compared with `getWidenedTypeForVariableLikeDeclaration`, not with a symbol's type. The
         // adjustments of `assignContextualParameterTypes` and `assignParameterType` only reach the symbol's type.
         let index = (p.0 - hir[func].params.start) as usize;
-        let (Some(ty), _) = self.contextual_param_type_at_check(file, func, index) else {
+        let (ContextualParamType::AsChecked(ty) | ContextualParamType::Instantiated(ty)) =
+            self.contextual_param_type_at_check(file, func, index)
+        else {
             return resolved;
         };
         let ty = if is_optional { self.optional(ty) } else { ty };
@@ -2055,11 +2058,12 @@ impl Checker<'_, '_> {
         error_span: FileSpan,
     ) -> bool {
         let relation = Relation::Assignable;
-        let (is_related, diagnostic) =
-            self.relation_diagnostic(source, target, relation, error_span, Some(2684));
-        let Some(diagnostic) = diagnostic else {
-            return is_related;
-        };
+        let diagnostic =
+            match self.relation_diagnostic(source, target, relation, error_span, Some(2684)) {
+                ExplainedRelation::Related => return true,
+                ExplainedRelation::Unrelated(None) => return false,
+                ExplainedRelation::Unrelated(Some(diagnostic)) => diagnostic,
+            };
         let RelationDiagnostic {
             at,
             mut lines,

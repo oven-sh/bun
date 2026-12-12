@@ -2922,8 +2922,7 @@ impl<'p, 's> Checker<'p, 's> {
         reference.has_key
     }
 
-    /// `isMatchingReference` of `e` and the first `len` steps of `reference`. The source is the
-    /// reference, or `e` if `is_source`.
+    /// `isMatchingReference` of `e` and the first `len` steps of `reference`. `side` is that of `e`.
     fn matches_prefix(
         &mut self,
         reference: &Reference,

@@ -1512,7 +1512,7 @@ impl<'s> Checker<'_, 's> {
         for &entry in &cycles.0 {
             let has_tree = |file: FileId| {
                 let files = self.files();
-                !files.module(file).is_leaf
+                !files.module(file).is_leaf()
                     || files.bound(file).symbols.len() > 0
                     || !files.hir(file).stmts.is_empty()
             };

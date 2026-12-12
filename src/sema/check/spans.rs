@@ -482,14 +482,24 @@ fn jsx_string_end(text: &[u8], at: usize) -> usize {
         .map_or(text.len(), |end| at + end + 2)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemplateTextEnd {
+    /// `` ` ``, or the end of the file.
+    Tail,
+    /// `${`
+    Substitution,
+}
+
 /// `scanTemplateAndSetTokenValue`, starting inside a template's text. Returns the end of the text,
-/// past the `` ` `` or `${`, and true if it ended with `${`.
-pub(super) fn template_text(text: &[u8], mut at: usize) -> (usize, bool) {
+/// past the `` ` `` or `${`.
+pub(super) fn template_text(text: &[u8], mut at: usize) -> (usize, TemplateTextEnd) {
     loop {
         match text.get(at) {
-            None => return (text.len(), false),
-            Some(b'`') => return (at + 1, false),
-            Some(b'$') if text.get(at + 1) == Some(&b'{') => return (at + 2, true),
+            None => return (text.len(), TemplateTextEnd::Tail),
+            Some(b'`') => return (at + 1, TemplateTextEnd::Tail),
+            Some(b'$') if text.get(at + 1) == Some(&b'{') => {
+                return (at + 2, TemplateTextEnd::Substitution);
+            }
             Some(b'\\') => at += 2,
             Some(_) => at += 1,
         }
@@ -923,12 +933,12 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                 expression_can_start = true;
             }
             b'}' if open.last() == Some(&b'`') => {
-                let (end, is_substitution) = template_text(text, at + 1);
-                if !is_substitution {
+                let (end, ends_with) = template_text(text, at + 1);
+                if ends_with == TemplateTextEnd::Tail {
                     open.pop();
                 }
                 at = end;
-                expression_can_start = is_substitution;
+                expression_can_start = ends_with == TemplateTextEnd::Substitution;
             }
             b')' | b']' | b'}' => {
                 at += 1;
@@ -947,12 +957,12 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                 expression_can_start = false;
             }
             b'`' => {
-                let (end, is_substitution) = template_text(text, at + 1);
-                if is_substitution {
+                let (end, ends_with) = template_text(text, at + 1);
+                if ends_with == TemplateTextEnd::Substitution {
                     open.push(b'`');
                 }
                 at = end;
-                expression_can_start = is_substitution;
+                expression_can_start = ends_with == TemplateTextEnd::Substitution;
             }
             b'/' if expression_can_start => {
                 at = regex_end(text, at);
@@ -1038,15 +1048,20 @@ impl<'a, 's> Spans<'a, 's> {
         }
     }
 
-    /// `LanguageVariantJSX`
-    fn is_jsx(self) -> bool {
-        matches!(self.hir.kind, FileKind::Tsx | FileKind::Json) || self.hir.is_js
+    fn language_variant(self) -> LanguageVariant {
+        match matches!(self.hir.kind, FileKind::Tsx | FileKind::Json) || self.hir.is_js {
+            true => LanguageVariant::Jsx,
+            false => LanguageVariant::Standard,
+        }
     }
 
     /// `close_from`: `at` is directly inside brackets, and the result is the position after the
     /// matching `closer`.
     fn close(self, at: usize, closer: u8) -> usize {
-        let jsx_depth = if self.is_jsx() { MAX_JSX_DEPTH } else { 0 };
+        let jsx_depth = match self.language_variant() {
+            LanguageVariant::Jsx => MAX_JSX_DEPTH,
+            LanguageVariant::Standard => 0,
+        };
         close_from(self.text, at, closer, jsx_depth)
     }
 
@@ -1062,15 +1077,7 @@ impl<'a, 's> Spans<'a, 's> {
 
     /// `GetRangeOfTokenAtPosition`
     fn token(self, at: usize) -> usize {
-        token_end(
-            self.text,
-            at,
-            if self.is_jsx() {
-                LanguageVariant::Jsx
-            } else {
-                LanguageVariant::Standard
-            },
-        )
+        token_end(self.text, at, self.language_variant())
     }
 
     /// `Loc.End()` of a diagnostic stored with `start` and `end` (`hir::Diagnostic::end`).

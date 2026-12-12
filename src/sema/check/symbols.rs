@@ -9,7 +9,7 @@ use super::shape::{SpreadSymbolOptions, assignment_declaration};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent, ScopeId, UNREACHABLE};
 use crate::check::services::SignatureKind;
-use crate::program::{EntityNameLookup, alias_like_expression};
+use crate::program::{EntityNameLookup, TransientKind, alias_like_expression};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -21,6 +21,13 @@ pub(super) struct WideningContext<'p> {
     resolved_properties: Option<Rc<[&'p Prop<'p>]>>,
     child_contexts: FxHashMap<Atom, usize>,
     widened_types: FxHashMap<TypeId, TypeId>,
+}
+
+/// The result of `checkAndAggregateReturnExpressionTypes`.
+enum ReturnExpressionTypes {
+    /// The function never returns.
+    Never,
+    Types(SmallVec<[TypeId; 4]>),
 }
 
 /// The result of `resolveAlias`.
@@ -1102,13 +1109,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `cloneTypeAsModuleType` assigns the type of the symbol it creates. A symbol created by
         // `combineValueAndTypeSymbols` has the type of the value.
-        if let Some((alias, is_combined)) = self.files().alias_of_transient_symbol(sym)
-            && let Some(ty) = if is_combined {
-                self.symbol_from_variable(alias).map(|(object, name)| {
-                    self.type_of_alias_target(AliasTarget::Property(object, name, None))
-                })
-            } else {
-                self.type_of_namespace_import(alias)
+        if let Some((alias, kind)) = self.files().alias_of_transient_symbol(sym)
+            && let Some(ty) = match kind {
+                TransientKind::Combined => {
+                    self.symbol_from_variable(alias).map(|(object, name)| {
+                        self.type_of_alias_target(AliasTarget::Property(object, name, None))
+                    })
+                }
+                TransientKind::ModuleClone => self.type_of_namespace_import(alias),
             }
         {
             return ty;
@@ -1775,10 +1783,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// The `valueSymbol` of a `combined` symbol, if it's an alias. `combined` is then an alias for its target too.
     pub(super) fn alias_in_combined_symbol(&mut self, combined: Sym) -> Option<Sym> {
         let files = self.files();
-        let (import, is_combined) = files.alias_of_transient_symbol(combined)?;
-        if !is_combined {
+        let (import, TransientKind::Combined) = files.alias_of_transient_symbol(combined)? else {
             return None;
-        }
+        };
         let (object, name) = self.symbol_from_variable(import)?;
         let symbol = self.symbol_declaring_property(object, name)?;
         files.is_non_local_alias(symbol).then_some(symbol)
@@ -5723,47 +5730,54 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             FnBody::Block(_) => {
-                let (types, is_never_returning) =
+                let aggregated =
                     self.check_and_aggregate_return_expression_types(file, func, check_mode);
                 let returns_promise = is_async && !is_generator;
-                if is_never_returning {
-                    // "For an async function, the return type will not be never, but rather a Promise for never."
-                    if returns_promise {
-                        let error_node = self.span_of_signature_declaration(file, func);
-                        return self.create_promise_return_type(
-                            error_node,
-                            PromiseSite::AsyncFunction,
-                            TypeId::NEVER,
-                        );
+                match aggregated {
+                    ReturnExpressionTypes::Never => {
+                        // "For an async function, the return type will not be never, but rather a Promise for never."
+                        if returns_promise {
+                            let error_node = self.span_of_signature_declaration(file, func);
+                            return self.create_promise_return_type(
+                                error_node,
+                                PromiseSite::AsyncFunction,
+                                TypeId::NEVER,
+                            );
+                        }
+                        TypeId::NEVER
                     }
-                    TypeId::NEVER
-                } else if types.is_empty() {
-                    // `undefinedType` if the contextual return type includes `undefined`. A
-                    // generator that returns nothing returns `void`, regardless of the contextual
-                    // type.
-                    let expected = if is_generator {
-                        None
-                    } else {
-                        self.declared_or_contextual_return_type(file, func, ContextFlags::empty())
-                    };
-                    let expected = expected.map(|t| self.unwrap_return_type(file, func, t));
-                    let returned =
-                        if expected.is_some_and(|t| self.is_some_type_of_kind(t, tf::UNDEFINED)) {
+                    ReturnExpressionTypes::Types(types) if types.is_empty() => {
+                        // `undefinedType` if the contextual return type includes `undefined`. A
+                        // generator that returns nothing returns `void`, regardless of the contextual
+                        // type.
+                        let expected = if is_generator {
+                            None
+                        } else {
+                            self.declared_or_contextual_return_type(
+                                file,
+                                func,
+                                ContextFlags::empty(),
+                            )
+                        };
+                        let expected = expected.map(|t| self.unwrap_return_type(file, func, t));
+                        let returned = if expected
+                            .is_some_and(|t| self.is_some_type_of_kind(t, tf::UNDEFINED))
+                        {
                             TypeId::UNDEFINED
                         } else {
                             TypeId::VOID
                         };
-                    if returns_promise {
-                        let error_node = self.span_of_signature_declaration(file, func);
-                        return self.create_promise_return_type(
-                            error_node,
-                            PromiseSite::AsyncFunction,
-                            returned,
-                        );
+                        if returns_promise {
+                            let error_node = self.span_of_signature_declaration(file, func);
+                            return self.create_promise_return_type(
+                                error_node,
+                                PromiseSite::AsyncFunction,
+                                returned,
+                            );
+                        }
+                        returned
                     }
-                    returned
-                } else {
-                    self.union_reduced(&types)
+                    ReturnExpressionTypes::Types(types) => self.union_reduced(&types),
                 }
             }
         };
@@ -5942,14 +5956,13 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.instantiate_contextual_type(returned, file, owner, ContextFlags::empty()))
     }
 
-    /// `checkAndAggregateReturnExpressionTypes`: the types of the returned expressions, and whether
-    /// the function never returns.
+    /// `checkAndAggregateReturnExpressionTypes`
     fn check_and_aggregate_return_expression_types(
         &mut self,
         file: FileId,
         func: FnId,
         check_mode: CheckMode,
-    ) -> (SmallVec<[TypeId; 4]>, bool) {
+    ) -> ReturnExpressionTypes {
         let hir = self.hir(file);
         let f = &hir[func];
         let info = self.bound(file).fns[func.idx()];
@@ -6005,7 +6018,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 self.discard_task_unless_first();
             }
-            return (aggregated_types, true);
+            return ReturnExpressionTypes::Never;
         }
         if self.p.files.options.strict_null_checks
             && !aggregated_types.is_empty()
@@ -6014,7 +6027,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             aggregated_types.push(TypeId::UNDEFINED);
         }
-        (aggregated_types, false)
+        ReturnExpressionTypes::Types(aggregated_types)
     }
 
     /// `checkAndAggregateReturnExpressionTypes`: "Bare calls to this same function don't contribute

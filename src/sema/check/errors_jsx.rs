@@ -211,12 +211,12 @@ impl Checker<'_, '_> {
             } else {
                 None
             };
-            for (name, start, is_closing) in [
-                (opening_name, start, false),
-                (closing_name, element.close_pos, true),
+            for (name, start, end) in [
+                (opening_name, start, end),
+                (closing_name, element.close_pos, element.end),
             ] {
                 let Some(name) = name else { continue };
-                let at = (file, start, if is_closing { element.end } else { end });
+                let at = (file, start, end);
                 match self.jsx_type(file, hir.node(e), known::IntrinsicElements) {
                     None if no_implicit_any => {
                         self.error_at(at, 7026, &[Arg::Bytes(b"IntrinsicElements")]);
@@ -1278,7 +1278,7 @@ pub(super) fn jsx_namespace(
     jsx_factory_entity(options, atoms, hir, factory)[0]
 }
 
-/// `getJsxFactoryEntity`, returned as its identifiers from left to right. If `is_local`, `localJsxFactory` is
+/// `getJsxFactoryEntity`, returned as its identifiers from left to right. For an element, `localJsxFactory` is
 /// considered, which is the `@jsx` pragma if it parses.
 fn jsx_factory_entity(
     options: &Options,

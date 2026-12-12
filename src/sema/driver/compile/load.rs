@@ -297,7 +297,7 @@ fn free_unread_leaves(files: &Files<'_>, host: &dyn CodeHost) {
     let is_unread = |&file: &FileId| {
         let module = files.module(file);
         let is_source = matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx);
-        module.is_leaf && is_source && !files.is_compiled(file)
+        module.is_leaf() && is_source && !files.is_compiled(file)
     };
     let file_ids: Vec<FileId> = (0..files.modules.len())
         .map(|index| FileId(index as u32))

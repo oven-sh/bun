@@ -2,9 +2,9 @@
 //! checks the file parses, binds and links all of it, so its trees exist for no longer than that task.
 
 use super::{
-    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Sym, WHOLE_COMPONENT,
-    add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested, keep_list,
-    rename_private_names, slice_in,
+    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Sym, TransientKind,
+    WHOLE_COMPONENT, add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested,
+    keep_list, rename_private_names, slice_in,
 };
 use crate::bind::{BindExtent, Decl, SymFlags, SymbolId};
 use crate::hir::ArenaFew;
@@ -96,7 +96,10 @@ impl<'s> Files<'s> {
         });
 
         let created = self.transient_symbols_of(file, self.transient_candidates_of(file));
-        if created.iter().any(|it| it.0.is_combined) {
+        if created
+            .iter()
+            .any(|it| it.0.kind == TransientKind::Combined)
+        {
             self.has_symbols_to_combine.store(true, Ordering::Relaxed);
         }
         // SAFETY: caller contract, and `created` doesn't borrow from the trees of `file`.

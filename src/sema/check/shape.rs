@@ -494,7 +494,7 @@ pub(super) enum MembersInPlace {
 enum MemberResolution {
     /// `resolveAnonymousTypeMembers`
     Anonymous,
-    /// `resolveObjectTypeMembers`
+    /// `resolveObjectTypeMembers`, which assigns nothing until it has the index infos.
     Reference,
 }
 
@@ -502,7 +502,6 @@ enum MemberResolution {
 pub(super) struct IndexInfosInInstantiation<'p> {
     /// The type whose members are being resolved.
     pub(super) ty: TypeId,
-    /// The call is `resolveObjectTypeMembers`, which assigns nothing until it has the index infos.
     resolution: MemberResolution,
     /// The members that an inner call for a reference has assigned.
     assigned: Option<Built<'p>>,
@@ -4889,7 +4888,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.base_constructors(class, false).1
     }
 
-    /// `getWidenedProperty` (`is_widening`) and `transformTypeOfMembers` call `getTypeOfSymbol` for
+    /// `getWidenedProperty` and `transformTypeOfMembers` call `getTypeOfSymbol` for
     /// the properties of the object literal type `ty`, and continue with each property's type. Here
     /// a property is widened or made regular when it's read (`PropFlags::WIDEN`,
     /// `PropFlags::REGULAR`). By then `checkObjectLiteral` has resolved the type of each of the

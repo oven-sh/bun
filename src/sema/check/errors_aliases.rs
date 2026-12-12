@@ -325,7 +325,7 @@ impl Checker<'_, '_> {
         let logged = self.task.diagnostics.len();
         for &file in files.iter().rev() {
             // Nothing that mentions a leaf may be published. Such a program has none (`Files::load_in_scope`).
-            debug_assert!(!self.files().module(file).is_leaf);
+            debug_assert!(!self.files().module(file).is_leaf());
             if self.keeps_bodies_private {
                 let trees = self.module_trees(file);
                 self.task.own.add_private_bodies(file, trees);
@@ -652,7 +652,7 @@ impl Checker<'_, '_> {
         let files = self.files();
         self.are_module_exports_checked(module, file)
             || files.files_with_alias_from_exports_of(module).any(|other| {
-                (other == file || !files.module(other).is_leaf)
+                (other == file || !files.module(other).is_leaf())
                     && self.is_checked_no_later_than(other, file)
             })
     }

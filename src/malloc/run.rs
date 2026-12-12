@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicU64;
 
 use crate::arena::{self, Contents, Span};
 use crate::cell::Plain;
-use crate::class::{self, CLASSES, SLAB_CLASSES, SLICE, SLICE_SHIFT, unit_shift};
+use crate::class::{self, RUN_CLASSES, SLAB_CLASSES, SLICE, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
@@ -30,6 +30,12 @@ const LONGEST: usize = 16;
 #[inline(always)]
 fn without(continues: u64, starts: u64) -> u64 {
     continues & continues.wrapping_add((starts << 1) & continues)
+}
+
+/// Where blocks of a fixed length may start, so that none ever overlaps two that were there before.
+#[inline(always)]
+fn fixed_starts(length: usize) -> u64 {
+    (0..64 / length).map(|it| 1 << (it * length)).sum()
 }
 
 /// One for each length from `SHORTEST`: only the first page of a bin is tried, and one that did not fit would hide the rest.
@@ -86,6 +92,13 @@ impl Runs {
         (unit < 64).then(|| ((STARTS * 64 + unit) as u16, self.size_at(unit)))
     }
 
+    /// The start of the last block that begins at `offset` or before.
+    pub(crate) fn start_of_block(self, offset: usize) -> Option<usize> {
+        let up_to = u64::MAX >> (63 - (offset >> self.shift()).min(63));
+        let unit = (self.page.used(STARTS) & up_to).checked_ilog2()?;
+        Some(self.page.start() + ((unit as usize) << self.shift()))
+    }
+
     pub(crate) fn blocks(self) -> impl Iterator<Item = (usize, usize)> {
         let block = move |unit| {
             (
@@ -101,6 +114,12 @@ impl Runs {
     pub(crate) fn destination(self) -> Option<List> {
         let occupied = Some(self.occupied()).filter(|&it| it != 0)?;
         let free = self.words()[EXISTS].get() & !occupied;
+        if let Some(length) = class::fixed_length(self.class.into()) {
+            return Some(match free & fixed_starts(length) {
+                0 => List::FULL,
+                _ => List::of_runs(self.class.into(), 0),
+            });
+        }
         Some(match bits::runs(free).map(|it| it.len()).max() {
             None => List::FULL,
             Some(length) => List::of_runs(self.class.into(), bin_of(length.min(LONGEST))),
@@ -143,7 +162,10 @@ impl Runs {
         );
         let free = words[EXISTS].get() & !(starts | continues);
         let mut unit = bits::first(free & aligned)?;
-        if (((free & resident) >> unit).trailing_ones() as usize) < length {
+        if class::fixed_length(self.class.into()).is_some() {
+            let cells = free & fixed_starts(length);
+            unit = bits::first(cells & resident).or_else(|| bits::first(cells))?;
+        } else if (((free & resident) >> unit).trailing_ones() as usize) < length {
             let fits = Some(bits::run_starts(free, length) & aligned).filter(|&it| it != 0)?;
             unit = bits::first(bits::run_starts(free & resident, length) & aligned)
                 .or_else(|| bits::first(fits))?;
@@ -173,7 +195,11 @@ impl Runs {
     pub(crate) fn resize(self, shard: &Shard, found: Found, size: usize) -> Option<usize> {
         let (page, shift) = (self.page, self.shift());
         let (unit, length) = (found.index as usize % 64, size.div_ceil(1 << shift));
-        if !page.thread.is(shard.thread.get()?) || !(SHORTEST..=64 - unit).contains(&length) {
+        let is_fixed = class::fixed_length(self.class.into()).is_some();
+        if is_fixed
+            || !page.thread.is(shard.thread.get()?)
+            || !(SHORTEST..=64 - unit).contains(&length)
+        {
             return None;
         }
         page.merge_all();
@@ -287,7 +313,10 @@ impl Runs {
 #[inline(always)]
 pub(crate) fn allocate(shard: &Shard, class: usize, size: usize) -> Option<Block> {
     let (cursor, shift) = (shard.cursor(class), unit_shift(class));
-    let length = (size.saturating_sub(1) >> shift) + 1;
+    let length = match class::fixed_length(class) {
+        Some(length) => length,
+        None => (size.saturating_sub(1) >> shift) + 1,
+    };
     let block = loop {
         let current = cursor.page.get_relaxed();
         match current.and_then(|page| Runs::of(page, class).carve(length, !0)) {
@@ -331,7 +360,8 @@ fn carve_in_any_page(
 #[cold]
 #[inline(never)]
 pub(crate) fn allocate_in_gap(shard: &Shard, size: usize, align: usize) -> Option<Block> {
-    (class::of(size, 1).max(SLAB_CLASSES)..CLASSES).find_map(|class| {
+    // Not the classes of a fixed length: an address of a typed heap is for blocks of one size.
+    (class::of(size, 1).max(SLAB_CLASSES)..SLAB_CLASSES + RUN_CLASSES).find_map(|class| {
         let shift = unit_shift(class);
         let (length, step) = (size.div_ceil(1 << shift), align.div_ceil(1 << shift));
         let aligned = !0 / bits::below(step);
@@ -361,9 +391,16 @@ fn switch_page(
 ) -> bool {
     let fits = |page: &'static Page| {
         let runs = Runs::of(page, class);
-        runs.fits(length, aligned(runs))
+        match class::fixed_length(class) {
+            Some(length) => runs.fits(1, fixed_starts(length)),
+            None => runs.fits(length, aligned(runs)),
+        }
     };
-    let lists = (bin_of(length)..BINS).map(|bin| List::of_runs(class, bin));
+    let bins = match class::fixed_length(class) {
+        Some(_) => 0..1,
+        None => bin_of(length)..BINS,
+    };
+    let lists = bins.map(|bin| List::of_runs(class, bin));
     shard.switch_page(class, lists, fits).is_some()
 }
 
@@ -381,7 +418,10 @@ fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
 #[inline(always)]
 fn add_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
     let per_slice = 1 << (SLICE_SHIFT - unit_shift(class));
-    let least = length.div_ceil(per_slice);
+    let least = match class::fixed_length(class) {
+        Some(_) => 64 / per_slice,
+        None => length.div_ceil(per_slice),
+    };
     let growth = shard.cursor(class).pages_added.get().min(4);
     let (page, contents) = shard.add_page(class, least, (least << growth).min(64 / per_slice))?;
     let records = map::records(page.start(), page.slices.get().into());

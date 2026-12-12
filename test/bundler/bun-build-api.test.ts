@@ -122,6 +122,29 @@ describe("Bun.build", () => {
   );
 
   test.concurrent.each([
+    ["beside it", "lib/base.json", "./base.json", "./src/*"],
+    ["outside of it", "base.json", "../base.json", "./lib/src/*"],
+  ])("--preserve-symlinks: a linked package extends a tsconfig %s", async (_, base, name, sources) => {
+    using dir = tempDir("bun-build-api-linked-tsconfig", {
+      "app/entry.js": `import "lib";`,
+      "app/node_modules/peer/index.js": `export default "peer";`,
+      [base]: JSON.stringify({
+        compilerOptions: { paths: { "@/*": [sources], "/abs/*": [sources] }, jsx: "react", jsxFactory: "String" },
+      }),
+      "lib/tsconfig.json": JSON.stringify({ extends: name }),
+      "lib/src/state.ts": `export default {};`,
+      "lib/index.tsx": `
+        import a from "./src/state"; import b from "@/state"; import c from "/abs/state"; import peer from "peer";
+        const [d] = Object.values(import.meta.glob("@/*.ts", { eager: true, import: "default" }));
+        console.log(JSON.stringify([a === b, a === c, a === d, peer, <p />]));`,
+    });
+    symlinkSync(join(String(dir), "lib"), join(String(dir), "app/node_modules/lib"), "junction");
+    const [entry, out] = [join(String(dir), "app/entry.js"), join(String(dir), "out.js")];
+    expect(await bunRun(["build", "--preserve-symlinks", entry, "--outfile", out])).toMatchObject({ stderr: "" });
+    expect(await bunRun([out])).toMatchObject({ stdout: `[true,true,true,"peer","p"]`, exitCode: 0 });
+  });
+
+  test.concurrent.each([
     ["--asset-naming=[dir]/[name].[ext]", ["a.png", "entry.js"]],
     ["--no-bundle", ["entry.js"]],
   ])("--preserve-symlinks %s with a link as the root", async (flag, written) => {

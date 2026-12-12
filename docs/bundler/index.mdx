@@ -972,7 +972,7 @@ Controls whether package dependencies are included in the bundle. Possible value
 
 ### preserveSymlinks
 
-By default the bundler follows a symlink to the real path of the file, and resolves that file's imports from there. With `preserveSymlinks: true` (`--preserve-symlinks`) it resolves them from where the link is, like the [Node.js flag](https://nodejs.org/api/cli.html#--preserve-symlinks). A file that is reached through two links is then bundled twice.
+By default the bundler follows a symlink to the real path of the file, and resolves that file's imports from there. With `preserveSymlinks: true` (`--preserve-symlinks`) it resolves them from where the link is, like the [Node.js flag](https://nodejs.org/api/cli.html#--preserve-symlinks). A file that is reached through two links is then bundled twice. A linked folder keeps the `tsconfig.json` of its real path.
 
 ### naming
 

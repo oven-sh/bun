@@ -824,13 +824,55 @@ impl<'a> Resolver<'a> {
         let Some(dir_info) = self.dir_info_cached(source_dir).ok().flatten() else {
             return MatchStatus::NotFound;
         };
-        let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) else {
-            return MatchStatus::NotFound;
-        };
-        if tsconfig.paths.count() == 0 {
-            return MatchStatus::NotFound;
+        match self.match_paths_of_dir(dir_info, import_path, kind, out) {
+            Some(_) => MatchStatus::Success,
+            None => MatchStatus::NotFound,
         }
-        self.match_tsconfig_paths(&tsconfig, import_path, kind, kind.is_entry_point(), out)
+    }
+
+    /// The tsconfig whose `paths` led to `out`.
+    fn match_paths_of_dir(
+        &mut self,
+        dir_info: DirInfoRef,
+        import_path: &[u8],
+        kind: ast::ImportKind,
+        out: &mut MatchResult,
+    ) -> Option<TSConfigRef> {
+        for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
+            if let Some(tsconfig) = dir.and_then(|dir| self.enclosing_tsconfig_json(dir))
+                && tsconfig.paths.count() > 0
+                && self
+                    .match_tsconfig_paths(&tsconfig, import_path, kind, kind.is_entry_point(), out)
+                    .is_success()
+            {
+                self.keep_behind_preserved_link(dir_info, out);
+                return Some(tsconfig);
+            }
+        }
+        None
+    }
+
+    /// The tsconfig.json of a linked package, and the files that it extends, are where the package really is.
+    pub(crate) fn real_dir_of_preserved_link(&mut self, dir: DirInfoRef) -> Option<DirInfoRef> {
+        if !self.opts.preserve_symlinks_in_results || dir.abs_real_path.is_empty() {
+            return None;
+        }
+        self.read_dir_info_ignore_error(dir.abs_real_path)
+    }
+
+    /// A relative import from `dir` finds the same file through the link, and the two have to be one module.
+    #[optimize(size)]
+    fn keep_behind_preserved_link(&self, dir: DirInfoRef, found: &mut MatchResult) {
+        if !self.opts.preserve_symlinks_in_results {
+            return;
+        }
+        for path in found.path_pair.iter_mut() {
+            if let Some(linked) = path_through_link(dir, path.text)
+                && let Ok(text) = Fs::FilenameStore::instance().append_slice(&linked)
+            {
+                *path = Fs::Path::init(text);
+            }
+        }
     }
 
     /// The enclosing tsconfig's `paths` lead from `import_path` to a file on disk.
@@ -1821,6 +1863,7 @@ impl<'a> Resolver<'a> {
                 .filter(|pkg| !pkg.name.is_empty() && !self.care_about_bin_folder)
                 .or(dir.enclosing_package_json);
 
+            let dir = self.real_dir_of_preserved_link(dir).unwrap_or(dir);
             if let Some(own) = self.aot_package_config(path.text()) {
                 result.jsx = own.merge_jsx(options::jsx::Pragma {
                     development: result.jsx.development,
@@ -1903,30 +1946,19 @@ impl<'a> Resolver<'a> {
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
             if let Ok(Some(dir_info)) = self.dir_info_cached(source_dir) {
-                if let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) {
-                    if tsconfig.paths.count() > 0 {
-                        let mut res = MatchResult::default();
-                        if self
-                            .match_tsconfig_paths(
-                                &tsconfig,
-                                import_path,
-                                kind,
-                                kind.is_entry_point(),
-                                &mut res,
-                            )
-                            .is_success()
-                        {
-                            // We don't set the directory fd here because it might remap an entirely different directory
-                            return ResultUnion::Success(Result {
-                                path_pair: res.path_pair,
-                                package_json: res.package_json,
-                                dirname_fd: res.dirname_fd,
-                                file_fd: res.file_fd,
-                                jsx: tsconfig.merge_jsx(self.opts.jsx.clone()),
-                                ..Default::default()
-                            });
-                        }
-                    }
+                let mut res = MatchResult::default();
+                if let Some(tsconfig) =
+                    self.match_paths_of_dir(dir_info, import_path, kind, &mut res)
+                {
+                    // We don't set the directory fd here because it might remap an entirely different directory
+                    return ResultUnion::Success(Result {
+                        path_pair: res.path_pair,
+                        package_json: res.package_json,
+                        dirname_fd: res.dirname_fd,
+                        file_fd: res.file_fd,
+                        jsx: tsconfig.merge_jsx(self.opts.jsx.clone()),
+                        ..Default::default()
+                    });
                 }
             }
 
@@ -2429,15 +2461,20 @@ impl<'a> Resolver<'a> {
     ) -> MatchStatus {
         // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
         let as_written = kind.is_entry_point() && written_in == WrittenIn::Code;
-        if let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info)
-            && (self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out)).is_success()
-        {
-            if !Self::tsconfig_yields_to_packages(&tsconfig, dir_info, import_path, out)
-                || !self.is_installed(import_path, kind, dir_info, written_in)
+        for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
+            if let Some(dir) = dir
+                && let Some(tsconfig) = self.enclosing_tsconfig_json(dir)
+                && (self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out))
+                    .is_success()
             {
-                return MatchStatus::Success;
+                if !Self::tsconfig_yields_to_packages(&tsconfig, dir, import_path, out)
+                    || !self.is_installed(import_path, kind, dir_info, written_in)
+                {
+                    self.keep_behind_preserved_link(dir_info, out);
+                    return MatchStatus::Success;
+                }
+                *out = MatchResult::default();
             }
-            *out = MatchResult::default();
         }
         self.load_package(import_path, kind, dir_info, global_cache, written_in, out)
     }
@@ -5694,6 +5731,16 @@ fn stubbed_builtin(name: &[u8]) -> ResultUnion<'_> {
     result.path_pair.primary = Fs::Path::init_with_namespace(name, b"node");
     result.path_pair.primary.is_disabled = true;
     ResultUnion::Success(result)
+}
+
+/// `real_path` by way of a link at or above `dir`.
+pub(crate) fn path_through_link(dir: DirInfoRef, real_path: &[u8]) -> Option<bun_paths::Path> {
+    core::iter::successors(Some(dir), |dir| dir.parent)
+        .take_while(|dir| !dir.abs_real_path.is_empty())
+        .find_map(|dir| {
+            let rest = bun_paths::strip_prefix(real_path, dir.abs_real_path)?;
+            Some(bun_paths::Path::resolve(&[dir.abs_path, rest]))
+        })
 }
 
 /// Looks up the file `path` of `dir` in the "sideEffects" of the nearest package.json.

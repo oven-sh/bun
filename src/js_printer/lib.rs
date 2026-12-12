@@ -1278,6 +1278,9 @@ pub struct Options<'a> {
     /// `__preload`: when set, an `import()` of a chunk is printed as `(__preload(chunkId), import(path))`.
     pub module_preload_ref: Ref,
     pub require_ref: Option<Ref>,
+    /// Set when `require_ref` is a variable of the file: what the other files print for
+    /// `require`. `Some(None)` is the bare `require` of cjs output.
+    pub bundle_require_ref: Option<Option<Ref>>,
     pub import_meta_ref: Ref,
     /// It's a syntax error in CommonJS.
     pub import_meta_is_empty: bool,
@@ -1344,6 +1347,12 @@ pub struct Options<'a> {
 }
 
 impl<'a> Options<'a> {
+    /// The `require` that the files of a bundle share.
+    #[inline]
+    pub(crate) fn bundle_require_ref(&self) -> Option<Ref> {
+        self.bundle_require_ref.unwrap_or(self.require_ref)
+    }
+
     pub(crate) fn require_or_import_meta_for_source(
         &self,
         id: u32,
@@ -1364,6 +1373,7 @@ impl<'a> Default for Options<'a> {
             to_esm_ref: Ref::NONE,
             module_preload_ref: Ref::NONE,
             require_ref: None,
+            bundle_require_ref: None,
             import_meta_ref: Ref::NONE,
             import_meta_is_empty: false,
             hmr_ref: Ref::NONE,
@@ -2862,10 +2872,20 @@ pub(crate) mod __gated_printer {
                         mi.flags.contains_import_meta = true;
                     }
                     self.print(b"import.meta.require");
-                } else if let Some(ref_) = self.options.require_ref {
-                    self.print_symbol(ref_);
                 } else {
-                    self.print(b"require");
+                    let require_ref = match self.options.bundle_require_ref {
+                        // A lowered `import` is not a read of the file's `require`.
+                        Some(bundle_require_ref)
+                            if record.kind != ImportKind::Require && !was_unwrapped_require =>
+                        {
+                            bundle_require_ref
+                        }
+                        _ => self.options.require_ref,
+                    };
+                    match require_ref {
+                        Some(ref_) => self.print_symbol(ref_),
+                        None => self.print(b"require"),
+                    }
                 }
 
                 self.print(b"(");
@@ -3253,7 +3273,9 @@ pub(crate) mod __gated_printer {
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
 
-                        if let Some(require) = self.options.require_ref {
+                        // `import.meta.main` is not a read of the file's `require`.
+                        let bundle_require = self.options.bundle_require_ref();
+                        if let Some(require) = bundle_require {
                             self.print_symbol(require);
                         } else {
                             self.print(b"require");
@@ -3267,7 +3289,7 @@ pub(crate) mod __gated_printer {
 
                         if self.options.target == bun_ast::Target::Node {
                             // "__require.module"
-                            if let Some(require) = self.options.require_ref {
+                            if let Some(require) = bundle_require {
                                 self.print_symbol(require);
                                 self.print(b".module");
                             } else {

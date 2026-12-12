@@ -649,6 +649,21 @@ impl<'a> LinkerGraph<'a> {
             ref_,
         )
     }
+
+    /// What the free `require` of a file resolves to. With `OWNS_REQUIRE_REF` it is a variable
+    /// of the file, and `own_require_part` declares it.
+    pub(crate) fn own_require_ref(&self, source_index: u32) -> Ref {
+        self.ast.items_module_scope()[source_index as usize]
+            .members
+            .get(b"require".as_slice())
+            .expect("a file that stores into the free `require` has it in its module scope")
+            .ref_
+    }
+
+    /// The part that declares the `require` of a file with `OWNS_REQUIRE_REF`.
+    pub(crate) fn own_require_part(&self, source_index: u32) -> u32 {
+        self.top_level_symbol_to_parts(source_index, self.own_require_ref(source_index))[0]
+    }
 }
 
 impl<'a> LinkerGraph<'a> {

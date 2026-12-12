@@ -66,6 +66,10 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 symbols,
                 &mut reserved_names,
             );
+            // The file's own variable is not the `require` that its declaration reads.
+            if ast_flags_col[source_index as usize].contains(AstFlags::OWNS_REQUIRE_REF) {
+                reserved_names.put(b"require", 1)?;
+            }
         }
     }
 

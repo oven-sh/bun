@@ -1024,7 +1024,11 @@ us_quic_socket_context_t *us_create_quic_socket_context(
      * 9218 scheduler and the patched determine_bpt short-circuits the O(N)
      * stream-hash walk on every write. */
     settings.es_ext_http_prio = 0;
-    if (idle_timeout_s) settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* 0 is no timeout, for lsquic too. */
+    settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* lsquic's other idle timeout, which PINGs don't extend, is 60 seconds. */
+    if (!settings.es_idle_timeout || settings.es_idle_timeout > settings.es_noprogress_timeout)
+        settings.es_noprogress_timeout = settings.es_idle_timeout;
 
     return us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
 }

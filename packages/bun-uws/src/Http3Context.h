@@ -82,7 +82,11 @@ struct Http3Context {
             Http3Response *res = (Http3Response *) s;
             Http3ResponseData *rd = res->getHttpResponseData();
             rd->receivedBodyBytes += len;
-            if (!rd->inStream) return;
+            if (!rd->inStream) {
+                /* Nothing waits for a body that is declared to be empty, but it can still come. */
+                if (len && rd->declaredContentLength == 0) us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
+                return;
+            }
             /* RFC 9114 §4.1.2. lsquic goes by the last header block with a content-length, trailers included. */
             if (fin && (us_quic_stream_connection_failed(s) ||
                     (rd->declaredContentLength != NO_CONTENT_LENGTH && rd->receivedBodyBytes != rd->declaredContentLength))) {

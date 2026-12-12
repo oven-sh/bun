@@ -3253,6 +3253,29 @@ describe("Bun.serve HTTP/3 stop()", () => {
   });
 });
 
+test.each([
+  [0, 0n],
+  [30, 30n],
+  [undefined, 10n],
+])("Bun.serve HTTP/3 idleTimeout: %p advertises an idle timeout of %p seconds", async (idleTimeout, expected) => {
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls,
+    http3: true,
+    http1: false,
+    idleTimeout,
+    fetch: () => new Response(),
+  });
+  await using client = await connect(`127.0.0.1:${server.port}`, {
+    endpoint: new QuicEndpoint(),
+    servername: "localhost",
+    verifyPeer: "manual",
+  } as SessionOptions);
+  await client.opened;
+  expect(client.remoteTransportParams).toMatchObject({ maxIdleTimeout: expected });
+});
+
 // Bun.serve pauses a request body nobody reads by holding the stream's
 // flow-control window (1 MiB). It keeps reading the stream, because data left in
 // lsquic uses up the connection's window (1.5 MiB) and is dropped with the
@@ -3390,6 +3413,43 @@ describe("Bun.serve HTTP/3 request that ends early", () => {
     client.destroy();
     await server.stop(true);
     expect(received).toBe(expected);
+  });
+
+  test("content-length 0 gives the handler a null body", async () => {
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      http1: false,
+      fetch: req => Response.json(req.body === null),
+    });
+    const response = await fetchH3(server.port!, "/", { method: "POST", headers: { "content-length": "0" }, body: "" });
+    expect(await response.json()).toBe(true);
+  });
+
+  test("content-length 0 with a body is H3_MESSAGE_ERROR", async () => {
+    const called = Promise.withResolvers<void>();
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      http1: false,
+      fetch() {
+        called.resolve();
+        return new Promise<Response>(() => {});
+      },
+    });
+    const client = await dial(server.port!);
+    const stream = await client.createBidirectionalStream();
+    const closed = stream.closed.catch((e: any) => e.errorCode);
+    stream.sendHeaders(requestHeaders("/", { ":method": "POST", "content-length": "0" }));
+    await called.promise;
+    stream.writer.writeSync("body");
+    expect(await closed).toBe(0x10en);
+    client.destroy();
+    await server.stop(true);
   });
 
   test.each([

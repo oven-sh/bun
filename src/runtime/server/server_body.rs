@@ -2168,7 +2168,9 @@ impl<const SSL: bool> NewServer<SSL> {
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
-            len > 0 || is_transfer_encoding || (MUX && !resp.request_body_ended())
+            len > 0
+                || is_transfer_encoding
+                || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
             ctx.pending_request_body(global)

@@ -1384,6 +1384,15 @@ pub mod bv2_impl {
             pub struct BytecodeLinkEncoder;
         }
 
+        /// What JavaScriptCore found when it compiled an ES module's final text, and what the module's record has to
+        /// repeat for the compiled code to run: the code reads `import.meta` from a variable that is only filled for a
+        /// record with the flag, and a body with a top-level await is only resumed for a record that says it has one.
+        #[derive(Clone, Copy)]
+        pub struct ModuleCodeFeatures {
+            pub import_meta: bool,
+            pub top_level_await: bool,
+        }
+
         bun_core::declare_linked! {
             /// Defined in `bun_jsc::cached_bytecode`. Generic
             /// "generate JSC bytecode off the main JS thread" helper — marks the
@@ -1397,6 +1406,23 @@ pub mod bv2_impl {
                 optimize: bool,
                 external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
             ) -> Option<Box<[u8]>>;
+
+            /// `__bun_jsc_generate_cached_bytecode` of an ES module, and the module's `ModuleCodeFeatures`. The second
+            /// is `None` if JavaScriptCore generated no code for the module itself: the text does not parse, or is too
+            /// deep for the stack of this thread (the executable may still load it).
+            fn __bun_jsc_generate_cached_module_bytecode(
+                source: &[u8],
+                source_provider_url: &bun_core::String,
+                depth: u32,
+                optimize: bool,
+                external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+            ) -> (Option<Box<[u8]>>, Option<ModuleCodeFeatures>);
+            /// The same `ModuleCodeFeatures` from a parse alone, for a module the executable has a record of and no
+            /// bytecode.
+            fn __bun_jsc_module_code_features(
+                source: &[u8],
+                source_provider_url: &bun_core::String,
+            ) -> Option<ModuleCodeFeatures>;
 
             /// Defined in `bun_jsc::cached_bytecode`: this executable's builtins section
             /// (`bun_exe_format::builtins`).
@@ -1440,7 +1466,7 @@ pub mod bv2_impl {
                 depth: u32,
                 optimize: bool,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
-            ) -> bool;
+            ) -> (bool, Option<ModuleCodeFeatures>);
             fn __bun_jsc_bytecode_link_encoder_add_internal_module(
                 encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
                 id: u32,
@@ -1501,6 +1527,34 @@ pub mod bv2_impl {
             )
         }
 
+        /// `generate_cached_bytecode` of a chunk that is an ES module, and what JavaScriptCore found in its text.
+        #[inline]
+        pub(crate) fn generate_cached_module_bytecode(
+            source: &[u8],
+            source_provider_url: &bun_core::String,
+            depth: u32,
+            optimize: bool,
+            external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+        ) -> (Option<Box<[u8]>>, Option<ModuleCodeFeatures>) {
+            __bun_jsc_generate_cached_module_bytecode(
+                source,
+                source_provider_url,
+                depth,
+                optimize,
+                external_strings,
+            )
+        }
+
+        /// What JavaScriptCore finds in the text of an ES module chunk that gets no bytecode; `None` if it does not
+        /// parse the text.
+        #[inline]
+        pub(crate) fn module_code_features(
+            source: &[u8],
+            source_provider_url: &bun_core::String,
+        ) -> Option<ModuleCodeFeatures> {
+            __bun_jsc_module_code_features(source, source_provider_url)
+        }
+
         /// Owns a `JSC::EncoderStringTable` for one link; `take()` serializes and frees it, `Drop` frees it on early return.
         pub(crate) struct EncoderStringTableHandle(Option<core::ptr::NonNull<EncoderStringTable>>);
 
@@ -1556,6 +1610,7 @@ pub mod bv2_impl {
             }
             /// Same arguments as `generate_cached_bytecode`, and what an order file calls the chunk's code; false on a
             /// parse error. A module's position among the successful calls is its index into `finish()`'s lists.
+            /// The second value is `generate_cached_module_bytecode`'s.
             pub(crate) fn add_module(
                 &mut self,
                 format: crate::options_impl::Format,
@@ -1564,12 +1619,12 @@ pub mod bv2_impl {
                 depth: u32,
                 optimize: bool,
                 names: Option<&crate::bytecode_order::CodeNames>,
-            ) -> bool {
+            ) -> (bool, Option<ModuleCodeFeatures>) {
                 let depth = match format {
                     crate::options_impl::Format::Cjs => depth.saturating_add(1),
                     _ => depth,
                 };
-                let ok = __bun_jsc_bytecode_link_encoder_add_module(
+                let (ok, features) = __bun_jsc_bytecode_link_encoder_add_module(
                     self.encoder,
                     format,
                     source,
@@ -1579,7 +1634,7 @@ pub mod bv2_impl {
                     &names.into(),
                 );
                 self.module_count += ok as usize;
-                ok
+                (ok, features)
             }
             /// An internal module (this executable's, or with `target_source_stamp` another executable's) as its
             /// builtins section has it, as one more module of the link.

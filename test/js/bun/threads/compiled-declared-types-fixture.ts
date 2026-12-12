@@ -27,6 +27,9 @@ class Item {
     this.flag = true;
   }
 }
+class Heir extends Item {
+  more = leaf;
+}
 interface Pair {
   left: Leaf;
   right: Leaf;
@@ -40,6 +43,46 @@ function Pair(this: Pair, leaf: Leaf) {
   this.right = leaf;
   this.title = process.argv[2];
   if (list.length) this.extra = leaf;
+}
+// The compiler derives a layout for each species.
+const enum Species {
+  Oak = 1,
+  Pine = 2,
+}
+interface Tree {
+  readonly species: Species;
+  root: Leaf;
+}
+interface Oak extends Tree {
+  readonly species: Species.Oak;
+  acorn: Leaf;
+  gall: Leaf;
+  bark: Leaf;
+}
+interface Pine extends Tree {
+  readonly species: Species.Pine;
+  cone: Leaf;
+  needle: Leaf;
+  resin: Leaf;
+}
+function Tree(this: { -readonly [K in keyof Tree]: Tree[K] }, species: Species) {
+  this.species = species;
+  this.root = leaf;
+}
+const makeTree = <T extends Tree>(species: T["species"]): T => new (Tree as any)(species);
+function makeOak() {
+  const oak = makeTree<Oak>(Species.Oak);
+  oak.acorn = leaf;
+  oak.gall = leaf;
+  oak.bark = leaf;
+  return oak;
+}
+function makePine() {
+  const pine = makeTree<Pine>(Species.Pine);
+  pine.cone = leaf;
+  pine.needle = leaf;
+  pine.resin = leaf;
+  return pine;
 }
 type Both = { item: Item; pair: Pair };
 
@@ -60,7 +103,7 @@ function hasRareField(pair: Pair, other: Pair) {
 }
 
 function make(name: Name): Both {
-  const item = opaque<Item>(new Item(leaf));
+  const item = opaque<Item>(name === "maybe" ? new Heir(leaf) : new Item(leaf));
   if (name !== "rare") return { item, pair: opaque(new (Pair as any)(leaf)) };
   // A literal has its optional fields in the extension.
   const literal: Pair = { left: leaf, right: leaf, title: process.argv[2] };
@@ -108,8 +151,9 @@ function race(name: Name, use: (item: Item, pair: Pair, holder: any, name: strin
   }
 }
 
-function breakManyTypes(count: number) {
-  const names: Name[] = ["kind", "leaf", "maybe", "flag", "right", "left", "extra", "rare"];
+const allNames: Name[] = ["kind", "leaf", "maybe", "flag", "right", "left", "extra", "rare"];
+
+function breakManyTypes(count: number, names = allNames) {
   for (let i = 0; i < count; i++) {
     const name = names[i % names.length];
     const holder = holderOf(make(name), name);
@@ -180,6 +224,8 @@ const uses: Record<string, [Name, Parameters<typeof race>[1]]> = {
   stringifies: ["kind", item => JSON.parse(JSON.stringify(item)).kind],
   loadsAtomically: ["flag", item => Atomics.load(item, "flag")],
   stores: ["leaf", item => !!(item.leaf = otherLeaf)],
+  storesInHeir: ["maybe", item => !!(item.maybe = otherLeaf)],
+  storesInOnlyLayout: ["maybe", (_, __, heir: Heir) => !!(heir.maybe = otherLeaf)],
   storesOptionalField: ["extra", (_, pair) => !!(pair.extra = otherLeaf)],
   storesSeveral: ["kind", item => ((item.flag = true), (item.kind = Kind.Second), !!(item.maybe = otherLeaf))],
   storesInLoop: [
@@ -211,18 +257,29 @@ const uses: Record<string, [Name, Parameters<typeof race>[1]]> = {
 };
 
 const name = process.argv[2];
-if (name === "breaksFewTypes" || name === "breaksManyTypes") {
+if (name.startsWith("breaks")) {
   const waiting = new Thread(() => {
     Atomics.store(word, 0, 1);
     while (!Atomics.load(word, 64));
   });
   while (!Atomics.load(word, 0));
-  breakManyTypes(name === "breaksFewTypes" ? 8 : 20_000);
+  if (name === "breaksOneClassFirst") {
+    breakManyTypes(1000, ["kind"]);
+    console.error("the other class");
+    breakManyTypes(10, ["left", "leaf"]);
+  } else if (name === "breaksTypesOfFactories") {
+    for (let i = 0; i < 2000; i++) {
+      const tree = opaque<Tree>(i & 1 ? makeOak() : makePine());
+      breakType(tree, opaque("root"));
+      expectOldOrNew(tree.root);
+    }
+  } else breakManyTypes(name === "breaksFewTypes" ? 8 : 20_000);
   Atomics.store(word, 64, 1);
   waiting.join();
 } else {
-  // The first stores stop the other threads.
-  race("kind", () => (breakManyTypes(100), true));
+  // The first stores stop the other threads. Only this class is to be past that, so that a test has to ask about the right one.
+  const field = uses[name][0];
+  race(field, () => (breakManyTypes(100, [field]), true));
   race(...uses[name]);
 }
 console.log(name);

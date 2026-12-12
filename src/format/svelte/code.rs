@@ -208,7 +208,7 @@ fn write_js_function(
     language: ScriptLanguage,
 ) -> bool {
     let program = [b"function ", &js.text[..], b" {}"].concat();
-    let paths = js::paths_of(syntax_of(language), &program);
+    let paths = js::paths_of(Syntax::babel_for(language), &program);
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     js::with_file(
         f,
@@ -313,7 +313,7 @@ fn write_js_statement(
     in_html: InHtml,
     language: ScriptLanguage,
 ) -> bool {
-    let paths = js::paths_of(syntax_of(language), &js.text);
+    let paths = js::paths_of(Syntax::babel_for(language), &js.text);
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     js::with_file(
         f,
@@ -335,14 +335,6 @@ fn write_js_statement(
             true
         },
     )
-}
-
-/// `babel` or `babel-ts`
-fn syntax_of(language: ScriptLanguage) -> Syntax {
-    match language {
-        ScriptLanguage::TypeScript => Syntax::BabelTs,
-        ScriptLanguage::JavaScript => Syntax::Babel,
-    }
 }
 
 fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) {

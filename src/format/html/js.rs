@@ -34,6 +34,15 @@ pub(crate) enum Syntax {
     Tsx,
 }
 
+impl Syntax {
+    pub(crate) fn babel_for(language: ScriptLanguage) -> Syntax {
+        match language {
+            ScriptLanguage::TypeScript => Syntax::BabelTs,
+            ScriptLanguage::JavaScript => Syntax::Babel,
+        }
+    }
+}
+
 /// `sourceType`
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum SourceType {
@@ -840,10 +849,7 @@ pub(crate) fn write_binding(
         Binding::TypeParameters => (b"type T<", b"> = any"),
     };
     let program = [before, code, after].concat();
-    let syntax = match language {
-        ScriptLanguage::TypeScript => Syntax::BabelTs,
-        ScriptLanguage::JavaScript => Syntax::Babel,
-    };
+    let syntax = Syntax::babel_for(language);
     with_file(
         f,
         &program,

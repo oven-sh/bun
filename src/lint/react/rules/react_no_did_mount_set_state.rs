@@ -3,7 +3,6 @@ use crate::react::{
     supports_unsafe_lifecycle_prefix,
 };
 use crate::util_make_no_method_set_state_rule::{Mode, Walks, method_enclosing_set_state, should_be_noop};
-use crate::util_version::get_react_version_from_context;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
@@ -81,11 +80,7 @@ impl<const METHOD: usize> Rule for NoMethodSetState<METHOD> {
             return None;
         }
         // oxlint doesn't support `"detect"` or `defaultVersion`.
-        let check_unsafe_prefix = method.names.len() > 1
-            && match tool {
-                Tool::Oxlint => supports_unsafe_lifecycle_prefix(file),
-                Tool::Eslint => get_react_version_from_context(file) >= (16, 3, 0),
-            };
+        let check_unsafe_prefix = method.names.len() > 1 && supports_unsafe_lifecycle_prefix(file);
         let names = if check_unsafe_prefix { method.names } else { &method.names[..1] };
         Some(State { names, ..State::default() })
     }

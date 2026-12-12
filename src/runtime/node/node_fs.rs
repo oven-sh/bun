@@ -6271,10 +6271,7 @@ impl NodeFS {
         };
         let mut joined = Path::from(input_path);
         for (mut name, kind) in list {
-            let kind = match kind {
-                SourcePathKind::Directory => sys::FileKind::Directory,
-                SourcePathKind::File => sys::FileKind::File,
-            };
+            let kind = sys::FileKind::from(kind);
             if recursive {
                 paths::to_native_in_place(&mut name);
                 let (base, parent) = (paths::basename(&name), paths::dirname_or_root(&name));

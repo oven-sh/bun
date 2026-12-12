@@ -2263,10 +2263,7 @@ impl<'p> Printer<'_, 'p, '_> {
     ) -> Option<Node> {
         let files = self.c.files();
         let at = self.enclosing_declaration?;
-        let meaning = match mask {
-            SymbolMeaning::Value => SymFlags::VALUE,
-            SymbolMeaning::Type => SymFlags::TYPE,
-        };
+        let meaning = mask.flags();
         // `resolveEntityName`: `if namespace == c.unknownSymbol { return namespace }`
         let is_qualified_by_unknown_symbol = (1..names.len()).any(|count| {
             let namespace = SymFlags::NAMESPACE;

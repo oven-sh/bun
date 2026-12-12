@@ -51,7 +51,7 @@ pub(crate) enum Statement {
 /// A JavaScript and TypeScript parser. `text` is the component, cut off where the parser must stop looking, and `at`
 /// is where parsing starts. `Err` is the offset of the first error.
 pub(crate) trait Js {
-    /// Sets whether the code that follows is TypeScript.
+    /// Sets the language of the code that follows.
     fn start(&mut self, language: ScriptLanguage);
     /// Parses one expression, which can be a comma sequence.
     fn expression_at(

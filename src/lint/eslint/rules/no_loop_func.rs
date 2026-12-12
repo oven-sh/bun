@@ -1,7 +1,7 @@
-use bun_lint::linter::globals::Meaning;
+use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
-use bun_sort::SortByNumber;
+use bun_lint::linter::globals::Meaning;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 

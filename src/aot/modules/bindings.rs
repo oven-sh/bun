@@ -57,6 +57,7 @@ pub struct AnswerMember {
 pub struct AccessedModule {
     pub module: ModuleRef,
     pub name: Atom,
+    /// `Import` only through an imported namespace.
     pub request_kind: ModuleRequestKind,
 }
 

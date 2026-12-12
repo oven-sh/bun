@@ -23,7 +23,7 @@ use bun_semver::{
 /// Whether the install fails without a package.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Requirement {
-    /// A failure is a warning.
+    /// A failure is not an error.
     #[default]
     Optional,
     /// A failure is an error.

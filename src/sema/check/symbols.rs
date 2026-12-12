@@ -193,6 +193,14 @@ pub enum IterationProtocol {
 }
 
 impl IterationProtocol {
+    /// `[Symbol.iterator]` or `[Symbol.asyncIterator]`
+    fn method_name(self) -> Atom {
+        match self {
+            IterationProtocol::Async => known::sym_async_iterator,
+            IterationProtocol::Sync => known::sym_iterator,
+        }
+    }
+
     /// The protocol of a generator with these modifiers.
     pub(super) fn of(flags: Flags) -> IterationProtocol {
         match flags.contains(Flags::ASYNC) {
@@ -6202,6 +6210,18 @@ impl<'p, 's> Checker<'p, 's> {
         self.awaited_type_ex(ty, None)
     }
 
+    fn awaited_if_async(
+        &mut self,
+        protocol: IterationProtocol,
+        ty: TypeId,
+        error: Option<(FileSpan, u32)>,
+    ) -> TypeId {
+        match protocol {
+            IterationProtocol::Async => self.awaited_type_ex(ty, error).unwrap_or(TypeId::ANY),
+            IterationProtocol::Sync => ty,
+        }
+    }
+
     /// `getAwaitedTypeEx`. `error` is `errorNode` and `diagnosticMessage`.
     fn awaited_type_ex(&mut self, ty: TypeId, error: Option<(FileSpan, u32)>) -> Option<TypeId> {
         let awaited = self.awaited_no_alias_ex(ty, error)?;
@@ -7002,10 +7022,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.iteration_type_arguments(ty, names, protocol).is_some() {
                 continue;
             }
-            let name = match protocol {
-                IterationProtocol::Async => known::sym_async_iterator,
-                IterationProtocol::Sync => known::sym_iterator,
-            };
+            let name = protocol.method_name();
             let Some((iterate, false)) = self.declared_property(ty, name) else {
                 continue;
             };
@@ -7440,10 +7457,7 @@ impl<'p, 's> Checker<'p, 's> {
         diagnostic_output: &mut Vec<Reported>,
     ) -> Iter3 {
         // `getPropertyNameForKnownSymbolName`
-        let name = match protocol {
-            IterationProtocol::Async => known::sym_async_iterator,
-            IterationProtocol::Sync => known::sym_iterator,
-        };
+        let name = protocol.method_name();
         let Some((method, false)) = self.declared_property(ty, name) else {
             return Iter3::default();
         };
@@ -7619,21 +7633,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The parameter type of `next` isn't awaited. That of `return` is.
                 next = Some(parameter);
             } else {
-                returned.push(match protocol {
-                    IterationProtocol::Async => self
-                        .awaited_type_ex(parameter, awaiting)
-                        .unwrap_or(TypeId::ANY),
-                    IterationProtocol::Sync => parameter,
-                });
+                returned.push(self.awaited_if_async(protocol, parameter, awaiting));
             }
         }
         let result = self.intersection(&results);
-        let result = match protocol {
-            IterationProtocol::Async => self
-                .awaited_type_ex(result, awaiting)
-                .unwrap_or(TypeId::ANY),
-            IterationProtocol::Sync => result,
-        };
+        let result = self.awaited_if_async(protocol, result, awaiting);
         let types = self.iteration_types_of_iterator_result(result);
         let mut yielded = types.y;
         if types.has_types() {

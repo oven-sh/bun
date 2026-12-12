@@ -1551,6 +1551,15 @@ enum SymbolMeaning {
     Value,
 }
 
+impl SymbolMeaning {
+    fn flags(self) -> SymFlags {
+        match self {
+            SymbolMeaning::Value => SymFlags::VALUE,
+            SymbolMeaning::Type => SymFlags::TYPE,
+        }
+    }
+}
+
 impl<'p, 's> Printer<'_, 'p, 's> {
     fn text(&self, name: Atom) -> Vec<u8> {
         self.c.atoms().bytes(name).to_vec()
@@ -2722,10 +2731,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         mask: SymbolMeaning,
         type_arguments: Vec<Node>,
     ) -> Node {
-        let meaning = match mask {
-            SymbolMeaning::Value => SymFlags::VALUE,
-            SymbolMeaning::Type => SymFlags::TYPE,
-        };
+        let meaning = mask.flags();
         let yield_module_symbol = self.yield_module_symbol();
         let chain = self.lookup_symbol_chain(symbol, meaning, yield_module_symbol);
         self.symbol_chain_to_type_node(symbol, &chain, mask, type_arguments)

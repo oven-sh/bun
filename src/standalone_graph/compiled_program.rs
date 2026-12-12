@@ -1171,6 +1171,15 @@ pub enum SourcePathKind {
     Directory,
 }
 
+impl From<SourcePathKind> for bun_sys::FileKind {
+    fn from(kind: SourcePathKind) -> Self {
+        match kind {
+            SourcePathKind::File => Self::File,
+            SourcePathKind::Directory => Self::Directory,
+        }
+    }
+}
+
 /// Whether a folder on the disk holds a source of the program.
 enum ListedSource {
     Found(Vec<u8>),

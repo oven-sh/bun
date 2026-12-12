@@ -76,13 +76,14 @@ fn to_js_module_record<'a>(
         if let Some(identifier) = JSC__Identifier__nonNull(target) {
             return Ok(identifier);
         }
-        // SAFETY: 16-bit `chars` start at an even offset of a heap block, so they are aligned.
-        let set_from_chars = |chars: &[u8], is_8bit: bool| unsafe {
-            JSC__Identifier__setFromChars(target, vm, chars.as_ptr(), chars.len(), is_8bit)
-        };
         match res.string(id.0) {
-            Some(ModuleInfoString::Latin1(chars)) => Some(set_from_chars(chars, true)),
-            Some(ModuleInfoString::Utf16(chars)) => Some(set_from_chars(chars, false)),
+            Some(string @ (ModuleInfoString::Latin1(chars) | ModuleInfoString::Utf16(chars))) => {
+                let is_8bit = matches!(string, ModuleInfoString::Latin1(_));
+                // SAFETY: 16-bit `chars` start at an even offset of a heap block, so they are aligned.
+                Some(unsafe {
+                    JSC__Identifier__setFromChars(target, vm, chars.as_ptr(), chars.len(), is_8bit)
+                })
+            }
             Some(ModuleInfoString::Slot(slot)) => JSC__Identifier__setFromSlot(target, vm, slot),
             None => None,
         }

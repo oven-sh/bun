@@ -2,7 +2,6 @@ use bun_lint_oxlint::ast_util::{as_method_definition, as_object_property, static
 use crate::react::{get_parent_component, is_es5_component, is_jsx, supports_unsafe_lifecycle_prefix};
 use crate::util_ast::{Property, get_component_properties, get_property_name};
 use crate::util_component_util::{self, Pragmas};
-use crate::util_version::get_react_version_from_context;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -65,10 +64,7 @@ impl Rule for NoUnsafe {
             return None;
         }
         // oxlint doesn't accept `"detect"` and has no default version. It checks the aliases regardless of the version.
-        let check_unsafe_prefix = match tool {
-            Tool::Oxlint => supports_unsafe_lifecycle_prefix(file),
-            Tool::Eslint => get_react_version_from_context(file) >= (16, 3, 0),
-        };
+        let check_unsafe_prefix = supports_unsafe_lifecycle_prefix(file);
         (tool == Tool::Oxlint || check_unsafe_prefix).then(|| State {
             check_unsafe_prefix,
             parent_component: AncestorMemo::default(),

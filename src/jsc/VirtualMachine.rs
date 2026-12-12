@@ -1839,10 +1839,7 @@ impl VirtualMachine {
                 let handled = Bun__handleUncaughtException(
                     global_object,
                     err.to_error().unwrap_or(err),
-                    match origin {
-                        ErrorOrigin::UnhandledRejection => 1,
-                        ErrorOrigin::UncaughtException => 0,
-                    },
+                    c_int::from(origin == ErrorOrigin::UnhandledRejection),
                 ) > 0;
                 if handled {
                     return true;
@@ -1874,10 +1871,7 @@ impl VirtualMachine {
         let handled = Bun__handleUncaughtException(
             global_object,
             err.to_error().unwrap_or(err),
-            match origin {
-                ErrorOrigin::UnhandledRejection => 1,
-                ErrorOrigin::UncaughtException => 0,
-            },
+            c_int::from(origin == ErrorOrigin::UnhandledRejection),
         ) > 0;
         if !handled {
             // `beforeExit` has already been dispatched, so the run is winding

@@ -1,10 +1,10 @@
 use crate::import_type::{ImportType, ImportTypes};
 use crate::module_visitor::static_require;
-use bun_lint::modules::ModuleSystem;
-use bun_lint::prelude::*;
-use bun_lint::rule::Plugin;
 use bun_lint_oxlint::ast_util::static_string;
 use bun_lint_oxlint::import::{common_js_require, is_nodejs_builtin_module};
+use bun_lint::prelude::*;
+use bun_lint::rule::Plugin;
+use bun_lint::modules::ModuleSystem;
 use rustc_hash::FxHashSet;
 
 /// Forbid Node.js builtin modules.

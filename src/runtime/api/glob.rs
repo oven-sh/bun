@@ -123,7 +123,7 @@ pub(crate) mod standalone_accessor {
     use bun_paths::Path;
     use bun_standalone_graph::Graph;
     use bun_standalone_graph::compiled_program::SourcePathKind;
-    use bun_sys::{E, Error as SysError, FileKind, Result as Maybe, Stat, Tag};
+    use bun_sys::{E, Error as SysError, Result as Maybe, Stat, Tag};
 
     pub(crate) struct StandaloneAccessor;
 
@@ -171,10 +171,7 @@ pub(crate) mod standalone_accessor {
             self.name = name;
             Ok(Some(AccessorDirEntry {
                 name: &self.name,
-                kind: match kind {
-                    SourcePathKind::Directory => FileKind::Directory,
-                    SourcePathKind::File => FileKind::File,
-                },
+                kind: kind.into(),
                 symlink_target: None,
             }))
         }

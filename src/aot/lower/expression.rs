@@ -40,6 +40,21 @@ pub(in crate::lower) enum UpdateValue {
     Old,
 }
 
+/// The operand of `++` or `--`, and the value one step from it.
+pub(in crate::lower) struct Stepped {
+    pub(in crate::lower) old: ValueId,
+    pub(in crate::lower) updated: ValueId,
+}
+
+impl UpdateValue {
+    pub(in crate::lower) fn pick(self, old: ValueId, new: ValueId) -> ValueId {
+        match self {
+            UpdateValue::Old => old,
+            UpdateValue::New => new,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct TailCast<'t> {
     pub(in crate::lower) position: DeclaredType,

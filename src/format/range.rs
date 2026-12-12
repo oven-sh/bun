@@ -242,6 +242,13 @@ pub(crate) enum Edge {
 }
 
 impl Edge {
+    pub(crate) fn byte_of(self, text: &[u8]) -> Option<&u8> {
+        match self {
+            Edge::Start => text.first(),
+            Edge::End => text.last(),
+        }
+    }
+
     /// True if a node at `span` is a candidate for `offset`. A range doesn't start in a node that
     /// ends at its start, and doesn't end in a node that starts at its end.
     fn is_in(self, offset: u32, span: Span) -> bool {

@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::call::{Arguments, Callee};
 use super::captures::Capture;
-use super::expression::{Tail, UpdateStep, UpdateValue};
+use super::expression::{Stepped, Tail, UpdateStep, UpdateValue};
 use super::function::EntryArguments;
 use super::member::PropertyName;
 use super::scope::{BindingForm, BindingRef, Storage};
@@ -213,12 +213,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let done = self.create_block();
         let read = self.emit_state_get(access);
-        let (old, updated) = self.emit_step(read, step, yielded);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_state_set(access, updated);
-        let answer = match yielded {
-            UpdateValue::Old => old,
-            UpdateValue::New => updated,
-        };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
         self.file.known_helpers_lowered.calls += 1;
@@ -233,12 +230,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
-        let (old, updated) = self.emit_step(read, step, yielded);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_set(wrapper, name, updated);
-        let answer = match yielded {
-            UpdateValue::Old => old,
-            UpdateValue::New => updated,
-        };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
 
@@ -246,12 +240,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(self.builder.read_variable(result))
     }
 
-    fn emit_step(
+    pub(in crate::lower) fn emit_step(
         &mut self,
         read: ValueId,
         step: UpdateStep,
         yielded: UpdateValue,
-    ) -> (ValueId, ValueId) {
+    ) -> Stepped {
         let old = match yielded {
             UpdateValue::Old => self.builder.to_numeric(read),
             UpdateValue::New => read,
@@ -260,7 +254,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             UpdateStep::Increment => self.builder.increment(old),
             UpdateStep::Decrement => self.builder.decrement(old),
         };
-        (old, updated)
+        Stepped { old, updated }
     }
 
     fn emit_slow_call(

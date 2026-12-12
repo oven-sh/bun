@@ -163,6 +163,7 @@ impl GlobalsFromOptions {
 /// The linter whose behavior is followed where ESLint and oxlint differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
+    /// Also without any configuration file.
     #[default]
     Eslint,
     Oxlint,

@@ -2665,6 +2665,16 @@ pub enum TypeOnlyKind {
     Export,
 }
 
+impl TypeOnlyKind {
+    /// "'{0}' cannot be used as a value because it was imported using 'import type'", or exported.
+    pub(crate) fn code_of_use_as_value(self) -> u32 {
+        match self {
+            TypeOnlyKind::Export => 1362,
+            TypeOnlyKind::Import => 1361,
+        }
+    }
+}
+
 impl TypeOnlyDeclaration {
     pub fn file(self) -> FileId {
         match self {
@@ -8717,7 +8727,7 @@ impl<'s> Files<'s> {
         (package_jsons, linked_directories)
     }
 
-    /// Frees the HIR of `file`, which no file refers to (`TreeReaders`). Its text is retained for the report.
+    /// Frees the HIR of `file`, whose `tree_readers` isn't `Referrers`. Its text is retained for the report.
     ///
     /// # Safety
     /// Only the task that checks `file` may call this, and only at the end of the task, because an

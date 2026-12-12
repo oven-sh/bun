@@ -19,7 +19,6 @@ use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Parent, ScopeId};
 use crate::check::services::SignatureKind;
-use crate::program::TypeOnlyKind;
 use crate::resolve::{JsxEmit, Options};
 use crate::util::SharedSort;
 
@@ -256,10 +255,7 @@ impl Checker<'_, '_> {
         let (name, kind) = (files.symbol(result).name, type_only.kind());
         self.aliases_error_about_type_only(
             (file, hir[tag].pos, hir[tag].end),
-            match kind {
-                TypeOnlyKind::Export => 1362,
-                TypeOnlyKind::Import => 1361,
-            },
+            kind.code_of_use_as_value(),
             &[Arg::Atom(name)],
             Some((type_only, kind)),
             name,
@@ -1246,7 +1242,7 @@ impl Checker<'_, '_> {
     }
 }
 
-/// Which JSX factory a namespace or an entity name is asked for.
+/// Which JSX factory a namespace is asked for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum JsxFactory {
     /// `jsxFactory`, or the `@jsx` pragma.

@@ -1190,6 +1190,19 @@ pub(crate) enum ColorSyntax {
     Modern,
 }
 
+impl ColorSyntax {
+    fn parse_alpha<'bump>(
+        self,
+        input: &mut css::Parser<'_, 'bump>,
+        parser: &ComponentParser,
+    ) -> CssResult<'bump, f32> {
+        match self {
+            ColorSyntax::Legacy => parse_legacy_alpha(input, parser),
+            ColorSyntax::Modern => parse_alpha(input, parser),
+        }
+    }
+}
+
 /// The channels of an `rgb()` / `rgba()` call, up to but not including the
 /// alpha: 0..=255 in the legacy comma syntax, otherwise 0..=1 (NaN for `none`).
 pub(crate) struct RgbComponents {
@@ -1407,10 +1420,7 @@ pub(crate) fn parse_hsl_hwb<'bump, T: Colorspace + ColorGamut>(
     input.parse_nested_block(|i| {
         parser.parse_relative::<T, CssColor, _>(i, |i, p| {
             let (h, a, b, syntax) = parse_hsl_hwb_components(i, p, allows_legacy)?;
-            let alpha = match syntax {
-                ColorSyntax::Legacy => parse_legacy_alpha(i, p)?,
-                ColorSyntax::Modern => parse_alpha(i, p)?,
-            };
+            let alpha = syntax.parse_alpha(i, p)?;
 
             Ok(func(h, a, b, alpha))
         })
@@ -1485,10 +1495,7 @@ fn parse_rgb<'bump>(
     input.parse_nested_block(|i| {
         parser.parse_relative::<SRGB, CssColor, _>(i, |i, p| {
             let RgbComponents { r, g, b, syntax } = parse_rgb_components(i, p)?;
-            let alpha = match syntax {
-                ColorSyntax::Legacy => parse_legacy_alpha(i, p)?,
-                ColorSyntax::Modern => parse_alpha(i, p)?,
-            };
+            let alpha = syntax.parse_alpha(i, p)?;
 
             if !r.is_nan() && !g.is_nan() && !b.is_nan() && !alpha.is_nan() {
                 if syntax == ColorSyntax::Legacy {

@@ -659,7 +659,7 @@ impl Checker<'_, '_> {
                 file,
                 hir.node(s),
                 start,
-                |_| at.2,
+                &|_| at.2,
                 AwaitForm::Using,
             )
     }
@@ -796,7 +796,7 @@ impl Checker<'_, '_> {
                 file,
                 hir.node(e),
                 start,
-                end,
+                &end,
                 AwaitForm::Expression,
             );
         }
@@ -828,7 +828,7 @@ impl Checker<'_, '_> {
         file: FileId,
         node: Node,
         start: u32,
-        end: impl Fn(&Self) -> u32,
+        end: &dyn Fn(&Self) -> u32,
         form: AwaitForm,
     ) -> bool {
         let hir = self.hir(file);

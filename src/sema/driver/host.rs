@@ -1139,7 +1139,7 @@ fn list(path: &[u8]) -> Directory {
     Directory::Listed(listing.finish())
 }
 
-/// `isFileSystemCaseSensitive`, for the file system that holds `path`. True if an entry on it can no longer be found
+/// `isFileSystemCaseSensitive`, for the file system that holds `path`. `Sensitive` if an entry on it can no longer be found
 /// after swapping the case of its name. TypeScript tests its own file, which is in the project.
 fn file_system_case_sensitivity(path: &[u8]) -> CaseSensitivity {
     if cfg!(windows) {

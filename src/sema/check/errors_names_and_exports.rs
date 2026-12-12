@@ -9,7 +9,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
 use crate::bind::{PatParent, ScopeId, SymbolId};
-use crate::program::{TransientKind, TypeOnlyKind};
+use crate::program::TransientKind;
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -332,10 +332,7 @@ impl Checker<'_, '_> {
             let at = self.span_of_token(file, hir[e].pos);
             self.aliases_error_about_type_only(
                 at,
-                match kind {
-                    TypeOnlyKind::Export => 1362,
-                    TypeOnlyKind::Import => 1361,
-                },
+                kind.code_of_use_as_value(),
                 &[Arg::Atom(symbol.name)],
                 Some((type_only, kind)),
                 symbol.name,

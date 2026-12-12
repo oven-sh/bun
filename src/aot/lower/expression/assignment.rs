@@ -6,7 +6,7 @@ use bun_sema::hir::{
 };
 
 use super::logical::LogicalOperator;
-use super::{ResultUsage, UpdateStep, UpdateValue};
+use super::{ResultUsage, Stepped, UpdateStep, UpdateValue};
 use crate::ir::ValueId;
 use crate::lower::member::{KeyConversion, Reference};
 use crate::lower::scope::{BindingForm, IdentifierTarget};
@@ -299,17 +299,7 @@ pub(super) fn lower_update(
     } else {
         UpdateValue::New
     };
-    let old = match yielded {
-        UpdateValue::Old => lowering.builder.to_numeric(old),
-        UpdateValue::New => old,
-    };
-    let updated = match step {
-        UpdateStep::Increment => lowering.builder.increment(old),
-        UpdateStep::Decrement => lowering.builder.decrement(old),
-    };
+    let Stepped { old, updated } = lowering.emit_step(old, step, yielded);
     let stored = lowering.put_reference(&reference, updated, Some(expression));
-    match yielded {
-        UpdateValue::Old => old,
-        UpdateValue::New => stored,
-    }
+    yielded.pick(old, stored)
 }

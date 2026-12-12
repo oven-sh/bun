@@ -514,6 +514,11 @@ fn spawn_maybe_sync(
                 }
             }
 
+            let in_async_context = |callback: JSValue| match flavor {
+                Flavor::Sync => callback,
+                Flavor::Async => callback.with_async_context_if_needed(cx.global()),
+            };
+
             if let Some(on_disconnect_) = args.get_truthy(cx.global(), "onDisconnect")? {
                 if !on_disconnect_.is_cell() || !on_disconnect_.is_callable() {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
@@ -521,10 +526,7 @@ fn spawn_maybe_sync(
                     )));
                 }
 
-                on_disconnect_callback = match flavor {
-                    Flavor::Sync => on_disconnect_,
-                    Flavor::Async => on_disconnect_.with_async_context_if_needed(cx.global()),
-                };
+                on_disconnect_callback = in_async_context(on_disconnect_);
             }
 
             if let Some(on_exit_) = args.get_truthy(cx.global(), "onExit")? {
@@ -534,10 +536,7 @@ fn spawn_maybe_sync(
                     )));
                 }
 
-                on_exit_callback = match flavor {
-                    Flavor::Sync => on_exit_,
-                    Flavor::Async => on_exit_.with_async_context_if_needed(cx.global()),
-                };
+                on_exit_callback = in_async_context(on_exit_);
             }
 
             if let Some(env_arg) = args.get_truthy(cx.global(), "env")? {

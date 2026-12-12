@@ -53,6 +53,13 @@ fn is_type_argument(reference: Reference) -> bool {
     }
 }
 
+fn counts_as_reference(reference: Reference, tool: Tool) -> bool {
+    match tool {
+        Tool::Oxlint => is_identifier_of_type_node(reference),
+        Tool::Eslint => reference.is_type(),
+    }
+}
+
 /// True if tsgolint counts it as a reference: an identifier whose parent is a type node. Not the `T` in `T.Member`,
 /// whose parent is a qualified name.
 fn is_identifier_of_type_node(reference: Reference) -> bool {
@@ -145,10 +152,7 @@ fn is_type_parameter_repeated_in_ast<'a>(
         {
             continue;
         }
-        let is_reference = match tool {
-            Tool::Oxlint => is_identifier_of_type_node(reference),
-            Tool::Eslint => reference.is_type(),
-        };
+        let is_reference = counts_as_reference(reference, tool);
         if !is_reference {
             continue;
         }
@@ -454,10 +458,7 @@ fn replace_usages_with_constraint<'a>(
 
     let mut fixes = Vec::new();
     for reference in variable.references() {
-        let is_reference = match tool {
-            Tool::Oxlint => is_identifier_of_type_node(reference),
-            Tool::Eslint => reference.is_type(),
-        };
+        let is_reference = counts_as_reference(reference, tool);
         let type_reference = match reference.node() {
             Node::Type(type_reference) if is_reference => type_reference,
             // tsgolint replaces the identifier's parent, which is the `typeof T` for a value with that name.

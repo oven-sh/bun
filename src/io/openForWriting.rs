@@ -47,7 +47,7 @@ impl OpenForWritingInput for &ZStr {
     }
 }
 
-/// Windows only tells `Pipe` from `File`.
+/// Not meaningful on Windows, where nothing reads it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WriteTarget {
     File,

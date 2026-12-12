@@ -128,11 +128,7 @@ impl<'a> Writer<'a> {
                 return false;
             };
             let text = self.text(text);
-            let end = match edge {
-                Edge::Start => text.first(),
-                Edge::End => text.last(),
-            };
-            end.is_some_and(u8::is_ascii_whitespace)
+            edge.byte_of(text).is_some_and(u8::is_ascii_whitespace)
         };
         let before = index.checked_sub(1).and_then(|it| nodes.get(it));
         [

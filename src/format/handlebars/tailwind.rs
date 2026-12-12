@@ -26,11 +26,7 @@ fn has_whitespace_at(tree: &Tree, source: &[u8], id: NodeId, edge: Edge) -> bool
         return false;
     };
     let text = tree.text(source, text);
-    let end = match edge {
-        Edge::Start => text.first(),
-        Edge::End => text.last(),
-    };
-    end.is_some_and(u8::is_ascii_whitespace)
+    edge.byte_of(text).is_some_and(u8::is_ascii_whitespace)
 }
 
 /// Returns `touches` for `nodes[index]`. `nodes` are the consecutive parts of a container whose own `touches` is

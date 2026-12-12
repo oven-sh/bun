@@ -19,7 +19,6 @@ pub(crate) struct Printer<'t, 'a> {
     /// `trailingComma` isn't `"none"`.
     pub(crate) trailing_comma: bool,
     pub(crate) tab_width: u32,
-    /// Follow oxfmt where its output differs from Prettier's.
     pub(crate) flavor: Flavor,
     /// True if the document being printed is the last one.
     pub(crate) is_last_document: bool,

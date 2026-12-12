@@ -11181,6 +11181,18 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
+    fn combine_parameter_types(
+        &mut self,
+        composite: CompositeKind,
+        a: TypeId,
+        b: TypeId,
+    ) -> TypeId {
+        match composite {
+            CompositeKind::Union => self.intersection(&[a, b]),
+            CompositeKind::Intersection => self.union(&[a, b]),
+        }
+    }
+
     /// `combineUnionOrIntersectionParameters`. Each parameter is a new symbol with a name and no declaration.
     fn combine_union_or_intersection_parameters(
         &mut self,
@@ -11206,10 +11218,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `tryGetTypeAtPosition`: a missing parameter counts as `unknown`.
             let a = self.param_type_at(longest, i).unwrap_or(TypeId::UNKNOWN);
             let b = self.param_type_at(shorter, i).unwrap_or(TypeId::UNKNOWN);
-            let combined = match composite {
-                CompositeKind::Union => self.intersection(&[a, b]),
-                CompositeKind::Intersection => self.union(&[a, b]),
-            };
+            let combined = self.combine_parameter_types(composite, a, b);
             let is_rest = either_has_rest && !needs_extra_rest && i == longest_count - 1;
             let left_name = if i < left_count {
                 self.parameter_name_at_position(left, i)
@@ -11301,10 +11310,7 @@ impl<'p, 's> Checker<'p, 's> {
         let params = self.combine_union_or_intersection_parameters(&lp, &rp, composite);
         // `combineUnionOrIntersectionThisParam`: like a parameter.
         let this = match (self.sig_this_type(left), self.sig_this_type(right)) {
-            (Some(l), Some(r)) => Some(match composite {
-                CompositeKind::Union => self.intersection(&[l, r]),
-                CompositeKind::Intersection => self.union(&[l, r]),
-            }),
+            (Some(l), Some(r)) => Some(self.combine_parameter_types(composite, l, r)),
             (l, r) => l.or(r),
         };
         // `left.composite != nil && left.composite.isUnion`, regardless of `composite`.

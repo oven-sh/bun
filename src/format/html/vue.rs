@@ -203,10 +203,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         }
         if name.starts_with(b"@") || name.starts_with(b"v-on:") {
             // `printVueVOnDirective`
-            let syntax = match language {
-                ScriptLanguage::TypeScript => Syntax::BabelTs,
-                ScriptLanguage::JavaScript => Syntax::Babel,
-            };
+            let syntax = Syntax::babel_for(language);
             return self.print_attribute_with(attr, |printer| {
                 printer.out.foreign(|f| {
                     js::write_expression(f, value, language, expression, Hug::Expression)

@@ -2,20 +2,20 @@ use core::cell::Cell;
 use std::collections::VecDeque;
 
 use crate::api::cron::CronJob;
-use crate::generated_bindgen::fake_timers as generated;
 use crate::jsc::virtual_machine::VirtualMachine;
 use crate::jsc_hooks::timer_all;
 use crate::timer::{
     Clock, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag, ImmediateObject, TimeoutObject,
     TimerHeap, call_catching, discard_js_timer,
 };
+use crate::generated_bindgen::fake_timers as generated;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
-use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_jsc::{
     JSFunction, JSGlobalObject, JSHostFn, JSPromiseStrong, JSValue, JsError, JsResult, Strong,
     StrongCell, StrongOptional,
 };
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_ptr::CellExt as _;
 
 // JSMock C++ bindings (fake timers are only used by bun:test, so these stay local).

@@ -100,7 +100,6 @@ fn is_fs_read_function(name: &[u8]) -> bool {
     )
 }
 
-/// For the functions among `is_fs_read_function()`.
 fn access_of_fs_function(name: &[u8]) -> PathAccess {
     match name {
         b"exists" | b"existsSync" | b"stat" | b"statSync" | b"lstat" | b"lstatSync" | b"access"

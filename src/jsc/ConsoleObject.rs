@@ -128,6 +128,14 @@ impl ConsoleObject {
     fn writer(&self) -> &bun_core::io::Writer {
         &self.writer
     }
+
+    #[inline]
+    fn writer_for(&self, stream: Destination) -> &bun_core::io::Writer {
+        match stream {
+            Destination::Stderr => self.error_writer(),
+            Destination::Stdout => self.writer(),
+        }
+    }
 }
 
 #[repr(u32)]
@@ -419,10 +427,7 @@ fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -
     let is_red = level == MessageLevel::Error && Output::enable_ansi_colors_stderr();
     let console = vm_console(global);
     let default_indent = console.default_indent.get();
-    let mut writer = match stream {
-        Destination::Stderr => console.error_writer(),
-        Destination::Stdout => console.writer(),
-    };
+    let mut writer = console.writer_for(stream);
     if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
         (hooks.console_on_before_print)();
     }
@@ -511,10 +516,7 @@ fn print_message(
 
     let default_indent = console.default_indent.get();
 
-    let mut raw_writer = match stream {
-        Destination::Stderr => console.error_writer(),
-        Destination::Stdout => console.writer(),
-    };
+    let mut raw_writer = console.writer_for(stream);
     let writer: &mut dyn bun_io::Write = &mut raw_writer;
 
     // LAYERING: `Jest::runner()` lives in `bun_runtime::test_runner` (forward

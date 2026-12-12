@@ -1070,10 +1070,9 @@ fn add_assets_under_root(
     let explicit = assets.iter().map(|asset| (asset, AssetOrigin::Explicit));
     let implicit = implicit.iter().map(|path| (path, AssetOrigin::Implicit));
     for (asset, origin) in explicit.chain(implicit) {
-        let is_explicit = origin == AssetOrigin::Explicit;
         let mut files = Vec::new();
         match collect_compile_assets(core::slice::from_ref(asset), b"", &mut files) {
-            Err(_) if !is_explicit => continue,
+            Err(_) if origin == AssetOrigin::Implicit => continue,
             collected => collected.map_err(AssetError::NotCollected)?,
         }
 
@@ -1085,7 +1084,7 @@ fn add_assets_under_root(
             .unwrap_or(embedded_path.len());
         let is_at_entry_point =
             &embedded_path[..first_name_length] == bun_paths::basename(entry_name);
-        if is_at_entry_point && !is_explicit {
+        if is_at_entry_point && origin == AssetOrigin::Implicit {
             continue;
         }
         if is_at_entry_point {
@@ -1118,10 +1117,10 @@ fn add_assets_under_root(
                     .expect("collect_compile_assets names files under the asset's name");
                 file.dest_path = graph_path(from_root, path_in_asset).into_boxed_slice();
             }
-            if !is_explicit && taken.contains_key(&file.dest_path) {
+            if origin == AssetOrigin::Implicit && taken.contains_key(&file.dest_path) {
                 continue;
             }
-            if !is_explicit && file.size > LARGE_FILE_SIZE {
+            if origin == AssetOrigin::Implicit && file.size > LARGE_FILE_SIZE {
                 log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
@@ -1132,7 +1131,7 @@ fn add_assets_under_root(
                     ),
                 );
             }
-            if is_file_given && is_explicit {
+            if is_file_given && origin == AssetOrigin::Explicit {
                 paths_of_files_given.push(file.dest_path.clone());
             }
             push_asset_paths(&file.dest_path, &path_on_disk, origin, &mut paths);

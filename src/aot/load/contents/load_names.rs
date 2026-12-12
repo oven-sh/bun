@@ -17,8 +17,8 @@ use bun_sema::hir::{
 use bun_sema::import_sites::{
     ExportedNames, ImportSite, ImportSiteKind, ImportSpecifier,
     ends_in_call_that_reads_frame_of_caller, find_names_exported_for, find_parameter_named,
-    find_values_of_parameter, find_written_arms, gives_first_argument_to_own_require,
-    is_name_read_by_transpiler, is_name_written_out,
+    find_values_of_parameter, find_values_passed_for, find_written_arms,
+    gives_first_argument_to_own_require, is_name_read_by_transpiler, is_name_written_out,
 };
 use bun_sema::program::{CodeAnswer, CodeView, FileId, Files};
 use bun_sema::resolve::{
@@ -796,6 +796,23 @@ fn find_parameter_that_names_load(
     Some((function, place as u32, requires))
 }
 
+fn find_identifiers_written(
+    hir: &File<'_>,
+    written_names: &OnceCell<FxHashMap<Atom, Vec<ExprId>>>,
+    name: Atom,
+) -> Vec<ExprId> {
+    let all = written_names.get_or_init(|| {
+        let mut all: FxHashMap<Atom, Vec<ExprId>> = FxHashMap::default();
+        for (expression, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
+            if let ExprKind::Ident(name) = node.kind {
+                all.entry(name).or_default().push(expression);
+            }
+        }
+        all
+    });
+    all.get(&name).cloned().unwrap_or_default()
+}
+
 fn find_loads_under_parameter(
     request: &FinishedFile<'_, '_>,
     site: &ImportSite,
@@ -806,18 +823,7 @@ fn find_loads_under_parameter(
     let Some((function, place, requires)) = find_parameter_that_names_load(request, site) else {
         return SmallVec::new();
     };
-    let find_written = |written: Atom| -> Vec<ExprId> {
-        let all = written_names.get_or_init(|| {
-            let mut all: FxHashMap<Atom, Vec<ExprId>> = FxHashMap::default();
-            for (expression, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
-                if let ExprKind::Ident(name) = node.kind {
-                    all.entry(name).or_default().push(expression);
-                }
-            }
-            all
-        });
-        all.get(&written).cloned().unwrap_or_default()
-    };
+    let find_written = |written: Atom| find_identifiers_written(hir, written_names, written);
     let exported = exported_names.get_or_init(|| ExportedNames::new(hir, bound));
     let mut properties = find_names_exported_for(hir, bound, exported, function, &find_written);
     let kind = hir.runtime_function_kind(function);
@@ -1422,6 +1428,8 @@ impl ContentsScan<'_, '_> {
         if properties.is_empty() && !is_handed_on {
             return;
         }
+        let written_names = &self.written_names;
+        let find_written = |name: Atom| find_identifiers_written(hir, written_names, name);
         for expression in (0..hir.exprs.len() as u32).map(ExprId) {
             let ExprKind::Call(call) = hir[expression].kind else {
                 continue;
@@ -1442,9 +1450,10 @@ impl ContentsScan<'_, '_> {
                 None => {
                     is_handed_on
                         && matches!(hir[callee].kind, ExprKind::Ident(_))
-                        && find_values_of_parameter(hir, bound, decisions, callee).is_some_and(
-                            |values| values.iter().any(|&it| is_own_require(hir, bound, it)),
-                        )
+                        && find_values_passed_for(hir, bound, decisions, callee, &find_written)
+                            .is_some_and(|values| {
+                                values.iter().any(|&it| is_own_require(hir, bound, it))
+                            })
                 }
             };
             let names = &mut self.found.names.names_for_held_require;

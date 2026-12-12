@@ -137,6 +137,11 @@ bun remove <package>
   Skip lifecycle scripts for all packages, including the project's <code>package.json</code> and trusted dependencies
 </ParamField>
 
+<ParamField path="--ignore-engines" type="boolean">
+  Don't warn when <code>packageManager</code> or <code>engines.bun</code> in package.json asks for a newer version of
+  Bun
+</ParamField>
+
 <ParamField path="--concurrent-scripts" type="number">
   Maximum number of concurrent jobs for lifecycle scripts (default: 2x CPU cores)
 </ParamField>

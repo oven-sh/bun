@@ -38,12 +38,12 @@ extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 // (JSVMClientData::idleCollectionsPending): a requested collection only advances at this thread's safepoints while this
 // thread holds the collector's conn, and a parked thread has none; without access, the conn goes to the collector thread,
 // which finishes the collection while this one sleeps.
-extern "C" int Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess, void* _Nonnull loop, const timespec* _Nullable timeout)
+extern "C" int Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess, void* _Nonnull loop, const timespec* _Nullable timeout, int eventsOfLastTurn)
 {
     ASSERT(vm);
     // Any other thread can need a collection while this one sleeps.
     if (JSC::threadsEnabled()) [[unlikely]] {
-        ++vm->groupMember()->numberOfWaitsForEvents;
+        vm->groupMember()->numberOfEvents += std::max(eventsOfLastTurn, 1);
         if (tryWaitForLoopOfThread(loop, timeout) || vm->group()->markWhileIdle(*vm))
             return true;
         *releasedHeapAccess = JSC::BlockingScope::enter() != nullptr;

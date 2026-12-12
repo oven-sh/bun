@@ -341,3 +341,49 @@ describe.each(["bun --useJSThreads", "bun compile"])("marking while events are s
     expect(log).toMatch(pattern);
   });
 });
+
+test("marking is paced for a server that is too busy to wait often", async () => {
+  const program = /* js */ `
+    globalThis.list = null;
+    for (let i = 0; i < 100_000; i++) list = { next: list };
+    new Thread(() => {}).join();
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        Bun.sleepSync(2);
+        return new Response();
+      },
+    });
+    console.log(server.url.href);
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", program],
+    env: {
+      ...bunEnv,
+      BUN_JSC_logGC: "1",
+      BUN_JSC_collectContinuously: "1",
+      BUN_JSC_collectContinuouslyPeriodMS: "100",
+      BUN_JSC_useGenerationalGC: "0",
+      BUN_JSC_minimumGCPauseMS: "0.01",
+    },
+    stderr: "pipe",
+  });
+  // Only a group that serves events logs its idle time.
+  let isPaced = false;
+  async function readLog() {
+    let log = "";
+    for await (const chunk of proc.stderr) {
+      log = log.slice(-100) + Buffer.from(chunk).toString();
+      isPaced ||= log.includes("idle=");
+    }
+  }
+  const endOfLog = readLog();
+  const url = Buffer.from((await proc.stdout.getReader().read()).value!).toString();
+  async function ask() {
+    for (let i = 0; i < 30 && !isPaced; i++) await (await fetch(url)).bytes();
+  }
+  await Promise.all(Array.from({ length: 64 }, ask));
+  proc.kill();
+  await endOfLog;
+  expect(isPaced).toBe(true);
+});

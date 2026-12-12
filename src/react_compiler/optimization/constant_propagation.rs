@@ -806,7 +806,7 @@ fn is_reserved_word(s: &[u8]) -> bool {
 }
 
 fn push_units(out: &mut Vec<u16>, s: &bun_ast::E::EString) {
-    if s.is_utf16 {
+    if s.is_utf16() {
         out.extend_from_slice(s.slice16());
     } else {
         out.extend(s.slice8().iter().map(|&b| b as u16));

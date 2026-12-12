@@ -5,6 +5,7 @@ use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
+use bun_paths::Path;
 use bun_sys::UV_E;
 
 use crate::generated_bindgen::node_util_binding::UVError;
@@ -62,7 +63,7 @@ pub(crate) fn ecanceled_error_code() -> i32 {
     -UV_E::CANCELED
 }
 
-pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
+pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> Option<BunString> {
     // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
     if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
         return Some(BunString::EMPTY);
@@ -72,15 +73,32 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
     if crate::cli::run_compiled::runs_compiled_code() {
         return None;
     }
+    let from_own_directory = cwd
+        .filter(|_| !bun_paths::is_absolute(path))
+        .and_then(|cwd| {
+            let directory = bun_sys::getcwd_alloc().ok()?;
+            let absolute = Path::resolve(&[directory.as_bytes(), cwd, path]);
+            Some(Path::relative(directory.as_bytes(), &absolute).into_portable())
+        });
+    let path: &[u8] = match &from_own_directory {
+        Some(path) => path,
+        None => path,
+    };
     let is_absolute = bun_paths::is_absolute(path);
     let specifier = match is_absolute || path.starts_with(b"./") || path.starts_with(b"../") {
         true => Cow::Borrowed(path),
         false => Cow::Owned([b"./", path].concat()),
     };
-    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier).or_else(|| {
+    let find_by_source_path = |path: &[u8]| {
         let entry = bun_jsc::compiled_program::find_entry_point_by_source_path(path)?;
         Some(bun_jsc::compiled_program::module_key(entry))
-    });
+    };
+    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
+        .or_else(|| find_by_source_path(path))
+        .or_else(|| {
+            let directory = bun_sys::getcwd_alloc().ok()?;
+            find_by_source_path(&Path::resolve(&[directory.as_bytes(), path]).to_vec())
+        });
     if let Some(module) = module {
         return Some(BunString::clone_utf8(module));
     }

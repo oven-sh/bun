@@ -1,5 +1,5 @@
 use bun_aot::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
 use bun_ptr::detach_lifetime;
@@ -13,7 +13,8 @@ use crate::BundleV2;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, PluginHook, Resolve, ResolveOwner,
+    ResolveValue,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -267,7 +268,7 @@ impl PluginRequests {
             return is_matched;
         }
         let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, false);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnResolve);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -288,12 +289,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, true);
+            return self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, true);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)
@@ -468,7 +469,7 @@ fn loaded_from_value(
         LoadValue::Success(success) => Ok(Loaded::Source {
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
         LoadValue::Err(message) => {
@@ -531,7 +532,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File })
                 if &**contents == b"from file"
         )
     }
@@ -684,7 +685,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true })
+            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin })
                 if &*contents == b"from plugin"
         ));
     }

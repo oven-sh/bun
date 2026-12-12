@@ -17,39 +17,63 @@ use crate::{JSGlobalObject, JsResult};
 #[derive(Default)]
 struct State {
     inbox: Queue,
-    /// Who is told that the other end has closed.
-    owner: Option<VmBound<Weak<MessagePort>>>,
-    /// The owner is told of messages, too.
-    is_attached: bool,
-    is_drain_scheduled: bool,
+    owner: Option<Owner>,
+}
+
+/// Who is told that the other end has closed.
+struct Owner {
+    port: VmBound<Weak<MessagePort>>,
+    delivery: Delivery,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// The owner is not told of messages.
+    CloseOnly,
+    /// The next message schedules a drain.
+    Idle,
+    DrainScheduled,
 }
 
 impl State {
     fn vm_of_owner(&self) -> Option<VmHandle> {
-        self.owner.as_ref().map(|it| it.handle().clone())
+        self.owner.as_ref().map(|it| it.port.handle().clone())
     }
 
     fn owner_in(&self, vm: &VirtualMachine) -> Option<Rc<MessagePort>> {
-        self.owner.as_ref()?.get(vm)?.upgrade()
+        self.owner.as_ref()?.port.get(vm)?.upgrade()
     }
 
     fn schedule_drain(&mut self) -> Option<VmHandle> {
-        if !self.is_attached || core::mem::replace(&mut self.is_drain_scheduled, true) {
-            return None;
-        }
-        self.vm_of_owner()
+        let owner = (self.owner.as_mut()).filter(|it| it.delivery == Delivery::Idle)?;
+        owner.delivery = Delivery::DrainScheduled;
+        Some(owner.port.handle().clone())
     }
 
-    fn set_owner(&mut self, port: &Weak<MessagePort>) {
-        (self.owner).get_or_insert_with(|| VmBound::new(VirtualMachine::get(), Weak::clone(port)));
+    fn is_drain_scheduled(&self) -> bool {
+        (self.owner.as_ref()).is_some_and(|it| it.delivery == Delivery::DrainScheduled)
+    }
+
+    fn end_drain(&mut self) {
+        if let Some(owner) = &mut self.owner
+            && owner.delivery == Delivery::DrainScheduled
+        {
+            owner.delivery = Delivery::Idle;
+        }
+    }
+
+    fn set_owner(&mut self, port: &Weak<MessagePort>) -> &mut Owner {
+        self.owner.get_or_insert_with(|| Owner {
+            port: VmBound::new(VirtualMachine::get(), Weak::clone(port)),
+            delivery: Delivery::CloseOnly,
+        })
     }
 
     /// `taken` goes back to where it was.
     fn release(&mut self, taken: Queue) {
         if let Some(owner) = self.owner.take() {
-            drop(owner.into_inner(VirtualMachine::get()));
+            drop(owner.port.into_inner(VirtualMachine::get()));
         }
-        (self.is_attached, self.is_drain_scheduled) = (false, false);
         self.inbox.prepend(taken);
     }
 }
@@ -150,8 +174,10 @@ impl End {
     /// From now on `port` is told of messages. `has_taken`: it has some that it has not dispatched.
     pub(super) fn attach(&self, port: &Weak<MessagePort>, has_taken: bool) {
         let mut state = self.own().state.lock();
-        state.set_owner(port);
-        state.is_attached = true;
+        let owner = state.set_owner(port);
+        if owner.delivery == Delivery::CloseOnly {
+            owner.delivery = Delivery::Idle;
+        }
         let has_messages = has_taken || !state.inbox.is_empty();
         let to_wake = has_messages.then(|| state.schedule_drain()).flatten();
         drop(state);
@@ -196,11 +222,13 @@ impl End {
     pub(super) fn take_all_or_end_drain(&self, taken: &mut Queue) {
         let mut state = self.own().state.lock();
         core::mem::swap(taken, &mut state.inbox);
-        state.is_drain_scheduled &= !taken.is_empty();
+        if taken.is_empty() {
+            state.end_drain();
+        }
     }
 
     pub(super) fn end_drain(&self) {
-        self.own().state.lock().is_drain_scheduled = false;
+        self.own().state.lock().end_drain();
     }
 
     pub(super) fn arrived(&self) -> usize {
@@ -209,7 +237,7 @@ impl End {
 
     pub(super) fn has_something_to_drain(&self) -> bool {
         let state = self.own().state.lock();
-        state.is_drain_scheduled || !state.inbox.is_empty()
+        state.is_drain_scheduled() || !state.inbox.is_empty()
     }
 
     /// The messages wait for the next owner.

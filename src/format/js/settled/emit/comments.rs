@@ -2,9 +2,15 @@
 
 use super::*;
 use crate::js::comments::{is_indentable_text, is_type_cast_text};
+use crate::text::CommentKind;
 
 fn content<'a>(comment: &Comment, src: &'a [u8]) -> &'a [u8] {
-    let end = comment.end - if comment.is_line { 0 } else { 2 };
+    let end = comment.end
+        - if comment.kind == CommentKind::Line {
+            0
+        } else {
+            2
+        };
     (src.get(comment.start as usize + 2..end as usize)).unwrap_or_default()
 }
 
@@ -28,7 +34,7 @@ pub(in crate::js::settled) fn is_comment_settled(
     if !is_inert(comment, src, flavor) {
         return false;
     }
-    if comment.is_line {
+    if comment.kind == CommentKind::Line {
         return strings::trim_js_whitespace_end(text).len() == text.len();
     }
     if !is_indentable_text(content(comment, src)) {
@@ -57,7 +63,7 @@ impl<'t> Emitter<'_, 't> {
         let text = self.slice(comment.start, comment.end);
         if !is_inert(comment, self.src, self.f.options().flavor) {
             self.give_up();
-        } else if comment.is_line {
+        } else if comment.kind == CommentKind::Line {
             self.text(strings::trim_js_whitespace_end(text));
         } else if is_indentable_text(content(comment, self.src)) {
             let mut lines = strings::split(text, b"\n");
@@ -80,11 +86,13 @@ impl<'t> Emitter<'_, 't> {
 
     fn looks_like_type_cast(&self, comment: &Comment) -> bool {
         let content = content(comment, self.src);
-        !comment.is_line && content.starts_with(b"*") && is_type_cast_text(content)
+        comment.kind == CommentKind::Block
+            && content.starts_with(b"*")
+            && is_type_cast_text(content)
     }
 
     fn ends_line(&self, comment: &Comment) -> bool {
-        comment.is_line || self.source_text().lines_after(comment.end) > 0
+        comment.kind == CommentKind::Line || self.source_text().lines_after(comment.end) > 0
     }
 
     /// True if one of `comments` is printed with a line break after it.
@@ -95,7 +103,9 @@ impl<'t> Emitter<'_, 't> {
     pub(super) fn has_indentable_block(&self, comments: &[Comment]) -> bool {
         (comments.iter()).any(|it| {
             let content = content(it, self.src);
-            !it.is_line && strings::contains_char(content, b'\n') && is_indentable_text(content)
+            it.kind == CommentKind::Block
+                && strings::contains_char(content, b'\n')
+                && is_indentable_text(content)
         })
     }
 
@@ -165,7 +175,7 @@ impl<'t> Emitter<'_, 't> {
     /// The same, but the first one can also end the line that it's on.
     pub(super) fn comments_after_operator(&mut self, id: Id, comments: &[Comment]) {
         match comments {
-            [first, rest @ ..] if first.is_line => {
+            [first, rest @ ..] if first.kind == CommentKind::Line => {
                 self.check_owner_of_leading_comments(id, comments);
                 self.leading_comment(first);
                 self.leading_comments(rest);
@@ -178,7 +188,7 @@ impl<'t> Emitter<'_, 't> {
         let node = self.node(id);
         let has_rule = match self.src.get(self.outer_start(node) as usize) {
             Some(b'(') => comments.iter().any(|it| self.looks_like_type_cast(it)),
-            Some(b'`') => comments.iter().any(|it| !it.is_line),
+            Some(b'`') => comments.iter().any(|it| it.kind == CommentKind::Block),
             _ => false,
         };
         if has_rule || self.is_chain_expression_without_comments(id) {
@@ -187,7 +197,7 @@ impl<'t> Emitter<'_, 't> {
     }
 
     fn is_chain_expression_without_comments(&self, id: Id) -> bool {
-        !self.is_javascript && !self.is_oxfmt && self.is_chain_root(id)
+        self.language.is_typescript() && self.flavor == Flavor::Prettier && self.is_chain_root(id)
     }
 
     fn leading_comments(&mut self, comments: &[Comment]) {
@@ -211,7 +221,7 @@ impl<'t> Emitter<'_, 't> {
     /// For comments that are printed at the end of the line. See [`Emitter::flush_trailing_comments`].
     pub(super) fn trailing_comments(&mut self, comments: &[Comment]) {
         for (i, comment) in comments.iter().enumerate() {
-            if !comment.is_first_on_line && (i > 0 || !comment.is_line) {
+            if !comment.is_first_on_line && (i > 0 || comment.kind == CommentKind::Block) {
                 return self.give_up();
             }
             self.line_suffix(|e| e.trailing_comment(comment));
@@ -222,7 +232,7 @@ impl<'t> Emitter<'_, 't> {
     /// Before the line break that follows [`Emitter::trailing_comments`].
     #[inline]
     pub(super) fn flush_trailing_comments(&mut self, comments: &[Comment]) {
-        if self.flat.is_on && !comments.is_empty() {
+        if self.flat.is_on() && !comments.is_empty() {
             self.may_break();
             comments.iter().for_each(|it| self.trailing_comment(it));
         }
@@ -264,7 +274,7 @@ impl<'t> Emitter<'_, 't> {
             K::Template | K::TemplateType => true,
             _ => parent.a == id && parent.has(flag::COMPUTED),
         };
-        if (affects_parent && !self.is_oxfmt)
+        if (affects_parent && self.flavor == Flavor::Prettier)
             || comments.iter().any(|it| self.looks_like_type_cast(it))
         {
             return self.give_up();
@@ -272,7 +282,10 @@ impl<'t> Emitter<'_, 't> {
         self.group(|e| {
             e.soft_block_indent(|e| {
                 e.comments_on_their_own_lines(comments);
-                if comments.last().is_some_and(|it| it.is_line) {
+                if comments
+                    .last()
+                    .is_some_and(|it| it.kind == CommentKind::Line)
+                {
                     e.hard_line();
                 }
             });
@@ -285,7 +298,7 @@ impl<'t> Emitter<'_, 't> {
             return;
         }
         let comments = self.comments_between(node.start, node.end);
-        match comments.iter().any(|it| it.is_line) {
+        match comments.iter().any(|it| it.kind == CommentKind::Line) {
             true => self.block_indent(|e| e.comments_on_their_own_lines(comments)),
             false => self.comments_on_their_own_lines(comments),
         }
@@ -318,7 +331,7 @@ impl<'t> Emitter<'_, 't> {
         let mut before_separator: &[Comment] = &[];
         if let [first, ..] = rest
             && owner.kind == K::Args
-            && !first.is_line
+            && first.kind == CommentKind::Block
             && first.start == end + 1
             && !first.is_first_on_line
         {

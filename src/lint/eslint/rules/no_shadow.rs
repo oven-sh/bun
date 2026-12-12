@@ -20,8 +20,8 @@ const NO_ENUM_SHADOW: &Message = &Message::new(
     "Enum members are added to the enum scope, so references to '{{name}}' in enum member initializers resolve to this member instead of the declaration in the upper scope on line {{shadowedLine}} column {{shadowedColumn}}.",
 );
 
-/// Selects ESLint's or typescript-eslint's `no-shadow`. They differ in the default of `hoist` and in how they detect
-/// the exceptions for TypeScript syntax.
+/// Selects ESLint's or typescript-eslint's version of a rule. Their `no-shadow` rules differ in the default of `hoist`
+/// and in how they detect the exceptions for TypeScript syntax.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Dialect {
     Eslint,
@@ -65,6 +65,14 @@ struct Variable<'a> {
     is_duplicated_class_name: bool,
 }
 
+/// What a symbol's name resolves to outside its scope.
+#[derive(Copy, Clone)]
+enum Shadowed<'a> {
+    Symbol(Symbol<'a>),
+    /// With `builtinGlobals`. `is_value` is false if it's only a type from a TypeScript library.
+    Global { is_value: bool },
+}
+
 /// Per-file caches.
 struct Caches<'a> {
     /// The scopes of `declare global { }`.
@@ -80,7 +88,7 @@ struct Caches<'a> {
 impl<'a> Caches<'a> {
     /// For oxlint, a namespace that contains only types isn't a value.
     fn is_namespace_of_types(&mut self, symbol: Symbol<'a>) -> bool {
-        symbol.file().language().is_oxlint
+        symbol.file().language().is_oxlint()
             && symbol
                 .declaration_kinds()
                 .contains(DeclarationKinds::TS_MODULE_NAME)
@@ -114,7 +122,7 @@ impl<'a> Variable<'a> {
     fn new(symbol: Symbol<'a>, caches: &mut Caches<'a>) -> Option<Self> {
         let mut definition = symbol.declarations().find(|it| it.name_span().is_some())?;
         // A quoted enum member name isn't an identifier. oxlint goes by the symbol, so it counts.
-        let is_oxlint = symbol.file().language().is_oxlint;
+        let is_oxlint = symbol.file().language().is_oxlint();
         let mut with_identifier = symbol.declarations().find(|it| match it {
             Declaration::EnumMember(member) => {
                 is_oxlint
@@ -144,9 +152,9 @@ impl<'a> Variable<'a> {
             scope: symbol.scope(),
             definition,
             identifier,
-            report_span: match symbol.file().language().is_oxlint {
-                true => with_identifier.name_span()?,
-                false => identifier,
+            report_span: match symbol.file().language().tool() {
+                Tool::Oxlint => with_identifier.name_span()?,
+                Tool::Eslint => identifier,
             },
             is_value: class.is_some()
                 || symbol.is_value_variable() && !caches.is_namespace_of_types(symbol),
@@ -219,7 +227,7 @@ fn import_of(definition: Declaration<'_>) -> Option<Import<'_>> {
 /// an abstract function. For oxlint that's true of the function's parameters but not of its name.
 fn is_defined_by_function_without_body(definition: Declaration) -> bool {
     match definition {
-        Declaration::Fn(func) => !func.has_body() && !func.file().language().is_oxlint,
+        Declaration::Fn(func) => !func.has_body() && !func.file().language().is_oxlint(),
         Declaration::Param(pat) => Node::Pat(pat)
             .enclosing_function()
             .is_some_and(|func| !func.has_body()),
@@ -276,7 +284,7 @@ fn is_function_name_initializer_exception<'a>(
     };
     // For oxlint it can be anywhere in a variable's initializer, with no other scope in between:
     // `const A = wrap(function A() {})`, `const { A } = wrap(function A() {})`.
-    if e.file().language().is_oxlint && matches!(shadowed.definition, Declaration::Var(_)) {
+    if e.file().language().is_oxlint() && matches!(shadowed.definition, Declaration::Var(_)) {
         let declarator_init = || {
             Node::Pat(outer).ancestors().find_map(|it| match it {
                 Node::VarDecl(declarator) => Some(declarator.init()),
@@ -483,7 +491,7 @@ impl Checker {
             _ => false,
         };
         if is_definition_file
-            && file.language().is_oxlint
+            && file.language().is_oxlint()
             && let Some(first) = variable
                 .symbol
                 .declarations()
@@ -551,22 +559,14 @@ impl Checker {
     }
 
     /// ESLint's `isFunctionTypeParameterNameValueShadow`.
-    fn is_function_type_parameter_name_value_shadow(
-        &self,
-        variable: &Variable,
-        shadowed: Option<&Variable>,
-        is_global_value: bool,
-    ) -> bool {
+    fn is_function_type_parameter_name_value_shadow(&self, variable: &Variable, shadows_value: bool) -> bool {
         if !self.ignore_function_type_parameter_name_value_shadow {
             return false;
         }
         let mut definitions = variable.symbol.declarations();
         match self.dialect {
             Dialect::Eslint => definitions.any(is_defined_by_function_without_body),
-            Dialect::TypeScriptEslint => {
-                shadowed.map_or(is_global_value, |shadowed| shadowed.is_value)
-                    && definitions.all(is_defined_by_function_without_body)
-            }
+            Dialect::TypeScriptEslint => shadows_value && definitions.all(is_defined_by_function_without_body),
         }
     }
 
@@ -617,14 +617,11 @@ impl Checker {
         }
     }
 
-    /// `shadowed` is what `symbol`'s name resolves to outside its scope. `None` means a global variable (with
-    /// `builtinGlobals`), and `is_global_value` is false if that's only a type from a TypeScript library.
     fn check_variable<'a, R: Rule>(
         &self,
         cx: &Cx<'a, R>,
         symbol: Symbol<'a>,
-        shadowed: Option<Symbol<'a>>,
-        is_global_value: bool,
+        shadowed: Shadowed<'a>,
         caches: &mut Caches<'a>,
     ) {
         let name = symbol.name();
@@ -634,25 +631,21 @@ impl Checker {
         let Some(variable) = Variable::new(symbol, caches) else {
             return;
         };
-        let shadowed = match shadowed {
-            Some(shadowed) => match Variable::new(shadowed, caches) {
-                Some(shadowed) => Some(shadowed),
+        let (shadowed, shadows_value) = match shadowed {
+            Shadowed::Symbol(shadowed) => match Variable::new(shadowed, caches) {
+                Some(shadowed) => (Some(shadowed), shadowed.is_value),
                 // `arguments` or a quoted enum member, which hides anything further out.
                 None => return,
             },
-            None => None,
+            Shadowed::Global { is_value } => (None, is_value),
         };
         let file = cx.file();
         if is_global_augmentation(variable.scope, &caches.global_augmentations)
             || variable.is_duplicated_class_name
             || self.is_declare_in_dts_file(file, &variable)
             || self.is_type_value_shadow(&variable, shadowed.as_ref())
-            || self.is_function_type_parameter_name_value_shadow(
-                &variable,
-                shadowed.as_ref(),
-                is_global_value,
-            )
-            || file.language().is_oxlint
+            || self.is_function_type_parameter_name_value_shadow(&variable, shadows_value)
+            || file.language().is_oxlint()
                 && self.ignore_function_type_parameter_name_value_shadow
                 && is_declared_in_function_without_body(
                     &variable,
@@ -678,7 +671,7 @@ impl Checker {
             || (self.ignore_on_initialization && is_init_pattern_node(&variable, &shadowed))
             || self.is_in_tdz(&variable, &shadowed)
             || self.is_external_declaration_merging(&variable, &shadowed)
-            || file.language().is_oxlint
+            || file.language().is_oxlint()
                 && oxlint_is_import_used_only_as_type(&variable, &shadowed, &mut caches.only_types)
         {
             return;
@@ -751,13 +744,15 @@ impl Checker {
                 } else {
                     None
                 };
-                let global = match shadowed {
-                    None if self.builtin_globals => file.global(name.bytes()),
-                    _ => None,
+                let shadowed = match shadowed {
+                    Some(shadowed) => Some(Shadowed::Symbol(shadowed)),
+                    None if self.builtin_globals => {
+                        file.global(name.bytes()).map(|it| Shadowed::Global { is_value: it.is_value })
+                    }
+                    None => None,
                 };
-                if shadowed.is_some() || global.is_some() {
-                    let is_global_value = global.is_none_or(|it| it.is_value);
-                    self.check_variable(cx, symbol, shadowed, is_global_value, &mut caches);
+                if let Some(shadowed) = shadowed {
+                    self.check_variable(cx, symbol, shadowed, &mut caches);
                 }
             }
         }

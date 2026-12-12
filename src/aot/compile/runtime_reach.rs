@@ -24,8 +24,8 @@ use super::program_reach::{TOP_LEVEL, find_parent_past_casts, is_only_read};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self};
 use crate::builtins::{
-    BuiltinNames, FileFacts, ImportTargets, Intrinsic, Platforms, ResolveInput, Resolved,
-    RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect, resolve_within,
+    BuiltinNames, FileFacts, ImportTargets, Intrinsic, LanguageMembers, Platforms, ResolveInput,
+    Resolved, RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect, resolve_within,
 };
 use crate::ir::{InParallel, filter_each, for_each_mut};
 use crate::load::Sources;
@@ -288,8 +288,7 @@ fn resolve_kept_code(
         dialect: SourceDialect::Program,
         replaced: input.replaced,
         runs_tests: input.runs_tests,
-        holds_language: false,
-        is_text_asked: true,
+        language_members: LanguageMembers::AskedOfText,
     };
     let resolved = resolve_within(&resolve_input, kept, &FileFacts::new(&resolve_input));
     if source.builtins.is_told_that_hooks_of_instanceof_may_exist() {
@@ -1647,7 +1646,11 @@ impl<'a, 's> Walk<'a, 's> {
             .collect();
         let input = self.input;
         let (library, names, platform) = (input.library, input.names, input.platform);
-        let holds_language = input.holds_what_unseen_code_finds || input.can_load_code_at_run_time;
+        let language_members =
+            match input.holds_what_unseen_code_finds || input.can_load_code_at_run_time {
+                true => LanguageMembers::Held,
+                false => LanguageMembers::AskedOfText,
+            };
         let facts = &self.facts;
         for_each_mut(&mut regions, in_parallel, &|(text, uses)| {
             let Some(LibraryTree {
@@ -1671,8 +1674,7 @@ impl<'a, 's> Walk<'a, 's> {
                 dialect: SourceDialect::Runtime,
                 replaced: &[],
                 runs_tests: false,
-                holds_language,
-                is_text_asked: !holds_language,
+                language_members,
             };
             let facts = facts[text.file.idx()]
                 .as_ref()

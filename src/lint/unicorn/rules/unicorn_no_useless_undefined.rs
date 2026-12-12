@@ -91,7 +91,9 @@ impl NoUselessUndefined {
                 (
                     Replaced::Span(Span::new(declarator.pat().span().end, end)),
                     "",
-                    is_untyped && declarator.var_kind() == VarKind::Let,
+                    is_untyped
+                        && declarator.var_kind() == VarKind::Let
+                        && declarator.pat().tag() == PatTag::Ident,
                 )
             }
             // `const {foo = undefined} = {}`

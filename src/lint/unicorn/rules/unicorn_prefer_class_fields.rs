@@ -80,7 +80,34 @@ impl Rule for PreferClassFields {
             });
             return;
         }
-        cx.report(assignment, PREFER_CLASS_FIELDS).fix(|fixer| {
+        // `existing_property` can be `a` for an assignment to `#a`, or the other way around.
+        let is_private = target.is_private_member();
+        let is_existing_private = existing_property.and_then(Member::key).map(Key::is_private);
+        if is_existing_private.unwrap_or(false) != is_private {
+            cx.report(assignment, PREFER_CLASS_FIELDS);
+            return;
+        }
+        // Another field's initializer can read the property before the constructor assigns to it.
+        let reads_this = |it: Member<'a>| {
+            !it.is_static() && it.init().is_some_and(|init| strings::contains(init.text(), b"this"))
+        };
+        // In TypeScript, `declare a` and `a!` can't have an initializer. A parameter property is assigned after the fields,
+        // and an accessor's setter isn't called for a field.
+        let is_safe = || {
+            let is_same_name = |it: &Member<'a>| {
+                it.key().is_some_and(|key| {
+                    !key.is_computed() && key.name() == Some(name.name())
+                })
+            };
+            let mut members = class.members().iter().filter(|it| !it.is_static() && is_same_name(it));
+            let mut params = constructor.func().into_iter().flat_map(|it| it.params().iter());
+            members.all(|it| match it.kind() {
+                MemberKind::Property => !it.flags().intersects(Flags::ACCESSOR | Flags::AMBIENT | Flags::DEFINITE),
+                MemberKind::Getter | MemberKind::Setter => false,
+                _ => true,
+            }) && !class.members().iter().any(reads_this) && !params.any(|it| it.is_parameter_property() && it.pat().as_ident() == Some(name.name()))
+        };
+        cx.report(assignment, PREFER_CLASS_FIELDS).fix_where_safe(is_safe, |fixer| {
             let declaration = match existing_property {
                 Some(property) => {
                     let end_of_key = property.key().map(|it| it.span(fixer.file()));

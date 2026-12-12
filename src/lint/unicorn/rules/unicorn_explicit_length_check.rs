@@ -2,6 +2,7 @@ use crate::unicorn::{
     expression_uses_optional_chain, get_boolean_ancestor, is_boolean_node, is_number_value,
     is_unary_expression, pad_fix_with_token_boundary,
 };
+use bun_lint_oxlint::ast_util::{PRECEDENCE_COMPARE, PRECEDENCE_EQUALS, get_precedence_without_parentheses};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -42,6 +43,40 @@ fn is_zero_length_check(comparison: Expr) -> Option<bool> {
     }
 }
 
+/// True if an unparenthesized operand `a === 0` of `parent` would be split up: `b == a === 0`, `a === 0 as T`.
+fn binds_tighter_than(parent: Expr, operator: BinOp) -> bool {
+    let precedence = if operator == BinOp::Gt { PRECEDENCE_COMPARE } else { PRECEDENCE_EQUALS };
+    match parent.kind() {
+        ExprKind::Binary { .. } => get_precedence_without_parentheses(parent).is_some_and(|it| it >= precedence),
+        _ => matches!(parent.tag(), ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies | ExprTag::NonNull),
+    }
+}
+
+/// True if `node` is a comparison with the precedence of `operator`.
+fn binds_like(node: Expr, operator: BinOp) -> bool {
+    let is_equality = |op| matches!(op, BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq);
+    node.binary_op().is_some_and(|op| is_equality(op) == is_equality(operator))
+}
+
+/// True for the `a.length` in `Boolean(a.length > 5)` or `Boolean(b(a.length))`, where more than its truthiness matters.
+/// See [`is_boolean_node`].
+fn is_boolean_only_to_oxlint(node: Expr) -> bool {
+    if node.member_name().is_none() {
+        return false;
+    }
+    let mut at = node;
+    while let Node::Expr(parent) = at.parent() {
+        match parent.kind() {
+            ExprKind::Binary { op: BinOp::And | BinOp::Or, .. } => at = parent,
+            ExprKind::Cond { test, .. } => return test != at,
+            ExprKind::Unary { op: UnOp::Not, .. } => return false,
+            ExprKind::Call(call) => return !call.callee().is_ident("Boolean"),
+            _ => return true,
+        }
+    }
+    false
+}
+
 impl ExplicitLengthCheck {
     /// `node` is replaced with a comparison of `member`.
     fn report<'a>(
@@ -74,13 +109,19 @@ impl ExplicitLengthCheck {
                 (false, Ok(property)) => format!("Replace `.{property}` with `.{property} {check_code}`."),
                 _ => String::new(),
             })
-            .fix(|fixer| {
+            .fix_where_safe(|| !is_boolean_only_to_oxlint(node), |fixer| {
                 if !auto_fix {
                     return None;
                 }
-                let need_paren = is_unary_expression(node)
-                    && !node.is_parenthesized()
-                    && matches!(node.parent(), Node::Expr(it) if is_unary_expression(it) || it.tag() == ExprTag::Await);
+                let need_paren = !node.is_parenthesized()
+                    && match node.parent() {
+                        Node::Expr(it) if is_unary_expression(it) || it.tag() == ExprTag::Await => {
+                            is_unary_expression(node) || node.tag() == ExprTag::Call
+                        }
+                        Node::Expr(it) if it.object() == Some(node) => true,
+                        Node::Expr(it) => binds_tighter_than(it, operator) && !binds_like(node, operator),
+                        _ => false,
+                    };
                 let (open, close): (&[u8], &[u8]) = if need_paren { (b"(", b")") } else { (b"", b"") };
                 let mut fixed = [open, member.text(), b" ", check_code.as_bytes(), close].concat();
                 pad_fix_with_token_boundary(fixer.file().text(), node.span(), &mut fixed);

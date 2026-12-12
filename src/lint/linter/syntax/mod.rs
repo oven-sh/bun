@@ -434,6 +434,7 @@ fn message_of<'a>(file: &'a File<'a>, error: SyntaxError) -> LintMessage {
             help,
             note,
             typescript_code: code,
+            fix_depends_on: None,
         })
     });
     LintMessage {

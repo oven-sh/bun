@@ -85,7 +85,9 @@ impl NoUselessPromiseResolveReject {
         let preferred = if is_yield { "yield" } else { "return" };
         let report = cx.report(e, if is_reject { REJECT } else { RESOLVE }).data("preferred", preferred);
         let is_in_try_statement = &mut cx.state.is_in_try_statement;
-        report.fix(|fixer| {
+        // In `() => { Promise.reject(error); }`, the function doesn't return the promise.
+        let is_returned = || !is_reject || !matches!(parent, Node::Stmt(it) if it.tag() == StmtTag::Expr);
+        report.fix_where_safe(is_returned, |fixer| {
             let argument = call.args().first().filter(|_| call.args().len() == 1);
             if call.args().len() > 1 || argument.is_some_and(|it| it.tag() == ExprTag::Spread) {
                 return None;

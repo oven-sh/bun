@@ -285,9 +285,20 @@ impl NoDuplicates {
         let fix = |fixer| merge_imports_fix(fixer, self.prefer_inline, is_oxlint, imports);
         // The plugin reports every import. oxlint reports the first, with a label on each of the others.
         if let Some(module) = module {
+            // The plugin can make values part of an `import type`, or drop the `type` of the imports it merges.
+            let is_safe = || match imports {
+                [first, ..] if self.prefer_inline => {
+                    // It can't add `type` to a default import, or to an `a as b` in the first import.
+                    let has_default = |it: &Import| it.is_type_only() && it.default().is_some();
+                    !imports.iter().any(has_default)
+                        && !(first.is_type_only() && first.named().iter().any(ImportSpec::is_renamed))
+                }
+                [first, others @ ..] => others.iter().all(|it| it.is_type_only() == first.is_type_only()),
+                [] => true,
+            };
             cx.report(first, IMPORTED_MULTIPLE_TIMES)
                 .data("module", module.to_vec())
-                .fix(fix);
+                .fix_where_safe(is_safe, fix);
             for other in imports.iter().skip(1).filter_map(|it| it.spec_span()) {
                 cx.report(other, IMPORTED_MULTIPLE_TIMES)
                     .data("module", module.to_vec());

@@ -64,7 +64,7 @@ impl Rule for SwitchCaseBraces {
         let span = Span::new(case_span.start, colon_pos + 1);
         cx.report(span, MISSING_BRACES)
             .called_with(case.parent())
-            .fix(|fixer| {
+            .fix_where_safe(|| !has_shared_declaration(case), |fixer| {
                 // The closing brace lines up with the `case`, if that starts its line.
                 let code = match get_preceding_indent_str(file.text(), case_span.start) {
                     Some(indent) => [b"\n", indent, b"}"].concat(),
@@ -76,4 +76,13 @@ impl Rule for SwitchCaseBraces {
                 ]
             });
     }
+}
+
+/// True if the braces would hide a declaration from the code after the `case`, or from another `case`.
+fn has_shared_declaration(case: Case) -> bool {
+    let is_shared = |it: Symbol| it.references().any(|it| !case.span().contains(it.span()));
+    case.body().iter().any(|statement| {
+        !matches!(statement.as_var().and_then(List::first), Some(it) if it.var_kind() == VarKind::Var)
+            && Node::Stmt(statement).declared_symbols().into_iter().any(is_shared)
+    })
 }

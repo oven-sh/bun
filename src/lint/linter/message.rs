@@ -299,6 +299,8 @@ pub struct Details {
     /// 1038 means that oxlint's `code` for the message, which doesn't come from a rule, is `TS(1038)`. 0 means it has
     /// none.
     pub typescript_code: u16,
+    /// [`Report::fix_depends_on`](crate::context::Report::fix_depends_on)
+    pub fix_depends_on: Option<Span>,
 }
 
 impl Default for LintMessage {

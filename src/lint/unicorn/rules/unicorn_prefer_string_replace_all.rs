@@ -37,8 +37,8 @@ fn is_reg_exp_with_global_flag(e: Expr) -> bool {
 }
 
 /// The string that the regular expression `e` matches, if it's a literal that matches only one
-/// string.
-fn get_pattern_replacement(e: Expr) -> Option<Vec<u8>> {
+/// string. The `bool` is false if that isn't the string.
+fn get_pattern_replacement(e: Expr) -> Option<(Vec<u8>, bool)> {
     let ExprKind::Regex(literal) = e.kind() else {
         return None;
     };
@@ -64,10 +64,10 @@ fn get_pattern_replacement(e: Expr) -> Option<Vec<u8>> {
         match char::from_u32(value) {
             Some(c) => result.push(c),
             // For a lone surrogate, oxlint uses the pattern's source text.
-            None => return Some(pattern.to_vec()),
+            None => return Some((pattern.to_vec(), false)),
         }
     }
-    Some(result.into_bytes())
+    Some((result.into_bytes(), true))
 }
 
 impl Rule for PreferStringReplaceAll {
@@ -99,17 +99,17 @@ impl Rule for PreferStringReplaceAll {
         };
         match name.bytes() {
             b"replaceAll" => {
-                if let Some(replacement) = get_pattern_replacement(pattern) {
+                if let Some((replacement, is_exact)) = get_pattern_replacement(pattern) {
                     let literal = generate_string_literal(&replacement);
                     cx.report(pattern.outer_span(), STRING_LITERAL)
                         .data("replacement", replacement)
-                        .fix(|fixer| fixer.replace(pattern.outer_span(), literal));
+                        .fix_where_safe(|| is_exact, |fixer| fixer.replace(pattern.outer_span(), literal));
                 }
             }
             b"replace" if is_reg_exp_with_global_flag(pattern) => {
                 cx.report(name, USE_REPLACE_ALL).fix(|fixer| {
                     let mut fixes = vec![fixer.replace(name, "replaceAll")];
-                    if let Some(replacement) = get_pattern_replacement(pattern) {
+                    if let Some((replacement, true)) = get_pattern_replacement(pattern) {
                         fixes.push(fixer.replace(pattern.outer_span(), generate_string_literal(&replacement)));
                     }
                     fixes

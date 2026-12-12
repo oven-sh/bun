@@ -36,7 +36,6 @@ pub(crate) type UCalendarMonths = i32;
 pub(crate) const UCAL_JANUARY: UCalendarMonths = 0;
 pub(crate) const UCAL_FEBRUARY: UCalendarMonths = 1;
 pub(crate) const UCAL_MARCH: UCalendarMonths = 2;
-pub(crate) const UCAL_JULY: UCalendarMonths = 6;
 pub(crate) const UCAL_DECEMBER: UCalendarMonths = 11;
 
 pub(crate) type USystemTimeZoneType = i32;

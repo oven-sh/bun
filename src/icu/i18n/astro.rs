@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const PI2: f64 = PI * 2.0;
 
 pub(crate) const SYNODIC_MONTH: f64 = 29.530588853;
-const TROPICAL_YEAR: f64 = 365.242191;
+pub(crate) const TROPICAL_YEAR: f64 = 365.242191;
 
 const JULIAN_EPOCH_MS: f64 = -210866760000000.0;
 const JD_EPOCH: f64 = 2447891.5; // Epoch of the orbital elements: 0 January 1990

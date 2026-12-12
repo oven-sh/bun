@@ -3030,11 +3030,14 @@ pub mod bv2_impl {
                         self.set_entry_point(slot, source_index);
                     }
                 }
-                // An import made the module first. It is an entry point too.
-                Ok(EntryPointModule::Existing(index))
-                    if !self.graph.entry_points.iter().any(|it| it.get() == index) =>
-                {
-                    self.set_existing_entry_point(slot, index);
+                Ok(EntryPointModule::Existing(index)) => {
+                    let entry_points = &mut self.graph.entry_points;
+                    match entry_points.iter().position(|it| it.get() == index) {
+                        // It is listed twice. The first place counts, whichever answer came first.
+                        Some(at) => entry_points.swap(at, at.min(slot as usize)),
+                        // An import made the module first. It is an entry point too.
+                        None => self.set_existing_entry_point(slot, index),
+                    }
                 }
                 _ => {}
             }

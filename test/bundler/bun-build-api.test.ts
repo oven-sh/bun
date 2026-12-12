@@ -176,6 +176,7 @@ describe("Bun.build", () => {
     ["*.ts last.js", true, /./, ["*.ts", "last.js"], ["plugin", "last"]],
     ["*.ts last.js", false, /./, ["*.ts", "last.js", "a.ts", "b.ts"], ["a", "b", "last"]],
     ["*.ts last.js", false, /\*/, ["*.ts"], ["a", "b", "last"]],
+    ["*.ts last.js a.ts", false, /\*/, ["*.ts"], ["a", "b", "last"]],
     ["**/*.ts", false, /[*b]\.ts$/, ["*.ts", "b.ts"], ["a", "b", "c"]],
   ])("onResolve gets the entry points %s as written (resolves: %p, %p)", async (entries, resolves, filter, ...want) => {
     const files = ["a.ts", "b.ts", "sub/c.ts", "last.js", "plugin.js"];

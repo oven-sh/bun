@@ -471,6 +471,10 @@ pub fn will_use_event_loop() {
     }
 }
 
+pub(crate) fn current_id(vm: &VirtualMachine) -> u64 {
+    Bun__JSThreads__currentID(vm.jsc_vm())
+}
+
 /// Lets the other Threads of this VM run meanwhile.
 pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
     crate::call_check_slow(vm.global(), || {
@@ -481,6 +485,8 @@ pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
 /// Changes when script starts something. Each count has its own bits to start from, so that two changes do not cancel out.
 // HOST_EXPORT(Bun__JSThreads__stateOfEventLoop, c)
 pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
+    // Every switch asks this, and none sets the thread-locals of an `ASTMemoryAllocator` aside.
+    debug_assert!(bun_ast::stmt::data::Store::memory_allocator().is_null());
     let event_loop = vm.event_loop();
     let (polls, refs) =
         (vm.event_loop_handle.get()).map_or((0, 0), |it| (it.poll_count(), it.active_count()));

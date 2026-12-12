@@ -75,6 +75,26 @@ ALWAYS_INLINE bool useClaimable(T*& object, bool claims)
     return !belongsToAnotherThreadSlow(object);
 }
 
+// In place of JSC::CellLocker, for a class with ownLock.
+class OwnLocker : public JSC::ThreadLocker {
+public:
+    template<typename JSClass>
+    ALWAYS_INLINE explicit OwnLocker(JSClass* object)
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            m_word = &lock(object);
+    }
+
+private:
+    template<typename JSClass>
+    JSC_THREADS_CALL static JSC::ThreadLocks::Word& lock(JSClass* object)
+    {
+        auto& word = object->ownLock().word();
+        JSC::ThreadLocks::lock(word, JSC::ThreadLocks::Kind::Engine);
+        return word;
+    }
+};
+
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject*, const JSC::JSCell*);
 
 // The thread of the cell calls the method on it. This thread stays alive for the promise, and settles it.

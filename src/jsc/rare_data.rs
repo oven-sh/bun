@@ -94,6 +94,14 @@ impl HotMap {
         });
     }
 
+    pub fn remove_entry_of(&self, ptr: *const ()) {
+        self._map.with_mut(|map| {
+            if let Some(i) = (map.values().iter()).position(|entry| core::ptr::eq(entry.ptr, ptr)) {
+                map.swap_remove_at(i);
+            }
+        });
+    }
+
     pub fn remove(&self, key: &[u8]) {
         // The map owns the Box<[u8]> key and `swap_remove` drops it. The
         // aliasing assert below means the caller must not pass the map's own
@@ -247,10 +255,13 @@ pub struct RareData {
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
-    pub(crate) spawn_sync_event_loop_: JsCell<Option<Box<SpawnSyncEventLoop>>>,
+    pub(crate) spawn_sync_event_loop_: JsCell<Option<std::rc::Rc<SpawnSyncEventLoop>>>,
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
+    pub(crate) last_base_url: crate::webcore::dom_url::LastBaseURL,
+    /// What the last `node:http` request had for the headers that a client sends again with each one.
+    pub node_http_header_values: [Cell<Option<bun_core::WTFString>>; 12],
 }
 
 #[cfg(not(windows))]
@@ -286,6 +297,8 @@ impl RareData {
             spawn_sync_event_loop_: JsCell::new(None),
             path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
+            last_base_url: Default::default(),
+            node_http_header_values: Default::default(),
         }
     }
 }
@@ -678,6 +691,8 @@ impl RareData {
     pub(crate) fn release_js_handles(&self) {
         self.s3_default_client.set(Default::default());
         self.node_quic_callbacks.set(Default::default());
+        self.last_base_url.clear();
+        (self.node_http_header_values.iter()).for_each(|it| it.set(None));
     }
 
     // ── lazy-init: hot_map ─────────────────────────────────────────────────
@@ -807,13 +822,17 @@ impl RareData {
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.
-    pub fn spawn_sync_event_loop(&self, vm: &VirtualMachine) -> Option<&SpawnSyncEventLoop> {
+    /// Another Thread of the VM can replace the cached one during a call.
+    pub fn spawn_sync_event_loop(
+        &self,
+        vm: &VirtualMachine,
+    ) -> Option<std::rc::Rc<SpawnSyncEventLoop>> {
         if self.spawn_sync_event_loop_.get().is_none() {
-            // SAFETY: `self` keeps it, and is dropped with the VM.
+            // SAFETY: only `self`, which is dropped with the VM, and a running call keep it.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
             self.spawn_sync_event_loop_.set(Some(el));
         }
-        self.spawn_sync_event_loop_.get().as_deref()
+        self.spawn_sync_event_loop_.get().clone()
     }
 
     // ── watch-mode listen sockets ─────────────────────────────────────────
@@ -829,10 +848,12 @@ impl RareData {
     }
 
     // ── socket groups: lazy init ──────────────────────────────────────────
-    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+    pub(crate) fn current_ipc_group(&self) -> &uws::SocketGroup {
         let of_thread = crate::js_threads::seats::socket_groups();
-        let group = of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1);
-        lazy_group(group, loop_, None, core::ptr::null_mut())
+        of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1)
+    }
+    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+        lazy_group(self.current_ipc_group(), loop_, None, core::ptr::null_mut())
     }
     pub fn test_parallel_ipc_group(
         &self,

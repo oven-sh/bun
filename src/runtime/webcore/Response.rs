@@ -226,7 +226,6 @@ impl Response {
 
     #[inline]
     pub(crate) fn set_init_headers(&self, headers: Option<HeadersRef>) {
-        // old headers dropped (HeadersRef::Drop derefs the C++ handle)
         self.init.with_mut(|init| init.headers = headers);
     }
 
@@ -258,7 +257,7 @@ impl Response {
     }
 
     /// For constructors only: does not copy the content type of the body into new headers.
-    fn headers_mut(&mut self) -> &mut HeadersRef {
+    fn headers_mut(&mut self) -> &FetchHeaders {
         let init = self.init.as_mut();
         init.headers.get_or_insert_with(HeadersRef::create_empty)
     }
@@ -275,14 +274,8 @@ impl Response {
 
     /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
     #[inline]
-    pub(crate) fn clone_init_headers(
-        &self,
-        global: &JSGlobalObject,
-    ) -> JsResult<Option<HeadersRef>> {
-        match self.get_init_headers() {
-            Some(headers) => headers.clone_this(global),
-            None => Ok(None),
-        }
+    pub(crate) fn clone_init_headers(&self) -> Option<HeadersRef> {
+        self.get_init_headers().map(FetchHeaders::clone_this)
     }
 
     #[inline]
@@ -306,7 +299,6 @@ impl Response {
         let names_decoded_coding = headers
             .fast_get(HTTPHeaderName::ContentEncoding)
             .is_some_and(|value| {
-                let value = value.to_utf8();
                 let mut codings = bun_http::HeaderValueIterator::init(value.slice())
                     .map(bun_http::Encoding::from_token)
                     .filter(|coding| *coding != Some(bun_http::Encoding::Identity));
@@ -316,13 +308,13 @@ impl Response {
         if !names_decoded_coding {
             return;
         }
-        let mut headers = self.swap_init_headers().unwrap();
+        let headers = self.swap_init_headers().unwrap();
         headers.fast_remove(HTTPHeaderName::ContentEncoding);
         headers.fast_remove(HTTPHeaderName::ContentLength);
         if self.status_code() == 206
             && headers
                 .fast_get(HTTPHeaderName::ContentRange)
-                .is_some_and(|value| RangeRequest::is_whole_content_range(value.to_utf8().slice()))
+                .is_some_and(|value| RangeRequest::is_whole_content_range(value.slice()))
         {
             headers.fast_remove(HTTPHeaderName::ContentRange);
             self.set_init(self.get_method(), 200, BunString::EMPTY);
@@ -414,10 +406,10 @@ impl Response {
     }
 
     /// A copy of one that is shared, and stays so.
-    pub(crate) fn snapshot(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let headers = self.clone_init_headers(global)?;
+    pub(crate) fn snapshot(&self, global: &JSGlobalObject) -> JSValue {
+        let headers = self.clone_init_headers();
         let copy = self.with_parts(headers, self.get_body_value().snapshot(global));
-        Ok(RefPtr::new(copy).to_js(global))
+        RefPtr::new(copy).to_js(global)
     }
 
     /// Any thread can read a getter that is cached.
@@ -544,17 +536,17 @@ impl Response {
         self.status_code()
     }
 
-    fn get_or_create_headers(&self, global_this: &JSGlobalObject) -> JsResult<&FetchHeaders> {
+    fn get_or_create_headers(&self, global_this: &JSGlobalObject) -> JsResult<&HeadersRef> {
         if self.get_init_headers().is_none() {
-            let mut headers = HeadersRef::create_empty();
+            let headers = HeadersRef::create_empty();
             let result = self
                 .get_body_value()
-                .put_content_type_default(&mut headers, global_this);
+                .put_content_type_default(&headers, global_this);
             self.set_init_headers(Some(headers));
             result?;
         }
 
-        Ok(self.get_init_headers().unwrap())
+        Ok(self.init.get().headers.as_ref().unwrap())
     }
 
     pub(crate) fn get_headers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -565,7 +557,7 @@ impl Response {
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
         if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.into_utf8());
+                return Some(value);
             }
         }
 
@@ -705,7 +697,7 @@ impl Response {
     fn clone_shared(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         if !self.get_body_value().yields_bytes_once() {
             self.get_body_value().to_blob_if_possible();
-            return self.snapshot(cx.global());
+            return Ok(self.snapshot(cx.global()));
         }
         let owned = js::from_js(&wrapper).expect("it is shared and locked");
         owned.clone_owned(owned.to_js(), cx)
@@ -722,7 +714,7 @@ impl Response {
 
     pub(crate) fn clone_value(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Response> {
         let body = Body::new(self.clone_body_value_via_cached_stream(cx)?);
-        let init = self.init.get().clone(cx.global())?;
+        let init = self.init.get().clone();
         Ok(Response {
             body,
             init: JsCell::new(init),
@@ -958,7 +950,7 @@ impl Response {
                         }
                     };
                     // `defer result.deinit()` — SignResult: Drop frees owned buffers at scope exit.
-                    let mut headers = HeadersRef::create_empty();
+                    let headers = HeadersRef::create_empty();
                     headers.put(
                         HTTPHeaderName::Location,
                         &StringView::ascii(&result.url),
@@ -1012,7 +1004,7 @@ impl Response {
             super::body::extract(global_this, body)?
         };
 
-        if let Some(headers) = init.headers.as_deref_mut() {
+        if let Some(headers) = init.headers.as_deref() {
             body.value
                 .get()
                 .put_content_type_default(headers, global_this)?;
@@ -1123,23 +1115,18 @@ impl Default for Init {
     }
 }
 
-impl Init {
-    pub(crate) fn clone(&self, ctx: &JSGlobalObject) -> JsResult<Init> {
-        let headers = match &self.headers {
-            // `clone_this` does a deep copy on the C++ side and may return
-            // null on OOM/throw. Flatten the
-            // `Option<HeadersRef>` so a null clone leaves `headers` empty.
-            Some(head) => head.clone_this(ctx)?,
-            None => None,
-        };
-        Ok(Init {
-            headers,
+impl Clone for Init {
+    fn clone(&self) -> Init {
+        Init {
+            headers: self.headers.as_deref().map(FetchHeaders::clone_this),
             status_code: self.status_code,
             status_text: self.status_text.clone(),
             method: self.method,
-        })
+        }
     }
+}
 
+impl Init {
     /// The members are taken in the order in which `init` reads them.
     fn from_parts(global_this: &JSGlobalObject, parts: &InitParts) -> JsResult<Init> {
         let mut init = Init {
@@ -1208,14 +1195,13 @@ impl Init {
 
         match Pristine::of(&response_init) {
             Pristine::Request(req) => {
-                if let Some(headers) = req.get_fetch_headers_unless_empty() {
-                    result.headers = headers.clone_this(global_this)?;
-                }
+                result.headers =
+                    (req.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this);
 
                 result.method = req.method.known().unwrap_or(Method::GET);
                 return Ok(Some(result));
             }
-            Pristine::Response(resp) => return Ok(Some(resp.init.get().clone(global_this)?)),
+            Pristine::Response(resp) => return Ok(Some(resp.init.get().clone())),
             Pristine::No => {}
         }
 

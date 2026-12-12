@@ -113,11 +113,9 @@ public:
     }
 };
 
+using Bun::numberOfHeldSqliteMutexes;
 using Bun::outPtr;
 using Bun::SqlitePtr;
-
-// Those of a shared cache, for one. Another Thread of this VM would wait for it without parking.
-static thread_local unsigned numberOfHeldSqliteMutexes;
 
 static bool tryLetOtherThreadsOfVMRun(Seconds);
 
@@ -152,7 +150,15 @@ static void countHeldSqliteMutexes()
             return std::bit_cast<sqlite3_mutex*>(bits | (bits && type == SQLITE_MUTEX_RECURSIVE)); },
         .xMutexFree = [](sqlite3_mutex* mutex) { plain.xMutexFree(unmarked(mutex)); },
         .xMutexEnter = [](sqlite3_mutex* mutex) {
-            plain.xMutexEnter(unmarked(mutex));
+            if (plain.xMutexTry(unmarked(mutex)) != SQLITE_OK) {
+                JSC::VM* vm = JSC::VMGroup::currentVM();
+                bool isOnThread = vm && vm->isThreadVM() && vm->entryScope;
+                if (isOnThread)
+                    JSC::ThreadScheduler::setWaitsForForeignMutex(*vm, true);
+                plain.xMutexEnter(unmarked(mutex));
+                if (isOnThread)
+                    JSC::ThreadScheduler::setWaitsForForeignMutex(*vm, false);
+            }
             numberOfHeldSqliteMutexes += counts(mutex); },
         .xMutexTry = [](sqlite3_mutex* mutex) {
             int result = plain.xMutexTry(unmarked(mutex));
@@ -288,6 +294,7 @@ public:
     // SQLite is calling script of the user from inside a statement of this connection. To reset or finalize that
     // statement now, or to close the connection, frees what SQLite returns to. So every call on the connection throws.
     bool inCallback = false;
+    bool hasSharedCache = false;
     // True if the connection has ever had an update hook.
     bool hasUpdateHook = false;
     // That, or it is a Thread's.
@@ -1751,7 +1758,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
 
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db))));
+    auto* database = JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db));
+    database->record().hasSharedCache = Bun::opensSharedSqliteCache(path.legacyCStringPointer(), openFlags);
+    RELEASE_AND_RETURN(scope, JSValue::encode(database));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -1807,6 +1816,7 @@ struct SQLiteCallbacks {
         {
         }
     };
+    bool hasSharedCache() const { return connection->hasSharedCache; }
     static constexpr bool undefinedKeepsAccumulator = true;
     static JSValue thisOfStartAndResult() { return jsUndefined(); }
 };
@@ -1907,6 +1917,7 @@ static void callUpdateHook(void* cell, int operation, const char* schema, const 
     arguments.append(jsString(vm, Bun::sqliteText(schema)));
 
     WTF::SetForScope inCallback { database->record().inCallback, true };
+    Bun::SqliteSharedCacheScope sharedCacheScope { vm, database->record().hasSharedCache };
     if (!scope.exception()) [[likely]]
         JSC::call(globalObject, hook, JSC::getCallData(hook), wrapper, arguments);
     // SQLite goes on with the statement whatever happens here.

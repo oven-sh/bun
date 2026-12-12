@@ -274,7 +274,8 @@ class ThreadHost final : public ThreadScheduler::Client {
             keep(entry.rejectionOwner.get());
         }
         setCallsAside(vm, function);
-        stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
+        auto leftByOthers = stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
+        ASSERT_UNUSED(leftByOthers, leftByOthers.isEmpty());
         for (auto [promise, owner] : rejections)
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
     }
@@ -400,6 +401,11 @@ extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, doubl
     return didWait;
 }
 
+extern "C" bool Bun__JSThreads__isBeingTerminated(VM* vm)
+{
+    return vm->hasPendingTermination() || vm->groupMember()->isTerminated.load();
+}
+
 extern "C" bool Bun__JSThreads__trySetTimerOfVM(VM* vm, double seconds)
 {
     return ThreadScheduler::trySetTimerOfVM(*vm, Seconds { seconds });
@@ -421,9 +427,9 @@ extern "C" bool Bun__JSThreads__sharesVM()
     return vm && ThreadScheduler::hasOtherThreads(*vm);
 }
 
-extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*))
+extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*), bool isLikelyBrief)
 {
-    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }))
+    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }, isLikelyBrief ? 5_ms : 0_ms))
         Bun__JSThreads__runBlocking(function, call);
 }
 

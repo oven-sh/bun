@@ -107,6 +107,34 @@ fn is_brief(_: &'static VirtualMachine, _: &mut dyn core::any::Any, _: &mut Open
     false
 }
 
+/// `None` for the whole file.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_short_and_local(fd: bun_sys::Fd, length: Option<u64>) -> bool {
+    use bun_sys::local_file::{self, Mount};
+
+    const MAX_LENGTH: u64 = 1 << 20;
+    #[thread_local]
+    static RECENT: core::cell::Cell<[Option<(Mount, bool)>; 8]> = core::cell::Cell::new([None; 8]);
+
+    let Some((mount, size)) = local_file::mount_and_size_if_regular(fd) else {
+        return false;
+    };
+    if length.unwrap_or(size) > MAX_LENGTH {
+        return false;
+    }
+    let mut recent = RECENT.get();
+    if let Some((_, is_local)) = recent.iter().flatten().find(|it| it.0 == mount) {
+        return *is_local;
+    }
+    // SAFETY: it only makes a system call.
+    let is_local =
+        unsafe { js_threads::blocking_elsewhere(|| local_file::is_on_local_file_system(fd)) };
+    recent.rotate_right(1);
+    recent[0] = Some((mount, is_local));
+    RECENT.set(recent);
+    is_local
+}
+
 /// Whether the other Threads of the VM can wait for the call, which then cannot be waiting for them.
 #[cfg(target_os = "linux")]
 fn is_brief(
@@ -115,33 +143,7 @@ fn is_brief(
     opened: &mut Opened,
 ) -> bool {
     use crate::node::types::PathLikeExt as _;
-    use bun_sys::local_file::{self, Mount};
-
-    /// `None` for the whole file.
-    fn is_short_and_local(fd: bun_sys::Fd, length: Option<u64>) -> bool {
-        const MAX_LENGTH: u64 = 1 << 20;
-        #[thread_local]
-        static RECENT: core::cell::Cell<[Option<(Mount, bool)>; 8]> =
-            core::cell::Cell::new([None; 8]);
-
-        let Some((mount, size)) = local_file::mount_and_size_if_regular(fd) else {
-            return false;
-        };
-        if length.unwrap_or(size) > MAX_LENGTH {
-            return false;
-        }
-        let mut recent = RECENT.get();
-        if let Some((_, is_local)) = recent.iter().flatten().find(|it| it.0 == mount) {
-            return *is_local;
-        }
-        // SAFETY: it only makes a system call.
-        let is_local =
-            unsafe { js_threads::blocking_elsewhere(|| local_file::is_on_local_file_system(fd)) };
-        recent.rotate_right(1);
-        recent[0] = Some((mount, is_local));
-        RECENT.set(recent);
-        is_local
-    }
+    use bun_sys::local_file;
 
     if let Some(read) = args.downcast_ref::<args::Read>() {
         return is_short_and_local(read.fd, Some(read.length));

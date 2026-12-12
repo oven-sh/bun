@@ -2016,6 +2016,7 @@ void setLoadsOfThreadAside(const ScopedLambda<void()>& function)
     SetForScope engineAsks(answers.engineAsks, false);
     auto gotByEngine = std::exchange(answers.gotByEngine, {});
     function();
+    ASSERT(answers.gotByEngine.isEmpty());
     answers.gotByEngine = WTF::move(gotByEngine);
 }
 

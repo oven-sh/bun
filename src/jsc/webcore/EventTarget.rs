@@ -828,7 +828,7 @@ pub(crate) fn get_event_listeners<'a>(
     kind: EventType<'a>,
 ) -> Result<'a, JsLocal<'a, JSArray>> {
     let heap = &cx.heap;
-    let target = JsLocal::new(&cx.heap, target.to_js().or_stand_in());
+    let target = JsLocal::new(&cx.heap, crate::js_threads::as_receiver(target.to_js()));
     let Some(this) = target.as_wrapper::<EventTarget>() else {
         return Err(heap.error_with_code(
             ErrorCode::INVALID_ARG_TYPE,
@@ -853,7 +853,7 @@ pub(crate) fn count_event_listeners<'a>(
     target: JsLocal<'a>,
     kind: JsLocal<'a>,
 ) -> JsResult<Option<u32>> {
-    let target = JsLocal::new(&cx.heap, target.to_js().or_stand_in());
+    let target = JsLocal::new(&cx.heap, crate::js_threads::as_receiver(target.to_js()));
     let Some(this) = target.as_wrapper::<EventTarget>() else {
         return Ok(None);
     };

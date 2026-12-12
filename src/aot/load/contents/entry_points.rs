@@ -921,10 +921,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         mentions
     }
 
-    /// What `bun run` and `bun test` fork is Bun, which reads the file from the disk.
+    /// What `bun test` forks is Bun, which reads the file from the disk.
     fn forks_run_program(&self) -> bool {
-        let options = self.input.options;
-        !options.load.runs_tests && !options.aot.runs_in_place
+        !self.input.options.load.runs_tests
     }
 
     fn is_strict(&self) -> bool {

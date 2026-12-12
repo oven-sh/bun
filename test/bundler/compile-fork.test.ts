@@ -131,9 +131,10 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
 });
 
 // The executable has no command line of Bun that could run the file.
-test.skipIf(!!unsupported).concurrent.each([
+test.skipIf(!!unsupported).concurrent.each<string[]>([
   ["a path", "main.mjs", `fork("./kid.js")`],
   ["a path from its own folder", "main.mjs", `fork(path.join(import.meta.dirname, "kid.js"))`],
+  ["a path of a module that stays on disk", "main.mjs", `fork(path.join(import.meta.dirname, "kid.js"))`, "--compile-in-place"],
   ["a URL", "main.mjs", `fork(fileURLToPath(new URL("./kid.js", import.meta.url)))`],
   ["a variable", "main.mjs", `const file = path.resolve(import.meta.dirname, "./kid.js");\nfork(file)`],
   ["a path that require() resolves", "main.cjs", `fork(require.resolve("./kid.js"))`],
@@ -141,7 +142,7 @@ test.skipIf(!!unsupported).concurrent.each([
   ["cluster", "main.mjs", `cluster.setupPrimary({ exec: "./kid.js" });\ncluster.fork()`],
 ])(
   "fork() in an executable that is compiled with --aot starts a file that the program names: %s",
-  async (_, main, text) => {
+  async (_, main, text, ...flags) => {
     const imports = main.endsWith(".cjs")
       ? `const { fork } = require("node:child_process");\nconst path = require("node:path");\n`
       : `import { fork } from "node:child_process";\nimport cluster from "node:cluster";\nimport path from "node:path";\nimport { fileURLToPath } from "node:url";\n`;
@@ -152,7 +153,7 @@ test.skipIf(!!unsupported).concurrent.each([
     using elsewhere = tempDir("compile-fork-elsewhere", {});
     const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
     await using build = Bun.spawn({
-      cmd: [bunExe(), "build", "--compile", "--aot", `./${main}`, "--outfile", executable],
+      cmd: [bunExe(), "build", "--compile", "--aot", ...flags, `./${main}`, "--outfile", executable],
       cwd: String(source),
       env: bunEnv,
       stdout: "pipe",

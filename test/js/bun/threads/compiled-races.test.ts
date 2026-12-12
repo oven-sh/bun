@@ -174,6 +174,23 @@ test.concurrent.each([
 );
 
 test.concurrent(
+  "buffer.write() with an encoding converts an object on the thread",
+  async () => {
+    const result = await compileAndRun(
+      `${onFourThreads}
+    const calls = [];
+    onFourThreads(() => Buffer.alloc(8).write({ toString() { calls.push({}); return "ab"; } }, "latin1"));
+    console.log(calls.length);
+  `,
+      [],
+      ["--aot-testing=CheckSharingAtRunTime"],
+    );
+    expect(result).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "an argument that keeps its constructor runs no untracked code",
   async () => {
     using dir = tempDir("threads-compiled-races", {
@@ -751,3 +768,111 @@ test("a Worker with a thread is terminated as its asynchronous module ends", asy
   `);
   expect(result).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
 }, 120_000);
+
+describe("the old member of a prototype is not used once the new one has been seen", () => {
+  // Each member gives 3 before the change and 7 after it.
+  const classes = `
+  class B { m() { return 3; } get g() { return 3; } static s() { return 3; } }
+  class C extends B { x = 1; viaSuper() { return super.m(); } }
+  const o = new C();`;
+  const decorated = `
+  const adds = k => f => function () { return f.call(this) + k; };
+  const addsThree = adds(3);
+  class B { @addsThree m() { return 0; } }
+  const o = new B();`;
+  const functions = (inherit: string) => `
+  function A() { this.y = 1; }
+  function B() { this.x = 1; }
+  ${inherit}
+  B.prototype.m = function () { return 3; };
+  const o = new B();`;
+  const belowInstance = functions("B.prototype = new A();");
+  const shadows = `
+  const heirs = [() => new B(), () => ({})];
+  function shadow() {
+    try { heirs[+never]()[never ? "-" : "m"] = 1; return 3; } catch (error) { return error instanceof TypeError ? 7 : error; }
+  }`;
+  const assign = "B.prototype.m = () => 7";
+  const define = (more = "") => `Object.defineProperty(B.prototype, "m", { value: () => 7, ${more} })`;
+
+  const cases: Record<string, [setup: string, change: string, guarded?: string, cached?: string]> = {
+    "an assignment": [classes, assign],
+    "a definition": [classes, define()],
+    "a definition with other attributes": [classes, define("enumerable: true")],
+    "Object.assign()": [functions(""), "Object.assign(B.prototype, ...[{ m: () => 7 }].slice(+never))"],
+    "Atomics.store()": [classes, `Atomics.store(B.prototype, "m", () => 7)`],
+    "a getter": [classes, `Object.defineProperty(B.prototype, "g", { get: () => 7 })`, "o.g", `get(o, "g")`],
+    "a getter of a field, with no guard left": [
+      `class B { x = 3; get g() { return this.x; } }
+      const o = new B(), other = Object.create(B.prototype);
+      other.x = 3;
+      Object.defineProperty(new B(), "g", { value: 1 });`,
+      `Object.defineProperty(B.prototype, "g", { get: () => 7 })`,
+      "o.g",
+      `get(other, "g")`,
+    ],
+    "a getter of a field, seen in its descriptor": [
+      `class B { x = 3; get g() { return this.x; } }
+      const o = new B(), next = () => 7;
+      Object.defineProperty(new B(), "g", { value: 1 });`,
+      `Object.defineProperty(B.prototype, "g", { get: next })`,
+      "o.g",
+      `(Object.getOwnPropertyDescriptor(B.prototype, never ? "-" : "g").get === next ? 7 : 3)`,
+    ],
+    "a method that becomes read-only": [classes + shadows, define("writable: false"), "shadow()"],
+    "the same on an instance that is a prototype": [belowInstance + shadows, define("writable: false"), "shadow()"],
+    "the same on a sealed prototype": [
+      classes + shadows + "Object.seal(B.prototype);",
+      define("writable: false"),
+      "shadow()",
+    ],
+    "a call by super": [classes, assign, "o.viaSuper()"],
+    "an inherited static method": [classes, "B.s = () => 7", "C.s()", `get(C, "s")()`],
+    "a decorated method": [decorated, "B.prototype.m = adds(7)(() => 0)"],
+    "a constructor function": [functions(""), assign],
+    "an assignment to an instance that is a prototype": [belowInstance, assign],
+    "a definition on an instance that is a prototype": [belowInstance, define()],
+  };
+
+  test.concurrent.each(Object.keys(cases))(
+    "%s",
+    async name => {
+      const [setup, change, guarded = "o.m()", cached = `get(o, "m")()`] = cases[name];
+      using dir = tempDir("threads-prototypes", {
+        "main.ts": `// @ts-nocheck
+          ${setup}
+          const never = process.argv.length > 9;
+          const isTold = process.argv[2] === "third thread";
+          const get = (object, name) => object[never ? name + "-" : name];
+          const cells = new Int32Array(new SharedArrayBuffer(8));
+          if (isTold) new Thread(() => {
+            for (let i = 0; ${cached} !== 7; i++) if (i === 200) Atomics.add(cells, 0, 1);
+            Atomics.store(cells, 1, 7);
+          });
+          function use() { return ${guarded}; }
+          const uses = [use, () => 0];
+          new Thread(() => {
+            for (let i = 0; ; i++) {
+              if (i === 200) Atomics.add(cells, 0, 1);
+              const seen = isTold ? Atomics.load(cells, 1) : ${cached};
+              const used = uses[+never]();
+              if (seen === 7) return used;
+              if (used === 7) return ${cached};
+            }
+          }).asyncJoin().then(result => { console.log(result); Atomics.store(cells, 0, 2); });
+          while (Atomics.load(cells, 0) <= +isTold) await new Promise(setImmediate);
+          if (!never) ${change};`,
+      });
+      const executable = join(String(dir), isWindows ? "main.exe" : "main");
+      expect(await run(bunExe(), "compile", join(String(dir), "main.ts"), "--outfile", executable)).toMatchObject({
+        exitCode: 0,
+      });
+      // The guards of a class end only once in a process.
+      const results = [];
+      const witnesses = Array(5).fill(["reader", "third thread"]).flat();
+      for (const witness of witnesses) results.push({ witness, ...(await run(executable, witness)) });
+      expect(results).toEqual(witnesses.map(witness => ({ witness, stdout: "7\n", stderr: "", exitCode: 0 })));
+    },
+    120_000,
+  );
+});

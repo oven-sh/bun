@@ -116,6 +116,19 @@ const sourcesOfEvents = {
 
 const kernelThread = () => Number(fs.readlinkSync("/proc/thread-self").split("/").pop());
 
+// Returns a function that throws unless it is called on this carrier.
+function expectThisCarrier() {
+  if (isLinux) {
+    const expected = kernelThread();
+    return () => assert.strictEqual(kernelThread(), expected);
+  }
+  // This goes by the native thread, and no other carrier has run for as long.
+  const cpuTime = ({ user, system } = process.threadCpuUsage()) => user + system;
+  const microseconds = 200_000;
+  while (cpuTime() < microseconds);
+  return () => assert.ok(cpuTime() >= microseconds, "on another carrier");
+}
+
 // Says whether the main thread's VM has ended up on another kernel thread.
 function tryToMoveMainThread() {
   const spin = time => {
@@ -358,9 +371,9 @@ const cases = {
 
   async "a Thread starts when a server has one carrier and a blocked Thread the other"() {
     const [isBlocked, isListening] = [barrier(2), barrier(2)];
-    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, placeOfBlocked: 0, url: "" };
+    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, expectCarrierOfBlocked: null, url: "" };
     const blocked = new Thread(() => {
-      state.placeOfBlocked = kernelThread();
+      state.expectCarrierOfBlocked = expectThisCarrier();
       isBlocked();
       Atomics.wait(state, "isOver", 0);
     });
@@ -380,11 +393,11 @@ const cases = {
       await server.stop(true);
     });
     Atomics.wait(state, "isSpinning", 0);
-    const placeOfEnded = await new Thread(kernelThread).asyncJoin();
+    const misplaced = await new Thread(() => state.expectCarrierOfBlocked()).asyncJoin().catch(error => error);
     Atomics.store(state, "shouldServe", 1);
     isListening();
     try {
-      assert.strictEqual(placeOfEnded, state.placeOfBlocked);
+      assert.ifError(misplaced);
       assert.strictEqual(await (await fetch(state.url)).text(), "up");
       assert.strictEqual(await new Thread(() => "started").asyncJoin(), "started");
     } finally {

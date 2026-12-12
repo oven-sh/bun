@@ -20,7 +20,9 @@ use super::seats;
 use super::settings::SharedSettings;
 use super::{Blocking, Owner};
 use crate::cpp_task::CppTask;
-use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest, runtime_hooks};
+use crate::virtual_machine::{
+    ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine, isBunTest, runtime_hooks,
+};
 use crate::webcore::DomContext;
 use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
 
@@ -515,12 +517,24 @@ pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> 
         &vm.is_handling_uncaught_exception,
         &vm.is_in_on_resolve,
         &vm.is_ending_js_thread,
+        &vm.had_errors,
     ];
     let values = flags.map(|flag| flag.take());
     let context = vm.entered_context.take();
     let count = vm.event_loop().entered_event_loop_count.replace(1);
     let shell_depth = cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take());
+    let error_handler = UnhandledRejectionScope {
+        ctx: vm.on_unhandled_rejection_ctx.take(),
+        on_unhandled_rejection: vm.on_unhandled_rejection.replace(on_unhandled_error),
+        count: vm.unhandled_error_counter.take(),
+    };
+    let exception_list = vm.on_unhandled_rejection_exception_list.take();
+    let replace_pass = |pass| runtime_hooks().map_or(pass, |it| (it.replace_matcher_pass)(pass));
+    let pass = replace_pass(core::ptr::null());
     let result = f();
+    replace_pass(pass);
+    vm.on_unhandled_rejection_exception_list.set(exception_list);
+    error_handler.apply(vm);
     if let Some(depth) = shell_depth {
         super::DEBUG_SHELL_DEPTH.set(depth);
     }

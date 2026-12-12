@@ -4,6 +4,7 @@
 //! running Thread is in the VM, where it is without threads, and is swapped out when another Thread
 //! needs the VM. Threads that have started nothing use one seat, until one of them claims it.
 //! A seat has a uSockets loop of its own, and so descriptors, only if it polls something.
+//! Until then it can have another one after any script or wait, so none may be kept across those.
 
 use core::any::Any;
 use core::cell::{Cell, RefCell};
@@ -58,9 +59,11 @@ struct InboxState {
     polled_loop: Option<&'static ThreadLoop>,
 }
 
-// SAFETY: the mailbox and the loop are only woken, which any thread may do. The mailbox is taken out
-// under the lock before its Thread ends. The loop is freed after the VM has closed, which waits for
-// the `Ticket` or the `VmHandle` access that another thread needs to get here.
+// SAFETY: another thread only wakes the mailbox or the loop, and holds the lock meanwhile.
+// - It gets here through `Shared::deliver_to`, `add_keep_alive_of` or `Owner::post`, with a `Ticket` or an `Access` of
+//   this VM. `close_and_wait` waits for those and admits no more, and only then are the loops and the inbox freed.
+// - The mailbox ends earlier, with its Thread. A Thread that has put it here cannot end but through
+//   `run_until_thread_ends`, which takes it out under the lock.
 unsafe impl Send for InboxState {}
 
 impl Inbox {
@@ -152,6 +155,7 @@ impl Poller {
         self.has_idle_polls()
             || self.loop_.poll_count() != self.loop_.active_count().cast_signed()
             || !self.loop_.internal_loop_data.head().is_null()
+            || self.loop_.has_quic()
     }
 }
 
@@ -333,6 +337,7 @@ pub(super) fn create(vm: &VirtualMachine) {
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     vm.owners.close(vm);
     let seats = seats();
+    debug_assert!((seats.all.borrow().iter()).all(|it| it.inbox.state.lock().mailbox.is_none()));
     // For `visit_others_that_poll`.
     #[cfg(windows)]
     for poller in seats.pollers_for_heirs.take().values().flatten() {
@@ -714,6 +719,10 @@ extern "C" fn Bun__JSThreads__tryWaitForLoop(loop_: &Loop, timeout: Option<&Time
         }
         return has_news() || wait_for_loop(vm, loop_, timeout);
     }
+    debug_assert!(
+        !(seats.pollers.borrow().iter()).any(|it| ptr::eq(loop_, &raw const **it.loop_)),
+        "this is the loop of another Thread"
+    );
     let of_spawn_sync = &vm.rare_data().spawn_sync_event_loop_;
     let own = of_spawn_sync.take();
     let did_wait = wait_for_loop(vm, loop_, timeout);

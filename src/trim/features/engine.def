@@ -241,9 +241,9 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function hasOfSharedObject (^|\s)JSC::AOT::hasOfSharedObject\(
   cxx-function callCopyForThreads (^|\s)JSC::callCopyForThreads<
   cxx-function ForThreads (^|\s)JSC::arrayProtoFunc(Concat|Fill|Includes|IndexOf|Join|Push|Shift|Slice|Splice|UnShift)ForThreads\(
-  cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getOwnNonIndexPropertySlot)WithThreads[<(]
+  cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getOwnNonIndexPropertySlot|willPutToPrototype)WithThreads[<(]
   cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|remove)WithThreads[<(]
-  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap)|Bun::requireCommonJS)WithThreads\(
+  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::requireCommonJS)WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads)\(

@@ -8,10 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use bun_ast::{Loader, Location};
 use bun_builtin_sources::{Manifest, VIRTUAL_ROOT};
-use bun_core::strings;
 use bun_paths::is_absolute;
 use bun_sema::atom::{Atom, known};
-use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{CallId, ExprId, ExprKind, File, PropKey, UnOp};
 use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files};
 use bun_sema::resolve::HostPayload;
@@ -152,41 +150,6 @@ pub(crate) fn may_evaluate_text(files: &Files<'_>) -> bool {
         || (sources().any(|(_, source)| source.builtins.mentions_evaluator())
             && sources()
                 .any(|(file, source)| source.builtins.may_call_unnamed_evaluator(files.hir(file))))
-}
-
-/// Evaluated text comes by the object of a module as `process.mainModule` or `createRequire(path).main`.
-pub(crate) fn evaluated_text_may_reach_main_module(files: &Files<'_>) -> bool {
-    let names_it = |text: Atom| {
-        let text = files.atoms.bytes(text);
-        strings::contains(text, b"mainModule") || strings::contains(text, b"createRequire")
-    };
-    may_evaluate_text(files)
-        && files.compiled_files().iter().any(|&file| {
-            let hir = files.hir(file);
-            let is_written = hir.exprs.iter().any(|expression| match expression.kind {
-                ExprKind::Dot { name: text, .. }
-                | ExprKind::String(text)
-                | ExprKind::JsxText(text) => names_it(text),
-                _ => false,
-            });
-            let parts = || hir.template_parts.iter();
-            let is_key = |key: PropKey| matches!(key, PropKey::Name(name) if names_it(name));
-            is_written
-                || hir.props.iter().any(|property| is_key(property.key))
-                || hir.pat_props.iter().any(|property| is_key(property.key))
-                || parts().any(|part| part.cooked.is_some_and(names_it))
-                || files.compiled(file).is_some_and(|compiled| {
-                    let decisions = &compiled.analysis.decisions;
-                    let decided = decisions.decided().iter();
-                    decided
-                        .filter_map(|decided| match decided.1 {
-                            Decision::Constant(Constant::String(text)) => Some(text),
-                            _ => None,
-                        })
-                        .chain(decisions.folded_texts())
-                        .any(names_it)
-                })
-        })
 }
 
 fn is_name_of_evaluator(name: Atom) -> bool {

@@ -44,6 +44,20 @@ const listsDirectory = (wrap: (list: b.TableType) => b.TableType) => [
   },
 ];
 // The global agents, and the settings on the `inspect` that a custom inspect function is given.
+// FetchTasklet.rs puts `cause` on the error for a certificate, and `headers` on that of a proxy.
+const objectsOnFetchError = b.layout("ObjectsOnFetchError", {
+  cause: b.instance("Error").fresh,
+  headers: b.instance("Headers").fresh,
+});
+const fetched = (value: b.TableType) =>
+  answers(
+    b
+      .instance("Promise")
+      .holding({ value, reason: b.union(b.instance("Error"), b.ordinaryObjectOf("ObjectsOnFetchError")).fresh }).fresh,
+  );
+const takesPlainData = (holder: string, names: string, rowOf: (name: string) => b.BuiltinPath) =>
+  wraps(holder, names, rowOf, "RunsNoLibraryForPlainData");
+
 const namesOfCommonObjects = "_defaultAgent agent colors defaultOptions replDefaults styles";
 const rowsOfExports = {
   format: answers(b.primitiveValue),
@@ -52,6 +66,12 @@ const rowsOfExports = {
   getHashes: answers(b.union(b.plainData, listOf(b.string))),
   readdir: listsDirectory(promiseOf),
   readdirSync: listsDirectory(list => list),
+  fetch: fetched(b.instance("Response").fresh),
+  arrayBuffer: fetched(b.instance("ArrayBuffer").fresh),
+  bytes: fetched(b.instance("Uint8Array").fresh),
+  json: fetched(b.union(b.plainData, listOf(b.string))),
+  text: fetched(b.string),
+  headers: answers(b.instance("Headers").fresh),
   inspect: doesAnything,
   ...Object.fromEntries(words(namesOfCommonObjects).map(name => [name, doesAnything])),
 };
@@ -125,7 +145,13 @@ export default b.declarations(
   // Timer.rs leaves the warning of a delay to the main thread.
   marked("RunsNoLibraryOnThreads", "setInterval", "setTimeout"),
   marked("LoadsOnlyModulesForThreads", "process.nextTick"),
-  marked("HooksModulesForThreads", modules("async_hooks")),
+  marked("HooksModulesForThreads", modules("async_hooks diagnostics_channel")),
+  objectsOnFetchError,
+  marked("RunsNoLibraryForPlainData", words("Headers.prototype Response.prototype URL.prototype")),
+  b.extend("fetch", { effectsLike: `${rows}.fetch`, marks: ["RunsNoLibraryForPlainData"] }),
+  takesPlainData("Response.prototype", "arrayBuffer bytes headers json text", name => `${rows}.${name}`),
+  takesPlainData("Response.prototype", "statusText type url", like("format")),
+  takesPlainData("Headers.prototype", "toJSON", like("getHashes")),
 
   wraps("node:fs", "promises", () => "node:fs/promises"),
   wraps("node:path", "posix win32", () => "node:path"),

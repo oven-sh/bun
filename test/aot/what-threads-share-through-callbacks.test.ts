@@ -161,3 +161,88 @@ describe.concurrent("process.nextTick", () => {
     );
   });
 });
+
+describe.concurrent("fetch", () => {
+  const serves = `const server = Bun.serve({ port: 0, fetch: async request => new Response(await request.text()) });
+    server.unref();
+    const url = "http://localhost:" + server.port;`;
+
+  testCallbacks(
+    `(callback, value) => void fetch("data:,a").then(response => response.text()).then(() => callback(value))`,
+  );
+
+  test("shares nothing of a request and its response", async () => {
+    const body = `const response = await fetch(url, { method: "POST", headers: { a: "b" }, body: '{"list":[]}' });
+      own.push(response.status, response.url, response.headers.get("date"));
+      await fetch("none:").catch(error => own.push(error.code)); // either
+      return (await response.json()).list.push(own) === 1;`;
+    expect(await analyze(besideMain(serves, body))).toEqual(isExact);
+  });
+
+  test.each([
+    ["a getter of an option", `await fetch(url, { get method() { note(); } });`],
+    ["an inherited getter", `await fetch(url, Object.create({ get method() { note(); } }));`],
+    ["the conversion of a header", `await fetch(url, { headers: [["a", { toString: note }]] });`],
+    [
+      "a body that is generated",
+      `await fetch(url, { method: "POST", body: (async function* () { yield "" + note(); })() });`,
+    ],
+    ["a body that is a stream", `await new Response(new ReadableStream({ pull: it => it.close(note()) })).text();`],
+    [
+      "what is kept on the headers",
+      `const it = await fetch(url); it.headers.kept = log; note();
+      const { kept } = it.headers;
+      kept.push(1); // shared`,
+    ],
+    ["the reason of a signal", `await fetch(url, { signal: AbortSignal.abort(note) }).catch(call => call());`],
+  ])("follows %s", async (_, body) => {
+    expect(await analyze(withLog(serves, body))).toMatchObject(missesNothing);
+  });
+
+  test("follows a subscriber of a channel", async () => {
+    const head = `${serves} import { subscribe } from "node:diagnostics_channel"; subscribe("undici:request:create", note);`;
+    expect(await analyze(withLog(head, `await fetch(url);`))).toMatchObject(missesNothing);
+  });
+
+  test.each([
+    ["parsed data", `await (await fetch('data:,{"cause":{}}')).json()`],
+    ["an error", `await fetch("none:").catch(error => error)`],
+  ])("follows what %s leads to", async (_, make) => {
+    const body = `const made = ${make};
+      const change = ({ cause }) => {
+        if (cause) cause.count = 1; // shared
+      };
+      const other = new Thread(change, made);
+      change(made);
+      return !other.join();`;
+    expect(await analyze(besideMain("", body))).toMatchObject(missesNothing);
+  });
+
+  test("options that another thread changes are shared", async () => {
+    const body = `options.headers["a" + own.length] = "b"; // shared
+      return (await fetch(url, options)).ok; // shared`;
+    expect(await analyze(besideMain(`${serves} const options = { headers: {} };`, body))).toMatchObject(missesNothing);
+  });
+
+  test("a thread does not end before a body that it reads", async () => {
+    const program = `
+      async function* slowly() { yield "a"; await Bun.sleep(50); yield "b"; }
+      using server = Bun.serve({ port: 0, fetch: () => new Response(slowly()) });
+      const list = await new Thread(url => {
+        const list = [];
+        fetch(url).then(response => void response.text().then(text => list.push(text)));
+        return list;
+      }, "http://localhost:" + server.port).asyncJoin();
+      console.log(list[0] === "ab");`;
+    expect(await analyze(program)).toEqual(isExact);
+  });
+
+  test("a thread that reads the response of another stays where it is", async () => {
+    const body = `const response = await fetch(url, { method: "POST", body: "a".repeat(1e6) });
+      return await new Thread(async () => {
+        const self = Thread.current;
+        return (await response.text()).length === 1e6 && self === Thread.current;
+      }).asyncJoin();`;
+    expect(await analyze(besideMain(serves, body))).toMatchObject(missesNothing);
+  });
+});

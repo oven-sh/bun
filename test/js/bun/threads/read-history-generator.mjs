@@ -92,6 +92,11 @@ add(
 
 export const groups = Object.groupBy(cases, ({ group }) => group);
 
+// On ARM64 without LSE an add is a load and a store, between which two reads can cross. On x64 more would only hide short races.
+export function fenceAt(place) {
+  return `Atomics.add(${place}, 0);` + (process.arch === "x64" ? "" : ` Atomics.load(${place});`);
+}
+
 const prelude = `"use strict";
 const [group, milliseconds] = process.argv.slice(2);
 let numberOfCases = 0;
@@ -110,7 +115,7 @@ function listsDeletedField(object) {
   for (const key in object) {
     if (key === "field") return isDeleted;
     isDeleted = object.field === undefined;
-    Atomics.add(fenceOfSteps, 0, 0);
+    ${fenceAt("fenceOfSteps, 0")}
   }
   return false;
 }
@@ -122,15 +127,18 @@ function listsField(object) {
 
 function textOfCase({ group, make, steps, readers, repeats }) {
   const ways = readers.flat();
-  // Two ways need not load the same word, so only an atomic operation between them keeps their order.
+  // Two ways need not load the same word, so only a fence between them keeps their order.
   const readOnce = (way, _, { length }) => `
-      ${length > 1 ? "Atomics.add(fence, 0, 0);" : ""}
+      ${length > 1 ? fenceAt("fence, 0") : ""}
       {
         const seen = ${way}, history = histories[${ways.indexOf(way)}];
         if (seen !== history[at]) {
-          at = history.indexOf(seen, at);
+          const from = at;
+          at = history.indexOf(seen, from);
+          if (at < 0) return ${JSON.stringify(way)} + " gave " + seen + ", which is not in the history from step " + from;
           // Where values repeat, a stale one passes for a later one.
-          if (at < 0 || (round & 2 && at > Atomics.add(done, 0, 0) + 1)) return ${JSON.stringify(way)} + " gave " + seen;
+          const complete = round & 2 ? Atomics.add(done, 0, 0) : at;
+          if (at > complete + 1) return ${JSON.stringify(way)} + " gave " + seen + ", which takes " + at + " steps, after " + complete;
         }
       }`;
   const readMany = (reader, index) => `
@@ -177,7 +185,8 @@ if (group === ${JSON.stringify(group)}) {
     while (Atomics.load(roundBeingRead, 0) !== round);
     for (let step = 0; step < numberOfSteps; step++) {
       change(c, step);
-      if (round & 2) Atomics.store(done, 0, step + 1);
+      // The next step's plain stores may pass an Atomics.store(). This also reads, so it synchronizes with a reader's Atomics.add().
+      if (round & 2) Atomics.add(done, 0, 1);
     }
   }
   Atomics.store(isOver, 0, 1);

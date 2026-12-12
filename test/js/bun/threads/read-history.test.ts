@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { groups, program } from "./read-history-generator.mjs";
+import { fenceAt, groups, program } from "./read-history-generator.mjs";
 
 const millisecondsOfGroup = 300;
 const allGroups = Object.keys(groups);
@@ -72,7 +72,7 @@ test("a getter that is being defined can be read as soon as the object has it", 
           const value = object.k3;
           if (has && !value) return true;
           has = Object.hasOwn(object, "k3");
-          Atomics.add(state, fence, 0);
+          ${fenceAt("state, fence")}
         }
         return false;
       }
@@ -104,7 +104,7 @@ test("a getter that is being defined can be read as soon as the object has it", 
 test("an interpreted for-in skips a field of a compiled object that it has seen deleted", async () => {
   const text = `
       const state = new Int32Array(64), isOver = 0, hasLooked = 16, fence = 40, box = { latest: { a: 1, field: 2 } };
-      const lacksField = object => { const lacks = object.field === undefined; Atomics.add(state, fence, 0); return lacks; };
+      const lacksField = object => { const lacks = object.field === undefined; ${fenceAt("state, fence")} return lacks; };
       // There is no such argument, but it hides the text from the compiler.
       const listsDeletedField = new Function("object", "lacksField", process.argv[9] ??
         "let lacks; for (const key in object) { if (key === 'field') return lacks; lacks = lacksField(object); }");

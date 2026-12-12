@@ -3672,8 +3672,8 @@ export interface ClassOptions extends ClassTableColumns {
   estimatedSize?: boolean;
   /** Absent: JavaScript cannot construct one, and there is no constructor object. `"illegal"`: there is one, and `new` on it throws `Illegal constructor`. With `webIDL`, several are overloads. */
   construct?: ConstructOptions | readonly ConstructOptions[] | "illegal";
-  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. */
-  call?: Omit<SignatureOptions, "rustPath">;
+  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`, or `rustName`. */
+  call?: Omit<SignatureOptions, "rustPath"> & { rustName?: string };
   /** `instance(..)`, which makes `typeof instance` `"function"`. The Rust function is `call_instance`. */
   callInstance?: Omit<SignatureOptions, "rustPath">;
   /**

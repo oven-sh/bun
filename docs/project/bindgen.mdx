@@ -756,7 +756,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `memoryCost`     | [`fn memory_cost(&self) -> usize`](#memory), for a heap snapshot                                                               |
 | `estimatedSize`  | [`fn estimated_size(&self) -> usize`](#memory), for the GC                                                                     |
 | `construct`      | `new Name(..)`. Without it JavaScript cannot make one; Rust can, with `payload.into_js(heap)`.                                 |
-| `call`           | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)`, with no receiver.                                       |
+| `call`           | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)` or `rustName`, with no receiver.                         |
 | `callInstance`   | `instance(..)`. It is `fn call_instance(&self, ..)`, and `typeof instance` is `"function"`.                                    |
 | `internalFields` | JS values the object holds                                                                                                     |
 | `proto`          | properties of the prototype                                                                                                    |

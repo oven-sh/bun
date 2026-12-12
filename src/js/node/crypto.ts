@@ -633,11 +633,12 @@ crypto_exports.createECDH = function createECDH(curve: string) {
   function getDecoder(decoder: Decoder | null, encoding: string) {
     const normalizedEncoding = normalizeEncoding(encoding);
     decoder ||= new StringDecoder(encoding);
-    if (decoder.encoding !== normalizedEncoding) {
+    const { encoding: currentEncoding } = decoder;
+    if (currentEncoding !== normalizedEncoding) {
       if (normalizedEncoding === undefined) {
         throw $ERR_UNKNOWN_ENCODING(encoding);
       }
-      throw $ERR_INVALID_ARG_VALUE("outputEncoding", encoding, `cannot be changed from '${decoder.encoding}'`);
+      throw $ERR_INVALID_ARG_VALUE("outputEncoding", encoding, `cannot be changed from '${currentEncoding}'`);
     }
     return decoder;
   }
@@ -689,7 +690,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       callback();
     },
     update: function (this: $Node.Cipher, data: CryptoData, inputEncoding?: string, outputEncoding?: string) {
-      const res = this[kHandle].update(data, inputEncoding);
+      const res = this[kHandle].update(data, inputEncoding) as Buffer;
 
       if (outputEncoding && outputEncoding !== "buffer") {
         this._decoder = getDecoder(this._decoder, outputEncoding);
@@ -699,7 +700,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return res;
     },
     final: function (this: $Node.Cipher, outputEncoding?: string) {
-      const res = this[kHandle].final();
+      const res = this[kHandle].final() as Buffer;
 
       if (outputEncoding && outputEncoding !== "buffer") {
         this._decoder = getDecoder(this._decoder, outputEncoding);

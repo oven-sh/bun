@@ -1,16 +1,8 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { basename, join } from "node:path";
-import { limitOfARun, limitWithASAN } from "./harness/commands";
 import { run } from "./harness/run";
 import { describe, test } from "./supported";
-
-// A debug build of Bun needs about 165 s to compile one test run here, with one thread as with all of them, and with more than one thread its engine can crash
-// in the build (#48169). So a debug build compiles with one thread, which makes the same program, and a case has time for its two compiled runs.
-const env = isDebug ? { ...bunEnv, BUN_DEBUG_TEST_AOT_WORDS: "threads=1" } : bunEnv;
-const limitOfACase = isDebug ? 1_200_000 : undefined;
-// An inner run that hangs is killed there, and its exit code fails the case.
-const limitOfAnInnerRun = isDebug ? 600_000 : isASAN ? limitWithASAN : limitOfARun;
 
 // The short road of a server is taken only while nobody has laid an accessor above a server, a request or a response. An executable asks, and so does a test run.
 // So does a test run one of whose tests adds a name to Object.prototype: there the road is also left for good once a name was added.
@@ -67,7 +59,7 @@ const passed = (...tests: string[]) => [
 ];
 
 async function outcomeOf(directory: string, file: string, ...flags: string[]) {
-  const inner = await run([bunExe(), "test", ...flags, file], directory, env, limitOfAnInnerRun);
+  const inner = await run([bunExe(), "test", ...flags, file], directory, bunEnv);
   return {
     printed: inner.stdout.split("\n").filter(line => line !== "" && !line.startsWith("bun test")),
     stderr: inner.stderr
@@ -79,27 +71,22 @@ async function outcomeOf(directory: string, file: string, ...flags: string[]) {
 }
 
 describe.concurrent("what is laid above the messages of a server", () => {
-  test.each(programs)(
-    "%s",
-    async (program, answer) => {
-      using dir = tempDir("laid-above-the-messages-of-a-server", {
-        "program.cjs":
-          printsThroughIt + (await Bun.file(join(import.meta.dir, "parallel", "node-http", program)).text()),
-        "answer.cjs": tellsTheAnswer,
-        "usual.test.js": runsTheProgram,
-        "opened.test.js": runsTheProgram + wouldAddName,
-      });
-      // A program that exits ends the run inside the first test, and `bun test` says nothing more. The other one lets each test pass.
-      const ends = (...tests: string[]) => ({
-        printed: [answer],
-        stderr: program === closesItsServer ? passed(...tests) : [],
-        exitCode: 0,
-      });
-      const plain = await outcomeOf(String(dir), "./usual.test.js");
-      expect(plain).toEqual(ends("the program"));
-      expect(await outcomeOf(String(dir), "./usual.test.js", "--aot")).toEqual(plain);
-      expect(await outcomeOf(String(dir), "./opened.test.js", "--aot")).toEqual(ends("the program", "adds a name"));
-    },
-    limitOfACase,
-  );
+  test.each(programs)("%s", async (program, answer) => {
+    using dir = tempDir("laid-above-the-messages-of-a-server", {
+      "program.cjs": printsThroughIt + (await Bun.file(join(import.meta.dir, "parallel", "node-http", program)).text()),
+      "answer.cjs": tellsTheAnswer,
+      "usual.test.js": runsTheProgram,
+      "opened.test.js": runsTheProgram + wouldAddName,
+    });
+    // A program that exits ends the run inside the first test, and `bun test` says nothing more. The other one lets each test pass.
+    const ends = (...tests: string[]) => ({
+      printed: [answer],
+      stderr: program === closesItsServer ? passed(...tests) : [],
+      exitCode: 0,
+    });
+    const plain = await outcomeOf(String(dir), "./usual.test.js");
+    expect(plain).toEqual(ends("the program"));
+    expect(await outcomeOf(String(dir), "./usual.test.js", "--aot")).toEqual(plain);
+    expect(await outcomeOf(String(dir), "./opened.test.js", "--aot")).toEqual(ends("the program", "adds a name"));
+  });
 });

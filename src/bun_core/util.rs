@@ -3074,6 +3074,7 @@ pub mod hash {
 pub mod base64 {
     use crate::vec::BorrowedBuf;
     use bun_simdutf_sys::simdutf;
+    use bun_simdutf_sys::simdutf::base64::Alphabet;
 
     /// Max encoded length for `source.len()` input bytes (standard alphabet,
     /// padded). Port of `bun.base64.encodeLen`.
@@ -3086,7 +3087,7 @@ pub mod base64 {
     /// `bun.base64.encode` — standard alphabet, padded. Returns bytes written.
     pub fn encode(dest: &mut [u8], source: &[u8]) -> usize {
         let mut dest = BorrowedBuf::from(dest);
-        simdutf::base64::encode(source, dest.unfilled(), false);
+        simdutf::base64::encode(source, dest.unfilled(), Alphabet::Standard);
         dest.len()
     }
 

@@ -458,7 +458,7 @@ pub(crate) fn lint(
 
     let ignored = loader.ignored_eslint_config().map(|it| &it.0[..]);
 
-    let bunfig = (options.has_bunfig_section).then_some(&options.bunfig[..]);
+    let bunfig = (options.bunfig_section.is_some()).then_some(&options.bunfig[..]);
     let mut out = Vec::new();
     if how.as_json {
         let javascript = javascript.iter().map(|it| (it.0.clone(), texts(&it.1)));

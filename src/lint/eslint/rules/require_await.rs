@@ -106,9 +106,9 @@ fn report<'a>(func: Func<'a>, cx: &Cx<'a, RequireAwait>) {
     if let Some(first) = name.first_mut() {
         first.make_ascii_uppercase();
     }
-    let location = match cx.language().is_oxlint {
-        true => oxlint_report_span(func, cx.file()),
-        false => ast_utils::get_function_head_loc(func),
+    let location = match cx.language().tool() {
+        Tool::Oxlint => oxlint_report_span(func, cx.file()),
+        Tool::Eslint => ast_utils::get_function_head_loc(func),
     };
     cx.report(location, MISSING_AWAIT)
         .called_with(func)
@@ -154,7 +154,7 @@ impl Rule for RequireAwait {
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint's rule doesn't look into types, where oxc parses `{ [await (a)]: T }` as an `await`.
-        let is_key_in_type = cx.language().is_oxlint
+        let is_key_in_type = cx.language().is_oxlint()
             && matches!(e.parent(), Node::Member(member) if !matches!(member.parent(), Node::Class(_)));
         if !is_key_in_type {
             mark_enclosing_function(e.into(), cx);

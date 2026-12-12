@@ -112,7 +112,10 @@ fn function_name<'a>(w: &'a Workspace<'_>, func: &Func) -> FunctionName<'a> {
 }
 
 fn strict_functions<'a>(w: &'a Workspace<'_>, hir: &File<'_>) -> Vec<FunctionName<'a>> {
-    let strict = hir.fns.iter().filter(|func| func.is_strict_by_syntax);
+    let strict = hir
+        .fns
+        .iter()
+        .filter(|func| func.strictness == Strictness::BySyntax);
     let mut names: Vec<_> = strict.map(|func| function_name(w, func)).collect();
     names.sort_unstable_by_key(|name| match *name {
         Named(text) => Some(text),
@@ -126,7 +129,7 @@ fn directive_prologues() {
     for &(text, raws, is_strict) in DIRECTIVE_PROLOGUES {
         parsed(DEFAULT_PATH, text, |w, hir| {
             assert_eq!(directives(w, hir), raws, "{text}");
-            assert_eq!(hir.is_strict_by_syntax, is_strict, "{text}");
+            assert_eq!(hir.strictness == Strictness::BySyntax, is_strict, "{text}");
         });
     }
     parsed(DEFAULT_PATH, ESCAPED_DIRECTIVE, |_, hir| {
@@ -140,7 +143,7 @@ fn directive_prologues() {
     });
     parsed("a.js", TYPEDEF_BEFORE_DIRECTIVE, |w, hir| {
         assert_eq!(directives(w, hir), ["use strict"]);
-        assert!(hir.is_strict_by_syntax);
+        assert_eq!(hir.strictness, Strictness::BySyntax);
         assert_eq!(strict_functions(w, hir), [Named("f")]);
     });
 }
@@ -150,7 +153,7 @@ fn prologue_of_a_namespace() {
     let text = r#"namespace N { "use strict"; function s() {} } function after() {}"#;
     parsed("a.ts", text, |w, hir| {
         assert_eq!(directives(w, hir), ["use strict"]);
-        assert!(!hir.is_strict_by_syntax);
+        assert_ne!(hir.strictness, Strictness::BySyntax);
         assert_eq!(strict_functions(w, hir), [Named("s")]);
     });
 }
@@ -160,13 +163,13 @@ fn strings_outside_prologues() {
     for &(path, text) in STRINGS_OUTSIDE_PROLOGUES {
         parsed(path, text, |w, hir| {
             assert!(directives(w, hir).is_empty(), "{text}");
-            assert!(!hir.is_strict_by_syntax, "{text}");
+            assert_ne!(hir.strictness, Strictness::BySyntax, "{text}");
             assert!(strict_functions(w, hir).is_empty(), "{text}");
         });
     }
     parsed(DEFAULT_PATH, STATIC_BLOCK, |w, hir| {
         assert!(directives(w, hir).is_empty());
-        assert!(!hir.is_strict_by_syntax);
+        assert_ne!(hir.strictness, Strictness::BySyntax);
         assert_eq!(strict_functions(w, hir), [Anonymous(FnKind::StaticBlock)]);
     });
 }
@@ -175,7 +178,11 @@ fn strings_outside_prologues() {
 fn strictness_by_syntax() {
     for &(path, text, is_file_strict, functions) in STRICTNESS {
         parsed(path, text, |w, hir| {
-            assert_eq!(hir.is_strict_by_syntax, is_file_strict, "{text}");
+            assert_eq!(
+                hir.strictness == Strictness::BySyntax,
+                is_file_strict,
+                "{text}"
+            );
             assert_eq!(strict_functions(w, hir), functions, "{text}");
         });
     }
@@ -185,7 +192,7 @@ fn strictness_by_syntax() {
 fn function_directive_counts() {
     for &(text, functions) in FUNCTION_DIRECTIVES {
         parsed(DEFAULT_PATH, text, |w, hir| {
-            assert!(!hir.is_strict_by_syntax, "{text}");
+            assert_ne!(hir.strictness, Strictness::BySyntax, "{text}");
             assert_eq!(strict_functions(w, hir), functions, "{text}");
             assert_eq!(directives(w, hir), ["use strict"], "{text}");
             assert_ne!(hir.rare_syntax & rare::DIRECTIVE_IN_FUNCTION, 0, "{text}");

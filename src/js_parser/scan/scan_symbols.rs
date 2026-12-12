@@ -112,7 +112,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
-            if self.options.features.inject_jest_globals {
+            if self.options.features.test_role.injects_globals() {
                 self.jest.did_declare_unbound(name, new_ref);
             }
 

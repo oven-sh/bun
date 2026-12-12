@@ -118,22 +118,29 @@ impl Config {
 
     /// `gap`: the whitespace between the brace `token` and its neighbor.
     fn check(self, mode: Mode, token: Span, gap: Span, spacing: Spacing, (node, cx): (Span, &Cx<'_, JsxCurlySpacing>)) {
-        let is_after = mode == Mode::Start;
-        let (problem, message) = if gap.is_empty() {
+        let problem = if gap.is_empty() {
             if spacing == Spacing::Never {
                 return;
             }
-            (Problem::SpaceNeeded, if is_after { SPACE_NEEDED_AFTER } else { SPACE_NEEDED_BEFORE })
+            Problem::SpaceNeeded
         } else if strings::contains_js_line_break(cx.slice(gap)) {
             if self.allow_multiline {
                 return;
             }
-            (Problem::Newline, if is_after { NO_NEWLINE_AFTER } else { NO_NEWLINE_BEFORE })
+            Problem::Newline
         } else {
             if spacing == Spacing::Always {
                 return;
             }
-            (Problem::Space, if is_after { NO_SPACE_AFTER } else { NO_SPACE_BEFORE })
+            Problem::Space
+        };
+        let message = match (problem, mode) {
+            (Problem::SpaceNeeded, Mode::Start) => SPACE_NEEDED_AFTER,
+            (Problem::SpaceNeeded, Mode::End) => SPACE_NEEDED_BEFORE,
+            (Problem::Newline, Mode::Start) => NO_NEWLINE_AFTER,
+            (Problem::Newline, Mode::End) => NO_NEWLINE_BEFORE,
+            (Problem::Space, Mode::Start) => NO_SPACE_AFTER,
+            (Problem::Space, Mode::End) => NO_SPACE_BEFORE,
         };
         cx.report_at(token.start, message).listened_on(node).data("token", cx.slice(token)).fix(|fixer| {
             let file = fixer.file();

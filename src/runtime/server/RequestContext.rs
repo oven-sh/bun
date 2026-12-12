@@ -1720,8 +1720,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             opened,
             file_type,
             pollable,
-            is_regular,
-            size: stat_size,
+            regular_size,
         } = match BodyFile::open(&file.pathlike, global_this) {
             Ok(opened) => opened,
             Err((js_err, errno)) => {
@@ -1735,13 +1734,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             _ => unreachable!(),
         };
 
-        self.flags.set_needs_content_length(is_regular);
+        self.flags.set_needs_content_length(regular_size.is_some());
         let mut sendfile = SendfileContext {
             remain: blob_offset + original_size,
             offset: blob_offset,
             total: 0,
         };
-        if is_regular {
+        if let Some(stat_size) = regular_size {
             sendfile.offset = sendfile.offset.min(stat_size);
             sendfile.remain = sendfile
                 .remain
@@ -1774,10 +1773,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             false
         };
         let is_whole_file = blob_offset == 0
-            && (original_size == crate::webcore::blob::MAX_SIZE || original_size == stat_size);
+            && (original_size == crate::webcore::blob::MAX_SIZE
+                || Some(original_size) == regular_size);
         // RFC 9110 §14.2: Range is only defined for GET (HEAD mirrors GET's headers).
         let method_allows_range = self.method == Method::GET || self.method == Method::HEAD;
-        if is_regular
+        if let Some(stat_size) = regular_size
             && method_allows_range
             && !user_handles_range
             && is_whole_file
@@ -1805,9 +1805,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         resp.run_corked_with_type(Self::render_metadata, self);
 
         let sendfile = self.sendfile.get();
-        if (is_regular && sendfile.remain == 0) || !self.method.has_body() {
+        if (regular_size.is_some() && sendfile.remain == 0) || !self.method.has_body() {
             drop(opened);
-            if !is_regular {
+            if regular_size.is_none() {
                 // A pipe or a device has no length to report.
                 return self.end_head_without_length();
             }
@@ -1820,7 +1820,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         // A closed HTTP/1 socket takes no handler, so `FileResponseStream` would not hear of the close.
         if !MUX && resp.is_closed() {
-            if is_regular {
+            if regular_size.is_some() {
                 let _base_ref = self.detach_response();
                 self.end_request_streaming_and_drain();
             }
@@ -1850,11 +1850,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             file_type,
             pollable,
             offset: sendfile.offset as u64,
-            length: if is_regular {
-                Some(sendfile.remain as u64)
-            } else {
-                None
-            },
+            length: regular_size.map(|_| sendfile.remain as u64),
             owner: file_response_stream::StreamOwner::Ctx {
                 ctx: self.as_ctx_ptr().cast::<c_void>(),
                 on_complete: Self::on_file_stream_complete,
@@ -4096,8 +4092,8 @@ struct BodyFile {
     opened: Option<bun_sys::File>,
     file_type: bun_io::FileType,
     pollable: bool,
-    is_regular: bool,
-    size: BlobSizeType,
+    /// The size, if it is a regular file.
+    regular_size: Option<BlobSizeType>,
 }
 
 impl BodyFile {
@@ -4157,8 +4153,8 @@ impl BodyFile {
             opened,
             file_type,
             pollable,
-            is_regular: bun_sys::S::ISREG(mode),
-            size: BlobSizeType::try_from(stat.st_size.max(0)).unwrap(),
+            regular_size: bun_sys::S::ISREG(mode)
+                .then(|| BlobSizeType::try_from(stat.st_size.max(0)).unwrap()),
         })
     }
 }

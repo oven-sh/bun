@@ -5,6 +5,7 @@
 //! each comment to, and on which lines the nodes and comments are on. This models only as much of Babel's tree as that
 //! takes: the `#!` line, the directives and the import declarations that aren't in a `declare module`.
 
+use crate::text::CommentKind;
 use bun_lint::ast::{File, Ident, Import, KeyKind, Prop, Stmt, StmtKind, StmtTag};
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
@@ -16,7 +17,7 @@ pub(super) type CommentId = u32;
 pub(super) struct Comment {
     /// Includes the delimiters.
     pub(super) span: Span,
-    pub(super) is_block: bool,
+    pub(super) kind: CommentKind,
     /// True if it has a `loc`, which is the next three fields. The plugins change and delete it.
     pub(super) has_loc: bool,
     pub(super) start_line: i32,
@@ -78,6 +79,22 @@ impl Attached {
     }
 }
 
+/// `importKind`
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum ImportKind {
+    Value,
+    Type,
+}
+
+impl ImportKind {
+    fn of(is_type_only: bool) -> ImportKind {
+        match is_type_only {
+            true => ImportKind::Type,
+            false => ImportKind::Value,
+        }
+    }
+}
+
 /// An `ImportDeclaration`.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Declaration<'a> {
@@ -85,8 +102,7 @@ pub(super) struct Declaration<'a> {
     /// `start` and `end`. `None` for a node that a plugin created.
     pub(super) span: Option<Span>,
     pub(super) lines: Option<Lines>,
-    /// `importKind === "type"`
-    pub(super) is_type: bool,
+    pub(super) import_kind: ImportKind,
     /// `specifiers`: a range of [`Model::orders`].
     pub(super) specifiers: (u32, u32),
     /// The module specifier, with its quotes.
@@ -100,15 +116,13 @@ pub(super) struct Declaration<'a> {
 pub(super) enum SpecifierKind {
     Default,
     Namespace,
-    Named,
+    Named(ImportKind),
 }
 
 /// An `ImportDefaultSpecifier`, an `ImportNamespaceSpecifier` or an `ImportSpecifier`.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Specifier<'a> {
     pub(super) kind: SpecifierKind,
-    /// `importKind === "type"`
-    pub(super) is_type: bool,
     /// The same as `local` unless there's an `as`.
     pub(super) imported: Ident<'a>,
     pub(super) local: Ident<'a>,
@@ -271,7 +285,11 @@ impl<'a> Model<'a> {
                 TokenKind::Shebang => self.interpreter = Some((span, Attached::default())),
                 kind => self.comments.push(Comment {
                     span,
-                    is_block: kind == TokenKind::Block,
+                    kind: if kind == TokenKind::Block {
+                        CommentKind::Block
+                    } else {
+                        CommentKind::Line
+                    },
                     has_loc: true,
                     start_line: 0,
                     end_line: 0,
@@ -360,8 +378,11 @@ impl<'a> Model<'a> {
     /// Without the delimiters.
     pub(super) fn comment_value(&self, comment: CommentId) -> &'a [u8] {
         let comment = self.comments[comment as usize];
-        self.file
-            .slice(comment.span.shrink(2, if comment.is_block { 2 } else { 0 }))
+        let end_len = match comment.kind {
+            CommentKind::Block => 2,
+            CommentKind::Line => 0,
+        };
+        self.file.slice(comment.span.shrink(2, end_len))
     }
 
     /// `declaration.specifiers`
@@ -577,7 +598,6 @@ impl<'a> Model<'a> {
     fn add_specifier(
         &mut self,
         kind: SpecifierKind,
-        is_type: bool,
         imported: Ident<'a>,
         local: Ident<'a>,
         span: Span,
@@ -585,7 +605,6 @@ impl<'a> Model<'a> {
         self.orders.push(self.specifiers.len() as u32);
         self.specifiers.push(Specifier {
             kind,
-            is_type,
             imported,
             local,
             span,
@@ -603,21 +622,14 @@ impl<'a> Model<'a> {
         let index = self.declarations.len() as u32;
         let first = self.orders.len() as u32;
         if let Some(default) = import.default() {
-            self.add_specifier(
-                SpecifierKind::Default,
-                false,
-                default,
-                default,
-                default.span(),
-            );
+            self.add_specifier(SpecifierKind::Default, default, default, default.span());
         }
         if let (Some(namespace), Some(span)) = (import.namespace(), import.namespace_span()) {
-            self.add_specifier(SpecifierKind::Namespace, false, namespace, namespace, span);
+            self.add_specifier(SpecifierKind::Namespace, namespace, namespace, span);
         }
         for named in import.named().iter() {
             self.add_specifier(
-                SpecifierKind::Named,
-                named.is_type_only(),
+                SpecifierKind::Named(ImportKind::of(named.is_type_only())),
                 named.imported(),
                 named.local(),
                 named.span(),
@@ -627,7 +639,7 @@ impl<'a> Model<'a> {
             import,
             span: Some(span),
             lines: Some(self.lines_of(span)),
-            is_type: import.is_type_only(),
+            import_kind: ImportKind::of(import.is_type_only()),
             specifiers: (first, self.orders.len() as u32 - first),
             source: self.find_source(import, span),
             has_attributes: import
@@ -675,7 +687,7 @@ impl<'a> Model<'a> {
                     self.attach_if_adjacent(Node::Specifier(at), specifier.span, group, list);
                 continue;
             }
-            is_attached = match specifier.kind == SpecifierKind::Named {
+            is_attached = match matches!(specifier.kind, SpecifierKind::Named(_)) {
                 true => {
                     self.attach_if_adjacent(
                         Node::Imported(at),

@@ -492,9 +492,9 @@ pub struct HTTPClientResult<'a> {
     pub has_more: bool,
     pub redirected: bool,
     pub can_stream: bool,
-    /// Set once ALPN selected h2 so the JS side writes raw bytes into the
-    /// streaming-body buffer instead of chunked-encoding them.
-    pub is_http2: bool,
+    /// Past HTTP/1.1 the JS side writes raw bytes into the streaming-body
+    /// buffer instead of chunked-encoding them.
+    pub protocol: Protocol,
     /// With `has_more`: only decoding is left. The connection or stream is gone, and so is the request's hold on its body.
     pub left_transport: bool,
     /// The `Content-Encoding` that the client takes off the body.
@@ -934,7 +934,7 @@ use bun_uws as uws;
 use bun_wyhash::Wyhash;
 
 use crate::http_context::HTTPSocket as HttpSocket;
-use crate::internal_state::{RequestStage, ResponseStage, TransportEnd};
+use crate::internal_state::{RequestStage, ResponseStage, TransportEnd, WaitingFor};
 use crate::proxy_tunnel::TunnelClosed;
 use crate::ssl_wrapper::SSLWrapper;
 use crate::verbose::{CurlFormatter, HeaderFormatter, ResponseFormatter, trace_line_prefix};
@@ -1686,10 +1686,10 @@ impl<'a> HTTPClient<'a> {
                         // Park the connection until the JS-side
                         // `checkServerIdentity` callback approves this
                         // certificate (gates `on_writable`/`on_data`; see the
-                        // flag's doc comment). The JS thread resumes via
+                        // variant's doc comment). The JS thread resumes via
                         // `HTTPThread::schedule_cert_check_resume` on success,
                         // or schedules a shutdown on failure.
-                        self.state.flags.is_waiting_for_cert_check = true;
+                        self.state.flags.waiting_for = Some(WaitingFor::CertCheck);
 
                         // we inform the user that the cert is invalid
                         // continue until we are aborted or not
@@ -1895,7 +1895,7 @@ impl<'a> HTTPClient<'a> {
     /// `protocol: "http2"` on the fetch options.
     pub(crate) fn can_offer_h2(&self) -> bool {
         // The h2 session transmits from `attach()` without consulting the
-        // `is_waiting_for_cert_check` park gate, so requests with a JS
+        // `WaitingFor::CertCheck` park gate, so requests with a JS
         // `checkServerIdentity` callback stay on HTTP/1.1.
         if self.signals.get(signals::Field::CertErrors) {
             return false;
@@ -2717,7 +2717,7 @@ impl InFlightRequest {
     }
 
     fn resume_held(mut self) {
-        if self.state.flags.is_waiting_for_headers {
+        if self.state.flags.waiting_for == Some(WaitingFor::NextHopHeaders) {
             return self.resume_redirect();
         }
         match self.send_held_body() {
@@ -3146,7 +3146,7 @@ impl<'a> HTTPClient<'a> {
         // Parked until the JS `checkServerIdentity` callback approves the peer
         // certificate: write no HTTP data. Kept below the tunnel flush so the
         // handshake's final flight still reaches the wire while parked.
-        if self.state.flags.is_waiting_for_cert_check {
+        if self.state.flags.waiting_for == Some(WaitingFor::CertCheck) {
             return Continue(());
         }
 
@@ -3432,19 +3432,21 @@ impl<'a> HTTPClient<'a> {
     }
 
     /// The JS-side `checkServerIdentity` callback approved the peer
-    /// certificate: clear the park flag and write the request that
+    /// certificate: unpark and write the request that
     /// `on_writable` has been holding back since the handshake completed.
     pub(crate) fn resume_after_cert_check<const IS_SSL: bool>(
         &mut self,
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
-        if !self.state.flags.is_waiting_for_cert_check || socket.is_closed() || socket.is_shutdown()
+        if self.state.flags.waiting_for != Some(WaitingFor::CertCheck)
+            || socket.is_closed()
+            || socket.is_shutdown()
         {
             // Never parked, or already resumed/reset by a redirect.
             return Continue(());
         }
         bun_core::scoped_log!(fetch, "resumeAfterCertCheck");
-        self.state.flags.is_waiting_for_cert_check = false;
+        self.state.flags.waiting_for = None;
         self.on_writable::<true, IS_SSL>(socket, None)
     }
 
@@ -3636,7 +3638,7 @@ impl<'a> HTTPClient<'a> {
         // request has been written, so any data is unexpected. Must stay below
         // the proxy_tunnel dispatch above: a tunneled target's raw inner-TLS
         // records must keep reaching the SSLWrapper while parked.
-        if self.state.flags.is_waiting_for_cert_check {
+        if self.state.flags.waiting_for == Some(WaitingFor::CertCheck) {
             return self.close_and_fail::<IS_SSL>(crate::Error::UnexpectedData, socket);
         }
 
@@ -4131,7 +4133,7 @@ impl<'a> HTTPClient<'a> {
                     likely_len_of_rest: None,
                     certificate_info: None,
                     can_stream,
-                    is_http2: self.flags.protocol != Protocol::Http1_1,
+                    protocol: self.flags.protocol,
                     left_transport: self.left_transport(),
                     decoded_from: self.state.encoding,
                 };
@@ -4152,7 +4154,7 @@ impl<'a> HTTPClient<'a> {
             likely_len_of_rest: self.state.likely_len_of_rest(),
             certificate_info,
             can_stream,
-            is_http2: self.flags.protocol != Protocol::Http1_1,
+            protocol: self.flags.protocol,
             left_transport: self.left_transport(),
             decoded_from: self.state.encoding,
         }

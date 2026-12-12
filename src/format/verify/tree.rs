@@ -2199,14 +2199,7 @@ impl Walk<'_, '_> {
             (Infer(x), Infer(y)) => self.type_param(x, y),
             (Mapped(x), Mapped(y)) => {
                 let (i, j) = both!(self, mapped, x, y, "a mapped type is missing");
-                let marks = |it: &bun_sema::hir::Mapped| {
-                    (
-                        it.readonly,
-                        it.optional,
-                        it.is_readonly_with_plus,
-                        it.is_optional_with_plus,
-                    )
-                };
+                let marks = |it: &bun_sema::hir::Mapped| (it.readonly_token, it.question_token);
                 self.check(marks(&i) == marks(&j), "the modifiers of a mapped type")?;
                 self.type_param(i.param, j.param)?;
                 self.ty(i.name_ty, j.name_ty)?;
@@ -2225,21 +2218,14 @@ impl Walk<'_, '_> {
                 self.ty(index, index2)
             }
             (
-                JSDoc {
-                    ty,
-                    kind,
-                    is_postfix,
-                },
+                JSDoc { ty, kind, fixity },
                 JSDoc {
                     ty: ty2,
                     kind: kind2,
-                    is_postfix: is_postfix2,
+                    fixity: fixity2,
                 },
             ) => {
-                self.check(
-                    (kind, is_postfix) == (kind2, is_postfix2),
-                    "the kind of a type",
-                )?;
+                self.check((kind, fixity) == (kind2, fixity2), "the kind of a type")?;
                 self.has_stack_left()?;
                 self.ty(ty, ty2)
             }

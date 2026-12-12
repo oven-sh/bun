@@ -4,6 +4,7 @@ use super::declares_type_alone;
 use crate::atom::Atom;
 use crate::bind::{Binding, BindingInitializer, Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::check::Checker;
+use crate::check::services::SignatureKind;
 use crate::hir::{self, ExprId, ExprKind, Flags, FnId, FnKind, Func, PatKind, StmtKind, has_body};
 use crate::program::{FileId, Sym};
 use crate::session::vec_from_iter_in;
@@ -163,7 +164,7 @@ impl Checker<'_, '_> {
         if !self.is_out_of_sight_of_checked_files(site) {
             return None;
         }
-        let &[signature] = &self.signatures(constructor, false)[..] else {
+        let &[signature] = &self.signatures(constructor, SignatureKind::Call)[..] else {
             return None;
         };
         self.instance_type_by_signature(site, signature)
@@ -325,8 +326,10 @@ impl Checker<'_, '_> {
         }
         let constructed = self.sig_this_type(signature)?;
         let is_ordinary_object = self.is_declared_in_compiled_files(constructed)
-            && self.signatures(constructed, false).is_empty()
-            && self.signatures(constructed, true).is_empty();
+            && self.signatures(constructed, SignatureKind::Call).is_empty()
+            && self
+                .signatures(constructed, SignatureKind::Construct)
+                .is_empty();
         is_ordinary_object.then_some(constructed)
     }
 }

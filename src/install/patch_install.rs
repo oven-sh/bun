@@ -7,6 +7,7 @@ use bun_ast::{Loc, Log, Range, Source};
 use bun_core::ZBox;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
+use bun_patch::SkipReason;
 use bun_paths as path;
 use bun_resolver::fs::FileSystem;
 use bun_semver::String as SemverString;
@@ -149,7 +150,7 @@ pub(crate) fn parse_patch_source<'a>(
             format_args!(
                 "skipping {}: {}",
                 subject,
-                if section.is_binary {
+                if section.reason == SkipReason::BinaryContent {
                     "binary file, content not in patch"
                 } else {
                     "no applicable changes"
@@ -339,12 +340,12 @@ impl PatchTask {
                     );
                     debug_assert!(!manager.network_dedupe_map.contains_key(&task_id));
 
-                    let is_required = dep_behavior.is_required();
+                    let requirement = dep_behavior.requirement();
                     let network_task = match package_manager::generate_network_task_for_tarball(
                         manager,
                         task_id,
                         None,
-                        is_required,
+                        requirement,
                         crate::package_manager_task::Subject::Package {
                             id: pkg_id,
                             reached_by: dep_id,

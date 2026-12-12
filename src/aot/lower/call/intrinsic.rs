@@ -9,7 +9,7 @@ use super::intrinsic_call::{
     find_linked_function, lower_if_abrupt_close_iterator, lower_iterator_generic_close,
     lower_iterator_generic_next, lower_throw,
 };
-use super::{Arguments, CallOptions, Callee};
+use super::{Arguments, CallOptions, Callee, Inlining};
 use crate::builtins::Intrinsic;
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table;
@@ -83,8 +83,7 @@ pub(super) fn lower_intrinsic_call(
         exit: evaluation.chain_exit,
         options: CallOptions {
             tail: evaluation.tail,
-            is_never_inlined: false,
-            is_done_in_place: false,
+            inlining: Inlining::Allowed,
             call_number: None,
         },
     };
@@ -209,8 +208,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Intrinsic::IsObject => self.lower_type_test(site, TypeTable::OBJECT),
             Intrinsic::IsCallable => self.lower_type_test(site, TypeTable::FUNCTION),
             Intrinsic::Call { is_never_inlined } => {
+                let inlining = match is_never_inlined {
+                    true => Inlining::Never,
+                    false => Inlining::Allowed,
+                };
                 let options = CallOptions {
-                    is_never_inlined,
+                    inlining,
                     ..site.options
                 };
                 self.lower_function_call(IntrinsicCall { options, ..site })

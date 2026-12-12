@@ -5199,7 +5199,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let name = self.text_of(ReusedNode::EntityName(class.extends));
                 let arguments = self.type_arguments_text(class.extends_args);
                 heritage = [b" extends ", &name[..], &arguments[..]].concat();
-            } else if matches!(hir[class.extends].kind, ExprKind::Null) {
+            } else if matches!(hir[class.extends].kind, ExprKind::Null)
+                && !is_parenthesized(hir, class.extends)
+            {
                 heritage = b" extends null".to_vec();
             } else if hir.kind(hir.node(c)) == Kind::ClassDeclaration {
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ExtendsClause(base);

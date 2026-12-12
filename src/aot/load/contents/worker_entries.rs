@@ -295,21 +295,53 @@ impl ContentsScan<'_, '_> {
         };
         let builtins = worker_builtins();
         if is_export(builtins.child_processes, &[b"fork"]) {
-            self.add_file_forked(expression, argument);
+            let mut others = hir.ids(hir[call].args).skip(1);
+            let directory = others.find_map(|it| self.find_setting(it, b"cwd"));
+            self.add_file_forked(expression, argument, directory);
         } else if is_export(builtins.cluster, &[b"setupPrimary", b"setupMaster"])
-            && let ExprKind::Object(settings) = hir[self.find_value_under_name(argument)].kind
+            && let Some(file) = self.find_setting(argument, b"exec")
         {
-            for setting in settings.iter().map(|setting| hir[setting]) {
-                let is_file = matches!(setting.key, PropKey::Name(name) if atoms.bytes(name) == b"exec")
-                    && matches!(setting.kind, PropKind::Init | PropKind::Shorthand);
-                if is_file {
-                    self.add_file_forked(expression, setting.value);
-                }
-            }
+            let directory = self.find_setting(argument, b"cwd");
+            self.add_file_forked(expression, file, directory);
         }
     }
 
-    fn add_file_forked(&mut self, fork: ExprId, argument: ExprId) {
+    fn find_setting(&self, settings: ExprId, name: &[u8]) -> Option<ExprId> {
+        let &FinishedFile { hir, atoms, .. } = self.request;
+        let ExprKind::Object(settings) = hir[self.find_value_under_name(settings)].kind else {
+            return None;
+        };
+        let mut settings = settings.iter().map(|setting| hir[setting]);
+        let found = settings.rfind(|setting| {
+            matches!(setting.key, PropKey::Name(key) if atoms.bytes(key) == name)
+                && matches!(setting.kind, PropKind::Init | PropKind::Shorthand)
+        });
+        found.map(|setting| setting.value)
+    }
+
+    /// Where a child that starts in `directory` finds the file that it names `name`.
+    fn find_file_below(&self, directory: ExprId, name: Atom) -> Option<(Atom, WorkerNameForm)> {
+        let atoms = self.request.atoms;
+        let (directory, form) =
+            self.find_file_named_by_value(self.find_value_under_name(directory))?;
+        let (directory, name) = (atoms.bytes(directory), atoms.bytes(name));
+        let is_rooted = |path: &[u8]| path.starts_with(b"/") || begins_with_scheme(path);
+        if !matches!(
+            form,
+            WorkerNameForm::AsWritten | WorkerNameForm::FromOwnFolder
+        ) || directory.is_empty()
+            || is_rooted(name)
+        {
+            return None;
+        }
+        let start: &[u8] = match is_relative_path(directory) || is_rooted(directory) {
+            true => b"",
+            false => b"./",
+        };
+        Some((atoms.intern(&[start, directory, b"/", name].concat()), form))
+    }
+
+    fn add_file_forked(&mut self, fork: ExprId, argument: ExprId, directory: Option<ExprId>) {
         let hir = self.request.hir;
         let mut name_node = argument;
         let mut found = self.find_name_given_to_worker(argument);
@@ -324,6 +356,11 @@ impl ContentsScan<'_, '_> {
         if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
             && let Some((path, form)) =
                 self.find_file_named_by_value(self.find_value_under_name(argument))
+        {
+            found = (ImportSpecifier::Constant(path), form);
+        }
+        if let (ImportSpecifier::Constant(name), WorkerNameForm::AsWritten) = found
+            && let Some((path, form)) = directory.and_then(|it| self.find_file_below(it, name))
         {
             found = (ImportSpecifier::Constant(path), form);
         }

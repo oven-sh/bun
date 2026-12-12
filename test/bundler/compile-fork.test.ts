@@ -195,6 +195,9 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
       ["an absolute cwd", `fork("./kid.js", { cwd: path.resolve("sub") })`, "kid of sub"],
       ["a URL", `fork("./kid.js", { cwd: pathToFileURL(path.resolve("sub")) })`, "kid of sub"],
       ["a path that leaves it", `fork("../kid.js", { cwd: "sub" })`, "kid"],
+      ["a Buffer", `fork("./kid.js", { cwd: Buffer.from("sub") })`, "kid of sub"],
+      ["arguments before the options", `fork("./kid.js", [], { cwd: "sub" })`, "kid of sub"],
+      ["a path and a cwd that variables hold", `const file = "./kid.js", cwd = "sub";\nfork(file, { cwd })`, "kid of sub"],
       ["the cwd of the parent", `fork("./kid.js", { cwd: process.cwd() })`, "kid"],
       ["cluster", `cluster.setupPrimary({ exec: "kid.js", cwd: "sub" });\ncluster.fork()`, "kid of sub"],
     ])(
@@ -212,6 +215,8 @@ ${text}.on("exit", code => console.log("exit", code));
           "sub/kid.js": kid("kid of sub"),
         });
         using elsewhere = tempDir("compile-fork-elsewhere", { "sub/.keep": "" });
+        // With --aot the build compiles the file that a constant cwd leads to.
+        const isFound = flags.includes("--aot") && !/resolve|Buffer/.test(text);
         const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
         await using build = Bun.spawn({
           cmd: [
@@ -220,8 +225,7 @@ ${text}.on("exit", code => console.log("exit", code));
             "--compile",
             ...flags,
             "./main.mjs",
-            "./kid.js",
-            "./sub/kid.js",
+            ...(isFound ? [] : ["./kid.js", "./sub/kid.js"]),
             "--outfile",
             executable,
           ],

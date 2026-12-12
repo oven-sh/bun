@@ -55,7 +55,6 @@ pub struct WebSocketBehavior {
     pub send_pings_automatically: bool,
     pub auto_pong: bool,
     pub skip_utf8_validation: bool,
-    /// `end()` only sends the Close frame, and a protocol error is reported as `ws.ts` reads it.
     pub api: WebSocketApi,
 }
 

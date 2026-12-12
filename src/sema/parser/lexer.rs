@@ -19,6 +19,7 @@ use bun_sema::hir::{
     Comment, CommentDirective, CommentDirectiveKind, Diagnostic, DiagnosticKind,
     IGNORE_COMMENT_MARKER, NodeOrName,
 };
+use bun_sema::resolve::ParserFamily;
 
 mod runtime_text;
 
@@ -88,12 +89,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) is_script: bool,
     /// `Options::compiles`: text that is not UTF-8 is read as `bun run` reads it, so the value of every token is WTF-8, and the lines of JSX text are trimmed as `bun run` trims them.
     pub(crate) decodes_ill_formed_text: bool,
-    /// `Dialect::typescript_5`
-    pub(crate) is_typescript_5: bool,
-    /// `Dialect::babel`
-    pub(crate) is_babel: bool,
-    /// `Dialect::oxc`
-    pub(crate) is_oxc: bool,
+    /// `Dialect::family`
+    pub(crate) family: ParserFamily,
     /// Records `<!--` positions in `html_opens`. The caller may reparse a text that has one as a script.
     pub(crate) records_html_opens: bool,
     /// While scanning the comments between two tokens: true if a line break was seen since the last comment, or since
@@ -310,9 +307,7 @@ impl<'a> Lexer<'a> {
             is_ecmascript: false,
             is_script: false,
             decodes_ill_formed_text: false,
-            is_typescript_5: false,
-            is_babel: false,
-            is_oxc: false,
+            family: ParserFamily::Tsc,
             records_html_opens: false,
             html_opens: HtmlOpens::default(),
             private_names: Vec::new(),
@@ -1754,7 +1749,7 @@ impl<'a> Lexer<'a> {
 
     // ───────────────────────────── templates ─────────────────────────────
 
-    /// Scans a template piece that starts at `start` with a `` ` `` (`is_head`) or a `}`.
+    /// Scans a template piece that starts at `start`.
     #[inline(never)]
     fn template(&mut self, start: usize, opener: TemplatePieceStart) {
         self.template_piece(start, opener, false);
@@ -1862,15 +1857,11 @@ impl<'a> Lexer<'a> {
         // TypeScript only scans the text after a `}` once.
         self.discard_errors_from(self.start.saturating_add(1));
         let start = self.start as usize;
-        self.template_piece(
-            start,
-            if self.at(start) == b'`' {
-                TemplatePieceStart::Backtick
-            } else {
-                TemplatePieceStart::CloseBrace
-            },
-            true,
-        );
+        let opener = match self.at(start) {
+            b'`' => TemplatePieceStart::Backtick,
+            _ => TemplatePieceStart::CloseBrace,
+        };
+        self.template_piece(start, opener, true);
     }
 
     // ───────────────────────────── numbers ─────────────────────────────
@@ -2057,25 +2048,28 @@ impl<'a> Lexer<'a> {
 
     /// `scanNumberFragment`, `scanHexDigits`, `scanBinaryOrOctalDigits`. Returns the end.
     fn digits_and_separators(&mut self, mut pos: usize, radix: u32, digits: &mut Vec<u8>) -> usize {
-        let (mut allows_separator, mut is_after_separator) = (false, false);
+        enum After {
+            Start,
+            Digit,
+            Separator,
+        }
+        let mut after = After::Start;
         while let Some(&c) = self.src.get(pos) {
             if char::from(c).is_digit(radix) {
                 digits.push(c);
-                allows_separator = true;
-                is_after_separator = false;
+                after = After::Digit;
             } else if c != b'_' {
                 break;
-            } else if allows_separator {
-                allows_separator = false;
-                is_after_separator = true;
-            } else if is_after_separator {
-                self.report(6189, (pos, pos + 1), &[]);
             } else {
-                self.report(6188, (pos, pos + 1), &[]);
+                match after {
+                    After::Digit => after = After::Separator,
+                    After::Separator => self.report(6189, (pos, pos + 1), &[]),
+                    After::Start => self.report(6188, (pos, pos + 1), &[]),
+                }
             }
             pos += 1;
         }
-        if is_after_separator {
+        if let After::Separator = after {
             self.report(6188, (pos - 1, pos), &[]);
         }
         pos
@@ -2277,7 +2271,7 @@ impl<'a> Lexer<'a> {
                 }
                 // TypeScript 7's scanner reads bytes here, so only "\n" and "\r" end a line. In the language U+2028 and U+2029 do too.
                 Some(0xE2)
-                    if (self.is_typescript_5 || self.decodes_ill_formed_text)
+                    if (self.family != ParserFamily::Tsc || self.decodes_ill_formed_text)
                         && matches!(src.get(pos..pos + 3), Some([_, 0x80, 0xA8 | 0xA9])) =>
                 {
                     return self.unterminated_regex(pos);
@@ -2468,13 +2462,13 @@ impl Lexer<'_> {
     /// In TypeScript 5 and 6, which typescript-estree runs on, whitespace before the quote is enough for
     /// `scanJsxAttributeValue` to leave the string to `scan`. Babel, acorn-jsx and oxc scan it like TypeScript 7.
     fn scans_jsx_strings_as_typescript_5(&self) -> bool {
-        self.is_typescript_5 && !self.is_ecmascript && !self.is_babel && !self.is_oxc
+        self.family == ParserFamily::Estree && !self.is_ecmascript
     }
 
     /// acorn, Babel and oxc skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a
     /// JavaScript string after one.
     fn skips_comments_before_jsx_strings(&self) -> bool {
-        self.is_ecmascript || self.is_oxc
+        self.is_ecmascript || matches!(self.family, ParserFamily::Oxc { .. })
     }
 
     /// `ScanJsxAttributeValue`: true if the string at `start` is left to `Scan`, which happens after a comment.
@@ -2533,7 +2527,9 @@ impl Lexer<'_> {
                     return self.set(T::OpenBrace, start, start + 1);
                 }
                 Some(b'<')
-                    if src.get(start + 1) == Some(&b'/') && !self.is_ecmascript && !self.is_oxc =>
+                    if src.get(start + 1) == Some(&b'/')
+                        && !self.is_ecmascript
+                        && !matches!(self.family, ParserFamily::Oxc { .. }) =>
                 {
                     self.newline_before = newline_before;
                     return self.set(T::LessThanSlash, start, start + 2);
@@ -2668,6 +2664,11 @@ fn with_replacement_characters(mut text: &[u8]) -> String {
 
 /// Returns the value of the JSX text `text`, which is WTF-8: lines are trimmed and joined with a space, whitespace-only lines are dropped, and entities are decoded.
 fn fix_whitespace_and_decode_jsx_entities(text: &[u8], is_white_space: fn(i32) -> bool) -> Vec<u8> {
+    enum JsxChar {
+        LineBreak,
+        Blank,
+        Content,
+    }
     let mut decoded = Vec::new();
     let mut after_last_non_whitespace = None;
     // Leading whitespace on the first line is kept.
@@ -2676,22 +2677,29 @@ fn fix_whitespace_and_decode_jsx_entities(text: &[u8], is_white_space: fn(i32) -
     let mut cursor = Cursor::default();
     while code_points.next(&mut cursor) {
         let at = cursor.i as usize;
-        let (is_line_break, is_whitespace) = match cursor.c {
-            0x21..=0x7E => (false, false),
-            0x20 | 0x09 => (false, true),
-            c => (is_js_line_terminator(c as u32), is_white_space(c)),
+        let kind = match cursor.c {
+            0x21..=0x7E => JsxChar::Content,
+            0x20 | 0x09 => JsxChar::Blank,
+            c if is_js_line_terminator(c as u32) => JsxChar::LineBreak,
+            c if is_white_space(c) => JsxChar::Blank,
+            _ => JsxChar::Content,
         };
-        if is_line_break {
-            if let (Some(start), Some(end)) = (first_non_whitespace, after_last_non_whitespace) {
-                if !decoded.is_empty() {
-                    decoded.push(b' ');
+        match kind {
+            JsxChar::LineBreak => {
+                if let (Some(start), Some(end)) = (first_non_whitespace, after_last_non_whitespace)
+                {
+                    if !decoded.is_empty() {
+                        decoded.push(b' ');
+                    }
+                    decode_jsx_entities(&text[start..end], &mut decoded);
                 }
-                decode_jsx_entities(&text[start..end], &mut decoded);
+                first_non_whitespace = None;
             }
-            first_non_whitespace = None;
-        } else if !is_whitespace {
-            after_last_non_whitespace = Some(at + usize::from(cursor.width));
-            first_non_whitespace.get_or_insert(at);
+            JsxChar::Blank => {}
+            JsxChar::Content => {
+                after_last_non_whitespace = Some(at + usize::from(cursor.width));
+                first_non_whitespace.get_or_insert(at);
+            }
         }
     }
     // So is trailing whitespace on the last line.

@@ -6,9 +6,8 @@ use bun_zstd_decoder::{Error, Result};
 
 use super::Reuse;
 use super::histogram::Histogram;
-use super::huffman::{Description, Table};
+use super::huffman::{Description, Streams, Table};
 use crate::bytes::{is_one_byte_repeated, put};
-use crate::entropy::huffman::Streams;
 use crate::parameters::{Strategy, Tuning};
 
 const FOUR_STREAMS_FROM: usize = 256;

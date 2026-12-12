@@ -82,7 +82,7 @@ fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Grap
                 vm.jsc_vm.get(),
                 &module.source,
                 &origin_path,
-                module.is_esm,
+                module.goal == Goal::Module,
                 module.bytecode.cast::<u8>(),
                 module.bytecode.len(),
                 module.bytecode_entry_offset,
@@ -196,14 +196,14 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     // Everything the executable has bytecode for: where that is, what it is called, and its text.
     let mut bytecode: Vec<RecordedSource> = Vec::new();
     let mut module_names: Vec<&[u8]> = Vec::new();
-    let mut chunks: Vec<(bun_core::String, bool)> = Vec::new();
+    let mut chunks: Vec<(bun_core::String, Goal)> = Vec::new();
     graph.for_each_bytecode_module(&mut |module| {
         bytecode.push(RecordedSource {
             payload: module.bytecode.cast::<u8>().cast_const(),
             entry_offset: module.bytecode_entry_offset,
         });
         module_names.push(module.origin_path);
-        chunks.push((module.source, module.is_esm));
+        chunks.push((module.source, module.goal));
     });
     // (Borrowed where the text is ASCII, which is when the executable has it as it was built.)
     let texts: Vec<_> = chunks.iter().map(|(source, _)| source.to_utf8()).collect();
@@ -215,9 +215,9 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     let mut named: Vec<bytecode_order::Named<'_>> = texts
         .iter()
         .zip(&chunks)
-        .map(|(text, &(_, is_esm))| bytecode_order::Named::Chunk {
+        .map(|(text, &(_, goal))| bytecode_order::Named::Chunk {
             text: text.slice(),
-            goal: if is_esm { Goal::Module } else { Goal::Script },
+            goal,
             chunk_paths: &chunk_paths,
         })
         .collect();

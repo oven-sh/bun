@@ -7,6 +7,7 @@ use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ParserFamily;
 
 /// A name in an import or export specifier.
 #[derive(Copy, Clone)]
@@ -79,7 +80,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// what TypeScript's parser leaves to the checker.
     #[inline]
     fn parses_like_acorn_or_babel(&self) -> bool {
-        self.is_ecmascript || self.options.dialect.babel
+        self.is_ecmascript || self.options.dialect.is_babel()
     }
 
     /// `parseModuleSpecifier` plus the import attributes after it. Returns the specifier's text and
@@ -119,7 +120,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn expression_as_module_specifier(&mut self, declaration: ImportOrExport) {
         if self.parses_like_acorn_or_babel() {
             // oxc's earlier errors still have to be reported, so don't reject the file.
-            if self.recovers() && self.options.dialect.oxc {
+            if self.recovers() && self.options.dialect.is_oxc() {
                 return self.error_at_token(1109, &[]);
             }
             return self.reject(Rejection::Reported);
@@ -204,13 +205,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let is_statement = declaration == ImportOrExport::Export
             && self.newline_before()
             && !self.is_ecmascript
-            && !self.options.dialect.oxc;
+            && !self.options.dialect.is_oxc();
         if self.token() == T::With && !is_statement {
             return self.import_attributes_after_specifier(declaration);
         }
         if self.token() == T::Assert && !self.newline_before() {
             // A syntax error in the native parser, a grammar error in TypeScript 5. `bun run` accepts it.
-            match self.options.dialect.typescript_5 || self.options.compiles {
+            match self.options.dialect.is_typescript_5() || self.options.compiles {
                 true => self.flag(
                     DiagnosticKind::Grammar,
                     2880,
@@ -237,7 +238,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `parseImportAttributes`, at `with`. Stores the attributes as an object literal and returns
-    /// `getResolutionModeOverride`. `is_in_type`: in `import("a", { with: { .. } })`, where a colon follows the
+    /// `getResolutionModeOverride`. `PartOf::Type`: in `import("a", { with: { .. } })`, where a colon follows the
     /// keyword, and where the caller may have reported another token in the keyword's place.
     pub(crate) fn import_attributes(&mut self, part_of: PartOf) -> ResolutionMode {
         let keyword = self.pos();
@@ -272,7 +273,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let key = self.lx.atom;
             if token == T::Await
                 && !self.is_ecmascript
-                && !self.options.dialect.oxc
+                && !self.options.dialect.is_oxc()
                 && !self.options.compiles
             {
                 self.note_identifier(key, pos);
@@ -324,7 +325,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             // For a TypeScript file Prettier uses typescript-estree, which accepts any expression.
             match self.is_ecmascript {
                 // The linter reports it with oxc's message.
-                true if self.options.dialect.oxc => {}
+                true if self.options.dialect.is_oxc() => {}
                 true => self.reject(Rejection::Reported),
                 false if part_of == PartOf::Type => {}
                 false => self.check_expressions_of_declaration(open, declarations),
@@ -484,7 +485,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn unusual_local_of_export_specifier(&mut self, specifier: &Specifier) {
         let local = specifier.property_name.unwrap_or(specifier.name);
-        if self.options.dialect.oxc && local.text.is_keyword_identifier() {
+        if self.options.dialect.is_oxc() && local.text.is_keyword_identifier() {
             self.f.keyword_identifier_positions.push(local.pos);
         }
         let is_reported = match self.parses_like_acorn_or_babel() {
@@ -557,7 +558,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             phase = phase_candidate;
             // The other dialects only allow `import source x from "a"`. In TypeScript that's the checker's error.
             if phase == ImportPhase::Source
-                && self.options.dialect.typescript_5
+                && self.options.dialect.is_typescript_5()
                 && !self.is_identifier()
             {
                 self.report();
@@ -573,7 +574,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if let Some((name, name_pos, _)) = identifier
             && phase == ImportPhase::Evaluation
             && !matches!(self.token(), T::Comma | T::From)
-            && (self.token() == T::Equals || !self.options.dialect.oxc)
+            && (self.token() == T::Equals || !self.options.dialect.is_oxc())
         {
             let statement = self.import_equals(start, base, flags, (name, name_pos), type_only);
             self.context = saved;
@@ -650,7 +651,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         self.context = saved;
         // `tryParseImportClause`: before TypeScript 7.1, a modifier without bindings made no clause.
-        if phase != ImportPhase::Evaluation && !has_clause && self.options.dialect.typescript_5 {
+        if phase != ImportPhase::Evaluation && !has_clause && self.options.dialect.is_typescript_5()
+        {
             match self.parses_like_acorn_or_babel() {
                 true => self.report(),
                 false => phase = ImportPhase::Evaluation,
@@ -715,7 +717,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let dialect = self.options.dialect;
         match self.token() {
             // TypeScript 7.1 compares the source text, so a word with an escape is a name.
-            T::Defer | T::Source if self.lx.has_escape && !dialect.typescript_5 => {
+            T::Defer | T::Source if self.lx.has_escape && !dialect.is_typescript_5() => {
                 ImportPhase::Evaluation
             }
             T::Defer => ImportPhase::Defer,
@@ -727,11 +729,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if `import source x from "m"` and `import.source("m")` are syntax in the file's dialect. In a TypeScript
     /// file they are in every dialect, as in TypeScript 7.1.
     pub(super) fn has_source_phase(&self) -> bool {
-        if !self.options.is_javascript {
+        if !self.options.language.is_javascript() {
             return true;
         }
-        let dialect = self.options.dialect;
-        dialect.babel || dialect.oxc || !dialect.typescript_5
+        self.options.dialect.family != ParserFamily::Estree
     }
 
     /// `parseImportEqualsDeclaration`, at the `=`.
@@ -886,7 +887,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 let name = self.module_export_name();
                 (alias, alias_pos) = (name.text, name.pos);
                 // Babel's `ExportNamespaceSpecifier`. typescript-estree has no such node.
-                if self.options.is_javascript {
+                if self.options.language.is_javascript() {
                     self.finish_name(star_pos, self.prev_end());
                 }
             }
@@ -996,14 +997,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let saved = match self.is_ecmascript {
             true => self.enter_context(0, ctx::DISALLOW_IN),
             // For oxc, only a top-level `export default` or `export =` is in the await context.
-            false if self.options.dialect.oxc && !self.has_context(ctx::TOP_LEVEL) => {
+            false if self.options.dialect.is_oxc() && !self.has_context(ctx::TOP_LEVEL) => {
                 self.enter_context(0, ctx::DISALLOW_IN)
             }
             false => self.enter_context(ctx::AWAIT, ctx::DISALLOW_IN),
         };
         // TypeScript sets the await context even on the first parse, so it applies to names too.
         let in_names = self.names_are_in_await_context;
-        self.names_are_in_await_context |= !self.options.dialect.oxc;
+        self.names_are_in_await_context |= !self.options.dialect.is_oxc();
         let expression = self.outside_await_names(|p| p.assignment_expression());
         self.names_are_in_await_context = in_names;
         self.context = saved;

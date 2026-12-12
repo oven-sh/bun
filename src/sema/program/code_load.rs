@@ -331,6 +331,15 @@ pub(super) struct LoadKey<'r> {
     pub(super) loader: HostLoader,
 }
 
+/// Where a load has a type attribute of the kind under which loads of one path share a module.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum SharedTypeSite {
+    Call,
+    Statement,
+    /// `export .. from` of a file that is code with and without the attribute.
+    CodeExport,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(super) struct CodeTarget<'r> {
     pub(super) key: LoadKey<'r>,
@@ -340,9 +349,7 @@ pub(super) struct CodeTarget<'r> {
     pub(super) has_loader_attribute: bool,
     pub(super) is_linked_by_bundler: bool,
     pub(super) is_loaded_with_importer: bool,
-    pub(super) has_shared_type: bool,
-    pub(super) has_type_of_shared_kind: bool,
-    pub(super) is_code_export: bool,
+    pub(super) shared_type: Option<SharedTypeSite>,
     /// The load does not spell the name. The build has followed it through values.
     pub(super) is_name_followed: bool,
 }
@@ -357,9 +364,7 @@ impl<'r> CodeTarget<'r> {
             has_loader_attribute: false,
             is_linked_by_bundler: false,
             is_loaded_with_importer: false,
-            has_shared_type: false,
-            has_type_of_shared_kind: false,
-            is_code_export: false,
+            shared_type: None,
             is_name_followed: false,
         }
     }

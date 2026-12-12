@@ -1250,7 +1250,7 @@ mod spawn_process_body {
         use bun_sys::windows_format::{crt_descriptors, wtf16};
         use bun_sys::{E, Error, O, Tag};
         use w::{PipeDirection, PipeMode, PipePair};
-        use windows_process::{Command, Console, Descriptor, Invocation};
+        use windows_process::{Command, Console, Descriptor, Invocation, StreamDirection};
 
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 
@@ -1346,11 +1346,11 @@ mod spawn_process_body {
                 (Stdio::Ignore, _) if options.pseudoconsole.is_some() => None,
                 // ipc option inside stdin, stderr or stdout is not supported.
                 (Stdio::Ignore | Stdio::Ipc, _) if is_stdio => {
-                    let null_device = match Descriptor::open_null_device(if index == 0 {
-                        bun_sys::windows::process::StreamDirection::Input
-                    } else {
-                        bun_sys::windows::process::StreamDirection::Output
-                    }) {
+                    let direction = match index {
+                        0 => StreamDirection::Input,
+                        _ => StreamDirection::Output,
+                    };
+                    let null_device = match Descriptor::open_null_device(direction) {
                         // Opening `NUL` can fail in an AppContainer. A pipe without a writer also reads as EOF.
                         Err(_) if index == 0 => {
                             Descriptor::from_pipe(create_pipe(PipeMode::Synchronous)?.theirs)

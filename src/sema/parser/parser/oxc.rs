@@ -2,8 +2,8 @@
 //!
 //! TypeScript's parser accepts `function f(a?, b) {}` or `declare let a = 1` and leaves the error to the checker
 //! (`checkGrammar*`). oxc has no checker, so its parser and its scope-building pass report these errors, and oxlint
-//! doesn't lint such a file. `Dialect::oxc` enables the same errors here. oxc has one parser for both languages, so
-//! most of them are errors in a JavaScript file too, where it also reports TypeScript-only modifiers.
+//! doesn't lint such a file. `ParserFamily::Oxc` enables the same errors here. oxc has one parser for both languages,
+//! so most of them are errors in a JavaScript file too, where it also reports TypeScript-only modifiers.
 //!
 //! The parser calls into this file from the point where it has everything it needs, behind a test that ordinary code
 //! fails, so a file without such an error only pays for a few branches. The slow code is out of line and not generic.
@@ -2279,13 +2279,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if this module's errors are enabled.
     #[inline(always)]
     pub(super) fn reports_like_oxc(&self) -> bool {
-        self.is_typescript_for_oxc
+        self.type_syntax == super::TypeSyntax::TypeScriptForOxc
     }
 
     /// Like `reports_like_oxc`, for the errors that no other check covers in JavaScript.
     #[inline(always)]
     pub(super) fn is_for_oxc(&self) -> bool {
-        self.options.dialect.oxc
+        self.options.dialect.is_oxc()
     }
 
     /// Where a type is required, oxc treats `await` and `yield` as names, whatever they are in the surrounding code.
@@ -2293,7 +2293,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(super) fn is_name_in_type_for_oxc(&self) -> bool {
         use crate::token::T;
-        matches!(self.token(), T::Await | T::Yield) && self.options.dialect.oxc
+        matches!(self.token(), T::Await | T::Yield) && self.options.dialect.is_oxc()
     }
 
     /// oxc's parser gives up at the current token.
@@ -2448,7 +2448,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             is_ambient: context & super::ctx::AMBIENT != 0,
             is_in_type: context & super::ctx::TYPE != 0,
             is_class_member: context & super::ctx::CLASS_MEMBER != 0,
-            is_javascript: self.options.is_javascript,
+            is_javascript: self.options.language.is_javascript(),
         }
     }
 

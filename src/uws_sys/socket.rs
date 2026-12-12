@@ -9,7 +9,9 @@
 //! Shape: `InternalSocket` is a `Copy` tagged reference, passed by value, and all `NewSocketHandler` methods take `&self`.
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_uint, c_void};
+#[cfg(not(windows))]
+use core::ffi::c_int;
+use core::ffi::{c_uint, c_void};
 use core::mem::size_of;
 use core::net::SocketAddr;
 use core::ptr::NonNull;

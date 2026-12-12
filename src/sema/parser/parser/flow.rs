@@ -460,8 +460,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.token_type(TypeNodeKind::Keyword(keyword))
     }
 
-    /// `renders T`, `renders? T`, `renders* T`. `is_of_declaration` is set after the parameters of a component
-    /// declaration, where `T` can be a union.
+    /// `renders T`, `renders? T`, `renders* T`. After the parameters of a component declaration, `T` can be a union.
     fn flow_renders_type(&mut self, part_of: PartOf) -> TypeNodeId {
         let start = self.pos();
         let has_mark = self.is_directly_followed_by(b'?') || self.is_directly_followed_by(b'*');
@@ -597,7 +596,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         is_in_new: bool,
     ) -> Option<IdList<TypeNodeId>> {
         // flow-parser treats `async<T>(` as the start of an arrow function, and this isn't one.
-        if !self.options.dialect.babel
+        if !self.options.dialect.is_babel()
             && let Some(&Expr {
                 kind: ExprKind::Ident(name),
                 end,

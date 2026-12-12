@@ -79,8 +79,7 @@ fn directives_of_file() {
         assert_eq!(file.strictness == Strictness::BySyntax, is_strict, "{text}");
     }
     let json = Options {
-        is_javascript: true,
-        is_json: true,
+        language: Language::Json,
         ..typescript()
     };
     let (file, _) = parsed(r#""use strict""#, json);
@@ -359,7 +358,7 @@ fn diagnostic_classes() {
 #[test]
 fn type_annotation_in_javascript() {
     let javascript = Options {
-        is_javascript: true,
+        language: Language::Js,
         ..typescript()
     };
     let (file, _) = parsed("let a: number;", javascript);
@@ -384,7 +383,7 @@ fn count_of_oxc(file: &FileBuilder, code: u32) -> usize {
 
 fn ambient_statement_errors(text: &str) -> usize {
     let options = Options {
-        is_declaration_file: true,
+        language: Language::Declaration,
         ..typescript()
     };
     let (mut file, _) = parsed(text, options);

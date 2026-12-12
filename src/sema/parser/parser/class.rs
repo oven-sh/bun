@@ -100,7 +100,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let is_at_top_level = self.lists == 1 << ListKind::SourceElements as u32;
             match self.recovers() {
                 // The linter reports this with oxc's message.
-                _ if is_ecmascript && self.options.dialect.oxc => {}
+                _ if is_ecmascript && self.options.dialect.is_oxc() => {}
                 true if is_at_top_level => {}
                 true if !is_ecmascript => {
                     if let Some(class) = self.f.classes.get_mut(class.idx()) {
@@ -387,8 +387,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let saved_names_context = self.names_are_in_await_context;
         let blocks =
             1 << ListKind::BlockStatements as u32 | 1 << ListKind::SwitchClauseStatements as u32;
-        self.names_are_in_await_context |=
-            flags.contains(Flags::EXPORT) && self.lists & blocks == 0 && !self.options.dialect.oxc;
+        self.names_are_in_await_context |= flags.contains(Flags::EXPORT)
+            && self.lists & blocks == 0
+            && !self.options.dialect.is_oxc();
         if !self.first_parse_is_off() && flags.contains(Flags::EXPORT) && self.lists & blocks == 0 {
             self.context |= ctx::AWAIT;
         }
@@ -617,7 +618,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 member.flags |= Flags::AMBIENT;
                 self.f[member.func].flags |= Flags::AMBIENT;
             }
-            if self.options.is_javascript {
+            if self.options.language.is_javascript() {
                 self.check_js_member(&member, None);
             }
             return self.s.members.push(member);
@@ -826,7 +827,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let src = self.lx.src;
             oxc::type_parameters_of_quoted_constructor(&mut self.f, src, member.func, at);
         }
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             self.check_js_member(&member, question);
         }
         let before = self.s.members.get(base..).unwrap_or_default();

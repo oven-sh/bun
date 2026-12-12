@@ -1,7 +1,7 @@
 //! TypeScript syntax errors that TypeScript leaves to its checker, but that oxc reports from its parser or its semantic
 //! pass: `function f(a?, b) {}`, `declare let a = 1`, `class A { abstract m() {} }`.
 //!
-//! With `Dialect::oxc`, our parser finds most of them as it parses. `bun_sema_parser`'s `oxc.rs` has the conditions and
+//! With `ParserFamily::Oxc`, our parser finds most as it parses. `bun_sema_parser`'s `oxc.rs` has the conditions and
 //! messages, and documents how an error is encoded. This file has the errors that depend on a node's surroundings. Each
 //! check is either gated on a `hir::rare` bit that the parser sets, or scans a list that's empty in almost every file.
 //!

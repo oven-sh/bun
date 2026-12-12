@@ -145,7 +145,7 @@ pub(crate) struct Mark {
 
 #[derive(Default)]
 pub(crate) struct Declared {
-    /// False unless `Dialect::oxc_names` is set, and false again once the answer is "maybe".
+    /// False unless `ParserFamily::Oxc` tracks names, and false again once the answer is "maybe".
     is_on: bool,
     is_javascript: bool,
     /// How many of the innermost scopes have no level yet. Most blocks don't declare anything, so a block only gets a
@@ -681,7 +681,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// Call at the end of a JavaScript file. Sets `rare::ODD_EXPORT`.
     pub(crate) fn note_odd_exports(&mut self) {
-        if !self.options.dialect.oxc || !self.options.is_javascript || !self.f.has_module_syntax {
+        if !self.options.dialect.is_oxc()
+            || !self.options.language.is_javascript()
+            || !self.f.has_module_syntax
+        {
             return;
         }
         // For a file that doesn't parse, oxlint only prints the parser's errors, and the tree has holes.

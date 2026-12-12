@@ -602,50 +602,72 @@ impl ScriptKind {
     }
 }
 
-/// Which parser's behavior to follow where parsers disagree about the syntax. The default is
-/// `tsc`'s, for a file of a program.
+/// The parser that a [`Dialect`] follows in JavaScript and in TypeScript.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Dialect {
-    /// Follows TypeScript 5's parser, which typescript-estree runs on, where the native one differs.
-    /// The syntax that TypeScript 7.1 added is still accepted in a TypeScript file.
-    pub typescript_5: bool,
-    /// Parses JavaScript per ECMAScript, with Annex B and JSX, the way acorn and Babel do, where TypeScript's parser
-    /// rejects valid code or parses it differently. Doesn't affect TypeScript files.
-    pub ecmascript: bool,
-    /// Accepts what only Babel accepts, with the plugins that Prettier enables, in JavaScript and in TypeScript.
-    pub babel: bool,
-    /// The file is a script. With `ecmascript`, a JavaScript file is one no matter what's in it.
-    /// Otherwise a file is one unless it has module syntax, whatever its extension.
-    pub script: bool,
-    /// JavaScript can have Flow's types and declarations, parsed the way `flow-parser` does.
-    pub flow: bool,
-    /// Accepts what oxc accepts and ESLint's parsers don't, in JavaScript and in TypeScript:
+pub enum ParserFamily {
+    #[default]
+    Tsc,
+    /// ESLint's parsers and `flow-parser`.
+    Estree,
+    /// Accepts what only Babel accepts, with the plugins that Prettier enables.
+    Babel,
+    /// Accepts what oxc accepts and ESLint's parsers don't:
     /// `import source x from "a"`, `import.source("a")`, a `\u` escape in a JSX name, and (in
     /// TypeScript too) something between the `<` and the `/` of a closing tag. A file that fails to
     /// parse as a module is parsed as a script if nothing in it makes it a module. There `await` is
     /// a name, and `<!--` and `-->` start comments, even in TypeScript. An expression in a type,
     /// like a computed key, is in the await and yield context of the code around the type.
-    pub oxc: bool,
-    /// With `oxc`: the parser reports whether a name may be declared twice in a scope (`rare::MAY_REDECLARE`). For a
-    /// caller that would otherwise build the file's scopes just for that.
-    pub oxc_names: bool,
+    Oxc {
+        /// The parser reports whether a name may be declared twice in a scope (`rare::MAY_REDECLARE`). For a
+        /// caller that would otherwise build the file's scopes just for that.
+        tracks_names: bool,
+    },
+}
+
+/// Which parser's behavior to follow where parsers disagree about the syntax. The default is
+/// `tsc`'s, for a file of a program.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dialect {
+    pub family: ParserFamily,
+    /// Parses JavaScript per ECMAScript, with Annex B and JSX, the way acorn and Babel do, where TypeScript's parser
+    /// rejects valid code or parses it differently. Doesn't affect TypeScript files.
+    pub ecmascript: bool,
+    /// The file is a script. With `ecmascript`, a JavaScript file is one no matter what's in it.
+    /// Otherwise a file is one unless it has module syntax, whatever its extension.
+    pub script: bool,
+    /// JavaScript can have Flow's types and declarations, parsed the way `flow-parser` does.
+    pub flow: bool,
     /// Nothing outside the file says whether it's a module or a script, so its syntax decides. It's read as a module. If that
     /// fails or the text has a `<!--`, and the file has no `import`, `export` or `import.meta`, it's read again as a script,
-    /// where `await` is a name and `<!--` starts a comment. Not with `script` or `oxc`.
+    /// where `await` is a name and `<!--` starts a comment. Not with `script` or for oxc.
     pub module_or_script: bool,
 }
 
 impl Dialect {
+    /// Follows TypeScript 5's parser, which typescript-estree runs on, where the native one differs.
+    /// The syntax that TypeScript 7.1 added is still accepted in a TypeScript file.
+    #[inline(always)]
+    pub fn is_typescript_5(self) -> bool {
+        !matches!(self.family, ParserFamily::Tsc)
+    }
+
+    #[inline(always)]
+    pub fn is_babel(self) -> bool {
+        matches!(self.family, ParserFamily::Babel)
+    }
+
+    #[inline(always)]
+    pub fn is_oxc(self) -> bool {
+        matches!(self.family, ParserFamily::Oxc { .. })
+    }
+
     /// `@typescript-eslint/parser`, and Prettier's `typescript`.
     pub const fn typescript_estree(script: bool) -> Dialect {
         Dialect {
-            typescript_5: true,
+            family: ParserFamily::Estree,
             ecmascript: false,
-            babel: false,
             script,
             flow: false,
-            oxc: false,
-            oxc_names: false,
             module_or_script: false,
         }
     }
@@ -661,7 +683,7 @@ impl Dialect {
     /// Prettier's `babel` and `babel-ts`.
     pub const fn babel(script: bool) -> Dialect {
         Dialect {
-            babel: true,
+            family: ParserFamily::Babel,
             ..Dialect::espree(script)
         }
     }
@@ -677,7 +699,7 @@ impl Dialect {
     /// Prettier's `flow`: `flow-parser` itself.
     pub const fn flow_parser(script: bool) -> Dialect {
         Dialect {
-            babel: false,
+            family: ParserFamily::Estree,
             ..Dialect::flow(script)
         }
     }

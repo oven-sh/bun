@@ -1,4 +1,4 @@
-use crate::{FileAtoms, Options, Scratch};
+use crate::{FileAtoms, Language, Options, Scratch};
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::*;
 use bun_sema::resolve::Dialect;
@@ -24,8 +24,7 @@ fn typescript() -> Options {
 
 fn compiled_javascript() -> Options {
     Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         compiles: true,
         dialect: Dialect {
             ecmascript: true,

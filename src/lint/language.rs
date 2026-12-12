@@ -2,7 +2,7 @@
 
 use crate::linter::globals::{ConfigGlobals, Tables, environment};
 use crate::options::Json;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{Dialect, ParserFamily, ScriptKind};
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -269,7 +269,7 @@ pub struct LanguageOptions {
     /// A rule is on that can't run without types.
     pub has_rule_that_requires_types: bool,
     /// With an oxlint config where no rule forces every file's variables to be built: the parser itself watches for
-    /// names that may be declared twice, which is an error in oxlint. See `Dialect::oxc_names`.
+    /// names that may be declared twice, which is an error in oxlint. See `ParserFamily::Oxc`.
     pub parser_tracks_names: bool,
     /// Set for an ESLint 8 config: the settings that only ESLint 8 has. There, `/* eslint-env mocha */` defines an
     /// environment's variables, and espree only accepts syntax up to the configured `ecmaVersion`.
@@ -701,8 +701,12 @@ impl LanguageOptions {
         let is_script = self.scope_source_type() != SourceType::Module;
         ParseOptions {
             dialect: Dialect {
-                oxc: !self.rejects_what_parser_rejects,
-                oxc_names: !self.rejects_what_parser_rejects && self.parser_tracks_names,
+                family: match self.rejects_what_parser_rejects {
+                    true => ParserFamily::Estree,
+                    false => ParserFamily::Oxc {
+                        tracks_names: self.parser_tracks_names,
+                    },
+                },
                 module_or_script: self.without_module_syntax.is_some(),
                 ..match self.parser {
                     Parser::Espree => Dialect::espree(is_script),

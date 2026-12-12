@@ -1,4 +1,4 @@
-use crate::{Options, Rejection, Scratch};
+use crate::{Language, Options, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::*;
 use bun_sema_standalone as _;
@@ -19,8 +19,7 @@ fn parsed(text: &str, options: Options) -> Result<Box<FileBuilder>, Rejection> {
 
 fn javascript(compiles: bool, recovers: bool) -> Options {
     let mut options = Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         compiles,
         recovers,
         ..Options::default()
@@ -90,7 +89,7 @@ fn invalid_resolution_mode_keeps_reference() {
 
 fn tsx(compiles: bool) -> Options {
     Options {
-        is_jsx: true,
+        language: Language::Tsx,
         compiles,
         ..Options::default()
     }

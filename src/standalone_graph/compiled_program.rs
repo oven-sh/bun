@@ -1171,6 +1171,14 @@ pub enum SourcePathKind {
     Directory,
 }
 
+/// Whether a folder on the disk holds a source of the program.
+enum ListedSource {
+    Found(Vec<u8>),
+    Absent,
+    /// A part of the folder could not be read, or was passed over.
+    Unknown,
+}
+
 #[cfg(not(windows))]
 struct Descriptor {
     opened: PosixStat,
@@ -1833,24 +1841,33 @@ impl StandaloneModuleGraph {
         let mut earlier_folders: Vec<Vec<u8>> = Vec::new();
         Some(keys.filter_map(move |(key, folder_length)| {
             let (folder, below) = key.split_at(folder_length);
-            let is_file = may_be_file && self.files.contains(&key);
+            let kind = match may_be_file && self.files.contains(&key) {
+                true => Some(SourcePathKind::File),
+                false => (self.dirs.contains(&key)).then_some(SourcePathKind::Directory),
+            };
             let normalized_name = [root, base_name, below].concat();
             let mut earlier = earlier_folders.iter();
-            let is_found = (is_file || self.dirs.contains(&key))
-                && self.is_unshadowed_by_root(program, &normalized_name, is_file)
-                && earlier.all(|it| self.is_unshadowed_by_folder(it, below, is_file));
+            let is_found = kind.is_some_and(|kind| {
+                self.is_unshadowed_by_root(program, &normalized_name, kind)
+                    && earlier.all(|it| self.is_unshadowed_by_folder(it, below, kind))
+            });
             earlier_folders.push(folder.to_vec());
             is_found.then_some(key)
         }))
     }
 
     /// Outside folders with the same base name are tried in order, so an earlier one shadows a later one as the root shadows both.
-    fn is_unshadowed_by_folder(&self, earlier_folder: &[u8], below: &[u8], is_file: bool) -> bool {
+    fn is_unshadowed_by_folder(
+        &self,
+        earlier_folder: &[u8],
+        below: &[u8],
+        kind: SourcePathKind,
+    ) -> bool {
         let name_prefix = |end: usize| [earlier_folder, &below[..end]].concat();
         let ends = (1..below.len()).filter(|&at| below[at] == b'/');
         let mut ancestor_names = ends.chain([below.len()]).map(name_prefix);
         !ancestor_names.any(|name| self.files.contains(&name))
-            && !(is_file && self.dirs.contains(&name_prefix(below.len())))
+            && !(kind == SourcePathKind::File && self.dirs.contains(&name_prefix(below.len())))
     }
 
     /// Entries of the root come first, as in `bun run`: a file shadows its name and everything below it, and a folder shadows a file. Folders merge.
@@ -1858,7 +1875,7 @@ impl StandaloneModuleGraph {
         &self,
         program: &CompiledProgram,
         normalized_name: &[u8],
-        is_file: bool,
+        kind: SourcePathKind,
     ) -> bool {
         let root = BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes();
         // The graph has no file for a compiled module that is no entry point.
@@ -1869,7 +1886,7 @@ impl StandaloneModuleGraph {
         let mut ancestor_names = ends
             .chain([normalized_name.len()])
             .map(|end| &normalized_name[..end]);
-        !ancestor_names.any(is_own_file) && !(is_file && is_own_folder())
+        !ancestor_names.any(is_own_file) && !(kind == SourcePathKind::File && is_own_folder())
     }
 
     /// Whether `name`, below the root, resolves to the file or folder at `key`. Listings only show what can be read.
@@ -1899,29 +1916,32 @@ impl StandaloneModuleGraph {
         &self,
         folder: &[u8],
         recursive: bool,
-    ) -> Vec<(Box<[u8]>, bool)> {
+    ) -> Vec<(Box<[u8]>, SourcePathKind)> {
         let root = BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes();
         let is_root = root.strip_suffix(b"/") == Some(folder);
         let Some(program) = self.compiled_program.as_ref().filter(|_| is_root) else {
             return Vec::new();
         };
-        let mut listed: Vec<(Box<[u8]>, bool)> = Vec::new();
+        let mut listed: Vec<(Box<[u8]>, SourcePathKind)> = Vec::new();
         let paths = program.paths_named_at_root();
         for path in paths.filter(|it| it.starts_with(b"../")) {
             let Some(key) = program.join_public_asset_path(root, path) else {
                 continue;
             };
             let base_name = bun_paths::basename(path);
-            let is_folder = self.dirs.contains(&key);
-            listed.push((base_name.into(), is_folder));
-            if !recursive || !is_folder {
+            let kind = match self.dirs.contains(&key) {
+                true => SourcePathKind::Directory,
+                false => SourcePathKind::File,
+            };
+            listed.push((base_name.into(), kind));
+            if !recursive || kind == SourcePathKind::File {
                 continue;
             }
-            for (below, is_dir) in self.list_folder(&key, true) {
+            for (below, kind) in self.list_folder(&key, true) {
                 let name = [base_name, b"/", &below[..]].concat();
                 let place = [&key[..], b"/", &below[..]].concat();
                 if self.is_named_at_root(&[root, &name[..]].concat(), &place) {
-                    listed.push((name.into(), is_dir));
+                    listed.push((name.into(), kind));
                 }
             }
         }
@@ -2205,7 +2225,11 @@ impl StandaloneModuleGraph {
     }
 
     /// The disk has the source folder `name`. What the executable still answers for in it, where the sources are not there: that can't be moved or removed with the folder. Where they are, the disk has all the names there are.
-    pub fn list_beside_disk(&self, name: &[u8], recursive: bool) -> Vec<(Box<[u8]>, bool)> {
+    pub fn list_beside_disk(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Vec<(Box<[u8]>, SourcePathKind)> {
         let name = bun_paths::without_trailing_sep(name);
         let found = absolute_key(name);
         let Some((program, found)) = self.compiled_program.as_ref().zip(found) else {
@@ -2223,11 +2247,11 @@ impl StandaloneModuleGraph {
         // The build has named what is imported as a file. No folder of the sources holds such a name.
         let has_name_of_source = |file: &File| self.find_file_record(file.name).is_some();
         let mut entries = self.list_folder(&key, recursive);
-        entries.retain(|(below, is_folder)| {
+        entries.retain(|(below, kind)| {
             let path = [name, b"/", below].concat();
-            match is_folder {
-                true => self.find_dir(&path),
-                false => self
+            match kind {
+                SourcePathKind::Directory => self.find_dir(&path),
+                SourcePathKind::File => self
                     .find_at_source_path(&path)
                     .is_some_and(has_name_of_source),
             }
@@ -2236,10 +2260,12 @@ impl StandaloneModuleGraph {
     }
 
     /// Whether the program finds at `path`, a source path, what the executable holds there.
-    pub(crate) fn holds_at_source_path(&self, path: &[u8], is_folder: bool) -> bool {
-        match is_folder {
-            true => self.find_dir(path),
-            false => self.find_at_source_path(path).is_some() || self.is_source_file(path),
+    pub(crate) fn holds_at_source_path(&self, path: &[u8], kind: SourcePathKind) -> bool {
+        match kind {
+            SourcePathKind::Directory => self.find_dir(path),
+            SourcePathKind::File => {
+                self.find_at_source_path(path).is_some() || self.is_source_file(path)
+            }
         }
     }
 
@@ -2437,21 +2463,21 @@ impl StandaloneModuleGraph {
         if matches!(self.sources_on_disk.lock().get(folder), Some(None)) {
             return false;
         }
-        let mut is_complete = true;
-        let found = Self::find_listed_source(
-            program,
-            folder_in_graph,
-            folder,
-            key_in_graph,
-            &mut is_complete,
-        );
-        let below = found.map(|path| Box::from(&path[folder.len()..]));
-        let is_found = below.is_some();
-        let mut sources = self.sources_on_disk.lock();
-        if is_found || is_complete && !sources.contains(folder) {
-            let _ = sources.put(folder, below);
+        match Self::find_listed_source(program, folder_in_graph, folder, key_in_graph) {
+            ListedSource::Found(path) => {
+                let below = Box::from(&path[folder.len()..]);
+                let _ = self.sources_on_disk.lock().put(folder, Some(below));
+                true
+            }
+            ListedSource::Absent => {
+                let mut sources = self.sources_on_disk.lock();
+                if !sources.contains(folder) {
+                    let _ = sources.put(folder, None);
+                }
+                false
+            }
+            ListedSource::Unknown => false,
         }
-        is_found
     }
 
     fn find_listed_source(
@@ -2459,45 +2485,47 @@ impl StandaloneModuleGraph {
         folder_in_graph: &[u8],
         folder: &[u8],
         key_in_graph: &[u8],
-        is_complete: &mut bool,
-    ) -> Option<Vec<u8>> {
+    ) -> ListedSource {
         #[cfg(test)]
         tests::FOLDERS_READ.set(tests::FOLDERS_READ.get() + 1);
         let directory = match bun_sys::Dir::open(folder) {
             Ok(directory) => directory,
             Err(error) => {
-                *is_complete &=
-                    matches!(error.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR);
-                return None;
+                return match error.get_errno() {
+                    bun_sys::E::ENOENT | bun_sys::E::ENOTDIR => ListedSource::Absent,
+                    _ => ListedSource::Unknown,
+                };
             }
         };
+        let mut not_found = ListedSource::Absent;
         let mut entries = bun_sys::iterate_dir(directory.fd());
         while let Some(entry) = entries.next().unwrap_or_else(|_| {
-            *is_complete = false;
+            not_found = ListedSource::Unknown;
             None
         }) {
             let name = entry.name.slice_u8();
             let [in_graph, path] = [folder_in_graph, folder].map(|it| [it, b"/", name].concat());
             if in_graph == key_in_graph {
-                *is_complete = false;
+                not_found = ListedSource::Unknown;
                 continue;
             }
             let is_source = program.entry_point_by_source_path(&in_graph).is_some()
                 || program.holds_module_at(&in_graph);
             if is_source && !is_at_or_below(key_in_graph, &in_graph) && is_file_on_disk(&path) {
-                return Some(path);
+                return ListedSource::Found(path);
             }
             let mut entry_points = program.entry_points_in_directory(&in_graph);
             let holds_sources =
                 entry_points.next().is_some() || program.holds_module_below(&in_graph);
-            if holds_sources
-                && let Some(found) =
-                    Self::find_listed_source(program, &in_graph, &path, key_in_graph, is_complete)
-            {
-                return Some(found);
+            if holds_sources {
+                match Self::find_listed_source(program, &in_graph, &path, key_in_graph) {
+                    found @ ListedSource::Found(_) => return found,
+                    ListedSource::Absent => {}
+                    ListedSource::Unknown => not_found = ListedSource::Unknown,
+                }
             }
         }
-        None
+        not_found
     }
 
     pub(crate) fn directory_key<'a>(
@@ -3162,8 +3190,8 @@ pub(crate) mod tests {
             assert_eq!(more.map(|file| file.name), mounted.map(|file| file.name));
             assert!(more.is_some(), "{levels}");
             assert!(graph.find_ref(b"/$bunfs/root/elsewhere/none.txt").is_none());
-            let sub = (Box::from(&b"sub"[..]), true);
-            let more = (Box::from(&b"more.txt"[..]), false);
+            let sub = (Box::from(&b"sub"[..]), SourcePathKind::Directory);
+            let more = (Box::from(&b"more.txt"[..]), SourcePathKind::File);
             let listed = graph.readdir(b"/$bunfs/root/elsewhere", false).unwrap();
             assert_eq!(listed, [sub.clone(), more.clone()], "{levels}");
             let listed = graph.readdir(b"/$bunfs/elsewhere", false).unwrap();
@@ -3196,7 +3224,10 @@ pub(crate) mod tests {
             assert!(graph.find_ref(b"/$bunfs/root/../lib/data.txt/").is_none());
             let folder = &key[..key.len() - b"/data.txt".len()];
             let listed = graph.readdir(folder, false).unwrap();
-            assert_eq!(listed, [(Box::from(&b"data.txt"[..]), false)]);
+            assert_eq!(
+                listed,
+                [(Box::from(&b"data.txt"[..]), SourcePathKind::File)]
+            );
             let file = graph.find_ref(key).unwrap();
             assert_eq!(&graph.display_name_of(file)[..], b"data.txt");
             for untidy in [&b"/$bunfs/root/./data.txt"[..], b"/$bunfs/root//data.txt"] {
@@ -3210,8 +3241,8 @@ pub(crate) mod tests {
             #[cfg(not(windows))]
             assert!(graph.find_ref(b"/$bunfs/root/data.txt\\").is_none());
             let at_root = graph.readdir(b"/$bunfs/root", false).unwrap();
-            assert!(at_root.contains(&(Box::from(&b"data.txt"[..]), false)));
-            assert!(at_root.contains(&(Box::from(&b"elsewhere"[..]), true)));
+            assert!(at_root.contains(&(Box::from(&b"data.txt"[..]), SourcePathKind::File)));
+            assert!(at_root.contains(&(Box::from(&b"elsewhere"[..]), SourcePathKind::Directory)));
             let lists_mount = at_root.iter().any(|it| &it.0[..] == b"_.._");
             assert_eq!(lists_mount, levels == 0);
         }
@@ -3694,7 +3725,7 @@ pub(crate) mod tests {
             assert_eq!(directory_key(&graph, &path), key, "{shown}");
         }
         let listed = graph.readdir(b"/$bunfs/commands", false).unwrap();
-        assert_eq!(listed, [(Box::from(&b"build.js"[..]), false)]);
+        assert_eq!(listed, [(Box::from(&b"build.js"[..]), File)]);
         assert!(!graph.may_answer_for(b"/no-such-root/commands"));
         // Beside the code above the root, and what merely begins as it does.
         for beside in [

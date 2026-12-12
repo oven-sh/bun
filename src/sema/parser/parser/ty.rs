@@ -1,13 +1,12 @@
 //! Types, and the declarations that consist of types.
 
-use super::class::declared_key;
+use super::class::{HeritageClause, declared_key};
 use super::declared::Declares;
 use super::runtime_syntax::Prologue;
 use super::stmt::{ModifiersOf, Start};
 use super::{GrammarError, ListKind, Parser, PartOf, ctx, oxc, take_span};
 use crate::Rejection;
 use crate::lexer::Mark;
-use crate::parser::class::HeritageClause;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::check::services::SignatureKind;
@@ -66,7 +65,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return TypeNodeId::NONE;
         }
         self.next();
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             return self.type_annotation_in_javascript();
         }
         self.ty()
@@ -410,7 +409,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// type there.
     #[inline]
     fn member_of_union(&mut self) -> TypeNodeId {
-        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.oxc {
+        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.is_oxc() {
             return self.function_type_without_parentheses(T::Bar);
         }
         self.intersection_type()
@@ -419,7 +418,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseFunctionOrConstructorTypeToError(false, parseTypeOperatorOrHigher)`, after a `&`.
     #[inline]
     fn member_of_intersection(&mut self) -> TypeNodeId {
-        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.oxc {
+        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.is_oxc() {
             return self.function_type_without_parentheses(T::Ampersand);
         }
         self.type_operator()
@@ -835,14 +834,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         // TypeScript 5's `parseJSDocUnknownOrNullableType`: a `?` by itself.
         let is_unknown_type = token == T::Question
-            && self.options.dialect.typescript_5
+            && self.options.dialect.is_typescript_5()
             && matches!(
                 self.token(),
                 T::Comma | T::CloseBrace | T::CloseParen | T::GreaterThan | T::Equals | T::Bar
             );
         if matches!(token, T::Asterisk | T::AsteriskEquals) || is_unknown_type {
             // `checkJSDocTypeIsInJsFile`
-            if !self.options.is_javascript {
+            if !self.options.language.is_javascript() {
                 self.flag_early_error(8020, (start, start + 1), &[]);
             }
             return self.add_type(TypeNodeKind::Keyword(Keyword::Any), start, start + 1);
@@ -1042,7 +1041,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// doesn't rescan a `<<`, but Babel's does.
     #[inline]
     pub(crate) fn is_at_type_arguments_of_heritage_element(&mut self) -> bool {
-        if self.token() == T::LessThanLessThan && self.options.dialect.babel {
+        if self.token() == T::LessThanLessThan && self.options.dialect.is_babel() {
             self.lx.token = T::LessThan;
             self.lx.end = self.lx.start + 1;
         }
@@ -1153,9 +1152,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         match self.token() {
             // For oxc a class extends an expression, which `{` can start. In a clause that lists
             // names, `{` is the body.
-            T::OpenBrace if self.options.dialect.oxc => !self.has_context(ctx::TYPE),
+            T::OpenBrace if self.options.dialect.is_oxc() => !self.has_context(ctx::TYPE),
             // oxc treats it as a name.
-            T::Implements if self.options.dialect.oxc => true,
+            T::Implements if self.options.dialect.is_oxc() => true,
             // `isValidHeritageClauseObjectLiteral`: `{}` is the body unless something follows that
             // can follow an element.
             T::OpenBrace => self.look_ahead(|p| {
@@ -1176,7 +1175,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 p.is_start_of_expression()
             }),
             T::LessThan if self.is_ecmascript => true,
-            T::Await | T::Yield if self.has_context(ctx::TYPE) && self.options.dialect.oxc => true,
+            T::Await | T::Yield if self.has_context(ctx::TYPE) && self.options.dialect.is_oxc() => {
+                true
+            }
             _ => self.is_start_of_left_hand_side_expression(),
         }
     }
@@ -1339,7 +1340,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         match self.token() {
             // In JavaScript no expression takes type arguments.
-            _ if !self.has_type_arguments_in_expressions => false,
+            _ if !self.has_type_arguments_in_expressions() => false,
             // `[` starts an expression, so the type arguments are only accepted if it's on the next line.
             T::OpenBracket => self.newline_before(),
             // So does `!`, and on the next line it isn't a postfix operator.
@@ -1750,7 +1751,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Assert => {
                 // A syntax error in the native parser, a grammar error in TypeScript 5.
                 let at = (self.pos(), 0);
-                match self.options.dialect.typescript_5 {
+                match self.options.dialect.is_typescript_5() {
                     true => self.flag(DiagnosticKind::Grammar, 2880, at, &[]),
                     false => self.error_and_continue(2880, at),
                 }
@@ -2047,7 +2048,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             _ => {}
         }
         let ty = self.type_annotation();
-        match self.options.dialect.oxc {
+        match self.options.dialect.is_oxc() {
             // oxc expects the `}` next, with or without a `;` first.
             true => _ = self.eat(T::Semicolon),
             false => self.semicolon(),

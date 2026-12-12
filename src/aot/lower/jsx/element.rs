@@ -98,7 +98,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             expression,
             jsx,
             position: hir[expression].pos,
-            key: find_key_attribute(hir, jsx).key,
+            key: find_key_attribute(hir, jsx).key(),
         };
         let target = jsx_callee(hir, self.file.compiled.jsx_mode, jsx);
         debug_assert!(

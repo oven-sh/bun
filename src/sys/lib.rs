@@ -552,7 +552,7 @@ pub mod dir_iterator {
                     use crate::windows::sync_io::{Context, complete};
                     let handle = dir.native();
                     // Only watchers open a directory for overlapped I/O.
-                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
+                    let (rc, filled) = complete(handle, Context::Synchronous, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
@@ -5899,7 +5899,7 @@ pub fn openat_windows_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> 
 /// `WindowsFileAttributes` — view over the `DWORD` returned
 /// by `GetFileAttributesW`. Only the two bits the resolver inspects are
 /// surfaced as fields so callers
-/// can write `attrs.is_directory` / `attrs.is_reparse_point`.
+/// can write `attrs.kind` / `attrs.is_reparse_point`.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub struct WindowsFileAttributes {

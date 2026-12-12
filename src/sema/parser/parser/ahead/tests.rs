@@ -1,4 +1,4 @@
-use crate::{Options, Parsed, Scratch};
+use crate::{Language, Options, Parsed, Scratch};
 use bun_sema::atom::Interner;
 use bun_sema::hir::ExprKind;
 use bun_sema::session::Session;
@@ -57,7 +57,7 @@ fn compare(text: &[u8], share: usize) -> Option<usize> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let options = Options {
-        is_declaration_file: true,
+        language: Language::Declaration,
         reads_jsdoc: true,
         ..Options::default()
     };

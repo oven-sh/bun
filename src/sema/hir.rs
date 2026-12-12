@@ -1808,8 +1808,8 @@ pub enum DiagnosticKind {
     Grammar,
     /// `c.error`. Not suppressed by parse diagnostics.
     Checker,
-    /// An error from oxc's parser that TypeScript leaves to its checker. Only `Dialect::oxc` has these, and only `bun
-    /// lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
+    /// An error from oxc's parser that TypeScript leaves to its checker. Only `ParserFamily::Oxc` has these, and only
+    /// `bun lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
     Oxc,
     /// Like `Oxc`, for an error where oxc's parser gives up.
     OxcFatal,

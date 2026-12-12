@@ -222,8 +222,7 @@ fn component_strictness() {
         (in_strict_file, false, [true, true]),
     ] {
         let options = Options {
-            is_javascript: true,
-            is_jsx: true,
+            language: Language::Jsx,
             dialect: Dialect::flow_parser(false),
             compiles,
             ..Options::default()
@@ -236,8 +235,7 @@ fn component_strictness() {
 
 fn javascript(dialect: Dialect) -> Options {
     Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         dialect,
         ..Options::default()
     }

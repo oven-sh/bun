@@ -331,7 +331,11 @@ allows src/aot/load/contents/held_requires.rs a member of a function in hand
         ExprKind::Dot { obj, name, .. } if obj == value && name == known::bind => {}
     }
 allows src/aot/load/contents/held_requires.rs the function that a call hands its arguments on to
-    let is_called_by_call = matches!(receiver, Some((_, MemberKey::Name(known::call))));
+    match hir.member_key(callee) {
+        Some((function, MemberKey::Name(known::call))) => {
+            (function, 1)
+        }
+    }
 allows src/aot/load/contents/held_requires.rs a name that a pattern takes out of node:module
     specifiers.any(|it| it.imported == known::createRequire)
         || properties.any(|it| matches!(it.key, PropKey::Name(known::createRequire)))

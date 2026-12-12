@@ -20,7 +20,28 @@ export const version = "79.1";
 export const hasVersion = process.platform !== "darwin" && process.versions.icu === version;
 
 const load = async (file: string) => JSON.parse(Buffer.from(Bun.gunzipSync(await Bun.file(file).bytes())).toString());
-export const loadCases = (): Promise<Cases> => load(fixture);
+
+/**
+ * The results that differ from ICU4C's because it has a bug: a file for each, by environment ("anywhere" for the cases
+ * without one) and expression.
+ */
+const differing = join(import.meta.dir, "differences");
+
+export async function loadCases(): Promise<Cases> {
+  const cases: Cases = await load(fixture);
+  for (const path of new Bun.Glob("*.json").scanSync({ cwd: differing, absolute: true })) {
+    const fixed: Record<string, Record<string, string>> = await Bun.file(path).json();
+    for (const [environment, results] of Object.entries(fixed)) {
+      const some = environment === "anywhere" ? Object.values(cases.anywhere).flat() : cases.environments[environment];
+      for (const [source, result] of Object.entries(results)) {
+        const found = some.filter(it => it[0] === source);
+        if (found.length === 0) throw new Error(`${path}: no case for ${source}`);
+        for (const it of found) it[1] = result;
+      }
+    }
+  }
+  return cases;
+}
 
 /** What build-data-files.ts makes: by directory and path, in base64. */
 export type DataFiles = Record<string, Record<string, string>>;

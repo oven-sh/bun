@@ -3251,6 +3251,49 @@ describe("a reader gives the same result whether or not the request body has arr
       }),
     );
   });
+
+  const form = (boundary: string) =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--${boundary}--\r\n`;
+
+  it("formData() takes the boundary without the space before the next parameter", async () => {
+    const read = async (req: Request) => [...(await req.formData())];
+    expect(await readEachWay("multipart/form-data; boundary=abc ; charset=utf-8", form("abc"), read)).toEqual(
+      eachWay([["k", "v"]]),
+    );
+  });
+
+  const noParser = {
+    name: "TypeError",
+    code: "ERR_FORMDATA_PARSE_ERROR",
+    message: "Can't decode form data from body because of incorrect MIME type/boundary",
+  };
+
+  it("formData() rejects an empty boundary", async () => {
+    expect(await readEachWay('multipart/form-data; boundary=""', form(""), req => req.formData())).toEqual(
+      eachWay(noParser),
+    );
+  });
+
+  it("formData() takes the parser from the MIME type, not from a parameter that names a form type", async () => {
+    const read = async (req: Request) => [...(await req.formData())];
+    const type = 'multipart/form-data; boundary=abc; x="application/x-www-form-urlencoded"';
+    expect(await readEachWay(type, form("abc"), read)).toEqual(eachWay([["k", "v"]]));
+  });
+
+  it.each([
+    ["text/plain;x=application/x-www-form-urlencoded", "a=1"],
+    // One line that is a list: its last MIME type counts.
+    ["multipart/form-data; boundary=abc, text/plain", form("abc")],
+  ])("formData() has no parser for %s", async (type, body) => {
+    expect(await readEachWay(type, body, req => req.formData())).toEqual(eachWay(noParser));
+  });
+
+  it("formData() reads a type that has spaces and tabs around it on the wire", async () => {
+    const read = async (req: Request) => [...(await req.formData())];
+    expect(await readEachWay(" \t Multipart/Form-Data \t ; boundary=abc \t ", form("abc"), read)).toEqual(
+      eachWay([["k", "v"]]),
+    );
+  });
 });
 
 it.each(["hello", "héllo"])("sends text/plain for the string body %j after .body was read", async body => {

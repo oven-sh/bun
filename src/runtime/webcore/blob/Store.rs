@@ -109,10 +109,11 @@ impl StoreExt for Store {
         // Store so we don't need to clone the owned PathLike.
         let mime_type = mime_type.or_else(|| mime_from_path_ext(path.slice()));
 
-        Ok(Box::new(Store::new(
-            Data::S3(S3::init(path, mime_type, credentials)),
-            bun_http_types::MimeType::NONE,
-        )))
+        Ok(Box::new(Store::new(Data::S3(S3::init(
+            path,
+            mime_type,
+            credentials,
+        )))))
     }
 
     fn init_file(
@@ -126,10 +127,9 @@ impl StoreExt for Store {
             PathOrFileDescriptor::Fd(_) => None,
         });
 
-        Ok(RefPtr::new(Store::new(
-            Data::File(File::init(pathlike, mime_type)),
-            bun_http_types::MimeType::NONE,
-        )))
+        Ok(RefPtr::new(Store::new(Data::File(File::init(
+            pathlike, mime_type,
+        )))))
     }
 }
 

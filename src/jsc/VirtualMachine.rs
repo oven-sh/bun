@@ -338,6 +338,11 @@ pub struct VirtualMachine {
     pub on_print_error_zig_exception: Cell<Option<fn(&ZigException<'_>)>>,
     pub(crate) is_handling_uncaught_exception: Cell<bool>,
     pub(crate) exit_on_uncaught_exception: Cell<bool>,
+    /// Ends the process right after the report of an error that nothing handled. For the program that `bun` runs: other
+    /// uses of the main thread, like `bun test`, go on.
+    pub exit_after_unhandled_error: Cell<Option<fn(&VirtualMachine) -> !>>,
+    /// See [`report_error_and_finish_turn`](Self::report_error_and_finish_turn).
+    pub(crate) ends_with_turn: Cell<bool>,
     /// An earlier `--hot` run ended with an unhandled error. Its `beforeExit` listeners are still registered.
     hot_run_failed: Cell<bool>,
     /// The watcher's loop turned after an unhandled error, so that error did not stop the timers.
@@ -1501,7 +1506,8 @@ impl VirtualMachine {
     }
 
     pub fn is_event_loop_alive(&self) -> bool {
-        self.is_event_loop_alive_excluding_immediates() || self.has_immediates()
+        self.is_event_loop_alive_excluding_immediates()
+            || (self.has_immediates() && !self.ends_with_turn.get())
     }
 
     /// `is_event_loop_alive` for `bun test`, which keeps running after an unhandled error.
@@ -1868,6 +1874,37 @@ impl VirtualMachine {
             (self.on_unhandled_rejection.get())(self, global_object, err);
         }
         handled
+    }
+
+    /// For an `on_unhandled_rejection` that has reported an error.
+    pub fn after_unhandled_error(&self) {
+        // Only for an error that counts: `Bun.serve` reports one and goes on.
+        if self.unhandled_error_counter.get() == 0 {
+            return;
+        }
+        if let Some(exit) = self.exit_after_unhandled_error.take() {
+            // What an 'exit' listener throws ends the process too, with code 1: no handler is running.
+            self.exit_on_uncaught_exception.set(true);
+            self.is_handling_uncaught_exception.set(false);
+            exit(self);
+        }
+    }
+
+    /// Runs `report`, after which the process goes on even if nothing handles the error.
+    pub fn go_on_after<R>(&self, report: impl FnOnce() -> R) -> R {
+        let exit = self.exit_after_unhandled_error.take();
+        let result = report();
+        self.exit_after_unhandled_error.set(exit);
+        result
+    }
+
+    /// For `reportError()` and the listeners of an `EventTarget`, whose caller runs on: if nothing handles the error, the
+    /// process ends with this turn of the event loop.
+    pub fn report_error_and_finish_turn(&self, global_object: &JSGlobalObject, err: JSValue) {
+        let handled = self.go_on_after(|| self.uncaught_exception(global_object, err, false));
+        if !handled && self.exit_after_unhandled_error.get().is_some() {
+            self.ends_with_turn.set(true);
+        }
     }
 
     pub fn hot_map(&self) -> Option<&crate::rare_data::HotMap> {
@@ -2875,6 +2912,8 @@ impl VirtualMachine {
             on_print_error_zig_exception: Cell::new(None),
             is_handling_uncaught_exception: Cell::new(false),
             exit_on_uncaught_exception: Cell::new(false),
+            exit_after_unhandled_error: Cell::new(None),
+            ends_with_turn: Cell::new(false),
             hot_run_failed: Cell::new(false),
             timers_ran_after_error: Cell::new(false),
             aggressive_garbage_collection: Default::default(),
@@ -3266,7 +3305,7 @@ impl VirtualMachine {
     }
 
     /// `loadEntryPoint(entry_path)` — `reload_entry_point` + spin until the
-    /// returned promise settles.
+    /// returned promise settles, or until nothing is left that could settle it.
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
@@ -3294,7 +3333,8 @@ impl VirtualMachine {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
             }
-            let _ = self.wait_for_promise(jsc::AnyPromise(promise));
+            // With nothing left it stays pending, for `report_unsettled_entry_point` after 'beforeExit'.
+            let _ = (self.event_loop()).wait_for_entry_point(jsc::AnyPromise(promise));
         }
 
         Ok(self.pending_internal_promise().unwrap_or(promise))
@@ -6270,9 +6310,8 @@ impl VirtualMachine {
             && error_instance.is_cell()
             && error_instance.js_type() == JSType::ErrorInstance;
         let global_ref = self.global();
-        // Holds the owning `bun_core::String` so the latin1 view below stays
-        // live for this fn.
-        let code_string: Option<bun_core::String>;
+        // Holds the bytes of the code so the view below stays live for this fn.
+        let code_bytes: bun_core::Utf8Bytes<'static>;
         let code: Option<&[u8]> = if is_error_instance {
             // SAFETY: `is_error_instance` ⇒ `get_object()` is `Some`.
             let obj = unsafe { error_instance.get_object().unwrap_unchecked() };
@@ -6281,11 +6320,11 @@ impl VirtualMachine {
                 // `Symbol.toPrimitive`. The property loop below prints one.
                 if code_value.is_string_literal() {
                     match code_value.to_bun_string(global_ref) {
-                        Ok(s) if s.is_8bit() => {
-                            code_string = Some(s);
-                            code_string.as_ref().map(|s| s.latin1())
+                        // In UTF-8, which `fmt::quote` below takes: a code prints the same in either storage.
+                        Ok(s) => {
+                            code_bytes = s.into_utf8();
+                            Some(&code_bytes[..])
                         }
-                        Ok(_) => None,
                         // A primitive string only fails to convert when it is a rope
                         // that cannot be resolved.
                         Err(_) => bun_core::out_of_memory(),

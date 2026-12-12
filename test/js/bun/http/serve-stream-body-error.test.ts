@@ -219,15 +219,15 @@ for (const flags of [[], ["development"]]) {
         secondStatusLine,
         errorCb,
         unhandled,
-        // One report: its first line names the error.
-        reports: stderr.match(/^TypeError: ECONNRESET/gm),
+        // One report: its first line names the error, and its cause says what happened.
+        reports: stderr.match(/^TypeError: .*|^ECONNRESET: The socket connection/gm),
         exitCode,
       }).toEqual({
         statusLine: "HTTP/1.1 500 Internal Server Error",
         secondStatusLine: "HTTP/1.1 200 OK",
         errorCb: 0,
         unhandled: 0,
-        reports: ["TypeError: ECONNRESET"],
+        reports: ["TypeError: terminated", "ECONNRESET: The socket connection"],
         exitCode: 1,
       });
     },

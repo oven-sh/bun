@@ -372,6 +372,33 @@ describe("Bun.Cookie and Bun.CookieMap", () => {
       ]
     `);
   });
+
+  test("CookieMap writes a parsed Cookie back with the value text it has", () => {
+    const map = new Bun.CookieMap();
+    const cookie = Bun.Cookie.parse("sid=s%3Aabc.def%2Fghi; Path=/; HttpOnly");
+    map.set(cookie);
+
+    expect(map.get("sid")).toBe("s%3Aabc.def%2Fghi");
+    expect(map.toJSON()).toEqual({ sid: "s%3Aabc.def%2Fghi" });
+    expect(map.toSetCookieHeaders()).toEqual(["sid=s%3Aabc.def%2Fghi; Path=/; HttpOnly; SameSite=Lax"]);
+
+    // The map holds the Cookie itself. A value that is assigned afterwards is text.
+    cookie.value = "x y";
+    expect(map.toSetCookieHeaders()).toEqual(["sid=x%20y; Path=/; HttpOnly; SameSite=Lax"]);
+  });
+
+  test("CookieMap percent-encodes a value that is set as a string", () => {
+    const cookie = Bun.Cookie.parse("sid=s%3Aabc");
+    const byNameAndValue = new Bun.CookieMap();
+    byNameAndValue.set(cookie.name, cookie.value);
+    const byObject = new Bun.CookieMap();
+    byObject.set(cookie.toJSON());
+
+    expect([byNameAndValue.toSetCookieHeaders(), byObject.toSetCookieHeaders()]).toEqual([
+      ["sid=s%253Aabc; Path=/; SameSite=Lax"],
+      ["sid=s%253Aabc; Path=/; SameSite=Lax"],
+    ]);
+  });
 });
 
 describe("Cookie name field is immutable", () => {
@@ -394,6 +421,16 @@ describe("Cookie name field is immutable", () => {
         "name=value2; Path=/; SameSite=Lax",
       ]
     `);
+  });
+  test("remove the domain of a cookie in the map", () => {
+    const cookieMap = new Bun.CookieMap();
+    const first = new Bun.Cookie("first", "1", { domain: "example.com" });
+    const second = new Bun.Cookie("second", "2", { domain: "example.com" });
+    cookieMap.set(first);
+    cookieMap.set(second);
+    first.domain = undefined;
+    second.domain = null;
+    expect(cookieMap.toSetCookieHeaders()).toEqual(["first=1; Path=/; SameSite=Lax", "second=2; Path=/; SameSite=Lax"]);
   });
 });
 
@@ -507,7 +544,7 @@ describe("subclassing", () => {
     ["(cookieString)", ["id=1; Path=/app"]],
     ["(options)", [{ name: "id", value: "1", path: "/app" }]],
   ])("new (class extends Bun.Cookie)%s returns an instance of the subclass", (_overload, args) => {
-    const cookie = new SessionCookie(...(args as any));
+    const cookie = new SessionCookie(...(args as ConstructorParameters<typeof SessionCookie>));
     expect(Object.getPrototypeOf(cookie)).toBe(SessionCookie.prototype);
     expect(cookie).toBeInstanceOf(Bun.Cookie);
     expect(cookie.pair()).toBe("id=1");

@@ -145,7 +145,7 @@ use crate::generated_bindgen::blob::{
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) trait BlobExt {
-    fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding>;
+    fn get_form_data_encoding(&self) -> Option<crate::webcore::form_data::Encoding>;
     // `has_content_type_from_user`/`content_type_or_mime_type`/`is_s3`/
     // `needs_to_read_file`/`get_file_name`: data-only predicates, hoisted to
     // inherent `impl Blob` in `bun_jsc::webcore_types` (LAYERING).
@@ -349,8 +349,8 @@ pub(crate) trait BlobExt {
 }
 
 impl BlobExt for Blob {
-    fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding> {
-        bun_core::form_data::Encoding::get(self.get_content_type()?.slice())
+    fn get_form_data_encoding(&self) -> Option<crate::webcore::form_data::Encoding> {
+        crate::webcore::form_data::Encoding::get(self.get_content_type()?.slice())
     }
 
     /// `Function` is the `*WithBytes` callback.
@@ -566,8 +566,8 @@ impl BlobExt for Blob {
         Ok(())
     }
     fn from_url_encoded_form(global_this: &JSGlobalObject, bytes: Vec<u8>) -> Blob {
-        let store = RefPtr::new(Store::new(
-            store::Data::Bytes(store::Bytes::init(bytes)),
+        let blob = Blob::init_with_store(Store::init(bytes), global_this);
+        blob.content_type.set(BlobContentType::from(
             bun_http_types::MimeType::Compact::from(
                 // The bare tag, *without* `;charset=UTF-8` (charset promotion is
                 // Compact::to_mime_type's job, applied when read).
@@ -577,10 +577,6 @@ impl BlobExt for Blob {
             )
             .to_mime_type(),
         ));
-        let content_type = BlobContentType::from_mime(&store.mime_type);
-
-        let blob = Blob::init_with_store(store, global_this);
-        blob.content_type.set(content_type);
         blob.content_type_was_set.set(true);
         blob
     }
@@ -1305,10 +1301,11 @@ impl BlobExt for Blob {
     }
 
     fn get_mime_type_or_content_type(&self) -> Option<MimeType> {
-        if self.content_type_was_set.get() {
-            return Some(MimeType::init(self.content_type_slice()));
+        let content_type = self.content_type_slice();
+        if content_type.is_empty() {
+            return None;
         }
-        self.store().map(|s| s.mime_type.clone())
+        Some(MimeType::init(content_type))
     }
 
     fn get_type(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -1316,9 +1313,6 @@ impl BlobExt for Blob {
         let ct = self.content_type.get().given();
         if !ct.is_empty() {
             return EncodedSlice::latin1(ct).to_js(global_this);
-        }
-        if let Some(store) = self.store.get() {
-            return EncodedSlice::latin1(&store.mime_type.value).to_js(global_this);
         }
         JSValue::js_empty_string(global_this)
     }
@@ -1685,10 +1679,7 @@ impl BlobExt for Blob {
         {
             if memfd::should_use(bytes_) {
                 if let Ok(result) = memfd::create(bytes_) {
-                    let store = RefPtr::new(Store::new(
-                        store::Data::Bytes(result),
-                        bun_http_types::MimeType::NONE,
-                    ));
+                    let store = RefPtr::new(Store::new(store::Data::Bytes(result)));
                     let blob = Blob::init_with_store(store, global_this);
                     if was_string && blob.content_type_slice().is_empty() {
                         blob.content_type
@@ -1811,8 +1802,6 @@ impl BlobExt for Blob {
             return global.create_error_instance(format_args!("Invalid encoding"));
         };
 
-        // `crate::webcore::form_data::Encoding` re-exports
-        // `bun_core::form_data::Encoding` — same type, no re-tagging needed.
         crate::webcore::form_data::FormData::to_js(global, buf, &encoding)
             .unwrap_or_else(|err| global.take_error(err))
     }
@@ -2060,7 +2049,18 @@ impl BlobExt for Blob {
                                 };
                                 return Ok(_blob);
                             } else {
-                                return Ok(blob.dupe());
+                                // https://w3c.github.io/FileAPI/#constructorBlob: `options.type` gives the
+                                // new Blob its type, not a part. A part that is a file keeps that file's.
+                                return Ok(
+                                    if REQUIRE_ARRAY
+                                        && !blob.content_type.get().is_empty()
+                                        && !blob.store_is_a_file()
+                                    {
+                                        blob.dupe_without_type()
+                                    } else {
+                                        blob.dupe()
+                                    },
+                                );
                             }
                         } else if let Some(artifact) =
                             top_value.as_class_ref::<crate::api::BuildArtifact>()
@@ -2970,6 +2970,13 @@ fn write_file_with_empty_source_to_destination(
 
     match &destination_store.data {
         store::Data::File(file) => {
+            // Writing zero bytes to a caller-supplied fd is a no-op; don't truncate it.
+            if matches!(file.pathlike, PathOrFileDescriptor::Fd(_)) {
+                return Ok(JSPromise::resolved_promise_value(
+                    cx.global(),
+                    JSValue::js_number(0.0),
+                ));
+            }
             // TODO: make this async
             let mut node_fs = node::fs::NodeFS::default();
             let mut result = node_fs.truncate(
@@ -2983,7 +2990,6 @@ fn write_file_with_empty_source_to_destination(
 
             if let bun_sys::Result::Err(ref mut err) = result {
                 let errno = err.get_errno();
-                let mut was_eperm = false;
                 'err: {
                     let mut current = errno;
                     loop {
@@ -2991,7 +2997,6 @@ fn write_file_with_empty_source_to_destination(
                             // truncate might return EPERM when the parent directory doesn't exist
                             // #6336
                             bun_sys::E::EPERM => {
-                                was_eperm = true;
                                 err.errno = bun_sys::E::ENOENT as _;
                                 current = bun_sys::E::ENOENT;
                                 continue;
@@ -3000,22 +3005,11 @@ fn write_file_with_empty_source_to_destination(
                                 if options.mkdirp_if_not_exists == Some(false) {
                                     break 'err;
                                 }
-                                let dirpath: &[u8] = match &file.pathlike {
-                                    PathOrFileDescriptor::Path(path) => {
-                                        match bun_paths::dirname(path.slice()) {
-                                            Some(d) => d,
-                                            None => break 'err,
-                                        }
-                                    }
-                                    PathOrFileDescriptor::Fd(_) => {
-                                        // NOTE: if this is an fd, it means the file
-                                        // exists, so we shouldn't try to mkdir it
-                                        if was_eperm {
-                                            err.errno = bun_sys::E::EPERM as _;
-                                        }
-                                        break 'err;
-                                    }
-                                };
+                                let dirpath: &[u8] =
+                                    match bun_paths::dirname(file.pathlike.path().slice()) {
+                                        Some(d) => d,
+                                        None => break 'err,
+                                    };
                                 let mkdir_result =
                                     node_fs.mkdir_recursive(&node::fs::args::Mkdir {
                                         path: PathLike::borrowed(dirpath),
@@ -3898,7 +3892,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     // scopeguard's closure captures borrows at construction, conflicting
     // with later `written += ...` / `truncate = false`. Route through `Cell`
     // so the guard and the loop body share `&Cell<_>` (no mutable-borrow conflict).
-    let truncate = core::cell::Cell::new(NEEDS_OPEN || str.is_empty());
+    let truncate = core::cell::Cell::new(NEEDS_OPEN);
     let written = core::cell::Cell::new(0usize);
 
     // we only truncate if it's a path
@@ -3978,7 +3972,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
         }
     };
 
-    let truncate = NEEDS_OPEN || bytes.is_empty();
+    let truncate = NEEDS_OPEN;
     let mut written: usize = 0;
 
     let mut remain = bytes;
@@ -4447,10 +4441,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
             let bytes = NonNull::slice_from_raw_parts(NonNull::new_unchecked(ptr), len);
             store::Bytes::from_mapping(bun_sys::Mmap::from_raw(bytes))
         };
-        let store = RefPtr::new(Store::new(
-            store::Data::Bytes(bytes),
-            bun_http_types::MimeType::NONE,
-        ));
+        let store = RefPtr::new(Store::new(store::Data::Bytes(bytes)));
         let blob = Blob::init_with_store(store, global_this);
         let mime_slice = mime.to_cstr().to_bytes();
         if !mime_slice.is_empty() {

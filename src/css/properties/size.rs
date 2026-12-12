@@ -387,7 +387,7 @@ fn parse_fit_content<'bump>(
     input: &mut css::Parser<'_, 'bump>,
 ) -> css::Result<'bump, LengthPercentage> {
     input.expect_function_matching(b"fit-content")?;
-    input.parse_nested_block(LengthPercentage::parse)
+    input.parse_nested_block(LengthPercentage::parse_non_negative)
 }
 
 bitflags::bitflags! {
@@ -459,20 +459,24 @@ macro_rules! property_helper {
         // If the category changes betweet logical and physical,
         // or if the value contains syntax that isn't supported across all targets,
         // preserve the previous value as a fallback.
+        let mut value = $value.deep_clone($dest.bump());
         if $category != $this.category
             || $this
                 .$field
                 .as_ref()
                 .is_some_and(|held| match &$context.targets.browsers {
-                    Some(browsers) => !$value.is_compatible(browsers),
-                    // Only targets can tell which prefixed keyword is not needed.
-                    None => held.has_vendor_prefix() || $value.has_vendor_prefix(),
+                    Some(browsers) => {
+                        !value.is_compatible(browsers)
+                            || (value.has_vendor_prefix() && !value.add_vendor_prefixes_of(held))
+                    }
+                    // Only targets can tell which fallback is not needed.
+                    None => held.has_vendor_prefix() || value.is_missing_from_a_browser(),
                 })
         {
             $this.flush($dest, $context);
         }
 
-        $this.$field = Some($value.deep_clone($dest.bump()));
+        $this.$field = Some(value);
         $this.category = $category;
         $this.has_any = true;
     }};
@@ -501,40 +505,60 @@ macro_rules! logical_unparsed_helper {
 /// `min-content`, ...), shared by `Size` and `MaxSize` so `flush` is one
 /// out-of-line helper per value type instead of one expansion per property.
 trait PrefixedKeyword: Sized {
-    fn unprefixed_keyword(&self) -> Option<(css::prefixes::Feature, fn(VendorPrefix) -> Self)>;
-    fn has_vendor_prefix(&self) -> bool;
+    fn keyword(
+        &self,
+    ) -> Option<(
+        css::prefixes::Feature,
+        fn(VendorPrefix) -> Self,
+        VendorPrefix,
+    )>;
+    fn is_missing_from_a_browser(&self) -> bool;
+
+    fn has_vendor_prefix(&self) -> bool {
+        self.keyword()
+            .is_some_and(|(_, _, prefix)| prefix != VendorPrefix::NONE)
+    }
+
+    /// False unless `other` is the same keyword with a vendor prefix.
+    fn add_vendor_prefixes_of(&mut self, other: &Self) -> bool {
+        if let Some((feature, keyword, prefix)) = self.keyword()
+            && let Some((other_feature, _, other_prefix)) = other.keyword()
+            && feature == other_feature
+            && other_prefix != VendorPrefix::NONE
+        {
+            *self = keyword(prefix | other_prefix);
+            return true;
+        }
+        false
+    }
 }
 
 macro_rules! impl_prefixed_keyword {
     ($ty:ident) => {
         impl PrefixedKeyword for $ty {
-            fn unprefixed_keyword(
+            fn keyword(
                 &self,
-            ) -> Option<(css::prefixes::Feature, fn(VendorPrefix) -> Self)> {
+            ) -> Option<(
+                css::prefixes::Feature,
+                fn(VendorPrefix) -> Self,
+                VendorPrefix,
+            )> {
                 use css::prefixes::Feature;
-                match self {
-                    $ty::Stretch(vp) if *vp == VendorPrefix::NONE => {
-                        Some((Feature::Stretch, $ty::Stretch))
-                    }
-                    $ty::MinContent(vp) if *vp == VendorPrefix::NONE => {
-                        Some((Feature::MinContent, $ty::MinContent))
-                    }
-                    $ty::MaxContent(vp) if *vp == VendorPrefix::NONE => {
-                        Some((Feature::MaxContent, $ty::MaxContent))
-                    }
-                    $ty::FitContent(vp) if *vp == VendorPrefix::NONE => {
-                        Some((Feature::FitContent, $ty::FitContent))
-                    }
+                match *self {
+                    $ty::Stretch(vp) => Some((Feature::Stretch, $ty::Stretch, vp)),
+                    $ty::MinContent(vp) => Some((Feature::MinContent, $ty::MinContent, vp)),
+                    $ty::MaxContent(vp) => Some((Feature::MaxContent, $ty::MaxContent, vp)),
+                    $ty::FitContent(vp) => Some((Feature::FitContent, $ty::FitContent, vp)),
                     _ => None,
                 }
             }
 
-            fn has_vendor_prefix(&self) -> bool {
-                matches!(
-                    self,
-                    $ty::Stretch(vp) | $ty::MinContent(vp) | $ty::MaxContent(vp) | $ty::FitContent(vp)
-                        if *vp != VendorPrefix::NONE
-                )
+            fn is_missing_from_a_browser(&self) -> bool {
+                self.has_vendor_prefix()
+                    || matches!(
+                        self,
+                        $ty::Stretch(_) | $ty::FitContentFunction(_) | $ty::Contain
+                    )
             }
         }
     };
@@ -554,18 +578,22 @@ fn flush_size_property<'bump, T: PrefixedKeyword>(
     let Some(val) = val else {
         return;
     };
-    if let Some((feature, keyword)) = val.unprefixed_keyword() {
-        if !flushed_properties.contains(flag) {
-            let prefixes = context
-                .targets
-                .prefixes(VendorPrefix::NONE, feature)
-                .difference(VendorPrefix::NONE);
-            for prefix in prefixes.iter() {
-                dest.push(property(keyword(prefix)));
+    match val.keyword() {
+        Some((feature, keyword, VendorPrefix::NONE)) => {
+            if !flushed_properties.contains(flag) {
+                let prefixes = context
+                    .targets
+                    .prefixes(VendorPrefix::NONE, feature)
+                    .difference(VendorPrefix::NONE);
+                dest.extend(prefixes.iter().map(|prefix| property(keyword(prefix))));
             }
+            dest.push(property(val));
         }
+        Some((_, keyword, prefixes)) => {
+            dest.extend(prefixes.iter().map(|prefix| property(keyword(prefix))));
+        }
+        None => dest.push(property(val)),
     }
-    dest.push(property(val));
     flushed_properties.insert(flag);
 }
 

@@ -3479,15 +3479,20 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         async function f() {
-          (await import("./b.js")).foo = 1;
-          console.log("ok");
+          let caught;
+          try {
+            (await import("./b.js")).foo = 1;
+          } catch (e) {
+            caught = e;
+          }
+          console.log(caught instanceof TypeError);
         }
         await f();
       `,
       "/b.js": `export const foo = 0; export const bar = "KEEP_BAR";`,
     },
     format: "esm",
-    run: { stdout: "ok" },
+    run: { stdout: "true" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("KEEP_BAR");
     },
@@ -3541,15 +3546,20 @@ describe("bundler", () => {
       "/entry.js": /* js */ `
         async function f() {
           const ns = await import("./a.js");
-          ns.foo = 1;
-          console.log(ns.foo, ns.bar);
+          let caught;
+          try {
+            ns.foo = 1;
+          } catch (e) {
+            caught = e;
+          }
+          console.log(caught instanceof TypeError, ns.foo, ns.bar);
         }
         await f();
       `,
       "/a.js": `export let foo = 0; export const bar = "KEEP_BAR";`,
     },
     format: "esm",
-    run: { stdout: "0 KEEP_BAR" },
+    run: { stdout: "true 0 KEEP_BAR" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("KEEP_BAR");
     },

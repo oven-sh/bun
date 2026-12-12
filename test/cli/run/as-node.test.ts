@@ -107,6 +107,11 @@ describe("fake node cli", () => {
     expect(fakeNodeRun(temp, ["-e", "console.log('pass')"]).stdout).toBe("pass");
   });
 
+  test.each(["-v", "--version"])("node %s", flag => {
+    using temp = tempDir("fake-node", {});
+    expect(fakeNodeRun(temp, [flag]).stdout).toBe(process.version);
+  });
+
   test("process args work", () => {
     using temp = tempDir("fake-node", {
       "index.js": "console.log(JSON.stringify(process.argv.slice(1)))",

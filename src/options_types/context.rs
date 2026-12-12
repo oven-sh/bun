@@ -131,6 +131,8 @@ pub struct BundlerOptions {
     pub banner: Box<[u8]>,
     pub footer: Box<[u8]>,
     pub css_chunking: bool,
+    /// The values of `--css-target`.
+    pub css_target: Vec<Box<[u8]>>,
     /// `None`: the target's default (`bun_bundler::options::default_min_chunk_size`).
     pub min_chunk_size: Option<u64>,
     pub module_preload: bool,
@@ -193,7 +195,7 @@ impl Default for BundlerOptions {
             keep_names: false,
             ignore_dce_annotations: false,
             emit_dce_annotations: true,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
             bytecode: false,
             bytecode_depth: u32::MAX,
@@ -202,6 +204,7 @@ impl Default for BundlerOptions {
             banner: Box::default(),
             footer: Box::default(),
             css_chunking: false,
+            css_target: Vec::new(),
             min_chunk_size: None,
             module_preload: true,
             bake: false,
@@ -245,7 +248,10 @@ pub struct DebugOptions {
     pub watch_flag: bool,
     pub global_cache: GlobalCache,
     pub offline_mode_setting: Option<OfflineMode>,
-    pub run_in_bun: bool,
+    /// `--bun` or `--node`
+    pub run_in_bun_flag: Option<bool>,
+    /// `run.bun` of a bunfig
+    pub run_in_bun_config: Option<bool>,
     pub loaded_bunfig: bool,
     /// Disables using bun.shell.Interpreter for `bun run`, instead spawning cmd.exe
     pub use_system_shell: bool,
@@ -257,6 +263,19 @@ pub struct DebugOptions {
 
     pub test_directory: Box<[u8]>,
     pub output_file: Box<[u8]>,
+}
+
+impl DebugOptions {
+    /// Whether `node` is Bun in scripts and packages, if something says so: what an outer `bun run` was told comes ahead of the bunfig here.
+    pub fn run_in_bun_choice(&self) -> Option<bool> {
+        (self.run_in_bun_flag)
+            .or_else(|| bun_core::env_var::BUN_CONFIG_RUN_BUN.get())
+            .or(self.run_in_bun_config)
+    }
+
+    pub fn run_in_bun(&self) -> bool {
+        self.run_in_bun_choice().unwrap_or(true)
+    }
 }
 
 impl Default for DebugOptions {
@@ -271,7 +290,8 @@ impl Default for DebugOptions {
             watch_flag: false,
             global_cache: GlobalCache::auto,
             offline_mode_setting: None,
-            run_in_bun: false,
+            run_in_bun_flag: None,
+            run_in_bun_config: None,
             loaded_bunfig: false,
             use_system_shell: !cfg!(windows),
             macros: MacroOptions::Unspecified,

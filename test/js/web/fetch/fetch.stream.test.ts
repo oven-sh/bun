@@ -748,7 +748,8 @@ describe.concurrent("fetch() with streaming", () => {
         );
         expect(error).toBeInstanceOf(TypeError);
         expect(error.code).toBe(corruptError);
-        expect(error.message).toStartWith(`${corruptError} fetching "${url}/"`);
+        expect(error.message).toBe("terminated");
+        expect(error.cause.message).toStartWith(`${corruptError} fetching "${url}/"`);
       });
     }
 

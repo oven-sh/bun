@@ -12,7 +12,7 @@ pub fn get_sign_error_message(e: Error) -> &'static str {
         }
         Error::InvalidMethod => "Method must be GET, PUT, DELETE or HEAD when using s3:// protocol",
         Error::InvalidPath => "Invalid S3 bucket, key combination",
-        Error::InvalidEndpoint => "Invalid S3 endpoint",
+        Error::InvalidEndpoint | Error::EndpointHasNoHost => "Invalid S3 endpoint",
         Error::InvalidSessionToken => "Invalid session token",
         _ => "Failed to retrieve S3 content. Are the credentials correct?",
     }
@@ -33,7 +33,7 @@ pub fn get_sign_error_code_and_message(e: Error) -> ErrorCodeAndMessage {
             code: b"ERR_S3_INVALID_PATH",
             message: get_sign_error_message(Error::InvalidPath).as_bytes(),
         },
-        Error::InvalidEndpoint => ErrorCodeAndMessage {
+        Error::InvalidEndpoint | Error::EndpointHasNoHost => ErrorCodeAndMessage {
             code: b"ERR_S3_INVALID_ENDPOINT",
             message: get_sign_error_message(Error::InvalidEndpoint).as_bytes(),
         },

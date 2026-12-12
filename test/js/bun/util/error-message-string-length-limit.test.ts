@@ -29,7 +29,7 @@ const fixture = `
     "unknown Buffer encoding": () => Buffer.from("x", long),
     "constructor name in ERR_INVALID_ARG_TYPE": () => Buffer.from(new C()),
     "constructor name in the Buffer#indexOf message": () => Buffer.alloc(1).indexOf(new C()),
-    "constructor name rendered for a Rust validator": () => new SocketAddress({ address: "1.2.3.4", port: new C() }),
+    "constructor name rendered for a Rust validator": () => new SocketAddress({ address: new C() }),
     "missing performance mark": () => performance.measure("m", long),
     "inspected performance entry": () => performance.mark("m")[Bun.inspect.custom](0, {}, () => long),
     "invalid SubtleCrypto key format": () => crypto.subtle.importKey(long, new Uint8Array(8), "AES-GCM", false, ["encrypt"]),

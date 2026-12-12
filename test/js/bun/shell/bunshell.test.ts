@@ -989,7 +989,7 @@ booga"
 
     TestBuilder.command`touch hihello; touch hifriends; FOO=hi*; echo $FOO`
       .ensureTempDir()
-      .stdout(s => expect(s).toBeOneOf(["hihello hifriends\n", "hifriends hihello\n"]))
+      .stdout("hifriends hihello\n")
       .runAsTest("Trailing asterisk with matches, inline");
 
     TestBuilder.command`ls *.js`
@@ -1213,6 +1213,103 @@ booga"
       } finally {
         chmodSync(noaccess, 0o755);
       }
+    });
+
+    describe("the matches of a glob word are sorted by byte, as in dash and in bash in the C locale", () => {
+      // Made in this order, so that a listing in creation order, in reverse creation order or in hash order isn't sorted.
+      const shuffled = [7, 2, 11, 5, 1, 9, 12, 4, 8, 3, 10, 6].map(i => String(i).padStart(2, "0"));
+      const parts = Object.fromEntries(shuffled.map(digits => [`part-${digits}`, `${digits}\n`]));
+      const sorted = shuffled.toSorted();
+      const sortedParts = sorted.map(digits => `part-${digits}`).join(" ");
+      const folders = { "s2/x": "", "s3/x": "", "s1/x": "" };
+
+      test.concurrent("echo part-*", async () => {
+        using dir = tempDir("shell-glob-order", parts);
+        const { stdout, exitCode } = await $`echo part-*`.cwd(String(dir)).quiet();
+        expect(stdout.toString()).toBe(`${sortedParts}\n`);
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("cat part-* joins the parts in the order of their names", async () => {
+        using dir = tempDir("shell-glob-order", parts);
+        const { stdout, exitCode } = await $`cat part-*`.cwd(String(dir)).quiet();
+        expect(stdout.toString()).toBe(sorted.map(digits => `${digits}\n`).join(""));
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("bun exec sorts them too", async () => {
+        using dir = tempDir("shell-glob-order", parts);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "exec", "echo part-*"],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stderr).toBe("");
+        expect(stdout).toBe(`${sortedParts}\n`);
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("a * in a folder component", async () => {
+        using dir = tempDir("shell-glob-order", folders);
+        const { stdout, exitCode } = await $`echo */x`.cwd(String(dir)).quiet();
+        expect(stdout.toString().replaceAll("\\", "/")).toBe("s1/x s2/x s3/x\n");
+        expect(exitCode).toBe(0);
+      });
+
+      // `.` is before `/` and `/` is before `1`. A `\` would be after all three.
+      test.concurrent("the whole path is compared, and its separator is a /", async () => {
+        using dir = tempDir("shell-glob-order", { "a1/f": "", "a/f": "", "a.d/f": "" });
+        const { stdout, exitCode } = await $`echo a*/*`.cwd(String(dir)).quiet();
+        expect(stdout.toString().replaceAll("\\", "/")).toBe("a.d/f a/f a1/f\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("a ** word is sorted as one list of paths", async () => {
+        using dir = tempDir("shell-glob-order", {
+          "a1/z": "",
+          "a/c": "",
+          "a/b": "",
+          "a.txt": "",
+          "a.d/x": "",
+          "a.d/sub/y": "",
+        });
+        const { stdout, exitCode } = await $`echo **`.cwd(String(dir)).quiet();
+        expect(stdout.toString().replaceAll("\\", "/")).toBe("a a.d a.d/sub a.d/sub/y a.d/x a.txt a/b a/c a1 a1/z\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("each word is sorted alone, and the words keep their places", async () => {
+        using dir = tempDir("shell-glob-order", { ...parts, ...folders });
+        const { stdout, exitCode } = await $`echo s* part-0*`.cwd(String(dir)).quiet();
+        expect(stdout.toString()).toBe(
+          "s1 s2 s3 part-01 part-02 part-03 part-04 part-05 part-06 part-07 part-08 part-09\n",
+        );
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("a word before the matches stays before them", async () => {
+        using dir = tempDir("shell-glob-order", { "x2": "", "x3": "", "x1": "" });
+        const { stdout, exitCode } = await $`echo $(echo zz x)*`.cwd(String(dir)).quiet();
+        expect(stdout.toString()).toBe("zz x1 x2 x3\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("an assignment gets them in the same order", async () => {
+        using dir = tempDir("shell-glob-order", { "x2": "", "x3": "", "x1": "" });
+        const { stdout, exitCode } = await $`X=x*; echo $X`.cwd(String(dir)).quiet();
+        expect(stdout.toString()).toBe("x1 x2 x3\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent("the order is -, digits, upper case, _, lower case, then the rest", async () => {
+        using dir = tempDir("shell-glob-order", { "a": "", "ø": "", "9": "", "_x": "", "B": "", "10": "", "-x": "" });
+        const { stdout, exitCode } = await $`echo *`.cwd(String(dir)).quiet();
+        expect(stdout.toString()).toBe("-x 10 9 B _x a ø\n");
+        expect(exitCode).toBe(0);
+      });
     });
   });
 
@@ -1672,6 +1769,166 @@ describe("deno_task", () => {
     TestBuilder.command`export $(echo "SPLIT=hello world") && echo "SPLIT=[$SPLIT]"`
       .stdout("SPLIT=[hello]\n")
       .runAsTest("export splits a non-assignment word");
+
+    test("export -p prints the exported variables", async () => {
+      const listed = await $`export`.env({ A: "one", B: "two" }).quiet();
+      const { stdout, exitCode } = await $`export -p`.env({ A: "one", B: "two" }).nothrow().quiet();
+      expect(stdout.toString()).toContain("A=one\nB=two\n");
+      expect(stdout.toString()).toBe(listed.stdout.toString());
+      expect(exitCode).toBe(0);
+    });
+
+    describe("export refuses a name that is not an identifier", () => {
+      const notValid = (name: string) => `export: \`${name}\`: not a valid identifier\n`;
+      const invalidOption = (word: string) => `export: ${word}: invalid option\n`;
+      const env = { A: "one" };
+
+      // [script, stderr, exit code, the exported variables after the script]
+      const rows: [string, string, number, Record<string, string>][] = [
+        ["export a-b", notValid("a-b"), 1, { A: "one" }],
+        ["export 1a", notValid("1a"), 1, { A: "one" }],
+        ['export "a b"', notValid("a b"), 1, { A: "one" }],
+        ["export a.b", notValid("a.b"), 1, { A: "one" }],
+        ["export é", notValid("é"), 1, { A: "one" }],
+        ["export aé", notValid("aé"), 1, { A: "one" }],
+        ["export -", notValid("-"), 1, { A: "one" }],
+        ["X=a-b; export $X", notValid("a-b"), 1, { A: "one" }],
+        ["export $(echo a-b)", notValid("a-b"), 1, { A: "one" }],
+        ["export b{-c,=1}", notValid("b-c"), 1, { A: "one", b: "1" }],
+        ['"export" a-b', notValid("a-b"), 1, { A: "one" }],
+        ["E=export; $E a-b", notValid("a-b"), 1, { A: "one" }],
+        ["(export a-b)", notValid("a-b"), 1, { A: "one" }],
+        ["export a-b | cat", notValid("a-b"), 0, { A: "one" }],
+        ["export a-b 2> /dev/null", "", 1, { A: "one" }],
+
+        // An empty name is refused. The message does not have the value.
+        ["export =x", notValid("="), 1, { A: "one" }],
+        ["export $UNSET=1", notValid("="), 1, { A: "one" }],
+        ['export =$(echo "x B=2")', notValid("="), 1, { A: "one", B: "2" }],
+
+        // A refused word does not stop the `NAME=value` operands around it.
+        ["export B=1 a-b D=2", notValid("a-b"), 1, { A: "one", B: "1", D: "2" }],
+        ["export a-b A=", notValid("a-b"), 1, { A: "" }],
+
+        // A bare NAME stores an empty value. After a refused word it is left alone.
+        ["export a-b A", notValid("a-b"), 1, { A: "one" }],
+        ["export B=1 -n A", notValid("-n"), 1, { A: "one", B: "1" }],
+        ["X=5; export a-b X", notValid("a-b"), 1, { A: "one" }],
+        // Before a refused word it is stored, as it is without one.
+        ["export A a-b", notValid("a-b"), 1, { A: "" }],
+
+        // `export` has no option but `-p`. Any other refuses the whole command.
+        ["export -x", invalidOption("-x"), 1, { A: "one" }],
+        ["export -n A", invalidOption("-n"), 1, { A: "one" }],
+        ["export -x B=1", invalidOption("-x"), 1, { A: "one" }],
+        ["export -X=1", invalidOption("-X"), 1, { A: "one" }],
+        ["export -- B=1", "", 0, { A: "one", B: "1" }],
+        ["export -- -n A", notValid("-n"), 1, { A: "one" }],
+
+        // Valid input. The name of a `NAME=value` operand is not checked, only that it is not empty.
+        ["export _b=1 B2=2", "", 0, { A: "one", _b: "1", B2: "2" }],
+        ["export B= C=a=b", "", 0, { A: "one", B: "", C: "a=b" }],
+        ["export a-b=1 a.b=c=d", "", 0, { A: "one", "a-b": "1", "a.b": "c=d" }],
+        ['export "" B=1', "", 0, { A: "one", B: "1" }],
+        ['export ""', "", 0, { A: "one" }],
+        ['export -- ""', "", 0, { A: "one" }],
+      ];
+
+      test.each(rows)("%s", async (script, stderr, exitCode, exported) => {
+        // Without `.quiet()` stderr is a file descriptor: the builtin finishes
+        // in the callback of the write. With `.quiet()` stderr is a buffer.
+        for (const quiet of [false, true]) {
+          const shell = $`${{ raw: script }}`.env(env).nothrow();
+          const result = await (quiet ? shell.quiet() : shell);
+          expect({
+            stdout: result.stdout.toString(),
+            stderr: result.stderr.toString(),
+            exitCode: result.exitCode,
+          }).toEqual({ stdout: "", stderr, exitCode });
+        }
+
+        // `export` with no operand prints each exported variable as `NAME=value`.
+        // PWD is in the list because this file calls `$.cwd()`.
+        const { stdout } = await $`${{ raw: script }}; export`.env(env).nothrow().quiet();
+        const { PWD, ...listed } = Object.fromEntries(
+          stdout
+            .toString()
+            .split("\n")
+            .filter(line => line.length > 0)
+            .map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+        );
+        expect(listed).toEqual(exported);
+      });
+
+      test("a child process does not get a refused name", async () => {
+        const printEnv = `console.log(JSON.stringify(["a-b", "a b", "-n", "A", "D"].map(name => [name, process.env[name]])))`;
+        const { stdout, stderr } = await $`export a-b D=1 ${"a b"}; export -n A; ${BUN} -e ${printEnv}`
+          .env({ ...bunEnv, A: "one" })
+          .nothrow()
+          .quiet();
+        expect(stderr.toString()).toBe(notValid("a-b") + notValid("a b") + invalidOption("-n"));
+        expect(JSON.parse(stdout.toString())).toEqual([
+          ["a-b", null],
+          ["a b", null],
+          ["-n", null],
+          ["A", "one"],
+          ["D", "1"],
+        ]);
+      });
+
+      test("the message follows a redirect of stderr", async () => {
+        using dir = tempDir("export-stderr", {});
+        const toStdout = await $`export a-b 2>&1`.env(env).nothrow().quiet();
+        expect({
+          stdout: toStdout.stdout.toString(),
+          stderr: toStdout.stderr.toString(),
+          exitCode: toStdout.exitCode,
+        }).toEqual({ stdout: notValid("a-b"), stderr: "", exitCode: 1 });
+
+        const substituted = await $`echo "$(export a-b 2>&1)"`.env(env).nothrow().quiet();
+        expect(substituted.stdout.toString()).toBe(notValid("a-b"));
+
+        const toFile = await $`export a-b 2> err.txt`.env(env).cwd(String(dir)).nothrow().quiet();
+        expect(await Bun.file(join(String(dir), "err.txt")).text()).toBe(notValid("a-b"));
+        expect(toFile.exitCode).toBe(1);
+      });
+
+      test("an empty word from a JavaScript value is skipped", async () => {
+        const { stdout, stderr } = await $`export ${""} B=1 && echo $B`.env(env).quiet();
+        expect({ stdout: stdout.toString(), stderr: stderr.toString() }).toEqual({ stdout: "1\n", stderr: "" });
+      });
+
+      test("`export --` prints the exported variables", async () => {
+        const { stdout, stderr } = await $`export --`.env(env).quiet();
+        expect(stdout.toString()).toStartWith("A=one\n");
+        expect(stderr.toString()).toBe("");
+      });
+
+      TestBuilder.command`export 1abc`
+        .stderr(notValid("1abc"))
+        .exitCode(1)
+        .testMini({ onlyMini: true })
+        .runAsTest("in a script that `bun run` executes");
+
+      TestBuilder.command`export A=1 2B C=3 3D || echo "failed A=$A C=$C"`
+        .stdout("failed A=1 C=3\n")
+        .stderr(notValid("2B") + notValid("3D"))
+        .runAsTest("the next command of an || list runs");
+
+      TestBuilder.command`export NODE_ENV = test && echo ran`
+        .stderr(notValid("="))
+        .exitCode(1)
+        .runAsTest("spaces around = stop an && list");
+
+      TestBuilder.command`B=2 export -x B; echo "[$B]"`
+        .stdout("[]\n")
+        .stderr(invalidOption("-x"))
+        .runAsTest("a refused option does not apply a prefix assignment");
+
+      TestBuilder.command`export _ok OK2=1 && echo done`
+        .stdout("done\n")
+        .runAsTest("a valid bare name and a valid assignment exit 0");
+    });
   });
 
   describe("pipeline", async () => {

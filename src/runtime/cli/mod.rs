@@ -663,7 +663,7 @@ pub(crate) mod command {
     /// ambiguous (bare name like `run`/`x`, a leading `-flag`, a `node`/`bunx`
     /// shim, no args at all) falls through to `which()` unchanged.
     #[inline]
-    fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
+    pub(crate) fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
         // Empty or option-like: let `which()`'s leading-flag skip loop handle it.
         let Some(&first) = arg.first() else {
             return false;
@@ -739,24 +739,39 @@ pub(crate) mod command {
             }
         }
 
-        // `bun --cwd <dir> lint`: `<dir>` is the value of a flag.
         let starts_with_flag = argv.get(1).is_some_and(|it| it.starts_with(b"-"));
-        if starts_with_flag && let Some(it) = super::script_or_command::command_after_flags() {
-            first_arg_name = it;
+        if starts_with_flag {
+            use super::script_or_command::{NAME_AFTER_FLAGS, command_after_flags};
+            match command_after_flags(first_arg_name) {
+                Some(it) => first_arg_name = NAME_AFTER_FLAGS.get_or_init(|| it),
+                None => return Tag::AutoCommand,
+            }
         }
 
+        match command_named(first_arg_name) {
+            Tag::BuildCommand if starts_with_flag => {
+                super::script_or_command::command_that_reads_like_build()
+            }
+            Tag::CompileCommand | Tag::CheckCommand | Tag::LintCommand | Tag::FormatCommand
+                if super::script_or_command::is_of_the_project(first_arg_name) =>
+            {
+                Tag::AutoCommand
+            }
+            tag => tag,
+        }
+    }
+
+    /// The command that `name` spells, or `AutoCommand`.
+    pub(crate) fn command_named(name: &[u8]) -> Tag {
         type RootCommandMatcher = strings::ExactSizeMatcher<12>;
-        let x = RootCommandMatcher::r#match(first_arg_name);
+        let x = RootCommandMatcher::r#match(name);
         // PERF: `if x == const` is a chain of compares rather than a jump
         // table on the packed u96 — profile if it shows up on a hot path.
         if x == RootCommandMatcher::case(b"init") {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            return match starts_with_flag {
-                true => super::script_or_command::command_that_reads_like_build(),
-                false => Tag::BuildCommand,
-            };
+            return Tag::BuildCommand;
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;
@@ -783,7 +798,7 @@ pub(crate) mod command {
             return Tag::ReplCommand;
         }
         if x == RootCommandMatcher::case(b"i") || x == RootCommandMatcher::case(b"install") {
-            for arg in argv.iter() {
+            for arg in bun::argv().iter() {
                 if arg == b"-g" || arg == b"--global" {
                     return Tag::AddCommand;
                 }
@@ -840,28 +855,16 @@ pub(crate) mod command {
             return Tag::AuditCommand;
         }
         if x == RootCommandMatcher::case(b"compile") {
-            return match super::script_or_command::is_of_the_project(b"compile") {
-                true => Tag::AutoCommand,
-                false => Tag::CompileCommand,
-            };
+            return Tag::CompileCommand;
         }
         if x == RootCommandMatcher::case(b"check") {
-            return match super::script_or_command::is_of_the_project(b"check") {
-                true => Tag::AutoCommand,
-                false => Tag::CheckCommand,
-            };
+            return Tag::CheckCommand;
         }
         if x == RootCommandMatcher::case(b"lint") {
-            return match super::script_or_command::is_of_the_project(b"lint") {
-                true => Tag::AutoCommand,
-                false => Tag::LintCommand,
-            };
+            return Tag::LintCommand;
         }
         if x == RootCommandMatcher::case(b"fmt") {
-            return match super::script_or_command::is_of_the_project(b"fmt") {
-                true => Tag::AutoCommand,
-                false => Tag::FormatCommand,
-            };
+            return Tag::FormatCommand;
         }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;
@@ -1378,6 +1381,17 @@ pub(crate) mod command {
     #[cold]
     #[inline(never)]
     fn exec_run_as_node(uninit: UninitContext<'_>) -> CmdResult {
+        let first = bun::argv().get(1 + bun::bun_options_argc());
+        if first.is_some_and(|it| matches!(it.as_bytes(), b"-v" | b"--version")) {
+            let version = [
+                b"v",
+                bun::Environment::REPORTED_NODEJS_VERSION.as_bytes(),
+                b"\n",
+            ];
+            let _ = Output::writer().write_all(&version.concat());
+            Output::flush();
+            Global::exit(0);
+        }
         let ctx = init(Tag::RunAsNodeCommand, uninit)?;
         run_command::RunCommand::exec_as_if_node(ctx)
     }
@@ -1732,7 +1746,7 @@ pub(crate) mod command {
         let mut template_name_start: usize = 0;
         let mut positionals: [&[u8]; 2] = [b"", b""];
         let mut positional_i: usize = 0;
-        let mut dash_dash_bun = false;
+        let mut bun_or_node_flag = None;
         let mut print_help = false;
 
         if args.len() > 2 {
@@ -1750,7 +1764,9 @@ pub(crate) mod command {
                     }
                     if slice[0] == b'-' {
                         if slice == b"--bun" {
-                            dash_dash_bun = true;
+                            bun_or_node_flag = Some(bun_core::zstr!("--bun"));
+                        } else if slice == b"--node" {
+                            bun_or_node_flag = Some(bun_core::zstr!("--node"));
                         } else if slice == b"--help" || slice == b"-h" {
                             print_help = true;
                         }
@@ -1813,12 +1829,11 @@ To create a project with the official Next.js scaffolding tool, run
             && example_tag != ExampleTag::LocalFolder;
 
         if use_bunx {
-            let mut bunx_args: Vec<&ZStr> =
-                Vec::with_capacity(3 + args.len() - template_name_start + (dash_dash_bun as usize));
+            let mut bunx_args: Vec<&ZStr> = Vec::with_capacity(
+                3 + args.len() - template_name_start + usize::from(bun_or_node_flag.is_some()),
+            );
             bunx_args.push(bun_core::zstr!("bunx"));
-            if dash_dash_bun {
-                bunx_args.push(bun_core::zstr!("--bun"));
-            }
+            bunx_args.extend(bun_or_node_flag);
             bunx_args.extend(Global::ca_store_flag());
             // `add_create_prefix` returns an owned NUL-terminated buffer.
             // `bun create` is a one-shot CLI subcommand (ends in exec/exit), so
@@ -1954,7 +1969,8 @@ To create a project with the official Next.js scaffolding tool, run
 Execute an npm package executable (CLI), automatically installing into a global shared cache if not installed in node_modules.
 
 Flags:
-  <cyan>--bun<r>                  Force the command to run with Bun instead of Node.js
+  <cyan>--bun<r>                  Run the command with Bun (the default)
+  <cyan>--node<r>                 Run the command with Node.js instead of Bun
   <cyan>-p, --package <blue>\\<package\\><r>    Specify package to install when binary name differs from package name
   <cyan>--no-install<r>           Skip installation if package is not already installed
   <cyan>--cwd <blue>\\<path\\><r>            Set the working directory
@@ -1972,7 +1988,7 @@ Examples<d>:<r>
   <b><green>bunx<r> <blue>prisma<r> migrate<r>
   <b><green>bunx<r> <blue>prettier<r> foo.js<r>
   <b><green>bunx<r> <cyan>-p @angular/cli<r> <blue>ng<r> new my-app
-  <b><green>bunx<r> <cyan>--bun<r> <blue>vite<r> dev foo.js<r>
+  <b><green>bunx<r> <cyan>--node<r> <blue>vite<r> dev foo.js<r>
 "
                 );
                 Output::flush();

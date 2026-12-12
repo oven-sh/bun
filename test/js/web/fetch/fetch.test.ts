@@ -1,5 +1,5 @@
 // @ts-expect-error no such export
-import { AnyFunction, serve, ServeOptions, Server, sleep, TCPSocketListener } from "bun";
+import { AnyFunction, serve, Server, sleep, TCPSocketListener } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeFileSync } from "fs";
 import {
@@ -36,13 +36,13 @@ const tmp_dir = tmpdirSync();
 const fetchFixture3 = join(import.meta.dir, "fetch-leak-test-fixture-3.js");
 const fetchFixture4 = join(import.meta.dir, "fetch-leak-test-fixture-4.js");
 let server: Server<undefined>;
-function startServer({ fetch, ...options }: ServeOptions) {
+function startServer({ fetch, ...options }: Bun.Serve.Options<undefined>) {
   server = serve({
     idleTimeout: 0,
     ...options,
     fetch,
     port: 0,
-  } as ServeOptions);
+  } as Bun.Serve.Options<undefined>);
   return server;
 }
 
@@ -1991,14 +1991,21 @@ it("URL credentials survive a same-origin redirect whose Location leaves them ou
   ]);
 });
 
-it("connection failures reject with an errno-style code that the message starts with", async () => {
+it("connection failures reject with an errno-style code that the message of the cause starts with", async () => {
   using dead = await deadPort();
   const refused = await fetch(`http://127.0.0.1:${dead.port}/`).catch(e => e);
-  expect({ name: refused.name, code: refused.code, syscall: refused.syscall, message: refused.message }).toEqual({
+  expect({
+    name: refused.name,
+    code: refused.code,
+    syscall: refused.syscall,
+    message: refused.message,
+    cause: refused.cause.message,
+  }).toEqual({
     name: "TypeError",
     code: "ECONNREFUSED",
     syscall: "connect",
-    message: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+    message: "fetch failed",
+    cause: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
   });
 
   // A name with several addresses, none of which accepts: the path Windows reports differently.
@@ -2016,10 +2023,11 @@ it("connection failures reject with an errno-style code that the message starts 
       method: "POST",
       body: "not retried",
     }).catch(e => e);
-    expect({ name: reset.name, code: reset.code, message: reset.message }).toEqual({
+    expect({ name: reset.name, code: reset.code, message: reset.message, cause: reset.cause.message }).toEqual({
       name: "TypeError",
       code: "ECONNRESET",
-      message:
+      message: "fetch failed",
+      cause:
         "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
     });
   } finally {
@@ -2028,9 +2036,10 @@ it("connection failures reject with an errno-style code that the message starts 
 
   using looping = Bun.serve({ port: 0, fetch: req => Response.redirect(req.url, 302) });
   const tooMany = await fetch(looping.url, { maxRedirects: 2 }).catch(e => e);
-  expect({ code: tooMany.code, message: tooMany.message }).toEqual({
+  expect({ code: tooMany.code, message: tooMany.message, cause: tooMany.cause.message }).toEqual({
     code: "TooManyRedirects",
-    message:
+    message: "fetch failed",
+    cause:
       "TooManyRedirects: The response redirected too many times. For more information, pass `verbose: true` in the second argument to fetch()",
   });
 });
@@ -2329,7 +2338,10 @@ describe("maxRedirects", () => {
   });
 
   it("rejects once the chain exceeds maxRedirects", async () => {
-    expect(fetch(`${server.url}hop/0`, { maxRedirects: 2 })).rejects.toThrow("redirected too many times");
+    await expect(fetch(`${server.url}hop/0`, { maxRedirects: 2 })).rejects.toMatchObject({
+      name: "TypeError",
+      code: "TooManyRedirects",
+    });
   });
 
   it("follows the chain when maxRedirects is large enough", async () => {
@@ -2768,11 +2780,13 @@ describe("fetch should allow duplex", () => {
     const fixture = `
       const net = require("node:net");
       const { Readable } = require("node:stream");
-      const srv = net.createServer(s => s.on("data", () => {}));
-      await new Promise(r => srv.listen(0, "127.0.0.1", r));
       const chunk = Buffer.alloc(16 * 1024, 0x47);
       const rd = new Readable({ read() { this.push(chunk); } });
-      setTimeout(() => rd.destroy(new Error("upstream went away")), 50);
+      const srv = net.createServer(s => {
+        s.once("data", () => setTimeout(() => rd.destroy(new Error("upstream went away")), 50));
+        s.on("data", () => {});
+      });
+      await new Promise(r => srv.listen(0, "127.0.0.1", r));
       let ticks = 0;
       const iv = setInterval(() => { ticks++ }, 25);
       try {
@@ -3210,6 +3224,41 @@ it("never sends the URL fragment in the request-target", async () => {
     const url = new URL(href);
     expected.push(`GET ${url.pathname}${url.search} HTTP/1.1`);
     await (await fetch(href)).text();
+  }
+  expect(targets).toEqual(expected);
+});
+
+it("keeps the leading slashes of the pathname in the request-target", async () => {
+  // new URL("http://h//a//b").pathname is "//a//b". The request-target is sent
+  // as written, like node and curl do. See #45330.
+  const targets: string[] = [];
+  await using server = net.createServer(socket => {
+    let head = "";
+    socket.on("data", data => {
+      head += data.toString("utf8");
+      if (!head.includes("\r\n\r\n")) return;
+      targets.push(head.split("\r\n")[0]);
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+  });
+  await once(server.listen(0, "localhost"), "listening");
+  const { port } = server.address() as AddressInfo;
+
+  const tails = ["//a//b?x=1", "///", "//?q=1", "//a#frag"];
+  const expected: string[] = [];
+  for (const tail of tails) {
+    const href = `http://localhost:${port}${tail}`;
+    const url = new URL(href);
+    expect(url.pathname.startsWith("//")).toBe(true);
+    expected.push(`GET ${url.pathname}${url.search} HTTP/1.1`);
+    await (await fetch(new Request(href))).text();
+  }
+  // Through an HTTP proxy the request-target is the absolute URL.
+  for (const tail of tails) {
+    const href = `http://example.test${tail}`;
+    const url = new URL(href);
+    expected.push(`GET ${url.origin}${url.pathname}${url.search} HTTP/1.1`);
+    await (await fetch(href, { proxy: `http://localhost:${port}` })).text();
   }
   expect(targets).toEqual(expected);
 });

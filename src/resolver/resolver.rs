@@ -135,7 +135,7 @@ use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{BrowserMap, ESModule, PackageJSON};
-use crate::tsconfig_json::TSConfigJSON;
+use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -467,6 +467,9 @@ pub struct Resolver<'a> {
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
 
+    /// See `note_stated_jsx`.
+    pub stated_jsx: StatedJsx,
+
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
     pub esm_failure: Option<crate::package_json::Status>,
 }
@@ -523,6 +526,7 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            stated_jsx: from.stated_jsx,
             esm_failure: None,
         }
     }
@@ -774,6 +778,7 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            stated_jsx: StatedJsx::default(),
             esm_failure: None,
         }
     }
@@ -1299,7 +1304,7 @@ impl<'a> Resolver<'a> {
         if !kind.is_entry_point()
             && (this.is_external_pattern(import_path)
             // "fill: url(#filter);"
-            || (kind.is_from_css() && import_path.starts_with(b"#"))
+            || (kind == ast::ImportKind::Url && import_path.starts_with(b"#"))
             // "background: url(http://example.com/images/image.png);"
             || import_path.starts_with(b"http://")
             // "background: url(https://example.com/images/image.png);"
@@ -1356,10 +1361,12 @@ impl<'a> Resolver<'a> {
                 // "@import 'data:text/css,body{background:white}';"
                 let mime = data_url.decode_mime_type();
                 use ::bun_http_types::MimeType::Category;
-                if matches!(
-                    mime.category,
-                    Category::Javascript | Category::Css | Category::Json | Category::Text
-                ) {
+                if kind != ast::ImportKind::Url
+                    && matches!(
+                        mime.category,
+                        Category::Javascript | Category::Css | Category::Json | Category::Text
+                    )
+                {
                     if let Some(debug) = this.debug_logs.as_mut() {
                         debug.add_note(b"Putting this path in the \"dataurl\" namespace".to_vec());
                     }
@@ -1738,7 +1745,8 @@ impl<'a> Resolver<'a> {
                     own.use_define_for_class_fields != Some(false),
                 );
             } else if let Some(tsconfig) = self.enclosing_tsconfig_json(dir) {
-                result.jsx = tsconfig.merge_jsx(core::mem::take(&mut result.jsx));
+                result.jsx =
+                    tsconfig.merge_jsx_under(&self.stated_jsx, core::mem::take(&mut result.jsx));
                 result.flags.set_emit_decorator_metadata(
                     result.flags.emit_decorator_metadata() || tsconfig.emit_decorator_metadata,
                 );
@@ -1916,7 +1924,8 @@ impl<'a> Resolver<'a> {
                                 package_json: res.package_json,
                                 dirname_fd: res.dirname_fd,
                                 file_fd: res.file_fd,
-                                jsx: tsconfig.merge_jsx(self.opts.jsx.clone()),
+                                jsx: tsconfig
+                                    .merge_jsx_under(&self.stated_jsx, self.opts.jsx.clone()),
                                 ..Default::default()
                             });
                         }
@@ -2022,6 +2031,8 @@ impl<'a> Resolver<'a> {
         }
 
         if check_package {
+            // `--external x` also covers `node:x` after a "browser" map key matched it as written.
+            let mut bare_external_name: Option<&[u8]> = None;
             if self.opts.polyfill_node_globals {
                 let had_node_prefix = import_path.starts_with(b"node:");
                 let import_path_without_node_prefix: &[u8] = if had_node_prefix {
@@ -2030,24 +2041,33 @@ impl<'a> Resolver<'a> {
                     import_path
                 };
 
-                // The importer's package.json "browser" map wins over the builtin
-                // polyfill. The lookup uses the bare name so it matches the same
-                // spellings the polyfill table below does.
-                let browser_map_overrides_builtin = self.care_about_browser_field
-                    && matches!(self.dir_info_cached(source_dir), Ok(Some(info))
-                    if info
-                        .get_enclosing_browser_scope()
-                        .is_some_and(|scope| {
-                            self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
-                                scope,
-                                &path_of_specifier(import_path_without_node_prefix, kind),
-                            )
-                            .is_some()
-                        }));
+                // The importer's "browser" map wins over the builtin: the key as written, then the bare key.
+                let browser_map_name = if self.care_about_browser_field
+                    && let Ok(Some(info)) = self.dir_info_cached(source_dir)
+                    && let Some(scope) = info.get_enclosing_browser_scope()
+                {
+                    let mut has_key = |name: &[u8]| {
+                        self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
+                            scope,
+                            &path_of_specifier(name, kind),
+                        )
+                        .is_some()
+                    };
+                    if had_node_prefix && has_key(import_path) {
+                        bare_external_name = Some(import_path_without_node_prefix);
+                        Some(import_path)
+                    } else if has_key(import_path_without_node_prefix) {
+                        Some(import_path_without_node_prefix)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
-                if browser_map_overrides_builtin {
-                    // check_package_path re-runs this lookup; give it the bare name.
-                    import_path = import_path_without_node_prefix;
+                if let Some(name) = browser_map_name {
+                    // `--external` and check_package_path, which re-runs this lookup, use this name.
+                    import_path = name;
                 } else {
                     result.jsx = self.opts.jsx.clone();
 
@@ -2099,7 +2119,10 @@ impl<'a> Resolver<'a> {
 
             // Check for external packages first
             if !kind.is_entry_point()
-                && let Some(query) = self.opts.external.package_of(import_path)
+                && let Some(query) = [Some(import_path), bare_external_name]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|name| self.opts.external.package_of(name))
             {
                 if let Some(debug) = self.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!(
@@ -2774,17 +2797,7 @@ impl<'a> Resolver<'a> {
                                     // directory path accidentally being interpreted as URL escapes.
                                     {
                                         let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
+                                            conditions: this.opts.conditions.for_kind(kind),
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -2826,17 +2839,7 @@ impl<'a> Resolver<'a> {
                                     let extname = bun_paths::extension(esm.subpath);
                                     if extname == b".js" && esm.subpath.len() > 3 {
                                         let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
+                                            conditions: this.opts.conditions.for_kind(kind),
                                             debug_logs: this.debug_logs.as_mut(),
                                             stack_check: StackCheck::init(),
                                         }
@@ -2859,34 +2862,6 @@ impl<'a> Resolver<'a> {
                                             out.is_node_module = true;
                                             return MatchStatus::Success;
                                         }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            // NOTE: PackageJSON.source.path is bun_paths::fs::Path<'static>; convert
-                                            // to the resolver's interned crate::fs::Path<'static> via its text.
-                                            path_pair: PathPair {
-                                                primary: Path::init(package_json.source.path.text),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            // `Path.isNodeModule()` checks
-                                            // `lastIndexOf(name.dir, SEP++"node_modules"++SEP)`, i.e. a
-                                            // separator-bounded directory component on `name.dir` (not a
-                                            // bare substring of the full text). `bun_paths::fs::Path<'static>`
-                                            // doesn't carry that method, so re-derive via the resolver's
-                                            // `Path` (already done one line up for `path_pair.primary`).
-                                            is_node_module: Path::init(
-                                                package_json.source.path.text,
-                                            )
-                                            .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
                                     }
 
                                     return MatchStatus::NotFound;
@@ -3334,28 +3309,6 @@ impl<'a> Resolver<'a> {
                                             out.is_node_module = true;
                                             return MatchStatus::Success;
                                         }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            path_pair: PathPair {
-                                                primary: Fs::Path::init(
-                                                    package_json.source.path.text,
-                                                ),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            is_node_module: package_json
-                                                .source
-                                                .path
-                                                .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
                                     }
 
                                     return MatchStatus::NotFound;
@@ -4805,12 +4758,7 @@ impl<'a> Resolver<'a> {
         // the `ESModule` is constructed as a temporary whose
         // borrow of `self.debug_logs` ends as soon as `resolve_imports` returns.
         let esm_resolution = ESModule {
-            conditions: match kind {
-                ast::ImportKind::Require | ast::ImportKind::RequireResolve => {
-                    &this.opts.conditions.require
-                }
-                _ => &this.opts.conditions.import,
-            },
+            conditions: this.opts.conditions.for_kind(kind),
             debug_logs: this.debug_logs.as_mut(),
             stack_check: StackCheck::init(),
         }
@@ -5092,8 +5040,7 @@ impl<'a> Resolver<'a> {
         out: &mut MatchResult,
     ) -> MatchStatus {
         // Lookup + listing fd in one critical section (see `DirInfo::get_entry`
-        // for the rewrite this guards against); the fd gate matches
-        // `DirInfo::get_file_descriptor`.
+        // for the rewrite this guards against).
         let looked_up = {
             let _entries_lock = self.rfs_ref().entries_mutex.lock_guard();
             dir_info
@@ -6000,7 +5947,12 @@ impl<'a> Resolver<'a> {
                 // one that reads another in its place.
                 let is_ignored = self.opts.tsconfig_override.is_some();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                loaded = self.load_tsconfig(tsconfigpath, fd).map(|tsconfig| {
+                loaded = self.load_tsconfig(tsconfigpath, fd).map(|mut tsconfig| {
+                    if let Some(tsconfig) = tsconfig.as_deref_mut()
+                        && !info.abs_real_path.is_empty()
+                    {
+                        tsconfig.name_jsx_files_by_real_path();
+                    }
                     // A leaked Box, interned into DirInfo: it outlives the resolver.
                     info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
                     info.enclosing_tsconfig_json = info.tsconfig_json;
@@ -6074,6 +6026,8 @@ impl<'a> Resolver<'a> {
             }
 
             let mut merged_config = current;
+            merged_config.jsx_files =
+                vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
@@ -6088,6 +6042,11 @@ impl<'a> Resolver<'a> {
                 }
                 mc.jsx = parent_config.merge_jsx(mc.jsx.clone());
                 mc.jsx_flags.insert_all(parent_config.jsx_flags);
+                for (_, of_file) in &mut mc.jsx_files {
+                    of_file.remove_all(parent_config.jsx_flags);
+                }
+                let path = core::mem::take(&mut parent_config.abs_path);
+                mc.jsx_files.push((path, parent_config.jsx_flags));
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {
                     mc.preserve_imports_not_used_as_values = Some(value);
@@ -6208,6 +6167,22 @@ impl<'a> Resolver<'a> {
                 .enclosing_tsconfig_json
                 .map(TSConfigRef::OfDirectory),
         }
+    }
+
+    /// The tsconfig.json of the project, which is the nearest to `working_directory`, and the files that it extends do
+    /// not decide the JSX options that `user` states.
+    pub fn note_stated_jsx(
+        &mut self,
+        user: &::bun_options_types::schema::api::Jsx,
+        working_directory: &DirInfo::DirInfo,
+    ) {
+        self.stated_jsx = StatedJsx {
+            fields: StatedJsx::fields_of(user),
+            project: match self.tsconfig_override() {
+                Some(_) => None,
+                None => working_directory.enclosing_tsconfig_json,
+            },
+        };
     }
 
     /// `DirInfo::tsconfig_json`, for this resolver.

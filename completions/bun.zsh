@@ -471,8 +471,9 @@ _bun_run_completion() {
         '*: :->other' \
         '--help[Display this help and exit]' \
         '-h[Display this help and exit]' \
-        '--bun[Force a script or package to use Bun'"'"'s runtime instead of Node.js (via symlinking node)]' \
-        '-b[Force a script or package to use Bun'"'"'s runtime instead of Node.js (via symlinking node)]' \
+        '--bun[Run node in a script or package with Bun (the default)]' \
+        '--node[Run node in a script or package with Node.js instead of Bun]' \
+        '-b[Run node in a script or package with Bun (the default)]' \
         '--cwd[Absolute path to resolve files & entry points from. This just changes the process cwd]:cwd' \
         '--config[Config file to load bun from (e.g. -c bunfig.toml]: :->config' \
         '-c[Config file to load bun from (e.g. -c bunfig.toml]: :->config' \
@@ -1079,8 +1080,9 @@ _bun_test_completion() {
         '*: :->file' \
         '-h[Display this help and exit]' \
         '--help[Display this help and exit]' \
-        '-b[Force a script or package to use Bun.js instead of Node.js (via symlinking node)]' \
-        '--bun[Force a script or package to use Bun.js instead of Node.js (via symlinking node)]' \
+        '-b[Run node in a script or package with Bun (the default)]' \
+        '--bun[Run node in a script or package with Bun (the default)]' \
+        '--node[Run node in a script or package with Node.js instead of Bun]' \
         '--cwd[Set a specific cwd]:cwd' \
         '-c[Load config(bunfig.toml)]: :->config' \
         '--config[Load config(bunfig.toml)]: :->config' \
@@ -1234,7 +1236,8 @@ _bun() {
                 '1: :->cmd' \
                 '2: :->cmd2' \
                 '*: :->args' \
-                '--bun[Force the command to run with Bun instead of Node.js]' \
+                '--bun[Run the command with Bun (the default)]' \
+                '--node[Run the command with Node.js instead of Bun]' \
                 '-p[Package to install when the binary name differs from the package name]:package' \
                 '--package[Package to install when the binary name differs from the package name]:package' \
                 '--no-install[Skip installation if the package is not already installed]' \

@@ -1005,7 +1005,7 @@ impl Parser<'_, '_> {
 
                 if let Some(bun_flag) = run_expr.get(b"bun") {
                     if let Some(value) = bun_flag.as_bool() {
-                        self.ctx.debug.run_in_bun = value;
+                        self.ctx.debug.run_in_bun_config = Some(value);
                     } else {
                         self.add_error(bun_flag.loc, b"Expected boolean")?;
                     }
@@ -1146,8 +1146,8 @@ impl Parser<'_, '_> {
         let mut jsx_factory: Box<[u8]> = Box::default();
         let mut jsx_fragment: Box<[u8]> = Box::default();
         let mut jsx_import_source: Box<[u8]> = Box::default();
-        let mut jsx_runtime = api::JsxRuntime::Automatic;
-        let mut jsx_dev = true;
+        let mut jsx_runtime = api::JsxRuntime::_none;
+        let mut jsx_dev: Option<bool> = None;
 
         if let Some(expr) = json.get(b"jsx") {
             if let Some(value) = expr.as_string(self.bump) {
@@ -1155,10 +1155,10 @@ impl Parser<'_, '_> {
                     jsx_runtime = api::JsxRuntime::Classic;
                 } else if value == b"react-jsx" {
                     jsx_runtime = api::JsxRuntime::Automatic;
-                    jsx_dev = false;
+                    jsx_dev = Some(false);
                 } else if value == b"react-jsxDEV" {
                     jsx_runtime = api::JsxRuntime::Automatic;
-                    jsx_dev = true;
+                    jsx_dev = Some(true);
                 } else {
                     self.add_error(
                         expr.loc,

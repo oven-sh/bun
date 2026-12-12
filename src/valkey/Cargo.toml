@@ -14,6 +14,9 @@ strum.workspace = true
 bun_collections.workspace = true
 bun_core.workspace = true
 
+[dev-dependencies]
+bun_alloc.workspace = true
+
 [[test]]
 name = "client"
 path = "tests/client.rs"

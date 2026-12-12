@@ -480,7 +480,10 @@ impl Invocation {
         };
         let promise = settled.as_any_promise().expect("a promise");
         if promise.status() == Status::Rejected {
-            vm.unhandled_rejection(vm.global(), promise.result(vm.jsc_vm()), settled);
+            // The caller gets the error too.
+            vm.go_on_after(|| {
+                vm.unhandled_rejection(vm.global(), promise.result(vm.jsc_vm()), settled);
+            });
             return Err(Error::MacroLoadError.into());
         }
         Ok(registered())
@@ -562,7 +565,7 @@ impl Conversion {
 
         let node = match Tag::get(value, global)?.tag.tag() {
             Tag::Error => {
-                let _ = vm.uncaught_exception(global, value, false);
+                vm.go_on_after(|| vm.uncaught_exception(global, value, false));
                 return Err(Error::MacroFailed.into());
             }
             Tag::Undefined => Node::Undefined,
@@ -588,7 +591,7 @@ impl Conversion {
                         content_type: blob.content_type_slice().to_vec(),
                     }
                 } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
-                    let _ = vm.uncaught_exception(global, value, false);
+                    vm.go_on_after(|| vm.uncaught_exception(global, value, false));
                     return Err(Error::MacroFailed.into());
                 } else {
                     Node::String(Vec::new())
@@ -629,7 +632,7 @@ impl Conversion {
                     || result.is_exception(global.vm())
                 {
                     promise.set_handled(vm.jsc_vm());
-                    vm.unhandled_rejection(global, result, value);
+                    vm.go_on_after(|| vm.unhandled_rejection(global, result, value));
                     return Err(Error::MacroFailed.into());
                 }
                 self.next_cells.push(Strong::create(value, global));

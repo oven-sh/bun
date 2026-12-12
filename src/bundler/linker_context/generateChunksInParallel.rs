@@ -46,6 +46,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
 ) -> crate::Result<Vec<options::OutputFile>> {
     let _trace = bun_core::perf::trace("Bundler.generateChunksInParallel");
 
+    // Here, not in `link`: a link that prints no chunk (`bun add --analyze`) has no output to refuse. The dev server's parser reports for itself.
+    if !IS_DEV_SERVER {
+        let errors = log.errors.get();
+        c.report_sloppy_only_syntax(chunks, log);
+        if log.errors.get() > errors {
+            return Err(crate::Error::BuildFailed);
+        }
+    }
+
     c.mangle_local_css();
 
     let mut has_js_chunk = false;
@@ -112,7 +121,8 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
 
     for chunk in chunks.iter_mut() {
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
-            nest_external_imports(c, log, &mut css.imports_in_chunk_in_order);
+            let targets = c.css_targets(chunk.entry_point.source_index());
+            nest_external_imports(c, &targets, log, &mut css.imports_in_chunk_in_order);
         }
     }
 
@@ -311,6 +321,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             let claimed = path_names_map.get_or_put(&rel_path)?;
             if claimed.found_existing {
                 let first = *claimed.value_ptr as usize;
+                // `bun build --app` names a style sheet by its content, so equal ones are one file.
+                if c.framework.is_some()
+                    && hashes[first] == hashes[index]
+                    && matches!(chunks[first].content, crate::chunk::Content::Css(_))
+                    && matches!(chunks[index].content, crate::chunk::Content::Css(_))
+                {
+                    chunks[index].final_rel_path = rel_path.into_boxed_slice();
+                    continue;
+                }
                 let dup = duplicates_map.get_or_put(&rel_path)?;
                 if !dup.found_existing {
                     *dup.value_ptr = DuplicateEntry::default();

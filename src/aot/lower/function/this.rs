@@ -81,7 +81,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     && !self.is_in_value_of_field()
                     && find_transpiled_mark(&self.file.hir.text).is_none() =>
             {
-                self.builder.null()
+                self.builder.undefined()
             }
             _ => self.get_this(),
         }

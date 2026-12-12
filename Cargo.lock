@@ -1617,7 +1617,6 @@ dependencies = [
  "bun_threading",
  "bun_url",
  "bun_watcher",
- "bun_wyhash",
  "bun_zstd",
  "const_format",
  "enumset",
@@ -2247,6 +2246,7 @@ dependencies = [
 name = "bun_valkey"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_collections",
  "bun_core",
  "strum",

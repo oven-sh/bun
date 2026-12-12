@@ -47,10 +47,30 @@ impl<'a> IntoError<'a> for Invalid {
 
 static NAME: ByteSet = ByteSet::new(&[0x21..=0x3a, 0x3c..=0x3c, 0x3e..=0x7e]);
 static PATH: ByteSet = ByteSet::new(&[0x20..=0x3a, 0x3d..=0x7e]);
+/// <https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1>
+static COOKIE_OCTET: ByteSet = ByteSet::new(&[
+    0x21..=0x21,
+    0x23..=0x2b,
+    0x2d..=0x3a,
+    0x3c..=0x5b,
+    0x5d..=0x7e,
+]);
 static DOMAIN: ByteSet = ByteSet::new(&[b'-'..=b'.', b'0'..=b'9', b'a'..=b'z']);
 
 fn is_made_of(set: &ByteSet, string: &WTFString) -> bool {
     string.to_encoded_slice().is_made_of(set)
+}
+
+/// Whether `value` is a `cookie-value`, which can be in quotes.
+fn is_cookie_value(value: EncodedSlice<'_>) -> bool {
+    let is_quoted =
+        value.len >= 2 && value.char_at(0) == 0x22 && value.char_at(value.len - 1) == 0x22;
+    let octets = if is_quoted {
+        value.trunc(value.len - 1).substring(1)
+    } else {
+        value
+    };
+    octets.is_made_of(&COOKIE_OCTET)
 }
 
 fn validate_path(path: &WTFString) -> core::result::Result<(), Invalid> {
@@ -267,6 +287,8 @@ pub(super) struct CookieData {
     /// `None` is `/`.
     path: Cell<Option<WTFString>>,
     flags: Cell<Flags>,
+    /// The value is the text in a cookie string.
+    has_parsed_value: Cell<bool>,
 }
 
 const _: () = assert!(size_of::<CookieData>() == 64);
@@ -300,6 +322,7 @@ impl CookieData {
             domain: Cell::new(scope.domain),
             path: Cell::new(scope.path),
             flags: Cell::new(flags),
+            has_parsed_value: Cell::new(false),
         }))
     }
 
@@ -398,7 +421,9 @@ impl CookieData {
             path: (path.filter(|it| it.len > 1).map(WTFString::try_copy)).transpose()?,
         };
         let pair = (WTFString::try_copy(name)?, WTFString::try_copy(value)?);
-        Self::new(pair, scope, flags)
+        let cookie = Self::new(pair, scope, flags)?;
+        cookie.has_parsed_value.set(true);
+        Ok(cookie)
     }
 
     #[inline]
@@ -452,14 +477,24 @@ impl CookieData {
 
         let (name, value) = (self.name.to_encoded_slice(), value.to_encoded_slice());
         let lengths = (attributes.clone()).map(|(name, value)| name.len() + value.len);
-        let length = name.len + 1 + URI_COMPONENT.encoded_length(value) + lengths.sum::<usize>();
+        let is_verbatim = self.has_parsed_value.get() && is_cookie_value(value);
+        let value_length = if is_verbatim {
+            value.len
+        } else {
+            URI_COMPONENT.encoded_length(value)
+        };
+        let length = name.len + 1 + value_length + lengths.sum::<usize>();
         if length > String::max_length() {
             return Err(AllocError);
         }
         create(length, &|mut to| {
             append_ascii(&mut to, name);
             to.append(b"=");
-            URI_COMPONENT.encode(value, to.reborrow());
+            if is_verbatim {
+                append_ascii(&mut to, value);
+            } else {
+                URI_COMPONENT.encode(value, to.reborrow());
+            }
             for (name, value) in attributes.clone() {
                 to.append(name);
                 append_ascii(&mut to, value);
@@ -578,6 +613,7 @@ impl Cookie {
 
     pub(crate) fn set_value<'a>(&self, heap: &JsHeap<'a>, value: Text<'a>) -> JsResult<()> {
         let value = WTFString::from(&*value.resolve(heap)?);
+        self.data.has_parsed_value.set(false);
         heap.release(self.data.value.replace(Some(value)))
     }
 
@@ -591,9 +627,11 @@ impl Cookie {
         cx: &mut JsScope<'a>,
         domain: JsLocal<'a>,
     ) -> Result<'a, ()> {
-        let domain = StringType::Usv.convert(cx, domain)?;
-        validate_domain(&domain).map_err(|it| it.into_error(&cx.heap))?;
-        let old = self.data.domain.replace(Some(domain));
+        let domain = (!domain.is_undefined_or_null())
+            .then(|| StringType::Usv.convert(cx, domain))
+            .transpose()?;
+        (domain.as_ref().map_or(Ok(()), validate_domain)).map_err(|it| it.into_error(&cx.heap))?;
+        let old = self.data.domain.replace(domain);
         Ok(cx.heap.release(old)?)
     }
 

@@ -812,6 +812,30 @@ describe("css modules", () => {
       styles: { a: "a_H" },
     },
     {
+      name: "a quoted @keyframes name is exported",
+      css: `@keyframes "spin" { to { opacity: 0 } } .a { animation: "spin" var(--t) }`,
+      out: `${keyframesOut} .a_H { animation: spin_H var(--t); }`,
+      styles: { spin: "spin_H", a: "a_H" },
+    },
+    {
+      name: "a @keyframes name that loses its quotes does not join its neighbors",
+      css: `${keyframes} .a { animation: var(--t) 1s"spin"ease, var(--u,"spin"1s) }`,
+      out: `${keyframesOut} .a_H { animation: var(--t) 1s spin_H ease, var(--u, spin_H 1s); }`,
+      styles: { spin: "spin_H", a: "a_H" },
+    },
+    {
+      name: "the name in an env() is global",
+      css: `.a { top: env(titlebar-area-y); --b: env(keyboard-inset-height, 0px) }`,
+      out: `.a_H { top: env(titlebar-area-y); --b: env(keyboard-inset-height, 0px); }`,
+      styles: { a: "a_H" },
+    },
+    {
+      name: "a @keyframes name in the fallback of a var() is local",
+      css: `${keyframes} .a { animation: var(--a, spin 1s); animation-name: var(--b, var(--c, spin), none) }`,
+      out: `${keyframesOut} .a_H { animation: var(--a, spin_H 1s); animation-name: var(--b, var(--c, spin_H), none); }`,
+      styles: { spin: "spin_H", a: "a_H" },
+    },
+    {
       name: "a @keyframes name is exported",
       css: `${keyframes} .a { animation: spin 1s }`,
       out: `${keyframesOut} .a_H { animation: 1s spin_H; }`,
@@ -977,6 +1001,18 @@ describe("css modules", () => {
       expect.stringContaining("The value of --x in the class button is undefined."),
       expect.stringContaining("The value of --y in the class button is undefined."),
     ]);
+  });
+
+  test.concurrent("composes from a subpath import", async () => {
+    expect(
+      await bundle({
+        "styles.module.css": `.a { composes: b from "#other"; top: 0 }`,
+        "other.module.css": `.b { left: 0 }`,
+        "package.json": JSON.stringify({
+          imports: { "#other": { import: "./entry.js", style: "./other.module.css" } },
+        }),
+      }),
+    ).toEqual({ logs: [], css: ".b_H { left: 0; } .a_H { top: 0; }", styles: { a: "b_H a_H" } });
   });
 
   test.concurrent("composes in a plain stylesheet is an unknown property, not an import", async () => {

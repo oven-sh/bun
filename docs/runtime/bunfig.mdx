@@ -47,6 +47,10 @@ jsxFragment = "Fragment"
 jsxImportSource = "react"
 ```
 
+A field that you set here wins over the same field in the `tsconfig.json` of your project and in the files that it extends, also where another `tsconfig.json` inherits the field from one of them. Set only the fields that you want to change: `tsconfig.json` still decides the fields that you do not set here, and a `--jsx-*` flag wins over both files. A `tsconfig.json` in a subdirectory or in a dependency keeps all of its other fields. The file that `--tsconfig-override` names keeps all of its fields.
+
+`bun run`, `bun test` and `bun build` read these fields. `Bun.build()` takes its own [`jsx`](/bundler#jsx) option and does not read them, and neither do HTML imports.
+
 Refer to the tsconfig docs for more information on these fields.
 
 - [`jsx`](https://www.typescriptlang.org/tsconfig#jsx)
@@ -1313,34 +1317,36 @@ shell = "bun"
 
 ### `run.bun` - auto alias `node` to `bun`
 
-When `true`, Bun prepends `$PATH` with a `node` symlink that points to the `bun` binary for all scripts or executables invoked by `bun run` or `bun`.
+By default, Bun prepends `$PATH` with a `node` symlink that points to the `bun` binary for all scripts or executables invoked by `bun run`, `bun` or `bunx`.
 
 A script that runs `node` runs `bun` instead, with no changes to the script. This works recursively, so a script that runs another script that runs `node` also runs `bun`. The alias also applies to shebangs that point to `node`.
 
-By default, this is enabled if `node` is not already in your `$PATH`.
+The lifecycle scripts of `bun publish` and `bun pm` run with Node.js if `node` is in your `$PATH`, unless you set this to `true` or pass `--bun`. Those of `bun install` do too, but this option does not apply to them.
+
+To run scripts and executables with Node.js, set it to `false`:
 
 ```toml title="bunfig.toml" icon="settings"
 [run]
-# equivalent to `bun --bun` for all `bun run` commands
-bun = true
+# equivalent to `bun --node` for all `bun run` commands
+bun = false
 ```
 
 You can test this by running:
 
 ```sh
-bun --bun which node # /path/to/bun
-bun which node # /path/to/node
+bun which node # /path/to/bun
+bun --node which node # /path/to/node
 ```
 
-This option is equivalent to prefixing all `bun run` commands with `--bun`:
+Setting it to `false` is equivalent to passing `--node` to all `bun run` commands:
 
 ```sh
-bun --bun run dev
-bun --bun dev
-bun run --bun dev
+bun --node run dev
+bun --node dev
+bun run --node dev
 ```
 
-Set to `false` to disable the `node` symlink.
+If there is no `node` in your `$PATH`, Bun adds the symlink anyway.
 
 ### `run.silent` - suppress reporting the command being run
 

@@ -1608,12 +1608,12 @@ it.skipIf(!isWindows)("should not crash on corrupted .bunx file with missing quo
   const corruptedData = Buffer.concat([binPath, corruptedQuote, nullChar, shebang, binLen, argsLen, flags]);
   await writeFile(bunxFile, corruptedData);
 
-  // `bun run tsc` first tries to launch the bin in-process from the .bunx
+  // `bun run --node tsc` first tries to launch the bin in-process from the .bunx
   // metadata (the BunXFastPath). On corrupt metadata it must fall through to
   // spawning tsc.exe, whose standalone copy of the same parser reports the
   // corruption and exits 255; bun then reports that exit like any other bin's.
   const subprocess2 = spawn({
-    cmd: [bunExe(), "run", "tsc", "--version"],
+    cmd: [bunExe(), "run", "--node", "tsc", "--version"],
     cwd: x_dir,
     stdout: "pipe",
     stderr: "pipe",
@@ -3448,9 +3448,11 @@ describe("flags", () => {
       addLocalBin(box.cwd, "local-tool", `console.log("local", ...process.argv.slice(2));`);
       symlinkSync(bunExe(), join(box.dir, "bunx"));
 
+      // The tool runs in Bun too.
+      await Bun.write(join(box.cwd, "preloaded.ts"), `console.log("preloaded");`);
       const env = { ...box.env, BUN_OPTIONS: "--smol --preload ./preloaded.ts" };
       expect(await box.run(["local-tool", "--nope"], { env, bunx: [join(box.dir, "bunx")] })).toEqual({
-        stdout: "local --nope\n",
+        stdout: "preloaded\nlocal --nope\n",
         stderr: "",
         exitCode: 0,
         requests: [],

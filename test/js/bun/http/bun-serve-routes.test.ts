@@ -1,4 +1,4 @@
-import type { BunRequest, ServeOptions, Server } from "bun";
+import type { BunRequest, Server } from "bun";
 import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, tempDir, tls } from "harness";
 import net from "node:net";
@@ -572,7 +572,7 @@ describe("route reloading", () => {
       routes: {
         "/test": () => new Response("updated"),
       },
-    } as ServeOptions);
+    } as Bun.Serve.Options<undefined>);
 
     // Check updated route
     res = await fetch(new URL(`/test`, server.url).href);
@@ -592,7 +592,7 @@ describe("route reloading", () => {
           OPTIONS: () => new Response("OPTIONS response"),
         },
       },
-    } as ServeOptions);
+    } as Bun.Serve.Options<undefined>);
 
     // Test GET request
     let res = await fetch(new URL(`/method-test`, server.url).href);
@@ -630,7 +630,7 @@ describe("route reloading", () => {
           DELETE: () => new Response("DELETE response 2"),
         },
       },
-    } as ServeOptions);
+    } as Bun.Serve.Options<undefined>);
 
     res = await fetch(new URL(`/method-test`, server.url).href, { method: "GET" });
     expect(res.status).toBe(200);
@@ -658,7 +658,7 @@ describe("route reloading", () => {
     server.reload({
       fetch: () => new Response("fallback"),
       routes: {},
-    } as ServeOptions);
+    } as Bun.Serve.Options<undefined>);
 
     // Should fall back to fetch handler
     const res = await fetch(`${server.url}test`);
@@ -675,7 +675,7 @@ describe("reload() keeps the server able to answer", () => {
     // The routes are the only handler; taking them away without adding a fetch
     // would leave nothing to answer requests, which is what the same check
     // refuses at Bun.serve() time.
-    expect(() => server.reload({ routes: {} } as ServeOptions)).toThrow("Bun.serve() needs either:");
+    expect(() => server.reload({ routes: {} } as Bun.Serve.Options<undefined>)).toThrow("Bun.serve() needs either:");
     expect(await (await fetch(server.url)).text()).toBe("routes");
   });
 
@@ -685,7 +685,7 @@ describe("reload() keeps the server able to answer", () => {
       fetch: () => new Response("fetch"),
       routes: { "/": () => new Response("routes") },
     });
-    server.reload({ routes: {} } as ServeOptions);
+    server.reload({ routes: {} } as Bun.Serve.Options<undefined>);
     expect(await (await fetch(server.url)).text()).toBe("fetch");
   });
 
@@ -694,7 +694,7 @@ describe("reload() keeps the server able to answer", () => {
       port: 0,
       routes: { "/": () => new Response("routes") },
     });
-    server.reload({ development: false } as ServeOptions);
+    server.reload({ development: false } as Bun.Serve.Options<undefined>);
     expect(await (await fetch(server.url)).text()).toBe("routes");
   });
 
@@ -703,7 +703,7 @@ describe("reload() keeps the server able to answer", () => {
       port: 0,
       fetch: () => new Response("fetch"),
     });
-    server.reload({ error: _err => new Response("error") } as ServeOptions);
+    server.reload({ error: _err => new Response("error") } as Bun.Serve.Options<undefined>);
     expect(await (await fetch(server.url)).text()).toBe("fetch");
   });
 
@@ -714,7 +714,9 @@ describe("reload() keeps the server able to answer", () => {
       port: 0,
       routes: { "/": new Response("static") },
     });
-    expect(() => server.reload({ development: false } as ServeOptions)).toThrow("Bun.serve() needs either:");
+    expect(() => server.reload({ development: false } as Bun.Serve.Options<undefined>)).toThrow(
+      "Bun.serve() needs either:",
+    );
     expect(await (await fetch(server.url)).text()).toBe("static");
   });
 
@@ -725,7 +727,9 @@ describe("reload() keeps the server able to answer", () => {
       // @ts-expect-error internal option used by node:http's Server
       onNodeHTTPRequest() {},
     });
-    expect(() => server.reload({ development: false } as ServeOptions)).toThrow("Bun.serve() needs either:");
+    expect(() => server.reload({ development: false } as Bun.Serve.Options<undefined>)).toThrow(
+      "Bun.serve() needs either:",
+    );
   });
 });
 

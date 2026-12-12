@@ -520,7 +520,29 @@ test.each([false, true])("a client whose peer resets at accept hears ECONNRESET 
     return;
   await connected;
   await closed.promise;
-  // Off Linux the event loop can see the reset itself, and that closes without a handshake event, like any reset mid-handshake.
+  // The refused ClientHello has one report. On Linux the failed send takes the reset, so it is the handshake event.
+  // Off Linux a read can see the reset, and that closes without a handshake event, like any reset mid-handshake.
   const sawHandshake = isLinux || events.length > 1;
-  expect(events).toEqual([...(sawHandshake ? ["handshake(false, ECONNRESET)"] : []), "close(ECONNRESET)"]);
+  expect(events).toEqual(sawHandshake ? ["handshake(false, ECONNRESET)", "close(undefined)"] : ["close(ECONNRESET)"]);
+});
+
+// The same peer for node:tls. Node's events for a reset that the send took are those of a FIN.
+test("a node:tls client whose peer resets at accept hears ECONNRESET", async () => {
+  using listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { open: socket => void socket.terminate(), data() {} },
+  });
+  const events: string[] = [];
+  const closed = Promise.withResolvers<void>();
+  tls
+    .connect({ host: "127.0.0.1", port: listener.port, rejectUnauthorized: false })
+    .on("end", () => events.push("end"))
+    .on("error", (error: NodeJS.ErrnoException) => events.push(`error ${error.code}: ${error.message}`))
+    .on("close", () => closed.resolve());
+  await closed.promise;
+  const disconnected = "Client network socket disconnected before secure TLS connection was established";
+  // Off Linux a read or the connect can see the reset.
+  if (isLinux) expect(events).toEqual(["end", `error ECONNRESET: ${disconnected}`]);
+  else expect(events.at(-1)).toStartWith("error ECONNRESET: ");
 });

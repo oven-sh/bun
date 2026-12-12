@@ -18,7 +18,8 @@ use bun_jsc::RegularExpression;
 use bun_jsc::regular_expression::Flags as RegexFlags;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
+    BundlerOptions, Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment,
+    TestGlobals,
 };
 use bun_options_types::schema::api;
 use bun_paths::portable::from_portable_rooted;
@@ -400,7 +401,10 @@ const AUTO_OR_RUN_PARAMS: &[ParamType] = &[
         "-F, --filter <STR>...             Run a script in all workspace packages matching the pattern"
     ),
     parse_param!(
-        "-b, --bun                         Force a script or package to use Bun's runtime instead of Node.js (via symlinking node)"
+        "-b, --bun                         Run `node` in a script or package with Bun (the default)"
+    ),
+    parse_param!(
+        "--node                            Run `node` in a script or package with Node.js instead of Bun"
     ),
     parse_param!(
         "--no-orphans                      Exit when the parent process dies, and on exit kill every descendant."
@@ -466,6 +470,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"revision"), Nothing),
         (Long(b"filter"), Nothing),
         (Long(b"bun"), Nothing),
+        (Long(b"node"), Nothing),
         (Long(b"no-orphans"), Nothing),
         (Long(b"shell"), Nothing),
         (Long(b"workspaces"), Nothing),
@@ -868,8 +873,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
         ),
         parse_param!(
-            "--no-deprecated-namespace-object-setters  Make bundled module namespace objects getter-only (the default in a future release)"
+            "--deprecated-namespace-object-setters  Give bundled module namespace objects a setter per export, so assigning to them does not throw. Deprecated"
         ),
+        parse_param!("--no-deprecated-namespace-object-setters"),
         parse_param!("--minify                         Enable all minification flags"),
         parse_param!("--minify-syntax                  Minify syntax and inline data"),
         parse_param!("--minify-whitespace              Minify whitespace"),
@@ -879,6 +885,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--css-chunking                   Chunk CSS files together to reduce duplicated CSS loaded in a browser. Only has an effect when multiple entrypoints import CSS"
+        ),
+        parse_param!(
+            "--css-target <STR>...            The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away"
         ),
         parse_param!("--conditions <STR>...            Pass custom conditions to resolve"),
         parse_param!(
@@ -1338,6 +1347,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.args.absolute_working_dir = Some(cwd);
     ctx.positionals = slice_to_owned(args.positionals());
     if cmd == CommandTag::TestCommand {
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+        // `bun --cwd test --files-from list.txt`: the first file isn't the name of the command.
+        if ctx.positionals.is_empty() {
+            ctx.positionals.push(Box::from(&b"test"[..]));
+        }
         let typed = ctx.positionals.len();
         for list in args.options(b"--files-from") {
             append_test_files_from(list, &mut ctx.positionals);
@@ -2011,49 +2026,26 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         CommandTag::RunCommand | CommandTag::AutoCommand | CommandTag::BunxCommand
     ) {
         // "run.bun" in bunfig.toml
-        if args.flag(b"--bun") {
-            ctx.debug.run_in_bun = true;
+        if args.flag(b"--node") {
+            ctx.debug.run_in_bun_flag = Some(false);
+        } else if args.flag(b"--bun") {
+            ctx.debug.run_in_bun_flag = Some(true);
         }
     }
 
-    if jsx_factory.is_some()
-        || jsx_fragment.is_some()
-        || jsx_import_source.is_some()
-        || jsx_runtime.is_some()
-    {
-        let default_factory: &[u8] = b"";
-        let default_fragment: &[u8] = b"";
-        let default_import_source: &[u8] = b"";
-        if opts.jsx.is_none() {
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.unwrap_or(default_factory).into(),
-                fragment: jsx_fragment.unwrap_or(default_fragment).into(),
-                import_source: jsx_import_source.unwrap_or(default_import_source).into(),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    api::JsxRuntime::Automatic
-                },
-                development: false,
-                side_effects: jsx_side_effects,
-            });
-        } else {
-            let prev = opts.jsx.take().unwrap();
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.map(Box::<[u8]>::from).unwrap_or(prev.factory),
-                fragment: jsx_fragment.map(Box::<[u8]>::from).unwrap_or(prev.fragment),
-                import_source: jsx_import_source
-                    .map(Box::<[u8]>::from)
-                    .unwrap_or(prev.import_source),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    prev.runtime
-                },
-                development: false,
-                side_effects: jsx_side_effects,
-            });
-        }
+    let flags = api::Jsx {
+        factory: jsx_factory.unwrap_or_default().into(),
+        fragment: jsx_fragment.unwrap_or_default().into(),
+        import_source: jsx_import_source.unwrap_or_default().into(),
+        runtime: jsx_runtime.map_or(api::JsxRuntime::_none, resolve_jsx_runtime),
+        // Outside `bun build`, a `--jsx-*` flag selects the production runtime, as it has since 1.2.3.
+        development: (!is_build).then_some(false),
+        development_is_implied: !is_build,
+        side_effects: jsx_side_effects,
+    };
+    let names = [&flags.factory, &flags.fragment, &flags.import_source];
+    if flags.runtime != api::JsxRuntime::_none || names.iter().any(|name| !name.is_empty()) {
+        opts.jsx_flags = Some(flags);
     }
 
     if is_build {
@@ -2493,6 +2485,23 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 }
 
+/// Exits when a value of `--css-target` is not valid.
+pub(crate) fn css_target(options: &BundlerOptions) -> Option<bun_css::Browsers> {
+    let mut browsers = None;
+    for value in &options.css_target {
+        let browsers: &mut bun_css::Browsers = browsers.get_or_insert_default();
+        if let Err(target) = browsers.add_targets(value) {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Invalid --css-target {}. {}",
+                bun_core::fmt::quote(target),
+                bun_css::targets::EXPECTED_TARGET
+            );
+            Global::exit(1);
+        }
+    }
+    browsers
+}
+
 /// Cold path: `bun build` option-group parsing — bundler flags, `--app` (Bake),
 /// `--compile` / `CompileTarget`, sourcemap / format / minify, Windows executable
 /// metadata, etc. Split out of [`parse`] for the same reason as
@@ -2510,10 +2519,8 @@ fn parse_build_command_options(
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
     let library = args.flag(b"--library");
     let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
-    if library || cmd == CommandTag::CompileCommand {
-        let before = cli::script_or_command::count_before_command(args.positionals());
-        ctx.positionals.drain(..before);
-    }
+    let before = cli::script_or_command::count_before_command(args.positionals());
+    ctx.positionals.drain(..before);
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {
@@ -2634,11 +2641,13 @@ fn parse_build_command_options(
     ctx.bundler_options.keep_names = args.flag(b"--keep-names");
 
     ctx.bundler_options.css_chunking = args.flag(b"--css-chunking");
+    ctx.bundler_options.css_target = slice_to_owned(args.options(b"--css-target"));
 
     ctx.bundler_options.emit_dce_annotations =
         args.flag(b"--emit-dce-annotations") || !ctx.bundler_options.minify_whitespace;
-    ctx.bundler_options.deprecated_namespace_object_setters =
-        !args.flag(b"--no-deprecated-namespace-object-setters");
+    ctx.bundler_options.deprecated_namespace_object_setters = args
+        .flag(b"--deprecated-namespace-object-setters")
+        && !args.flag(b"--no-deprecated-namespace-object-setters");
 
     if !args.options(b"--external").is_empty() {
         opts.external = slice_to_owned(args.options(b"--external"));
@@ -2739,7 +2748,7 @@ fn parse_build_command_options(
             );
 
             if opts.target.unwrap() == api::Target::Bun {
-                ctx.debug.run_in_bun = opts.target.unwrap() == api::Target::Bun;
+                ctx.debug.run_in_bun_flag = Some(true);
             } else {
                 if ctx.bundler_options.bytecode {
                     Output::err_generic(

@@ -168,7 +168,14 @@
       "flags": [
         {
           "name": "bun",
-          "description": "Force the command to run with Bun instead of Node.js",
+          "description": "Run the command with Bun (the default)",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "node",
+          "description": "Run the command with Node.js instead of Bun",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4609,6 +4616,14 @@
           "multiple": true
         },
         {
+          "name": "css-target",
+          "description": "The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "conditions",
           "description": "Pass custom conditions to resolve",
           "hasValue": true,
@@ -5176,7 +5191,14 @@
     {
       "name": "bun",
       "shortName": "b",
-      "description": "Force a script or package to use Bun's runtime instead of Node.js (via symlinking node)",
+      "description": "Run `node` in a script or package with Bun (the default)",
+      "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
+      "name": "node",
+      "description": "Run `node` in a script or package with Node.js instead of Bun",
       "hasValue": false,
       "required": false,
       "multiple": false

@@ -561,11 +561,13 @@ describe("bundler", () => {
         },
         reactCompiler: true,
         target: "browser",
+        // Without setters the writes throw.
+        deprecatedNamespaceObjectSetters: true,
         backend: "api",
         run: { stdout: "a" },
         onAfterBundle(api) {
           const out = api.readFile("/out.js");
-          expect(out).toContain("__export(exports_parts");
+          expect(out).toContain("__exportSetters(exports_parts");
           if (place === "Effect") {
             expect(out).toContain(printed);
           }

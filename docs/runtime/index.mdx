@@ -131,7 +131,7 @@ package.json scripts (2 found):
 
 Bun respects lifecycle hooks. For instance, `bun run clean` runs `preclean` and `postclean`, if defined. If the `pre<script>` fails, Bun does not run the script itself.
 
-### `--bun`
+### `--node`
 
 It's common for `package.json` scripts to reference locally-installed CLIs like `vite` or `next`. These CLIs are often JavaScript files marked with a [shebang](<https://en.wikipedia.org/wiki/Shebang_(Unix)>) to indicate that they should be executed with `node`.
 
@@ -141,10 +141,10 @@ It's common for `package.json` scripts to reference locally-installed CLIs like 
 // do stuff
 ```
 
-By default, Bun respects this shebang and executes the script with `node`. The `--bun` flag overrides it: the CLI runs with Bun instead of Node.js.
+By default, `bun run` runs these CLIs with Bun: while a script runs, `node` is an alias of `bun`. The `--node` flag runs them with Node.js instead. To make that the default, set [`run.bun`](/runtime/bunfig#run-bun-auto-alias-node-to-bun) to `false` in `bunfig.toml`.
 
 ```bash terminal icon="terminal"
-bun run --bun vite
+bun run --node vite
 ```
 
 ### Filtering

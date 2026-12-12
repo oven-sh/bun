@@ -390,7 +390,8 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--no-macros",
         matches!(ctx.debug.macros, MacroOptions::Disable),
     );
-    if let Some(jsx) = &args.jsx {
+    // Each worker reads bunfig.toml itself.
+    if let Some(jsx) = &args.jsx_flags {
         for (name, value) in [
             ("--jsx-factory", &jsx.factory),
             ("--jsx-fragment", &jsx.fragment),
@@ -398,7 +399,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         ] {
             argv.option(name, unless_empty(value).map(BStr::new));
         }
-        argv.option("--jsx-runtime", Some(jsx_runtime_tag_name(jsx.runtime)));
+        argv.option("--jsx-runtime", jsx_runtime_tag_name(jsx.runtime));
         argv.flag("--jsx-side-effects", jsx.side_effects);
     }
     argv.flag("--coverage", opts.coverage.enabled);
@@ -409,13 +410,12 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     Ok(argv)
 }
 
-/// Local shim for `@tagName(jsx.runtime)`.
-fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> &'static str {
+fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> Option<&'static str> {
     use bun_options_types::schema::api::JsxRuntime as J;
     match r {
-        J::Automatic => "automatic",
-        J::Classic => "classic",
-        J::_none => "_none",
+        J::Automatic => Some("automatic"),
+        J::Classic => Some("classic"),
+        J::_none => None,
     }
 }
 

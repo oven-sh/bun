@@ -389,6 +389,29 @@ describe("CookieMap iterator", () => {
   });
 });
 
+describe("a cookie changed after req.cookies.set(cookie)", () => {
+  it("sends no Domain attribute that the handler removed with undefined or null", async () => {
+    using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/": req => {
+          const first = new Bun.Cookie("first", "1", { domain: "example.com" });
+          const second = new Bun.Cookie("second", "2", { domain: "example.com" });
+          req.cookies.set(first);
+          req.cookies.set(second);
+          first.domain = undefined;
+          second.domain = null;
+          return new Response("ok");
+        },
+      },
+    });
+
+    const res = await fetch(server.url);
+    expect(await res.text()).toBe("ok");
+    expect(res.headers.getSetCookie()).toEqual(["first=1; Path=/; SameSite=Lax", "second=2; Path=/; SameSite=Lax"]);
+  });
+});
+
 describe("Direct usage of Bun.Cookie and Bun.CookieMap", () => {
   it("can create a Cookie directly", () => {
     const cookie = new Bun.Cookie("name", "value");
@@ -590,5 +613,44 @@ describe("Direct usage of Bun.Cookie and Bun.CookieMap", () => {
     const parsed = JSON.parse(jsonString);
     expect(parsed.name).toBe("name");
     expect(parsed.value).toBe("value");
+  });
+});
+
+describe("a Cookie from Bun.Cookie.parse that is set on req.cookies", () => {
+  it("is sent with the value text it has", async () => {
+    const upstream = "connect.sid=s%3Aabc.def%2Fghi; Path=/; HttpOnly; SameSite=Lax";
+    // These characters are not cookie-octets, so the value stays percent-encoded on the wire.
+    const unusual = 'a=b\x01c\td\x7F\u00e9"x y,z\\';
+    await using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/forward": req => {
+          req.cookies.set(Bun.Cookie.parse(upstream));
+          req.cookies.set(Bun.Cookie.parse(unusual));
+          return new Response("ok");
+        },
+        // The cookies of a cloned request hold the same Cookie.
+        "/clone": req => {
+          req.cookies.set(Bun.Cookie.parse(upstream));
+          return Response.json(req.clone().cookies.toSetCookieHeaders());
+        },
+        "/read": req => new Response(req.cookies.get("connect.sid")),
+      },
+    });
+
+    const forwarded = await fetch(new URL("/forward", server.url));
+    expect(forwarded.headers.getSetCookie()).toEqual([
+      upstream,
+      "a=b%01c%09d%7F%C3%A9%22x%20y%2Cz%5C; Path=/; SameSite=Lax",
+    ]);
+
+    const cloned = await fetch(new URL("/clone", server.url));
+    expect(await cloned.json()).toEqual([upstream]);
+
+    // A client sends the pair back, and req.cookies percent-decodes a Cookie header.
+    const read = await fetch(new URL("/read", server.url), {
+      headers: { "Cookie": "connect.sid=s%3Aabc.def%2Fghi" },
+    });
+    expect(await read.text()).toBe("s:abc.def/ghi");
   });
 });

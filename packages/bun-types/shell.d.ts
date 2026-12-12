@@ -88,8 +88,6 @@ declare module "bun" {
      * ```
      */
     class ShellPromise extends Promise<ShellOutput> {
-      get stdin(): WritableStream;
-
       /**
        * Change the current working directory of the shell.
        * @param newCwd The new working directory
@@ -120,6 +118,9 @@ declare module "bun" {
        * Read from stdout as a string, line by line
        *
        * Automatically calls {@link quiet} to disable echoing to stdout.
+       *
+       * A newline at the end of the output ends the last line: it does not add
+       * an empty string. The iterator reads the output after the command exits.
        */
       lines(): AsyncIterable<string>;
 

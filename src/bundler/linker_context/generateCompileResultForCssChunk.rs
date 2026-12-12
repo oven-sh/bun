@@ -41,8 +41,12 @@ pub(crate) fn generate_compile_result_for_css_chunk(
         source_map: None,
     };
 
+    let targets = c.css_targets(match css_import.kind {
+        CssImportOrderKind::SourceIndex(source_index) => source_index.get(),
+        _ => chunk.entry_point.source_index(),
+    });
     let shared = shared_anonymous_conditions(order, imports_in_chunk_index);
-    let Ok(blocks) = shared_block_edges(c, css_import.conditions, shared, arena) else {
+    let Ok(blocks) = shared_block_edges(c, &targets, css_import.conditions, shared, arena) else {
         return print_error(Index::INVALID.get());
     };
     let conditions = &css_import.conditions[shared.before.max(shared.after)..];
@@ -57,7 +61,7 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     // TODO: make this more configurable
     let printer_options = |minify| PrinterOptions {
         minify,
-        targets: Targets::for_bundler_target(c.options.target),
+        targets,
         indent: blocks.indent,
         ..Default::default()
     };
@@ -219,6 +223,7 @@ fn layer_order_to_css(
 /// An "@import" takes one set of conditions, so the inner ones go into nested data URL imports.
 pub(crate) fn nest_external_imports<'a>(
     c: &LinkerContext<'_, 'a>,
+    targets: &Targets,
     log: &bun_ast::Log,
     order: &mut [CssImportOrder<'a>],
 ) {
@@ -229,7 +234,7 @@ pub(crate) fn nest_external_imports<'a>(
         };
         for condition in entry.conditions.iter().skip(1).rev() {
             let options = PrinterOptions {
-                targets: Targets::for_bundler_target(c.options.target),
+                targets: *targets,
                 minify: minifies_anything(c),
                 ..Default::default()
             };
@@ -309,6 +314,7 @@ impl SharedBlockEdges {
 /// and every rule printer writes a block the same way.
 fn shared_block_edges(
     c: &LinkerContext,
+    targets: &Targets,
     conditions: &[ImportConditionsRef],
     SharedAnonymousConditions { before, after }: SharedAnonymousConditions,
     arena: &Arena,
@@ -340,7 +346,7 @@ fn shared_block_edges(
     let outer_indent = indent_of(&conditions[..outer]);
     let printer_options = PrinterOptions {
         minify,
-        targets: Targets::for_bundler_target(c.options.target),
+        targets: *targets,
         indent: outer_indent,
         ..Default::default()
     };

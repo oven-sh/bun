@@ -32,7 +32,6 @@ const heldByNoExecutable = new Set<string>([
   // The command line loads them for itself: `bun ./index.html`, the development server, the start of a process under a flag, the environment of `bun test`.
   "internal:bake",
   "internal:html",
-  "internal:serve_cli",
   "internal:process/pre_execution",
   "internal:test/binding",
   "internal:test/environment",

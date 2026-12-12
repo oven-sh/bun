@@ -245,23 +245,22 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
 
     // A file that is bundled for the server and for a page has a source for each, and one entry in "inputs".
     let mut sources_of_path: StringHashMap<Vec<u32>> = StringHashMap::default();
-    for (i, source) in sources.iter().enumerate() {
-        if i != Index::RUNTIME.get() as usize
-            && seen_sources.is_set(i)
-            && !source.path.text.is_empty()
+    for source_index in c.graph.reachable_files.slice() {
+        let i = source_index.get();
+        if i != Index::RUNTIME.get()
+            && seen_sources.is_set(i as usize)
+            && !sources[i as usize].path.text.is_empty()
         {
-            let same_path = sources_of_path.get_or_put(source.path.pretty)?.value_ptr;
-            same_path.push(i as u32);
+            let same_path = sources_of_path
+                .get_or_put(sources[i as usize].path.pretty)?
+                .value_ptr;
+            same_path.push(i);
         }
     }
 
-    // Write inputs
-    let mut source_index: u32 = 0;
-    while (source_index as usize) < sources.len() {
-        // (defer-style increment moved to end of loop body)
-        let si = source_index;
-        source_index += 1;
-        let source_index = si;
+    // Write inputs in `reachable_files` order, as esbuild does: source indices are random.
+    for source_index in c.graph.reachable_files.slice() {
+        let source_index = source_index.get();
 
         if !seen_sources.is_set(source_index as usize) {
             continue;
@@ -430,6 +429,17 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         }
 
         j.push_static(b"\n    }");
+    }
+
+    if cfg!(debug_assertions) {
+        for source_index in c.graph.reachable_files.slice() {
+            seen_sources.unset(source_index.get() as usize);
+        }
+        debug_assert_eq!(
+            seen_sources.count(),
+            0,
+            "a chunk holds a file that is not in reachable_files"
+        );
     }
 
     j.push_static(b"\n  },\n  \"outputs\": {");

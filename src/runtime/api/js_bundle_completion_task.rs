@@ -3,7 +3,6 @@
 use bun_options_types::TargetExt as _;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use std::io::Write as _;
 use std::sync::Arc;
 
 use bun_alloc::Arena;
@@ -864,6 +863,7 @@ impl JSBundleCompletionTask {
     ) -> bun_bundler::Result<&'a JSBundlerConfig> {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
+        transpiler.options.env.disable_stated = config.env_disable_stated;
         // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
         // its set, so clone rather than alias `config.features`.
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
@@ -872,52 +872,6 @@ impl JSBundleCompletionTask {
         }
 
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();
-        // Convert API JSX config back to options.JSX.Pragma
-        let jsx_import = &config.jsx.import_source;
-        let default_factory = options::jsx::MemberList::Static(options::jsx::defaults::FACTORY);
-        let default_fragment = options::jsx::MemberList::Static(options::jsx::defaults::FRAGMENT);
-        transpiler.options.jsx = options::jsx::Pragma {
-            factory: options::jsx::Pragma::member_list_to_components_if_different(
-                &default_factory,
-                &config.jsx.factory,
-            )
-            .unwrap_or(default_factory),
-            fragment: options::jsx::Pragma::member_list_to_components_if_different(
-                &default_fragment,
-                &config.jsx.fragment,
-            )
-            .unwrap_or(default_fragment),
-            runtime: options::jsx::Runtime::from(config.jsx.runtime),
-            development: config.jsx.development,
-            package_name: if !jsx_import.is_empty() {
-                std::borrow::Cow::Owned(jsx_import.to_vec())
-            } else {
-                std::borrow::Cow::Borrowed(b"react".as_slice())
-            },
-            classic_import_source: if !jsx_import.is_empty() {
-                std::borrow::Cow::Owned(jsx_import.to_vec())
-            } else {
-                std::borrow::Cow::Borrowed(b"react".as_slice())
-            },
-            side_effects: config.jsx.side_effects,
-            parse: true,
-            import_source: options::jsx::ImportSource {
-                development: if !jsx_import.is_empty() {
-                    let mut v = Vec::with_capacity(jsx_import.len() + 16);
-                    let _ = write!(&mut v, "{}/jsx-dev-runtime", bstr::BStr::new(jsx_import));
-                    std::borrow::Cow::Owned(v)
-                } else {
-                    std::borrow::Cow::Borrowed(options::jsx::defaults::IMPORT_SOURCE_DEV)
-                },
-                production: if !jsx_import.is_empty() {
-                    let mut v = Vec::with_capacity(jsx_import.len() + 12);
-                    let _ = write!(&mut v, "{}/jsx-runtime", bstr::BStr::new(jsx_import));
-                    std::borrow::Cow::Owned(v)
-                } else {
-                    std::borrow::Cow::Borrowed(options::jsx::defaults::IMPORT_SOURCE)
-                },
-            },
-        };
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.loaders =
             options::loaders_from_transform_options(config.loaders.as_ref(), config.target)?;
@@ -988,6 +942,7 @@ impl JSBundleCompletionTask {
             config.deprecated_namespace_object_setters;
         transpiler.options.tree_shaking_override = config.tree_shaking;
         transpiler.options.css_chunking = config.css_chunking;
+        transpiler.options.css_target = config.css_target;
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
         transpiler.options.module_preload = config.module_preload;

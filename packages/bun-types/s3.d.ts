@@ -89,13 +89,6 @@ declare module "bun" {
      * @returns Number of bytes written or a Promise resolving to the number of bytes
      */
     end(error?: Error): number | Promise<number>;
-
-    /**
-     * Get the stat of the file.
-     *
-     * @returns Promise resolving to the file stats
-     */
-    stat(): Promise<import("node:fs").Stats>;
   }
 
   /**
@@ -196,6 +189,7 @@ declare module "bun" {
     /**
      * The S3-compatible service endpoint URL.
      * Defaults to `S3_ENDPOINT` or `AWS_ENDPOINT` environment variables.
+     * An endpoint without a host, such as `http://` or `file://localhost`, throws `ERR_INVALID_ARG_TYPE`.
      *
      * @example
      * ```ts
@@ -618,7 +612,6 @@ declare module "bun" {
      * }
      * ```
      */
-    readonly readable: ReadableStream<Uint8Array<ArrayBuffer>>;
     stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
 
     /**

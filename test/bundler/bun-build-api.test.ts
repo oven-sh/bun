@@ -694,6 +694,26 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.each([
+    [1, "Expected cssTarget to be a string or an array of strings"],
+    [null, "Expected cssTarget to be a string or an array of strings"],
+    [["chrome120", 1], "Expected cssTarget to be a string or an array of strings"],
+    [[], "Expected cssTarget to have at least one target"],
+    ["", 'Invalid cssTarget ""'],
+    ["chrome", 'Invalid cssTarget "chrome"'],
+    ["chrome120,", 'Invalid cssTarget ""'],
+    ["chrome120,node20", 'Invalid cssTarget "node20"'],
+    ["safari16.", 'Invalid cssTarget "safari16."'],
+    ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
+    ["chrome65536", 'Invalid cssTarget "chrome65536"'],
+    ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],
+    ["es2014", 'Invalid cssTarget "es2014"'],
+    ["es2024", 'Invalid cssTarget "es2024"'],
+    ["esnext1", 'Invalid cssTarget "esnext1"'],
+  ])("cssTarget: %j throws", (cssTarget, message) => {
+    expect(() => Bun.build({ entrypoints: ["hello"], cssTarget } as any)).toThrow(message);
+  });
+
   test("returns errors properly", async () => {
     Bun.gc(true);
     const build = await buildNoThrow({
@@ -976,6 +996,41 @@ describe("Bun.build", () => {
     expect(blob.sourcemap).toBe(null);
     Bun.gc(true);
   });
+
+  test.concurrent("BuildArtifact paths of 9 entry points in one directory start at that directory", async () => {
+    const names = Array.from({ length: 9 }, (_, i) => `page${i}`);
+    using dir = tempDir(
+      "build-artifact-paths-nine-entry-points",
+      Object.fromEntries(names.map(name => [`pages/${name}.ts`, `console.log("${name}");`])),
+    );
+    const build = await Bun.build({
+      entrypoints: names.map(name => path.join(String(dir), "pages", `${name}.ts`)),
+    });
+    expect(build.outputs.map(output => output.path).sort()).toEqual(names.map(name => `./${name}.js`));
+  });
+
+  test.concurrent(
+    "more than 8 plugin entry points in a missing directory are named from the working directory",
+    async () => {
+      const names = Array.from({ length: 9 }, (_, i) => `no-such-directory/route${i}.js`);
+      const result = await Bun.build({
+        entrypoints: names,
+        plugins: [
+          {
+            name: "routes",
+            setup(builder) {
+              builder.onResolve({ filter: /^no-such-directory\// }, args => ({ path: args.path, namespace: "routes" }));
+              builder.onLoad({ filter: /.*/, namespace: "routes" }, args => ({
+                contents: `console.log(${JSON.stringify(args.path)});`,
+                loader: "js",
+              }));
+            },
+          },
+        ],
+      });
+      expect(result.outputs.map(output => output.path.replaceAll("\\", "/")).sort()).toEqual(names);
+    },
+  );
 
   test("BuildArtifact properties sourcemap", async () => {
     Bun.gc(true);
@@ -2447,6 +2502,37 @@ export { greeting };`,
   });
 });
 
+describe("jsx option", () => {
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+
+  // https://github.com/oven-sh/bun/issues/15844
+  test("an option that jsx states is not taken from the tsconfig.json of the project", async () => {
+    const dir = tempDirWithFiles("jsx-option-over-tsconfig", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsxdev", jsxImportSource: "from-tsconfig" } }),
+      "m.jsx": `console.log(<div />);`,
+    });
+    const fromPackage = (source: string) =>
+      `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
+    process.chdir(dir);
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], jsx });
+      return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
+    };
+    expect({
+      classic: await build({ runtime: "classic", factory: "stated" }),
+      importSource: await build({ importSource: "stated" }),
+      // tsconfig.json still decides what `jsx` does not state.
+      factoryAlone: await build({ factory: "stated" }),
+    }).toEqual({
+      classic: `console.log(/* @__PURE__ */ stated("div", null));`,
+      importSource: fromPackage("stated"),
+      factoryAlone: fromPackage("from-tsconfig"),
+    });
+  });
+});
+
 // On release builds mimalloc's large-allocation arenas make RSS growth too
 // non-deterministic to draw a clean line between "leaking" and "not leaking"
 // for this path. Under debug/ASAN the allocator behaviour is stable enough to
@@ -3538,3 +3624,91 @@ test.skipIf(!isWindows)(
     expect(outputs.map(output => path.normalize(output.path)).sort()).toEqual(["img\\logo.png", "index.js"]);
   },
 );
+
+// Sloppy mode code can hold syntax that strict mode code cannot, for example a `with` statement.
+// Only the linker knows if the output file that holds a sloppy file is strict mode code as a whole.
+test.concurrent("sloppy-only syntax in a strict output file is an error that says why the file is strict", async () => {
+  using dir = tempDir("build-sloppy-only-syntax", {
+    "strict.js": `"use strict";\nconsole.log(require("./dep.cjs"));\n`,
+    "sloppy.js": `console.log(require("./dep.cjs"));\n`,
+    "dep.cjs": `var scope = { value: 1 };\nwith (scope) module.exports = value;\n`,
+    "module-tag.html": `<!doctype html><script type="module" src="./page.js"></script>`,
+    // Bun prints one module script for the scripts of a page, also for a tag that has no type.
+    "classic-tag.html": `<!doctype html><script src="./dep.cjs"></script>`,
+    "page.js": `import value from "./dep.cjs";\nconsole.log(value);\n`,
+  });
+  const at = (position: { file: string; line: number; column: number } | null) =>
+    position && [path.basename(position.file), position.line, position.column].join(":");
+  const logs = async (entry: string, options: Omit<Bun.BuildConfig, "entrypoints">) => {
+    const build = await Bun.build({ entrypoints: [join(String(dir), entry)], throw: false, ...options });
+    return build.logs.map(log => ({
+      message: log.message,
+      at: at(log.position),
+      notes: log.notes.map(note => ({ message: note.message, at: at(note.position) })),
+    }));
+  };
+  const inStrictMode = (message: string, at: string | null) => [
+    { message: "With statements cannot be used in strict mode", at: "dep.cjs:2:1", notes: [{ message, at }] },
+  ];
+
+  // The ESM output of a CommonJS entry point ends with `export default`, so only a module loader takes it.
+  expect(await logs("sloppy.js", { format: "esm" })).toEqual([
+    {
+      message: "With statements cannot be used with the ESM output format due to strict mode",
+      at: "dep.cjs:2:1",
+      notes: [
+        {
+          message:
+            'This output file has an "import" or "export" statement, so it loads only as an ECMAScript module, which is strict mode code.',
+          at: null,
+        },
+      ],
+    },
+  ]);
+  // This output has no `import` and no `export` statement. It also loads as a script, where a `with` statement runs.
+  expect(await logs("page.js", { format: "esm" })).toEqual([]);
+  const entryDirective = 'The "use strict" directive of the entry point makes the whole bundle strict mode code:';
+  expect(await logs("strict.js", { format: "cjs" })).toEqual(inStrictMode(entryDirective, "strict.js:1:1"));
+  const bannerDirective = 'The "use strict" directive of the banner makes the whole bundle strict mode code.';
+  expect(await logs("sloppy.js", { format: "cjs", banner: '"use strict";' })).toEqual(
+    inStrictMode(bannerDirective, null),
+  );
+  const moduleScript =
+    'Bun loads the scripts of an HTML file with one <script type="module">, which is strict mode code.';
+  for (const format of ["esm", "iife"] as const) {
+    expect(await logs("module-tag.html", { format })).toEqual(inStrictMode(moduleScript, "module-tag.html:-1:-1"));
+    expect(await logs("classic-tag.html", { format })).toEqual(inStrictMode(moduleScript, "classic-tag.html:-1:-1"));
+  }
+  const bunModule =
+    'Bun runs this bundle as an ECMAScript module, which is strict mode code. For the "bun" target, only the "cjs" output format is not a module.';
+  for (const format of ["esm", "iife"] as const) {
+    expect(await logs("sloppy.js", { format, target: "bun" })).toEqual(inStrictMode(bunModule, null));
+  }
+
+  expect(await logs("sloppy.js", { format: "cjs" })).toEqual([]);
+  expect(await logs("sloppy.js", { format: "iife" })).toEqual([]);
+  expect(await logs("sloppy.js", { format: "cjs", target: "bun" })).toEqual([]);
+});
+
+test.concurrent("an error about a named import points at the imported name, not at its local alias", async () => {
+  using dir = tempDir("build-import-alias-position", {
+    "entry.mjs": `import { missing as localName } from "./mod.mjs";\nconsole.log(localName);\n`,
+    "mod.mjs": `export const present = 1;\n`,
+  });
+  const build = await Bun.build({ entrypoints: [join(String(dir), "entry.mjs")], throw: false });
+  expect(
+    build.logs.map(log => ({
+      message: log.message,
+      line: log.position?.line,
+      column: log.position?.column,
+      length: log.position?.length,
+    })),
+  ).toEqual([
+    {
+      message: expect.stringMatching(/^No matching export in ".*mod\.mjs" for import "missing"$/),
+      line: 1,
+      column: 10,
+      length: 7,
+    },
+  ]);
+});

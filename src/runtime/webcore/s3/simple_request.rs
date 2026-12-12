@@ -13,11 +13,12 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_s3_signing::acl::ACL;
 use bun_s3_signing::credentials::{S3Credentials, SignOptions, SignResult};
-use bun_s3_signing::error::{ErrorCodeAndMessage, S3Error, get_sign_error_code_and_message};
+use bun_s3_signing::error::{ErrorCodeAndMessage, S3Error};
 use bun_s3_signing::storage_class::StorageClass;
 use bun_s3_signing::upload::{NO_UPLOAD_ID, Request};
 use bun_url::URL;
 
+use crate::webcore::s3::client::error_jsc::sign_error_code_and_message;
 use crate::webcore::s3::multipart::NetworkSink;
 use crate::webcore::s3::{list_objects, xml_response};
 
@@ -550,7 +551,7 @@ pub(crate) fn execute_simple_s3_request(
             // options.range drops here automatically
             drop(options.range);
             let ErrorCodeAndMessage { code, message } =
-                get_sign_error_code_and_message(sign_err.into());
+                sign_error_code_and_message(sign_err.into());
             return callback.refuse(context, S3Error { code, message });
         }
     };

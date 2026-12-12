@@ -117,6 +117,9 @@ pub struct BundleV2<'a> {
     /// If false we can skip TLA validation and propagation.
     pub(crate) has_any_top_level_await_modules: bool,
 
+    /// `Ast::sloppy_only_syntax` of each file that has any, with the source index of the file.
+    pub(crate) sloppy_only_syntax: Vec<(IndexInt, bun_alloc::AstVec<bun_ast::SloppyOnlySyntax>)>,
+
     /// Barrel optimization: tracks which exports have been requested from each
     /// module encountered during barrel BFS. Keys are source indices. Values
     /// track requested export names for deduplication and cycle detection.
@@ -1767,6 +1770,7 @@ pub mod bv2_impl {
             let mut ct = Transpiler::for_worker(this_transpiler, arena, this_transpiler.log());
 
             ct.options.target = Target::Browser;
+            ct.options.take_back_defines_left_to_runtime();
             // Don't inherit SSR mode from the server target: the SSR pass
             // drops hook setter bindings, which is invalid for browser code.
             if ct.options.react_compiler.is_ssr() {
@@ -2718,6 +2722,7 @@ pub mod bv2_impl {
                 drain_defer_task: DeferredBatchTask::default(),
                 asynchronous: false,
                 has_any_top_level_await_modules: false,
+                sloppy_only_syntax: Vec::new(),
                 requested_exports: Vec::new(),
             });
             if let Some(bo) = bake_options {
@@ -5630,7 +5635,43 @@ pub mod bv2_impl {
         only_records.is_none_or(|only| only.binary_search(&(record_index as u32)).is_ok())
     }
 
+    /// `url(/logo.png)` or `@import "/reset.css"`.
+    fn is_root_relative_css_url(importer: Loader, record: &ImportRecord) -> bool {
+        importer == Loader::Css
+            && record.kind != ImportKind::Composes
+            && record.path.text.starts_with(b"/")
+    }
+
     impl<'a> BundleV2<'a> {
+        fn resolve_specifier(
+            &mut self,
+            target: Target,
+            source_dir: &[u8],
+            importer: Loader,
+            record: &ImportRecord<'a>,
+        ) -> Result<_resolver::Result<'a>, _resolver::Error> {
+            let heap = self.graph.heap;
+            let resolver = &mut self.transpiler_for_target(target).resolver;
+            let specifier = record.path.text;
+            // `<link rel="stylesheet" href="#x">` names a part of the page, like `url(#x)`.
+            let kind = match record.kind {
+                ImportKind::At if importer == Loader::Html && specifier.starts_with(b"#") => {
+                    ImportKind::Url
+                }
+                kind => kind,
+            };
+            match resolver.resolve_with_framework(source_dir, specifier, kind) {
+                // From the same root as in an HTML file.
+                Err(_resolver::Error::ModuleNotFound)
+                    if is_root_relative_css_url(importer, record) =>
+                {
+                    let from_root = heap.alloc_slice_copy(&[b".", specifier].concat());
+                    resolver.resolve(Fs::FileSystem::get().top_level_dir(), from_root, kind)
+                }
+                result => result,
+            }
+        }
+
         /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
         /// Skips records that are already resolved (valid source_index), unused, or internal.
         /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
@@ -5961,14 +6002,7 @@ pub mod bv2_impl {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
                         PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
-                        _ => self
-                            .transpiler_for_target(target)
-                            .resolver
-                            .resolve_with_framework(
-                                source_dir,
-                                import_record.path.text,
-                                import_record.kind,
-                            ),
+                        _ => self.resolve_specifier(target, source_dir, loader, import_record),
                     };
                     match resolved {
                         Ok(r) => break r,
@@ -5985,6 +6019,16 @@ pub mod bv2_impl {
                             // Only perform directory busting when hot-reloading is enabled
                             if err == _resolver::Error::ModuleNotFound {
                                 if self.bun_watcher.is_some() {
+                                    let from_root = is_root_relative_css_url(loader, import_record)
+                                        .then(|| {
+                                            bun_paths::Path::resolve(&[
+                                                Fs::FileSystem::get().top_level_dir(),
+                                                &import_record.path.text[1..],
+                                            ])
+                                        });
+                                    let specifier = from_root
+                                        .as_ref()
+                                        .map_or(import_record.path.text, |path| path);
                                     if !had_busted_dir_cache {
                                         bun_core::scoped_log!(
                                             watcher,
@@ -5998,7 +6042,7 @@ pub mod bv2_impl {
                                             .resolver
                                             .bust_dir_cache_from_specifier(
                                                 source.path.text,
-                                                import_record.path.text,
+                                                specifier,
                                                 import_record.kind,
                                             )
                                         {
@@ -6011,7 +6055,7 @@ pub mod bv2_impl {
                                         dev.track_resolution_failure(
                                             source.path.text,
                                             &_resolver::path_of_specifier(
-                                                import_record.path.text,
+                                                specifier,
                                                 import_record.kind,
                                             ),
                                             ctx.target.bake_graph(), // use the source file target not the altered one
@@ -6020,6 +6064,20 @@ pub mod bv2_impl {
                                         .expect("oom");
                                     }
                                 }
+                            }
+
+                            if err == _resolver::Error::ModuleNotFound
+                                && is_root_relative_css_url(loader, import_record)
+                            {
+                                log.add_range_warning_fmt(
+                                    Some(source),
+                                    import_record.range,
+                                    format_args!(
+                                        "Could not resolve: \"{}\". The browser loads it from the root of the site. Mark it as external to hide this warning",
+                                        bstr::BStr::new(&import_record.path.text)
+                                    ),
+                                );
+                                continue 'outer;
                             }
 
                             // Disable failing packages from being printed.
@@ -6986,6 +7044,16 @@ pub mod bv2_impl {
 
                     this.has_any_top_level_await_modules = this.has_any_top_level_await_modules
                         || !result.ast.top_level_await_keyword.is_empty();
+
+                    if !result.sloppy_only_syntax.is_empty() {
+                        this.sloppy_only_syntax.push((
+                            result.source.index.0,
+                            core::mem::replace(
+                                &mut result.sloppy_only_syntax,
+                                bun_alloc::AstAlloc::vec(),
+                            ),
+                        ));
+                    }
 
                     // Warning: `input_files` and `ast` arrays may resize in this function call
                     // It is not safe to cache slices from them.

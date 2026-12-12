@@ -253,8 +253,6 @@ impl<'arena> BundledAst<'arena> {
         bump: &'arena bun_alloc::Arena,
         source: &bun_ast::Source,
         mime_type_: Option<&[u8]>,
-        unique_key: Option<&[u8]>,
-        force_inline: bool,
     ) {
         {
             // `by_extension` returns an owned MimeType whose `.value` is a Cow; bind it
@@ -269,13 +267,6 @@ impl<'arena> BundledAst<'arena> {
                 &mime_type_owned.value
             };
             let contents: &[u8] = &source.contents;
-            // TODO: make this configurable
-            const COPY_THRESHOLD: usize = 128 * 1024; // 128kb
-            let should_copy =
-                !force_inline && contents.len() >= COPY_THRESHOLD && unique_key.is_some();
-            if should_copy {
-                return;
-            }
             self.url_for_css = 'url_for_css: {
                 // Encode as base64
                 let encode_len = bun_base64::encode_len(contents);

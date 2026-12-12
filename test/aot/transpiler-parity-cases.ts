@@ -52,7 +52,6 @@ const checkerSpeaksFirst = "the program is refused, in the words of the type che
 const untypedParameters = "TS7006: the parameters of the decorator have no types";
 const dynamicImport = "bundler > dynamic_import_dce/";
 const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
-const storeThrows = "as under `bun run`, a store to the object of a module throws, and in a bundle it doesn't";
 const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
 const requiredAgain =
   "an ES module is required while a require() runs it: a read in the dead zone throws, where `bun run` gives an empty object";
@@ -118,8 +117,6 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${dynamicImport}NoSplitThenableImportee`]: callsThen,
     [`${dynamicImport}ElideThenExport_esm`]: callsThen,
     [`${dynamicImport}ElideThenExport_esmMinify`]: callsThen,
-    [`${dynamicImport}InlineAwaitDotAssignBails`]: storeThrows,
-    [`${dynamicImport}InlineConstNsAssignBails`]: storeThrows,
     [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esm`]: deadZone,
     [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esmMinify`]: deadZone,
     [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esm`]: requiredAgain,

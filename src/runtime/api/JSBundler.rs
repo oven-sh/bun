@@ -139,6 +139,7 @@ pub(crate) mod js_bundler {
         /// Path to write markdown metafile (if specified via metafile object) - TEST: moved here
         pub(crate) metafile_markdown_path: OwnedString,
         pub(crate) css_chunking: bool,
+        pub(crate) css_target: Option<bun_css::Browsers>,
         /// `minChunkSize`: see `BundleOptions::min_chunk_size`.
         pub(crate) min_chunk_size: Option<u64>,
         /// `foldChunksForTesting`, read only where `bun:internal-for-testing` resolves: see `BundleOptions::fold_chunks`.
@@ -154,6 +155,8 @@ pub(crate) mod js_bundler {
         pub(crate) throw_on_error: bool,
         pub(crate) env_behavior: api::DotEnvBehavior,
         pub(crate) env_prefix: OwnedString,
+        /// `env` is "disable", false, null or 0. An absent `env` has the same `env_behavior`.
+        pub(crate) env_disable_stated: bool,
         pub(crate) compile: Option<CompileOptions>,
         /// In-memory files that can be used as entrypoints or imported.
         /// These files do not need to exist on disk.
@@ -184,9 +187,9 @@ pub(crate) mod js_bundler {
                 jsx: api::Jsx {
                     factory: Box::default(),
                     fragment: Box::default(),
-                    runtime: api::JsxRuntime::Automatic,
+                    runtime: api::JsxRuntime::_none,
                     import_source: Box::default(),
-                    development: true, // Default to development mode like old Pragma
+                    development: None,
                     ..Default::default()
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
@@ -196,7 +199,7 @@ pub(crate) mod js_bundler {
                 no_macros: false,
                 ignore_dce_annotations: false,
                 emit_dce_annotations: None,
-                deprecated_namespace_object_setters: true,
+                deprecated_namespace_object_setters: false,
                 tree_shaking: None,
                 names: Names::default(),
                 external: StringSet::default(),
@@ -214,6 +217,7 @@ pub(crate) mod js_bundler {
                 metafile_json_path: OwnedString::default(),
                 metafile_markdown_path: OwnedString::default(),
                 css_chunking: false,
+                css_target: None,
                 min_chunk_size: None,
                 fold_chunks: true,
                 module_preload: true,
@@ -225,6 +229,7 @@ pub(crate) mod js_bundler {
                 throw_on_error: true,
                 env_behavior: api::DotEnvBehavior::Disable,
                 env_prefix: OwnedString::default(),
+                env_disable_stated: false,
                 compile: None,
                 files: FileMap::default(),
                 metafile: false,
@@ -1140,6 +1145,7 @@ pub(crate) mod js_bundler {
                             "env must be 'inline', 'disable', or a string with a '*' character"
                         )));
                     }
+                    this.env_disable_stated = this.env_behavior == api::DotEnvBehavior::Disable;
                 }
             }
 
@@ -1168,7 +1174,7 @@ pub(crate) mod js_bundler {
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
                         if let Some(dev) = runtime.development {
-                            this.jsx.development = dev;
+                            this.jsx.development = Some(dev);
                         }
                     } else {
                         return Err(global_this.throw_invalid_arguments(format_args!(
@@ -1195,7 +1201,7 @@ pub(crate) mod js_bundler {
                 }
 
                 if let Some(dev) = jsx_value.get_boolean_loose(global_this, "development")? {
-                    this.jsx.development = dev;
+                    this.jsx.development = Some(dev);
                 }
 
                 if let Some(val) = jsx_value.get_boolean_loose(global_this, "sideEffects")? {
@@ -1352,6 +1358,39 @@ pub(crate) mod js_bundler {
                         "Expected conditions to be an array of strings"
                     )));
                 }
+            }
+
+            if let Some(css_target) = config.get(global_this, "cssTarget")? {
+                let mut browsers = bun_css::Browsers::default();
+                let mut add = |value: JSValue| -> JsResult<()> {
+                    if !value.is_string() {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected cssTarget to be a string or an array of strings"
+                        )));
+                    }
+                    let value = value.to_utf8(global_this)?;
+                    browsers.add_targets(value.slice()).map_err(|target| {
+                        global_this.throw_invalid_arguments(format_args!(
+                            "Invalid cssTarget {}. {}",
+                            bun_core::fmt::quote(target),
+                            bun_css::targets::EXPECTED_TARGET
+                        ))
+                    })
+                };
+                if css_target.js_type().is_array() {
+                    let mut iter = css_target.array_iterator(global_this)?;
+                    if iter.len == 0 {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected cssTarget to have at least one target"
+                        )));
+                    }
+                    while let Some(value) = iter.next()? {
+                        add(value)?;
+                    }
+                } else {
+                    add(css_target)?;
+                }
+                this.css_target = Some(browsers);
             }
 
             // `compile.aot`, which is read further down, derives the root from the expanded entry points.

@@ -1,7 +1,7 @@
 use core::cmp::Ordering;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
-use bun_core::String as BunString;
+use bun_core::{String as BunString, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_ptr::RefPtr;
@@ -83,8 +83,16 @@ impl BlockList {
         end: JsLocal<'_>,
         family: JsLocal<'_>,
     ) -> JsResult<()> {
-        let global = cx.global();
-        let (start_js, end_js, mut family_js) = (start.to_js(), end.to_js(), family.to_js());
+        self.add_range_from(cx.global(), start.to_js(), end.to_js(), family.to_js())
+    }
+
+    fn add_range_from(
+        &self,
+        global: &JSGlobalObject,
+        start_js: JSValue,
+        end_js: JSValue,
+        mut family_js: JSValue,
+    ) -> JsResult<()> {
         if family_js.is_undefined() {
             family_js = global.common_strings().ipv4_lower();
         }
@@ -110,9 +118,16 @@ impl BlockList {
         prefix: JsLocal<'_>,
         family: JsLocal<'_>,
     ) -> JsResult<()> {
-        let global = cx.global();
-        let (network_js, prefix_js, mut family_js) =
-            (network.to_js(), prefix.to_js(), family.to_js());
+        self.add_subnet_from(cx.global(), network.to_js(), prefix.to_js(), family.to_js())
+    }
+
+    fn add_subnet_from(
+        &self,
+        global: &JSGlobalObject,
+        network_js: JSValue,
+        prefix_js: JSValue,
+        mut family_js: JSValue,
+    ) -> JsResult<()> {
         if family_js.is_undefined() {
             family_js = global.common_strings().ipv4_lower();
         }
@@ -256,6 +271,97 @@ impl BlockList {
             }
         }
         false
+    }
+
+    pub(crate) fn to_json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        self.get_rules(cx)
+    }
+
+    pub(crate) fn from_json(&self, cx: &mut JsScope<'_>, data: JsLocal<'_>) -> JsResult<()> {
+        let global = cx.global();
+        let mut data = data.to_js();
+        if data.is_string() {
+            data = BunString::from_js(data, global)?.to_js_by_parse_json(global)?;
+        }
+        let throw = |data| {
+            Err(global.throw_invalid_argument_type_value("data", "string or string[]", data))
+        };
+        if !data.is_array() {
+            return throw(data);
+        }
+        let mut rules: Vec<BunString> = Vec::new();
+        let mut items = data.array_iterator(global)?;
+        while let Some(item) = items.next()? {
+            if !item.is_string() {
+                return throw(data);
+            }
+            rules.push(BunString::from_js(item, global)?);
+        }
+        for rule in rules {
+            self.add_rule_from_text(cx, &rule.to_utf8())?;
+        }
+        Ok(())
+    }
+
+    /// Like Node, ignores what does not look like one of `rules`.
+    fn add_rule_from_text(&self, cx: &mut JsScope<'_>, rule: &[u8]) -> JsResult<()> {
+        let mut words = strings::split(rule, b" ");
+        let (Some(kind), Some(family), Some(value)) = (words.next(), words.next(), words.next())
+        else {
+            return Ok(());
+        };
+        let looks_valid = |address: &[u8]| match family {
+            b"IPv4" => {
+                let mut parts = 0;
+                strings::split(address, b".").all(|part| {
+                    parts += 1;
+                    matches!(part.len(), 1..=3) && part.iter().all(u8::is_ascii_digit)
+                }) && parts == 4
+            }
+            _ => {
+                !address.is_empty()
+                    && address
+                        .iter()
+                        .all(|c| c.is_ascii_hexdigit() || matches!(c, b':' | b'.'))
+            }
+        };
+        let (first, second) = match kind {
+            b"Address:" => (value, None),
+            b"Range:" => match strings::split_once_char(value, b'-') {
+                Some((start, end)) if looks_valid(end) => (start, Some(end)),
+                _ => return Ok(()),
+            },
+            b"Subnet:" => match strings::split_once_char(value, b'/') {
+                Some((network, prefix))
+                    if matches!(prefix.len(), 1..=3) && prefix.iter().all(u8::is_ascii_digit) =>
+                {
+                    (network, Some(prefix))
+                }
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        if !matches!(family, b"IPv4" | b"IPv6") || !looks_valid(first) {
+            return Ok(());
+        }
+
+        let global = cx.global();
+        let string = |text: &[u8]| BunString::clone_utf8(text).into_js(global);
+        let (first, family) = (string(first)?, string(family)?);
+        match (kind, second) {
+            (b"Range:", Some(end)) => self.add_range_from(global, first, string(end)?, family),
+            (_, Some(prefix)) => {
+                // At most 999.
+                let prefix = prefix.iter().fold(0, |n, d| n * 10 + i32::from(d - b'0'));
+                self.add_subnet_from(global, first, JSValue::js_number(f64::from(prefix)), family)
+            }
+            (_, None) => {
+                self.add_rule(Rule::Addr(sockaddr_from_js(
+                    global, first, "address", family,
+                )?));
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn get_rules(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {

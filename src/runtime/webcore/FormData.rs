@@ -7,6 +7,7 @@ use bun_jsc::bindgen::{self, JsBytes, JsHeap};
 use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult};
 use bun_semver::{self, SlicedString};
 use bun_url::form_urlencoded;
+use std::borrow::Cow;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
@@ -18,7 +19,74 @@ declare_scope!(FormData, visible);
 
 pub(crate) struct FormData {}
 
-pub(crate) use bun_core::form_data::Encoding;
+/// What separates the parts of a multipart body. It is never empty.
+pub(crate) struct Boundary(Box<[u8]>);
+
+impl Boundary {
+    fn new(boundary: Cow<'_, [u8]>) -> Option<Boundary> {
+        (!boundary.is_empty()).then(|| Boundary(boundary.into()))
+    }
+}
+
+impl core::ops::Deref for Boundary {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The parser that `formData()` runs.
+pub(crate) enum Encoding {
+    URLEncoded,
+    Multipart(Boundary),
+}
+
+impl Encoding {
+    /// https://fetch.spec.whatwg.org/#dom-body-formdata: the essence of the MIME type of `content_type` chooses.
+    pub(crate) fn get(content_type: &[u8]) -> Option<Encoding> {
+        let leading = FormType::of(content_type);
+        // The name of a form type has no `,`, so only what follows it can make the value a list.
+        let unread = match leading {
+            Some((_, parameters)) => parameters,
+            // Too short for a list with a form type in it.
+            None if content_type.len() <= FormType::MULTIPART.len() => return None,
+            None => content_type,
+        };
+        let (form_type, parameters) = if strings::contains_char(unread, b',') {
+            FormType::of(MimeType::last_in_list(content_type)?)?
+        } else {
+            leading?
+        };
+        match form_type {
+            FormType::UrlEncoded => Some(Encoding::URLEncoded),
+            FormType::Multipart => {
+                let boundary = MimeType::parameter(parameters, b"boundary")?;
+                Boundary::new(boundary).map(Encoding::Multipart)
+            }
+        }
+    }
+}
+
+enum FormType {
+    UrlEncoded,
+    Multipart,
+}
+
+impl FormType {
+    const URL_ENCODED: &[u8] = b"application/x-www-form-urlencoded";
+    /// The shorter name of the two.
+    const MULTIPART: &[u8] = b"multipart/form-data";
+
+    /// The form type that is the essence of `mime_type`, and what follows it: nothing, or the text from the `;` on.
+    fn of(mime_type: &[u8]) -> Option<(FormType, &[u8])> {
+        if let Some(parameters) = MimeType::parameters_if_essence(mime_type, Self::URL_ENCODED) {
+            return Some((FormType::UrlEncoded, parameters));
+        }
+        MimeType::parameters_if_essence(mime_type, Self::MULTIPART)
+            .map(|parameters| (FormType::Multipart, parameters))
+    }
+}
 
 /// Raw slice into the input buffer. Not using `bun.Semver.String` because
 /// file bodies are binary data that can contain null bytes, which
@@ -52,9 +120,7 @@ impl FormData {
         encoding: &Encoding,
     ) -> JsResult<JSValue> {
         match encoding {
-            Encoding::URLEncoded => {
-                to_js_from_url_encoded_data(global, strings::without_utf8_bom(input))
-            }
+            Encoding::URLEncoded => to_js_from_url_encoded_data(global, input),
             Encoding::Multipart(boundary) => to_js_from_multipart_data(global, input, boundary)
                 .map_err(|err| match err {
                     crate::Error::JSError => JsError::Thrown,
@@ -79,7 +145,7 @@ pub(crate) fn from_bytes<'a>(
     if input.to_js().is_string() {
         return Ok(parse(heap, bytes, boundary)?);
     }
-    if boundary.is_none_or(<[u8]>::is_empty) && is_too_long(strings::without_utf8_bom(bytes)) {
+    if boundary.is_none_or(<[u8]>::is_empty) && is_too_long(bytes) {
         return Err(heap.string_too_long());
     }
     Ok(parse(heap, &try_copy(bytes)?, boundary)?)
@@ -95,9 +161,9 @@ fn try_copy(bytes: &[u8]) -> JsResult<Vec<u8>> {
 }
 
 fn parse(heap: &JsHeap<'_>, input: &[u8], boundary: Option<&[u8]>) -> JsResult<JSValue> {
-    let encoding = match boundary {
-        Some(boundary) if !boundary.is_empty() => Encoding::Multipart(Box::from(boundary)),
-        _ => Encoding::URLEncoded,
+    let encoding = match boundary.map(Cow::Borrowed).and_then(Boundary::new) {
+        Some(boundary) => Encoding::Multipart(boundary),
+        None => Encoding::URLEncoded,
     };
     // SAFETY: parsing runs no JavaScript, and nor does making the `FormData` or appending to it. An append that throws
     // ends the parse.
@@ -354,10 +420,6 @@ pub(crate) fn for_each_multipart_entry<C>(
                                 b'"' => {
                                     field_value = &field_value[..i];
                                     break;
-                                }
-                                b'\\' => {
-                                    i += (field_value.len() > i + 1 && field_value[i + 1] == b'"')
-                                        as usize;
                                 }
                                 // the spec requires a end quote, but some browsers don't send it
                                 _ => {}

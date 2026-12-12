@@ -88,8 +88,11 @@ pub enum AbsoluteFontWeight {
 impl AbsoluteFontWeight {
     // Payload (`CSSNumber`) first, then keyword variants.
     fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
-        if let Ok(n) = input.try_parse(CSSNumberFns::parse) {
-            return Ok(AbsoluteFontWeight::Weight(n));
+        if let Ok(weight) = input.try_parse(|i| match CSSNumberFns::parse(i)? {
+            weight @ 1.0..=1000.0 => Ok(weight),
+            _ => Err(i.new_custom_error(ParserError::invalid_value)),
+        }) {
+            return Ok(AbsoluteFontWeight::Weight(weight));
         }
         let location = input.current_source_location();
         let ident = input.expect_ident()?;
@@ -671,7 +674,7 @@ impl<'bump> Font<'bump> {
                 }
             }
 
-            final_size = FontSize::parse(input)?;
+            final_size = input.parse_non_negative(FontSize::parse)?;
             break;
         }
 
@@ -680,7 +683,7 @@ impl<'bump> Font<'bump> {
         }
 
         let line_height = if input.try_parse(|i| i.expect_delim(b'/')).is_ok() {
-            Some(LineHeight::parse(input)?)
+            Some(input.parse_non_negative(LineHeight::parse)?)
         } else {
             None
         };
@@ -868,18 +871,6 @@ impl<'bump> FontHandler<'bump> {
                 } else {
                     return false;
                 }
-            }
-            Property::Custom(val) => {
-                // `font` resets `font-kerning` and the like, so they stay behind a buffered `font`.
-                if self.has_shorthand
-                    && bun_core::strings::starts_with_case_insensitive_ascii(
-                        crate::VendorPrefix::strip_from(val.name.as_str()).1,
-                        b"font-",
-                    )
-                {
-                    self.flush(dest, context);
-                }
-                return false;
             }
             _ => return false,
         }

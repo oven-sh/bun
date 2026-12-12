@@ -2704,6 +2704,9 @@ it("process.execArgv", async () => {
     ["index.ts --bun -a -b -c", [], ["--bun", "-a", "-b", "-c"]],
     ["--bun index.ts index.ts", ["--bun"], ["index.ts"]],
     ["run -e bruh -b index.ts foo -a -b -c", ["-e", "bruh", "-b"], ["foo", "-a", "-b", "-c"]],
+    ["--title run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title run run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title --filter run index.ts foo", ["--title", "--filter"], ["foo"]],
   ];
 
   for (const [cmd, execArgv, argv] of fixtures) {
@@ -3846,4 +3849,292 @@ it("the EventEmitter methods that node:process exports act on process", async ()
   expect(received).toEqual(["hello"]);
   expect(ns.off("namespace-event", listener)).toBe(process);
   expect(process.listenerCount("namespace-event")).toBe(0);
+});
+
+it("a fatal uncaught exception exits before already-queued work runs", async () => {
+  using dir = tempDir("fatal-uncaught-order", {
+    "fatal.js": `
+      const fs = require("fs");
+      fs.stat(".", () => console.log("IO-CALLBACK-RAN"));
+      process.on("exit", (code) => console.log("EXIT-HANDLER code=" + code));
+      process.on("beforeExit", () => console.log("BEFORE-EXIT-RAN"));
+      setImmediate(() => console.log("IMMEDIATE-RAN"));
+      setTimeout(() => console.log("TIMER-RAN"), 0);
+      process.nextTick(() => { throw new Error("fatal"); });
+      process.nextTick(() => console.log("LATER-TICK-RAN"));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fatal.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.trim()).toBe("EXIT-HANDLER code=1");
+  expect(stderr).toContain("fatal");
+  expect(exitCode).toBe(1);
+});
+
+it("a handled uncaughtException keeps the event loop running", async () => {
+  using dir = tempDir("handled-uncaught-order", {
+    "handled.js": `
+      const fs = require("fs");
+      process.on("uncaughtException", (e) => console.log("HANDLED:" + e.message));
+      fs.stat(".", () => console.log("IO-CALLBACK-RAN"));
+      setTimeout(() => console.log("TIMER-RAN"), 0);
+      process.nextTick(() => { throw new Error("caught-me"); });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "handled.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const lines = stdout.trim().split(/\r?\n/).sort();
+  expect(lines).toEqual(["HANDLED:caught-me", "IO-CALLBACK-RAN", "TIMER-RAN"]);
+  expect(exitCode).toBe(0);
+});
+
+// Node ends the process at the report of an uncaught error that nothing takes: only 'exit' listeners run after it, and
+// the code is 1. The queued timer ends the process with code 3, so a build that goes on after the report fails here.
+describe("a native callback that throws with no 'uncaughtException' listener ends the process at the throw", () => {
+  const prelude = file => `
+    ${file.endsWith(".mjs") ? `import crypto from "node:crypto";` : `const crypto = require("node:crypto");`}
+    process.on("exit", code => console.log("exit", code, process.exitCode));
+    function boom(label) {
+      process.nextTick(() => console.log("TICK"));
+      setImmediate(() => console.log("IMMEDIATE"));
+      setTimeout(() => {
+        console.log("TIMER");
+        process.exit(3);
+      }, 0);
+      throw new Error(label);
+    }
+    setInterval(() => {}, 1e9);
+  `;
+  it.concurrent.each([
+    {
+      name: "under a pending top-level await",
+      file: "index.mjs",
+      body: `
+        crypto.randomBytes(8, () => boom("boom-pending-await"));
+        await new Promise(() => {});
+      `,
+      stdout: "exit 1 1\n",
+      stderr: "boom-pending-await",
+    },
+    {
+      name: "after the listener that took an earlier error removed itself",
+      file: "index.cjs",
+      body: `
+        process.on("uncaughtException", function listener(error) {
+          console.log("listener", error.message);
+          process.off("uncaughtException", listener);
+          crypto.randomBytes(8, () => boom("boom-second"));
+        });
+        crypto.randomBytes(8, () => {
+          throw new Error("first");
+        });
+      `,
+      stdout: "listener first\nexit 1 1\n",
+      stderr: "boom-second",
+    },
+    {
+      name: "with status 1 when process.exitCode was set before",
+      file: "index.cjs",
+      body: `
+        process.exitCode = 42;
+        crypto.randomBytes(8, () => boom("boom-exit-code"));
+      `,
+      stdout: "exit 1 1\n",
+      stderr: "boom-exit-code",
+    },
+  ])("$name", async ({ file, body, stdout: expected, stderr: message }) => {
+    using dir = tempDir("uncaught-ends-at-the-throw", { [file]: prelude(file) + body });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), file],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expected,
+      stderr: expect.stringContaining(message),
+      exitCode: 1,
+    });
+  });
+});
+
+it.each([undefined, "throw", "strict"])(
+  "an unhandled rejection fatal-exits with pending work (--unhandled-rejections=%s)",
+  async mode => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        ...(mode ? [`--unhandled-rejections=${mode}`] : []),
+        "-e",
+        `setInterval(() => console.log("TICK"), 5000); Promise.reject(new Error("rejected"))`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).not.toContain("TICK");
+    expect(stderr).toContain("rejected");
+    expect(exitCode).toBe(1);
+  },
+);
+
+// Bun's default mode prints an unhandled rejection and ends the process. It
+// does not ask the 'uncaughtException' listeners or the capture callback: that
+// is its difference from --unhandled-rejections=throw. Only 'exit' listeners
+// run after the report. The queued immediate ends the process with code 3.
+it.each([
+  {
+    name: "when nothing listens",
+    setup: "",
+    reason: `new Error("oops")`,
+    stderr: expect.stringContaining("error: oops"),
+  },
+  {
+    name: "and prints a reason that is not an error as it is",
+    setup: "",
+    reason: `{ plain: "object" }`,
+    stderr: expect.stringMatching(/^error\n\{\n  plain: "object",\n\}\n\nBun v/),
+  },
+  {
+    name: "and does not ask an 'uncaughtException' listener",
+    setup: `process.on("uncaughtException", e => console.log("uncaughtException", e.message));`,
+    reason: `new Error("oops")`,
+    stderr: expect.stringContaining("error: oops"),
+  },
+  {
+    name: "and does not ask the capture callback",
+    setup: `process.setUncaughtExceptionCaptureCallback(e => console.log("captured", e.message));`,
+    reason: `new Error("oops")`,
+    stderr: expect.stringContaining("error: oops"),
+  },
+  {
+    name: "under a pending top-level await",
+    setup: "",
+    reason: `new Error("oops")`,
+    tail: `await new Promise(() => {});`,
+    stderr: expect.stringContaining("error: oops"),
+  },
+])("a default-mode unhandled rejection ends the process $name", async ({ setup, reason, tail, stderr: errors }) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `${setup}
+       process.on("exit", code => console.log("exit", code, process.exitCode));
+       setImmediate(() => {
+         console.log("immediate");
+         process.exit(3);
+       });
+       Promise.reject(${reason});
+       ${tail ?? ""}`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 1 1\n", stderr: errors, exitCode: 1 });
+});
+
+// expect() from bun:test also works in a script. toThrow() reads the rejection
+// of an async function itself, so that rejection is not an uncaught error.
+it("expect(fn).toThrow() in a script reads the rejection of an async function", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `import { expect } from "bun:test";
+       expect(async () => { throw new Error("captured"); }).toThrow("captured");
+       console.log("after");`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "after\n", stderr: "", exitCode: 0 });
+});
+
+it.each(["reportError(new Error('boom'))", "target.dispatchEvent(new Event('x'))"])(
+  "%s returns, and the process ends with the turn of the event loop",
+  async statement => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const target = new EventTarget();
+         target.addEventListener("x", () => { throw new Error("boom"); });
+         target.addEventListener("x", () => console.log("another listener"));
+         process.on("exit", code => console.log("exit", code));
+         ${statement};
+         console.log("after");
+         setTimeout(() => { console.log("timer"); process.exit(3); }, 1e3);
+         await new Promise(() => {});`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe((statement.startsWith("target") ? "another listener\n" : "") + "after\nexit 1\n");
+    expect(stderr).toContain("error: boom");
+    expect(exitCode).toBe(1);
+  },
+);
+
+it("a listener's error ends a process that keeps on arming immediates", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const target = new EventTarget();
+       target.addEventListener("x", () => { throw new Error("boom"); });
+       let turns = 0;
+       function again() {
+         if (++turns === 1000) { console.log("ran on"); process.exit(3); }
+         setImmediate(again);
+       }
+       again();
+       setImmediate(() => target.dispatchEvent(new Event("x")));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("error: boom");
+  expect(exitCode).toBe(1);
+});
+
+it("an error that an 'exit' listener throws after the report gives code 1", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.on("exit", () => { throw new Error("second"); });
+       setTimeout(() => { throw new Error("first"); }, 1);`,
+    ],
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toMatch(/error: first[^]*error: second/);
+  expect(exitCode).toBe(1);
 });

@@ -151,7 +151,8 @@ function shapesSource() {
 // embedders): a hashbang line, CRLF line endings, U+2028/U+2029 both as line terminators and inside literals, U+FEFF as
 // whitespace, \u{...} escapes in identifiers, strings, templates and regular expressions (an identifier spelled with
 // escapes and spelled literally is one binding), line continuations, HTML-like comments, and the sloppy-only lexical
-// forms Bun's transpiler refuses: duplicate parameter names, legacy octal literals and octal string escapes. Also the
+// forms: duplicate parameter names, and the legacy octal literals and octal string escapes that Bun's transpiler prints
+// in another form. Also the
 // strict-mode contrast to records.js's sloppy section (block-scoped function declarations, unmapped arguments,
 // undefined this, eval's own scope), here rather than there because the bundler drops function-level "use strict"
 // directives. Line and column bookkeeping for all of these ends up in the cached functions' positions.
@@ -479,10 +480,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode acorn/dist/acorn.mjs": {
-          "js": "aa22cb20382fa5d66ff2ddd90817c0899f82b346bdd1da87dc9e193d203a0ce9",
+          "js": "ea834006ff8edd5858969210f7aa8b8cbfa73c112807f86adc5f6cb58defff23",
           "jsc": {
-            "bytes": 236672,
-            "sha256": "e6a1a4fbdcc56878e445c50403238b86d0f2b0311137569075103a2e125003fc",
+            "bytes": 236216,
+            "sha256": "ac4a2f1239b0bc295506ba9341b7d5e7a5566b32a28772781da7be005cdc8938",
           },
         },
         "bun build --bytecode all.js": {
@@ -507,24 +508,24 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
-          "js": "62afdf7895d0bf1ada5b0a9d3d5db79b9e68be7c593740b7beed57cf9beaf382",
+          "js": "b5cba993907551e503cfbaa354700ba8114cd129cb8fcabaa9bae87433fabdf9",
           "jsc": {
-            "bytes": 2209920,
-            "sha256": "aec39c6e2a2a09bcca89d4ea7964c9defeadd485f846e935a4e4c608243a165e",
+            "bytes": 2209416,
+            "sha256": "57d34a3b2d5436c8c0f292397115f1f346734242e945f210721c68564f9ad1be",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
-          "js": "d011b6c5105dad96f17aaf541c848b8d2be1b2e65a1de050112380352979bb6b",
+          "js": "43ebcc610c798fd023ccd899062e8b53646eda37d11257d2d92ceb0298011a1d",
           "jsc": {
-            "bytes": 239072,
-            "sha256": "fbd43aedb2cf48466cb80b6aa3a1b34db54182a58030d2528ebd5aaa87115298",
+            "bytes": 238600,
+            "sha256": "ade304e69a5bae9095c35d5f974225988c699cd22c70b44c720171eda0eeaf89",
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "0dfadfbf64ade596820ae6768247f9d068a6cceb198b725f8fa9ebc0afba6efc",
+          "js": "3275b8587a6b8c7afc544e61ad571f4a20be26e92eef04c0b2c8b6d6ca38a2db",
           "jsc": {
-            "bytes": 20987296,
-            "sha256": "01bc60a5d2b602d907869a84c769ae420d760644ee38c6abed71d163b220a25e",
+            "bytes": 20986856,
+            "sha256": "20a59e6efe014503308bc2cf83e016b6eee51399265abeba8638ef38c2f518fc",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

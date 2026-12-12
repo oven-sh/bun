@@ -1799,7 +1799,7 @@ static void callUpdateHook(void* cell, int operation, const char* schema, const 
     // SQLite goes on with the statement whatever happens here.
     if (auto* exception = scope.exception(); exception && !vm.hasPendingTerminationException()) [[unlikely]] {
         scope.clearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSC::JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, void());
     }
 }
@@ -2687,7 +2687,7 @@ void VersionSqlite3::finalizeOrphans(JSC::JSGlobalObject* globalObject)
         // An exception from a user function is unrelated to the current call, so report it instead of throwing it.
         if (auto* exception = scope.exception(); exception && !vm->hasPendingTerminationException()) [[unlikely]] {
             scope.clearException();
-            Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+            Bun__reportError(globalObject, JSC::JSValue::encode(exception));
         }
     }
     closeIfDrained();

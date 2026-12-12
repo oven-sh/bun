@@ -199,7 +199,7 @@ impl FileLowering<'_, '_, '_, '_> {
             });
         }
         let this_of_file: &[u8] = match self.inputs.modules.kind(self.file) {
-            _ if self.compiled.analysis.has_esm_syntax => b"null",
+            _ if self.compiled.analysis.has_esm_syntax => b"undefined",
             ModuleKind::CommonJs => b"exports",
             _ => b"undefined",
         };

@@ -77,6 +77,8 @@ router.match("/blog/my-cool-post");
 }
 ```
 
+When several files match a URL, the order is that of Next.js: segment by segment, static text wins over `[param]`, then `[...param]`, then `[[...param]]`. A `[param]` segment does not match an empty one, so `/blog/[slug].tsx` does not match `/blog`.
+
 The `.match()` method also accepts `Request` and `Response` objects; the router uses their `url` property to resolve the route.
 
 ```ts

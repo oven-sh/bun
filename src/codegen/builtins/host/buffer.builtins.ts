@@ -70,21 +70,13 @@ const constructed: b.FunctionField[] = [
     implementation: b.hostCall,
   },
   ...createdFrom(b.hostCall),
-  // Of any other object it makes the bytes as `new Uint8Array(value)` does: it goes over an iterable, or reads `length` and the elements, and makes a number of each.
-  // Uint8Array constructs that one for Buffer as new.target, so its Structure is not the one that instances of Buffer are made with.
+  // Any other value goes the way of Buffer.from(): it calls valueOf of an object, and goes on with what that answers, which may be an ArrayBuffer.
   {
-    args: { value: b.any, encoding: b.any.optional },
+    args: { value: b.any, encodingOrOffset: b.any.optional, length: b.any.optional },
     returns: b.instance("Buffer"),
     capability: "js",
     throws: true,
-    runsOnlyOperandCode: true,
-    uses: {
-      value: [
-        ...retainedByNativeCode,
-        b.runsTransitively("Iterate", "OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")),
-      ],
-      encoding: [...retainedByNativeCode, b.runs("ToPrimitive")],
-    },
+    uses: { value: retainedByNativeCode, encodingOrOffset: retainedByNativeCode, length: retainedByNativeCode },
     implementation: b.hostCall,
   },
 ];

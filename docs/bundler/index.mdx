@@ -380,6 +380,35 @@ When you use `target: "bun"` and `format: "cjs"` together, the bundler adds the 
   polyfill the `Bun` global or the built-in `bun:*` modules.
 </Card>
 
+### cssTarget
+
+The oldest browsers to compile CSS for. Bun rewrites the [CSS features](/bundler/css#syntax-lowering) that one of these browsers lacks, and keeps the others as written.
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ['./app.css'],
+      outdir: './out',
+      cssTarget: ['chrome120', 'firefox121', 'safari17.2'],
+    })
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./app.css --outdir ./out --css-target chrome120,firefox121,safari17.2
+    ```
+  </Tab>
+</Tabs>
+
+Each entry is one of these:
+
+- `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or `safari`, followed by a version
+- `es2015` to `es2023`, for the first browser versions that support that edition of ECMAScript
+- `esnext`, which names no browser. On its own, it turns the rewriting off.
+
+With `target: "browser"`, the default is `chrome111`, `edge111`, `firefox114`, `ios16.4` and `safari16.4`. With `target: "bun"` and `target: "node"`, the default is `esnext`. This option has no effect on JavaScript.
+
 ### format
 
 Specifies the module format of the generated bundles.
@@ -443,7 +472,7 @@ To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an im
 
 ### `jsx`
 
-Configures how JSX is compiled.
+Configures how JSX is compiled. An option that you set here wins over the same option in the `tsconfig.json` of your project. `tsconfig.json` still decides the options that you do not set.
 
 **Classic runtime example** (uses `factory` and `fragment`):
 
@@ -489,6 +518,16 @@ bun build ./app.tsx --outdir ./out
 ```
 
 </CodeGroup>
+
+**Development or production runtime** (`development`):
+
+With the automatic runtime, `development: true` makes `Bun.build()` emit `jsxDEV` calls and import `<importSource>/jsx-dev-runtime`. `development: false` makes it emit `jsx` calls and import `<importSource>/jsx-runtime`. The option has no effect with `runtime: "classic"`.
+
+When you do not set `development`, `Bun.build()` reads `"jsx"` from the `tsconfig.json` of the working directory, or from the file that the `tsconfig` option names. `"react-jsx"` selects the production runtime. Every other value selects the development runtime, and so does a directory without a `tsconfig.json`. A `tsconfig.json` in a parent directory or in `references` does not count.
+
+`NODE_ENV` goes before `development` and before `tsconfig.json`, in this order. A `define` of `process.env.NODE_ENV` to `"development"` selects the development runtime. `"production"`, in that `define` or in the environment, selects the production runtime. `NODE_ENV=development` in the environment selects the development runtime when no `define` sets `process.env.NODE_ENV`.
+
+On the command line, `bun build --production` selects the production runtime.
 
 ### splitting
 
@@ -758,6 +797,52 @@ console.log(process.env.BAZ);
 #### env: "disable"
 
 Disables environment variable injection entirely.
+
+When `target` is `"bun"` or `"node"`, `Bun.build` also keeps `process.env.NODE_ENV` and `process.env.BUN_ENV` as you wrote them. The bundle reads both variables when it runs.
+
+```ts title="build.ts" icon="/icons/typescript.svg"
+await Bun.build({
+  entrypoints: ["./index.ts"],
+  outdir: "./out",
+  target: "bun",
+  env: "disable",
+});
+```
+
+For the input below:
+
+```js title="input.js" icon="/icons/javascript.svg"
+console.log(process.env.NODE_ENV);
+```
+
+Bun generates the same line, so `NODE_ENV=production bun ./out/index.js` prints `production`:
+
+```js title="output.js" icon="/icons/javascript.svg"
+console.log(process.env.NODE_ENV);
+```
+
+In such a bundle:
+
+- Bun keeps both branches of a test on `NODE_ENV` or `BUN_ENV`, and resolves the `import` and `require()` calls in both branches.
+- With the automatic JSX runtime, Bun compiles JSX to `jsx` from the `jsx-runtime` of the import source, which is `react/jsx-runtime` by default. The production build of React has no `jsxDEV`. To get `jsxDEV`, set [`jsx.development`](#jsx) to `true` and run the build without `NODE_ENV=production`.
+
+A browser has no `process` object. So `env: "disable"` does not change these two variables in a bundle that a browser loads: `Bun.build` still replaces them with the mode of the build. The mode of the build is the `BUN_ENV` of the process that runs `Bun.build`, or else its `NODE_ENV`, or else `"development"`. A bundle that a browser loads is a bundle for `target: "browser"`, which is the default target, or the scripts of an `.html` file that a build for `bun` imports.
+
+With an `.html` import, the server reads its mode when it runs and the page has the mode of the build. Use the same mode for the build and for the server when the server renders markup that the page hydrates.
+
+To keep the two reads in a bundle for a browser, define each variable as itself and turn the development transform of JSX off. A browser throws `ReferenceError` when it runs such a read without a `process` object, so the page or the tool that consumes the bundle has to provide `process.env`:
+
+```ts title="build.ts" icon="/icons/typescript.svg"
+await Bun.build({
+  entrypoints: ["./index.ts"],
+  outdir: "./out",
+  define: {
+    "process.env.NODE_ENV": "process.env.NODE_ENV",
+    "process.env.BUN_ENV": "process.env.BUN_ENV",
+  },
+  jsx: { development: false },
+});
+```
 
 ### sourcemap
 
@@ -1547,7 +1632,9 @@ When code uses `React` itself as a value (`fn(React)`, `Object.keys(React)`, `co
 
 ### deprecatedNamespaceObjectSetters
 
-Default `true`. When Bun has to create a namespace object, each property gets a getter and a setter. The setter accepts `ns.foo = value` without throwing, but reads still return the module's binding. Set this to `false` to emit namespace objects with getters only, which a future Bun release will always do.
+Default `false`. When Bun has to create a namespace object, each property gets a getter only, so `ns.foo = value` throws a `TypeError` in strict mode, as it does for the namespace object of an ES module that isn't bundled.
+
+Set this to `true` to give each property a setter as well, as Bun did before version 1.5. The setter accepts `ns.foo = value` without throwing, but reads still return the module's binding. A future Bun release will remove this option.
 
 The namespace of a lifted CommonJS module isn't affected: it stands in for `module.exports`, so its setters assign the lifted bindings either way.
 
@@ -1557,13 +1644,13 @@ The namespace of a lifted CommonJS module isn't affected: it stands in for `modu
     await Bun.build({
       entrypoints: ['./index.tsx'],
       outdir: './out',
-      deprecatedNamespaceObjectSetters: false,
+      deprecatedNamespaceObjectSetters: true,
     })
     ```
   </Tab>
   <Tab title="CLI">
     ```bash terminal icon="terminal"
-    bun build ./index.tsx --outdir ./out --no-deprecated-namespace-object-setters
+    bun build ./index.tsx --outdir ./out --deprecated-namespace-object-setters
     ```
   </Tab>
 </Tabs>
@@ -1904,6 +1991,7 @@ interface BuildConfig {
   entrypoints: string[]; // list of file path
   outdir?: string; // output directory
   target?: Target; // default: "browser"
+  cssTarget?: string | string[]; // the oldest browsers to compile CSS for
   /**
    * Output module format. Top-level await is only supported for `"esm"`.
    *
@@ -1919,12 +2007,13 @@ interface BuildConfig {
    * JSX configuration object for controlling JSX transform behavior
    */
   jsx?: {
-    runtime?: "automatic" | "classic";
+    // "react", "react-jsx" and "react-jsxdev" are three of the names that "jsx" has in tsconfig.json
+    runtime?: "automatic" | "classic" | "react" | "react-jsx" | "react-jsxdev";
     importSource?: string;
     factory?: string;
     fragment?: string;
     sideEffects?: boolean;
-    development?: boolean;
+    development?: boolean; // default: false when the tsconfig.json of the working directory has "jsx": "react-jsx", else true
   };
   naming?:
     | string
@@ -1960,7 +2049,10 @@ interface BuildConfig {
    * Can be one of:
    * - `"inline"`: Injects environment variables into the bundled output by converting `process.env.FOO`
    *   references to string literals containing the actual environment variable values
-   * - `"disable"`: Disables environment variable injection entirely
+   * - `"disable"`: Disables environment variable injection entirely. When `target` is `"bun"` or `"node"`,
+   *   Bun also keeps `process.env.NODE_ENV` and `process.env.BUN_ENV` as written, and the bundle reads them
+   *   when it runs. In a bundle that a browser loads, Bun still replaces both with the mode of the build:
+   *   the `BUN_ENV` or `NODE_ENV` of the build process, or `"development"`.
    * - A string ending in `*`: Inlines environment variables that match the given prefix.
    *   For example, `"MY_PUBLIC_*"` will only include env vars starting with "MY_PUBLIC_"
    */
@@ -1983,9 +2075,10 @@ interface BuildConfig {
    */
   emitDCEAnnotations?: boolean;
   /**
-   * Emit a setter per property on bundled module namespace objects (default).
-   * @deprecated set to `false` for getter-only namespace objects; this becomes
-   * the only behavior in a future release.
+   * Emit a setter per property on bundled module namespace objects.
+   * @deprecated namespace objects are getter-only by default, and this option
+   * will be removed in a future release.
+   * @default false
    */
   deprecatedNamespaceObjectSetters?: boolean;
 
@@ -2066,7 +2159,8 @@ interface BuildConfig {
   dts?: boolean;
 
   /**
-   * Custom tsconfig.json file path to use for path resolution.
+   * Custom tsconfig.json file path. The build reads it in place of every tsconfig.json it
+   * would otherwise find, for `paths`, JSX and decorator settings.
    * Equivalent to `--tsconfig-override` in the CLI.
    */
   tsconfig?: string;

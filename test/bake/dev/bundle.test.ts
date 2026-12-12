@@ -1131,6 +1131,51 @@ devTest("importing bun on the client", {
     });
   },
 });
+// The browser loads the client bundle as a module script, so every file in it is strict mode code.
+devTest("sloppy-only syntax in a file for the browser is a build error", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import value from "./sloppy.cjs";
+      console.log(value);
+    `,
+    "sloppy.cjs": `
+      function f(a, a) { return a; }
+      with ({}) module.exports = f(1, 2);
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: [
+        'sloppy.cjs:1:15: error: Duplicate parameter "a" cannot be used in strict mode',
+        "sloppy.cjs:2:1: error: With statements cannot be used in strict mode",
+      ],
+    });
+  },
+});
+// The server runs each module in a closure of sloppy mode code.
+devTest("sloppy-only syntax in a file for the server", {
+  framework: minimalFramework,
+  files: {
+    "sloppy.cjs": `
+      function f(a, a) { return a; }
+      eval = 5;
+      module.exports = f(1, 2) + eval;
+    `,
+    "routes/index.ts": `
+      import value from "../sloppy.cjs";
+      export default function (req, meta) {
+        return new Response("value: " + value);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("value: 7");
+  },
+});
 devTest("import.meta.main", {
   files: {
     "index.html": emptyHtmlFile({
@@ -2029,9 +2074,8 @@ devTest("recovers from importing a file in a directory that can't be opened", {
   },
 });
 
-// Nested `:fullscreen` rules copy the body once per vendor prefix at each level, which the CSS
-// printer rejects. This only fails because the dev server prints and minifies with different targets.
-// If that changes, this test needs another stylesheet that fails to print.
+// Compiling nesting away writes the parent selector for each `&`. With two per level the printer
+// stops at its expansion limit.
 devTest("editing an @imported stylesheet recovers from a failed CSS print", {
   files: {
     "index.html": emptyHtmlFile({
@@ -2039,11 +2083,7 @@ devTest("editing an @imported stylesheet recovers from a failed CSS print", {
       body: "hello",
     }),
     "main.css": `@import "./child.css";\nbody { margin: 0; }\n`,
-    "child.css":
-      Array.from({ length: 30 }, (_, i) => `.x${i}:fullscreen {`).join("\n") +
-      "\ncolor: red;\n" +
-      Buffer.alloc(30, "}").toString() +
-      "\n",
+    "child.css": "&:is(.a, &.b) {\n".repeat(20) + "color: red;\n" + "}\n".repeat(20),
   },
   async test(dev) {
     await using c = await dev.client("/", {

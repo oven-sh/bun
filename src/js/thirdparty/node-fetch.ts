@@ -260,7 +260,7 @@ function toNodeFetchError(error) {
   // Native fetch() sets a numeric `errno` on a request that failed, and none on a bad argument.
   if (!(error instanceof TypeError) || typeof (error as any).errno !== "number") return error;
   const { code, path } = error as any;
-  const message = `request to ${path} failed, reason: ${error.message}`;
+  const message = `request to ${path} failed, reason: ${(error.cause as any)?.message ?? error.message}`;
   switch (code) {
     case "UnexpectedRedirect":
       return new FetchError(

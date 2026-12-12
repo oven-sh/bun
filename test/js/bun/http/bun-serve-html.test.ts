@@ -240,7 +240,7 @@ console.log("How...dashing?");
   text-align: center;
   max-width: 800px;
   margin: 2rem auto;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Noto Sans, Ubuntu, Cantarell, Helvetica Neue, sans-serif;
+  font-family: system-ui, sans-serif;
 }
 
 button {
@@ -2042,9 +2042,9 @@ test("you can have HTML imports apply to only specific methods outside of the de
   expect(response3.status).toBe(200);
   expect(await response3.text()).toBe("PATCH!");
 
-  expect(await (await fetch(server.url + "/boop")).text()).toEqual(htmlText);
-  expect(await (await fetch(server.url + "/boop", { method: "POST" })).text()).toEqual(htmlText);
-  expect(await (await fetch(server.url + "/boop", { method: "PATCH" })).text()).toBe(htmlText);
+  expect(await (await fetch(new URL("/boop", server.url))).text()).toEqual(htmlText);
+  expect(await (await fetch(new URL("/boop", server.url), { method: "POST" })).text()).toEqual(htmlText);
+  expect(await (await fetch(new URL("/boop", server.url), { method: "PATCH" })).text()).toBe(htmlText);
 });
 
 for (let development of [true, false, { hmr: false }]) {

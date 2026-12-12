@@ -63,8 +63,8 @@ export const anotherCallSuffix = "-another-call";
 export const ownCopiesSuffix = "-own-copies";
 export const fourCallersSuffix = "-four-callers";
 
-// At the top level of a file with an `import`, `this` is null in plain Bun and undefined in an executable; without one
-// it is an object in both. The transpiler knows which `this` is at the top level: in a module it prints null instead.
+// At the top level of a file with an `import`, `this` is undefined; without one it is an object. The transpiler knows
+// which `this` is at the top level: in a module it prints undefined instead.
 function usesTopLevelThis(text: string, extension: "js" | "ts"): boolean {
   const printer = new Bun.Transpiler({ loader: extension });
   const count = (printed: string) => printed.match(/\bthis\b/g)?.length ?? 0;

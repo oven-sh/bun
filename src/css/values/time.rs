@@ -45,7 +45,7 @@ impl Time {
         let location = input.current_source_location();
         let token = *input.next()?;
         match &token {
-            Token::Dimension(dim) => {
+            Token::Dimension(dim) if !(input.flags.non_negative() && dim.num.value < 0.0) => {
                 if bun_core::strings::eql_case_insensitive_ascii_check_length(b"s", dim.unit) {
                     Ok(Time::Seconds(dim.num.value))
                 } else if bun_core::strings::eql_case_insensitive_ascii_check_length(

@@ -915,7 +915,17 @@ impl FetchTasklet {
     fn traced(&mut self, mut err: BodyValueError) -> BodyValueError {
         if let Some(trace) = &mut self.trace {
             let is_abort = self.result.fail.is_none() || self.result.is_abort();
-            trace.remember_error(&self.global_this, err.to_js(&self.global_this), is_abort);
+            let global = &self.global_this;
+            let error = if let BodyValueError::NetworkError { error, terminated } = &mut err {
+                // undici's channels publish what the `TypeError` wraps.
+                let (wrapper, cause) =
+                    core::mem::take(error).to_fetch_error_and_cause(global, *terminated);
+                err = BodyValueError::JSValue(jsc::strong::Optional::create(wrapper, global));
+                cause
+            } else {
+                err.to_js(global)
+            };
+            trace.remember_error(global, error, is_abort);
         }
         err
     }
@@ -1380,7 +1390,10 @@ impl FetchTasklet {
                     hostname,
                 );
                 err.path = path;
-                return BodyValueError::SystemTypeError(err);
+                return BodyValueError::NetworkError {
+                    error: err,
+                    terminated: self.metadata.is_some(),
+                };
             }
         }
 
@@ -1625,7 +1638,15 @@ impl FetchTasklet {
             )),
         };
 
+        let errno = match code {
+            "ECONNREFUSED" => -bun_sys::UV_E::CONNREFUSED,
+            "ECONNRESET" => -bun_sys::UV_E::CONNRESET,
+            "ETIMEDOUT" => -bun_sys::UV_E::TIMEDOUT,
+            _ => 0,
+        };
+
         let fetch_error = jsc::SystemError {
+            errno,
             code: BunString::static_(code),
             message,
             path,
@@ -1633,16 +1654,10 @@ impl FetchTasklet {
             ..Default::default()
         };
 
-        if matches!(fail, http::Error::Cert(_)) {
-            // Node's fetch reports the TLS error as `.cause`.
-            let global = &self.global_this;
-            let cause = fetch_error.clone().to_error_instance(global);
-            let err_js = fetch_error.to_type_error_instance(global);
-            err_js.put(global, b"cause", cause);
-            return BodyValueError::JSValue(StrongOptional::create(err_js, global));
+        BodyValueError::NetworkError {
+            error: fetch_error,
+            terminated: self.metadata.is_some(),
         }
-
-        BodyValueError::SystemTypeError(fetch_error)
     }
 
     fn connect_errno_name(&self) -> Option<&'static str> {

@@ -319,7 +319,8 @@ struct us_socket_t *us_internal_ssl_on_timeout(us_socket_r s);
 int us_internal_ssl_sealed_close_notify(us_socket_r s);
 struct us_socket_t *us_internal_ssl_on_close(us_socket_r s, int code, void *reason);
 struct us_socket_t *us_internal_ssl_on_end(us_socket_r s);
-struct us_socket_t *us_internal_ssl_close_after_rejected_send(us_socket_r s, int unread);
+/* `queued`: what the read side holds, a LIBUS_QUEUED_INPUT_* code. */
+struct us_socket_t *us_internal_ssl_close_after_rejected_send(us_socket_r s, int queued);
 int us_internal_ssl_defer_end(us_socket_r s);
 int us_internal_ssl_is_low_prio(us_socket_r s);
 
@@ -348,7 +349,8 @@ int us_internal_has_unsent_bytes(us_socket_r s);
 /* `error` (LIBUS_ERR numbering) is why a send() failed for good. Ends the write side and has the loop
  * run us_internal_socket_close_after_rejected_send: no write may close under its caller. */
 void us_internal_socket_reject_send(us_socket_r s, int error);
-/* Closes with the send's error, unless the kernel still holds bytes of the peer. A TLS socket then reads until the peer ends, and a plain one that isn't paused until none are left. */
+/* Closes with ECONNRESET, unless the kernel still holds bytes of the peer. A TLS socket then reads until the peer ends, and a plain one that isn't paused until none are left.
+ * Before the first TLS handshake is reported, its failure is the report and the close has no error, unless a read failed: that closes with ECONNRESET alone. */
 struct us_socket_t *us_internal_socket_close_after_rejected_send(us_socket_r s);
 
 int us_internal_handle_dns_results(us_loop_r loop);

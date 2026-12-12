@@ -1349,6 +1349,8 @@ declare namespace $Node {
     addRange(start: string | SocketAddress, end: string | SocketAddress, family?: string): void;
     addSubnet(network: string | SocketAddress, prefix: number, family?: string): void;
     check(address: string | SocketAddress, family?: string): boolean;
+    fromJSON(data: string | readonly string[]): void;
+    toJSON(): string[];
     readonly rules: string[];
   }
   interface BlockListConstructor {

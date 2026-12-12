@@ -988,7 +988,7 @@ describe.concurrent("fetch-tls", () => {
         none: {
           name: "TypeError",
           code: "ERR_TLS_CERT_ALTNAME_INVALID",
-          message: expect.stringContaining("ERR_TLS_CERT_ALTNAME_INVALID"),
+          message: "fetch failed",
         },
         sync: {
           name: "Error",
@@ -1241,9 +1241,10 @@ describe.concurrent("fetch-tls", () => {
     await once(server, "listening");
     try {
       const error = await fetch(`https://127.0.0.1:${(server.address() as net.AddressInfo).port}/`).catch(e => e);
-      expect({ code: error.code, message: error.message }).toEqual({
+      expect({ code: error.code, message: error.message, cause: error.cause.message }).toEqual({
         code: "EPROTO",
-        message: "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
+        message: "fetch failed",
+        cause: "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
       });
     } finally {
       server.close();

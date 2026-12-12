@@ -149,7 +149,7 @@ macro_rules! define_properties {
                     })+
                     Property::All(v) => css::generic::to_css(v, dest),
                     Property::Unparsed(u) => u.value.to_css(dest),
-                    Property::Custom(c) => c.value.to_css(dest),
+                    Property::Custom(c) => c.value_to_css(dest),
                 }
             }
 
@@ -230,7 +230,7 @@ define_properties! {
     "background-position-x": BackgroundPositionX(SmallList<HorizontalPosition, 1>),
     "background-position-y": BackgroundPositionY(SmallList<VerticalPosition, 1>),
     "background-position": BackgroundPosition(SmallList<background::BackgroundPosition, 1>),
-    "background-size": BackgroundSize(SmallList<background::BackgroundSize, 1>),
+    "background-size": BackgroundSize(SmallList<background::BackgroundSize, 1>) with parse_non_negative,
     "background-repeat": BackgroundRepeat(SmallList<background::BackgroundRepeat, 1>),
     "background-attachment": BackgroundAttachment(SmallList<background::BackgroundAttachment, 1>),
     "background-clip": BackgroundClip(SmallList<background::BackgroundClip, 1>, VendorPrefix: WEBKIT | MOZ),
@@ -256,7 +256,7 @@ define_properties! {
     "max-block-size": MaxBlockSize(size::MaxSize),
     "max-inline-size": MaxInlineSize(size::MaxSize),
     "box-sizing": BoxSizing(size::BoxSizing, VendorPrefix: WEBKIT | MOZ),
-    "aspect-ratio": AspectRatio(size::AspectRatio),
+    "aspect-ratio": AspectRatio(size::AspectRatio) with parse_non_negative,
 
     "overflow": Overflow(overflow::Overflow),
     "overflow-x": OverflowX(overflow::OverflowKeyword),
@@ -276,7 +276,7 @@ define_properties! {
     "inset-inline": InsetInline(margin_padding::InsetInline),
     "inset": Inset(margin_padding::Inset),
 
-    "border-spacing": BorderSpacing(Size2D<Length>),
+    "border-spacing": BorderSpacing(Size2D<Length>) with parse_non_negative,
     "border-top-color": BorderTopColor(CssColor),
     "border-bottom-color": BorderBottomColor(CssColor),
     "border-left-color": BorderLeftColor(CssColor),
@@ -315,10 +315,10 @@ define_properties! {
     "border-radius": BorderRadius(border_radius::BorderRadius, VendorPrefix: WEBKIT | MOZ),
 
     "border-image-source": BorderImageSource(Image<'bump>),
-    "border-image-outset": BorderImageOutset(Rect<LengthOrNumber>),
+    "border-image-outset": BorderImageOutset(Rect<LengthOrNumber>) with parse_non_negative,
     "border-image-repeat": BorderImageRepeat(border_image::BorderImageRepeat),
-    "border-image-width": BorderImageWidth(Rect<border_image::BorderImageSideWidth>),
-    "border-image-slice": BorderImageSlice(border_image::BorderImageSlice),
+    "border-image-width": BorderImageWidth(Rect<border_image::BorderImageSideWidth>) with parse_non_negative,
+    "border-image-slice": BorderImageSlice(border_image::BorderImageSlice) with parse_non_negative,
     "border-image": BorderImage(border_image::BorderImage<'bump>, VendorPrefix: WEBKIT | MOZ | O),
 
     "border-color": BorderColor(border::BorderColor),
@@ -351,8 +351,8 @@ define_properties! {
     "flex-direction": FlexDirection(flex::FlexDirection, VendorPrefix: WEBKIT | MS),
     "flex-wrap": FlexWrap(flex::FlexWrap, VendorPrefix: WEBKIT | MS),
     "flex-flow": FlexFlow(flex::FlexFlow, VendorPrefix: WEBKIT | MS),
-    "flex-grow": FlexGrow(CSSNumber, VendorPrefix: WEBKIT),
-    "flex-shrink": FlexShrink(CSSNumber, VendorPrefix: WEBKIT),
+    "flex-grow": FlexGrow(CSSNumber, VendorPrefix: WEBKIT) with parse_non_negative,
+    "flex-shrink": FlexShrink(CSSNumber, VendorPrefix: WEBKIT) with parse_non_negative,
     "flex-basis": FlexBasis(LengthPercentageOrAuto, VendorPrefix: WEBKIT) with parse_non_negative,
     "flex": Flex(flex::Flex, VendorPrefix: WEBKIT | MS) with parse_non_negative,
     "order": Order(CSSInteger, VendorPrefix: WEBKIT),
@@ -384,9 +384,9 @@ define_properties! {
     "flex-align": FlexAlign(flex::BoxAlign, VendorPrefix: MS, legacy),
     "flex-item-align": FlexItemAlign(flex::FlexItemAlign, VendorPrefix: MS, legacy),
     "flex-line-pack": FlexLinePack(flex::FlexLinePack, VendorPrefix: MS, legacy),
-    "flex-positive": FlexPositive(CSSNumber, VendorPrefix: MS, legacy),
-    "flex-negative": FlexNegative(CSSNumber, VendorPrefix: MS, legacy),
-    "flex-preferred-size": FlexPreferredSize(LengthPercentageOrAuto, VendorPrefix: MS, legacy),
+    "flex-positive": FlexPositive(CSSNumber, VendorPrefix: MS, legacy) with parse_non_negative,
+    "flex-negative": FlexNegative(CSSNumber, VendorPrefix: MS, legacy) with parse_non_negative,
+    "flex-preferred-size": FlexPreferredSize(LengthPercentageOrAuto, VendorPrefix: MS, legacy) with parse_non_negative,
 
     "margin-top": MarginTop(LengthPercentageOrAuto),
     "margin-bottom": MarginBottom(LengthPercentageOrAuto),
@@ -400,53 +400,53 @@ define_properties! {
     "margin-inline": MarginInline(margin_padding::MarginInline),
     "margin": Margin(margin_padding::Margin),
 
-    "padding-top": PaddingTop(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-bottom": PaddingBottom(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-left": PaddingLeft(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-right": PaddingRight(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-block-start": PaddingBlockStart(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-block-end": PaddingBlockEnd(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-inline-start": PaddingInlineStart(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-inline-end": PaddingInlineEnd(LengthPercentageOrAuto) with parse_non_negative,
-    "padding-block": PaddingBlock(margin_padding::PaddingBlock) with parse_non_negative,
-    "padding-inline": PaddingInline(margin_padding::PaddingInline) with parse_non_negative,
-    "padding": Padding(margin_padding::Padding) with parse_non_negative,
+    "padding-top": PaddingTop(LengthPercentageOrAuto) with parse_padding,
+    "padding-bottom": PaddingBottom(LengthPercentageOrAuto) with parse_padding,
+    "padding-left": PaddingLeft(LengthPercentageOrAuto) with parse_padding,
+    "padding-right": PaddingRight(LengthPercentageOrAuto) with parse_padding,
+    "padding-block-start": PaddingBlockStart(LengthPercentageOrAuto) with parse_padding,
+    "padding-block-end": PaddingBlockEnd(LengthPercentageOrAuto) with parse_padding,
+    "padding-inline-start": PaddingInlineStart(LengthPercentageOrAuto) with parse_padding,
+    "padding-inline-end": PaddingInlineEnd(LengthPercentageOrAuto) with parse_padding,
+    "padding-block": PaddingBlock(margin_padding::PaddingBlock) with parse_padding,
+    "padding-inline": PaddingInline(margin_padding::PaddingInline) with parse_padding,
+    "padding": Padding(margin_padding::Padding) with parse_padding,
 
-    "scroll-margin-top": ScrollMarginTop(LengthPercentageOrAuto),
-    "scroll-margin-bottom": ScrollMarginBottom(LengthPercentageOrAuto),
-    "scroll-margin-left": ScrollMarginLeft(LengthPercentageOrAuto),
-    "scroll-margin-right": ScrollMarginRight(LengthPercentageOrAuto),
-    "scroll-margin-block-start": ScrollMarginBlockStart(LengthPercentageOrAuto),
-    "scroll-margin-block-end": ScrollMarginBlockEnd(LengthPercentageOrAuto),
-    "scroll-margin-inline-start": ScrollMarginInlineStart(LengthPercentageOrAuto),
-    "scroll-margin-inline-end": ScrollMarginInlineEnd(LengthPercentageOrAuto),
-    "scroll-margin-block": ScrollMarginBlock(margin_padding::ScrollMarginBlock),
-    "scroll-margin-inline": ScrollMarginInline(margin_padding::ScrollMarginInline),
-    "scroll-margin": ScrollMargin(margin_padding::ScrollMargin),
+    "scroll-margin-top": ScrollMarginTop(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-bottom": ScrollMarginBottom(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-left": ScrollMarginLeft(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-right": ScrollMarginRight(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-block-start": ScrollMarginBlockStart(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-block-end": ScrollMarginBlockEnd(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-inline-start": ScrollMarginInlineStart(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-inline-end": ScrollMarginInlineEnd(LengthPercentageOrAuto) with parse_scroll_margin,
+    "scroll-margin-block": ScrollMarginBlock(margin_padding::ScrollMarginBlock) with parse_scroll_margin,
+    "scroll-margin-inline": ScrollMarginInline(margin_padding::ScrollMarginInline) with parse_scroll_margin,
+    "scroll-margin": ScrollMargin(margin_padding::ScrollMargin) with parse_scroll_margin,
 
-    "scroll-padding-top": ScrollPaddingTop(LengthPercentageOrAuto),
-    "scroll-padding-bottom": ScrollPaddingBottom(LengthPercentageOrAuto),
-    "scroll-padding-left": ScrollPaddingLeft(LengthPercentageOrAuto),
-    "scroll-padding-right": ScrollPaddingRight(LengthPercentageOrAuto),
-    "scroll-padding-block-start": ScrollPaddingBlockStart(LengthPercentageOrAuto),
-    "scroll-padding-block-end": ScrollPaddingBlockEnd(LengthPercentageOrAuto),
-    "scroll-padding-inline-start": ScrollPaddingInlineStart(LengthPercentageOrAuto),
-    "scroll-padding-inline-end": ScrollPaddingInlineEnd(LengthPercentageOrAuto),
-    "scroll-padding-block": ScrollPaddingBlock(margin_padding::ScrollPaddingBlock),
-    "scroll-padding-inline": ScrollPaddingInline(margin_padding::ScrollPaddingInline),
-    "scroll-padding": ScrollPadding(margin_padding::ScrollPadding),
+    "scroll-padding-top": ScrollPaddingTop(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-bottom": ScrollPaddingBottom(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-left": ScrollPaddingLeft(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-right": ScrollPaddingRight(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-block-start": ScrollPaddingBlockStart(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-block-end": ScrollPaddingBlockEnd(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-inline-start": ScrollPaddingInlineStart(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-inline-end": ScrollPaddingInlineEnd(LengthPercentageOrAuto) with parse_non_negative,
+    "scroll-padding-block": ScrollPaddingBlock(margin_padding::ScrollPaddingBlock) with parse_non_negative,
+    "scroll-padding-inline": ScrollPaddingInline(margin_padding::ScrollPaddingInline) with parse_non_negative,
+    "scroll-padding": ScrollPadding(margin_padding::ScrollPadding) with parse_non_negative,
 
     "font-weight": FontWeight(font::FontWeight),
     "font-size": FontSize(font::FontSize) with parse_non_negative,
-    "font-stretch": FontStretch(font::FontStretch),
+    "font-stretch": FontStretch(font::FontStretch) with parse_non_negative,
     "font-family": FontFamily(Vec<font::FontFamily<'bump>>),
     "font-style": FontStyle(font::FontStyle),
     "font-variant-caps": FontVariantCaps(font::FontVariantCaps),
-    "line-height": LineHeight(font::LineHeight),
+    "line-height": LineHeight(font::LineHeight) with parse_non_negative,
     "font": Font(font::Font<'bump>),
 
     "transition-property": TransitionProperty(SmallList<PropertyId<'bump>, 1>, VendorPrefix: WEBKIT | MOZ | MS),
-    "transition-duration": TransitionDuration(SmallList<Time, 1>, VendorPrefix: WEBKIT | MOZ | MS),
+    "transition-duration": TransitionDuration(SmallList<Time, 1>, VendorPrefix: WEBKIT | MOZ | MS) with parse_non_negative,
     "transition-delay": TransitionDelay(SmallList<Time, 1>, VendorPrefix: WEBKIT | MOZ | MS),
     "transition-timing-function": TransitionTimingFunction(SmallList<EasingFunction, 1>, VendorPrefix: WEBKIT | MOZ | MS),
     "transition": Transition(SmallList<transition::Transition<'bump>, 1>, VendorPrefix: WEBKIT | MOZ | MS),
@@ -480,16 +480,16 @@ define_properties! {
     "mask-position": MaskPosition(SmallList<position::Position, 1>, VendorPrefix: WEBKIT),
     "mask-clip": MaskClip(SmallList<masking::MaskClip, 1>, VendorPrefix: WEBKIT),
     "mask-origin": MaskOrigin(SmallList<masking::GeometryBox, 1>, VendorPrefix: WEBKIT),
-    "mask-size": MaskSize(SmallList<background::BackgroundSize, 1>, VendorPrefix: WEBKIT),
+    "mask-size": MaskSize(SmallList<background::BackgroundSize, 1>, VendorPrefix: WEBKIT) with parse_non_negative,
     "mask-composite": MaskComposite(SmallList<masking::MaskComposite, 1>),
     "mask-type": MaskType(masking::MaskType),
     "mask": Mask(SmallList<masking::Mask<'bump>, 1>, VendorPrefix: WEBKIT),
 
     "mask-border-source": MaskBorderSource(Image<'bump>),
     "mask-border-mode": MaskBorderMode(masking::MaskBorderMode),
-    "mask-border-slice": MaskBorderSlice(border_image::BorderImageSlice),
-    "mask-border-width": MaskBorderWidth(Rect<border_image::BorderImageSideWidth>),
-    "mask-border-outset": MaskBorderOutset(Rect<LengthOrNumber>),
+    "mask-border-slice": MaskBorderSlice(border_image::BorderImageSlice) with parse_non_negative,
+    "mask-border-width": MaskBorderWidth(Rect<border_image::BorderImageSideWidth>) with parse_non_negative,
+    "mask-border-outset": MaskBorderOutset(Rect<LengthOrNumber>) with parse_non_negative,
     "mask-border-repeat": MaskBorderRepeat(border_image::BorderImageRepeat),
     "mask-border": MaskBorder(masking::MaskBorder<'bump>),
 
@@ -497,9 +497,9 @@ define_properties! {
     "mask-source-type": MaskSourceType(SmallList<masking::WebKitMaskSourceType, 1>, VendorPrefix: WEBKIT, legacy),
     "mask-box-image": MaskBoxImage(border_image::BorderImage<'bump>, VendorPrefix: WEBKIT, legacy),
     "mask-box-image-source": MaskBoxImageSource(Image<'bump>, VendorPrefix: WEBKIT, legacy),
-    "mask-box-image-slice": MaskBoxImageSlice(border_image::BorderImageSlice, VendorPrefix: WEBKIT, legacy),
-    "mask-box-image-width": MaskBoxImageWidth(Rect<border_image::BorderImageSideWidth>, VendorPrefix: WEBKIT, legacy),
-    "mask-box-image-outset": MaskBoxImageOutset(Rect<LengthOrNumber>, VendorPrefix: WEBKIT, legacy),
+    "mask-box-image-slice": MaskBoxImageSlice(border_image::BorderImageSlice, VendorPrefix: WEBKIT, legacy) with parse_non_negative,
+    "mask-box-image-width": MaskBoxImageWidth(Rect<border_image::BorderImageSideWidth>, VendorPrefix: WEBKIT, legacy) with parse_non_negative,
+    "mask-box-image-outset": MaskBoxImageOutset(Rect<LengthOrNumber>, VendorPrefix: WEBKIT, legacy) with parse_non_negative,
     "mask-box-image-repeat": MaskBoxImageRepeat(border_image::BorderImageRepeat, VendorPrefix: WEBKIT, legacy),
 
     "color-scheme": ColorScheme(ui::ColorScheme),
@@ -518,16 +518,23 @@ fn parse_value<'bump, T: css::generic::ParseWithOptions<'bump>>(
     input.expect_exhausted().is_ok().then_some(value)
 }
 
-/// `parse_value` for a property whose lengths and percentages have the range `[0,∞]`.
-fn parse_non_negative<'bump, T: css::generic::ParseWithOptions<'bump>>(
-    input: &mut css::Parser<'_, 'bump>,
-    options: &css::ParserOptions,
-) -> Option<T> {
-    let value = input
-        .parse_with_non_negative(true, |i| T::parse_with_options(i, options))
-        .ok()?;
-    input.expect_exhausted().is_ok().then_some(value)
+macro_rules! parse_value_with {
+    ($name:ident: $($flag:ident)|+) => {
+        fn $name<'bump, T: css::generic::ParseWithOptions<'bump>>(
+            input: &mut css::Parser<'_, 'bump>,
+            options: &css::ParserOptions,
+        ) -> Option<T> {
+            let flags = input.flags $(| css::css_parser::ParserOpts::$flag)+;
+            let value = input
+                .parse_with_flags(flags, |i| T::parse_with_options(i, options))
+                .ok()?;
+            input.expect_exhausted().is_ok().then_some(value)
+        }
+    };
 }
+parse_value_with!(parse_non_negative: NON_NEGATIVE);
+parse_value_with!(parse_padding: NON_NEGATIVE | NO_AUTO);
+parse_value_with!(parse_scroll_margin: NO_AUTO | NO_PERCENTAGE);
 
 /// `composes` outside a CSS module: parsing it would import the file it names.
 fn leave_unparsed<T>(_: &mut css::Parser, _: &css::ParserOptions) -> Option<T> {

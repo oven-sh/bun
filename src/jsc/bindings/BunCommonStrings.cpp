@@ -227,6 +227,9 @@ enum class CommonStringsForRust : uint8_t {
     fetchOptionUnix = 31,
     fetchOptionVerbose = 32,
     fetchBasic = 33,
+    fetchOmit = 34,
+    fetchSameOrigin = 35,
+    fetchOptionCredentials = 36,
 };
 
 static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust commonString)
@@ -301,6 +304,12 @@ static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust c
         return commonStrings.fetchOptionVerboseString();
     case CommonStringsForRust::fetchBasic:
         return commonStrings.fetchBasicString();
+    case CommonStringsForRust::fetchOmit:
+        return commonStrings.fetchOmitString();
+    case CommonStringsForRust::fetchSameOrigin:
+        return commonStrings.fetchSameOriginString();
+    case CommonStringsForRust::fetchOptionCredentials:
+        return commonStrings.fetchOptionCredentialsString();
     default: {
         ASSERT_NOT_REACHED();
         return jsUndefined();

@@ -74,7 +74,7 @@ const fixtures: PatternsFixture[] = [
     ["b.js", "lib/x.js", "node_modules/x.js"],
     { "/up": null, "/nm": null, "/bare": null, "/dots": null },
   ],
-  ["hidden-manifest", { ".": "./index.js" }, ["index.js"], { "/package.json": "package.json" }],
+  ["hidden-manifest", { ".": "./index.js" }, ["index.js"], { "/package.json": null }],
   ["two-stars", { "./*": "./dist/*/*.js" }, ["dist/a/a.js"], { "/a": "dist/a/a.js" }],
   ["@scope/scoped", { "./features/*": "./src/*.js" }, ["src/a.js"], { "/features/a": "src/a.js" }],
   ["at-in-subpath", { "./*": "./lib/*.js" }, ["lib/@scope/x.js"], { "/@scope/x": "lib/@scope/x.js" }],

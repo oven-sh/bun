@@ -8,6 +8,7 @@ use bun_ast::Source;
 use bun_core::{FeatureFlags, env_var};
 use bun_core::{String as BunString, StringView, ZStr};
 use bun_js_parser::lower::defer_requires::has_react_compiler;
+use bun_js_parser::parse::parse_entry::module_type_by_extension_or_package;
 use bun_js_parser::{CacheLookup, ParsedForCache, ParserOptions};
 use bun_js_printer::analyze_transpiled_module::ModuleInfo;
 use bun_paths::{self as paths, Path};
@@ -90,7 +91,9 @@ bun_core::declare_scope!(cache, visible);
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
-const EXPECTED_VERSION: u32 = 54;
+/// Version 55: Top-level `this` in an ES module is printed as `undefined`, not `null`.
+/// The parser reports strict-mode early errors that older entries transpiled.
+const EXPECTED_VERSION: u32 = 55;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -831,6 +834,10 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
 
         let mut features_hasher = Wyhash::init(SEED);
         parser_options.hash_for_runtime_transpiler(&mut features_hasher, used_jsx);
+        // The module type decides how a file runs, and with the extension if its legacy HTML comment is an error.
+        let module_type = parser_options.module_type;
+        let by_extension = module_type_by_extension_or_package(source.path.name().ext, module_type);
+        features_hasher.update(&[module_type as u8, by_extension as u8]);
         let features_hash = features_hasher.final_();
         parser_options.hash_test_features_for_runtime_transpiler(&mut features_hasher);
         let test_features_hash = features_hasher.final_();

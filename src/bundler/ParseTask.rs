@@ -171,6 +171,9 @@ pub(crate) struct Success<'a> {
 
     /// Set for a "use client" file, which is parsed once more for another graph.
     pub(crate) client_copy_options: Option<Box<TsconfigOptions>>,
+
+    /// `Ast::sloppy_only_syntax`. It is empty for nearly every file, so it is not a column of `JSAst`.
+    pub(crate) sloppy_only_syntax: bun_alloc::AstVec<ast::SloppyOnlySyntax>,
 }
 
 /// The options of one file that its tsconfig.json decides.
@@ -791,6 +794,7 @@ pub mod parse_worker {
         unique_key_for_additional_file: &mut FileLoaderHash,
         has_any_css_locals: &AtomicU32,
         stylesheet: &mut Option<Box<bun_css::BundlerStyleSheet<'static>>>,
+        sloppy_only_syntax: &mut bun_alloc::AstVec<ast::SloppyOnlySyntax>,
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         use core::fmt::Write as _;
 
@@ -822,7 +826,10 @@ pub mod parse_worker {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
                     match res {
-                        bun_js_parser::Result::Ast(ast) => Ok(JSAst::init(*ast)),
+                        bun_js_parser::Result::Ast(mut ast) => {
+                            core::mem::swap(sloppy_only_syntax, &mut ast.sloppy_only_syntax);
+                            Ok(JSAst::init(*ast))
+                        }
                         bun_js_parser::Result::Cached
                         | bun_js_parser::Result::AlreadyBundled(_) => {
                             unreachable!("bundler parse never yields Cached/AlreadyBundled")
@@ -994,13 +1001,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/plain"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, Some(b"text/plain"));
                 return Ok(ast);
             }
             Loader::Md => {
@@ -1035,13 +1036,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/html"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, Some(b"text/html"));
                 return Ok(ast);
             }
 
@@ -1248,8 +1243,10 @@ pub mod parse_worker {
                 let enable_css_modules = source.path.pretty.len() > CSS_MODULE_SUFFIX.len()
                     && &source.path.pretty[source.path.pretty.len() - CSS_MODULE_SUFFIX.len()..]
                         == CSS_MODULE_SUFFIX;
+                let targets = topts.css_targets(topts.target);
                 let parser_options = {
                     let mut parseropts = bun_css::ParserOptions::default(Some(&temp_log));
+                    parseropts.flags |= targets.parser_flags();
                     if enable_css_modules {
                         parseropts.filename = source.path.pretty;
                         parseropts.css_modules = Some(bun_css::CssModuleConfig::default());
@@ -1282,7 +1279,7 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: bun_css::Targets::for_bundler_target(topts.target),
+                        targets,
                         unused_symbols: Default::default(),
                     },
                     &extra,
@@ -1322,7 +1319,12 @@ pub mod parse_worker {
                 return Ok(ast);
             }
             // TODO:
-            Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
+            Loader::Dataurl | Loader::Base64 => {
+                let mut ast = get_empty_ast::<E::String>(log, transpiler, opts, bump, source)?;
+                ast.add_url_for_css(bump, source, None);
+                return Ok(ast);
+            }
+            Loader::Bunsh => {
                 return get_empty_ast::<E::String>(log, transpiler, opts, bump, source);
             }
             Loader::File | Loader::Wasm => {
@@ -1386,13 +1388,13 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    None,
-                    Some(unique_key),
-                    topts.compile_mode.is_standalone_html(),
-                );
+                const MAX_INLINE_SIZE: usize = 128 * 1024;
+                // No extension has the `file` loader unless the user says so.
+                let is_small_and_unlisted = source.contents.len() < MAX_INLINE_SIZE
+                    && source.path.loader(&topts.loaders) != Some(Loader::File);
+                if is_small_and_unlisted || topts.compile_mode.is_standalone_html() {
+                    ast.add_url_for_css(bump, source, None);
+                }
                 return Ok(ast);
             }
         }
@@ -2243,6 +2245,11 @@ pub mod parse_worker {
             options::Format::Iife => js_parser::options::Format::Iife,
             options::Format::InternalBakeDev => js_parser::options::Format::InternalBakeDev,
         };
+        // The development server sends its browser bundle as a module script and has no link step to check it.
+        opts.strict_output =
+            output_format == options::Format::InternalBakeDev && !target.is_server_side();
+        // `bun test --changed` and `--analyze` set this: they read the imports of each file and print nothing.
+        opts.module_graph_scan = topts.ignore_module_resolution_errors;
         opts.features.minify_syntax = topts.minify_syntax;
         opts.features.is_library = topts.is_library;
         opts.features.minify_identifiers = topts.minify_identifiers;
@@ -2424,6 +2431,7 @@ pub mod parse_worker {
             content_hash: 0,
         };
         let mut stylesheet = None;
+        let mut sloppy_only_syntax = bun_alloc::AstAlloc::vec();
         let task_ctx = task.ctx.expect("ParseTask.ctx unset");
         let module_type = opts.module_type;
         // `topts` (a `&BundleOptions`) is dead past this point; the callees take
@@ -2445,6 +2453,7 @@ pub mod parse_worker {
                     &mut unique_key_for_additional_file,
                     &task_ctx.has_any_css_locals,
                     &mut stylesheet,
+                    &mut sloppy_only_syntax,
                 )
             } else if loader.is_css() {
                 get_empty_css_ast(log, transpiler, opts, bump, source, &mut stylesheet)
@@ -2496,6 +2505,7 @@ pub mod parse_worker {
 
             // Hash the files in here so that we do it in parallel.
             content_hash_for_additional_file: unique_key_for_additional_file.content_hash,
+            sloppy_only_syntax,
         })
     }
 

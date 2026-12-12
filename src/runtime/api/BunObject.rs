@@ -1533,7 +1533,7 @@ pub(crate) mod environment_variables {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
     let vm = jsc::virtual_machine::VirtualMachine::get();
-    let _ = vm.uncaught_exception(global_object, err, false);
+    vm.report_error_and_finish_turn(global_object, err);
 }
 
 #[allow(non_snake_case)]
@@ -1949,10 +1949,9 @@ mod stdio_stores {
             Ok(stat) => stat.st_mode as bun_sys::Mode,
             Err(_) => 0,
         };
-        RefPtr::new(Store::new(
-            Data::File(FileStore::init_stdio(fd, is_atty, mode)),
-            bun_http_types::MimeType::NONE,
-        ))
+        RefPtr::new(Store::new(Data::File(FileStore::init_stdio(
+            fd, is_atty, mode,
+        ))))
     }
 
     fn make_blob(

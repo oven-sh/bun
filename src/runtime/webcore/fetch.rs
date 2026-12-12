@@ -131,6 +131,7 @@ pub(crate) fn s3_credentials_from_env(
         env.bucket.clone(),
         env.session_token.clone(),
         env.insecure_http,
+        env.endpoint_error.is_some(),
     )
 }
 
@@ -1576,6 +1577,15 @@ impl S3StreamWrapper {
                 self.promise.resolve(global, response_js)?;
             }
             s3::S3UploadResult::Failure(err) => {
+                // A response can leave this machine, so it does not show what an environment variable holds.
+                let fixed = s3::Error::get_sign_error_code_and_message(
+                    bun_s3_signing::Error::InvalidEndpoint,
+                );
+                let message = if err.code == fixed.code {
+                    fixed.message
+                } else {
+                    err.message
+                };
                 let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
@@ -1584,7 +1594,7 @@ impl S3StreamWrapper {
                         ..Default::default()
                     },
                     Body::new(BodyValue::InternalBlob(InternalBlob::from_string_bytes(
-                        err.message.to_vec(),
+                        message.to_vec(),
                     ))),
                     self.url,
                     false,

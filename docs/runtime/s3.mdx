@@ -469,6 +469,10 @@ Bun reads these environment variables from [`.env` files](/runtime/environment-v
 
 Options you pass to `s3.file(credentials)`, `new Bun.S3Client(credentials)`, or any of the methods that accept credentials override these defaults. So if you use the same credentials for different buckets, you can set the credentials once in your `.env` file and pass only `bucket: "my-bucket"` to `s3.file()`.
 
+An empty `S3_ENDPOINT` or `AWS_ENDPOINT` means no endpoint, and Bun uses AWS. A value of two quotes (`""` or `''`) is also empty. A value that is only a reference, such as `S3_ENDPOINT=${MINIO_URL}`, is empty when the reference expands to nothing.
+
+Bun does not use AWS for a value that is set and in which it reads no host, such as `http://`, a value that starts with a space, or `<your-endpoint>`. For example, `S3_ENDPOINT=http://${MINIO_HOST}` is `http://` when `${MINIO_HOST}` expands to nothing. Bun sends no request for such a value. The error is `ERR_S3_INVALID_ENDPOINT`: `presign()` and `writer()` throw it, and `text()` and `write()` reject with it. The message names the variable and shows the start of its value, unless the value contains `@`. To fix it, correct the variable, leave it empty, or pass an `endpoint` option.
+
 Bun sends S3 requests through the proxy that `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` select for the endpoint, the same way [`fetch`](/runtime/networking/fetch#proxying-requests) does.
 
 ### `S3Client` objects

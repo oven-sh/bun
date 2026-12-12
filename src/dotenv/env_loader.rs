@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
+use bun_core::fmt::quote;
 use bun_core::{self, Output};
 use bun_core::{CStringList, strings};
 use bun_paths::{self, Path};
@@ -134,6 +135,33 @@ pub struct S3Credentials {
     pub session_token: Box<[u8]>,
     /// Important for MinIO support.
     pub insecure_http: bool,
+    /// What signing fails with when `S3_ENDPOINT` or `AWS_ENDPOINT` is set and has no host: it is never read as unset.
+    pub endpoint_error: Option<Box<[u8]>>,
+}
+
+/// The message for an endpoint variable that is set and has no host.
+fn s3_endpoint_without_host(name: &str, value: &[u8]) -> Box<[u8]> {
+    // A value with an `@` can hold a password, so it is not shown.
+    if strings::contains_char(value, b'@') {
+        return format!("Invalid S3 endpoint. {name} has no host")
+            .into_bytes()
+            .into();
+    }
+    // A value can hold the lines after an open quote, so only the start of its first line is shown.
+    const SHOWN: usize = 25;
+    let line = &value[..strings::index_of_any(value, b"\r\n").unwrap_or(value.len())];
+    let shown = if line.len() > SHOWN + "...".len() {
+        strings::truncate_to_char_boundary(line, SHOWN)
+    } else {
+        line
+    };
+    let cut = if shown.len() < value.len() { "..." } else { "" };
+    format!(
+        "Invalid S3 endpoint. {name} {}{cut} has no host",
+        quote(shown)
+    )
+    .into_bytes()
+    .into()
 }
 
 pub struct Loader {
@@ -178,7 +206,7 @@ fn is_ipc_channel_key(key: &[u8]) -> bool {
 }
 
 impl Loader {
-    /// Shared "empty-ish" predicate for proxy env vars: an unset/empty value,
+    /// Shared "empty-ish" predicate for proxy and S3 endpoint env vars: an unset/empty value,
     /// or a literal empty-quote pair left over from shell `export FOO=""` /
     /// `export FOO=''`.
     #[inline]
@@ -247,6 +275,11 @@ impl Loader {
             .is_some()
     }
 
+    /// `endpoint_error` of the credentials that `get_s3_credentials` read.
+    pub fn s3_endpoint_error(&self) -> Option<&[u8]> {
+        self.aws_credentials.as_ref()?.endpoint_error.as_deref()
+    }
+
     pub fn get_s3_credentials(&mut self) -> &S3Credentials {
         if self.aws_credentials.is_none() {
             // Copy to `Box<[u8]>` so the cached struct owns its bytes and we
@@ -270,13 +303,19 @@ impl Loader {
 
             let mut endpoint: Box<[u8]> = Box::default();
             let mut insecure_http = false;
-            if let Some(parsed) = self
-                .get(b"S3_ENDPOINT")
-                .or_else(|| self.get(b"AWS_ENDPOINT"))
-                .and_then(URL::parse_s3_endpoint)
+            let mut endpoint_error = None;
+            if let Some((name, value)) = ["S3_ENDPOINT", "AWS_ENDPOINT"]
+                .into_iter()
+                .find_map(|name| Some((name, self.get(name.as_bytes())?)))
             {
-                endpoint = parsed.host_with_path;
-                insecure_http = parsed.is_http;
+                match URL::parse_s3_endpoint(value) {
+                    Some(parsed) => {
+                        endpoint = parsed.host_with_path;
+                        insecure_http = parsed.is_http;
+                    }
+                    None if Self::is_emptyish(value) => {}
+                    None => endpoint_error = Some(s3_endpoint_without_host(name, value)),
+                }
             }
 
             let bucket: Box<[u8]> = self
@@ -298,6 +337,7 @@ impl Loader {
                 bucket,
                 session_token,
                 insecure_http,
+                endpoint_error,
             });
         }
 

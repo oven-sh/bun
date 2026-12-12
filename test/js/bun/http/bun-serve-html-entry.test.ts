@@ -1,6 +1,7 @@
 import type { Subprocess } from "bun";
+import { routeKey } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, substDrive, tempDir } from "harness";
 import { join } from "node:path";
 
 async function getServerUrl(process: Subprocess<any, "pipe", any>) {
@@ -37,6 +38,54 @@ async function getServerUrl(process: Subprocess<any, "pipe", any>) {
   }
 
   return serverUrl;
+}
+
+/** Reads the startup message: the `url:` line, and each line under `Routes:` as route -> file. */
+async function readBanner(process: Subprocess<any, "pipe", any>) {
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of process.stdout) {
+    text += decoder.decode(chunk, { stream: true });
+    // `└──` starts the last line under `Routes:`.
+    if (/└── .*\n/.test(text)) break;
+  }
+  const url = text.match(/^url: (\S+)/m)?.[1];
+  return {
+    origin: url && new URL(url).origin,
+    pathname: url && new URL(url).pathname,
+    routes: Object.fromEntries(
+      Array.from(text.matchAll(/^  [├└]── (.*) → (.*?)\r?$/gm), ([, route, file]) => [
+        route,
+        file.replaceAll("\\", "/"),
+      ]),
+    ),
+  };
+}
+
+/** A directory with one page for each file. The title of a page is the name of its file. */
+function pagesDir(files: string[]) {
+  return tempDir(
+    "html-routes",
+    Object.fromEntries(
+      files.map(file => [file, `<!DOCTYPE html><html><head><title>${file}</title></head><body></body></html>`]),
+    ),
+  );
+}
+
+/** Starts `bun ...args` in `cwd`, as a server on a free port. */
+function serveHtml(cwd: string, args: string[]) {
+  return Bun.spawn({
+    cmd: [bunExe(), ...args, "--port=0", "--hostname=127.0.0.1"],
+    env: { ...bunEnv, NODE_ENV: "production", NO_COLOR: "1" },
+    cwd,
+    stdout: "pipe",
+  });
+}
+
+/** The title of the page that answers `path`, or the status when no page does. */
+async function titleAt(origin: string | undefined, path: string) {
+  const response = await fetch(origin + path);
+  return (await response.text()).match(/<title>(.*)<\/title>/)?.[1] ?? `status ${response.status}`;
 }
 
 test.concurrent("bun ./index.html", async () => {
@@ -295,6 +344,59 @@ env = "BUN_PUBLIC_*"
   }
 });
 
+// `Bun.serve()` compares a route with the request path as the client sends it.
+// The paths on the left hold every kind of character that a URL parser percent-encodes in a path.
+test("routeKey() encodes a path as a URL parser does", () => {
+  const paths = [
+    "/*",
+    "/about/foo",
+    "/my page",
+    "/a#b?c",
+    '/a"b<c>d',
+    "/a^b`c{d}e",
+    "/a\tb\x7fc",
+    "/é/页面/😀",
+    "/a+b@c,d;e=f:g$h&i'j(k)l!m~n|o[p]",
+    // Half of a surrogate pair is not a character. `Bun.serve()` rejects the route.
+    "/\ud83d",
+  ];
+  expect(Object.fromEntries(paths.map(path => [path, routeKey(path)]))).toEqual({
+    "/*": "/*",
+    "/about/foo": "/about/foo",
+    "/my page": "/my%20page",
+    "/a#b?c": "/a%23b%3Fc",
+    '/a"b<c>d': "/a%22b%3Cc%3Ed",
+    "/a^b`c{d}e": "/a%5Eb%60c%7Bd%7De",
+    "/a\tb\x7fc": "/a%09b%7Fc",
+    "/é/页面/😀": "/%C3%A9/%E9%A1%B5%E9%9D%A2/%F0%9F%98%80",
+    "/a+b@c,d;e=f:g$h&i'j(k)l!m~n|o[p]": "/a+b@c,d;e=f:g$h&i'j(k)l!m~n|o[p]",
+    "/\ud83d": "/\ud83d",
+  });
+});
+
+// Not concurrent: debug builds that start at the same time start slowly, and the 5 s timeout of a local run is
+// close. Placed here, this test also keeps the concurrent tests before it apart from those after it.
+test("a page is served at the path that a browser requests for its name", async () => {
+  // file -> the path of a request for it
+  const pages = {
+    "docs/my page#1.html": "/docs/my%20page%231",
+    "页面😀.html": "/%E9%A1%B5%E9%9D%A2%F0%9F%98%80",
+  };
+  using dir = pagesDir(Object.keys(pages));
+  await using process = serveHtml(
+    String(dir),
+    Object.keys(pages).map(file => "./" + file),
+  );
+
+  const banner = await readBanner(process);
+  expect(banner).toEqual({
+    origin: expect.stringMatching(/^http:/),
+    pathname: "/docs/my%20page%231",
+    routes: { "/docs/my page#1": "docs/my page#1.html", "/页面😀": "页面😀.html" },
+  });
+  expect(await Promise.all(Object.values(pages).map(path => titleAt(banner.origin, path)))).toEqual(Object.keys(pages));
+});
+
 test.concurrent("bun *.html", async () => {
   await using dir = tempDir("html-glob-test", {
     "index.html": /*html*/ `
@@ -487,6 +589,122 @@ test.concurrent("bun *.html", async () => {
   } finally {
     // The process will be automatically cleaned up by 'await using'
   }
+});
+
+// The route of a page is its path from the deepest directory that contains every page.
+// These tests are not concurrent. On a debug build, ten servers that started at the same time took 3.5 s to 5 s
+// each, and two of the tests passed the 5 s timeout. One at a time, each takes 1 s to 2 s.
+
+// The name of one directory starts with the name of the other.
+test("bun ./pub/a.html ./pubx/b.html", async () => {
+  const routes = { "/pub/a": "pub/a.html", "/pubx/b": "pubx/b.html" };
+  using dir = pagesDir(Object.values(routes));
+  await using process = serveHtml(String(dir), ["./pub/a.html", "./pubx/b.html"]);
+
+  const banner = await readBanner(process);
+  expect({ pathname: banner.pathname, routes: banner.routes }).toEqual({ pathname: "/pub/a", routes });
+
+  // `/a` and `/x/b` are the routes when the base path ends in the middle of `pubx`.
+  const paths = ["/pub/a", "/pubx/b", "/a", "/x/b"];
+  expect(await Promise.all(paths.map(path => titleAt(banner.origin, path)))).toEqual([
+    "pub/a.html",
+    "pubx/b.html",
+    "status 404",
+    "status 404",
+  ]);
+});
+
+// `url` is the path of the `url:` line. `routes` is what `Routes:` lists.
+const routeCases: { args: string[]; url: string; routes: Record<string, string> }[] = [
+  // Nine pages, and the base path is two directories above the first page.
+  {
+    args: ["./pub/x/*.html", "./pubx/*.html"],
+    url: "/pub/x/p1",
+    routes: {
+      "/pub/x/p1": "pub/x/p1.html",
+      "/pub/x/p2": "pub/x/p2.html",
+      "/pub/x/p3": "pub/x/p3.html",
+      "/pub/x/p4": "pub/x/p4.html",
+      "/pub/x/p5": "pub/x/p5.html",
+      "/pubx/q1": "pubx/q1.html",
+      "/pubx/q2": "pubx/q2.html",
+      "/pubx/q3": "pubx/q3.html",
+      "/pubx/q4": "pubx/q4.html",
+    },
+  },
+  // A page beside a directory of the same name.
+  {
+    args: ["./pub.html", "./pub/a.html"],
+    url: "/pub",
+    routes: { "/pub": "pub.html", "/pub/a": "pub/a.html" },
+  },
+  // Page names that start with the same characters.
+  {
+    args: ["./index.html", "./info.html"],
+    url: "/",
+    routes: { "/": "index.html", "/info": "info.html" },
+  },
+  // The project of `bun create ./dashboard.tsx` after `bun run build`, started as its `dev` script starts it.
+  {
+    args: ["./**/*.html"],
+    url: "/dashboard",
+    routes: { "/dashboard": "dashboard.html", "/dist/dashboard": "dist/dashboard.html" },
+  },
+  // Two names that differ in the second half of a surrogate pair.
+  {
+    args: ["./😀.html", "./😁.html"],
+    url: "/%F0%9F%98%80",
+    routes: { "/😀": "😀.html", "/😁": "😁.html" },
+  },
+  // Pages in one directory, and `index.html` at more than one depth.
+  {
+    args: ["./site/a.html", "./site/b.html"],
+    url: "/a",
+    routes: { "/a": "site/a.html", "/b": "site/b.html" },
+  },
+  {
+    args: ["./index.html", "./myindex.html", "./about/index.html", "./about/foo/index.html"],
+    url: "/",
+    routes: {
+      "/": "index.html",
+      "/myindex": "myindex.html",
+      "/about": "about/index.html",
+      "/about/foo": "about/foo/index.html",
+    },
+  },
+];
+
+test.each(routeCases.map(routeCase => [routeCase.args.join(" "), routeCase] as const))(
+  "bun %s",
+  async (_, { args, url, routes }) => {
+    using dir = pagesDir(Object.values(routes));
+    await using process = serveHtml(String(dir), args);
+
+    const banner = await readBanner(process);
+    expect({ pathname: banner.pathname, routes: banner.routes }).toEqual({ pathname: url, routes });
+  },
+);
+
+// Two drives have no directory in common: each page keeps its whole path.
+test.skipIf(!isWindows)("bun with pages on two drives", async () => {
+  using dir = pagesDir(["a.html"]);
+  using other = pagesDir(["b.html", "c.html"]);
+  using drive = substDrive(String(other));
+  await using process = serveHtml(String(dir), ["./a.html", drive.root + "b.html", drive.root + "c.html"]);
+
+  const here = "/" + String(dir).replaceAll("\\", "/");
+  const there = "/" + drive.root.replaceAll("\\", "/");
+  const banner = await readBanner(process);
+  expect({ pathname: banner.pathname, routes: banner.routes }).toEqual({
+    pathname: new URL(here + "/a", "http://localhost").pathname,
+    routes: {
+      [here + "/a"]: "a.html",
+      [there + "b"]: there.slice(1) + "b.html",
+      [there + "c"]: there.slice(1) + "c.html",
+    },
+  });
+  const paths = [here + "/a", there + "b", there + "c"];
+  expect(await Promise.all(paths.map(path => titleAt(banner.origin, path)))).toEqual(["a.html", "b.html", "c.html"]);
 });
 
 test.concurrent("bun serve svg files with correct Content-Type", async () => {

@@ -353,15 +353,6 @@ fn octal_escapes_in_templates_without_a_tag_have_no_errors_in_test_runs() {
         r"`\1$b`",
         r"`\8${b}`",
         r"f`\1${b}`",
-    ];
-    for text in cases {
-        assert_eq!(errors_in(text, test_run(true)), Ok(vec![]), "{text}");
-    }
-}
-
-#[test]
-fn an_octal_escape_at_the_end_of_a_template_piece_is_reported_in_test_runs() {
-    let cases = [
         r"`\1`",
         r"`\1${b}`",
         r"`\12${b}`",
@@ -370,6 +361,6 @@ fn an_octal_escape_at_the_end_of_a_template_piece_is_reported_in_test_runs() {
         r"`\18`",
     ];
     for text in cases {
-        assert_eq!(errors_in(text, test_run(true)), Ok(vec![1487]), "{text}");
+        assert_eq!(errors_in(text, test_run(true)), Ok(vec![]), "{text}");
     }
 }

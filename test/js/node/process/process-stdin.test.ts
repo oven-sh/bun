@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { exec, spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 
@@ -64,6 +64,86 @@ test.concurrent("reading a file stdin to the end leaves fd 0 open", async () => 
   const [stdout, stderr, exitCode] = await Promise.all([result.stdout.text(), result.stderr.text(), result.exited]);
   expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "fd 0 kept", stderr: "" });
   expect(exitCode).toBe(0);
+});
+
+// fd 0 is a directory, so the stream of Bun.stdin fails to open. The first use throws the error, and the stream is left errored.
+// process.stdin then ends with that error, where a stream that the failed open left readable emits nothing.
+// POSIX only: the directory check that fails the open (open_file_blob) is #[cfg(unix)].
+test.concurrent.skipIf(isWindows).each([
+  [
+    "process.stdin first",
+    [],
+    { web: "skipped", again: "skipped", attach: "threw EISDIR/fstat", events: ["error EISDIR/fstat", "close"] },
+  ],
+  // An errored stream has no native handle for process.stdin, and it still attaches.
+  [
+    "a Bun.stdin.stream() reader first",
+    ["web-first"],
+    {
+      web: "threw EISDIR/fstat",
+      again: "rejects EISDIR/fstat",
+      attach: "attached",
+      events: ["error EISDIR/fstat", "close"],
+    },
+  ],
+])("a directory on fd 0 ends process.stdin with the open error: %s", async (_label, args, expected) => {
+  const script = `
+    const { isErrored } = require("node:stream");
+    let web = "skipped";
+    let again = "skipped";
+    if (process.argv.includes("web-first")) {
+      try {
+        Bun.stdin.stream().getReader();
+        web = "returned";
+      } catch (e) {
+        web = "threw " + e.code + "/" + e.syscall;
+      }
+      // Read only from an errored stream. A stream that the failed open left readable never settles this read.
+      again = "not read";
+      if (isErrored(Bun.stdin.stream())) {
+        const reader = Bun.stdin.stream().getReader();
+        again = await reader.read().then(
+          () => "resolved",
+          e => "rejects " + e.code + "/" + e.syscall,
+        );
+        reader.releaseLock();
+      }
+    }
+    const events = [];
+    for (const name of ["error", "end", "close"]) {
+      process.stdin.on(name, e => events.push(name === "error" ? "error " + e.code + "/" + e.syscall : name));
+    }
+    const closed = new Promise(resolve => process.stdin.on("close", resolve));
+    let attach;
+    try {
+      process.stdin.on("data", () => {});
+      attach = "attached";
+    } catch (e) {
+      attach = "threw " + (e.code ?? e.name) + "/" + e.syscall;
+    }
+    // When on("data") threw, resume() reads the stream again.
+    process.stdin.resume();
+    // Wait only on an errored stream. A stream that the failed open left readable emits nothing.
+    if (isErrored(Bun.stdin.stream())) await closed;
+    console.log(JSON.stringify({ web, again, attach, events }));
+    process.exit(0);
+  `;
+  using dir = tempDir("stdin-directory", {});
+  const fd = openSync(String(dir), "r");
+  try {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script, ...args],
+      stdin: fd,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: bunEnv,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: JSON.stringify(expected), stderr: "" });
+    expect(exitCode).toBe(0);
+  } finally {
+    closeSync(fd);
+  }
 });
 
 test.concurrent("stdin with 'readable' event handler should receive data when paused", async () => {

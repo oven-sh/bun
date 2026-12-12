@@ -1150,6 +1150,37 @@ impl EventLoop {
         Ok(())
     }
 
+    /// [`wait_for_promise`](Self::wait_for_promise) for the entry point, which gives up as [`wait_at_top_level`](Self::wait_at_top_level) does.
+    pub(crate) fn wait_for_entry_point(
+        &self,
+        promise: jsc::AnyPromise,
+    ) -> Result<(), TopLevelWaitError> {
+        let vm = self.vm_ref();
+        debug_assert!(self.is_at_top_level());
+        while promise.status() == PromiseStatus::Pending {
+            if vm.jsc_vm().execution_forbidden() || !vm.script_allowed() {
+                return Err(TopLevelWaitError::Stopped);
+            }
+            self.tick();
+            if promise.status() != PromiseStatus::Pending {
+                break;
+            }
+            if vm.ends_with_turn.get() {
+                return Err(TopLevelWaitError::Stopped);
+            }
+            // The order spares a program that waits for ref'd work the longer look for unref'd work.
+            if vm.is_event_loop_alive_despite_errors() {
+                self.auto_tick();
+            } else if vm.has_work_left() || crate::cpp::Bun__FFI__hasThreadsafeCallbacks() {
+                // Another thread can call a threadsafe `JSCallback` until it is closed.
+                self.auto_tick_asleep();
+            } else if !crate::cpp::Bun__hasJobsForCheckpoint(vm.global()) {
+                return Err(TopLevelWaitError::NothingLeft);
+            }
+        }
+        Ok(())
+    }
+
     pub fn wakeup(&self) {
         if let Some(loop_) = self.uws_loop.get() {
             loop_.wakeup();

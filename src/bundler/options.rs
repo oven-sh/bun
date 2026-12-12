@@ -41,7 +41,12 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest),
+        // Nine or more had the working directory for a root: package and plugin entry points need not name a directory.
+        [first, rest @ ..] => shared_root_dir(first, rest).filter(|root| {
+            rest.len() < 8
+                || bun_sys::directory_exists_at(bun_sys::Fd::cwd(), &bun_paths::Path::from(*root))
+                    .unwrap_or(false)
+        }),
     };
     match root {
         None => b".",
@@ -61,23 +66,21 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let is_many = rest.len() >= 8;
-    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+    if shortest == 0 {
         return Some(bun_paths::SEP_STR.as_bytes());
-    }
-    // Nine or more nearly always get the working directory, and builds depend on that.
-    if is_many {
-        let start = &first[..shortest];
-        let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
-        return is_dir.then_some(start);
     }
     let sep = first[..shared]
         .iter()
         .rposition(|&c| bun_paths::is_sep(c))?;
-    match all().find(|it| bun_paths::has_leading_sep(&it[shared..])) {
-        Some(it) => Some(&it[..=shared]),
-        None => Some(&first[..=sep]),
+    // Up to eight entry points take what they share for a directory if it is one for any of them.
+    let is_few = rest.len() < 8;
+    let is_dir = |it: &[u8]| bun_paths::has_leading_sep(&it[shared..]);
+    if is_few || all().all(|it| it.len() == shared || is_dir(it)) {
+        if let Some(it) = all().find(|it| is_dir(it)) {
+            return Some(&it[..=shared]);
+        }
     }
+    Some(&first[..=sep])
 }
 
 // `AllowUnresolved` is defined canonically in
@@ -694,6 +697,7 @@ impl ESMConditions {
             import_condition_map.insert(*condition, ());
             require_condition_map.insert(*condition, ());
             default_condition_amp.insert(*condition, ());
+            style_condition_map.insert(*condition, ());
         }
 
         for default in defaults {
@@ -1302,6 +1306,7 @@ pub struct BundleOptions<'a> {
     /// captures the last expression in { value: expr } for result extraction.
     pub repl_mode: bool,
     pub css_chunking: bool,
+    pub css_target: Option<bun_css::Browsers>,
     /// Code splitting: also fold side-effect-free chunks whose source is
     /// smaller than this many bytes into a chunk more entry points load.
     /// 0 disables that; chunks with identical load conditions always fold.
@@ -1375,6 +1380,10 @@ pub struct BundleOptions<'a> {
     /// to determine if a development jsx-runtime is used (by going between
     /// "react-jsx" or "react-jsx-dev-runtime")
     pub force_node_env: ForceNodeEnv,
+    /// An explicit `env: "disable"` left `process.env.NODE_ENV` to the process that runs this bundle.
+    pub(crate) node_env_at_runtime: bool,
+    /// What [`Self::leave_node_env_to_runtime`] took out of `define`. The page of an HTML import takes it back.
+    pub(crate) defines_left_to_runtime: Vec<defines::DotDefine>,
 
     pub ignore_module_resolution_errors: bool,
 
@@ -1408,6 +1417,16 @@ impl<'a> BundleOptions<'a> {
         self.rewrite_jest_for_tests
     }
 
+    pub(crate) fn css_targets(&self, target: Target) -> bun_css::Targets {
+        // Bake serves every style sheet to the browser, also one that the server imports.
+        let target = if self.framework.is_some() {
+            Target::Browser
+        } else {
+            target
+        };
+        bun_css::Targets::for_bundler(target, self.css_target.as_ref())
+    }
+
     pub(crate) fn set_production(&mut self, value: bool) {
         if self.force_node_env == ForceNodeEnv::Unspecified {
             self.production = value;
@@ -1416,11 +1435,58 @@ impl<'a> BundleOptions<'a> {
     }
 
     pub(crate) fn forced_jsx_development(&self) -> bool {
+        // React picks its build when the bundle runs, and only its development build has `jsxDEV`.
+        if self.node_env_at_runtime && self.transform_options.user_jsx_development() != Some(true) {
+            return false;
+        }
         match self.force_node_env {
             ForceNodeEnv::Development => true,
             ForceNodeEnv::Production => false,
             ForceNodeEnv::Unspecified => self.jsx.development,
         }
+    }
+
+    /// After `configure_defines()` derived the mode of the build from them: takes the two defines that `define` does not state out of the table.
+    #[cold]
+    pub(crate) fn leave_node_env_to_runtime(&mut self) {
+        const NODE_ENV: &[u8] = b"NODE_ENV";
+        let is = |dot: &defines::DotDefine, name: &[u8]| matches!(&*dot.parts, [process, env, last] if &**process == b"process" && &**env == b"env" && &**last == name);
+        let stated = self.transform_options.define.as_ref();
+        for key in [default_user_defines::node_env::KEY, b"process.env.BUN_ENV"] {
+            if stated.is_some_and(|define| define.keys.iter().any(|stated| &**stated == key)) {
+                continue;
+            }
+            let name = &key[b"process.env.".len()..];
+            let Some(dots) = self.define.dots.get_mut(name) else {
+                continue;
+            };
+            if let Some(at) = dots.iter().position(|dot| is(dot, name)) {
+                self.defines_left_to_runtime.push(dots.remove(at));
+            }
+        }
+        self.node_env_at_runtime = !self.define.dots.get(NODE_ENV).is_some_and(|dots| {
+            dots.iter()
+                .any(|dot| is(dot, NODE_ENV) && dot.data.value.e_string().is_some())
+        });
+    }
+
+    /// For the scripts of an HTML import, which start from a copy of the server's options. A browser has no `process` to read from.
+    pub(crate) fn take_back_defines_left_to_runtime(&mut self) {
+        for dot in core::mem::take(&mut self.defines_left_to_runtime) {
+            let name: &[u8] = dot.parts.last().map_or(&[], |last| &**last);
+            if let Some(dots) = self.define.dots.get_mut(name) {
+                dots.push(dot);
+            }
+        }
+        self.node_env_at_runtime = false;
+    }
+
+    /// `TransformOptions::user_jsx` is there, and neither it nor `NODE_ENV` says development or production.
+    pub(crate) fn leaves_jsx_development_to_tsconfig(&self) -> bool {
+        self.force_node_env == ForceNodeEnv::Unspecified
+            && !self.production
+            && self.transform_options.has_user_jsx()
+            && self.transform_options.user_jsx_development().is_none()
     }
 
     /// Per-worker deep clone — replaces the prior bitwise
@@ -1532,6 +1598,7 @@ impl<'a> BundleOptions<'a> {
             dead_code_elimination: self.dead_code_elimination,
             repl_mode: self.repl_mode,
             css_chunking: self.css_chunking,
+            css_target: self.css_target,
             min_chunk_size: self.min_chunk_size,
             fold_chunks: self.fold_chunks,
             module_preload: self.module_preload,
@@ -1560,6 +1627,8 @@ impl<'a> BundleOptions<'a> {
             unwrap_commonjs_packages: self.unwrap_commonjs_packages,
             supports_multiple_outputs: self.supports_multiple_outputs,
             force_node_env: self.force_node_env,
+            node_env_at_runtime: self.node_env_at_runtime,
+            defines_left_to_runtime: self.defines_left_to_runtime.clone(),
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
         }
@@ -1688,6 +1757,7 @@ impl<'a> BundleOptions<'a> {
             transform_options: std::sync::Arc::clone(&transform),
             cli_args: None,
             css_chunking: false,
+            css_target: None,
             min_chunk_size: None,
             fold_chunks: true,
             module_preload: true,
@@ -1766,7 +1836,7 @@ impl<'a> BundleOptions<'a> {
             repl_mode: false,
             ignore_dce_annotations: false,
             emit_dce_annotations: false,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             bytecode: false,
             bytecode_depth: u32::MAX,
             optimize_bytecode: true,
@@ -1787,6 +1857,8 @@ impl<'a> BundleOptions<'a> {
             unwrap_commonjs_packages: Self::DEFAULT_UNWRAP_COMMONJS_PACKAGES,
             supports_multiple_outputs: true,
             force_node_env: ForceNodeEnv::Unspecified,
+            node_env_at_runtime: false,
+            defines_left_to_runtime: Vec::new(),
             ignore_module_resolution_errors: false,
             optimize_imports: None,
         };
@@ -1816,8 +1888,8 @@ impl<'a> BundleOptions<'a> {
             opts.origin = bun_url::OwnedURL::from_href(origin.clone());
         }
 
-        if let Some(jsx_opts) = &transform.jsx {
-            opts.jsx = jsx::Pragma::from_api(jsx_opts.clone());
+        if let Some(user_jsx) = transform.user_jsx() {
+            opts.jsx = jsx::Pragma::from_api(user_jsx);
         }
 
         if !transform.extension_order.is_empty() {
@@ -2005,6 +2077,9 @@ pub struct Env {
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
+
+    /// `Bun.build` was given an `env` that turns injection off. A build with no `env` has the same `behavior`.
+    pub disable_stated: bool,
 }
 
 impl Default for Env {
@@ -2014,7 +2089,15 @@ impl Default for Env {
             prefix: Box::default(),
             files: Box::default(),
             disable_default_env_files: false,
+            disable_stated: false,
         }
+    }
+}
+
+impl Env {
+    /// Whether `process.env.NODE_ENV` and `process.env.BUN_ENV` stay as written in a bundle for `target`. A browser has no `process`.
+    pub fn leaves_node_env_to_runtime(&self, target: Target) -> bool {
+        self.disable_stated && matches!(target, Target::Bun | Target::Node)
     }
 }
 
@@ -2043,6 +2126,12 @@ impl Placeholder {
                 *text = replaced.into();
             }
         }
+    }
+
+    /// `ext` is as `PathName::ext` gives it: with its dot, or empty for a name without an extension.
+    pub(crate) fn set_ext_of_name(&mut self, ext: &[u8]) {
+        self.ext = ext.strip_prefix(b".").unwrap_or(ext).into();
+        self.has_no_ext = ext.is_empty();
     }
 }
 
@@ -2128,6 +2217,7 @@ fn path_template_print<W: bun_io::Write>(
     dir: &[u8],
     name: &[u8],
     ext: &[u8],
+    has_no_ext: bool,
     hash: Option<bun_core::fmt::ContentHash>,
     target: &[u8],
     sanitize_parent_dirs: bool,
@@ -2135,7 +2225,7 @@ fn path_template_print<W: bun_io::Write>(
     let mut remain: &[u8] = data;
     while let Some(j) = strings::index_of_char(remain, b'[') {
         let j = j as usize;
-        PathTemplate::write_replacing_slashes_on_windows(writer, &remain[0..j])?;
+        let literal = &remain[0..j];
         remain = &remain[j + 1..];
 
         let mut count: isize = 1;
@@ -2156,6 +2246,7 @@ fn path_template_print<W: bun_io::Write>(
 
         if count != 0 {
             // No matching `]`: emit `[` and fall through to write `remain` literally.
+            PathTemplate::write_replacing_slashes_on_windows(writer, literal)?;
             writer.write_all(b"[")?;
             break;
         }
@@ -2164,12 +2255,20 @@ fn path_template_print<W: bun_io::Write>(
 
         let Some((field, hash_len)) = placeholder_field(placeholder) else {
             // Unknown placeholder: keep `[placeholder]` verbatim in the output.
+            PathTemplate::write_replacing_slashes_on_windows(writer, literal)?;
             writer.write_all(b"[")?;
             PathTemplate::write_replacing_slashes_on_windows(writer, placeholder)?;
             writer.write_all(b"]")?;
             remain = &remain[end_len + 1..];
             continue;
         };
+
+        // `[name].[ext]` is `Makefile` for a name without an extension, not `Makefile.`.
+        let literal = match field {
+            PlaceholderField::Ext if has_no_ext => literal.strip_suffix(b".").unwrap_or(literal),
+            _ => literal,
+        };
+        PathTemplate::write_replacing_slashes_on_windows(writer, literal)?;
 
         match field {
             PlaceholderField::Dir => {
@@ -2262,7 +2361,10 @@ fn path_template_print_tolerates_malformed_brackets() {
     fn run(template: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let hash = Some(bun_core::fmt::ContentHash::short(0));
-        path_template_print(&mut out, template, b"D", b"N", b"E", hash, b"T", false).unwrap();
+        path_template_print(
+            &mut out, template, b"D", b"N", b"E", false, hash, b"T", false,
+        )
+        .unwrap();
         out
     }
     // Unterminated known placeholder: used to slice one past the end.
@@ -2304,6 +2406,50 @@ fn path_template_print_tolerates_malformed_brackets() {
     assert_eq!(find_unterminated_placeholder(b"]"), None);
     assert_eq!(find_unterminated_placeholder(b"[dir]/[name].[ext]"), None);
     assert_eq!(find_unterminated_placeholder(b"[foo]-[name].[ext]"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn path_template_print_drops_the_dot_before_the_ext_of_a_name_without_one() {
+    fn run(template: &[u8], ext: &[u8]) -> Vec<u8> {
+        let mut template = PathTemplate {
+            data: template.into(),
+            placeholder: Placeholder {
+                dir: b"D".as_slice().into(),
+                name: b"N".as_slice().into(),
+                ..Default::default()
+            },
+        };
+        template.placeholder.set_ext_of_name(ext);
+        let mut out = Vec::new();
+        template.print(&mut out, false).unwrap();
+        out
+    }
+    assert_eq!(run(b"[dir]/[name].[ext]", b""), b"D/N");
+    assert_eq!(run(b"[name]-[hash].[ext]", b""), b"N-");
+    assert_eq!(run(b"[name].[ext].gz", b""), b"N.gz");
+    // Only a `.` that touches `[ext]` goes.
+    assert_eq!(run(b"[name]-[ext]", b""), b"N-");
+    assert_eq!(run(b"[ext]/[name]", b""), b"/N");
+    // `foo.` and `foo.js` have an extension.
+    assert_eq!(run(b"[dir]/[name].[ext]", b"."), b"D/N.");
+    assert_eq!(run(b"[dir]/[name].[ext]", b".js"), b"D/N.js");
+
+    // An `ext` that is only assigned keeps the dot: bundle mode names `Makefile-<hash>.` so.
+    let mut assigned = PathTemplate {
+        data: b"[name].[ext]".as_slice().into(),
+        placeholder: Placeholder {
+            name: b"N".as_slice().into(),
+            ..Default::default()
+        },
+    };
+    let mut out = Vec::new();
+    assigned.print(&mut out, false).unwrap();
+    assert_eq!(out, b"N.");
+    assigned.placeholder.ext = b"js".as_slice().into();
+    out.clear();
+    assigned.print(&mut out, false).unwrap();
+    assert_eq!(out, b"N.js");
 }
 
 impl PathTemplate {
@@ -2408,6 +2554,7 @@ impl PathTemplate {
             &self.placeholder.dir,
             &self.placeholder.name,
             &self.placeholder.ext,
+            self.placeholder.has_no_ext,
             self.placeholder.hash,
             &self.placeholder.target,
             sanitize_parent_dirs,
@@ -2448,6 +2595,8 @@ pub struct Placeholder {
     pub(crate) dir: Box<[u8]>,
     pub(crate) name: Box<[u8]>,
     pub(crate) ext: Box<[u8]>,
+    /// Set for a name without an extension: the `.` directly before `[ext]` is not printed.
+    pub(crate) has_no_ext: bool,
     pub(crate) hash: Option<bun_core::fmt::ContentHash>,
     pub(crate) target: Box<[u8]>,
 }
@@ -2505,6 +2654,7 @@ impl PathTemplateConst {
             self.placeholder.dir,
             self.placeholder.name,
             self.placeholder.ext,
+            false,
             self.placeholder.hash,
             self.placeholder.target,
             sanitize_parent_dirs,
@@ -2536,6 +2686,7 @@ impl From<PathTemplateConst> for PathTemplate {
                 dir: Box::from(c.placeholder.dir),
                 name: Box::from(c.placeholder.name),
                 ext: Box::from(c.placeholder.ext),
+                has_no_ext: false,
                 hash: c.placeholder.hash,
                 target: Box::from(c.placeholder.target),
             },

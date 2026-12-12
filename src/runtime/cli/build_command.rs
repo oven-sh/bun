@@ -1215,12 +1215,7 @@ impl BuildCommand {
                     let color = match f.output_kind {
                         options::OutputKind::EntryPoint => bun_core::pretty_fmt!("<blue>", true),
                         options::OutputKind::Chunk => bun_core::pretty_fmt!("<cyan>", true),
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            bun_core::pretty_fmt!("<d>", true)
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
+                        options::OutputKind::Declaration | options::OutputKind::AotSource => {
                             bun_core::pretty_fmt!("<d>", true)
                         }
                         options::OutputKind::Asset => bun_core::pretty_fmt!("<magenta>", true),
@@ -1277,14 +1272,8 @@ impl BuildCommand {
                     match f.output_kind {
                         options::OutputKind::EntryPoint => "entry point",
                         options::OutputKind::Chunk => "chunk",
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            "declaration"
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "aot source"
-                        }
+                        options::OutputKind::Declaration => "declaration",
+                        options::OutputKind::AotSource => "aot source",
                         options::OutputKind::Asset => "asset",
                         options::OutputKind::Sourcemap => "source map",
                         options::OutputKind::Bytecode => "bytecode",

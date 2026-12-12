@@ -1814,6 +1814,7 @@ impl Scan<'_, '_, '_> {
         let required = hir.skip_type_assertions(source);
         let module = self.module_of_call(required)?;
         let statement = text.statement_of(call_node)?;
+        self.found.first_exports_are_unread &= helper.is_none();
         self.found.stars.push(Star {
             module,
             call: call_node,
@@ -2148,13 +2149,10 @@ impl Scan<'_, '_, '_> {
             Parent::Stmt(user) => matches!(text.hir[user].kind, StmtKind::If { .. }),
             _ => false,
         };
+        let is_handed_on = !is_followed
+            && matches!(parent, Parent::Expr(user) if self.calls_unknown_function(user));
         self.found.has_names &= is_followed;
-        if !is_followed
-            && let Parent::Expr(user) = parent
-            && self.calls_unknown_function(user)
-        {
-            self.found.first_exports_are_unread = false;
-        }
+        self.found.first_exports_are_unread &= !is_handed_on;
     }
 
     fn calls_unknown_function(&self, expression: ExprId) -> bool {
@@ -3102,7 +3100,6 @@ impl CommonJsTexts {
         for number in refuted {
             let text = &mut self.modules[number];
             text.stars.retain(|star| star.helper.is_none());
-            text.first_exports_are_unread = false;
             text.forget_names();
         }
     }
@@ -4265,17 +4262,13 @@ impl CommonJsExports {
         let text = &self.modules[number];
         let mut stars = text.stars.iter();
         let star = stars.find(|star| !star.is_in_line && star.call == call)?;
-        let is_helper_kept = |star: &Star| {
-            star.helper.is_none_or(|(library, name)| {
-                self.has_names(library)
-                    && !self.stored_by_other_files.contains_key(&(library, name))
-            })
-        };
-        if !is_helper_kept(star) {
+        let is_helper_kept = star.helper.is_none_or(|(library, name)| {
+            self.has_names(library) && !self.stored_by_other_files.contains_key(&(library, name))
+        });
+        if !is_helper_kept {
             return None;
         }
         let brings_unread_names = text.only_loads(star)
-            && text.stars.iter().all(is_helper_kept)
             && self
                 .text_of(star.module)
                 .is_some_and(ModuleText::lists_names_without_effects);

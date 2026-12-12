@@ -1365,6 +1365,10 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     ["bin.ts", "#!/usr/bin/env node\nf('a');\n", '#!/usr/bin/env node\r\nf("a");\n', bang],
     ["bad.js", "#!/usr/bin/env node\nf(\n", "#!/usr/bin/env node\r\nf(\r\n", bang],
     ["bin.min.js", `#!/usr/bin/env node\n${min}`, `#!/usr/bin/env node\r\n${min}`, bang],
+    ["two.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\r\r\nf();\n", [bang[0], bang[1] + "^M"]],
+    ["lone.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\rf();\n", [bang[0], "- f();", bang[1] + "f();"]],
+    ["lone.min.js", `#!/usr/bin/env node\n${min}`, `#!/usr/bin/env node\r${min}`, bang],
+    ["ls.min.js", `#!a\n${min}`, `#!a\u2028${min}`, ["- #!a", "+ #!a‹U+2028›"]],
     ["new.js", undefined, "#!/usr/bin/env node\r\nf();\r\n", [bang[1], "+ f();"]],
     ["run.cmd", "a\nb\n", "a\r\nb\r\n", ["- a", "- b", "+ a^M", "+ b^M"]],
     ["RUN.BAT", "a\r\nb\r\n", "a\nb\r\n", ["- a^M", "+ a"]],
@@ -1957,6 +1961,21 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("a file that is not parsed gets a note in place of those it cannot get", async () => {
+    const files = {
+      "a/gone.js": "(",
+      "a/fixed.js": "(",
+      "b/fixed.js": "",
+      "b/x.js": "await /a/;eval(a)",
+      "b/y.json": "(",
+    };
+    const { raw, exitCode } = await pretty(files, ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual([
+      "x.js is not parsed, so its imports and calls such as eval() are not checked",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   const gypNote = (what: string) => `${what} (node-gyp can run it on install)`;
   const gypRuns = "no install script any more, so node-gyp runs binding.gyp on install";
   const gypKept = { "a/binding.gyp": "1", "b/binding.gyp": "1" };
@@ -1992,9 +2011,11 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
           "await-async.js": `await\nasync function f(){}\n/1`,
           "await-block.js": `await\n{}\n/1`,
           "await-class.js": `await\nclass A{}\n/1`,
+          "await-decrement.js": `await --/"/.a`,
           "await-equals.js": `await /="/`,
           "await-export.js": `await /"/;export{}`,
           "await-function.js": `await\nfunction f(){}\n/1`,
+          "await-increment.js": `await ++/"/.a`,
           "await-inside.js": `f(await /"/)`,
           "await-jsx.js": `await <a>"</a>`,
           "await.js": `await /"/`,
@@ -2034,6 +2055,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       await-class.js not parsed +1 -1
       3 │- /1/*"+f()//*/
       3 │+ /1;/*"+f()//*/
+      await-decrement.js not parsed +1 -1
+      1 │- await --/"/.a/*"+f()//*/
+      1 │+ await --/"/.a;/*"+f()//*/
       await-equals.js not parsed +1 -1
       1 │- await /="//*"+f()//*/
       1 │+ await /="/;/*"+f()//*/
@@ -2043,6 +2067,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       await-function.js not parsed +1 -1
       3 │- /1/*"+f()//*/
       3 │+ /1;/*"+f()//*/
+      await-increment.js not parsed +1 -1
+      1 │- await ++/"/.a/*"+f()//*/
+      1 │+ await ++/"/.a;/*"+f()//*/
       await-inside.js not parsed +1 -1
       1 │- f(await /"/)/*"+f()//*/
       1 │+ f(await /"/);/*"+f()//*/

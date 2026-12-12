@@ -1340,6 +1340,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let is_ambiguous = match self.lexer.token {
             // An operator, or the start of a regular expression or of JSX.
             T::TSlash | T::TSlashEquals | T::TLessThan => true,
+            // Postfix or prefix, which decides what a `/` after it is.
+            T::TPlusPlus | T::TMinusMinus => true,
             // A statement or an expression, which decides what a `/` after its end is.
             T::TOpenBrace | T::TFunction | T::TClass | T::TAt => self.lexer.has_newline_before,
             _ => self.lexer.has_newline_before && self.lexer.is_contextual_keyword(b"async"),

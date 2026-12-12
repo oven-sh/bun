@@ -325,7 +325,7 @@ Bun compares JavaScript, TypeScript, JSON and CSS by what the code means. It sho
 - Comments, type annotations and changes to control flow are changes.
 - An unchanged line whose meaning changed, such as code that became unreachable, is marked `~`.
 - Minified files are printed one statement per line, so a `.min.js` diff shows only the lines that changed. After the code, Bun lists the JavaScript comments that changed. It shows an inline source map at the end of the file as its size and hash.
-- A file that Bun can't parse, or that reads differently as a script and as a module, is marked `not parsed` and compared as text.
+- A file that Bun can't parse, or that reads differently as a script and as a module, is marked `not parsed` and compared as text. The summary names such JavaScript and TypeScript files.
 - Escape sequences, control characters and invisible characters in a package are drawn as symbols such as `␛` and `‹U+202E›`, so a package can't take over your terminal.
 
 `--raw` compares the bytes as written. `-w` only hides spacing that can't change what runs, such as in a `.md` or `.d.ts` file: spacing in a Python, YAML or shell script is still shown. With `--raw`, `-w` hides spacing in every file.

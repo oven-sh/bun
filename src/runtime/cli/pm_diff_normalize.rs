@@ -733,11 +733,13 @@ impl Printed {
         // The printer leaves the hashbang to its caller. The hashbang decides what runs the file, so it
         // is kept as the first line of the output.
         if !hashbang.is_empty() {
-            let has_cr = source
-                .get(hashbang.len()..)
-                .is_some_and(|it| it.starts_with(b"\r\n"));
-            let end: &[u8] = if has_cr { b"\r\n" } else { b"\n" };
-            text = [&hashbang, end, text.as_slice()].concat();
+            // For the kernel only `\n` ends the line.
+            let end = match source.get(hashbang.len()..).unwrap_or_default() {
+                end @ [b'\r', ..] => &end[..1],
+                end @ [0xe2, _, _, ..] => &end[..3],
+                _ => b"",
+            };
+            text = [&hashbang, end, b"\n", text.as_slice()].concat();
             for point in &mut map {
                 point.gen_line += 1;
             }

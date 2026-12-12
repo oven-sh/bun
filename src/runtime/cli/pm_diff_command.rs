@@ -1106,6 +1106,8 @@ struct FileChange<'a> {
     not_normalized: Option<&'static str>,
     /// New `import`/`require` specifiers and risky-API counts vs the old side, filled when both sides parsed.
     new_imports: Vec<Vec<u8>>,
+    /// `new_imports` and `signal_deltas` are empty because the new side is not parsed.
+    unchecked: bool,
     signal_deltas: Vec<(&'static str, usize)>,
     old: Option<&'a [u8]>,
     new: Option<&'a [u8]>,
@@ -1686,6 +1688,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             change.not_normalized = Some("not parsed");
         }
     }
+    change.unchecked = is_parsed && js_family && new.is_some() && norm_new.is_none();
     if let Some(n) = &norm_new {
         let mut seen: BTreeSet<&Vec<u8>> = BTreeSet::new();
         seen.extend(norm_old.iter().flat_map(|o| &o.imports));
@@ -2615,6 +2618,13 @@ fn ast_notes(changes: &[FileChange<'_>], notes: &mut Vec<String>, colors: bool) 
             String::new()
         };
         notes.push([String::from("new module imports: "), shown.join(", "), more].concat());
+    }
+    for c in changes.iter().filter(|c| c.unchecked) {
+        notes.push(note!(
+            colors,
+            "<b>{}<r> is not parsed, so its imports and calls such as eval() are not checked",
+            &[BStr::new(c.path).to_string()],
+        ));
     }
     let mut totals: Vec<(&'static str, usize, &[u8])> = Vec::new();
     for c in changes {

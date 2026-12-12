@@ -324,6 +324,18 @@ finds src/aot/modules/quiet_files.rs ==
     PropKey::Name(name) if self.input.files.atoms.bytes(name) == b"get"
 allows src/aot/modules/quiet_files.rs the exports of the module's own parameter
     name == known::exports && self.is_variable(object, CommonJsVariable::Module)
+allows src/aot/load/contents/held_requires.rs the require of the module's own parameter or of import.meta
+    let Some((object, MemberKey::Name(known::require))) = hir.member_key(expression) else {
+        return false;
+    };
+allows src/aot/load/contents/held_requires.rs a member of a function in hand
+    match kind {
+        ExprKind::Dot { obj, name, .. } if obj == value && name == known::bind => {}
+    }
+allows src/aot/load/contents/held_requires.rs the function that a call hands its arguments on to
+    let is_called_by_call = matches!(receiver, Some((_, MemberKey::Name(known::call))));
+finds src/aot/load/contents/held_requires.rs ==
+    ExprKind::Dot { name, .. } if name == known::bind => {}
 allows src/sema/import_sites/made_requires.rs members that define accessors
     if name == known::__defineGetter__ || name == known::__defineSetter__);
 allows src/aot/lower/call/written_operands.rs a parent that is written as a prototype

@@ -495,6 +495,13 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "an export of `node:module`: the module that the name is read off is asked next",
   },
   {
+    paths: /^src\/aot\/load\/contents\/held_requires\.rs$/,
+    lines:
+      /^let Some\(\(object, MemberKey::Name\(known::require\)\)\) = |obj == value && name == known::bind =>|^let is_called_by_call = .*MemberKey::Name\(known::call\)/,
+    reason:
+      "`module.require` and `import.meta.require`, whose object is asked next, and the members `bind` and `call` of a function in hand: what is found only names more files that a `require` may ask for",
+  },
+  {
     paths: /^src\/bundler\/aot\/defines\.rs$/,
     lines: /contains_char\((?:path|atoms\.bytes\(name\)), b'\.'\)/,
     reason:

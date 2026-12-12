@@ -246,7 +246,8 @@ fn find_functions_of_parameter(
             },
         },
     };
-    let default = hir[parameter].default.some().and_then(find_named);
+    let default = hir.without_counters(hir[parameter].default);
+    let default = default.some().and_then(find_named);
     Some(FunctionsOfParameter { given, default })
 }
 

@@ -884,6 +884,38 @@ test.each([
   expect(counted.exitCode).toBe(0);
 });
 
+test("the build holds what a field or a default loads", async () => {
+  const replaced = ["abs", "ceil", "floor", "max", "min"];
+  using dir = tempDir("aot-coverage-held", {
+    ...Object.fromEntries(replaced.map(it => [`${it}.cjs`, `Math.${it} = () => "${it}";`])),
+    "held.cjs": `function named(name) { require(name); }
+    class Held { itself = require; written = name => require(name); mentioned = named; }
+    function declared(load = require) { load("./max.cjs"); }
+    String(require);
+    new Held().itself("./abs.cjs");
+    new Held().written("./ceil.cjs");
+    new Held().mentioned("./floor.cjs");
+    declared();
+    ((load = require) => load("./min.cjs"))();
+    console.error("said", ${replaced.map(it => `Math.${it}(1)`)});`,
+    "held.test.js": `require("./held.cjs");`,
+  });
+  expect(await compile(dir, /^said .*|Cannot assign to \S+/gm, "--coverage")).toEqual({
+    said: ["said abs ceil floor max min"],
+    exitCode: 0,
+  });
+});
+
+test("a file that a default writes is loaded as it was written", async () => {
+  using dir = tempDir("aot-coverage-written", {
+    "made.cjs": `exports.age = "old";`,
+    "writes.cjs": `function save(write = Bun.write) { return write(__dirname + "/made.cjs", 'exports.age = "new";'); }
+    module.exports = save().then(() => console.error("said", require("./made.cjs").age));`,
+    "writes.test.js": `await require("./writes.cjs");`,
+  });
+  expect(await compile(dir, /^said .*|Cannot load/gm, "--coverage")).toEqual({ said: ["said new"], exitCode: 0 });
+});
+
 test("the type errors are those of the code as it is written", async () => {
   using dir = tempDir("test-aot-coverage-types", {
     "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }`,

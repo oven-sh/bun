@@ -7241,6 +7241,13 @@ describe("pskCallback", () => {
     ["client", "secret"],
     ["client", { psk: "secret", identity: "alice" }],
     ["client", { psk: Buffer.alloc(513, "secret"), identity: "alice" }],
+    ["server", 1234],
+    ["server", 1234n],
+    ["server", { psk: 1234n }],
+    ["server", { psk: { __proto__: null, key: "secret" } }],
+    ["server", Symbol("secret")],
+    ["client", 1234n],
+    ["client", { psk: 1234, identity: "alice" }],
   ] as const)("the error on the %s doesn't print the key (%#)", async (side, answer) => {
     let message;
     const options = {
@@ -7250,7 +7257,29 @@ describe("pskCallback", () => {
       },
     };
     await handshake(listening, side === "server" ? options : {}, side === "client" ? options : {});
-    expect(message).toMatch(/Received (type string \('\.\.\.'\)|513)$/);
+    expect(message).toMatch(/Received (type \w+ \(('\.\.\.'|0n?|Symbol\(\))\)|513|\[Object: null prototype\] \{\})$/);
+  });
+
+  it("reads only psk and identity from the client's answer", async () => {
+    const reads: PropertyKey[] = [];
+    const answer = new Proxy({ psk, identity: "alice" }, { get: (target, key) => (reads.push(key), target[key]) });
+    expect(await handshake(listening, {}, { pskCallback: () => answer })).toEqual(completed);
+    expect(reads).toEqual(["psk", "identity"]);
+  });
+
+  it("a client that ran over a stream can connect again", async () => {
+    const server = createServer(serverDefaults as Options, socket => socket.on("error", () => {}));
+    const { host, port } = await listen(server);
+    const client = new TLSSocket(net.connect(port, host), clientDefaults as Options);
+    try {
+      await once(client, "secure");
+      await closeOf(client.destroy());
+      await once(client.connect(port, host), "secure");
+      expect(client.getCipher().name).toBe("ECDHE-PSK-CHACHA20-POLY1305");
+    } finally {
+      client.destroy();
+      server.close();
+    }
   });
 
   it("validates the options", () => {
@@ -7265,7 +7294,7 @@ describe("pskCallback", () => {
       }
     }
     expect(() => connect({ socket: duplexPair()[0], pskCallback: "callback" as never })).toThrow(
-      'The "pskCallback" argument must be of type function',
+      `The "pskCallback" argument must be of type function. Received type string ('...')`,
     );
     expect(() => createServer({ pskCallback: "callback" as never })).toThrow(
       'The "options.pskCallback" property must be of type function',
@@ -7318,9 +7347,9 @@ describe("pskCallback", () => {
 
   // A plain PSK ClientKeyExchange holds only the identity, so a client can send it along with the ClientHello.
   it.each([
-    ["pskCallback", ["ALPNCallback", "pskCallback"]],
+    ["no callback", ["ALPNCallback", "ERR_SSL_PSK_IDENTITY_NOT_FOUND"]],
     ["ALPNCallback", ["ALPNCallback"]],
-  ])("destroy() in %s closes a connection whose first flights were read before the wrap", async (destroyer, called) => {
+  ])("a key exchange read before the wrap isn't answered, with destroy() in %s", async (destroyer, called) => {
     const ciphers = "PSK-AES128-CBC-SHA";
     const [socket, wire] = duplexPair();
     const client = connect({ ...clientDefaults, ciphers, socket, ALPNProtocols: ["a"] } as Options);
@@ -7350,6 +7379,18 @@ describe("pskCallback", () => {
     } finally {
       clientSide.destroy();
     }
+  });
+
+  it.each(["net.Socket", "Duplex"])("destroy() on the %s under a server ends the handshake", async kind => {
+    const [clientSide, serverSide] = kind === "Duplex" ? duplexPair() : Object.values(await tcpPair());
+    serverSide.on("close", () => clientSide.destroy());
+    const seen: Seen = { server: [], client: [] };
+    const pskCallback = () => (serverSide.destroy(), psk);
+    const serverSideClosed = wrapAsServer(serverSide, { ...serverDefaults, pskCallback }, seen.server);
+    const client = connect({ ...clientDefaults, socket: clientSide } as Options);
+    await finish({ client, serverSideClosed }, seen);
+    expect(seen.server).toEqual(serverRefused.server);
+    expect(seen.client).not.toContain("secure");
   });
 
   it.each(["server", "client"] as const)("the %s's callback can write to another TLS socket", async side => {
@@ -7486,9 +7527,14 @@ describe("pskCallback", () => {
       return session!;
     }
 
-    it("the server that issued a session resumes it", async () => {
+    it.each([
+      ["name", true],
+      ["", false],
+      [undefined, false],
+    ])("a server with the sessionIdContext %p resumes its own session: %p", async (sessionIdContext, resumes) => {
       let calls = 0;
-      const server = createServer({ ...serverDefaults, pskCallback: () => (calls++, psk) } as Options);
+      const pskCallback = () => (calls++, psk);
+      const server = createServer({ ...serverDefaults, sessionIdContext, pskCallback } as Options);
       const address = await listen(server);
       const reused: boolean[] = [];
       let session: Buffer | undefined;
@@ -7504,19 +7550,86 @@ describe("pskCallback", () => {
           expect([seen, client.authorized]).toEqual([completed, true]);
           server.removeAllListeners("tlsClientError");
         }
-        expect({ reused, calls }).toEqual({ reused: [false, true], calls: 1 });
+        expect({ reused, calls }).toEqual({ reused: [false, resumes], calls: resumes ? 1 : 2 });
       } finally {
         server.close();
       }
     });
 
     it.each(Object.keys(transports))("another server with the same options doesn't: %s", async transport => {
-      const session = await sessionFrom(transport);
-      expect(await handshake(transport, { pskCallback: () => null }, { session })).toEqual(serverRefused);
+      const named = { sessionIdContext: "name" };
+      const session = await sessionFrom(transport, named);
+      expect(await handshake(transport, { ...named, pskCallback: () => null }, { session })).toEqual(serverRefused);
+    });
+
+    const ticketKeys = Buffer.alloc(48, 9);
+    const wraps = ["new TLSSocket() over a net.Socket", "a Duplex"];
+
+    // CVE-2026-143937
+    it.each(wraps)("another socket with the same secureContext doesn't: %s", async transport => {
+      const secureContext = tls.createSecureContext(serverDefaults as Options);
+      const session = await sessionFrom(transport, { secureContext });
+      expect(await handshake(transport, { secureContext, pskCallback: () => null }, { session })).toEqual(
+        serverRefused,
+      );
+    });
+
+    it.each(wraps)("a socket with no sessionIdContext takes no ticket that another issued: %s", async transport => {
+      const versions = { ciphers: certificateSuite, maxVersion: undefined };
+      const secureContext = tls.createSecureContext({ key: cert1.key, cert: cert1.cert, ...versions });
+      const reused: boolean[] = [];
+      for (const maxVersion of ["TLSv1.2", "TLSv1.3"]) {
+        const client = { ...keyless, maxVersion };
+        let session: Buffer | undefined;
+        const keep = (socket: TLSSocket) => socket.once("data", () => (session = Buffer.from(socket.getSession()!)));
+        await handshake(transport, { secureContext, pskCallback: undefined }, client, keep);
+        for (const pskCallback of [undefined, () => psk]) {
+          const note = (socket: TLSSocket) => reused.push(socket.isSessionReused());
+          expect(await handshake(transport, { secureContext, pskCallback }, { ...client, session }, note)).toEqual(
+            completed,
+          );
+        }
+      }
+      expect(reused).toEqual([true, false, true, false]);
+    });
+
+    it.each(Object.keys(transports))("another server with the same ticketKeys doesn't: %s", async transport => {
+      const session = await sessionFrom(transport, { ticketKeys });
+      expect(await handshake(transport, { ticketKeys, pskCallback: () => null }, { session })).toEqual(serverRefused);
+    });
+
+    describe.each(Object.keys(transports))("with the same sessionIdContext: %s", transport => {
+      const shared = { ticketKeys, sessionIdContext: "shared" };
+      const oneContext = tls.createSecureContext(serverDefaults as Options);
+
+      const sameForAll = { SNICallback: (_: string, done: Function) => setImmediate(done, null, oneContext) };
+
+      it.each<[string | undefined, string | undefined, boolean, Options]>([
+        [undefined, undefined, true, {}],
+        ["a.example", "a.example", true, {}],
+        ["a.example", "b.example", false, {}],
+        ["a.example", undefined, false, {}],
+        [undefined, "a.example", false, {}],
+        ["a.example", "a.example", true, sameForAll],
+        ["a.example", "b.example", false, sameForAll],
+      ])("a session for %p, offered for %p, resumes: %p (%#)", async (issuedFor, offeredFor, resumes, options) => {
+        const names: unknown[] = [];
+        const server = (answer: Buffer | null) => ({
+          ...shared,
+          ...options,
+          pskCallback: (socket: TLSSocket) => (names.push(socket.servername), answer),
+        });
+        let session: Buffer | undefined;
+        const keep = (client: TLSSocket) => (session = Buffer.from(client.getSession()!));
+        expect(await handshake(transport, server(psk), { servername: issuedFor }, keep)).toEqual(completed);
+        expect({ seen: await handshake(transport, server(null), { servername: offeredFor, session }), names }).toEqual(
+          resumes ? { seen: completed, names: [issuedFor] } : { seen: serverRefused, names: [issuedFor, offeredFor] },
+        );
+      });
     });
 
     it("a tls.Server doesn't share the SecureContext that setSecureContext() is given", async () => {
-      const secureContext = tls.createSecureContext(serverDefaults as Options);
+      const secureContext = tls.createSecureContext({ ...serverDefaults, sessionIdContext: "shared" } as Options);
       const session = await sessionFrom("a Duplex", { secureContext });
 
       const seen: Seen = { server: [], client: [] };

@@ -2875,6 +2875,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(existing) = member.and_then(|it| self.symbols.get_mut(it)) {
                 match existing.kind {
                     Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier => {}
+                    Kind::Arguments if !keeps_names => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
                     _ => {
                         // If this were inlined, the engine would hoist a function in a `switch`
@@ -3033,6 +3034,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // Is this unbound (i.e. a global access) or also hoisted?
                             if existing_kind == js_ast::symbol::Kind::Unbound
                                 || existing_kind == js_ast::symbol::Kind::Hoisted
+                                || (existing_kind == js_ast::symbol::Kind::Arguments
+                                    && is_sloppy_mode_block_level_fn_stmt)
                                 || (Symbol::is_kind_function(existing_kind)
                                     && (scope_kind == js_ast::scope::Kind::Entry
                                         || scope_kind == js_ast::scope::Kind::FunctionBody))

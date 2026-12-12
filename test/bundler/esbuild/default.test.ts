@@ -4113,6 +4113,22 @@ describe.concurrent("bundler", () => {
     },
     bundling: false,
   });
+  for (const minifyIdentifiers of [false, true]) {
+    itBundled(`default/BlockLevelFunctionNamedArguments${minifyIdentifiers ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function inCase(a) { switch (a) { case 1: function arguments() {} } return typeof arguments; }
+          function inBlock(a) { if (a) { function arguments() {} } return typeof arguments; }
+          console.log(inCase(0), inCase(1), inBlock(0), inBlock(1));
+        `,
+      },
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "bun",
+      minifyIdentifiers,
+      run: { stdout: "object function object function" },
+    });
+  }
   itBundled("default/MinifyArguments", {
     files: {
       "/entry.js": /* js */ `

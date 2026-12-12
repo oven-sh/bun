@@ -945,6 +945,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .set(name.ref_);
             return None;
         }
+        // The renamer does not know that the "var" has taken this name
+        let symbol = &mut self.symbols[name.ref_.inner_index() as usize];
+        if symbol.original_name == ARGUMENTS_STR {
+            symbol.original_name = b"_arguments";
+        }
         self.record_declared_symbol(hoisted_ref);
         self.record_scope_use(hoisted_ref);
         self.record_usage(name.ref_);

@@ -220,6 +220,7 @@ mod tests {
             minifies_identifiers: false,
             minifies_whitespace: false,
             obfuscates: false,
+            lists_names_in_map: false,
             runs_tests: false,
             divides_small_files: false,
         };

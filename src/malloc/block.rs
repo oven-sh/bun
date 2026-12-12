@@ -1,7 +1,7 @@
 //! The only module that reads or writes a block. The others deal in addresses.
 
 use core::ffi::c_void;
-use core::ptr::{self, with_exposed_provenance_mut as at};
+use core::ptr::{self, NonNull, with_exposed_provenance_mut as at};
 
 use crate::arena::{self, Contents};
 use crate::cell::Plain;
@@ -13,7 +13,7 @@ use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, domain, free, huge, os, profile, sample};
+use crate::{bits, domain, free, huge, meta, os, profile, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -191,10 +191,18 @@ fn allocate_slowly(
 #[cold]
 #[inline(never)]
 fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mut c_void {
+    let refusals = meta::REFUSALS.get();
     if size < arena::ADDRESS_LIMIT {
         crate::mi_heap_collect(heap.unwrap_or(&MAIN), true);
     }
-    allocate_slowly(size, zero, heap, align, |size, _, _, _| out_of_memory(size))
+    let attempt = || {
+        let block = allocate_slowly(size, zero, heap, align, |_, _, _, _| ptr::null_mut());
+        NonNull::new(block)
+    };
+    // Memory for blocks was already waited for, but not memory for records.
+    let outlast =
+        || (meta::REFUSALS.get() != refusals).then(|| os::outlast_refusal(size, attempt))?;
+    (attempt().or_else(outlast)).map_or_else(|| out_of_memory(size), NonNull::as_ptr)
 }
 
 #[cold]

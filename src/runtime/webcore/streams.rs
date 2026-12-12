@@ -1664,16 +1664,23 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         false
     }
 
+    /// Apply the same capacity limit on first insertion and on return.
+    /// An idle buffer can sit behind a frequently reused one indefinitely.
+    fn take_buffer_for_pool(&mut self) -> Option<Vec<u8>> {
+        let mut buffer = core::mem::take(&mut self.buffer);
+        if buffer.capacity() > 64 * 1024 {
+            return None;
+        }
+        buffer.clear();
+        Some(buffer)
+    }
+
     /// Hand the pool checkout back with the (emptied) buffer; `false` when nothing was checked out.
     fn release_pooled_buffer(&mut self) -> bool {
         let Some(mut pooled) = self.pooled_buffer.take() else {
             return false;
         };
-        self.buffer.clear();
-        if self.buffer.capacity() > 64 * 1024 {
-            self.buffer.clear_and_free();
-        }
-        core::mem::swap(&mut pooled.data, &mut self.buffer);
+        pooled.data = self.take_buffer_for_pool().unwrap_or_default();
         ByteListPool::release(pooled);
         true
     }
@@ -1716,8 +1723,9 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return;
         }
         if FeatureFlags::HTTP_BUFFER_POOLING && !ByteListPool::full() {
-            let buffer = core::mem::take(&mut self.buffer);
-            ByteListPool::push(buffer);
+            if let Some(buffer) = self.take_buffer_for_pool() {
+                ByteListPool::push(buffer);
+            }
         } else {
             // Don't release this buffer until the sink is dropped
             self.buffer.clear();

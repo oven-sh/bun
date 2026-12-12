@@ -51886,6 +51886,14 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/importers-keep-what-the-hook-of-a-preload-mocked.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/flags-under-symbols-are-read-as-plain-bun-reads-them.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-helper-mocks-what-is-loaded-beside-it.test.ts": {
     "default": 5000,
     "asan": 14000

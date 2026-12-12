@@ -61,6 +61,8 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
+    /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
+    flush_error: JsCell<Option<streams::StreamError>>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
     pub(crate) stream_bytes: Cell<Option<u64>>,
     /// For the pump promise's reactions, which take it.
@@ -438,7 +440,8 @@ impl FileSink {
         };
         let error = match self.stream_error.replace(None) {
             Some(err) => Some(err.to_js(global)),
-            None => self.pipe.get().error(),
+            None => (self.pipe.get().error())
+                .or_else(|| Some(self.flush_error.replace(None)?.to_js(global))),
         };
         self.stream_js_error.set(false);
         let result = match error {
@@ -813,6 +816,10 @@ impl FileSink {
                 written as u64 // @truncate
             }
             WriteResult::Err(err) => {
+                if self.counting_stream_bytes() && self.flush_error.get().is_none() {
+                    self.flush_error
+                        .set(Some(streams::StreamError::Error(err.clone())));
+                }
                 return sys::Result::Err(err);
             }
         };
@@ -1325,6 +1332,7 @@ impl FileSink {
             pipe: JsCell::new(streams::PipeCell::default()),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
+            flush_error: JsCell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),
             js_sink_ref: JsCell::new(bun_jsc::strong::Optional::empty()),

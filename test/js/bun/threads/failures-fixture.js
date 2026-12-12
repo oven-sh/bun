@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { isMainThread, Worker, workerData } from "node:worker_threads";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
 class Latch {
   isOpen = false;
@@ -51,9 +51,54 @@ function failedThread(fn = fail) {
 }
 
 function startWorker(name) {
-  new Worker(new URL("./failures-fixture.js", import.meta.url), { workerData: name })
+  return new Worker(new URL("./failures-fixture.js", import.meta.url), { workerData: name })
     .on("error", thrown => console.log("worker error", thrown.message))
     .on("exit", code => console.log("worker exit", code));
+}
+
+// Carriers are terminated one after the other, so the later ones can see what has become of the first.
+function exitWhileCallbacks(callback) {
+  listen();
+  const lock = new Lock();
+  const start = run => {
+    const isRunning = new Latch();
+    const thread = new Thread(() => run(isRunning));
+    isRunning.wait();
+    return thread;
+  };
+  const first = start(isRunning =>
+    lock.hold(() => {
+      for (isRunning.open(); ;);
+    }),
+  );
+  for (let i = 0; i < 24; i++) start(isRunning => void setImmediate(() => (isRunning.open(), callback(first, lock))));
+  process.exit(42);
+}
+
+// The exit goes on once the test has seen the error.
+function failDuringExit() {
+  const isExiting = new Latch();
+  process.on("exit", () => (isExiting.open(), fs.readSync(0, new Uint8Array(1))));
+  return () => void setImmediate(() => (isExiting.wait(), fail()));
+}
+
+function stallWithFinalizers(afterCollection) {
+  const hasStalled = new Latch();
+  const stall = () => {
+    if (hasStalled.isOpen) fs.writeSync(1, "a further finalizer\n");
+    else for (hasStalled.open(); ;);
+  };
+  new Thread(() => {
+    const registries = Array.from({ length: 3 }, () => new FinalizationRegistry(stall));
+    setImmediate(function collect() {
+      setImmediate(collect);
+      for (const registry of registries) for (let i = 0; i < 10; i++) registry.register({}, i);
+      Bun.gc(true);
+      afterCollection(stall);
+    });
+  });
+  hasStalled.wait();
+  parentPort.postMessage("stalled");
 }
 
 const scenarios = {
@@ -193,6 +238,35 @@ const scenarios = {
   "in a Worker"() {
     listen();
     startWorker("no listener");
+  },
+
+  "a thread waits where a termination is deferred"() {
+    const hasEntered = new Latch();
+    Object.defineProperty(fs, "WriteStream", {
+      value: function () {
+        hasEntered.open();
+        for (const never = new Latch(); ;) Atomics.wait(never, "isOpen", false, 0.001);
+      },
+    });
+    new Thread(() => process.stdout);
+    hasEntered.wait();
+    process.exit(42);
+  },
+  "callbacks join a thread": () => exitWhileCallbacks(first => first.join()),
+  "callbacks await a thread": () => exitWhileCallbacks(first => void first.asyncJoin()),
+  "callbacks wait for the lock of a thread": () => exitWhileCallbacks((_, lock) => lock.hold(fail)),
+  "a thread fails while the main thread exits"() {
+    new Thread(failDuringExit());
+    process.exit(42);
+  },
+  "the main thread fails while a thread exits"() {
+    failDuringExit()();
+    new Thread(() => process.exit(42));
+  },
+  "in a finalizer": () => stallWithFinalizers(() => {}),
+  "in a callback": () => stallWithFinalizers(stall => stall()),
+  "terminate a Worker"() {
+    const worker = startWorker(process.argv[3]).on("message", () => worker.terminate());
   },
 
   async "hold() during asyncHold()"() {

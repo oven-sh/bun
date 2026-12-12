@@ -89,8 +89,9 @@ test("${nameOf(chain, kind, which)}", async () => {
   return files;
 }
 
-// A run that hangs is killed at its limit, and gives its slot back.
-const limit = isASAN || isDebug ? limitWithASAN : limitOfARun;
+// A run that hangs is killed at its limit, and gives its slot back. The limit with a sanitizer follows TEST_CASE_TIMEOUT and may be a fraction, and neither `Bun.spawn` nor
+// `bun test --timeout` takes one.
+const limit = Math.ceil(isASAN || isDebug ? limitWithASAN : limitOfARun);
 
 /**
  * Of a run that ended otherwise than it should: what it wrote besides the tests that passed, from both ends. A run that dies says why there, and nowhere else.

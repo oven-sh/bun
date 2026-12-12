@@ -1242,7 +1242,9 @@ impl BuildCommand {
                     // highlight big files
                     let warn_threshold: usize = match f.output_kind {
                         options::OutputKind::EntryPoint | options::OutputKind::Chunk => 128 * 1024,
-                        options::OutputKind::Asset => 16 * 1024 * 1024,
+                        options::OutputKind::Asset
+                        | options::OutputKind::Declaration
+                        | options::OutputKind::AotSource => 16 * 1024 * 1024,
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {

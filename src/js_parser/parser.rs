@@ -162,6 +162,22 @@ pub mod Runtime {
     use bun_core::strings;
     use bun_wyhash::Wyhash;
 
+    /// What the parser does with a file that starts with `// @bun`. `bun build --target=bun`
+    /// writes that pragma, and `--format=cjs` adds `@bun-cjs` and puts the module in the function
+    /// of `bun_cjs_wrapper`, which only the module loader calls.
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum BunPragma {
+        /// Read a `// @bun @bun-cjs` file as the CommonJS module inside that function. Any other
+        /// text below that pragma is an error.
+        #[default]
+        Unwrap,
+        /// The module loader: stop with `Result::AlreadyBundled`, and run the file as it is written.
+        Halt,
+        /// Read the file as it is written. The function of a `// @bun @bun-cjs` file is then an
+        /// expression with no use.
+        Ignore,
+    }
+
     // ─────────────────────────── Runtime.Features ───────────────────────────
 
     pub struct Features {
@@ -219,12 +235,7 @@ pub mod Runtime {
 
         pub replace_exports: ReplaceableExportMap,
 
-        /// Scan for '// @bun' at the top of this file, halting a parse if it is
-        /// seen. This is used in `bun run` after a `bun build --target=bun`,
-        /// and you know the contents is already correct.
-        ///
-        /// This comment must never be used manually.
-        pub dont_bundle_twice: bool,
+        pub bun_pragma: BunPragma,
 
         /// Only hashed: `js_printer::Options::code_coverage` changes the source map that is cached.
         pub code_coverage: bool,
@@ -310,7 +321,7 @@ pub mod Runtime {
                 trim_unused_imports: false,
                 auto_polyfill_require: false,
                 replace_exports: ReplaceableExportMap::default(),
-                dont_bundle_twice: false,
+                bun_pragma: BunPragma::Unwrap,
                 code_coverage: false,
                 unwrap_commonjs_packages: &[],
                 commonjs_at_runtime: false,
@@ -369,7 +380,7 @@ pub mod Runtime {
                 self.dead_code_elimination,
                 self.set_breakpoint_on_first_line,
                 self.trim_unused_imports,
-                self.dont_bundle_twice,
+                self.bun_pragma == BunPragma::Halt,
                 self.code_coverage,
                 self.commonjs_at_runtime,
                 self.emit_decorator_metadata,

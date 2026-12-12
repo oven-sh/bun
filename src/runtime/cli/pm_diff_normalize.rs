@@ -527,6 +527,11 @@ fn parse_js<'a>(
     let mut opts = bun_js_parser::ParserOptions::init(Default::default(), loader);
     // Print what is there: no dead-code removal, no macro execution, no import trimming.
     opts.features.dead_code_elimination = options.dce;
+    // The key of a `// @bun @bun-cjs` file is the module in its function. The print of what is there keeps the function.
+    opts.features.bun_pragma = match options.dce {
+        true => bun_js_parser::Runtime::BunPragma::Unwrap,
+        false => bun_js_parser::Runtime::BunPragma::Ignore,
+    };
     opts.features.no_macros = true;
     opts.features.trim_unused_imports = false;
     opts.features.minify_syntax = options.minify_syntax;

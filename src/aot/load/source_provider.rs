@@ -10,6 +10,7 @@ use crate::load::loaders::loader_name;
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
+use bun_js_parser::Runtime::BunPragma;
 use bun_js_parser::{
     Define, ExpandedImportMetaGlob, ImportMetaGlobHost, Parser, ParserOptions,
     record_import_meta_globs,
@@ -405,6 +406,8 @@ fn parse_without_bundler(
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
     options.import_meta_glob = glob_host;
     let features = &mut options.features;
+    // The load has its own reader for the function of a `// @bun @bun-cjs` file.
+    features.bun_pragma = BunPragma::Ignore;
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;
     features.dead_code_elimination = true;

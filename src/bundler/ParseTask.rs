@@ -22,6 +22,7 @@ use bun_threading::thread_pool as ThreadPoolLib;
 use bun_ast::Index;
 use bun_ast::{self as ast, E, Expr, G, Part};
 use bun_js_parser as js_parser;
+use bun_js_parser::Runtime::BunPragma;
 // `BundledAst<'arena>` — the bundler graph stores `'static`-erased
 // ASTs (arena outlives the link step). Use the crate-level alias so the
 // `Success`/helper signatures don't carry an explicit `'static` everywhere.
@@ -103,6 +104,7 @@ pub struct ParseTask<'a> {
     pub(crate) is_entry_point: bool,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
+    pub(crate) bun_pragma: BunPragma,
 }
 
 pub enum ParseTaskStage<'a> {
@@ -286,6 +288,7 @@ impl<'a> ParseTask<'a> {
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            bun_pragma: BunPragma::Unwrap,
         }
     }
 
@@ -327,6 +330,7 @@ impl Default for ParseTask<'_> {
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            bun_pragma: BunPragma::Unwrap,
         }
     }
 }
@@ -600,6 +604,7 @@ pub mod parse_worker {
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            bun_pragma: BunPragma::Unwrap,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -2227,6 +2232,7 @@ pub mod parse_worker {
             Some(unsafe { Resolver::import_meta_glob_host(resolver, (*resolver).log) });
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
+        opts.features.bun_pragma = task.bun_pragma;
         opts.features.unwrap_commonjs_to_esm =
             output_format == options::Format::Esm && FeatureFlags::UNWRAP_COMMONJS_TO_ESM;
         opts.features.top_level_await = output_format == options::Format::Esm

@@ -1014,8 +1014,9 @@ static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String
     auto identifier = JSC::Identifier::fromString(vm, key);
     auto* entry = loader->registryEntry(identifier);
     if (entry && entry->record() && entry->loadPromise() && entry->loadPromise()->status() == JSC::JSPromise::Status::Pending) [[unlikely]] {
-        loader->loadModuleSync(globalObject, identifier, nullptr, nullptr);
+        JSC::JSPromise* joined = loader->loadModuleSync(globalObject, identifier, nullptr, nullptr);
         RETURN_IF_EXCEPTION(scope, {});
+        joined->markAsHandled();
     }
 
     JSC::JSPromise* promise = nullptr;

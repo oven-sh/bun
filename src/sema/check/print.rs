@@ -2077,8 +2077,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if self.visited_types.contains(&ty) {
             return ControlFlow::Break(self.elided_information_placeholder());
         }
+        // What's in the cache has the members of unions as they're stored.
         let key = self
             .enclosing_declaration
+            .filter(|_| !self.names_members_as_met())
             .map(|enclosing_declaration| SerializedTypeKey {
                 enclosing_declaration,
                 enclosing_expression: self.enclosing_expression,
@@ -3774,12 +3776,21 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
     }
 
+    /// True if this prints a type for a message, and `Checker::names_members_as_met`.
+    fn names_members_as_met(&self) -> bool {
+        !self.c.printing_floors.is_empty() && self.c.names_members_as_met()
+    }
+
     /// `formatUnionTypes` for the members of `ty` in TypeScript's order.
     fn format_union_types(&mut self, ty: TypeId) -> Vec<TypeId> {
         let types = match self.c.origin(ty) {
             UnionOrigin::Union(origin) => &origin[..],
             _ => self.c.parts(ty),
         };
+        let as_met = (self.names_members_as_met())
+            .then(|| self.c.members_as_met(types))
+            .flatten();
+        let types = as_met.as_deref().unwrap_or(types);
         let mut result = Vec::with_capacity(types.len());
         let (mut has_null, mut has_undefined) = (false, false);
         let mut i = 0;

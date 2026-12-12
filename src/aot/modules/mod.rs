@@ -91,7 +91,8 @@ use exports::{
 use failures::{PendingFailure, number_failures};
 use graph::{FileRow, StarNamesLeftOut, find};
 use imports::{
-    FileImports, bind_imports, find_mocked_modules, finish_bindings, finish_named_members,
+    FileImports, bind_imports, find_libraries_used_whole, find_mocked_modules, finish_bindings,
+    finish_named_members,
 };
 use interop::file_interop;
 use module_set::{ModuleSet, collect_modules};
@@ -366,6 +367,8 @@ fn bind_scanned_modules(
     };
     let is_required_by_star =
         |file: FileId, required: ExprId| texts.is_required_by_star(file, required);
+    let find_function_exported =
+        |module: ModuleRef, name: Atom| texts.find_function_exported(input.files, module, name);
     let is_holder_in_erased_getter =
         |file: FileId, holder: ExprId| texts.is_holder_in_erased_getter(file, holder);
     let (found_in_commonjs, mut imports) = run_steps_beside(
@@ -384,12 +387,42 @@ fn bind_scanned_modules(
                 &find_marker,
                 &is_required_by_star,
                 &is_holder_in_erased_getter,
+                &find_function_exported,
                 &evicted,
+                &FxHashSet::default(),
             )
         },
     );
     tables.keep_imports_from_commonjs_modules(found_in_commonjs);
     let tables = tables;
+    let mut libraries_used_whole = FxHashSet::default();
+    loop {
+        let found = find_libraries_used_whole(
+            input.files,
+            &modules,
+            &tables,
+            &find_function_exported,
+            &imports,
+        );
+        if found.is_empty() {
+            break;
+        }
+        libraries_used_whole.extend(found);
+        imports = bind_imports(
+            input,
+            &scans,
+            &modules,
+            &tables,
+            &order,
+            &sites,
+            &find_marker,
+            &is_required_by_star,
+            &is_holder_in_erased_getter,
+            &find_function_exported,
+            &evicted,
+            &libraries_used_whole,
+        );
+    }
     for file in &mut imports {
         let lists = [
             &mut file.imported_namespaces,

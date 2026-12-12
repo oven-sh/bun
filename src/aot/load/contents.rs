@@ -1,4 +1,5 @@
 pub(crate) mod entry_points;
+mod held_requires;
 pub(crate) mod load_names;
 mod scan;
 #[cfg(test)]

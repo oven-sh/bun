@@ -535,13 +535,13 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
         let (hir, bound) = (self.c.hir(self.file), self.c.bound(self.file));
         let &class = bound.private_class.get(&e)?;
         // `lookupSymbolForPrivateIdentifierDeclaration` searches the class's instance members before its statics.
-        let declaration = |is_static: bool| {
+        let declaration = |side: ClassSide| {
             hir[class].members.iter().find(|&member| {
                 hir[member].key == PropKey::Private(name)
-                    && hir[member].flags.contains(Flags::STATIC) == is_static
+                    && ClassSide::of(hir[member].flags) == side
             })
         };
-        let member = declaration(false).or_else(|| declaration(true))?;
+        let member = declaration(ClassSide::Instance).or_else(|| declaration(ClassSide::Static))?;
         Some(self.property_of_member(member))
     }
 

@@ -6,7 +6,7 @@ use bun_zstd_decoder::{Error, Result};
 
 use super::Reuse;
 use super::histogram::Histogram;
-use super::huffman::{Description, Table};
+use super::huffman::{Description, Streams, Table};
 use crate::bytes::{is_one_byte_repeated, put};
 use crate::parameters::{Strategy, Tuning};
 
@@ -46,12 +46,12 @@ fn compressed_header_len(len: usize) -> usize {
 fn write_compressed_header(
     header: &mut [u8],
     encoding: Encoding,
-    is_single_stream: bool,
+    streams: Streams,
     len: usize,
     compressed_len: usize,
 ) {
     let (format, bits) = match header.len() {
-        3 => (u64::from(!is_single_stream), 10),
+        3 => (u64::from(streams == Streams::Four), 10),
         4 => (2, 14),
         _ => (3, 18),
     };
@@ -175,22 +175,21 @@ impl LiteralTables {
                 return Err(Error::DstSizeTooSmall);
             }
             let (header, rest) = out.split_at_mut(header_len);
-            let is_single_stream =
-                len < FOUR_STREAMS_FROM || (self.reuse == Reuse::Always && header_len == 3);
-            let compressed = self.compress_streams(
-                literals,
-                tuning.strategy,
-                has_few_matches,
-                is_single_stream,
-                rest,
-            )?;
+            let streams =
+                if len < FOUR_STREAMS_FROM || (self.reuse == Reuse::Always && header_len == 3) {
+                    Streams::One
+                } else {
+                    Streams::Four
+                };
+            let compressed =
+                self.compress_streams(literals, tuning.strategy, has_few_matches, streams, rest)?;
             if let Some((written, encoding)) = compressed
                 && written < tuning.strategy.worth_it_below(len)
             {
                 if written == 1 && (len >= 8 || is_one_byte_repeated(literals)) {
                     return Ok((write_repeated(literals, out)?, Encoding::Rle));
                 }
-                write_compressed_header(header, encoding, is_single_stream, len, written);
+                write_compressed_header(header, encoding, streams, len, written);
                 return Ok((header_len + written, encoding));
             }
         }
@@ -203,13 +202,13 @@ impl LiteralTables {
         literals: &[u8],
         strategy: Strategy,
         has_few_matches: bool,
-        is_single_stream: bool,
+        streams: Streams,
         out: &mut [u8],
     ) -> Result<Option<(usize, Encoding)>> {
         let len = literals.len();
         let prefers_reuse = strategy < Strategy::Lazy && len <= 1024;
         let repeat = |table: &Table, out: &mut [u8]| {
-            let written = table.compress(literals, out, is_single_stream);
+            let written = table.compress(literals, out, streams);
             Ok(written.map(|written| (written, Encoding::Repeat)))
         };
 
@@ -256,7 +255,7 @@ impl LiteralTables {
             return Ok(None);
         }
         let out = out.get_mut(description_len..).ok_or(Error::Internal)?;
-        let written = candidate.compress(literals, out, is_single_stream);
+        let written = candidate.compress(literals, out, streams);
         Ok(written.map(|written| (description_len + written, Encoding::Compressed)))
     }
 
@@ -327,7 +326,11 @@ impl LiteralTables {
 
         // The header comes first, so it has room for the description as well.
         let header_len = compressed_header_len(len + if describes_table { 200 } else { 0 });
-        let is_single_stream = header_len == 3;
+        let streams = if header_len == 3 {
+            Streams::One
+        } else {
+            Streams::Four
+        };
         let (header, mut rest) = out
             .split_at_mut_checked(header_len)
             .ok_or(Error::DstSizeTooSmall)?;
@@ -337,14 +340,14 @@ impl LiteralTables {
             (encoding, written) = (Encoding::Compressed, plan.description.len);
             rest = rest.get_mut(written..).unwrap_or_default();
         }
-        let Some(streams_len) = table.compress(literals, rest, is_single_stream) else {
+        let Some(streams_len) = table.compress(literals, rest, streams) else {
             return Ok(None);
         };
         written += streams_len;
         if (!describes_table && written >= len) || header_len < compressed_header_len(written) {
             return Ok(Some((write_raw(literals, out)?, false)));
         }
-        write_compressed_header(header, encoding, is_single_stream, len, written);
+        write_compressed_header(header, encoding, streams, len, written);
         Ok(Some((header_len + written, true)))
     }
 }

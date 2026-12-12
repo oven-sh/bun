@@ -4,6 +4,7 @@ use super::infer::{Inference, PRIORITY_RETURN};
 use super::relate::Relation;
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, ScopeId, ScopeKind};
+use crate::check::services::SignatureKind;
 use smallvec::{SmallVec, smallvec};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -88,13 +89,6 @@ pub(super) enum CallLike {
 pub(super) enum ExpectsReturn {
     No,
     Yes,
-}
-
-/// `SignatureKind`
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(super) enum SignatureKind {
-    Call,
-    Construct,
 }
 
 /// `allowMembers` of `getSingleSignature`. With `No`, a type that has a property or an index
@@ -1145,7 +1139,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !hir.is_js || hir.copied_factory_of(sequence).is_none() {
             return None;
         }
-        let &[signature] = &self.signatures(copy, false)[..] else {
+        let &[signature] = &self.signatures(copy, SignatureKind::Call)[..] else {
             return None;
         };
         Some(self.sig_return(signature))
@@ -1248,7 +1242,7 @@ impl<'p, 's> Checker<'p, 's> {
         // Which parameters accept `void` only matters if a required one is omitted. That
         // `getMinArgumentCount` requests their types only matters for `get_type_of_parameter` of a
         // pattern, for a type that `params` lacks, and if `is_open`.
-        let rest = params.last().filter(|p| p.rest);
+        let rest = params.last().filter(|p| p.is_rest());
         if !is_open
             && spread.is_none()
             && !rest.is_some_and(|p| self.is_tuple(p.ty))
@@ -1258,7 +1252,7 @@ impl<'p, 's> Checker<'p, 's> {
             if actual > params.len() {
                 return rest.is_some();
             }
-            let may_be_omitted = |p: &SigParam| p.optional || p.rest && !p.is_required_rest;
+            let may_be_omitted = |p: &SigParam| p.optional || p.rest == Rest::MayBeEmpty;
             if params[actual..].iter().all(may_be_omitted) || is_incomplete(self) {
                 return true;
             }
@@ -1327,9 +1321,9 @@ impl<'p, 's> Checker<'p, 's> {
                     ..self.resolve_untyped_call(file, exprs)
                 };
             }
-            let sigs = self.signatures(callee, false);
+            let sigs = self.signatures(callee, SignatureKind::Call);
             if sigs.is_empty() {
-                let constructs = self.signatures(callee, true).len();
+                let constructs = self.signatures(callee, SignatureKind::Construct).len();
                 return if self.is_untyped_function_call(callee, apparent, 0, constructs) {
                     self.resolve_untyped_call(file, exprs)
                 } else {
@@ -1364,9 +1358,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.resolve_instanceof_expression(file, call, left, right);
         }
-        let (id, is_new) = match hir[call].kind {
-            ExprKind::Call(c) => (c, false),
-            ExprKind::New(c) => (c, true),
+        let (id, kind) = match hir[call].kind {
+            ExprKind::Call(c) => (c, SignatureKind::Call),
+            ExprKind::New(c) => (c, SignatureKind::Construct),
             _ => {
                 return ResolvedCall {
                     sig: None,
@@ -1378,17 +1372,16 @@ impl<'p, 's> Checker<'p, 's> {
         // it resolves to. `super` only represents the base class's constructors as a callee. The
         // `super` of `new super()` is the same as in `super.x`.
         if matches!(hir[hir[id].callee].kind, ExprKind::Super) {
-            let resolved = if is_new {
-                self.resolve_call_or_new(file, call, id, true)
-            } else {
-                self.resolve_super_call(file, call, id)
+            let resolved = match kind {
+                SignatureKind::Construct => self.resolve_call_or_new(file, call, id, kind),
+                SignatureKind::Call => self.resolve_super_call(file, call, id),
             };
             return ResolvedCall {
                 ret: TypeId::VOID,
                 ..resolved
             };
         }
-        self.resolve_call_or_new(file, call, id, is_new)
+        self.resolve_call_or_new(file, call, id, kind)
     }
 
     /// False if nobody reports a type error that this task finds in `file` now. Lowering reports none. But if `file`
@@ -1483,7 +1476,7 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         call: ExprId,
         id: CallId,
-        is_new: bool,
+        kind: SignatureKind,
     ) -> ResolvedCall {
         let hir = self.hir(file);
         let data = &hir[id];
@@ -1493,7 +1486,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `check_call` reports it for the type that the callee has in the end.
         let callee = if is_re_resolved {
             let since = self.reported.len();
-            let callee = self.check_non_null_callee(file, data.callee, callee, is_new);
+            let callee = self.check_non_null_callee(file, data.callee, callee, kind);
             let reported = self.take_reported_from(since);
             if !reported.is_empty() {
                 (self.call_resolution_errors.get_or_insert_default()).extend(reported);
@@ -1514,7 +1507,7 @@ impl<'p, 's> Checker<'p, 's> {
             return self.resolve_error_call(file, data.args);
         }
         // `isUntypedFunctionCall`, and `IsTypeAny(expressionType)` in `resolveNewExpression`.
-        if self.is_any(callee) || is_new && self.has_any_flag(apparent) {
+        if self.is_any(callee) || kind == SignatureKind::Construct && self.has_any_flag(apparent) {
             let again = (is_re_resolved && callee != TypeId::UNRESOLVED).then_some((file, call));
             let outer = std::mem::replace(&mut self.untyped_call_resolved_again, again);
             let resolved = self.resolve_untyped_call(file, data.args);
@@ -1529,9 +1522,9 @@ impl<'p, 's> Checker<'p, 's> {
             };
         }
         let in_place = self.members_in_place_hits;
-        let mut sigs = self.signatures(callee, is_new);
+        let mut sigs = self.signatures(callee, kind);
         // A class that may not be constructed from here is an error.
-        if is_new
+        if kind == SignatureKind::Construct
             && !sigs.is_empty()
             && (self
                 .constructor_accessibility_error(
@@ -1546,13 +1539,13 @@ impl<'p, 's> Checker<'p, 's> {
             return self.resolve_error_call(file, data.args);
         }
         // `new` on a type that has only call signatures is resolved as a call.
-        let is_call_by_new = is_new && sigs.is_empty();
+        let is_call_by_new = kind == SignatureKind::Construct && sigs.is_empty();
         if is_call_by_new {
-            sigs = self.signatures(callee, false);
+            sigs = self.signatures(callee, SignatureKind::Call);
         }
         if sigs.is_empty() {
-            let is_untyped = !is_new && {
-                let constructs = self.signatures(callee, true).len();
+            let is_untyped = kind == SignatureKind::Call && {
+                let constructs = self.signatures(callee, SignatureKind::Construct).len();
                 self.is_untyped_function_call(callee, apparent, 0, constructs)
             };
             return if is_untyped {
@@ -1628,7 +1621,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(apparent) || self.is_any(callee) {
             return None;
         }
-        match *self.signatures(callee, false) {
+        match *self.signatures(callee, SignatureKind::Call) {
             [only] => Some(only),
             _ => None,
         }
@@ -1659,8 +1652,10 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let Some(method) = self.symbol_has_instance_method_of_object_type(right_type) else {
             let function = self.global_ref(known::Function, &[]);
-            if !self.signatures(right_type, false).is_empty()
-                || !self.signatures(right_type, true).is_empty()
+            if !self.signatures(right_type, SignatureKind::Call).is_empty()
+                || !self
+                    .signatures(right_type, SignatureKind::Construct)
+                    .is_empty()
                 || self.is_subtype(right_type, function)
             {
                 return any_signature;
@@ -1675,8 +1670,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(apparent) {
             return unknown_signature;
         }
-        let sigs = self.signatures(apparent, false);
-        let constructs = self.signatures(apparent, true).len();
+        let sigs = self.signatures(apparent, SignatureKind::Call);
+        let constructs = self.signatures(apparent, SignatureKind::Construct).len();
         if sigs.is_empty()
             || self.is_untyped_function_call(method, apparent, sigs.len(), constructs)
         {
@@ -1717,7 +1712,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let method = self.union(&methods);
-        (!self.signatures(method, false).is_empty()).then_some(method)
+        (!self.signatures(method, SignatureKind::Call).is_empty()).then_some(method)
     }
 
     /// `someSignature(constructSignatures, abstract)`: the signature synthesized for a union is
@@ -1729,7 +1724,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .iter()
                 .any(|&part| self.has_abstract_construct_signature(part));
         }
-        self.signatures(ty, true)
+        self.signatures(ty, SignatureKind::Construct)
             .iter()
             .any(|&sig| self.is_abstract_signature(sig))
     }
@@ -2237,7 +2232,7 @@ impl<'p, 's> Checker<'p, 's> {
                     {
                         Some(generic) if !self.sig_type_params(generic).is_empty() => {
                             let plain = self.without_filling_in_type_arguments(generic);
-                            self.type_of_signature(plain, false)
+                            self.type_of_signature(plain, SignatureKind::Call)
                         }
                         _ => instantiated_type,
                     };
@@ -2448,7 +2443,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this,
             of: self.list(&[generic]),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -2522,7 +2517,7 @@ impl<'p, 's> Checker<'p, 's> {
             return sig;
         }
         let ret = self.sig_return(sig);
-        let Some((returned, construct)) = self.single_call_or_construct_signature(ret) else {
+        let Some((returned, kind)) = self.single_call_or_construct_signature(ret) else {
             return sig;
         };
         let (params, ret, this) = (
@@ -2537,10 +2532,10 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this,
             of: self.list(&[returned]),
-            is_union: true,
+            composite: CompositeKind::Union,
         });
         let returned_type = self.sig_return(sig);
-        let ret = self.single_signature_type(generalized, construct, returned_type, mapper);
+        let ret = self.single_signature_type(generalized, kind, returned_type, mapper);
         self.types().intern_sig(SigData::WithReturn { sig, ret })
     }
 
@@ -2709,7 +2704,7 @@ impl<'p, 's> Checker<'p, 's> {
             .collect();
         // `getNonRestParameterCount`
         let plain =
-            |list: &[SigParam]| list.len() - usize::from(list.last().is_some_and(|p| p.rest));
+            |list: &[SigParam]| list.len() - usize::from(list.last().is_some_and(|p| p.is_rest()));
         let least = lists.iter().map(|list| plain(list)).min().unwrap_or(0);
         let most = lists.iter().map(|list| plain(list)).max().unwrap_or(0);
         let mut params = Vec::with_capacity(most + 1);
@@ -2722,7 +2717,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let named = if i < plain(list) {
                     list.get(i)
                 } else {
-                    list.last().filter(|p| p.rest)
+                    list.last().filter(|p| p.is_rest())
                 };
                 source = source.or_else(|| named.copied());
                 // `tryGetTypeAtPosition`
@@ -2737,13 +2732,14 @@ impl<'p, 's> Checker<'p, 's> {
                 name: source.map_or(Atom::NONE, |p| p.name),
                 ty,
                 optional: i >= least,
-                rest: false,
-                is_required_rest: false,
+                rest: Rest::No,
                 declaration: source.and_then(|p| p.declaration),
             });
         }
         // `createCombinedSymbolForOverloadFailure(restParameterSymbols, ..)`
-        let first_rest = lists.iter().find_map(|list| list.last().filter(|p| p.rest));
+        let first_rest = lists
+            .iter()
+            .find_map(|list| list.last().filter(|p| p.is_rest()));
         if let Some(first) = first_rest {
             let elements: Vec<TypeId> = lists
                 .iter()
@@ -2754,8 +2750,7 @@ impl<'p, 's> Checker<'p, 's> {
                 name: first.name,
                 ty: self.array_of(element),
                 optional: false,
-                rest: true,
-                is_required_rest: false,
+                rest: Rest::MayBeEmpty,
                 declaration: first.declaration,
             });
         }
@@ -2777,13 +2772,13 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this,
             of: self.list(&[sigs[0]]),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
     /// `tryGetRestTypeOfSignature`, for a signature with the parameters `params`.
     fn try_get_rest_type_of_signature(&mut self, params: &[SigParam]) -> Option<TypeId> {
-        let mut rest_type = params.last().filter(|p| p.rest)?.ty;
+        let mut rest_type = params.last().filter(|p| p.is_rest())?.ty;
         if let TypeData::Tuple { flags, .. } = self.data(rest_type) {
             // `getRestTypeOfTupleType`
             let elems = self.type_arguments(rest_type);
@@ -3555,13 +3550,13 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_any(callee) {
             return false;
         }
-        for sig in self.signatures(callee, false) {
+        for sig in self.signatures(callee, SignatureKind::Call) {
             if self.sig_type_params(sig).is_empty() {
                 continue;
             }
             // `isFunctionType`: an object type with a call signature, whatever else it has.
             let ret = self.sig_return(sig);
-            if self.is_object_type(ret) && !self.signatures(ret, false).is_empty() {
+            if self.is_object_type(ret) && !self.signatures(ret, SignatureKind::Call).is_empty() {
                 return true;
             }
         }
@@ -3689,11 +3684,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let members = self.members(ty)?;
         let shape = members.whole_shape();
-        let construct = kind == SignatureKind::Construct;
-        let (own, other) = if construct {
-            (&shape.construct, &shape.call)
-        } else {
-            (&shape.call, &shape.construct)
+        let (own, other) = match kind {
+            SignatureKind::Construct => (&shape.construct, &shape.call),
+            SignatureKind::Call => (&shape.call, &shape.construct),
         };
         if own.len() != 1
             || !other.is_empty()
@@ -3702,7 +3695,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return None;
         }
-        Some(self.instantiate_only_sig(ty, construct, own[0], members.mapper))
+        Some(self.instantiate_only_sig(ty, kind, own[0], members.mapper))
     }
 
     /// `getSingleCallSignature`
@@ -3710,35 +3703,34 @@ impl<'p, 's> Checker<'p, 's> {
         self.single_signature(ty, SignatureKind::Call, AllowMembers::No)
     }
 
-    /// `getSingleCallOrConstructSignature`. Also returns true if it's a construct signature.
+    /// `getSingleCallOrConstructSignature`
     pub(super) fn single_call_or_construct_signature(
         &mut self,
         ty: TypeId,
-    ) -> Option<(SigId, bool)> {
+    ) -> Option<(SigId, SignatureKind)> {
         match self.single_signature(ty, SignatureKind::Call, AllowMembers::No) {
-            Some(sig) => Some((sig, false)),
+            Some(sig) => Some((sig, SignatureKind::Call)),
             None => self
                 .single_signature(ty, SignatureKind::Construct, AllowMembers::No)
-                .map(|sig| (sig, true)),
+                .map(|sig| (sig, SignatureKind::Construct)),
         }
     }
 
     /// `getOrCreateTypeFromSignature`
-    pub(super) fn type_of_signature(&self, sig: SigId, construct: bool) -> TypeId {
+    pub(super) fn type_of_signature(&self, sig: SigId, kind: SignatureKind) -> TypeId {
         // It has the symbol of `sig.declaration`.
         let has_no_instantiable_symbol = !self.has_instantiable_symbol(sig);
-        self.synth(if construct {
-            Shape {
+        self.synth(match kind {
+            SignatureKind::Construct => Shape {
                 construct: vec_from_iter_in([sig], self.arena),
                 has_no_instantiable_symbol,
                 ..Shape::new_in(self.arena)
-            }
-        } else {
-            Shape {
+            },
+            SignatureKind::Call => Shape {
                 call: vec_from_iter_in([sig], self.arena),
                 has_no_instantiable_symbol,
                 ..Shape::new_in(self.arena)
-            }
+            },
         })
     }
 
@@ -4103,7 +4095,7 @@ impl<'p, 's> Checker<'p, 's> {
         let params = self.sig_params_with_first(sig, 0);
         let param = match params.last() {
             // What `getSpreadArgumentType` pushes for an element of a tuple is more precise.
-            Some(last) if last.rest && index + 1 >= params.len() => {
+            Some(last) if last.is_rest() && index + 1 >= params.len() => {
                 self.contextual_indexed_access(last.ty, index + 1 - params.len())
             }
             // `getTypeAtPosition`: where there's no parameter the contextual type is `any`.

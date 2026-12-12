@@ -7,7 +7,7 @@ use crate::generated_bindgen::socket_config::{
 };
 use bun_core::Utf8Bytes;
 use bun_jsc::array_buffer::BinaryType;
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong};
 use bun_sys::Fd;
 use bun_uws as uws;
@@ -298,9 +298,11 @@ impl Handlers {
         let on_error = self.on_error();
 
         if on_error.is_empty() {
-            let _ = global_object
-                .bun_vm()
-                .uncaught_exception(&global_object, args[1], false);
+            let _ = global_object.bun_vm().uncaught_exception(
+                &global_object,
+                args[1],
+                ErrorOrigin::UncaughtException,
+            );
             return Ok(());
         }
 
@@ -554,10 +556,10 @@ impl SocketConfig {
             let ssl: Option<SSLConfig> = match &generated.tls {
                 SocketOptionsTLS::None | SocketOptionsTLS::Boolean(false) => None,
                 SocketOptionsTLS::Boolean(true) => {
-                    Some(vm.tls_config(Default::default(), mode.is_server()))
+                    Some(vm.tls_config(Default::default(), mode.tls_role()))
                 }
                 SocketOptionsTLS::Object(ssl) => {
-                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.is_server())?;
+                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.tls_role())?;
                     // `Bun.listen({ tls: {} })` is plaintext. A client that passed an object asked for TLS.
                     if mode.is_server() {
                         parsed.or_none()

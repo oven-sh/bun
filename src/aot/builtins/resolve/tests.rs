@@ -1,6 +1,7 @@
 use super::{
-    BuiltinPath, FileFacts, ImportTargets, ResolveInput, Resolved, ResolvedBuiltins, SourceDialect,
-    can_lay_key_that_native_code_asks_of_process, resolve_file, resolve_within, resolver,
+    BuiltinPath, FileFacts, ImportTargets, LanguageMembers, ResolveInput, Resolved,
+    ResolvedBuiltins, SourceDialect, can_lay_key_that_native_code_asks_of_process, resolve_file,
+    resolve_within, resolver,
 };
 use crate::builtins::names::BuiltinNames;
 use crate::builtins::table::{
@@ -286,8 +287,10 @@ fn with_parts<R>(
         dialect: setup.dialect,
         replaced: setup.replaced,
         runs_tests: setup.runs_tests,
-        holds_language: false,
-        is_text_asked: setup.is_text_asked,
+        language_members: match setup.is_text_asked {
+            true => LanguageMembers::AskedOfText,
+            false => LanguageMembers::LeftToUnseenCode,
+        },
     };
     let range_of = |part: &&str| {
         let start = source.find(part).expect("the part stands in the source") as u32;

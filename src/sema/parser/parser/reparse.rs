@@ -710,8 +710,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             anchor: pos,
             start: pos,
             text_start: pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         })
     }
 

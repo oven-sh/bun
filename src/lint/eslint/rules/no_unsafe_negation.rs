@@ -31,7 +31,7 @@ impl NoUnsafeNegation {
             Some(format!("!a {operator} b means (!a) {operator} b. Did you mean !(a {operator} b)?"))
         });
         // oxlint has a fix, which reprints the whole comparison.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             report.fix(|fixer| {
                 let file = fixer.file();
                 let (negated, compared) = (file.slice(left.operand()?.outer_span()), file.slice(right.outer_span()));

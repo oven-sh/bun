@@ -1156,8 +1156,8 @@ pub struct TypeChecked<'a, 'i> {
     pub outdir: &'a [u8],
     /// `None`: nothing is bundled.
     pub root_dir: Option<&'a [u8]>,
-    /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
-    pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
+    /// Of a module specifier. `None`: only types are imported, and no option names it.
+    pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
 }

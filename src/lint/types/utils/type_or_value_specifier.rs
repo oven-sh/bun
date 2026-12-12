@@ -2,11 +2,13 @@
 
 use super::{Names, has_room_on_the_stack};
 use crate::ast::{Expr, ExprKind, Ident, Node, Pat};
+use crate::language::Tool;
 use crate::options::Json;
 use crate::paths::join_normalized;
 use crate::types::tsutils::{is_intersection_type, is_union_type};
 use crate::types::{NodeFlags, SourceFile, SymbolFlags, SyntaxKind, TsNode, TsSymbol, Type, Types};
 use bun_core::strings;
+use bun_sema::resolve::CaseSensitivity;
 use std::borrow::Cow;
 
 /// `TypeOrValueSpecifier`: how rule options refer to types and values.
@@ -83,7 +85,7 @@ pub fn parse_type_or_value_specifiers(values: &[Json]) -> Vec<TypeOrValueSpecifi
 
 /// `specifierNameMatches(type, names)`
 fn specifier_name_matches(ty: Type, names: &[Vec<u8>]) -> bool {
-    let is_oxlint = ty.file().language().is_oxlint;
+    let is_oxlint = ty.file().language().is_oxlint();
     let symbol = ty.alias_symbol().or_else(|| ty.get_symbol());
     symbol.is_some_and(|it| {
         names.includes(it.escaped_name()) && !(is_oxlint && has_internal_symbol_name(it))
@@ -117,8 +119,8 @@ fn declaration_files_of<'a>(symbol: Option<TsSymbol<'a>>) -> impl Iterator<Item 
 /// `getCanonicalFileName(a) === getCanonicalFileName(b)`, for normalized paths.
 fn is_same_file_name(program: Types, a: &[u8], b: &[u8]) -> bool {
     // tsgolint compares the names verbatim.
-    let is_oxlint = program.file.language().is_oxlint;
-    match program.compiler_options().use_case_sensitive_file_names || is_oxlint {
+    let is_oxlint = program.file.language().is_oxlint();
+    match program.compiler_options().case_sensitivity == CaseSensitivity::Sensitive || is_oxlint {
         true => a == b,
         false => a.eq_ignore_ascii_case(b),
     }
@@ -160,10 +162,10 @@ fn type_declared_in_lib<'a>(mut declaration_files: impl Iterator<Item = SourceFi
 
 /// Returns the `declare module "name" {}` that contains the node, looking through `namespace a {}` and `global {}`.
 /// tsgolint only looks through `namespace a {}`, so inside `global {}` it finds nothing.
-fn find_parent_module_declaration(node: TsNode<'_>, is_oxlint: bool) -> Option<TsNode<'_>> {
-    let transparent = match is_oxlint {
-        true => NodeFlags::NAMESPACE,
-        false => NodeFlags::NAMESPACE | NodeFlags::GLOBAL_AUGMENTATION,
+fn find_parent_module_declaration(node: TsNode<'_>, tool: Tool) -> Option<TsNode<'_>> {
+    let transparent = match tool {
+        Tool::Oxlint => NodeFlags::NAMESPACE,
+        Tool::Eslint => NodeFlags::NAMESPACE | NodeFlags::GLOBAL_AUGMENTATION,
     };
     for node in std::iter::once(node).chain(node.ancestors()) {
         match node.kind() {
@@ -183,18 +185,18 @@ fn find_parent_module_declaration(node: TsNode<'_>, is_oxlint: bool) -> Option<T
 fn type_declared_in_declare_module<'a>(
     package_name: &[u8],
     mut declarations: impl Iterator<Item = TsNode<'a>>,
-    is_oxlint: bool,
+    tool: Tool,
 ) -> bool {
     declarations.any(|declaration| {
         let name =
-            find_parent_module_declaration(declaration, is_oxlint).and_then(|module| module.name());
+            find_parent_module_declaration(declaration, tool).and_then(|module| module.name());
         name.is_some_and(|name| name.text() == package_name)
     })
 }
 
 /// True if `symbol` has a declaration in a `declare module "name" {}`.
 pub fn is_declared_in_ambient_module(symbol: TsSymbol<'_>, name: &[u8]) -> bool {
-    type_declared_in_declare_module(name, symbol.declarations(), false)
+    type_declared_in_declare_module(name, symbol.declarations(), Tool::Eslint)
 }
 
 /// True if `declaration` is visible to every file. It has to be at the top level of a declaration file that is a
@@ -297,11 +299,11 @@ fn type_declared_in_package_declaration_file<'a>(
     symbol: Option<TsSymbol<'a>>,
     program: Types<'a>,
 ) -> bool {
-    let is_oxlint = program.file.language().is_oxlint;
-    type_declared_in_declare_module(package_name, declarations_of(symbol), is_oxlint)
+    let tool = program.file.language().tool();
+    type_declared_in_declare_module(package_name, declarations_of(symbol), tool)
         || type_declared_in_declaration_file(package_name, declaration_files_of(symbol))
         // tsgolint doesn't check the module's exports.
-        || !is_oxlint && type_exported_from_declare_module(package_name, symbol, program)
+        || tool == Tool::Eslint && type_exported_from_declare_module(package_name, symbol, program)
 }
 
 /// `typeMatchesSpecifier(type, specifier, program)`: true if the type has the name and is declared where the specifier
@@ -311,7 +313,7 @@ pub fn type_matches_specifier(ty: Type, specifier: &TypeOrValueSpecifier) -> boo
     if !has_room_on_the_stack() {
         return false;
     }
-    if ty.file().language().is_oxlint {
+    if ty.file().language().is_oxlint() {
         return whole_type_matches(ty, specifier)
             || is_intersection_type(ty)
                 && ty

@@ -4,7 +4,7 @@ use bun_ast::Loader;
 use bun_ast::coverage::{Event, PlacesInFile};
 use bun_core::strings;
 use bun_sema::atom::{Atom, Intern, known};
-use bun_sema::check::spans::{skip_trivia, token_end};
+use bun_sema::check::spans::{LanguageVariant, skip_trivia, token_end};
 use bun_sema::hir::{
     BinOp, CaseId, ClassId, ExprId, ExprKind, FileBuilder, Flags, FnBody, FnId, FnKind, IdList,
     ModifierId, ModifierKind, PatId, PatKind, PropId, PropKey, PropKind, Span, StmtId, StmtKind,
@@ -714,7 +714,11 @@ impl<'a, 't> Walk<'a, 't> {
         };
         let (name, declaration) = match function.kind {
             FnKind::Decl | FnKind::Expr if function.name.is_some() => {
-                let end = token_end(self.text, function.name_pos as usize, false) as u32;
+                let end = token_end(
+                    self.text,
+                    function.name_pos as usize,
+                    LanguageVariant::Standard,
+                ) as u32;
                 (
                     atoms.bytes(function.name).to_vec(),
                     (function.name_pos, end),

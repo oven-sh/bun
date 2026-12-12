@@ -699,7 +699,7 @@ fn find_files_that_require_may_load(
         for load in loads.iter().filter(requires) {
             let behind = order.load_in(load.file.0);
             order.note(&behind, &mut required_behind[index as usize]);
-            if load.is_guess && is_imported(index) {
+            if load.naming != Naming::Sure && is_imported(index) {
                 continue;
             }
             order.note(&behind, &mut named_behind[index as usize]);
@@ -912,7 +912,7 @@ pub(super) fn program_rules_out_guesses(
     state: &WalkState<'_, '_>,
 ) -> bool {
     let is_of_program = find_files_of_program(context, state);
-    let is_sure = find_files_reached(context, state, |load| !load.may_be_left_out);
+    let is_sure = find_files_reached(context, state, |load| !load.may_be_left_out());
     let files = state.files.iter().zip(is_of_program).zip(is_sure);
     let mut files = files.filter(|it| it.0.1).map(|it| (it.0.0, it.1));
     files.any(|(file, is_sure)| match is_sure {
@@ -978,7 +978,7 @@ pub(super) fn leave_out_guesses_that_decide_formats(
 ) -> bool {
     let entry_points = NamedEntryPoints::new(context, state);
     let mut loads = entry_points.named.iter().flat_map(|it| it.2.iter());
-    if !loads.any(|load| load.may_be_left_out) {
+    if !loads.any(|load| load.may_be_left_out()) {
         return false;
     }
     let file = find_file_of_kind_that_loader_decides(context, state);

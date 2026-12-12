@@ -53,12 +53,11 @@ pub(crate) struct WorkerStart {
     pub name: ImportSpecifier,
     pub form: WorkerNameForm,
     pub place: PlaceOfName,
-    pub is_on_trust: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum PlaceOfName {
-    Constructor,
+    Constructor { is_on_trust: bool },
     Preload,
     ForkedProcess,
     Elsewhere,
@@ -373,7 +372,6 @@ impl ContentsScan<'_, '_> {
                 name,
                 form,
                 place: PlaceOfName::ForkedProcess,
-                is_on_trust: false,
             });
         }
     }
@@ -433,7 +431,6 @@ impl ContentsScan<'_, '_> {
             name,
             form,
             place: PlaceOfName::Elsewhere,
-            is_on_trust: false,
         });
     }
 
@@ -983,8 +980,7 @@ impl ContentsScan<'_, '_> {
             name_node: argument,
             name,
             form,
-            place: PlaceOfName::Constructor,
-            is_on_trust,
+            place: PlaceOfName::Constructor { is_on_trust },
         });
     }
 
@@ -1046,7 +1042,6 @@ impl ContentsScan<'_, '_> {
                     name: ImportSpecifier::Constant(name),
                     form,
                     place: PlaceOfName::Preload,
-                    is_on_trust: false,
                 });
             }
         }

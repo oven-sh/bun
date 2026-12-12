@@ -16,6 +16,7 @@ var ObjectAssign = Object.assign;
 const ObjectKeys = Object.keys;
 var BufferConcat = Buffer.concat;
 var BufferIsEncoding = Buffer.isEncoding;
+const BufferPrototypeUtf8Slice = Buffer.prototype.utf8Slice;
 
 var kEmptyObject = ObjectCreate(null);
 let signals;
@@ -844,7 +845,7 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
   // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
   const ownModule =
     typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
-      ? moduleToForkInExecutable(modulePath, isUint8Array(cwd) ? new TextDecoder().decode(cwd) : cwd)
+      ? moduleToForkInExecutable(modulePath, isUint8Array(cwd) ? BufferPrototypeUtf8Slice.$call(cwd) : cwd)
       : undefined;
   if (ownModule) {
     args = ["--bun-fork=" + ownModule, ...(args as string[])];

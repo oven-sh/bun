@@ -14,8 +14,8 @@ const oneCarrier = {
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
 const moving = { BUN_JSC_useJSThreadMigration: "1", BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
-async function run(cmd: string[], env = {}) {
-  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_UNDER_TEST: bunExe(), ...env }, stderr: "pipe" });
+async function run(cmd: string[], env = {}, cwd?: string) {
+  await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, BUN_UNDER_TEST: bunExe(), ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
@@ -177,7 +177,7 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
   async function runScript(script: string, { flags = [] as string[], env = {} } = {}) {
     using dir = tempDir("threads-shared-carrier", { "main.mjs": prelude + script });
     const cmd = [bunExe(), "--no-warnings", "--useJSThreads", ...flags, join(String(dir), "main.mjs")];
-    return await run(cmd, { ...oneCarrier, ...env });
+    return await run(cmd, { ...oneCarrier, ...env }, String(dir));
   }
   const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
 

@@ -3,8 +3,7 @@
 use super::ast::{Chomping, Id, Kind, List, Node, Tree};
 use super::scalar::scalar_source;
 use crate::css::doc::{Alignment, Elements, Group, IndentCommand, Line};
-use crate::options::QuoteStyle;
-use crate::options::{Flavor, ProseWrap};
+use crate::options::{Flavor, ProseWrap, QuoteStyle};
 use crate::stack::Stack;
 use crate::text::{self, has_newline_backwards, is_previous_line_empty};
 use bun_core::strings;
@@ -155,12 +154,12 @@ impl<'c> Words<'c> {
     }
 }
 
-fn join_words(lines: Vec<Vec<&[u8]>>, is_never: bool) -> Vec<Words<'_>> {
+fn join_words(lines: Vec<Vec<&[u8]>>, prose_wrap: ProseWrap) -> Vec<Words<'_>> {
     lines
         .into_iter()
-        .map(|words| match is_never {
-            true => Words::Joined(words.join(&b" "[..])),
-            false => Words::Slices(words),
+        .map(|words| match prose_wrap {
+            ProseWrap::Never => Words::Joined(words.join(&b" "[..])),
+            ProseWrap::Always | ProseWrap::Preserve => Words::Slices(words),
         })
         .collect()
 }
@@ -819,7 +818,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 _ => lines.push(words),
             }
         }
-        join_words(lines, self.prose_wrap == ProseWrap::Never)
+        join_words(lines, self.prose_wrap)
     }
 
     /// `getBlockValueLineContents`. `item_column` is the zero-based column of the item that contains `node`, if any.

@@ -127,14 +127,20 @@ fn printed_key<'a>(
 ) -> Cow<'a, [u8]> {
     let source = f.source_text().text_for(&span);
     let string_literal = || {
-        FormatLiteralStringToken::new(source, false, StringLiteralParentKind::Expression)
+        FormatLiteralStringToken::new(source, StringLiteralParentKind::Expression)
             .clean_text(f)
             .into_text()
     };
     if matches!(key.kind(), KeyKind::String(_) | KeyKind::ComputedString(_))
         && !source.starts_with(b"`")
         && let Some(context) = context_of_string(source, f)
-        && let Some(sorted) = sorted_string_literal(source, false, (span, parent), context, f)
+        && let Some(sorted) = sorted_string_literal(
+            source,
+            StringLiteralParentKind::Expression,
+            (span, parent),
+            context,
+            f,
+        )
     {
         return Cow::Owned(sorted);
     }

@@ -165,10 +165,10 @@ pub(crate) fn view(
         &log,
         response_buf.list.as_slice(),
         name,
-        b"",                      // last_modified (not needed for view)
-        b"",                      // etag (not needed for view)
-        0,                        // public_max_age (not needed for view)
-        ManifestFormat::Extended, // is_extended_manifest (view uses application/json Accept header)
+        b"", // last_modified (not needed for view)
+        b"", // etag (not needed for view)
+        0,   // public_max_age (not needed for view)
+        ManifestFormat::Extended,
     ) {
         Ok(Some(m)) => m,
         Ok(None) => {

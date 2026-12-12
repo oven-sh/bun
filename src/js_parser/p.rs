@@ -2371,10 +2371,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         parts: &mut ListManaged<'a, js_ast::Part>,
         additional_stmt: Option<Stmt>,
         prefix: &'static [u8],
-        is_internal: bool,
         tag: bun_ast::PartTag,
     ) -> Result<(), crate::Error> {
         let arena = self.arena;
+        let is_internal = tag == bun_ast::PartTag::Runtime;
         let import_record_i =
             self.add_import_record_by_range(ImportKind::Stmt, bun_ast::Range::NONE, import_path);
         {

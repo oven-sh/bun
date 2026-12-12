@@ -251,30 +251,37 @@ fn is_commonmark_whitespace(c: char) -> bool {
 /// If lines aren't wrapped, every separator is a forced line break, and a `fill` prints the same as its parts
 /// concatenated. So a plain array is built instead, which is cheaper.
 struct FillParts<'a> {
-    is_fill: bool,
     parts: Vec<Doc<'a>>,
-    /// The content being assembled, for a `fill`.
-    content: Vec<Doc<'a>>,
+    /// The content being assembled. `None` for a plain array.
+    content: Option<Vec<Doc<'a>>>,
 }
 
 impl<'a> FillParts<'a> {
-    fn new(is_fill: bool) -> Self {
+    fn new(prose_wrap: ProseWrap) -> Self {
         FillParts {
-            is_fill,
             parts: Vec::new(),
-            content: Vec::new(),
+            content: (prose_wrap == ProseWrap::Always).then(Vec::new),
+        }
+    }
+
+    fn array() -> Self {
+        FillParts {
+            parts: Vec::new(),
+            content: None,
         }
     }
 
     fn content(&mut self, doc: Doc<'a>) {
-        match self.is_fill {
-            true => self.content.push(doc),
-            false => self.parts.push(doc),
+        match &mut self.content {
+            Some(content) => content.push(doc),
+            None => self.parts.push(doc),
         }
     }
 
     fn end_content(&mut self) {
-        let mut content = std::mem::take(&mut self.content);
+        let Some(mut content) = self.content.as_mut().map(std::mem::take) else {
+            return;
+        };
         self.parts.push(match content.len() {
             0 => Doc::EMPTY,
             1 => content.pop().unwrap_or(Doc::EMPTY),
@@ -283,16 +290,14 @@ impl<'a> FillParts<'a> {
     }
 
     fn separator(&mut self, separator: Doc<'a>) {
-        if self.is_fill {
-            self.end_content();
-        }
+        self.end_content();
         self.parts.push(separator);
     }
 
     fn hardline(&mut self) {
-        match self.is_fill {
-            true => self.separator(hardline()),
-            false => self.parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]),
+        match self.content {
+            Some(_) => self.separator(hardline()),
+            None => self.parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]),
         }
     }
 
@@ -303,10 +308,10 @@ impl<'a> FillParts<'a> {
         loop {
             if let Doc::Array(docs) = &mut doc {
                 let mut docs = std::mem::take(docs);
-                match (self.is_fill, self.parts.is_empty()) {
-                    (true, _) => outer.push(docs.into_iter()),
-                    (false, true) => self.parts = docs,
-                    (false, false) => self.parts.append(&mut docs),
+                match (&self.content, self.parts.is_empty()) {
+                    (Some(_), _) => outer.push(docs.into_iter()),
+                    (None, true) => self.parts = docs,
+                    (None, false) => self.parts.append(&mut docs),
                 }
             } else if let Doc::Fill(parts) = &mut doc {
                 for (index, part) in std::mem::take(parts).into_iter().enumerate() {
@@ -329,7 +334,7 @@ impl<'a> FillParts<'a> {
     }
 
     fn finish(mut self) -> Doc<'a> {
-        if !self.is_fill {
+        if self.content.is_none() {
             return Doc::Array(self.parts);
         }
         self.end_content();
@@ -958,7 +963,7 @@ impl<'a> Printer<'a, '_> {
         let text = self.str(node.value);
         let is_white = |byte: u8| matches!(byte, b'\t' | b'\n' | b' ');
         let is_preserved = self.options.prose_wrap == ProseWrap::Preserve;
-        let mut parts = FillParts::new(false);
+        let mut parts = FillParts::array();
         // The start of the text that hasn't been printed yet.
         let mut start = 0;
         let mut index = 0;
@@ -1102,7 +1107,7 @@ impl<'a> Printer<'a, '_> {
             self.find_ancestor(id, |it| matches!(it.kind, Kind::Emphasis | Kind::Strong));
         let is_newline =
             |token: Option<&Token>| token.is_some_and(|it| it.kind == TokenKind::Newline);
-        let mut parts = FillParts::new(self.options.prose_wrap == ProseWrap::Always);
+        let mut parts = FillParts::new(self.options.prose_wrap);
         for (index, token) in tokens.iter().enumerate() {
             if token.is_word() {
                 parts.content(self.print_word(node, tokens, index, emphasis));
@@ -1293,7 +1298,7 @@ impl<'a> Printer<'a, '_> {
             &mut tokens,
         );
         let can_break = self.options.prose_wrap == ProseWrap::Always && !self.is_on_single_line(id);
-        let mut parts = FillParts::new(self.options.prose_wrap == ProseWrap::Always);
+        let mut parts = FillParts::new(self.options.prose_wrap);
         for (index, token) in tokens.iter().enumerate() {
             match token.is_word() {
                 true => parts.content(Doc::from(self.str(token.value))),
@@ -1352,7 +1357,7 @@ impl<'a> Printer<'a, '_> {
 
     // ───────────────────────────── strings ─────────────────────────────
 
-    /// Prettier's `printUrl`. `is_in_parentheses` means it can't contain an unescaped `)`.
+    /// Prettier's `printUrl`.
     fn print_url(&self, url: &'a [u8], destination: Destination) -> Doc<'a> {
         if url.is_empty() && self.parser == Parser::Markdown {
             return Doc::from("<>");
@@ -1608,7 +1613,7 @@ impl<'a> Printer<'a, '_> {
             },
             Kind::FrontMatter => self.print_front_matter(node),
             Kind::Paragraph => {
-                let mut parts = FillParts::new(self.options.prose_wrap == ProseWrap::Always);
+                let mut parts = FillParts::new(self.options.prose_wrap);
                 let mut child = node.first_child;
                 while let Some(next) = self.node(child).map(|it| it.next) {
                     let doc = self.print(child);

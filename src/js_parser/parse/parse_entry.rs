@@ -2348,7 +2348,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &mut before,
                     None,
                     b"import_",
-                    true,
                     js_ast::PartTag::Runtime,
                 )
                 .expect("unreachable");
@@ -2382,7 +2381,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &mut before,
                     None,
                     b"",
-                    false,
                     js_ast::PartTag::JsxImport,
                 )
                 .expect("unreachable");
@@ -2395,7 +2393,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &mut before,
                     None,
                     b"",
-                    false,
                     js_ast::PartTag::JsxImport,
                 )
                 .expect("unreachable");
@@ -2410,7 +2407,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                 &mut before,
                 None,
                 b"import_",
-                false,
                 js_ast::PartTag::None,
             )
             .expect("unreachable");

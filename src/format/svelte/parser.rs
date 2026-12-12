@@ -5,10 +5,9 @@
 
 use super::ast::{
     Comment, DirectiveKind, Element, ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind,
-    Pattern, Span, Tree, Value,
+    Pattern, ScriptContext, Span, Tree, Value,
 };
 use crate::options::ScriptLanguage;
-use crate::svelte::ast::ScriptContext;
 use crate::syntax_error::{Message, SyntaxError};
 use crate::text::CommentKind;
 use bun_core::strings;
@@ -588,37 +587,34 @@ impl<'a> Parser<'a, '_> {
                 }
                 continue;
             }
-            let (is_open, is_close) = match floors.len() > 1 || !is_angle {
-                true => (
-                    matches!(char, b'{' | b'(' | b'['),
-                    matches!(char, b'}' | b')' | b']'),
-                ),
-                false => (char == b'<', char == b'>'),
-            };
-            if is_open {
-                open.push(char);
-            } else if is_close {
-                let floor = floors.last().copied().unwrap_or(0);
-                let popped = (open.len() > floor).then(|| open.pop()).flatten();
-                let expected = match popped {
-                    Some(b'{') => b'}',
-                    Some(b'(') => b')',
-                    Some(b'[') => b']',
-                    Some(b'<') => b'>',
-                    _ => 0,
-                };
-                if char != expected {
-                    return fail(Message::UnexpectedToken, i - 1);
+            match (floors.len() > 1 || !is_angle, char) {
+                (true, b'}' | b')' | b']') | (false, b'>') => {}
+                (true, b'{' | b'(' | b'[') | (false, b'<') => {
+                    open.push(char);
+                    continue;
                 }
-                if open.len() == floor {
-                    if floors.len() == 1 {
-                        return Ok(i);
-                    }
-                    // A template's `${..}` ends here, so continue with the template.
-                    floors.pop();
-                    if self.match_quote(&mut i, b'`')? {
-                        floors.push(open.len());
-                    }
+                _ => continue,
+            }
+            let floor = floors.last().copied().unwrap_or(0);
+            let popped = (open.len() > floor).then(|| open.pop()).flatten();
+            let expected = match popped {
+                Some(b'{') => b'}',
+                Some(b'(') => b')',
+                Some(b'[') => b']',
+                Some(b'<') => b'>',
+                _ => 0,
+            };
+            if char != expected {
+                return fail(Message::UnexpectedToken, i - 1);
+            }
+            if open.len() == floor {
+                if floors.len() == 1 {
+                    return Ok(i);
+                }
+                // A template's `${..}` ends here, so continue with the template.
+                floors.pop();
+                if self.match_quote(&mut i, b'`')? {
+                    floors.push(open.len());
                 }
             }
         }
@@ -1853,11 +1849,18 @@ impl<'a> Parser<'a, '_> {
                 Ok(())
             }
             Kind::AwaitBlock { then, catch, .. } => {
-                let is_then = self.eat(b"then");
-                if !is_then && !self.eat(b"catch") {
-                    return fail(Message::MisplacedClause, start);
+                enum Clause {
+                    Then,
+                    Catch,
                 }
-                if (if is_then { then } else { catch }).is_some() {
+                let (clause, existing) = if self.eat(b"then") {
+                    (Clause::Then, then)
+                } else if self.eat(b"catch") {
+                    (Clause::Catch, catch)
+                } else {
+                    return fail(Message::MisplacedClause, start);
+                };
+                if existing.is_some() {
                     return fail(Message::RepeatedClause, start);
                 }
                 let mut pattern = None;
@@ -1876,9 +1879,9 @@ impl<'a> Parser<'a, '_> {
                     ..
                 } = &mut self.tree[block].kind
                 {
-                    match is_then {
-                        true => (*then, *value) = (Some(fragment), pattern.or(*value)),
-                        false => (*catch, *error) = (Some(fragment), pattern.or(*error)),
+                    match clause {
+                        Clause::Then => (*then, *value) = (Some(fragment), pattern.or(*value)),
+                        Clause::Catch => (*catch, *error) = (Some(fragment), pattern.or(*error)),
                     }
                 }
                 Ok(())
@@ -2360,11 +2363,12 @@ fn skip_trivia(text: &[u8], mut at: usize) -> usize {
 /// `parse(text, { modern: true })`
 pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
     let text = strings::trim_js_whitespace_end(text);
-    js.start(if is_typescript(text) {
+    let language = if is_typescript(text) {
         ScriptLanguage::TypeScript
     } else {
         ScriptLanguage::JavaScript
-    });
+    };
+    js.start(language);
     let mut tree = Tree::default();
     // It gets id 0, which is `tree.fragment`'s default.
     let fragment = tree.add_fragment();
@@ -2372,11 +2376,7 @@ pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
         text,
         len: text.len(),
         index: 0,
-        language: if is_typescript(text) {
-            ScriptLanguage::TypeScript
-        } else {
-            ScriptLanguage::JavaScript
-        },
+        language,
         tree,
         stack: Vec::new(),
         ancestor_flags: Vec::new(),

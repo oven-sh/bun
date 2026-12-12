@@ -7,7 +7,7 @@ use bun_sys::{self, Errno, Fd, FdDirExt, FdExt};
 pub(crate) enum LinkForm {
     /// `target`
     Relative,
-    /// Windows only: `fallback_junction_target`.
+    /// Windows only: `fallback_junction_target`. `LinkedNodeModules::resolve` explains why.
     Absolute,
 }
 
@@ -22,8 +22,6 @@ pub(crate) struct Symlinker<'a> {
     /// True if `dest` is inside a symlinked `node_modules` (see `LinkedNodeModules`). A file or
     /// directory that is already at `dest` is then kept, and linking fails.
     pub(crate) is_behind_link: bool,
-    /// Windows only: the link points to the absolute `fallback_junction_target` instead of the
-    /// relative `target`. `LinkedNodeModules::resolve` explains why.
     pub(crate) form: LinkForm,
     #[cfg(windows)]
     pub(crate) fallback_junction_target: &'a ZStr,
@@ -181,7 +179,7 @@ impl Symlinker<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum Strategy {
     ExpectExisting,
     ExpectMissing,

@@ -1125,7 +1125,7 @@ fn match_more(
         let mut parsed = Parsed::new();
         parsed.read(glob);
         debug_assert!(
-            !(parsed.is_regular || parsed.is_fixed && dots == Dots::Match)
+            !(parsed.is_regular() || parsed.regularity == Regularity::Fixed && dots == Dots::Match)
                 || matched == match_groups(glob, glob_start, path, &parsed, dots, false, style),
             "the loop and the walk differ"
         );
@@ -1181,7 +1181,7 @@ fn match_slowly(
                 true
             }
             Outcome::Odd => {
-                if !groups.parsed(glob).is_regular {
+                if !groups.parsed(glob).is_regular() {
                     break;
                 }
                 state.seen = Seen::Odd;
@@ -2239,7 +2239,7 @@ fn try_group(
     }
     let start = index + if glob[index as usize] == b'{' { 1 } else { 2 };
     let shape = groups.parsed(glob);
-    if at.seen == Seen::Choice && !shape.is_regular {
+    if at.seen == Seen::Choice && !shape.is_regular() {
         return Some(Tried::IsGroup);
     }
     let first = shape.group_at(start)?;
@@ -3571,7 +3571,7 @@ impl Segment {
         }
         let mut parsed = Parsed::new();
         parsed.read(pattern);
-        if !parsed.is_regular || !parsed.is_one_segment {
+        if !parsed.is_regular() || !parsed.is_one_segment {
             return None;
         }
         let mut it = Box::new(Segment {
@@ -3584,18 +3584,23 @@ impl Segment {
     }
 }
 
+/// See [`Parsed::is_regular`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Regularity {
+    /// It has only literal bytes that need no second look, which nothing compares faster than the loop.
+    PlainText,
+    Regular,
+    /// All that keeps it from being regular are classes that can match a separator. It has neither `*` nor groups, so there's only
+    /// one way to match it, and the loop finds that.
+    Fixed,
+    Irregular,
+}
+
 /// The groups of a pattern.
 struct Parsed {
     /// The alternatives of every group, sorted by start index.
     alternatives: SmallVec<[Alternative; 8]>,
-    /// The loop finds every match of each stretch of the pattern that has no groups. It doesn't if a class or an escape can match
-    /// a separator, if a class starts with `(`, if a `**` isn't a whole segment, or if a bracket isn't closed.
-    is_regular: bool,
-    /// All that keeps it from being regular are classes that can match a separator. It has neither `*` nor groups, so there's only
-    /// one way to match it, and the loop finds that.
-    is_fixed: bool,
-    /// It has only literal bytes that need no second look, which nothing compares faster than the loop.
-    is_plain_text: bool,
+    regularity: Regularity,
     /// If all of it is literal, the one text that it matches.
     text: Option<Box<[u8]>>,
     /// The pattern has a group that isn't a [`Choice`].
@@ -3620,9 +3625,26 @@ struct Parsed {
     program: Once<Box<Program>>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum GroupKind {
+    Paren,
+    Brace,
+}
+
+impl GroupKind {
+    /// The kind of group that `ch` opens, closes or separates the alternatives of.
+    #[inline(always)]
+    fn of(ch: u8) -> GroupKind {
+        match ch {
+            b'{' | b',' | b'}' => GroupKind::Brace,
+            _ => GroupKind::Paren,
+        }
+    }
+}
+
 /// A group that [`Parsed::read`] hasn't seen the end of.
 struct Open {
-    is_brace: bool,
+    kind: GroupKind,
     /// All it has had so far are plain literals, and they have one length.
     is_plain: bool,
     has_one_length: bool,
@@ -3652,9 +3674,7 @@ impl Parsed {
     fn new() -> Parsed {
         Parsed {
             alternatives: SmallVec::new(),
-            is_regular: false,
-            is_fixed: false,
-            is_plain_text: false,
+            regularity: Regularity::Irregular,
             text: None,
             has_group: false,
             has_choice: false,
@@ -3669,9 +3689,19 @@ impl Parsed {
         }
     }
 
+    /// The loop finds every match of each stretch of the pattern that has no groups. It doesn't if a class or an escape can match
+    /// a separator, if a class starts with `(`, if a `**` isn't a whole segment, or if a bracket isn't closed.
+    #[inline(always)]
+    fn is_regular(&self) -> bool {
+        matches!(self.regularity, Regularity::PlainText | Regularity::Regular)
+    }
+
     fn text_of(&self, glob: &[u8]) -> Option<Box<[u8]>> {
-        let is_literal = self.is_regular && self.wildcards == 0 && self.alternatives.is_empty();
-        if !is_literal || self.is_plain_text || std::str::from_utf8(glob).is_err() {
+        let is_literal = self.wildcards == 0 && self.alternatives.is_empty();
+        if self.regularity != Regularity::Regular
+            || !is_literal
+            || std::str::from_utf8(glob).is_err()
+        {
             return None;
         }
         let mut text = Vec::with_capacity(glob.len());
@@ -3687,9 +3717,12 @@ impl Parsed {
 
     /// Returns true if a [`Walk`] gives the same answers as the loop, and is faster once it has a [`Cache`].
     fn may_walk(&self, dots: Dots) -> bool {
-        (self.is_regular || self.is_fixed && dots == Dots::Match)
-            && !self.is_decided_at_once
-            && !self.is_plain_text
+        !self.is_decided_at_once
+            && match self.regularity {
+                Regularity::Regular => true,
+                Regularity::Fixed => dots == Dots::Match,
+                Regularity::PlainText | Regularity::Irregular => false,
+            }
     }
 
     /// Finds all groups in one pass over `glob`.
@@ -3698,7 +3731,7 @@ impl Parsed {
         let found = &mut self.alternatives;
         // The innermost open group, if `depth` isn't 0, and the ones around it.
         let mut group = Open {
-            is_brace: false,
+            kind: GroupKind::Paren,
             is_plain: false,
             has_one_length: false,
             first: 0,
@@ -3724,7 +3757,7 @@ impl Parsed {
             i += 1;
         }
         let mut front_end = i;
-        self.is_plain_text = i == glob.len();
+        let is_plain_text = i == glob.len();
         let (mut has_star, mut has_separator_class) = (false, false);
         let mut is_one_segment = !strings::contains_char(&glob[top..i], b'/');
         while let Some(&ch) = glob.get(i) {
@@ -3752,7 +3785,7 @@ impl Parsed {
                 b'/' => is_one_segment = false,
                 b'?' | b'!' | b'+' | b'@' => {}
                 b',' | b'|' => {
-                    if depth > 0 && group.is_brace == (ch == b',') {
+                    if depth > 0 && group.kind == GroupKind::of(ch) {
                         let next = found.len() as u32;
                         let ended = &mut found[group.last as usize];
                         (ended.end, ended.next) = (i as u32, next);
@@ -3774,7 +3807,7 @@ impl Parsed {
                     let at = if ch == b'(' { i - 1 } else { i };
                     is_one_segment &= glob[at] != b'!';
                     let inner = Open {
-                        is_brace: ch == b'{',
+                        kind: GroupKind::of(ch),
                         is_plain: ch == b'{' || matches!(glob[i - 1], b'@' | b'?'),
                         has_one_length: true,
                         first: found.len() as u32,
@@ -3789,20 +3822,20 @@ impl Parsed {
                         group = inner;
                     }
                     depth += 1;
-                    count[usize::from(ch == b'{')] += 1;
+                    count[group.kind as usize] += 1;
                     found.push(alternative());
                 }
-                b'}' | b')' if count[usize::from(ch == b'}')] > 0 => {
+                b'}' | b')' if count[GroupKind::of(ch) as usize] > 0 => {
                     // Groups of the other kind that are still open inside it stay unclosed.
-                    while group.is_brace != (ch == b'}') {
-                        count[usize::from(group.is_brace)] -= 1;
+                    while group.kind != GroupKind::of(ch) {
+                        count[group.kind as usize] -= 1;
                         is_regular = false;
                         depth -= 1;
                         if let Some(it) = outer.pop() {
                             group = it;
                         }
                     }
-                    count[usize::from(group.is_brace)] -= 1;
+                    count[group.kind as usize] -= 1;
                     depth -= 1;
                     found[group.last as usize].end = i as u32;
                     let is_innermost = group.first as usize + 1 == found.len();
@@ -3828,7 +3861,7 @@ impl Parsed {
                     has_group |= it.choice == Choice::No;
                     has_choice |= it.choice != Choice::No;
                     // A group inside it rules out a sequence. Not reading those keeps this pass linear.
-                    if group.is_brace
+                    if group.kind == GroupKind::Brace
                         && is_innermost
                         && Sequence::read(&glob[it.start as usize..i]).is_some()
                     {
@@ -3874,9 +3907,19 @@ impl Parsed {
             }
             i += 1;
         }
-        self.is_fixed = is_regular && depth == 0 && !has_star && found.is_empty();
-        self.is_regular = is_regular && depth == 0 && !has_separator_class;
-        self.has_group = has_group || has_choice && !self.is_regular;
+        self.regularity = if is_plain_text {
+            Regularity::PlainText
+        } else if !is_regular || depth > 0 {
+            Regularity::Irregular
+        } else if !has_separator_class {
+            Regularity::Regular
+        } else if !has_star && found.is_empty() {
+            Regularity::Fixed
+        } else {
+            Regularity::Irregular
+        };
+        let found = &self.alternatives;
+        self.has_group = has_group || has_choice && !self.is_regular();
         self.is_one_segment = is_one_segment;
         self.has_choice = has_choice;
         self.wildcards = wildcards.min(2) as u8;
@@ -3895,7 +3938,7 @@ impl Parsed {
                 }
                 == front_end
         {
-            if it.choice == Choice::No || !self.is_regular {
+            if it.choice == Choice::No || !self.is_regular() {
                 self.first_group = group as u32;
                 break;
             }
@@ -4442,7 +4485,7 @@ impl Program {
         // Where the loop would have started its current run: after the leading `!`s, at the start of an alternative, or at
         // the end of a group.
         let mut part_start = match start.checked_sub(1).map(|it| glob[it]) {
-            Some(b'}' | b')') if parsed.is_regular => start - 1,
+            Some(b'}' | b')') if parsed.is_regular() => start - 1,
             _ => negations(glob),
         };
         self.start = start as u32;
@@ -4828,10 +4871,7 @@ impl Program {
             CacheSize::Large => 320,
             CacheSize::Small => 40,
         };
-        Some(
-            self.caches[usize::from(size == CacheSize::Large)]
-                .get_or_init(|| Cache::of(self, glob, style, states)),
-        )
+        Some(self.caches[size as usize].get_or_init(|| Cache::of(self, glob, style, states)))
     }
 }
 

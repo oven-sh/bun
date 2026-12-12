@@ -20,18 +20,31 @@ use crate::js::utils::number::format_trimmed_number;
 use crate::options::{IndentStyle, QuoteStyle};
 use crate::text::make_string;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Object,
+    Array,
+    /// An array with [`CONCISE`].
+    ConciseArray,
+}
+
+/// What was written last in a container.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Open,
+    Value,
+    /// A value that an empty line follows.
+    BlankLine,
+    Hole,
+}
+
 /// An open container.
 struct Frame {
     /// The index of the node after it.
     end: u32,
-    is_object: bool,
-    /// It's on one line.
+    container: Container,
     mode: PrintMode,
-    is_concise: bool,
-    is_first: bool,
-    /// An empty line follows the last property or element written.
-    is_after_blank: bool,
-    is_after_hole: bool,
+    after: After,
 }
 
 /// The allocations for writing a document.
@@ -98,16 +111,19 @@ pub(super) fn write(
         let mut node = node;
         if let Some(frame) = frames.last_mut() {
             mode = frame.mode;
-            let is_first = std::mem::take(&mut frame.is_first);
-            let is_after_blank = std::mem::take(&mut frame.is_after_blank);
-            if !is_first {
+            let after = frame.after;
+            if after != After::Open {
                 writer.put(b",", 1);
             }
             if mode == PrintMode::Flat {
-                if !is_first || (frame.is_object && config.bracket_spacing) {
+                if after != After::Open
+                    || (frame.container == Container::Object && config.bracket_spacing)
+                {
                     writer.put(b" ", 1);
                 }
-            } else if frame.is_concise && !is_first && !is_after_blank {
+            } else if frame.container == Container::ConciseArray
+                && matches!(after, After::Value | After::Hole)
+            {
                 let comma = if node.next == frame.end {
                     trailing_comma
                 } else {
@@ -123,12 +139,12 @@ pub(super) fn write(
                     false => writer.new_line(),
                 }
             } else {
-                if is_after_blank {
+                if after == After::BlankLine {
                     writer.out.extend_from_slice(config.line_ending);
                 }
                 writer.new_line();
             }
-            if frame.is_object {
+            if frame.container == Container::Object {
                 writer.name(node);
                 writer.put(b": ", 2);
                 index += 1;
@@ -137,8 +153,13 @@ pub(super) fn write(
                 };
                 node = value;
             }
-            frame.is_after_blank = node.has(BLANK_AFTER);
-            frame.is_after_hole = node.kind == Kind::Hole;
+            frame.after = if node.kind == Kind::Hole {
+                After::Hole
+            } else if node.has(BLANK_AFTER) {
+                After::BlankLine
+            } else {
+                After::Value
+            };
             rest = if node.next == frame.end {
                 trailing_comma
             } else {
@@ -165,9 +186,18 @@ pub(super) fn write(
             }
             continue;
         }
-        let is_object = node.kind == Kind::Object;
+        let container = if node.kind == Kind::Object {
+            Container::Object
+        } else if node.has(CONCISE) {
+            Container::ConciseArray
+        } else {
+            Container::Array
+        };
         if node.count == 0 {
-            writer.put(if is_object { b"{}" } else { b"[]" }, 2);
+            match container {
+                Container::Object => writer.put(b"{}", 2),
+                Container::Array | Container::ConciseArray => writer.put(b"[]", 2),
+            }
             continue;
         }
         let mode = if mode == PrintMode::Flat
@@ -182,16 +212,16 @@ pub(super) fn write(
         } else {
             PrintMode::Expanded
         };
-        writer.put(if is_object { b"{" } else { b"[" }, 1);
+        match container {
+            Container::Object => writer.put(b"{", 1),
+            Container::Array | Container::ConciseArray => writer.put(b"[", 1),
+        }
         writer.level += u32::from(mode == PrintMode::Expanded);
         frames.push(Frame {
             end: node.next,
-            is_object,
+            container,
             mode,
-            is_concise: node.has(CONCISE),
-            is_first: true,
-            is_after_blank: false,
-            is_after_hole: false,
+            after: After::Open,
         });
     }
     writer.out.extend_from_slice(config.line_ending);
@@ -254,21 +284,24 @@ impl Writer<'_, '_> {
 
     fn close(&mut self, frame: &Frame) {
         // The comma after a hole is what makes it an element.
-        if frame.is_after_hole && !self.config.is_stringify() {
+        if frame.after == After::Hole && !self.config.is_stringify() {
             self.put(b",", 1);
         }
         if frame.mode == PrintMode::Flat {
-            if frame.is_object && self.config.bracket_spacing {
+            if frame.container == Container::Object && self.config.bracket_spacing {
                 self.put(b" ", 1);
             }
         } else {
-            if self.config.trailing_comma && !frame.is_after_hole {
+            if self.config.trailing_comma && frame.after != After::Hole {
                 self.put(b",", 1);
             }
             self.level = self.level.saturating_sub(1);
             self.new_line();
         }
-        self.put(if frame.is_object { b"}" } else { b"]" }, 1);
+        match frame.container {
+            Container::Object => self.put(b"}", 1),
+            Container::Array | Container::ConciseArray => self.put(b"]", 1),
+        }
     }
 
     fn name(&mut self, node: &Node) {

@@ -167,11 +167,15 @@ struct Options<'a> {
 /// A pattern split at its first segment that has glob syntax.
 struct Pattern {
     negated: bool,
-    /// Absolute. Empty when `glob` matches against the whole path.
+    /// Absolute. Empty when `below` matches against the whole path.
     dir: Vec<u8>,
-    glob: Vec<u8>,
-    /// No segment has glob syntax, and `glob` is the file name.
-    is_name: bool,
+    below: Below,
+}
+
+enum Below {
+    Glob(Vec<u8>),
+    /// The file name, if no segment has glob syntax.
+    Name(Vec<u8>),
 }
 
 struct Expansion<'a> {
@@ -355,8 +359,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names)?,
-                    glob: rest.to_vec(),
-                    is_name: false,
+                    below: Below::Glob(rest.to_vec()),
                 });
             }
             let name_start = names.len();
@@ -372,8 +375,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names[..name_start])?,
-                    glob: names[name_start..].to_vec(),
-                    is_name: true,
+                    below: Below::Name(names[name_start..].to_vec()),
                 });
             };
             names.push(b'/');
@@ -385,11 +387,13 @@ impl Pattern {
         let Some(path) = path_below(&self.dir, file) else {
             return false;
         };
-        if self.is_name {
-            return path == self.glob;
+        match &self.below {
+            Below::Name(name) => path == name,
+            Below::Glob(glob) => {
+                let path = with_posix_separators(path);
+                bun_glob::r#match(glob, strings::trim_leading_char(&path, b'/')).matches()
+            }
         }
-        let path = with_posix_separators(path);
-        bun_glob::r#match(&self.glob, strings::trim_leading_char(&path, b'/')).matches()
     }
 }
 
@@ -408,18 +412,21 @@ fn find_files(
         }
         shared_dir = Some(shared);
 
-        if pattern.is_name {
-            let file = Path::resolve(&[&pattern.dir, &pattern.glob]);
-            if let Ok(bun_sys::ExistsAtType::File) =
-                bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
-            {
-                files.push(file.to_vec());
+        let glob = match &pattern.below {
+            Below::Glob(glob) => glob,
+            Below::Name(name) => {
+                let file = Path::resolve(&[&pattern.dir, name]);
+                if let Ok(bun_sys::ExistsAtType::File) =
+                    bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
+                {
+                    files.push(file.to_vec());
+                }
+                continue;
             }
-            continue;
-        }
+        };
 
         let walked = BunGlobWalker::init_with_cwd(
-            &pattern.glob,
+            glob,
             &pattern.dir,
             exhaustive,
             true,
@@ -616,8 +623,7 @@ impl<'a> Arguments<'a, '_> {
                     Some(Pattern {
                         negated,
                         dir: Vec::new(),
-                        glob: glob.to_vec(),
-                        is_name: false,
+                        below: Below::Glob(glob.to_vec()),
                     })
                 } else {
                     Pattern::new(negated, root, glob)

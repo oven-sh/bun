@@ -7,7 +7,6 @@ use bun_ast::{Loc, Log, Range, Source};
 use bun_core::ZBox;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
-use bun_install_types::resolver_hooks::Requirement;
 use bun_patch::SkipReason;
 use bun_paths as path;
 use bun_resolver::fs::FileSystem;
@@ -341,11 +340,7 @@ impl PatchTask {
                     );
                     debug_assert!(!manager.network_dedupe_map.contains_key(&task_id));
 
-                    let requirement = if dep_behavior.is_required() {
-                        Requirement::Required
-                    } else {
-                        Requirement::Optional
-                    };
+                    let requirement = dep_behavior.requirement();
                     let network_task = match package_manager::generate_network_task_for_tarball(
                         manager,
                         task_id,

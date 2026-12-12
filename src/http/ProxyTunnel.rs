@@ -8,7 +8,7 @@ use bun_uws::TlsRole;
 
 use crate::http_cert_error::HTTPCertError;
 use crate::http_context::{HTTPSocket, PeerVerification};
-use crate::internal_state::{HTTPStage, TransportEnd};
+use crate::internal_state::{HTTPStage, TransportEnd, WaitingFor};
 use crate::ssl_wrapper::{Handler as SSLWrapperHandler, SSLWrapper};
 use crate::{AlpnOffer, HTTPClient, NextStep};
 
@@ -128,7 +128,7 @@ fn classify_decrypted(client: &HTTPClient<'_>, decoded_data: &[u8]) -> Decrypted
     // While parked waiting for the JS `checkServerIdentity` verdict no request
     // has been written through the tunnel, so any decrypted application data
     // arriving here is unexpected.
-    if client.state.flags.is_waiting_for_cert_check {
+    if client.state.flags.waiting_for == Some(WaitingFor::CertCheck) {
         scoped_log!(http_proxy_tunnel, "ProxyTunnel onData while parked");
         return Decrypted::Unexpected;
     }

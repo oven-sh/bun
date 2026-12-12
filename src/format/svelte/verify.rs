@@ -23,7 +23,8 @@
 
 use super::Parsers;
 use super::ast::{
-    ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind, Pattern, Span, Tree, Value,
+    ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind, Pattern, ScriptContext, Span,
+    Tree, Value,
 };
 use super::pattern::{BEFORE_PATTERN, path_of, repeated_keys};
 use super::print::is_block_element_name;
@@ -31,7 +32,6 @@ use crate::html::js::Parse;
 use crate::html::verify::{Reader, Signature};
 use crate::js::utils::number::format_trimmed_number;
 use crate::options::HtmlWhitespaceSensitivity;
-use crate::svelte::ast::ScriptContext;
 use crate::verify::{is_in_another_language, is_table, without_unicode_escapes};
 use bun_core::strings;
 use bun_lint::ast::{Expr, ExprKind, ExprTag, File, KeyKind};

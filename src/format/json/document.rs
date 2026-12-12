@@ -7,8 +7,8 @@
 use super::Config;
 use super::comments::{Attached, Placement, comments_of};
 use super::parser::{
-    BLANK_AFTER, BREAK_AFTER_OPEN, CONCISE, Comment, Kind, MATRIX, Node, Owner, QUOTED, REWRITTEN,
-    Tree, UNQUOTED,
+    BLANK_AFTER, BREAK_AFTER_OPEN, CONCISE, Comment, Kind, MATRIX, Node, Owner, Previous, QUOTED,
+    REWRITTEN, Tree, UNQUOTED,
 };
 use crate::ir::element::{
     Align, Condition, FormatElement, Group, GroupId, GroupMode, Interned, LineMode, PrintMode, Tag,
@@ -40,9 +40,7 @@ enum Parent {
 struct Frame {
     node: u32,
     parent: Parent,
-    is_first: bool,
-    /// The last element or the value of the last property, unless it's a hole.
-    previous: Option<u32>,
+    previous: Previous,
 }
 
 #[derive(Default)]
@@ -325,8 +323,8 @@ impl Builder<'_> {
     /// Prettier's `printTrailingComments`
     fn trailing(&mut self, owner: Owner, ignored: Option<(u32, u32)>) {
         let attached = self.attached;
-        // For the previous comment: whether it was printed as a line suffix, and whether it's a block comment.
-        let mut previous: Option<(bool, bool)> = None;
+        // For the previous comment: whether it was printed as a line suffix, and its kind.
+        let mut previous: Option<(bool, CommentKind)> = None;
         for it in comments_of(attached, owner)
             .iter()
             .filter(|it| it.placement == Placement::Trailing)
@@ -336,11 +334,11 @@ impl Builder<'_> {
                 ignored.is_some_and(|(start, end)| comment.start >= start && comment.end <= end);
             let start = comment.start as usize;
             let is_after_line_suffix = previous.is_some_and(|(has_line_suffix, _)| has_line_suffix);
-            let is_after_line_comment = previous == Some((true, false));
+            let is_after_line_comment = previous == Some((true, CommentKind::Line));
 
             if is_after_line_comment || has_newline_backwards(self.text, start) {
                 // On its own line, after the node it belongs to.
-                previous = Some((true, comment.kind == CommentKind::Block));
+                previous = Some((true, comment.kind));
                 if !is_printed {
                     self.tag(Tag::StartLineSuffix);
                     self.line(if is_previous_line_empty(self.text, start) {
@@ -352,7 +350,7 @@ impl Builder<'_> {
                     self.tag(Tag::EndLineSuffix);
                 }
             } else if comment.kind == CommentKind::Line || is_after_line_suffix {
-                previous = Some((true, comment.kind == CommentKind::Block));
+                previous = Some((true, comment.kind));
                 if !is_printed {
                     self.tag(Tag::StartLineSuffix);
                     self.push(FormatElement::Space);
@@ -361,7 +359,7 @@ impl Builder<'_> {
                     self.push(FormatElement::ExpandParent);
                 }
             } else {
-                previous = Some((false, true));
+                previous = Some((false, CommentKind::Block));
                 if !is_printed {
                     self.push(FormatElement::Space);
                     self.write_comment(comment);
@@ -602,7 +600,7 @@ impl Builder<'_> {
             });
             self.token("}");
         } else {
-            if frame.previous.is_none() {
+            if frame.previous.value().is_none() {
                 // The comma after a hole is what makes it an element.
                 self.token(",");
             } else if self.config.trailing_comma {
@@ -643,9 +641,10 @@ impl Builder<'_> {
                     .is_some_and(|node| node.kind == Kind::Object);
                 let is_after_blank = frame
                     .previous
+                    .value()
                     .and_then(|it| nodes.get(it as usize))
                     .is_some_and(|it| it.has(BLANK_AFTER));
-                if !std::mem::take(&mut frame.is_first) {
+                if frame.previous != Previous::Nothing {
                     self.token(",");
                     self.line(match (is_after_blank, is_object) {
                         (false, _) => LineMode::SoftOrSpace,
@@ -657,17 +656,18 @@ impl Builder<'_> {
                     let is_hole = nodes
                         .get(index as usize)
                         .is_some_and(|node| node.kind == Kind::Hole);
-                    frame.previous = (!is_hole).then_some(index);
                     if is_hole {
+                        frame.previous = Previous::Hole;
                         index += 1;
                         continue;
                     }
+                    frame.previous = Previous::Value(index);
                     parent = Parent::Element;
                     self.start_group(false, None);
                 } else {
                     let name = index;
                     index += 1;
-                    frame.previous = Some(index);
+                    frame.previous = Previous::Value(index);
                     let (Some(name_node), Some(value)) =
                         (nodes.get(name as usize), nodes.get(index as usize))
                     else {
@@ -780,8 +780,7 @@ impl Builder<'_> {
             frames.push(Frame {
                 node: index,
                 parent,
-                is_first: true,
-                previous: None,
+                previous: Previous::Nothing,
             });
             index += 1;
         }

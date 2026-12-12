@@ -6,7 +6,7 @@ mod printer;
 mod scalar;
 
 use crate::css::doc::{self, Doc, Elements};
-use crate::options::{Flavor, QuoteStyle, TrailingCommas};
+use crate::options::{QuoteStyle, TrailingCommas};
 use crate::range::Offsets;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
@@ -115,11 +115,7 @@ fn write_document(
         trailing_comma: !matches!(options.trailing_commas, TrailingCommas::None),
         // Without indentation there's no structure, so oxfmt uses at least 1.
         tab_width: (options.indent_width.value()).max(u32::from(options.flavor.is_oxfmt())),
-        flavor: if options.flavor.is_oxfmt() {
-            Flavor::Oxfmt
-        } else {
-            Flavor::Prettier
-        },
+        flavor: options.flavor,
         is_last_document: true,
         is_first_item_ignored: false,
         comment_in_brackets: None,

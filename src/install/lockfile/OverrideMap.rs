@@ -1021,7 +1021,6 @@ enum SelectorRole {
     Target,
 }
 
-/// A parent is selected by its installed version. A target is selected by how it is declared.
 fn is_selector_range(version: &dependency::Version, role: SelectorRole) -> bool {
     match &version.value {
         dependency::Value::Npm(npm) => role == SelectorRole::Target || !npm.is_alias,

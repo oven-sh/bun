@@ -1137,12 +1137,9 @@ pub(crate) fn is_short_argument<'a>(
             matches!(argument.kind(), ExprKind::Regex(regex) if len(regex.pattern()) <= threshold)
         }
         AstNodes::StringLiteral(_) => {
-            let text = FormatLiteralStringToken::new(
-                argument.text(),
-                false,
-                StringLiteralParentKind::Expression,
-            )
-            .clean_text(f);
+            let text =
+                FormatLiteralStringToken::new(argument.text(), StringLiteralParentKind::Expression)
+                    .clean_text(f);
             match flavor {
                 Flavor::Oxfmt => text.width() <= threshold,
                 Flavor::Prettier => len(&text) <= threshold,

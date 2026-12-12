@@ -18,6 +18,7 @@ use std::io::Write as _;
 use crate::extract_tarball;
 use crate::npm::{self as npm, ManifestFormat, PackageManifest};
 use crate::package_manager::INBOX;
+use crate::tarball_stream::BodyProgress;
 use crate::{ExtractTarball, PackageManager, TarballStream, Task};
 
 struct FilenameStoreAppender<'a>(&'a FilenameStore);
@@ -141,8 +142,8 @@ impl NetworkTask {
     ) {
         // `this` is the NetworkTask erased into the callback ctx in
         // `get_completion_callback`; the HTTP thread is the sole writer for
-        // this call. It stays a raw receiver: both exits below (`on_chunk(..,
-        // true, ..)` and the queue push) hand `this` to another thread, so no
+        // this call. It stays a raw receiver: both exits below (the last
+        // `on_chunk` and the queue push) hand `this` to another thread, so no
         // `&mut NetworkTask` may outlive them and every pointer handed off is
         // derived from the raw `this`.
         if finished.is_some() {
@@ -219,7 +220,7 @@ impl NetworkTask {
                         unsafe { (*this).streaming_committed = true };
                         // SAFETY: `stream` is the live heap-allocated
                         // `TarballStream` owned by this task.
-                        unsafe { TarballStream::on_chunk(stream, chunk, false, None) };
+                        unsafe { TarballStream::on_chunk(stream, chunk, BodyProgress::More) };
                     }
                     return;
                 }
@@ -237,12 +238,14 @@ impl NetworkTask {
                         TarballStream::on_chunk(
                             stream,
                             chunk,
-                            true,
-                            result.fail.map(crate::Error::from),
+                            match result.fail {
+                                None => BodyProgress::Complete,
+                                Some(err) => BodyProgress::Failed(err.into()),
+                            },
                         )
                     };
                     // Do NOT touch `this` — or anything it owns — after
-                    // this point: `on_chunk(…, true, …)` sets `closed` and
+                    // this point: the last `on_chunk` sets `closed` and
                     // schedules a drain that may reach `finish()` on a
                     // worker thread before we return here. `finish()`
                     // frees `response_buffer`, publishes the extract Task

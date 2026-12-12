@@ -157,7 +157,7 @@ pub(crate) fn write_ts_literal_type<'a>(ty: TypeNode<'a>, f: &mut Formatter<'a>)
         TypeKind::StringLit(_) => {
             write!(
                 f,
-                FormatLiteralStringToken::new(text, false, StringLiteralParentKind::Expression)
+                FormatLiteralStringToken::new(text, StringLiteralParentKind::Expression)
             );
         }
         _ => {
@@ -632,7 +632,6 @@ impl<'a> ImportTypeComments<'a> {
                     f,
                     FormatLiteralStringToken::new(
                         f.source_text().text_for(&source),
-                        false,
                         StringLiteralParentKind::Expression
                     )
                 ),

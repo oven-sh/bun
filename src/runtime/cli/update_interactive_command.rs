@@ -627,12 +627,10 @@ impl UpdateInteractiveCommand {
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
                 && manager.options.scope_for_package_name(name_slice).url_hash == default_url_hash;
-            let mut expired = false;
-            let Some(manifest) = manager.manifests.by_name_allow_expired(
+            let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                 cache_ctx,
                 &scope,
                 package_name,
-                Some(&mut expired),
                 needs_extended,
             ) else {
                 continue;

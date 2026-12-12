@@ -14,11 +14,10 @@ pub(crate) enum LeftSideKind {
 /// T`, `a!`, `a++`, `` a`b` ``. Prettier's `hasNakedLeftSide` and `getLeftSide`.
 ///
 /// In ESTree the left side of an assignment and the operand of `++` aren't expressions. Check
-/// [`ExpressionLeftSide::is_assignment_target`] to tell them apart.
+/// [`ExpressionLeftSide::kind`] to tell them apart.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExpressionLeftSide<'a> {
     pub(crate) expr: Expr<'a>,
-    /// It is, or is on the left edge of, the target of an assignment or `++`.
     pub(crate) kind: LeftSideKind,
 }
 

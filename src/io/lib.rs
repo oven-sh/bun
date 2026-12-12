@@ -290,7 +290,7 @@ pub use source::{ConnectQueues, Pipe, PipeConnect, PipeServer};
 
 pub use pipe_reader::{BufferedReader, ReadResult, ReaderFlags};
 
-pub use open_for_writing_mod::{open_for_writing, open_for_writing_impl};
+pub use open_for_writing_mod::{WriteTarget, open_for_writing, open_for_writing_impl};
 
 // ════════════════════════════════════════════════════════════════════════════
 

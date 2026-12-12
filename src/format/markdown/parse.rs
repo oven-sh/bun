@@ -34,7 +34,8 @@ pub(crate) enum Syntax {
     TwoLines,
     /// `Markdown`, used to parse two lines on their own.
     MarkdownTwoLines,
-    /// See [`parse_content`].
+    /// CommonMark with strikethrough, footnotes and task lists, and nothing else: no tables, math, Liquid, wiki links or
+    /// autolink literals.
     Plain,
     /// MDX as Prettier parses it, with remark-parse 8: `import` and `export`, and any tag starts HTML, which is JSX.
     Mdx,
@@ -80,17 +81,6 @@ pub(crate) fn parse(
     let node = tree.add(Kind::FrontMatter, 0, front_matter.end as u32);
     tree.prepend(root, node);
     Some(root)
-}
-
-/// `is_plain` means CommonMark with strikethrough, footnotes and task lists, and nothing else: no tables, math, Liquid,
-/// wiki links or autolink literals.
-pub(crate) fn parse_content(text: &[u8], tree: &mut Tree, is_plain: bool) -> Option<NodeId> {
-    let syntax = if is_plain {
-        Syntax::Plain
-    } else {
-        Syntax::Markdown
-    };
-    parse_lines(text, tree, syntax, 0)
 }
 
 fn is_space(byte: u8) -> bool {
@@ -488,13 +478,22 @@ struct Unended {
     first_segment: usize,
 }
 
+/// What ends an HTML block.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum HtmlEnd {
+    BlankLine,
+    /// A text such as `-->` or `</script>`.
+    Text,
+    /// The same, but it hasn't been found.
+    MissingText,
+}
+
 struct Builder<'t> {
     /// The whole text.
     text: &'t [u8],
     /// Where the parser's input starts in it.
     base: u32,
-    is_mdx: bool,
-    is_for_oxfmt: bool,
+    syntax: Syntax,
     has_nul: bool,
     /// The replacement for a NUL in the tree: U+FFFD, as CommonMark specifies. oxfmt prints the source text.
     nul: &'static [u8],
@@ -1076,7 +1075,10 @@ impl Builder<'_> {
         // At the end of a line, micromark checks if that same line, not the next one, continues without its containers'
         // markers. So code that starts on the line that ends a container ends with that line.
         let line_start = self.tree.line_start(first.beg);
-        if lines.len() > 1 && !self.is_for_oxfmt && self.ended.iter().any(|it| it.1 == line_start) {
+        if lines.len() > 1
+            && self.syntax != Syntax::WithDirectives
+            && self.ended.iter().any(|it| it.1 == line_start)
+        {
             self.indented_code(&lines[..1]);
             let blank_lines = lines[1..]
                 .iter()
@@ -1111,7 +1113,7 @@ impl Builder<'_> {
         let value = self.joined_value(first_segment);
         if let Some(node) = self.tree.get_mut(node) {
             node.value = value;
-            node.number = u32::from(self.is_for_oxfmt);
+            node.number = u32::from(self.syntax == Syntax::WithDirectives);
         }
     }
 
@@ -1141,21 +1143,22 @@ impl Builder<'_> {
         }
     }
 
-    fn html(&mut self, lines: &[VerbatimLine], is_unended: bool, is_ended_by_text: bool) {
+    fn html(&mut self, lines: &[VerbatimLine], end: HtmlEnd) {
         let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
             return;
         };
         let (start, _) = self.indentation_start(first.beg, first.indent);
         let node = self.add_leaf(Kind::Html, start, last.end);
         if let Some(node) = self.tree.get_mut(node) {
-            node.number = u32::from(is_ended_by_text && self.is_for_oxfmt);
+            node.number =
+                u32::from(end != HtmlEnd::BlankLine && self.syntax == Syntax::WithDirectives);
         }
         let first_segment = self.segments.len();
         for line in lines {
             let segment = self.segment(line);
             self.segments.push(segment);
         }
-        if is_unended {
+        if end == HtmlEnd::MissingText {
             self.is_extended_to_the_end = self.extends_to_the_end(last.end);
             self.unended = Some(Unended {
                 node,
@@ -1439,7 +1442,7 @@ impl Builder<'_> {
             .spans
             .iter()
             .any(|&it| self.tree.kind(it) == Some(Kind::TableCell));
-        if !self.is_mdx && is_in_cell && bun_core::strings::contains(code, b"\\|") {
+        if self.syntax != Syntax::Mdx && is_in_cell && bun_core::strings::contains(code, b"\\|") {
             return self.tree.owned(|out| {
                 let mut rest = code;
                 while let Some(at) = bun_core::strings::index_of(rest, b"\\|") {
@@ -1536,7 +1539,7 @@ impl Builder<'_> {
             return None;
         }
         // Prettier escapes these or keeps them off the start of a line, and so does this printer.
-        if !self.is_for_oxfmt {
+        if self.syntax != Syntax::WithDirectives {
             // The lines behind `[ ] ` are printed four columns to the right of the item's content, where they stay text.
             if self.starts_with_check {
                 return None;
@@ -1586,8 +1589,9 @@ impl Builder<'_> {
                     || line.starts_with(b"$$")));
         let is_hard = matches!(it.kind, LineBreak::Hard);
         // Only oxfmt prints some lines verbatim.
-        let stays =
-            is_hard || (self.is_for_oxfmt && (self.is_on_verbatim_line || is_verbatim_line));
+        let stays = is_hard
+            || (self.syntax == Syntax::WithDirectives
+                && (self.is_on_verbatim_line || is_verbatim_line));
         self.is_on_verbatim_line = is_verbatim_line;
         // After a line break that stays, the line above isn't considered.
         let ends_paragraph = leaves_paragraph((!stays).then(|| slice(it.above)), line, two_lines);
@@ -1823,8 +1827,14 @@ impl RendererImpl for Builder<'_> {
             }
             BlockType::Html => self.html(
                 &lines,
-                flags & (BLOCK_HTML_UNTIL_TEXT | BLOCK_CLOSED) == BLOCK_HTML_UNTIL_TEXT,
-                flags & BLOCK_HTML_UNTIL_TEXT != 0,
+                match (
+                    flags & BLOCK_HTML_UNTIL_TEXT != 0,
+                    flags & BLOCK_CLOSED != 0,
+                ) {
+                    (false, _) => HtmlEnd::BlankLine,
+                    (true, true) => HtmlEnd::Text,
+                    (true, false) => HtmlEnd::MissingText,
+                },
             ),
             BlockType::Table => self.table(&lines),
             BlockType::Thead | BlockType::Tbody => {}
@@ -1963,11 +1973,11 @@ impl RendererImpl for Builder<'_> {
         if matches!(kind, Kind::Image | Kind::ImageReference) {
             let mut alt = std::mem::take(&mut self.alt);
             // remark-parse 8 uses the source text between the brackets, whatever it is. oxfmt prints that.
-            if self.is_mdx || self.is_for_oxfmt {
+            if matches!(self.syntax, Syntax::Mdx | Syntax::WithDirectives) {
                 let mut raw_alt = Vec::new();
                 self.push_content_between(marker_end, closing_start, &mut raw_alt);
                 alt.clear();
-                match self.is_mdx {
+                match self.syntax == Syntax::Mdx {
                     true => unescape(&raw_alt, &mut alt),
                     false => alt = raw_alt,
                 }
@@ -2221,8 +2231,7 @@ pub(crate) fn parse_lines(
     let mut builder = Builder {
         text,
         base: first_line as u32,
-        is_mdx,
-        is_for_oxfmt: syntax == Syntax::WithDirectives,
+        syntax,
         has_nul: bun_core::strings::contains_char(text, 0),
         nul: match syntax {
             Syntax::WithDirectives => b"\0",

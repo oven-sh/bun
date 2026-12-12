@@ -339,6 +339,15 @@ struct Parent {
     element: Option<Id>,
 }
 
+/// What is between an element's tags.
+#[derive(Copy, Clone)]
+enum Body {
+    Empty,
+    /// Only whitespace, in an inline element.
+    EmptyWithLine,
+    Children,
+}
+
 pub(crate) struct Printer<'a, 'o> {
     pub(crate) tree: Tree<'a>,
     /// `options.originalText`
@@ -1018,13 +1027,12 @@ impl<'a, 'o> Printer<'a, 'o> {
             }
         }
         parts.push(printed);
-        // `printTrailingComment`. `previous` is whether the previous comment got a line suffix, and whether it's a
-        // block comment.
-        let mut previous: Option<(bool, bool)> = None;
+        // `printTrailingComment`. `previous` is whether the previous comment got a line suffix, and its kind.
+        let mut previous: Option<(bool, CommentKind)> = None;
         for comment in trailing {
             let start = comment.span.start as usize;
             let contents = self.print_js_comment(comment);
-            let follows_line_comment = previous == Some((true, false));
+            let follows_line_comment = previous == Some((true, CommentKind::Line));
             let has_line_suffix = if follows_line_comment || has_newline_backwards(self.text, start)
             {
                 let empty_line = match is_previous_line_empty(self.text, start) {
@@ -1045,7 +1053,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 parts.extend([Doc::Token(" "), contents]);
                 false
             };
-            previous = Some((has_line_suffix, comment.kind == CommentKind::Block));
+            previous = Some((has_line_suffix, comment.kind));
         }
         Doc::List(parts)
     }
@@ -1786,8 +1794,13 @@ impl<'a, 'o> Printer<'a, 'o> {
         let hugs_end = self.should_hug(id, is_supported_language, Edge::End);
         let is_inline = self.is_inline_element(id);
         // This has to be computed before the text is trimmed.
-        let has_line_in_it =
-            is_inline && first.is_some_and(|it| self.text_starts_with_white_space(it));
+        let body = if !is_empty {
+            Body::Children
+        } else if is_inline && first.is_some_and(|it| self.text_starts_with_white_space(it)) {
+            Body::EmptyWithLine
+        } else {
+            Body::Empty
+        };
         let inner = Parent {
             fragment: element.fragment,
             element: Some(id),
@@ -1817,7 +1830,7 @@ impl<'a, 'o> Printer<'a, 'o> {
             return group(parts);
         }
         if hugs_start && hugs_end {
-            let body = self.print_body(inner, (is_empty, has_line_in_it));
+            let body = self.print_body(inner, body);
             let hugged = vec![
                 Doc::Softline,
                 group(vec![Doc::Token(">"), body, closing_tag("")]),
@@ -1861,7 +1874,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 self.trim_text_right(last);
             }
         }
-        let body = self.print_body(inner, (is_empty, has_line_in_it));
+        let body = self.print_body(inner, body);
         if hugs_start {
             parts.extend([
                 indent(vec![Doc::Softline, group(vec![Doc::Token(">"), body])]),
@@ -1931,22 +1944,16 @@ impl<'a, 'o> Printer<'a, 'o> {
     }
 
     /// `body()`
-    fn print_body(&mut self, inner: Parent, (is_empty, has_line_in_it): (bool, bool)) -> Doc<'a> {
-        if is_empty {
+    fn print_body(&mut self, inner: Parent, body: Body) -> Doc<'a> {
+        match (body, self.pre_depth > 0) {
             // With `bracketSameLine` the plugin has a line here even in `<pre>`, and it breaks together with the
             // start tag.
-            if self.pre_depth > 0 {
-                return EMPTY;
-            }
-            return match (has_line_in_it, self.bracket_same_line()) {
-                (true, _) => Doc::Line,
-                (false, true) => Doc::Softline,
-                (false, false) => EMPTY,
-            };
-        }
-        match self.pre_depth > 0 {
-            true => self.print_pre(inner),
-            false => self.print_children(inner),
+            (Body::Empty | Body::EmptyWithLine, true) => EMPTY,
+            (Body::EmptyWithLine, false) => Doc::Line,
+            (Body::Empty, false) if self.bracket_same_line() => Doc::Softline,
+            (Body::Empty, false) => EMPTY,
+            (Body::Children, true) => self.print_pre(inner),
+            (Body::Children, false) => self.print_children(inner),
         }
     }
 

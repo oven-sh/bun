@@ -1036,7 +1036,7 @@ impl FetchTasklet {
         }
         // Run the user-supplied `checkServerIdentity` callback as soon as the
         // certificate arrives. The HTTP thread parks the connection after the
-        // TLS handshake (`is_waiting_for_cert_check`) and does not transmit
+        // TLS handshake (`WaitingFor::CertCheck`) and does not transmit
         // the request until this check passes, so this block must run BEFORE
         // the metadata-less early return below — the parked connection's
         // first progress update carries only the certificate (no metadata, no
@@ -2282,7 +2282,9 @@ impl FetchTasklet {
 
     /// True for upgraded connections, HTTP/2 (DATA frames) and `Content-Length` framing.
     pub(crate) fn skip_chunked_framing(&self) -> bool {
-        self.upgraded_connection || self.result.is_http2 || self.declared_request_body_len.is_some()
+        self.upgraded_connection
+            || self.result.protocol != http::Protocol::Http1_1
+            || self.declared_request_body_len.is_some()
     }
 
     /// The HTTP thread decides: only it knows whether a followed redirect already dropped the body.

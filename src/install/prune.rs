@@ -313,7 +313,7 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
 
     let staging_lock = StagingLock::acquire();
     let mut plan = Plan {
-        leftovers: !staging_lock.is_busy,
+        leftovers: !staging_lock.is_busy(),
         ..Default::default()
     };
     // The root `node_modules` is checked even if `--filter` excludes the root package, because the

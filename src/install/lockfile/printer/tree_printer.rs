@@ -3,7 +3,7 @@ use bun_io::Write;
 use bun_semver as semver;
 
 use crate::lockfile_real::package::PackageColumns as _;
-use crate::package_manager_real::{PackageUpdateInfo, TrackInstalledBin};
+use crate::package_manager_real::{Importer, PackageUpdateInfo, TrackInstalledBin};
 use bun_core::fmt::{PathSep, escape_control_chars};
 use bun_install::lockfile::{Printer, package::Meta as PackageMeta, reachable};
 use bun_install::{
@@ -729,11 +729,14 @@ pub(crate) fn print<W: Write>(
                         .filter(|&importer| {
                             importer < end
                                 && targets.iter().any(|target| {
-                                    target.matches(
-                                        importer == 0,
-                                        name_hashes[importer as usize],
-                                        names[importer as usize].slice(string_buf),
-                                    )
+                                    target.matches(if importer == 0 {
+                                        Importer::Root
+                                    } else {
+                                        Importer::Member {
+                                            name_hash: name_hashes[importer as usize],
+                                            name: names[importer as usize].slice(string_buf),
+                                        }
+                                    })
                                 })
                         })
                         .collect();

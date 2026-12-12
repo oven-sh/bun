@@ -128,6 +128,16 @@ fn starts_in_code_units(functions: &mut [FunctionIdentity], text: &[u8], first_n
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FrameKind {
+    #[default]
+    Function,
+    /// The module, or the function a CommonJS chunk is wrapped in: what it declares is the module's.
+    Module,
+    /// A class field's, which is gone when the functions in the field are walked: it declares nothing.
+    Field,
+}
+
 /// One per function being hashed.
 #[derive(Default)]
 struct Frame<'a> {
@@ -139,14 +149,11 @@ struct Frame<'a> {
     of_module: HashMap<&'a [u8], u32>,
     /// A minifier names labels apart from bindings.
     labels: HashMap<&'a [u8], u32>,
-    /// The module, or the function a CommonJS chunk is wrapped in: what it declares is the module's.
-    is_module: bool,
+    kind: FrameKind,
     /// For JavaScriptCore, which makes no inner function of the body of an async function that does not await.
     awaits: bool,
     /// Something in it could not be walked: it has no name, and nothing around it has.
     is_unnamed: bool,
-    /// A class field's, which is gone when the functions in the field are walked: it declares nothing.
-    is_field: bool,
 }
 
 struct Walker<'p, 'a> {
@@ -190,7 +197,7 @@ struct Pending<'p, 'a> {
 
 #[derive(Clone, Copy)]
 enum PendingFunction<'p> {
-    Function(&'p G::Fn, /* is_expression */ Form),
+    Function(&'p G::Fn, Form),
     Arrow(&'p ast::E::Arrow, ast::Loc),
     StaticBlock(&'p G::ClassStaticBlock),
 }
@@ -292,7 +299,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             depth: 0,
             stack_check: bun_core::StackCheck::init(),
         };
-        walker.push_frame(true);
+        walker.push_frame(FrameKind::Module);
         walker.open_function(None, None, InnerBody::None);
         walker.declare_stmts(parsed.stmts);
         walker.stmts(parsed.stmts);
@@ -383,7 +390,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         self.fields_being_walked = None;
         self.depth = 0;
         let is_arrow = matches!(pending.function, PendingFunction::Arrow(..));
-        self.push_frame(false);
+        self.push_frame(FrameKind::Function);
         self.byte(if is_arrow { tag::ARROW } else { tag::FUNCTION });
         // A minifier does not rename properties: the functions `{ a: () => a, b: () => b }` have in it are not one.
         match pending.key {
@@ -406,10 +413,10 @@ impl<'p, 'a> Walker<'p, 'a> {
         self.opened();
     }
 
-    fn push_frame(&mut self, is_module: bool) {
+    fn push_frame(&mut self, kind: FrameKind) {
         let mut frame = self.spare_frames.pop().unwrap_or_default();
         frame.hasher = Wyhash::init(0);
-        frame.is_module = is_module;
+        frame.kind = kind;
         self.frames.push(frame);
     }
 
@@ -423,7 +430,6 @@ impl<'p, 'a> Walker<'p, 'a> {
         frame.labels.clear();
         frame.awaits = false;
         frame.is_unnamed = false;
-        frame.is_field = false;
         self.spare_frames.push(frame);
         (result, awaits)
     }
@@ -480,7 +486,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 .frames
                 .iter_mut()
                 .rev()
-                .find(|frame| !frame.is_field)
+                .find(|frame| frame.kind != FrameKind::Field)
                 .expect("the module's frame");
             let next = frame.declared.len() as u32;
             frame.declared.entry(name).or_insert_with(|| next);
@@ -641,14 +647,14 @@ impl<'p, 'a> Walker<'p, 'a> {
             .iter()
             .rev()
             .enumerate()
-            .find_map(|(depth, frame)| Some((depth, *frame.declared.get(&name)?, frame.is_module)));
+            .find_map(|(depth, frame)| Some((depth, *frame.declared.get(&name)?, frame.kind)));
         match declared {
-            Some((depth, index, false)) => {
+            Some((depth, index, FrameKind::Function | FrameKind::Field)) => {
                 self.byte(tag::LOCAL);
                 self.number(depth as u64);
                 self.number(u64::from(index));
             }
-            Some((_, _, true)) => {
+            Some((_, _, FrameKind::Module)) => {
                 let frame = self.frame();
                 let next = frame.of_module.len() as u32;
                 let index = *frame.of_module.entry(name).or_insert_with(|| next);
@@ -807,7 +813,7 @@ impl<'p, 'a> Walker<'p, 'a> {
     fn declare_args(&mut self, args: &[G::Arg]) {
         // What the function a CommonJS chunk is wrapped in declares is the module's.
         if self.is_all_one_function && self.frames.len() == 2 {
-            self.frame().is_module = true;
+            self.frame().kind = FrameKind::Module;
         }
         for arg in args {
             self.declare_binding(&arg.binding);
@@ -864,8 +870,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 && matches!(property.key.as_ref().map(|key| &key.data), Some(Data::EString(name)) if name.eql_comptime(b"constructor"));
             // A field is hashed on its own, for the class's code and for its group's name.
             if is_field {
-                self.push_frame(false);
-                self.frame().is_field = true;
+                self.push_frame(FrameKind::Field);
                 self.fields_being_walked =
                     Some((class_index, usize::from(is_static || block.is_some())));
             }

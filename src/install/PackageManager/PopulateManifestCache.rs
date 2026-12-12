@@ -15,6 +15,7 @@ use super::PackageManager;
 use super::enqueue;
 use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
+use crate::package_manifest_map::Freshness;
 use crate::resolution::Tag as ResolutionTag;
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
@@ -42,7 +43,6 @@ impl From<StartManifestTaskError> for crate::Error {
     }
 }
 
-/// `is_required`: a failed fetch is logged as an error rather than a warning.
 fn start_manifest_task(
     manager: &mut PackageManager,
     pkg_name: &[u8],
@@ -158,20 +158,19 @@ pub fn populate_manifest_cache(
                 // holds only `&mut manifests`.
                 let scope =
                     bun_ptr::BackRef::new(mgr_ref.options.scope_for_package_name(pkg_name_slice));
-                let mut expired = false;
                 // SAFETY: `manifests` is disjoint from `options`/`lockfile`;
                 // `manager_ptr` is the SRW root.
                 let cached = unsafe { &mut (*manager_ptr).manifests }.by_name_allow_expired(
                     cache_ctx,
                     scope.get(),
                     pkg_name_slice,
-                    Some(&mut expired),
                     needs_extended_manifest,
                 );
                 // A published version's metadata never changes, so an expired manifest is still
                 // good enough if it lists the resolved version.
-                let has_version = cached.is_some_and(|manifest| {
-                    !expired || manifest.find_by_version(res.npm().version).is_some()
+                let has_version = cached.is_some_and(|(manifest, freshness)| {
+                    freshness == Freshness::Fresh
+                        || manifest.find_by_version(res.npm().version).is_some()
                 });
                 if !has_version {
                     start_manifest_task(
@@ -236,11 +235,7 @@ pub fn populate_manifest_cache(
                             // `package_name` stays valid.
                             unsafe { &mut *manager_ptr },
                             package_name,
-                            if dep.behavior.is_required() {
-                                Requirement::Required
-                            } else {
-                                Requirement::Optional
-                            },
+                            dep.behavior.requirement(),
                             needs_extended_manifest,
                         )?;
 

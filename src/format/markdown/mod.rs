@@ -59,7 +59,7 @@ pub struct Scratch {
 
 /// Fills `tree` with the syntax tree of `text`, a description in a JSDoc comment. Returns the root.
 pub(crate) fn parse_plain(text: &[u8], tree: &mut ast::Tree) -> Option<ast::NodeId> {
-    parse::parse_content(text, tree, true)
+    parse::parse_lines(text, tree, parse::Syntax::Plain, 0)
 }
 
 /// `normalizeIdentifier(label).toLowerCase()`, with micromark's `normalizeIdentifier`. It's the `identifier` of a node
@@ -168,12 +168,8 @@ impl NormalizedText {
 /// tree are offsets into `text`. In a string that isn't a plain range of `text`, every line break is `\n`, except in
 /// the ones that [`ast::Tree::restore_line_breaks`] handles.
 pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Option<ast::NodeId> {
-    let is_changed = bun_core::strings::index_of_any(text, b"\r\0").is_some();
-    let as_read = match is_changed {
-        true => NormalizedText::new(text),
-        false => NormalizedText::default(),
-    };
-    let read: &[u8] = if is_changed { &as_read.bytes } else { text };
+    let as_read = bun_core::strings::index_of_any(text, b"\r\0").map(|_| NormalizedText::new(text));
+    let read: &[u8] = as_read.as_ref().map_or(text, |it| &it.bytes);
 
     let front_matter = (with.front_matter).and_then(|marker| front_matter_between(read, marker));
     let syntax = parse::Syntax::CommonMark {
@@ -188,7 +184,7 @@ pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Op
         }
         tree.prepend(root, node);
     }
-    if is_changed {
+    if let Some(as_read) = &as_read {
         tree.map_offsets(
             |offset| as_read.offset_in_text(offset),
             |start, end, out| {
@@ -608,8 +604,7 @@ fn with_document<R>(
         text,
         original,
         wraps_lines: options.prose_wrap == crate::options::ProseWrap::Always,
-        is_mdx: mode.parser == Parser::Mdx,
-        is_for_oxfmt: options.flavor.is_oxfmt(),
+        syntax,
         tree,
         tab_width: options.indent_width.value() as usize,
         stack_check: crate::stack::check_for_tree(),

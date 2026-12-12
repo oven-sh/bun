@@ -2229,6 +2229,22 @@ describe.concurrent("--explain", () => {
       }).toEqual({ inDependencies: 0, causes: ["warn packages/prices/index.ts:5"] });
     }));
 
+  test("a cast in a package of the workspace gets its warning", () =>
+    slot(async () => {
+      const cast = origins["parsed data is cast to one of two interfaces that have a field of one name"]!;
+      using dir = tempDirWithBunTypes("aot-explain-workspace-cast", {
+        ...workspace,
+        "packages/prices/index.ts": cast.source,
+      });
+      symlinkSync(join(String(dir), "packages", "prices"), join(String(dir), "node_modules", "prices"), "junction");
+      const report = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+      expectCountsToAgree(report);
+      const warnings = report.causes.filter(cause => cause.level === "warn");
+      expect(warnings.map(cause => `${lineOf(cause)} ${sectionOf(cause)}`)).toEqual([
+        `packages/prices/index.ts:${cast.line} exposed-object`,
+      ]);
+    }));
+
   test("a package that is linked from the cache of bun install is not, and is called by its name", () =>
     slot(async () => {
       using dir = tempDirWithBunTypes("aot-explain-cache", linkedFromCache);

@@ -24,7 +24,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         // The program can hand over an object of a class of a package. What the package does with its own objects
         // is not the program's to fix.
-        if self.is_in_dependency() {
+        if !self.is_of_program_in_report() {
             found
                 .into_iter()
                 .for_each(|place| self.fragment.note_layout_at_place(place));

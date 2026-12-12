@@ -148,6 +148,8 @@ pub struct LoweringInputs<'a> {
     pub modules: &'a ModuleGraph,
     pub unreached_files: &'a [FileId],
     pub files_of_dependencies: &'a [FileId],
+    /// The files that the report calls the program's, like those of a package of the workspace. Empty without a report.
+    pub files_of_program_in_report: &'a [FileId],
     pub library_functions: &'a LibraryFunctions,
     pub known_helpers: &'a KnownHelpers,
     pub commonjs_exports: &'a CommonJsExports,
@@ -542,6 +544,13 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
     pub(crate) fn decisions(&self) -> &'p Decisions<'s> {
         let compiled = self.compiled;
         &compiled.analysis.decisions
+    }
+
+    pub(crate) fn is_of_program_in_report(&self) -> bool {
+        self.inputs
+            .files_of_program_in_report
+            .binary_search(&self.file)
+            .is_ok()
     }
 
     pub(crate) fn is_in_dependency(&self) -> bool {

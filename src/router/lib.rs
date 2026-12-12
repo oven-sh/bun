@@ -39,7 +39,6 @@ use bun_resolver::fs::FileSystem;
 type CoreError = crate::Error;
 
 use bun_collections::index_sort;
-use bun_core::HashedString;
 use bun_ptr::Interned;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -541,6 +540,12 @@ impl<'a> RouteLoader<'a> {
 pub struct TinyPtr(u32);
 
 impl TinyPtr {
+    fn between(start: u16, end: u16) -> Self {
+        let mut ptr = Self::default();
+        ptr.set_offset(start);
+        ptr.set_len(end - start);
+        ptr
+    }
     #[inline]
     pub(crate) const fn offset(self) -> u16 {
         self.0 as u16
@@ -835,7 +840,9 @@ pub(crate) mod sorter {
                         let Ok(token) = token else { break };
                         keys.bytes.push(rank(token.value.tag()));
                         if let Value::Static(text) = token.value {
-                            keys.bytes.extend_from_slice(text.str());
+                            let name = route.match_name.as_bytes();
+                            let text = &name[text.offset().into()..][..text.len().into()];
+                            keys.bytes.extend_from_slice(text);
                             keys.bytes.push(0);
                         }
                     }
@@ -905,12 +912,12 @@ pub mod pattern {
     type RoutePathInt = u16;
 
     #[derive(Clone, Copy)]
-    pub struct Pattern<'a> {
-        pub(crate) value: Value<'a>,
+    pub struct Pattern {
+        pub(crate) value: Value,
         pub(crate) len: RoutePathInt,
     }
 
-    impl Pattern<'_> {
+    impl Pattern {
         /// Match a filesystem route pattern to a URL path.
         pub(crate) fn match_<const ALLOW_OPTIONAL_CATCH_ALL: bool>(
             // `path` must be lowercased and have no leading slash
@@ -936,10 +943,12 @@ pub mod pattern {
                 offset = pattern.len;
 
                 match pattern.value {
-                    Value::Static(str_) => {
+                    Value::Static(text) => {
+                        let text = &match_name[text.offset().into()..][..text.len().into()];
                         let segment = &path_
                             [0..strings::index_of_char_usize(path_, b'/').unwrap_or(path_.len())];
-                        if !str_.eql_bytes(segment) {
+                        // An empty pattern matches no segment.
+                        if text.is_empty() || text != segment {
                             params.clear(); // shrinkRetainingCapacity(0)
                             return false;
                         }
@@ -1106,14 +1115,14 @@ pub mod pattern {
         /// The tokens of a route name. It ends after an error.
         pub(crate) fn tokens(
             input: &[u8],
-        ) -> impl Iterator<Item = Result<Pattern<'_>, PatternParseError>> + '_ {
+        ) -> impl Iterator<Item = Result<Pattern, PatternParseError>> + '_ {
             let mut offset: usize = 0;
             core::iter::from_fn(move || {
                 // `init` clamps a `len` to the last byte, so an offset there means that no token is left.
                 if offset + 1 >= input.len() {
                     return None;
                 }
-                let token = Pattern::init_unhashed(input, offset as RoutePathInt);
+                let token = Pattern::init(input, offset as RoutePathInt);
                 offset = match &token {
                     Ok(pattern) => pattern.len as usize,
                     Err(_) => input.len(),
@@ -1122,35 +1131,14 @@ pub mod pattern {
             })
         }
 
-        pub(crate) fn init(
-            input: &[u8],
-            offset_: RoutePathInt,
-        ) -> Result<Pattern<'_>, PatternParseError> {
-            Self::init_maybe_hash::<true>(input, offset_)
-        }
-
         pub(crate) fn is_end(self, input: &[u8]) -> bool {
             self.len as usize >= input.len() - 1
         }
 
-        pub(crate) fn init_unhashed(
+        pub(crate) fn init(
             input: &[u8],
             offset_: RoutePathInt,
-        ) -> Result<Pattern<'_>, PatternParseError> {
-            Self::init_maybe_hash::<false>(input, offset_)
-        }
-
-        #[inline]
-        fn init_maybe_hash<const DO_HASH: bool>(
-            input: &[u8],
-            offset_: RoutePathInt,
-        ) -> Result<Pattern<'_>, PatternParseError> {
-            let init_hashed_string = if DO_HASH {
-                HashedString::init
-            } else {
-                HashedString::init_no_hash
-            };
-
+        ) -> Result<Pattern, PatternParseError> {
             let mut offset: RoutePathInt = offset_;
 
             while input.len() > offset as usize && input[offset as usize] == b'/' {
@@ -1159,7 +1147,7 @@ pub mod pattern {
 
             if input.is_empty() || input.len() <= offset as usize {
                 return Ok(Pattern {
-                    value: Value::Static(HashedString::EMPTY),
+                    value: Value::Static(TinyPtr::default()),
                     len: input.len().min(offset as usize) as RoutePathInt,
                 });
             }
@@ -1171,7 +1159,7 @@ pub mod pattern {
             if offset == end {
                 return Ok(Pattern {
                     len: offset,
-                    value: Value::Static(HashedString::EMPTY),
+                    value: Value::Static(TinyPtr::default()),
                 });
             }
 
@@ -1180,18 +1168,14 @@ pub mod pattern {
                     b'/' => {
                         return Ok(Pattern {
                             len: (i + 1).min(end),
-                            value: Value::Static(init_hashed_string(
-                                &input[offset as usize..i as usize],
-                            )),
+                            value: Value::Static(TinyPtr::between(offset, i)),
                         });
                     }
                     b'[' => {
                         if i > offset {
                             return Ok(Pattern {
                                 len: i,
-                                value: Value::Static(init_hashed_string(
-                                    &input[offset as usize..i as usize],
-                                )),
+                                value: Value::Static(TinyPtr::between(offset, i)),
                             });
                         }
 
@@ -1285,7 +1269,7 @@ pub mod pattern {
             }
             Ok(Pattern {
                 len: i,
-                value: Value::Static(init_hashed_string(&input[offset as usize..i as usize])),
+                value: Value::Static(TinyPtr::between(offset, i)),
             })
         }
     }
@@ -1319,8 +1303,8 @@ pub mod pattern {
 
     #[derive(Clone, Copy, bun_core::EnumTag)]
     #[enum_tag(existing = Tag)]
-    pub enum Value<'a> {
-        Static(HashedString<'a>),
+    pub enum Value {
+        Static(TinyPtr),
         Dynamic(TinyPtr),
         CatchAll(TinyPtr),
         OptionalCatchAll(TinyPtr),
@@ -1586,7 +1570,7 @@ mod tests {
             _ => panic!(),
         }
         match static_.value {
-            pattern::Value::Static(s) => assert_eq!(s.str(), b"static"),
+            pattern::Value::Static(s) => assert_eq!(at(s.into(), pattern), b"static"),
             _ => panic!(),
         }
         match dynamic2.value {
@@ -1594,7 +1578,7 @@ mod tests {
             _ => panic!(),
         }
         match static2.value {
-            pattern::Value::Static(s) => assert_eq!(s.str(), b"static2"),
+            pattern::Value::Static(s) => assert_eq!(at(s.into(), pattern), b"static2"),
             _ => panic!(),
         }
         match catch_all.value {

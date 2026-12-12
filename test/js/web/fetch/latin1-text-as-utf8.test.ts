@@ -39,16 +39,17 @@ test("a Latin-1 text leaves as UTF-8, whatever its length and wherever its chara
 test.skipIf(!isLinux || process.arch !== "x64" || isDebug || isASAN)(
   "a text with accents leaves about as fast as one without",
   async () => {
-    // Short samples: on a busy machine, one that is longer than a time slice is interrupted every time.
+    // Shorter than a time slice, or a busy machine interrupts every sample.
+    // Larger than the L2 cache, in which the plain text is only a copy at several times the speed.
     const program = `
-      const plain = "voila un cafe tres serre, ".repeat(10000);
-      const accented = "voil@ un caf@ tr@s serr@, ".replaceAll("@", String.fromCharCode(0xe9)).repeat(10000);
+      const plain = "voila un cafe tres serre, ".repeat(80000);
+      const accented = "voil@ un caf@ tr@s serr@, ".replaceAll("@", String.fromCharCode(0xe9)).repeat(80000);
       const encoder = new TextEncoder();
       const times = [text => Response.json(text), text => encoder.encode(text)].map(send => {
         const fastest = { accented: Infinity, plain: Infinity };
-        for (let run = 0; run < 200; run++) {
+        for (let run = 0; run < 60; run++) {
           // Frees pages for the next runs.
-          if (run % 50 === 0) Bun.gc(true);
+          if (run % 10 === 0) Bun.gc(true);
           for (const [name, text] of Object.entries({ accented, plain })) {
             const began = performance.now();
             send(text);

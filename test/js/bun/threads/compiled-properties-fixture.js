@@ -7,6 +7,7 @@ const get = hide((object, key) => object[key]);
 const put = hide((object, key, value) => void (object[key] = value));
 const isIn = hide((object, key) => key in object);
 const isOwn = hide((object, key) => hasOwnProperty.call(object, key));
+const isInstance = hide((object, constructor) => object instanceof constructor);
 const remove = hide((object, key) => delete object[key]);
 
 // Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
@@ -20,6 +21,16 @@ function keepOrder() {
 
 function check(actual, expected) {
   if (actual !== expected) throw new Error(`${typeof actual === "object" ? "an object" : actual}, not ${expected}`);
+}
+
+// Long enough for instanceof to keep a filter. Each constructor inherits from the one before it.
+function chainOfConstructors(create = Object.create) {
+  let prototype = Object.prototype;
+  return Array.from({ length: 6 }, () => {
+    const constructor = hide(function () {});
+    constructor.prototype = prototype = create(prototype);
+    return constructor;
+  });
 }
 
 function race(...steps) {
@@ -560,6 +571,53 @@ const cases = {
       },
       object => fill(object, added),
     );
+  },
+
+  linkChangesAboveInstance() {
+    for (const create of [
+      Object.create,
+      above => Object.setPrototypeOf(JSON.parse("{}"), above),
+      above => Object.setPrototypeOf(new Map(), above),
+    ]) {
+      for (let round = 0; round < 20; round++) {
+        const [before, after] = [chainOfConstructors(create), chainOfConstructors(create)];
+        const object = hide(Object.create(before[5].prototype));
+        const step = new Int32Array(new SharedArrayBuffer(4));
+        const reader = new Thread(() => {
+          for (const hasChanged of [false, true]) {
+            for (let i = 0; i < 50; i++) {
+              check(isInstance(object, after[0]), hasChanged);
+              check(isInstance(object, before[0]), !hasChanged);
+            }
+            Atomics.add(step, 0, 1);
+            Atomics.notify(step, 0);
+            Atomics.wait(step, 0, 1);
+          }
+        });
+        Atomics.wait(step, 0, 0);
+        Object.setPrototypeOf(before[2].prototype, after[1].prototype);
+        Atomics.add(step, 0, 1);
+        Atomics.notify(step, 0);
+        reader.join();
+      }
+    }
+  },
+
+  instanceChangesPrototypeWhileTested() {
+    const [own, other] = [chainOfConstructors(), chainOfConstructors()];
+    const [moving, staying] = [0, 1].map(() => hide(Object.setPrototypeOf({ x: 1 }, own[5].prototype)));
+    const flips = new Int32Array(new SharedArrayBuffer(4));
+    const writer = new Thread(() => {
+      while (Atomics.add(flips, 0, 1) < 100000) {
+        Object.setPrototypeOf(moving, other[5].prototype);
+        Object.setPrototypeOf(moving, own[5].prototype);
+      }
+    });
+    for (let i = 0; Atomics.load(flips, 0) < 100000; i++) {
+      isInstance(moving, own[i & 1]);
+      check(isInstance(staying, own[i & 1]), true);
+    }
+    writer.join();
   },
 };
 

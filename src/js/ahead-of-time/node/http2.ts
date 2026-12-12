@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 21e4675d47c09070ace2220458b427de6f67c42ad5b502580dd19b2dae137cb0.
+// Written against that file with the SHA-256 cc3a1ed90b2eb6c38c7a2340a3e92b92e4742f6d9fa27ddc490330acaf60af73.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5975,22 +5975,12 @@ class ClientHttp2Session extends Http2Session {
     } else {
       // Like node, https only: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L3638
       if (protocol === "https:") initializeOptions(options);
-      socket = connectWithProtocol(
-        protocol,
-        options
-          ? {
-              host,
-              port: String(port),
-              ALPNProtocols: ["h2"],
-              ...options,
-            }
-          : {
-              host,
-              port: String(port),
-              ALPNProtocols: ["h2"],
-            },
-        onConnect.bind(this),
-      );
+      const connectOptions = { host, port: String(port), ALPNProtocols: ["h2"], ...options };
+      // HTTP/2 derives SNI from its authority; tls.connect itself never derives it.
+      if (protocol === "https:" && !connectOptions.servername && !net.isIP(host)) {
+        connectOptions.servername = host;
+      }
+      socket = connectWithProtocol(protocol, connectOptions, onConnect.bind(this));
       this[bunHTTP2Socket] = socket;
     }
     this.#encrypted = socket instanceof TLSSocket;

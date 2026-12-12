@@ -194,7 +194,8 @@ impl Link {
     fn aim_address(&mut self, d: &mut Node) {
         (d.a, d.x) = (self.aliased(d.a), 0);
         let s = self.syms[d.a];
-        if !self.defines(d.a) && !(self.runs_here() && s.fl & G_IMPORT != 0) {
+        let is_known = s.fl & G_IMPORT != 0 && !self.is_spared(d.a);
+        if !self.defines(d.a) && !(self.runs_here() && is_known) {
             d.x = THROUGH_WORD;
         } else if !self.runs_here() {
             self.consider(d.a);
@@ -259,6 +260,9 @@ impl Link {
                 R_OFFSET_IN_PAGE => Kind::OffsetInPage,
                 _ => unreachable!(),
             };
+            if it.target != T_LITERAL {
+                self.note_use(job.g, it.symbol);
+            }
             let (symbol, addend) = self.target_of(it, &literals, &mut last);
             self.relocate_later(start + it.offset, kind, symbol, addend);
         }
@@ -896,31 +900,44 @@ impl Tu {
         let stand_in = core::mem::replace(&mut tier.kept, work.kept);
         (tier.kept).take_over_from(&stand_in, &tier.optimized_out_of_turn);
         tier.handed_in = tier.taken;
+        let tolerates_missing = l.rules.tolerates_missing;
         for (job, outcome) in work.jobs.into_iter().zip(work.outcomes) {
             let Outcome::Code(code) = outcome else {
                 continue;
             };
+            // A question about what is constant has had another answer, and the baseline gets by.
+            let all = code.references.iter().filter(|it| it.target != T_LITERAL);
+            if l.may_lead_to_what_is_missing(all.map(|it| it.symbol))
+                || (code.references.iter())
+                    .filter(|it| it.target == T_WORD_WITH_ADDRESS && !tolerates_missing)
+                    .any(|it| l.is_missing(it.symbol) && !l.may_be_null(l.aliased(it.symbol)))
+            {
+                continue;
+            }
             let (g, place, labels) = (job.g, job.input.place, tier.labels.len() as u32);
             let patience = self.g.tuning.start_of_counter(&job.input.header) / 32 * 16;
             let start = l.base + l.place_code(job, &code) as u64;
             tier.labels
                 .extend(code.offsets_of_labels.iter().map(|&it| start + it as u64));
             let number = tier.number_of_entry(g, place).expect("has been asked for");
-            tier.entries[number] = Entry {
+            let entry = Entry {
                 func: g,
                 place,
                 code: start,
                 labels,
                 patience,
             };
-            done.extend((place == 0).then_some((g, start)));
+            done.push((number, entry));
         }
         self.finish_linking()?;
         let l = &mut self.g.link;
-        for (g, code) in done {
-            l.syms[g].fl |= G_OPTIMIZED;
-            l.syms[g].addr = code;
-            l.publish(g, code);
+        for (number, it) in done {
+            self.g.tier.entries[number] = it;
+            if it.place == 0 {
+                l.syms[it.func].fl |= G_OPTIMIZED;
+                l.syms[it.func].addr = it.code;
+                l.publish(it.func, it.code);
+            }
         }
         Ok(())
     }

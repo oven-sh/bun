@@ -661,6 +661,7 @@ impl Tu {
     fn symbol_in_text(&mut self, g: u32) -> String {
         let meant = self.g.link.aliased(g);
         self.g.link.syms[meant].fl |= crate::link::G_POINTED_TO;
+        self.g.link.note_use(0, g);
         given('g', g as usize)
     }
 

@@ -243,6 +243,7 @@ impl Tu {
         let from = from as u32;
         let mut notes = Notes::between(from..from + size as u32, noted);
         l.replicate(from, to, size as usize, &mut notes);
+        l.note_use_in_initializer(d.a);
         Ok(())
     }
     #[inline(always)]
@@ -969,6 +970,7 @@ impl Tu {
         let l = &mut self.g.link;
         let (at, noted) = ((l.syms[g].addr - l.base) as u32, l.noted());
         l.back(at, l.syms[g].size);
+        let outer = l.turn_to_initializer_of(g);
         let mut d = Dest {
             at,
             base: 0,
@@ -991,6 +993,7 @@ impl Tu {
         };
         self.in_static -= 1;
         self.init_depth -= open as u32;
+        self.g.link.turn_to_initializer_of(outer);
         self.rewind(mark);
         if open && depth != 0 {
             (self.g.link).fetch_from_aside(g, d.end as u32, align as u64, &mut d.notes);

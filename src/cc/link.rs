@@ -369,6 +369,7 @@ pub(crate) struct Link {
     pub(crate) syms: UVec<GSym>,
     table: UVec<u32>,
     pub(crate) absolute: UVec<u32>,
+    pub(crate) reach: Option<Box<crate::reach::Reach>>,
     /// As `absolute`, with the area to which they belong, for they lie far from it.
     pub(crate) astray: Vec<[u32; 2]>,
     /// How and on which area, and the place.
@@ -1186,6 +1187,7 @@ impl Link {
         if value == 0 || self.name(g).starts_with(b"__progname") {
             return;
         }
+        self.note_use(0, value);
         let value = self.syms[self.aliased(value)];
         let (slot, place) = (self.slot(g), (value.addr - self.base) as u32);
         let copy = match self.target.arch {
@@ -1235,6 +1237,7 @@ impl Link {
             return self.fail(format!("\"{}\" is an alias of itself", lossy(self.name(g))));
         }
         self.syms[g].alias = to;
+        self.note_use(g, to);
         self.syms[to].fl |= G_POINTED_TO;
         self.want(g);
         self.want(to);
@@ -1326,6 +1329,7 @@ impl Link {
     }
     pub(crate) fn pointer(&mut self, at: u32, g: u32, addend: i64) {
         self.syms[g].fl |= G_POINTED_TO;
+        self.note_use_in_initializer(g);
         let s = self.syms[g];
         let known = s.addr != 0
             && s.fl & G_IMPORT == 0
@@ -1480,15 +1484,20 @@ impl Link {
         };
         self.syms[g].fl |= self.rules.tolerates_missing as u16 * G_WEAK;
         if a == 0 && self.knows_what_is_missing() && self.syms[g].fl & G_WEAK == 0 {
-            let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
-            self.fail(format!("undefined symbol \"{name}\"{missing}"));
-        }
-        if self.syms[g].called == Called::Differently {
+            match &mut self.reach {
+                Some(it) => it.missing.push(g),
+                None => self.fail_for_want_of(g),
+            }
+        } else if self.syms[g].called == Called::Differently {
             self.refuse_convention_of(g);
         }
         self.syms[g].fl |= G_IMPORT;
         self.syms[g].addr = a;
         a
+    }
+    pub(crate) fn fail_for_want_of(&mut self, g: u32) {
+        let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
+        self.fail(format!("undefined symbol \"{name}\"{missing}"));
     }
     /// It makes no difference among functions that are compiled here.
     pub(crate) fn refuse_convention_of(&mut self, g: u32) {
@@ -1584,6 +1593,10 @@ impl Link {
             }
             while pending < self.pending.n() {
                 let [at, g] = self.pending[pending];
+                pending += 1;
+                if at == UNUSED {
+                    continue;
+                }
                 let a = self.final_address(g);
                 self.add_to_word(at, a);
                 if a.wrapping_sub(self.base) >= BYTES_OF_PROGRAM as u64 {
@@ -1591,10 +1604,10 @@ impl Link {
                 } else {
                     self.note_address(at, g, a)
                 }
-                pending += 1;
             }
         }
         self.describe_functions_of_objects();
+        self.require_what_is_needed();
         self.pending.clear();
         self.notes_of_objects.clear();
         for &g in self.wanted.all() {
@@ -1678,6 +1691,7 @@ impl Tu {
                 functions.clone().for_each(|it| l.stub_among_code(it));
             }
             for g in functions {
+                self.g.link.note_use(0, g);
                 place(self, g)?;
             }
             let l = &mut self.g.link;
@@ -1733,6 +1747,10 @@ impl Tu {
             return self.optimize_what_is_used();
         }
         self.finish_linking()?;
+        while let Some(g) = self.g.link.next_on_way_to_what_is_missing() {
+            self.g.link.stub(g);
+            self.settle(g)?;
+        }
         let mut i = 0;
         while i < self.g.link.stubbed.n() {
             let g = self.g.link.stubbed[i];
@@ -1806,6 +1824,10 @@ impl Tu {
         let (mut all, mut i) = (roots.to_vec(), 0);
         let (mut is_read, mut callers, mut left) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut pending = 0;
+        let node = |l: &Link, g: u32| match l.aliased(g) {
+            g if l.syms[g].fl & G_FUNC == 0 => !g,
+            g => l.syms[g].body,
+        };
         while let Some(&g) = all.get(i) {
             i += 1;
             let l = &self.g.link;
@@ -1831,16 +1853,33 @@ impl Tu {
                 if can_be_left && l.is_missing(it) && !l.may_be_null(it) {
                     left.push(s.body);
                 } else if can_be_left {
-                    callers.push([l.syms[l.aliased(it)].body, s.body]);
+                    callers.push([node(l, it), s.body]);
                 }
                 all.push(it);
             }
         }
+        let l = &mut self.g.link;
+        for [by, of] in l.named_by_variables() {
+            if of != 0 && l.is_missing(of) && !l.may_be_null(of) {
+                left.push(!by);
+            } else {
+                callers.push([node(l, of), !by]);
+            }
+        }
         callers.sort_numbers();
-        while let Some(body) = left.pop() {
-            let state = &mut self.g.bodies[body].state;
-            if *state & B_HAS_WAITED == 0 {
-                *state |= B_WAITS | B_HAS_WAITED;
+        let (mut variables, mut turn) = (BTreeSet::new(), 0);
+        while let Some(&body) = left.get(turn) {
+            turn += 1;
+            let is_new = if body < self.g.bodies.n() {
+                let state = &mut self.g.bodies[body].state;
+                let is_new = *state & B_HAS_WAITED == 0;
+                *state |= is_new as u8 * (B_WAITS | B_HAS_WAITED);
+                is_new
+            } else {
+                variables.insert(body)
+            };
+            if is_new {
+                self.g.link.give_turn(body, turn as u32);
                 let rest = &callers[callers.partition_point(|it| it[0] < body)..];
                 left.extend(rest.iter().take_while(|it| it[0] == body).map(|it| it[1]));
             }

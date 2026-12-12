@@ -2588,7 +2588,7 @@ impl Tu {
         {
             return self.err(DOES_NOT_FIT);
         }
-        let l = &mut self.g.link;
+        let (l, object) = (&mut self.g.link, s);
         if let Some(set) = set.filter(|_| l.defines(g)) {
             let at = (l.syms[g].addr - l.base) as u32;
             l.add_to_set(set, at, l.syms[g].size, align, false);
@@ -2601,6 +2601,9 @@ impl Tu {
             && !is_in_set;
         if at.fl & A_USED != 0 || section.is_some() || is_in_set {
             s.fl |= G_POINTED_TO;
+        }
+        if at.fl & A_USED != 0 || is_in_set || self.syms[object].kind == SY_TLS {
+            l.note_use(0, g);
         }
         Ok(())
     }
@@ -3298,6 +3301,7 @@ impl Tu {
         if at.fl & A_USED != 0 && fl & SF_STATIC != 0 && val == 0 {
             let g = self.gsym_of(sym);
             self.g.link.syms[g].fl |= G_POINTED_TO;
+            self.g.link.note_use(0, g);
             self.statics_by_label.insert(ident, g);
         }
         if at.fl & (A_CONSTRUCTOR | A_DESTRUCTOR) != 0 {

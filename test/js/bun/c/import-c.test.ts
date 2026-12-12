@@ -1237,6 +1237,50 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     );
   });
 
+  test("a missing symbol behind a static variable counts if that is used", async () => {
+    const before = "void nowhere(void); const void *volatile seen; static void (*const table[])(void) = { nowhere };";
+    const uses = [
+      "void f(void) { seen = table; }",
+      "const void *other = table;",
+      "const void *other = table + 1;",
+      "void f(void) { seen = nowhere; }",
+      "struct s { const void *it; } other = (struct s){ table - 1 };",
+      "static void (*const *const ahead)(void) = table - 1; const void *other = ahead;",
+      "static const void *const one = table; void f(void) { static const void *own = one; seen = own; }",
+      "static const void *other = table; void f(void) { seen = &other; }",
+      "static const void *const one = table; static const void *other = &(const void *){ table }; void f(void) { seen = other; }",
+      "static void g(void) { seen = table; } void f(void) { g(); }",
+      "static void g(void) { seen = table; } void (*other)(void) = g;",
+      "static inline void g(void) { static const void *own = table; seen = own; } void f(void) { g(); }",
+      "__attribute__((constructor)) static void g(void) { seen = table; }",
+      "__attribute__((used)) static const void *other = table;",
+      "static _Thread_local const void *other = table; void f(void) { seen = other; }",
+      'void f(void) { __asm__ volatile("" : : "m"(table)); }',
+      ...(isLinux
+        ? [
+            'static void g(void) { seen = table; } void f(void) __attribute__((alias("g")));',
+            'static void g(void) { __asm__ volatile(".globl entry\\nentry:"); seen = table; } void entry(void), (*other)(void) = entry;',
+            '__asm__(".globl other\\n.set other, table + 8");',
+            '__asm__(".data\\n.quad nowhere");',
+          ]
+        : []),
+    ];
+    const sources = ["static void g(void) { seen = table; }", ...uses];
+    const index = `
+      const messageOf = path => { try { require(path); return "accepted"; } catch ({ message }) { return message; } };
+      for (let i = 0; i < ${sources.length}; i++) {
+        const { logs } = await Bun.build({ entrypoints: [i + ".c"], target: "bun", outdir: "out", throw: false });
+        console.log(messageOf("./" + i + ".c") + ", " + (logs[0]?.message ?? messageOf("./out/" + i + ".js")));
+      }
+    `;
+    const files = Object.fromEntries(sources.map((source, i) => [`${i}.c`, before + source]));
+    const { stdout } = await run({ ...files, "index.js": index }, "index.js");
+    expect(stdout.split("\n").map((messages, i) => [sources[i], messages])).toEqual([
+      [sources[0], "accepted, accepted"],
+      ...uses.map(source => [source, 'undefined symbol "nowhere", undefined symbol "nowhere"']),
+    ]);
+  });
+
   test("none for what GCC or Clang lets pass", async () => {
     const sources = [
       "#include <stddef.h>\ntypedef short wint_t;",
@@ -2374,6 +2418,12 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         "which are operands",
         `int optind = 1;
         int main(void) { parse(); asm volatile("# %0" : "+m"(optind)); printf("%d", optind); }`,
+        "3",
+      ],
+      [
+        "beside an unused table with what is missing",
+        `int optind = 1; void missing(void); static void (*const unused[])(void) = { missing };
+        int main(void) { parse(); printf("%d", optind); }`,
         "3",
       ],
       [

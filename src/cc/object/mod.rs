@@ -635,6 +635,7 @@ impl Link {
             self.syms[of].fl |= may_be_zero;
             self.pending.push([word, of]);
             self.want(of);
+            self.note_use(0, of);
             self.define_at(g, word, false);
         }
     }
@@ -653,6 +654,7 @@ impl Link {
     pub(crate) fn define_as_bridge_from_windows(&mut self, g: u32, to: u32) {
         self.syms[to].fl |= G_POINTED_TO;
         self.want(to);
+        self.note_use(0, to);
         let (word, align) = (self.word_with_address(to, 0), self.syms[g].align);
         let at = x64::write_bridge_from_windows(self, word, align);
         self.define_at(g, at, true);
@@ -899,6 +901,7 @@ impl Link {
                         return self.explain(b"asm", far_from_its_section(&name));
                     }
                     self.define_at(g, at as u32, false);
+                    self.note_use(0, to);
                     self.syms[to].has_neighbours = true;
                 }
             }
@@ -1022,6 +1025,7 @@ impl Link {
                     }
                     Resolved::At(symbol, more) => {
                         self.want(symbol);
+                        self.note_use(0, symbol);
                         let it = Relocation {
                             at,
                             kind,
@@ -1071,6 +1075,7 @@ impl Link {
         self.write(at, &addend.to_le_bytes());
         self.pending.push([at, g]);
         self.want(g);
+        self.note_use(0, g);
     }
 
     /// Adds constructors and destructors that tell the library that unwinds the stack.

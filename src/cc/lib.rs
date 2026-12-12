@@ -34,6 +34,7 @@ mod pack;
 mod pp;
 mod program;
 mod quad;
+mod reach;
 pub mod relocatable;
 pub mod segments;
 mod sequence;

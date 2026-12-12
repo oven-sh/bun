@@ -2,7 +2,7 @@ use crate::asm::is_assembly;
 use crate::decl::{Direction, Late, When};
 use crate::entries::Engine;
 use crate::features::{self, Features};
-use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
+use crate::ir::{AGG, F64, FN_ADDS_TO_SET, FN_ASM, FN_NO_TIER, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{KindOfText, Text, tidy};
 use crate::link::{Call, G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, Rules, hash};
 use crate::object::{Place, Surroundings};
@@ -143,6 +143,7 @@ pub(crate) enum Remedy {
     KnowAhead(BTreeSet<Late>),
     LeaveSkippedBodiesAlone,
     OptimizeToLink,
+    SpareWhatIsUnused,
     ExpandWhatIsSkipped,
     KeepVariablesFromLibrary,
 }
@@ -266,6 +267,7 @@ pub struct Options {
     pub waits_for_optimizer: bool,
     /// Only code that is never run names what is missing.
     pub(crate) needs_optimizer_to_link: bool,
+    pub(crate) spares_what_is_unused: bool,
     /// The braces in the text of a function need not pair up.
     pub(crate) expands_what_is_skipped: bool,
     pub(crate) former_error: Option<Diagnostic>,
@@ -322,6 +324,7 @@ impl Options {
             Some(Remedy::KnowAhead(all)) => self.known_ahead.clone_from(all),
             Some(Remedy::LeaveSkippedBodiesAlone) => self.leaves_skipped_bodies_alone = true,
             Some(Remedy::OptimizeToLink) => self.needs_optimizer_to_link = true,
+            Some(Remedy::SpareWhatIsUnused) => self.spares_what_is_unused = true,
             Some(Remedy::ExpandWhatIsSkipped) => {
                 self.expands_what_is_skipped = true;
                 let is_due_to_skipping = error.message.starts_with("unsupported: ")
@@ -551,6 +554,13 @@ impl Global {
                 self.link.syms[g].fl |= G_POINTED_TO;
             }
         }
+        if self.link.reach.is_some() {
+            // Its assembly may have labels by which to enter it.
+            let has_to_stay =
+                f.flags & FN_ADDS_TO_SET != 0 || !f.flags & (FN_ASM | FN_NO_TIER) == 0;
+            let by = if has_to_stay { 0 } else { f.func };
+            (ir.symbols_used().into_iter()).for_each(|g| self.link.note_use(by, g));
+        }
         let (link, tuning) = (&mut self.link, &self.tuning);
         match self.options.target.arch {
             Arch::X64 => self.generators.x64.generate(ir, f, link, tuning),
@@ -771,6 +781,9 @@ impl Compiler {
             if !g.link.link_with(name, None) && *is_required {
                 return Err(format!("could not load the library \"{}\"", lossy(name)).into());
             }
+        }
+        if g.options.spares_what_is_unused || g.optimizes_ahead() {
+            g.link.reach = Some(Box::default());
         }
         g.link.spares_red_zone = g.options.features & crate::features::NO_RED_ZONE != 0;
         if let Some((context, first_call, counter_ran_out, optimizes_meanwhile)) = ways {
@@ -998,6 +1011,12 @@ impl Tu {
                 true if !g.options.needs_optimizer_to_link && !g.optimizes_ahead() => {
                     Some(Remedy::OptimizeToLink)
                 }
+                _ if !g.options.spares_what_is_unused
+                    && !g.optimizes_ahead()
+                    && error.message.starts_with("undefined symbol") =>
+                {
+                    Some(Remedy::SpareWhatIsUnused)
+                }
                 false if !g.options.expands_what_is_skipped && !error.path.is_empty() => {
                     Some(Remedy::ExpandWhatIsSkipped)
                 }
@@ -1194,6 +1213,7 @@ impl Tu {
                 self.leave_to_optimizer_what_names_missing_symbols(&roots)?;
             }
             let l = &mut self.g.link;
+            l.follow_uses_from(&roots);
             for f in roots {
                 l.want(f);
                 if l.runs_here() {
@@ -1210,7 +1230,10 @@ impl Tu {
         let lists =
             [When::AtStart, When::AtEnd, When::ForEachThread].map(|it| l.calls_in_order(it));
         l.objects.are_calls_listed = true;
-        lists.iter().flatten().for_each(|it| l.want(it.of));
+        for it in lists.iter().flatten() {
+            l.want(it.of);
+            l.note_use(0, it.of);
+        }
         if is_complete {
             self.compile_what_is_used()?;
         }
@@ -1261,6 +1284,7 @@ impl Tu {
         }
         self.finish_linking()?;
         self.g.link.refuse_addresses_in_code();
+        self.g.link.make_unused_imports_optional();
         self.require_to_have_known()?;
         Ok(interface)
     }

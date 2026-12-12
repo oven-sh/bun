@@ -2306,6 +2306,7 @@ impl Tu {
             let at = (l.address(g) - l.base) as u32;
             let class = l.global(b"__CFConstantStringClassReference", false);
             l.pointer(at, class, 0);
+            l.note_use(g, class);
             l.write(at + 8, &[if is_ascii { 0xc8 } else { 0xd0 }, 7]);
             l.pointer(at + 16, 0, text as i64);
             l.write(at + 24, &(len as u64).to_le_bytes());

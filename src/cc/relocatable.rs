@@ -72,9 +72,8 @@ fn table(link: &Link, addresses: Vec<[u32; 2]>, interface: &Interface) -> Vec<u8
     out.groups(addresses);
     out.word(link.libraries.len() as u32);
     link.libraries.iter().for_each(|name| out.bytes(name));
-    let imports = || link.imports.all().iter().filter(|it| it[0] != UNUSED);
-    out.word(imports().count() as u32);
-    for &[at, symbol] in imports() {
+    out.word(link.imports.n());
+    for &[at, symbol] in link.imports.all() {
         out.word(at);
         out.word(link.may_be_null(symbol) as u32);
         out.bytes(link.name(symbol));
@@ -113,8 +112,7 @@ pub(crate) fn write(
             addresses.push([area_near(place).unwrap_or(ORIGIN) as u32, at]);
         }
     }
-    let astray = link.astray.iter().filter(|it| it[0] != UNUSED);
-    addresses.extend(astray.map(|&[at, area]| [area, at]));
+    addresses.extend(link.astray.iter().map(|&[at, area]| [area, at]));
     addresses.sort_numbers();
     addresses.dedup();
     for &[_, at] in &addresses {

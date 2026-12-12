@@ -299,7 +299,11 @@ impl Link {
             && self.error.is_none()
         {
             if !self.apply(it) {
-                let name = lossy(self.name(self.aliased(it.symbol)));
+                let g = self.aliased(it.symbol);
+                if self.knows_what_is_missing() && self.is_missing(g) && !self.may_be_null(g) {
+                    return self.fail_for_want_of(g);
+                }
+                let name = lossy(self.name(g));
                 let what = if name.is_empty() { "its data" } else { &name };
                 self.fail(format!(
                     "an object file cannot reach {what}. It has to be compiled with -fPIC"

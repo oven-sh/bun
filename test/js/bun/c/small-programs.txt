@@ -7501,3 +7501,97 @@ void note(void) { seen = 1; }
 static inline int lists(void) { __asm__(".pushsection .init;call note\n.popsection"); return 1; }
 int (*volatile p)(void) = lists;
 int main(void) { printf("%d\n", seen); }
+//// all: variables that nothing uses hold addresses of what is missing
+//// ok
+int printf(const char *, ...);
+void is_missing(void);
+extern int is_absent;
+struct ops { void (*run)(void); };
+static const struct ops constant = { is_missing };
+static struct ops variable = { is_missing };
+static int *pointer = &is_absent;
+static const struct ops *const leads_there[] = { &constant, &variable, &(struct ops){ is_missing } };
+int main(void) { printf("ok\n"); }
+//// all: a table that nothing uses leads to a call of what is missing
+//// ok
+int printf(const char *, ...);
+void is_missing(void);
+struct ops { void (*run)(void); };
+static void calls(void) { is_missing(); }
+static void prints(void) { printf("ok\n"); }
+static const struct ops left_out = { calls }, next_to_it = { prints };
+const struct ops *chosen = &next_to_it;
+void choose(const struct ops *it) { chosen = it; }
+int main(void) { if (0) choose(&left_out); chosen->run(); }
+//// all: only dead code names a table with what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static void (*const table[])(void) = { is_missing };
+static int is_on(void) { return 0; }
+const void *volatile seen;
+int main(void) { if (is_on()) seen = table; printf("%d\n", seen == 0); }
+//// all: static variables of functions that are never called
+//// ok
+int printf(const char *, ...);
+void is_missing(void);
+static void plain(void) { static void (*it)(void) = is_missing; it(); }
+static inline void in_line(void) { static void (*it)(void) = is_missing; it(); }
+static inline __attribute__((always_inline)) void always(void) { static void (*it)(void) = is_missing; it(); }
+int main(void) { if (0) plain(); while (0) in_line(); if (0) always(); printf("ok\n"); }
+//// all: the address of what is missing is overwritten by the initializer
+//// ok
+int printf(const char *, ...);
+void is_missing(void);
+static void prints(void) { printf("ok\n"); }
+struct ops { void (*run)(void); } it = { .run = is_missing, .run = prints };
+int main(void) { it.run(); }
+//// linux: `alloca` with `always_inline` behind the definition
+//// 1
+int printf(const char *, ...); int puts(const char*); void *memset(void*,int,unsigned long); typedef void (*F)(void); __attribute__((noinline)) void smash(void) { volatile char b[512]; for (int i = 0; i < 512; i++) b[i] = 7; }
+static inline char *grab(int n) { char *p = __builtin_alloca(n); __asm__ volatile("" : : "r"(p), "i"(1) : "memory"); return p; }
+static inline char *grab(int n) __attribute__((always_inline));
+int main(void) { char *p = grab(64); memset(p, 1, 64); smash(); printf("%d\n", p[10]); }
+//// linux: an inline function restores the stack pointer for its caller
+//// ok
+int printf(const char *, ...); int puts(const char*); void *memset(void*,int,unsigned long); __attribute__((noinline)) void smash(void) { volatile char b[512]; for (int i = 0; i < 512; i++) b[i] = 7; }
+static inline void back(void *p) { __asm__ volatile("" : : "i"(1)); __builtin_stack_restore(p); }
+int main(void) { for (int i = 0; i < 3000; i++) { void *s = __builtin_stack_save(); char *p = __builtin_alloca(65536); *p = 1; __asm__ volatile("" :: "r"(p) : "memory"); back(s); } puts("ok"); }
+//// all: optimized code would take the address of what is missing
+//// 300000
+int printf(const char *, ...);
+void is_missing(void), is_gone(void);
+volatile int n;
+void (*volatile seen)(void);
+static int is_on(void) { return 0; }
+static int is_wanted(void) { return 0; }
+void other(void) { if (is_wanted()) is_gone(); }
+static void pick(int k) { if (__builtin_constant_p(k) && is_on()) seen = is_missing; else n++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", n); }
+//// all: optimized code would name a table with what is missing
+//// 300000
+int printf(const char *, ...);
+void is_missing(void);
+volatile int n;
+const void *volatile seen;
+static void (*const table[])(void) = { is_missing };
+static int is_on(void) { return 0; }
+static void pick(int k) { if (__builtin_constant_p(k) && is_on()) seen = table; else n++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", n); }
+//// all: a barrier in a function that only an unused table names
+//// ok
+int printf(const char *, ...);
+void is_missing(void);
+static void with_barrier(void) { __asm__ volatile("" : : : "memory"); is_missing(); }
+static void (*const unused[])(void) = { with_barrier };
+int main(void) { printf("ok\n"); }
+//// all: optimized code would call a function that has not been compiled
+//// 300000
+int printf(const char *, ...);
+void is_missing(void);
+volatile int n;
+static void (*unused)(void) = is_missing;
+static int is_on(void) { return 0; }
+static __attribute__((noinline)) void fast(void) { if (is_on()) is_missing(); n++; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else n++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", n); }

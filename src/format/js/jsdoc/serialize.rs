@@ -5,7 +5,7 @@ use super::line_buffer::LineBuffer;
 use super::markdown::format_description;
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
-use super::tag_formatters::dedent_description;
+use super::tag_formatters::{dedent_description, end_of_fence_without_language};
 use super::text::trim_end_matches;
 use crate::options::{CommentLineStrategy, FormatOptions, IndentStyle, JsdocOptions, QuoteStyle};
 use crate::stack::Stack;
@@ -83,8 +83,15 @@ impl JsdocFormatter<'_> {
                 true => b"@description ",
                 false => b"",
             };
+            // At the start of the comment, code without a language would lose its fence, and with that what makes it code.
+            let code_end = match prefix {
+                b"" => end_of_fence_without_language(&merged_description).unwrap_or(0),
+                _ => 0,
+            };
+            let (code, description) = merged_description.split_at(code_end);
+            let description = strings::trim_unicode_whitespace_start(description);
             let description = format_description(
-                &merged_description,
+                description,
                 self.wrap_width,
                 prefix.len(),
                 self.options.capitalize_descriptions,
@@ -93,6 +100,10 @@ impl JsdocFormatter<'_> {
             );
             let out = self.content_lines.begin_line();
             out.extend_from_slice(prefix);
+            out.extend_from_slice(code);
+            if !code.is_empty() && !description.is_empty() {
+                out.extend_from_slice(b"\n\n");
+            }
             out.extend_from_slice(&description);
         }
 

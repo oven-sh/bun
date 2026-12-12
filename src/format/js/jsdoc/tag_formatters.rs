@@ -42,8 +42,10 @@ impl TemplateTracker {
     /// True if the next line, `line`, doesn't start in a template literal.
     fn is_outside(&mut self, line: &[u8]) -> bool {
         let text = strings::trim_unicode_whitespace(line);
-        if let Some(language) = text.strip_prefix(b"```") {
-            self.depth = 0;
+        // In a template literal it's text.
+        if self.depth == 0
+            && let Some(language) = text.strip_prefix(b"```")
+        {
             self.is_in_fence = !self.is_in_fence;
             self.is_in_other_language = self.is_in_fence && !is_js_ts_lang(language);
             return true;
@@ -126,7 +128,7 @@ pub(super) fn dedent_description(raw: &[u8]) -> Vec<u8> {
         .next()
         .is_some_and(strings::is_all_unicode_whitespace);
     let indent = match shared {
-        Some(shared) if shared >= 4 && is_next_paragraph => shared - 4,
+        Some(shared) if shared >= 4 && is_next_paragraph && !has_fence(rest) => shared - 4,
         _ => usize::MAX,
     };
     [first, b"\n", &dedent_lines(rest, indent)].concat()
@@ -148,8 +150,35 @@ fn description_with_blocks(raw: &[u8]) -> Option<Vec<u8>> {
     has_blocks.then_some(description)
 }
 
+fn has_fence(text: &[u8]) -> bool {
+    lines(text).any(|line| starts_with_fence(strings::trim_unicode_whitespace_start(line)))
+}
+
 fn starts_with_fence(text: &[u8]) -> bool {
     text.starts_with(b"```") || text.starts_with(b"~~~")
+}
+
+/// If `text` starts with a fenced block of code that has no language, returns where the block ends.
+pub(super) fn end_of_fence_without_language(text: &[u8]) -> Option<usize> {
+    if !starts_with_fence(text) {
+        return None;
+    }
+    let is_fence = |line: &[u8]| line.iter().all(|byte| *byte == text[0]);
+    let mut end = 0;
+    let mut opening = None;
+    for line in strings::split(text, b"\n") {
+        let fence = strings::trim_unicode_whitespace(line);
+        match opening {
+            None if is_fence(fence) => opening = Some(fence.len()),
+            None => return None,
+            Some(length) if fence.len() >= length && is_fence(fence) => {
+                return Some(end + line.len());
+            }
+            Some(_) => {}
+        }
+        end += line.len() + 1;
+    }
+    None
 }
 
 /// True if there's an empty line between a tag and `raw`, the text that follows it.
@@ -170,7 +199,11 @@ fn split_dash(text: &[u8]) -> (bool, &[u8]) {
 /// Appends `. Default is `value``.
 fn push_default(out: &mut Vec<u8>, value: &[u8]) {
     let last_line = strings::last_index_of_char(out, b'\n').map_or(0, |at| at + 1);
-    if starts_with_fence(strings::trim_unicode_whitespace_start(&out[last_line..])) {
+    let last_paragraph = strings::last_index_of(out, b"\n\n").map(|at| at + 2);
+    let ends_with_code =
+        starts_with_fence(strings::trim_unicode_whitespace_start(&out[last_line..]))
+            || last_paragraph.is_some_and(|at| indentation(&out[at..]) >= 4);
+    if ends_with_code {
         out.extend_from_slice(b"\n\n");
     } else if !out.is_empty() {
         out.extend_from_slice(if matches!(out.last(), Some(b'.' | b'!' | b'?')) {
@@ -327,6 +360,9 @@ impl JsdocFormatter<'_> {
 
     /// Pushes `description`, wrapped and indented.
     fn push_wrapped_desc(&mut self, description: &[u8]) {
+        if self.push_fence_without_language(description) {
+            return;
+        }
         let wrapped = self.wrap_text(description, self.indented_width(), 0);
         self.push_indented_desc(Self::CONTINUATION_INDENT, &wrapped);
     }
@@ -338,8 +374,26 @@ impl JsdocFormatter<'_> {
         indent: &[u8],
         width: usize,
     ) {
+        if indent == Self::CONTINUATION_INDENT && self.push_fence_without_language(description) {
+            return;
+        }
         let wrapped = self.wrap_text(description, width, 0);
         self.push_indented_desc(indent, wrapped.strip_prefix(b"\n").unwrap_or(&wrapped));
+    }
+
+    /// Pushes `description` with the block of code that it starts with as it is, if that has no language. Otherwise the
+    /// code would lose its fence, and with that what sets it off from the tag.
+    fn push_fence_without_language(&mut self, description: &[u8]) -> bool {
+        let Some(end) = end_of_fence_without_language(description) else {
+            return false;
+        };
+        self.push_indented_desc(Self::CONTINUATION_INDENT, &description[..end]);
+        let rest = strings::trim_unicode_whitespace(&description[end..]);
+        if !rest.is_empty() {
+            self.content_lines.push_empty();
+            self.push_wrapped_desc(rest);
+        }
+        true
     }
 
     /// Pushes `prefix` followed by `description`, wrapped, with every line but the first indented.
@@ -453,8 +507,12 @@ impl JsdocFormatter<'_> {
         }
 
         let desc_with_whitespace = comment_part.parsed_preserving_whitespace();
-        let desc_normalized =
-            normalize_markdown_emphasis(strings::trim_unicode_whitespace(&desc_with_whitespace));
+        let desc = strings::trim_unicode_whitespace(&desc_with_whitespace);
+        let desc: Bytes<'_> = match starts_with_fence(desc) {
+            true => Cow::Owned(dedent_description(&desc_with_whitespace)),
+            false => Cow::Borrowed(desc),
+        };
+        let desc_normalized = normalize_markdown_emphasis(&desc);
         let desc_raw = strings::trim_unicode_whitespace(&desc_normalized);
 
         // After a multiline type, the description goes on its own lines.
@@ -477,10 +535,20 @@ impl JsdocFormatter<'_> {
             self.content_lines.push(tag_line);
             return;
         }
-        if starts_with_blank_line(&desc_with_whitespace) && !desc_raw.is_empty() {
+        if starts_with_fence(desc_raw)
+            || (starts_with_blank_line(&desc_with_whitespace) && !desc_raw.is_empty())
+        {
             self.content_lines.push(tag_line);
             self.content_lines.push_empty();
-            self.push_wrapped_desc(desc_raw);
+            let mut description = desc_raw.to_vec();
+            if let Some(value) = default_value_for_desc {
+                push_default(&mut description, value);
+            }
+            self.push_wrapped_desc_after_blank_line(
+                &description,
+                Self::CONTINUATION_INDENT,
+                self.indented_width(),
+            );
             return;
         }
         let (first_line, rest_of_desc) = match strings::split_once_char(desc_raw, b'\n') {
@@ -490,16 +558,6 @@ impl JsdocFormatter<'_> {
         let first_text_line = strings::trim_unicode_whitespace(first_line);
         // Two spaces at the end of a line are a hard line break in Markdown.
         let first_hard_break = rest_of_desc.is_some() && first_line.ends_with(b"  ");
-        if first_text_line.starts_with(b"```") {
-            self.content_lines.push(tag_line);
-            self.content_lines.push_empty();
-            self.push_wrapped_desc_after_blank_line(
-                desc_raw,
-                Self::CONTINUATION_INDENT,
-                self.indented_width(),
-            );
-            return;
-        }
         let (has_dash, first_text) = split_dash(first_text_line);
         let first_text = if should_capitalize {
             capitalize_first(first_text)
@@ -514,7 +572,7 @@ impl JsdocFormatter<'_> {
         let remaining_desc = match rest_of_desc {
             Some(rest) => dedent_lines(
                 rest,
-                if first_text_line.is_empty() {
+                if first_text_line.is_empty() || has_fence(rest) {
                     usize::MAX
                 } else {
                     0
@@ -653,28 +711,18 @@ impl JsdocFormatter<'_> {
                 tag_line.push(b' ');
                 tag_line.extend_from_slice(&desc_text);
                 self.content_lines.push(tag_line);
-            } else {
+                return;
+            }
+            if !starts_with_fence(&desc_text) {
                 self.content_lines.push(tag_line);
                 self.push_wrapped_desc(&desc_text);
+                return;
             }
-            return;
         }
 
         if starts_with_fence(&desc_text) {
             self.content_lines.push(tag_line);
             self.content_lines.push_empty();
-            // Without a language the code would lose its fence, and with that what sets it off from the tag.
-            let without_language = desc_text.strip_prefix(b"```\n");
-            if let Some(end) = without_language.and_then(|it| strings::index_of(it, b"\n```")) {
-                let end = end + b"```\n".len() + b"\n```".len();
-                self.push_indented_desc(Self::CONTINUATION_INDENT, &desc_text[..end]);
-                let rest = strings::trim_unicode_whitespace(&desc_text[end..]);
-                if !rest.is_empty() {
-                    self.content_lines.push_empty();
-                    self.push_wrapped_desc(rest);
-                }
-                return;
-            }
             self.push_wrapped_desc_after_blank_line(
                 &desc_text,
                 Self::CONTINUATION_INDENT,

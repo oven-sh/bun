@@ -789,6 +789,100 @@ function g() {}
 `,
     ],
     [
+      "a block of code without a language keeps its fence",
+      `/**
+ * ~~~
+ * const a=1
+ * ~~~
+ *
+ * text
+ *
+ * @returns {string}
+ * ~~~
+ * const a=1
+ * ~~~
+ */
+function f() {}
+
+/**
+ * @remarks
+ * \`\`\`\`
+ * const a=1
+ * \`\`\`\`
+ */
+function g() {}
+`,
+      `/**
+ * ~~~
+ * const a=1
+ * ~~~
+ *
+ * Text
+ *
+ * @returns {string}
+ *
+ *   ~~~
+ *   const a=1
+ *   ~~~
+ */
+function f() {}
+
+/**
+ * @remarks
+ *   \`\`\`\`
+ *   const a=1
+ *   \`\`\`\`
+ */
+function g() {}
+`,
+    ],
+    [
+      "the code in a parameter's description isn't indented more each time",
+      `/**
+ * @param {string} a
+ *   \`\`\`sh
+ *   npm i
+ *   \`\`\`
+ * @param {string} b some text
+ *     \`\`\`sh
+ *     npm i
+ *     \`\`\`
+ */
+function f(a, b) {}
+`,
+      `/**
+ * @param {string} a
+ *
+ *   \`\`\`sh
+ *   npm i
+ *   \`\`\`
+ * @param {string} b Some text
+ *
+ *   \`\`\`sh
+ *   npm i
+ *   \`\`\`
+ */
+function f(a, b) {}
+`,
+    ],
+    [
+      "a default value after an empty line stays",
+      `/**
+ * @param {number} [a=1]
+ *
+ *   The value. Default is \`1\`
+ */
+function f(a) {}
+`,
+      `/**
+ * @param {number} [a=1]
+ *
+ *   The value. Default is \`1\`
+ */
+function f(a) {}
+`,
+    ],
+    [
       "a backtick in another language isn't the start of a template literal",
       `/**
  * @example

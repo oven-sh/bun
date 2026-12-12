@@ -1567,7 +1567,7 @@ static bool takesMockOfPreload(Zig::GlobalObject* globalObject, JSModuleMock* mo
         if (index != notFound)
             mock = uncheckedDowncast<JSModuleMock>(globalObject->onLoadPlugins.runningModuleMocks[index].mock.get());
     }
-    return !mock->spy && mock->isOfVitest() && !mock->isFromPreload && mock->state != JSModuleMock::State::Settled && isInNodeModules(specifier) && JSC::AOT::isPatchedByMock(globalObject, file) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, file) && JSC::AOT::evaluatedBy(globalObject, file) == JSC::AOT::LoadedBy::Preload;
+    return !mock->spy && mock->isOfVitest() && !mock->isFromPreload && mock->state != JSModuleMock::State::Settled && isInNodeModules(specifier) && !globalObject->onLoadPlugins.packagesMockedByEarlierTestFiles.contains(specifier) && JSC::AOT::isPatchedByMock(globalObject, file) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, file) && JSC::AOT::evaluatedBy(globalObject, file) == JSC::AOT::LoadedBy::Preload;
 }
 
 // The loader has the file under its key, or has evicted the original, so the original that the mock has is another instance.
@@ -7188,7 +7188,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     bool waitsOverActiveMock = keepsLoadedModule && loaded.compiledModule && !endedMockModule && !loaded.esmNamespace && !loaded.commonJSModule && (hasLoaded(*loaded.compiledModule) || (previous && JSC::AOT::isActiveMockRegistered(globalObject, *loaded.compiledModule)))
         && JSC::AOT::tryKeepActiveMock(globalObject, *loaded.compiledModule, remainsOriginal && (!isPreviousMockKeyEmpty || didEvictPreloadMock), isDoMock && !loadedByTestFile);
     // The original of this mock is what was loaded under the active mock. A spy uses the real file.
-    if (waitsOverActiveMock && !mock->spy && !didEvictPreloadMock) {
+    // Where a test file mocks a package again that an earlier one mocked or loaded over the mock of a preload, it's the package itself.
+    bool wasUsedByEarlierTestFile = globalObject->onLoadPlugins.packagesMockedByEarlierTestFiles.contains(specifier) || (previous && previous->firstLoadTestFile && previous->firstLoadTestFile < globalObject->onLoadPlugins.testFile);
+    bool takesPackageAsOriginal = previous && previous->isFromPreload && isInNodeModules(specifier) && wasUsedByEarlierTestFile;
+    if (waitsOverActiveMock && !mock->spy && !didEvictPreloadMock && !takesPackageAsOriginal) {
         auto kept = JSC::AOT::retainedActiveMockExports(globalObject, *loaded.compiledModule);
         RETURN_IF_EXCEPTION(scope, {});
         mock->originalNamespace.setMayBeNull(vm, mock, kept.namespaceObject);
@@ -8359,6 +8362,9 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
                 noteRestoredOriginal(globalObject, mock, key);
             if (auto file = mock->coversFileOfPreload || mock->hasOriginalOfItsOwn ? Bun::compiledModuleForPath(key) : std::nullopt)
                 JSC::AOT::setIsUnderActualKey(globalObject, *file, false);
+            // From here on the original of the package is what it was in front of the preload's mock.
+            if (isInNodeModules(key))
+                plugins.packagesMockedByEarlierTestFiles.add(key);
             endedMockFiles.append({ key, Bun::willUnmockCompiledFile(globalObject, key, restoresOriginal, false), restoresOriginal, mock->state == JSModuleMock::State::Running });
         }
 #endif

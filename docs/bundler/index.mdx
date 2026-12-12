@@ -614,7 +614,7 @@ function Counter() {
 }
 ```
 
-Do not use `"ssr"` output for a user interface that updates: not in a browser, and not in a standalone executable. The components never update and never handle events. To keep components interactive with `target: "bun"`, `target: "node"`, or `compile`, set the mode in the JavaScript API. The CLI has no flag for it: the mode follows `--target`.
+`"ssr"` output is for a single render on a server. Do not use it for a user interface that updates: not in a browser, and not in a standalone executable. To keep components interactive with `target: "bun"`, `target: "node"`, or `compile`, set the mode in the JavaScript API. The CLI has no flag for it: the mode follows `--target`.
 
 ```ts title="build.ts" icon="/icons/typescript.svg"
 await Bun.build({

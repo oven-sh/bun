@@ -1068,11 +1068,14 @@ impl<'a> Repl<'a> {
             if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
-                vm.event_loop().auto_tick();
+                crate::jsc_hooks::auto_tick_within(vm, Some(&Self::LONGEST_WAIT_FOR_SIGINT));
             }
         }
         false
     }
+
+    /// How long a SIGINT can wait for `wait_for_promise_or_sigint` to read it while nothing else turns the loop.
+    const LONGEST_WAIT_FOR_SIGINT: bun_core::Timespec = bun_core::Timespec { sec: 1, nsec: 0 };
 
     fn write(&self, data: &[u8]) {
         let _ = Output::writer().write_all(data);
@@ -2709,8 +2712,8 @@ impl<'a> Drop for Repl<'a> {
 
 /// The REPL is waiting on a promise and wants SIGINT to cut the wait short (async-signal-safe: atomics only).
 static SIGINT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// A SIGINT arrived during such a wait: stop waiting (the signal itself interrupts the loop's poll). Not a
-/// VM stop — the VM stays usable.
+/// A SIGINT arrived during such a wait: stop waiting. The poll of the loop retries on `EINTR`, so the wait sees
+/// this at its next turn (see `LONGEST_WAIT_FOR_SIGINT`). Not a VM stop — the VM stays usable.
 static SIGINT_DURING_WAIT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

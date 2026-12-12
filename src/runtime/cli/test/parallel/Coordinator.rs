@@ -227,13 +227,10 @@ impl<'a> Coordinator<'a> {
                 .into_iter()
                 .flatten()
                 .fold(i64::MAX, i64::min);
-            const MS_PER_S: i64 = bun_core::time::MS_PER_S as i64;
-            let ts = bun_core::Timespec {
-                sec: wait_ms / MS_PER_S,
-                nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
-            };
-            let loop_ = self.spawn.vm.event_loop().usockets_loop();
-            loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
+            crate::jsc_hooks::auto_tick_within(
+                self.spawn.vm,
+                Some(&bun_core::Timespec::EPOCH.add_ms(wait_ms)),
+            );
             self.handle_worker_events();
         }
         debug_assert!(self.schedule.running().next().is_none() && !self.has_work_to_hand_out());

@@ -755,6 +755,13 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    auto_tick_within(vm, None);
+}
+
+/// `auto_tick`, with a wait of `longest_wait` at most. For a caller that waits for a flag that a signal handler
+/// sets: the poll retries on `EINTR`, so a signal does not end the wait.
+#[inline]
+pub(crate) fn auto_tick_within(vm: &VirtualMachine, longest_wait: Option<&bun_core::Timespec>) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
@@ -822,7 +829,11 @@ fn auto_tick(vm: &VirtualMachine) {
             let have_timeout =
                 (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+            let timeout = match (have_timeout.then_some(&timespec), longest_wait) {
+                (Some(timer), Some(longest)) if longest.order(timer).is_lt() => Some(longest),
+                (timer, longest) => timer.or(longest),
+            };
+            loop_.tick_with_timeout(timeout, now_ns);
         } else {
             loop_.tick_without_idle();
         }

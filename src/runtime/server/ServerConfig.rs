@@ -694,7 +694,6 @@ impl ServerConfig {
                     DevelopmentOption::Production
                 };
             }
-            args.reuse_port |= args.development == DevelopmentOption::Production;
         }
 
         if let Some(static_) = get_routes_object(global, arg)? {

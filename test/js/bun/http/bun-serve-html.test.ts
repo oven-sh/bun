@@ -2297,24 +2297,33 @@ describe("production headers and import.meta.env", () => {
     expect(out.jsCacheControl).toBeNull();
   });
 
+  const staging = `define = { "process.env.NODE_ENV" = '"staging"', "process.env.BUN_ENV" = '"staging"' }`;
   test.concurrent.each([
-    ["undefined", "development", "production", "disable"],
-    ["undefined", "development", "production", "inline"],
-    ["{ hmr: false }", "production", "development", "disable"],
-    ["{ hmr: false }", "production", "development", "inline"],
-    ["true", "production", "development", "disable"],
-    ["true", "production", "development", "inline"],
-  ])("development: %s under NODE_ENV=%s bundles for %s, env = %j", async (development, ambient, expected, env) => {
+    ["undefined", "development", "production", ""],
+    ["undefined", "development", "production", `env = "inline"`],
+    ["undefined", "development", "staging", staging],
+    ["{ hmr: false }", "production", "development", ""],
+    ["{ hmr: false }", "production", "development", `env = "inline"`],
+    ["{ hmr: false }", "production", "staging", staging],
+    ["true", "production", "development", ""],
+    ["true", "production", "development", `env = "inline"`],
+    ["true", "production", "staging", staging],
+  ])("development: %s under NODE_ENV=%s bundles for %s with %j", async (development, ambient, expected, option) => {
     using dir = tempDir("html-node-env", {
-      "bunfig.toml": `[serve.static]\nenv = "${env}"\n`,
+      "bunfig.toml": `[serve.static]\n${option}\n`,
       "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
-      "app.ts": `console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV);`,
+      "app.ts": `import "conditional";
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV);`,
+      "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
+      "node_modules/conditional/development.js": `console.log("condition:development");`,
+      "node_modules/conditional/default.js": `console.log("condition:default");`,
       "serve.ts": /*js*/ `
         import index from "./index.html";
         using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
         const html = await (await fetch(server.url)).text();
         const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
         console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
+        console.log(js.match(/"condition:(\\w+)"/)[1]);
       `,
     });
     await using proc = Bun.spawn({
@@ -2324,7 +2333,10 @@ describe("production headers and import.meta.env", () => {
       stderr: "inherit",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout.trim()).toBe(`${expected},${expected}`);
+    expect(stdout.trim().split(/\r?\n/)).toEqual([
+      `${expected},${expected}`,
+      development === "undefined" ? "default" : "development",
+    ]);
     expect(exitCode).toBe(0);
   });
 

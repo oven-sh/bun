@@ -869,6 +869,8 @@ impl JSBundleCompletionTask {
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
+            transpiler.options.production =
+                config.force_node_env == options::ForceNodeEnv::Production;
         }
 
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();

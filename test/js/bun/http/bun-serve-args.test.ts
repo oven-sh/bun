@@ -523,6 +523,16 @@ describe("Bun.serve development options", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.skipIf(!isLinux)("development: false doesn't share the port", async () => {
+    const { stdout, exitCode } = await bunRun([
+      "-e",
+      `using first = Bun.serve({ port: 0, development: false, fetch() {} });
+       try { Bun.serve({ port: first.port, development: false, fetch() {} }).stop(); } catch (error) { console.log(error.code); }`,
+    ]);
+    expect(stdout).toBe("EADDRINUSE");
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent.each([
     ["{}", ""],
     ["{ development: false }", ""],

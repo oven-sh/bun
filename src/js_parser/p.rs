@@ -457,6 +457,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// Also holds the calls of `exports.name` under `exports_ref`, until `to_ast`.
     pub(crate) import_symbol_property_uses: SymbolPropertyUseMap,
     pub(crate) symbol_call_uses: Vec<js_ast::SymbolCallUse>,
+    /// Sorted by location.
+    pub(crate) original_branches: Vec<crate::visit::substitute::OriginalBranch>,
 
     // These are for handling ES6 imports and exports
     pub(crate) esm_import_keyword: bun_ast::Range,
@@ -8481,6 +8483,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             export_star_import_records: BumpVec::new_in(arena),
             import_symbol_property_uses: Default::default(),
             symbol_call_uses: Vec::new(),
+            original_branches: Vec::new(),
             esm_import_keyword: bun_ast::Range::NONE,
             esm_export_keyword: bun_ast::Range::NONE,
             enclosing_class_keyword: bun_ast::Range::NONE,

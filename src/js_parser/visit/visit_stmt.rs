@@ -1847,6 +1847,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.options.features.minify_syntax {
             data.test = SideEffects::simplify_boolean(p, data.test);
         }
+        if p.should_mangle() {
+            p.save_original_branch(stmt.loc, data.test, data.yes.loc);
+        }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
         if effects.is_some_and(|k| !k.value) {
@@ -2233,6 +2236,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         data: &mut S::Switch,
     ) -> Result<(), Error> {
         p.visit_expr(&mut data.test);
+        if p.should_mangle() {
+            p.save_original_branch(stmt.loc, data.test, data.body_loc);
+        }
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc)

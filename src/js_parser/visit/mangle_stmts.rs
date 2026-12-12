@@ -1,6 +1,7 @@
 //! Minifies statements that have been visited.
 
 use super::ListManaged;
+use super::substitute::first_operand;
 use crate::p::P;
 use crate::parser::{StmtsKind, statement_cares_about_scope};
 use crate::scan::scan_side_effects::SideEffects;
@@ -55,6 +56,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut result = ListManaged::with_capacity_in(stmts.len(), self.arena);
         let mut is_control_flow_dead = false;
         let mut nestable_tail_len = None;
+        let mut merged_tests = 0;
         let mut rest = stmts.iter();
         while let Some(&stmt) = rest.next() {
             if is_control_flow_dead
@@ -65,7 +67,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             let mut did_inline = false;
-            while can_inline && self.inline_last_declaration(&mut result, stmt) {
+            let mut steps = 0;
+            while can_inline && self.inline_last_declaration(&mut result, stmt, &mut steps) {
                 did_inline = true;
             }
 
@@ -128,10 +131,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if let Some(StmtData::SIf(prev)) = result.last().map(|prev| prev.data)
                             && prev.no.is_none()
                             && self.jump_stmts_look_the_same(prev.yes, s.yes)
-                            && !is_nested_too_deep(prev.test)
+                            // Measuring it each time would take longer than everything else
+                            && (merged_tests % 32 != 0 || !is_nested_too_deep(prev.test))
                         {
                             s.test = join_with_or(prev.test, s.test);
                             result.pop();
+                            merged_tests += 1;
+                        } else {
+                            merged_tests = 0;
                         }
 
                         // "while (x) { if (y) continue; z(); }" => "while (x) { if (!y) z(); }"
@@ -223,7 +230,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "let x = fn(); return x.y();" => "return fn().y();"
     #[inline]
-    fn inline_last_declaration(&mut self, result: &mut ListManaged<'a, Stmt>, stmt: Stmt) -> bool {
+    fn inline_last_declaration(
+        &mut self,
+        result: &mut ListManaged<'a, Stmt>,
+        stmt: Stmt,
+        steps: &mut usize,
+    ) -> bool {
         // Ignore "var" declarations since those have function-level scope and
         // we may not have visited all of their uses yet by this point. We
         // should have visited all the uses of "let" and "const" declarations
@@ -240,7 +252,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Ignore destructuring bindings since that's not the simple case.
         // Destructuring bindings could potentially execute side-effecting
         // code which would invalidate reordering.
-        let Some(&last) = local.decls.last() else {
+        let Some(last) = local.decls.last_mut() else {
             return false;
         };
         let B::BIdentifier(binding) = last.binding.data else {
@@ -251,19 +263,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return false;
         }
 
-        let replacement = match last.value {
-            Some(value) => value,
-            None if self.should_mangle() => Expr::init(E::Undefined {}, last.binding.loc),
-            None => return false,
+        let must_stay = match last.value {
+            Some(value) => {
+                self.must_stay_for_its_name(&value)
+                    && !(self.may_lose_name_for_text() && starts_returned_value(stmt, id, value))
+            }
+            None => !self.should_mangle(),
         };
 
         // Try to substitute the identifier with the initializer. This will
         // fail if something with side effects is in between the declaration
         // and the usage.
-        if (self.must_stay_for_its_name(&replacement)
-            && !(self.may_lose_name_for_text() && starts_returned_value(stmt, id, replacement)))
-            || !self.substitute_single_use_symbol_in_stmt(stmt, id, replacement)
-        {
+        if must_stay || !self.substitute_single_use_symbol_in_stmt(stmt, id, last, steps) {
             return false;
         }
 
@@ -525,6 +536,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let negated = operand_of(test, OpCode::UnNot);
         let expr = match (yes.data, no.map(|no| no.data), negated) {
+            (StmtData::SExpr(yes), ..) if is_nested_too_deep(yes.value) => None,
             (_, Some(StmtData::SExpr(no)), _) if is_nested_too_deep(no.value) => None,
             // "if (!a) b();" => "a || b();"
             (StmtData::SExpr(yes), None, Some(a)) => Some(join_with_or(a, yes.value)),
@@ -840,14 +852,6 @@ fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
 
 /// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `has_call`.
 fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool {
-    let first_operand = |expr: &Expr| match expr.data {
-        ExprData::EIf(e) => Some(e.test),
-        ExprData::EBinary(e) => Some(e.left),
-        ExprData::EUnary(e) => Some(e.value),
-        ExprData::EDot(e) => Some(e.target),
-        ExprData::EIndex(e) => Some(e.target),
-        _ => None,
-    };
     let StmtData::SReturn(s) = stmt.data else {
         return false;
     };

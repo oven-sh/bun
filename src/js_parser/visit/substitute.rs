@@ -1,13 +1,25 @@
 //! Moves the initializer of a variable into the only use of it.
 
 use super::visit_binary::BinaryExpressionVisitor;
-use crate::lexer::range_of_identifier;
 use crate::p::P;
 use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
-use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Source, Stmt, StmtData, flags};
+use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
+
+/// Each variable is searched for from the start of the statement. After this many operands in all, the search
+/// no longer goes past side effects or into the body of an "if", which in generated code would be quadratic.
+const MAX_STEPS: usize = 2048;
+
+/// An "if" or "switch" statement as it was before it was minified.
+#[derive(Clone, Copy)]
+pub(crate) struct OriginalBranch {
+    loc: Loc,
+    body: Loc,
+    /// `None` for a variable, where it depends on what is inlined.
+    test_is_operator: Option<bool>,
+}
 
 struct Substitution {
     ref_: Ref,
@@ -17,7 +29,9 @@ struct Substitution {
     /// See `resolves_inlined_values`.
     resolves: bool,
     /// Where the body starts, in an expression that was an "if" statement.
-    if_body: Option<Loc>,
+    body_start: i32,
+    steps: usize,
+    is_limited: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -37,8 +51,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         &mut self,
         mut stmt: Stmt,
         ref_: Ref,
-        replacement: Expr,
+        decl: &mut G::Decl,
+        steps: &mut usize,
     ) -> bool {
+        let replacement =
+            (decl.value).unwrap_or_else(|| Expr::init(E::Undefined {}, decl.binding.loc));
         let original = stmt;
         let expr = match &mut stmt.data {
             StmtData::SExpr(s) => Some(&mut s.value),
@@ -57,7 +74,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             _ => None,
         };
         let Some(expr) = expr else { return false };
-        let (resolves, if_body) = self.resolves_inlined_values(original, *expr);
+        let (resolves, body_start) = self.resolves_inlined_values(original, *expr);
 
         // Only continue trying to insert this replacement into sub-expressions
         // after the first one if the replacement has no side effects:
@@ -79,21 +96,99 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             replacement,
             replacement_can_be_removed: self.expr_can_be_removed_if_unused(&replacement),
             // In `bun run` too: a fold can leave "return f(", which libraries look for in `fn.toString()`.
-            folds: self.options.bundle || self.should_mangle() || is_return_of_operator(original),
+            folds: ((self.options.bundle || self.should_mangle())
+                && (*steps <= MAX_STEPS || is_operator(*expr)))
+                || is_return_of_operator(original),
             resolves,
-            if_body,
+            body_start,
+            steps: *steps,
+            is_limited: decl.value.is_none(),
         };
-        self.substitute_single_use_symbol_in_expr(expr, &mut substitution) == SUCCESS
+        let status = self.substitute_single_use_symbol_in_expr(expr, &mut substitution);
+        *steps = substitution.steps;
+
+        // The value would have been inlined under the operator, had the call not moved in front of that
+        if status != SUCCESS
+            && resolves
+            && self.options.bundle
+            && let Some(value) = &mut decl.value
+            && core::iter::successors(merged_call_arg(original, *expr), first_operand)
+                .any(|it| self.is_use_of(&it, ref_))
+        {
+            self.resolve_inlined_operand(value);
+        }
+        status == SUCCESS
+    }
+
+    #[inline(never)]
+    pub(crate) fn save_original_branch(&mut self, loc: Loc, test: Expr, body: Loc) {
+        let branch = OriginalBranch {
+            loc,
+            body,
+            test_is_operator: (test.data.e_identifier().is_none()).then(|| is_operator(test)),
+        };
+        // Those in the test came first
+        let branches = &mut self.original_branches;
+        let index = match branches.last() {
+            Some(last) if last.loc.start < loc.start => branches.len(),
+            _ => branches.partition_point(|it| it.loc.start < loc.start),
+        };
+        branches.insert(index, branch);
     }
 
     /// Where the source has an operator, the inlined "x" of "a = import(x)" is bundled, "x.y" can be a define and "x(y)" a "require".
     /// Builds depend on that, and on a variable hiding its value from the bundler everywhere else.
-    #[inline]
-    fn resolves_inlined_values(&self, stmt: Stmt, expr: Expr) -> (bool, Option<Loc>) {
-        if !self.options.bundle || !is_operator(expr) {
-            return (is_operator(expr), None);
+    fn resolves_inlined_values(&self, stmt: Stmt, expr: Expr) -> (bool, i32) {
+        let branches = &self.original_branches;
+        if matches!(stmt.data, StmtData::SExpr(_) | StmtData::SIf(_))
+            && let Ok(index) = branches.binary_search_by_key(&stmt.loc.start, |it| it.loc.start)
+            && let Some(branch) = branches.get(index)
+        {
+            let test = match (stmt.data, expr.data) {
+                (StmtData::SExpr(_), ExprData::EBinary(e)) => e.left,
+                (StmtData::SExpr(_), ExprData::EIf(e)) => e.test,
+                _ => expr,
+            };
+            let resolves = (branch.test_is_operator).unwrap_or_else(|| is_operator(test));
+            return (resolves, branch.body.start);
         }
-        resolves_inlined_values_as_written(self.source, stmt, expr)
+        let resolves =
+            is_operator(expr) || (self.should_mangle() && merged_call_arg(stmt, expr).is_some());
+        (resolves, i32::MAX)
+    }
+
+    /// Resolves what was inlined into the start of `expr` while that was not under an operator.
+    /// Returns whether anything was: it comes earlier in the source than its parent.
+    #[inline(never)]
+    fn resolve_inlined_operand(&mut self, expr: &mut Expr) -> bool {
+        let is_evaluated = |it: &&mut Expr| !it.is_primitive_literal();
+        let operand = match &mut expr.data {
+            ExprData::EDot(e) => Some(&mut e.target),
+            ExprData::EIndex(e) => Some(&mut e.target),
+            ExprData::ECall(e) => Some(&mut e.target),
+            ExprData::ENew(e) => Some(&mut e.target),
+            ExprData::EAwait(e) => Some(&mut e.value),
+            ExprData::ESpread(e) => Some(&mut e.value),
+            ExprData::EIf(e) => Some(&mut e.test),
+            ExprData::EBinary(e) if e.op.binary_assign_target() == AssignTarget::None => {
+                Some(&mut e.left)
+            }
+            ExprData::ETemplate(e) => e.parts_mut().first_mut().map(|it| &mut it.value),
+            ExprData::EArray(e) => e.items.iter_mut().find(is_evaluated),
+            ExprData::EObject(e) => (e.properties.iter_mut())
+                .filter_map(|it| it.value.as_mut())
+                .find(is_evaluated),
+            _ => None,
+        };
+        let Some(operand) = operand.filter(|_| self.stack_check.is_safe_to_recurse()) else {
+            return false;
+        };
+        let has_inlined =
+            self.resolve_inlined_operand(operand) || operand.loc.start < expr.loc.start;
+        if has_inlined && let Some(resolved) = self.resolve_after_substitution(*expr) {
+            *expr = resolved;
+        }
+        has_inlined
     }
 
     fn is_use_of(&self, expr: &Expr, ref_: Ref) -> bool {
@@ -101,13 +196,26 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             || self.symbols[id.ref_.inner_index() as usize].link.get().eql(ref_))
     }
 
-    #[inline]
+    #[inline(never)]
     fn substitute_single_use_symbol_in_expr(
         &mut self,
         expr: &mut Expr,
         sub: &mut Substitution,
     ) -> SubstituteStatus {
-        sub.resolves &= sub.if_body != Some(expr.loc);
+        if expr.loc.start >= sub.body_start {
+            sub.resolves = false;
+            sub.is_limited = true;
+        }
+        sub.steps += 1;
+        if sub.is_limited && sub.steps > MAX_STEPS {
+            return FAILURE;
+        }
+
+        // We can always reorder past primitive values
+        if expr.is_primitive_literal() {
+            return Continue(());
+        }
+
         let status = self.substitute_in_operands(expr, sub);
         if status == SUCCESS
             && sub.resolves
@@ -238,6 +346,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::EIdentifier(_) if self.is_use_of(expr, sub.ref_) => {
                 self.ignore_usage(sub.ref_);
                 *expr = sub.replacement;
+                if sub.resolves && self.options.bundle && !is_operator(*expr) {
+                    self.resolve_inlined_operand(expr);
+                }
                 return SUCCESS;
             }
             ExprData::ENew(mut e) => {
@@ -407,6 +518,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 }
             }
             ExprData::ETemplate(mut e) => {
+                // Folding it reads every part
+                sub.steps += e.parts().len();
                 if let Some(tag) = &mut e.tag {
                     self.substitute_single_use_symbol_in_expr(&mut tag.expr, sub)?;
                 }
@@ -417,12 +530,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             _ => {}
         }
 
-        // We can always reorder past primitive values
-        if expr.is_primitive_literal() {
-            return Continue(());
-        }
         if sub.replacement.is_primitive_literal() && self.should_mangle() {
-            sub.resolves = sub.resolves && self.expr_can_be_removed_if_unused(expr);
+            if (sub.resolves || !sub.is_limited) && !self.expr_can_be_removed_if_unused(expr) {
+                sub.resolves = false;
+                sub.is_limited = true;
+            }
             return Continue(());
         }
 
@@ -443,23 +555,24 @@ fn is_operator(expr: Expr) -> bool {
     )
 }
 
-fn is_return_of_operator(stmt: Stmt) -> bool {
-    matches!(stmt.data, StmtData::SReturn(s) if s.value.is_some_and(is_operator))
+/// The argument of "b(a ? c : d)", if that was written as "a ? b(c) : b(d)".
+fn merged_call_arg(stmt: Stmt, expr: Expr) -> Option<Expr> {
+    let call = expr.data.e_call()?;
+    let before_target = stmt.loc.start..call.target.loc.start;
+    (call.args.first().copied()).filter(|arg| before_target.contains(&arg.loc.start))
 }
 
-fn resolves_inlined_values_as_written(
-    source: &Source,
-    stmt: Stmt,
-    expr: Expr,
-) -> (bool, Option<Loc>) {
-    let keyword = source.text_for_range(range_of_identifier(source, stmt.loc));
-    match (keyword, stmt.data, expr.data) {
-        (b"if", StmtData::SExpr(_), ExprData::EBinary(e)) => (
-            e.op == OpCode::BinLogicalOr || is_operator(e.left),
-            Some(e.right.loc),
-        ),
-        (b"if", StmtData::SExpr(_), ExprData::EIf(e)) => (is_operator(e.test), Some(e.yes.loc)),
-        (b"switch", StmtData::SExpr(_) | StmtData::SIf(_), _) => (false, None),
-        _ => (true, None),
+pub(super) fn first_operand(expr: &Expr) -> Option<Expr> {
+    match expr.data {
+        ExprData::EIf(e) => Some(e.test),
+        ExprData::EBinary(e) => Some(e.left),
+        ExprData::EUnary(e) => Some(e.value),
+        ExprData::EDot(e) => Some(e.target),
+        ExprData::EIndex(e) => Some(e.target),
+        _ => None,
     }
+}
+
+fn is_return_of_operator(stmt: Stmt) -> bool {
+    matches!(stmt.data, StmtData::SReturn(s) if s.value.is_some_and(is_operator))
 }

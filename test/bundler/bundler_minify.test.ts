@@ -132,8 +132,29 @@ describe("minified syntax", () => {
     expect(Math.max(...code.split(/[;:]/).map(run => run.split(/\?|\|\|/).length))).toBeLessThan(140);
   });
 
+  test("deeply nested branches do not become one expression", () => {
+    const code = minify(`function f(a) { ${"if (a()) { a();".repeat(70)} ${"}".repeat(70)} }`);
+    expect(code).toMatch(/\bif ?\(/);
+  });
+
   test("a spread stays if it has more items than a call can have arguments", () => {
     expect(minify(`f(...[${Buffer.alloc(2 * 65536, "0,")}])`).slice(0, 8)).toBe("f(...[0,");
+  });
+
+  test.each([
+    ["= 1", "a(x#)", "return [@]"],
+    ["", "x#", "return [@]"],
+    ["= []", "x#", "if (a) a = [@]; return a"],
+    ["= []", "x#", "switch (a) { case String: a = [@] } return a"],
+  ])("only so many of `let x %s` are searched for as `%s` in `%s`", (value, use, stmt) => {
+    const withVariables = (length: number) => {
+      const list = (item: string) => Array.from({ length }, (_, i) => item.replace("#", String(i))).join();
+      return `function f(a) { let ${list(`x# ${value}`)}; ${stmt.replace("@", list(use))} }`;
+    };
+    expect(minify(withVariables(20))).not.toContain("let");
+    const [before, after] = [withVariables(500), minify(withVariables(500))];
+    expect(after).toContain("let");
+    expect(new Function(`${after}; return f(String)`)()).toEqual(new Function(`${before}; return f(String)`)());
   });
 
   test("is not what bun run does", () => {
@@ -2906,6 +2927,43 @@ describe("bundler", () => {
     minifySyntax: true,
     run: { stdout: "bundled1\nbundled2\nrun time\nrun time3\nfalsy" },
   });
+
+  for (const [name, alias, use] of [
+    ["Require", "require", `alias("./x.cjs").WHEN`],
+    ["Define", "process.env", "alias.WHEN"],
+  ]) {
+    const cases = {
+      "const a = @; log(a + 0)": "0",
+      "const a = @; a + 0 && log(1)": "1",
+      "const a = @; const b = [a]; b[0] && log(1)": "1",
+      "const a = @; a ? log(1) : log(0)": "1",
+      "const a = @; if (!a) log(0); else log(1)": "1",
+      "if (!@) log(0); else log(1)": "1",
+      "if (!@) return log(0); else return log(1)": "1",
+      "if (!@) {} else log(1)": "1",
+      "switch (@ + 0) { case -1: log(1) }": "1",
+      "if (@) {} else log(0)": "0",
+      "if (@) { if (log) return log(1) } log(0)": "0",
+    };
+    itBundled(`minify/Inlined${name}FollowsOperatorsOfTheSource`, {
+      files: {
+        "/entry.js": /* js */ `
+          Object.assign(process.env, { WHEN: "0" });
+          ${Object.keys(cases)
+            .map(
+              body => `(log => { const alias = ${alias}; ${body.replace("@", `${use}.indexOf("0")`)} })(console.log);`,
+            )
+            .join("\n")}
+        `,
+        "/x.cjs": `exports.WHEN = "1";`,
+      },
+      runtimeFiles: { "/x.cjs": `exports.WHEN = "0";` },
+      define: { "process.env.WHEN": '"1"' },
+      target: "bun",
+      minifySyntax: true,
+      run: { stdout: Object.values(cases).join("\n") },
+    });
+  }
 
   itBundled("minify/SingleUseInliningKeepsMeaning", {
     files: {

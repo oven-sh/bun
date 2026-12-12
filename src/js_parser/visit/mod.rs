@@ -4,7 +4,7 @@
 
 mod mangle_expr;
 mod mangle_stmts;
-mod substitute;
+pub(crate) mod substitute;
 pub mod visit_binary;
 mod visit_define;
 pub(crate) mod visit_expr;

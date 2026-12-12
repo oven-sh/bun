@@ -262,6 +262,32 @@ impl Loader {
         }
     }
 
+    pub fn is_data(self) -> bool {
+        use Loader::{Json, Json5, Jsonc, Toml, Xml, Yaml};
+        matches!(self, Json | Json5 | Jsonc | Toml | Xml | Yaml)
+    }
+
+    /// The default loader of what `specifier` names. `None`: only the resolver can tell.
+    #[optimize(size)]
+    pub fn of_specifier(specifier: &[u8]) -> Option<Loader> {
+        let name = bun_paths::basename(specifier);
+        if name.starts_with(b"tsconfig.") || name.starts_with(b"jsconfig.") {
+            return Some(Loader::Jsonc);
+        }
+        match &name[bun_core::strings::last_index_of_char(name, b'.')? + 1..] {
+            b"yml" => Some(Loader::Yaml),
+            ext if !ext.iter().all(u8::is_ascii_alphanumeric) => None,
+            ext => Some(Self::from_string(ext).unwrap_or(Loader::File)),
+        }
+    }
+
+    /// `export ... from` leaves a file that is parsed anyway to its own loader, which may allow comments.
+    pub fn is_ignored_by_re_export_of(self, specifier: &[u8]) -> bool {
+        self == Loader::Json
+            && Self::of_specifier(specifier)
+                .is_none_or(|it| it.is_data() || it.is_javascript_like())
+    }
+
     /// The import of a copied file keeps its attributes, like an external one.
     pub fn overridden_by(self, attribute: Option<Loader>) -> Loader {
         attribute.filter(|_| self != Loader::Copy).unwrap_or(self)

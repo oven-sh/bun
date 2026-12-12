@@ -4553,13 +4553,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// JSC has one module for all types of a file but "json", so at run time a re-export keeps
     /// only a `type` that it needs: the file may also be imported as text.
     pub(crate) fn add_re_export_import_record(&mut self, path: &ParsedPath<'a>) -> u32 {
+        let index = self.add_statement_import_record(path);
+        let record = &mut self.import_records.items_mut()[index as usize];
+        record.loader.take_if(|it| {
+            it.is_ignored_by_re_export_of(path.text)
+                || (*it == js_ast::Loader::Json
+                    && (self.define.parsed_extensions.iter()).any(|ext| path.text.ends_with(ext)))
+        });
         if self.options.features.commonjs_at_runtime
-            && let Some(loader) = path.attributes.loader()
-            && loader.is_implied_by_extension(bun_paths::extension(path.text))
+            && (record.loader)
+                .is_none_or(|it| it.is_implied_by_extension(bun_paths::extension(path.text)))
         {
-            return self.add_import_record(ImportKind::Stmt, path.loc, path.text);
+            record.set_attributes(Default::default());
         }
-        self.add_statement_import_record(path)
+        index
     }
 
     pub(crate) fn add_import_record_by_range(

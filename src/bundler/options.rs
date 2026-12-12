@@ -1688,6 +1688,14 @@ impl<'a> BundleOptions<'a> {
             arena,
         )?;
         self.define.drop_labels.clone_from(&self.drop_labels);
+        for ext in (self.transform_options.loaders.iter()).flat_map(|it| &it.extensions) {
+            if (self.loaders.get(&**ext)).is_some_and(|it| it.is_data() || it.is_javascript_like())
+            {
+                let seed = self.define.user_hash.unwrap_or(0);
+                self.define.user_hash = Some(bun_wyhash::hash_with_seed(seed, ext));
+                self.define.parsed_extensions.push(ext.clone());
+            }
+        }
         if self.compile_mode.is_standalone_html() {
             defines::narrow_compile_defines(&mut self.define);
         }

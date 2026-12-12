@@ -818,10 +818,21 @@ describe("bundler", async () => {
           "/node_modules/pkg/a.json": `1`,
           "/test.mjs": `import { a, b, c } from "./out.mjs"; console.log([a, b, c.default].join());`,
         },
-        run: { file: "/test.mjs", runtime: "node", stdout: "1,1,1" },
+        run: { file: "/test.mjs", runtime: target === "bun" && bundling ? "bun" : "node", stdout: "1,1,1" },
       });
     }
   }
+
+  itBundled("bun/external-re-export-of-json-with-comments", {
+    target: "bun",
+    external: ["pkg"],
+    files: { "/entry.js": `export { default } from "pkg/tsconfig.json" with { type: "json" };` },
+    runtimeFiles: {
+      "/node_modules/pkg/tsconfig.json": `{ "a": /* comment */ 1 }`,
+      "/test.js": `import config from "./out.js"; console.log(config.a);`,
+    },
+    run: { file: "/test.js", stdout: "1" },
+  });
 
   itBundled("node/external-import-with-a-type-of-bun", {
     target: "node",

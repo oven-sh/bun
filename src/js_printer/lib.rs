@@ -6654,7 +6654,10 @@ pub(crate) mod __gated_printer {
 
             // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
             if self.dialect == Dialect::BunJs {
-                if let Some(loader) = record.attributes.loader() {
+                // Bun runs a bundle without `add_re_export_import_record`.
+                if let Some(loader) = record.attributes.loader()
+                    && (record.loader.is_some() || !self.options.bundling)
+                {
                     self.print_whitespacer(ws!(b" with { type: "));
                     self.print_string_literal_utf8(loader.type_attribute().as_bytes(), false);
                     self.print_whitespacer(ws!(b" }"));

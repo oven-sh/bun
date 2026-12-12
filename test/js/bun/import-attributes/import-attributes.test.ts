@@ -339,7 +339,11 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
   async function run(files: Record<string, string | Buffer>) {
     using dir = tempDir("import-attributes", files);
     if (mode === "bundle") {
-      await Bun.build({ entrypoints: [path.join(String(dir), "entry.js")], outdir: path.join(String(dir), "out") });
+      await Bun.build({
+        entrypoints: [path.join(String(dir), "entry.js")],
+        outdir: path.join(String(dir), "out"),
+        loader: { ".conf": "json5" },
+      });
     }
     await using proc = Bun.spawn({
       cmd: [bunExe(), ...(mode === "bundle" ? ["out/entry.js"] : [...mode.split(" "), "./entry.js"])],
@@ -364,6 +368,37 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
         "data.abc": `{"a": 1}`,
       }),
     ).toEqual([`{"a": 1}`, { a: 1 }, 1]);
+  });
+
+  test(`type: "json" leaves a re-exported data file to its own loader`, async () => {
+    const names = [
+      "./a.jsonc",
+      "./a.json5",
+      "./a.yaml",
+      "./tsconfig.json",
+      "./tsconfig.base",
+      "#alias",
+      "./a.json",
+      "./a.conf",
+    ];
+    const commented = `// comment\n{ "a": 1, }`;
+    expect(
+      await run({
+        "entry.js": `import * as all from "./middle.js"; import a from "./a.json";
+          console.log(JSON.stringify([Object.values(all), all.a6 === a]));`,
+        "middle.js": names.map((it, i) => `export { default as a${i} } from "${it}" with { type: "json" };`).join(""),
+        "package.json": JSON.stringify({ imports: { "#alias": "./b.jsonc" } }),
+        "a.json": `{ "a": 1 }`,
+        "a.jsonc": commented,
+        "b.jsonc": commented,
+        "a.json5": commented,
+        "a.conf": commented,
+        "bunfig.toml": `[loader]\n".conf" = "json5"`,
+        "a.yaml": `a: 1`,
+        "tsconfig.json": commented,
+        "tsconfig.base.json": commented,
+      }),
+    ).toEqual([names.map(() => ({ a: 1 })), true]);
   });
 
   test("a file is re-exported with the type of its extension and imported as text", async () => {

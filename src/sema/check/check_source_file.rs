@@ -599,7 +599,16 @@ impl<'s> Checker<'_, 's> {
             };
             // A distributed type parameter has the symbol of the type parameter.
             let t = self.types().non_distributed(t);
-            if (type_params.iter().skip(index)).any(|p| self.type_param(file, p) == t) {
+            let Some(referenced) = type_params.iter().find(|&p| self.type_param(file, p) == t)
+            else {
+                continue;
+            };
+            // Type parameters with the same name share a symbol.
+            let symbols = &self.bound(file).type_param_symbol;
+            let symbol = symbols[referenced.idx()];
+            if (type_params.iter().skip(index))
+                .any(|p| p == referenced || symbol.is_some() && symbols[p.idx()] == symbol)
+            {
                 self.error(file, node, 2744, &[]);
             }
         }
@@ -1044,8 +1053,11 @@ impl<'s> Checker<'_, 's> {
             return;
         }
         let type_of_name = self.check_binding_name(file, decl.pat, false);
-        // "Don't validate for-in initializer as it is already an error"
-        if is_in_for_in {
+        // "Don't validate for-in initializer as it is already an error". A later declaration of a name is validated.
+        if is_in_for_in
+            && (!matches!(hir[decl.pat].kind, PatKind::Ident(_))
+                || self.value_declaration_of_variable_name(file, decl.pat) == (file, decl.pat))
+        {
             self.leave_unvisited(file, decl.init);
             return;
         }
@@ -1085,8 +1097,10 @@ impl<'s> Checker<'_, 's> {
             let node = self.hir(file).node(class);
             self.check_object_type_for_duplicate_declarations(file, node, decl.members, true);
             self.check_type_nodes(file, decl.extends_args);
-            // `getBaseConstructorTypeOfClass` checks it.
-            if !self.is_in_flight(Query::BaseConstructor(sym)) {
+            // `getBaseConstructorTypeOfClass` checks it, if this is the first of the classes that share the symbol.
+            if self.extending_declaration(sym) != Some((file, class)) {
+                self.leave_unvisited(file, decl.extends);
+            } else if !self.is_in_flight(Query::BaseConstructor(sym)) {
                 self.check_expression(file, decl.extends);
             }
             self.check_type_arguments_of_base(file, class, sym);

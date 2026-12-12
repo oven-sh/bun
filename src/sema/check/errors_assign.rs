@@ -266,10 +266,10 @@ impl Checker<'_, '_> {
                 ExprKind::Call(_) | ExprKind::New(_) | ExprKind::Await(_)
             );
         // FOR SPEED: without an annotation the variable's type is the widened type of the initializer, except in a
-        // `for`-`of`, where it's the element type.
+        // `for`-`of`, where it's the element type, and in a `for`-`in`.
         if decl.ty.is_none()
             && !is_quick_type_of_signature
-            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } if left == stmt))
+            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } | StmtKind::ForIn { left, .. } if left == stmt))
         {
             return;
         }

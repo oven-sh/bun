@@ -57,3 +57,32 @@ test("b", () => {});
     });
   }
 }
+
+for (const factory of ["async importOriginal => ({ ...(await importOriginal()) })", "async () => ({ ...(await vi.importActual(PATH)) })"]) {
+  test(`require() of what imports a mocked file that imports a mocked file: ${factory}`, async () => {
+    const mock = (path: string) => `vi.mock("${path}", ${factory.replace("PATH", JSON.stringify(path))});\n`;
+    using dir = tempDir("aot-required-mock", {
+      "package.json": "{}\n",
+      "low.ts": `import "./missing.ts";\nexport const low = "low";\n`,
+      "middle.ts": `import { low } from "./low.ts";\nexport const middle = low;\n`,
+      "top.ts": `import { middle } from "./middle.ts";\nexport const top = middle;\n`,
+      "a.test.ts": `import { test, vi } from "bun:test";
+${mock("./middle.ts")}${mock("./low.ts")}test("requires", () => {
+  try {
+    require("./top.ts");
+  } catch (error) {
+    console.log("HEARD", error.name);
+  }
+});
+`,
+    });
+    const [plain, compiled] = await Promise.all([
+      run([bunExe(), "test", "./a.test.ts"], String(dir), bunEnv),
+      run([bunExe(), "test", "--aot", "./a.test.ts"], String(dir), bunEnv),
+    ]);
+    expect(heardIn(plain.stdout)).toEqual(["HEARD TypeError"]);
+    expect(plain.exitCode).toBe(0);
+    expect(heardIn(compiled.stdout)).toEqual(heardIn(plain.stdout));
+    expect(compiled.exitCode).toBe(0);
+  });
+}

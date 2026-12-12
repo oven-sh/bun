@@ -5120,12 +5120,42 @@ impl<'p, 's> Checker<'p, 's> {
         param: &SigParam,
         read: &mut SmallVec<[TypeId; 8]>,
     ) {
-        read.push(param.ty);
-        if let Some((file, declaration)) = param.declaration
-            && let Some(own) = self.mapper_combined_by_instantiate_symbol(sig, param.ty)
-        {
-            let declared = self.type_of_param(file, declaration);
-            self.read_type_arguments_for(declared, own, read);
+        let Some((file, declaration)) = param.declaration else {
+            read.push(param.ty);
+            return;
+        };
+        match self.mapper_combined_by_instantiate_symbol(sig, param.ty) {
+            Some(own) => {
+                read.push(param.ty);
+                let declared = self.type_of_param(file, declaration);
+                self.read_type_arguments_for(declared, own, read);
+            }
+            None if self.could_contain_type_variables(param.ty)
+                && self.sig_declaring_params(sig).is_some_and(|(of, func)| {
+                    of == file && (self.hir(of)[func].params.range()).contains(&declaration.idx())
+                }) =>
+            {
+                read.push(self.type_of_param(file, declaration));
+            }
+            None => read.push(param.ty),
+        }
+    }
+
+    /// The signature that declares the parameters of `sig`, if `sig` has them as they're declared:
+    /// `sig` itself, or the first member of a union signature (`createUnionSignature`). A declared
+    /// signature has no mapper in tsgo. Here it has one of identity pairs, and with it a single
+    /// signature type in a parameter type is its first instantiation. So what a mapper is asked
+    /// for is read from the declared type.
+    fn sig_declaring_params(&self, sig: SigId) -> Option<(FileId, FnId)> {
+        let declaring = match self.types().sig(sig) {
+            SigData::Synth(SynthSig { of, .. }) => *of.first()?,
+            _ => sig,
+        };
+        match *self.types().sig(declaring) {
+            SigData::Decl { file, func, mapper } if !self.is_instantiating(mapper) => {
+                Some((file, func))
+            }
+            _ => None,
         }
     }
 
@@ -5138,13 +5168,20 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(this_type) = self.sig_this_type(sig) else {
             return;
         };
-        read.push(this_type);
         if let Some((file, func, _)) = self.sig_decl(sig)
             && self.hir(file)[func].this_param.is_some()
             && let Some(own) = self.mapper_combined_by_instantiate_symbol(sig, this_type)
         {
+            read.push(this_type);
             let declared = self.type_of_this_parameter(file, func);
             self.read_type_arguments_for(declared, own, read);
+        } else if self.could_contain_type_variables(this_type)
+            && let Some((file, func)) = self.sig_declaring_params(sig)
+            && self.hir(file)[func].this_param.is_some()
+        {
+            read.push(self.type_of_this_parameter(file, func));
+        } else {
+            read.push(this_type);
         }
     }
 
@@ -5161,7 +5198,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Adds to `read` what `own` maps each type parameter in `declared` to.
     fn read_type_arguments_for(
-        &self,
+        &mut self,
         declared: TypeId,
         own: MapperId,
         read: &mut SmallVec<[TypeId; 8]>,

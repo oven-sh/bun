@@ -2451,7 +2451,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             // `MergedTypeMapper.Map`: `m2.Map(m1.Map(t))` for a type parameter.
             let mut pairs = Vec::new();
-            let mentioned = c.params_mentioned_in(ty, &context.params);
+            let (mentioned, has_signatures) = c.params_looked_up_in(ty, &context.params);
             for (&param, _) in context.params.iter().zip(mentioned).filter(|m| m.1) {
                 let first = c.with_return_context(level, |c, returned| {
                     let mapper = c.fixing_mapper(returned, param);
@@ -2467,7 +2467,11 @@ impl<'p, 's> Checker<'p, 's> {
                 pairs.push((param, second));
             }
             context.outer_return_context = Some(clone);
-            let mapper = c.types().mapper(pairs);
+            // As in `fixing_mapper`: a type with signatures is instantiated even so.
+            let mapper = match pairs.is_empty() && has_signatures {
+                true => c.mapper_of_context_not_mentioned_in(ty, true),
+                false => c.types().mapper(pairs),
+            };
             c.instantiate(ty, mapper)
         })
         .unwrap_or(ty)

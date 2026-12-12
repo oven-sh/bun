@@ -1,6 +1,7 @@
 //! Instantiation: substituting type arguments for type parameters.
 
 use super::alias::NewAlias;
+use super::infer::Reach;
 use super::links::FixedMapper;
 use super::*;
 use bun_sort::{SharedSort, SortByNumber};
@@ -44,15 +45,15 @@ impl SkippedInstantiations {
 }
 
 /// `Checker::type_parameters_in` of each type asked about and of each type under one. A type never changes, and refers only
-/// to types created before it.
+/// to types created before it. The second of `ranges` is for `Reach::Lookups`.
 #[derive(Default)]
 pub(super) struct TypeParametersIn {
-    ranges: crate::util::FxHashMap<TypeId, (u32, u32, u32)>,
+    ranges: [crate::util::FxHashMap<TypeId, (u32, u32, u32)>; 2],
     pool: Vec<TypeId>,
 }
 
 impl TypeParametersIn {
-    fn keep(&mut self, found: &TypeParametersUnder) -> (u32, u32, u32) {
+    fn keep(&mut self, found: &TypeParametersUnder, reach: Reach) -> (u32, u32, u32) {
         let from = self.pool.len() as u32;
         for &parameter in found.mentioned.iter() {
             self.pool.push(parameter);
@@ -62,7 +63,7 @@ impl TypeParametersIn {
             self.pool.push(parameter);
         }
         let range = (from, middle, self.pool.len() as u32);
-        self.ranges.insert(found.ty, range);
+        self.ranges[(reach == Reach::Lookups) as usize].insert(found.ty, range);
         range
     }
 }
@@ -892,7 +893,7 @@ impl<'p, 's> Checker<'p, 's> {
         t: TypeId,
         map: fn(&Self, TypeId) -> TypeId,
     ) -> (TypeId, MapperId) {
-        let (from, middle, to) = self.type_parameters_in(t);
+        let (from, middle, to) = self.type_parameters_in(t, Reach::Signatures);
         if from == middle {
             return (t, MapperId::IDENTITY);
         }
@@ -910,26 +911,33 @@ impl<'p, 's> Checker<'p, 's> {
         (self.instantiate(t, mapper), mapper)
     }
 
-    /// Where `TypeParametersIn::pool` lists what `any_type_in(t, true, ..)` meets: from the first number to the second the
+    /// The type parameters that `any_type_in(t, Reach::Lookups, ..)` meets.
+    pub(super) fn type_parameters_looked_up_in(&mut self, t: TypeId) -> &[TypeId] {
+        let (from, middle, _) = self.type_parameters_in(t, Reach::Lookups);
+        &self.type_parameters_in.pool[from as usize..middle as usize]
+    }
+
+    /// Where `TypeParametersIn::pool` lists what `any_type_in(t, reach, ..)` meets: from the first number to the second the
     /// type parameters, in the order in which it first meets them, and from there to the third those that signatures made
-    /// by the checker declare.
-    fn type_parameters_in(&mut self, t: TypeId) -> (u32, u32, u32) {
+    /// by the checker declare. `reach` isn't `Reach::Members`.
+    fn type_parameters_in(&mut self, t: TypeId, reach: Reach) -> (u32, u32, u32) {
         if !self.may_mention_type_parameter(t)
             && self.flags(t) & tf::TYPE_PARAMETER == 0
             && !matches!(self.data(t), TypeData::Synth(_))
         {
             return (0, 0, 0);
         }
-        if let Some(&known) = self.type_parameters_in.ranges.get(&t) {
+        let ranges = (reach == Reach::Lookups) as usize;
+        if let Some(&known) = self.type_parameters_in.ranges[ranges].get(&t) {
             return known;
         }
         let mut signatures: SmallVec<[SigId; 4]> = SmallVec::new();
-        let mut walk = vec![self.begin_listing_type_parameters(t, &mut signatures)];
+        let mut walk = vec![self.begin_listing_type_parameters(t, reach, &mut signatures)];
         loop {
             let innermost = walk.last_mut().unwrap();
             // The last listed first, like `any_type_in`.
             let range = if let Some(part) = innermost.parts.pop() {
-                if let Some(&known) = self.type_parameters_in.ranges.get(&part) {
+                if let Some(&known) = self.type_parameters_in.ranges[ranges].get(&part) {
                     known
                 } else if self.flags(part) & tf::TYPE_PARAMETER != 0 {
                     innermost.note_mentioned(part);
@@ -937,17 +945,17 @@ impl<'p, 's> Checker<'p, 's> {
                 } else if self.may_mention_type_parameter(part)
                     || matches!(self.data(part), TypeData::Synth(_))
                 {
-                    walk.push(self.begin_listing_type_parameters(part, &mut signatures));
+                    walk.push(self.begin_listing_type_parameters(part, reach, &mut signatures));
                     continue;
                 } else {
                     continue;
                 }
             } else {
                 let done = walk.pop().unwrap();
-                let range = self.type_parameters_in.keep(&done);
+                let range = self.type_parameters_in.keep(&done, reach);
                 if walk.is_empty() {
                     #[cfg(debug_assertions)]
-                    self.assert_lists_what_the_walk_meets(t, range);
+                    self.assert_lists_what_the_walk_meets(t, reach, range);
                     return range;
                 }
                 range
@@ -964,6 +972,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn begin_listing_type_parameters(
         &self,
         ty: TypeId,
+        reach: Reach,
         signatures: &mut SmallVec<[SigId; 4]>,
     ) -> TypeParametersUnder {
         let mut under = TypeParametersUnder {
@@ -982,15 +991,15 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if self.may_mention_type_parameter(ty) {
-            self.list_parts(ty, true, &mut under.parts, signatures);
+            self.list_parts(ty, reach, &mut under.parts, signatures);
         }
         under
     }
 
     #[cfg(debug_assertions)]
-    fn assert_lists_what_the_walk_meets(&self, t: TypeId, range: (u32, u32, u32)) {
+    fn assert_lists_what_the_walk_meets(&self, t: TypeId, reach: Reach, range: (u32, u32, u32)) {
         let (mut mentioned, mut own): (Vec<TypeId>, Vec<TypeId>) = Default::default();
-        self.any_type_in(t, true, |part| {
+        self.any_type_in(t, reach, |part| {
             if self.flags(part) & tf::TYPE_PARAMETER != 0 {
                 if !mentioned.contains(&part) {
                     mentioned.push(part);

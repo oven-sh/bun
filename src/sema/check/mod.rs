@@ -137,10 +137,6 @@ pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text};
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
 
-/// A point in the check of a program: the rank of the file that is visited (`Files::rank_of_file`), then a number that
-/// grows with its walk. It's odd where `Checker::note_signatures_resolved` notes a type, and even between two such places.
-type PlaceInCheck = (u32, u32);
-
 /// The state of the checker at a `before_check_in_flow_loop` call.
 #[derive(Copy, Clone)]
 pub(super) struct CheckInFlowLoop {
@@ -407,11 +403,6 @@ pub struct Program<'s> {
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
-    /// Where the check of a file that is checked for good first resolved the signatures of a cloned type parameter's
-    /// function type, or first compared the clone with another one: the lowest place. See `Checker::place_created`.
-    clones_created: Guarded<FxHashMap<TypeId, PlaceInCheck>>,
-    /// See `Program::order_clones_as_created`.
-    orders_clones_as_created: std::sync::atomic::AtomicBool,
     /// For each relation key under which the check of a generator compares two references, where it compares the
     /// generator's type with its return type annotation: the first such generator, by the rank of its file and then by
     /// its position, after that place. Tasks write to this map directly. See `Checker::note_generator_compared`.
@@ -928,8 +919,6 @@ impl<'s> Program<'s> {
             files_reporting_once: Default::default(),
             cycles_met: Default::default(),
             unions_awaited: Default::default(),
-            clones_created: Default::default(),
-            orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
             only_checked_file,
             auto_array_type,
@@ -1065,7 +1054,6 @@ impl<'s> Program<'s> {
         *self.files_reporting_once.get_mut() = Default::default();
         *self.cycles_met.get_mut() = Vec::new();
         *self.unions_awaited.get_mut() = FxHashMap::default();
-        *self.clones_created.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
         *self.circular_constraint_origins_of_transforms.get_mut() = Vec::new();
@@ -1515,7 +1503,6 @@ impl<'s> Program<'s> {
             iterations_asked: Default::default(),
             generators_compared: Vec::new(),
             has_ordered_member_types: false,
-            may_lack_requests: false,
             reported_iteration_requests: Vec::new(),
             iife_resolving: Vec::new(),
             any_signature_reads: 0,
@@ -1541,10 +1528,7 @@ impl<'s> Program<'s> {
             nodes_deferred_in_earlier_files: Default::default(),
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
-            clones_created: Default::default(),
             exporting_modules_built: None,
-            signatures_resolved_by_walk: 0,
-            function_types_resolved_by_walk: Default::default(),
             unions_with_lost_members: 0,
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
@@ -2855,9 +2839,6 @@ pub struct Checker<'p, 's> {
     generators_compared: Vec<(FileId, FnId, u32)>,
     /// `is_asked_no_earlier` has answered from the three during the visit.
     has_ordered_member_types: bool,
-    /// `finds_nothing_more` has tried something during the visit. So the three may have more or fewer requests than if
-    /// the file is checked behind the earlier files.
-    may_lack_requests: bool,
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,
@@ -2872,15 +2853,8 @@ pub struct Checker<'p, 's> {
     unions_awaited: FxHashMap<TypeId, u32>,
     /// What the task adds to `Program::cycles_met` when it commits.
     cycles_met: Vec<(FileId, u64)>,
-    /// What the task adds to `Program::clones_created` with the commit that follows a file. True for a place that
-    /// `place_created` has returned, which never changes after that.
-    clones_created: std::cell::RefCell<FxHashMap<TypeId, (PlaceInCheck, bool)>>,
     /// What the task makes `Program::exporting_modules` with the commit that follows a file. See `exporting_modules`.
     exporting_modules_built: Option<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
-    /// The number of types that `note_signatures_resolved` has noted in the walk of the visited file.
-    signatures_resolved_by_walk: u32,
-    /// The function types among them.
-    function_types_resolved_by_walk: crate::util::FxHashSet<TypeId>,
     /// The number of unions with a member that can't be awaited that were awaited.
     unions_with_lost_members: u32,
     /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.

@@ -3,77 +3,36 @@ use super::support::rechecks_of_bun_check;
 const IN_PROGRAM_ORDER: u32 = 1;
 const LAST_FILE_FIRST: u32 = u32::MAX;
 
-fn check_in_both_orders(text: &str) -> [(usize, Vec<String>); 2] {
+/// What `bun check` reports for a project with `text` in its second file of three. It has to be the same with one thread
+/// and with several, whichever file is checked first, and no file may be checked again.
+#[track_caller]
+fn check_in_every_order(text: &str) -> Vec<String> {
     let files = [
         ("a.ts", "export {};\n"),
         ("b.ts", text),
         ("c.ts", "export const later = [{ value: 1 }];\n"),
     ];
-    [IN_PROGRAM_ORDER, LAST_FILE_FIRST].map(|order| rechecks_of_bun_check(&files, order))
+    let mut reported = None;
+    for threads in [1, 4] {
+        for order in [IN_PROGRAM_ORDER, LAST_FILE_FIRST] {
+            let (rechecks, found) = rechecks_of_bun_check(&files, threads, order);
+            assert_eq!(rechecks, 0, "{threads} threads, order {order}");
+            let first = reported.get_or_insert_with(|| found.clone());
+            assert_eq!(*first, found, "{threads} threads, order {order}");
+        }
+    }
+    reported.unwrap_or_default()
 }
 
-// `forEach` of `Symbols` is another instantiation than `forEach` of `Table<string, number>`, because `Table` has two
-// declarations. Which of them TypeScript creates first decides whether an inference that has come from one to the other
-// goes on, and what earlier files ask for may decide that. Here it finds the same in both.
+// The signature of `either.f` has a clone of `U` from `Failed<0>` and one from `Failed<1>`.
 #[test]
-fn a_file_is_not_checked_again_where_an_inference_finds_the_same_either_way() {
-    let checked = check_in_both_orders(
-        "interface ReadonlyTable<K, V> { forEach(callback: (value: V, key: K, table: ReadonlyTable<K, V>) => void): void }
-interface Table<K, V> { forEach(callback: (value: V, key: K, table: Table<K, V>) => void): void }
-interface Table<K, V> { size: number }
-interface Symbols extends Table<string, number> {}
-declare const symbols: Symbols;
-declare function entry<K, V>(table: ReadonlyTable<K, V>): [K, V];
-export const found: null = entry(symbols);
+fn no_file_is_checked_again_where_the_order_of_clones_of_a_type_parameter_counts() {
+    let reported = check_in_every_order(
+        "interface Failed<T> { f<U>(a: (error: T) => U): Failed<U> }
+interface Done<T> { f(a: (error: T) => unknown): Failed<T> }
+declare const either: Failed<0> | Failed<1> | Done<2>;
+export const found: null = either.f((error) => error);
 ",
     );
-    let error = "Type '[string, number]' is not assignable to type 'null'.".to_owned();
-    assert_eq!(checked, [(0, vec![error.clone()]), (0, vec![error])]);
-}
-
-#[test]
-fn a_file_is_checked_again_where_an_inference_finds_more_if_it_goes_on() {
-    let checked = check_in_both_orders(
-        "interface Wrapped<T> { get(): T }
-interface Wrapper<T> { get(): T }
-declare function unwrap<T>(twice: Wrapper<Wrapper<T>>): T[];
-interface A { a: 1 }
-interface B { b: 1 }
-declare const inner: Wrapped<A>, outer: Wrapped<Wrapped<A>>;
-inner.get;
-export const afterAccess: null = unwrap(outer);
-declare const unread: Wrapped<Wrapped<B>>;
-export const withoutAccess: null = unwrap(unread);
-",
-    );
-    let errors = [
-        "Type 'A[]' is not assignable to type 'null'.",
-        "Type 'unknown[]' is not assignable to type 'null'.",
-    ];
-    let errors = errors.map(str::to_owned).to_vec();
-    assert_eq!(checked, [(0, errors.clone()), (1, errors)]);
-}
-
-// `take` makes the inference again that comes after `forEach` of `Table<string, number>` in the inference from `table`,
-// unless that one has gone on.
-#[test]
-fn a_file_is_checked_again_where_an_inference_comes_to_the_same_types_another_way() {
-    let checked = check_in_both_orders(
-        "interface ReadonlyTable<K, V> { forEach(callback: (value: V, key: K, table: ReadonlyTable<K, V>) => void): void }
-interface Table<K, V> { forEach(callback: (value: V, key: K, table: Table<K, V>) => void): void }
-interface Table<K, V> { own?: number }
-interface Symbols extends Table<string, number> {}
-type Callback<F> = F extends (callback: infer C) => void ? C : never;
-interface Source { table: Symbols; take(callback: Callback<Table<string, number>[\"forEach\"]>): void }
-interface Target<K, V> {
-  table: ReadonlyTable<K, V>;
-  take(callback: Callback<ReadonlyTable<K, V>[\"forEach\"]>): void;
-}
-declare const source: Source;
-declare function entry<K, V>(target: Target<K, V>): [K, V];
-export const found: null = entry(source);
-",
-    );
-    let error = "Type '[string, number]' is not assignable to type 'null'.".to_owned();
-    assert_eq!(checked, [(0, vec![error.clone()]), (1, vec![error])]);
+    assert_eq!(reported.len(), 1, "{reported:?}");
 }

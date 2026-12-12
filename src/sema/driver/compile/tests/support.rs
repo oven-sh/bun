@@ -497,14 +497,19 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
     (walks.into_inner(), codes)
 }
 
-/// How many files `bun check` of the project checks again if its only thread takes them in the order that
-/// `Request::order` says, and what it reports.
-pub(super) fn rechecks_of_bun_check(files: &[(&str, &str)], order: u32) -> (usize, Vec<String>) {
-    let disk = project_disk(files, 1);
+/// How many files `bun check` of the project checks again if its threads take them in the order that `Request::order`
+/// says, and what it reports.
+pub(super) fn rechecks_of_bun_check(
+    files: &[(&str, &str)],
+    threads: usize,
+    order: u32,
+) -> (usize, Vec<String>) {
+    let disk = project_disk(files, threads);
     let config_path = inside(PROJECT, b"tsconfig.json");
     let project = config::load_for_build(&disk, &Session::new(), &config_path);
     let project = project.expect("tsconfig.json cannot be read");
     let request = Request {
+        threads,
         order,
         ..check_request()
     };

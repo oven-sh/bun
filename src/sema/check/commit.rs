@@ -670,11 +670,6 @@ impl View<'_> {
     /// may have found some of that.
     fn hide_commits_of_later_files(&self, file: FileId) -> bool {
         self.hide_since_last_commit(file.0);
-        self.may_have_found_commits_of_later_files(file)
-    }
-
-    /// True if this visit of `file` may have found there what the tasks of later files stored.
-    fn may_have_found_commits_of_later_files(&self, file: FileId) -> bool {
         let ranks = self.numbers.ranks.lock();
         let seen = ranks.iter().take(self.snapshot_of(file) as usize + 1);
         !self.has_hidden_since_pinned.get() && seen.max() > Some(&self.rank.get())
@@ -1177,14 +1172,6 @@ impl<'s> Checker<'_, 's> {
         self.discard_task_unless_first();
     }
 
-    /// True if `discard_task_unless_it_sees_earlier_visits` keeps the task.
-    pub(super) fn sees_earlier_visits(&self, file: FileId) -> bool {
-        let may_see_later_visits =
-            (self.task.view()).is_some_and(|view| view.may_have_found_commits_of_later_files(file));
-        self.task.is_trusted()
-            || !may_see_later_visits && self.is_task_first_at(self.stack.len().saturating_sub(1))
-    }
-
     /// Call where the check of a file only reports something if it's evaluated at that point. A task that finds a result that
     /// follows from it has no reason to evaluate it, and the checks of earlier files may have left such a result.
     pub(super) fn keep_until_checked(&self) {
@@ -1593,9 +1580,8 @@ impl<'s> Checker<'_, 's> {
         // The last round's task commits once, when it ends. See `is_commit_due`. It's never discarded.
         let commits_later = self.task.is_trusted() && !is_last && !self.task.was_discarded();
         let is_kept = commits_later || self.commit(true);
-        // Before the file counts as checked: the task that is first after it reads them.
+        // Before the file counts as checked: the task that is first after it reads it.
         if is_kept && !commits_later {
-            (self.p).note_clones_created(self.clones_created.get_mut());
             self.publish_exporting_modules();
         }
         self.end_evaluations();

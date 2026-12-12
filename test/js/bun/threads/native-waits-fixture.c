@@ -18,6 +18,11 @@ EXPORT void wait_until(const int *word, int value) {
     nap();
 }
 
+EXPORT void arrive_and_wait(int *arrivals_and_flag, void *unused) {
+  __atomic_fetch_add(arrivals_and_flag, 1, __ATOMIC_SEQ_CST);
+  wait_until(arrivals_and_flag + 1, 1);
+}
+
 EXPORT int call_back(const char *text, int times, int (*callback)(const char *)) {
   int sum = 0;
   while (times--)

@@ -315,6 +315,7 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "jitMemoryReservationSize"_s,
         "jsThreadCarriers"_s,
         "jsThreadSpareCarriers"_s,
+        "jsThreadsKeptApart"_s,
         "jsThreadStacksPerCarrier"_s,
         "jsThreadStealDelay"_s,
         "jsThreadTimeSlice"_s,

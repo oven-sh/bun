@@ -84,9 +84,9 @@ impl JsdocFormatter<'_> {
                 false => b"",
             };
             // At the start of the comment, code without a language would lose its fence, and with that what makes it code.
-            let code_end = match prefix {
-                b"" => end_of_fence_without_language(&merged_description).unwrap_or(0),
-                _ => 0,
+            let code_end = match self.options.description_tag {
+                true => 0,
+                false => end_of_fence_without_language(&merged_description).unwrap_or(0),
             };
             let (code, description) = merged_description.split_at(code_end);
             let description = strings::trim_unicode_whitespace_start(description);

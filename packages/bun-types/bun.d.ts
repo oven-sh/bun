@@ -2704,31 +2704,9 @@ declare module "bun" {
     function reverse(ip: string): Promise<string[]>;
 
     /**
-     * Look up the host name of an address and the service name of a port, without blocking a thread
-     *
-     * @example
-     * ```js
-     * import { dns } from 'bun';
-     * console.log(await dns.lookupService('127.0.0.1', 22)); // ["localhost", "ssh"]
-     * ```
-     */
-    function lookupService(address: string, port: number): Promise<[hostname: string, service: string | undefined]>;
-
-    /**
      * The name servers in use, such as `"1.1.1.1"` or `"[::1]:5353"`. `node:dns` uses the same ones.
      */
     function getServers(): string[];
-
-    /**
-     * Replace the name servers, for `node:dns` too
-     *
-     * @example
-     * ```js
-     * import { dns } from 'bun';
-     * dns.setServers([[4, '1.1.1.1', 53], [6, '2606:4700:4700::1111', 53]]);
-     * ```
-     */
-    function setServers(servers: ReadonlyArray<[family: 4 | 6, address: string, port?: number]>): void;
 
     /**
      * **Experimental API**

@@ -35,14 +35,11 @@ expectType(bun_dns.resolveSrv("bun.sh")).is<Promise<dns.SrvRecord[]>>();
 expectType(bun_dns.resolveTlsa("bun.sh")).is<Promise<Bun.dns.TlsaRecord[]>>();
 expectType(bun_dns.resolveTxt("bun.sh")).is<Promise<string[][]>>();
 expectType(bun_dns.reverse("127.0.0.1")).is<Promise<string[]>>();
-expectType(bun_dns.lookupService("127.0.0.1", 22)).is<Promise<[string, string | undefined]>>();
 expectType(bun_dns.getServers()).is<string[]>();
-expectType(
-  bun_dns.setServers([
-    [4, "127.0.0.1"],
-    [6, "::1", 5353],
-  ]),
-).is<void>();
+// @ts-expect-error it answers with a tuple, where node:dns answers with an object
+bun_dns.lookupService;
+// @ts-expect-error it takes tuples, not what getServers() returns
+bun_dns.setServers;
 
 for (const record of await bun_dns.resolveAny("bun.sh")) {
   if (record.type === "TLSA") expectType(record.data).is<ArrayBuffer>();

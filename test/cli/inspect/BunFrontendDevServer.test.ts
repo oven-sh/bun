@@ -435,14 +435,24 @@ describe.if(isPosix)("BunFrontendDevServer inspector protocol", () => {
     `,
     );
 
-    // A rebuild that reads the file in the middle of that write fails. Its event must not reach the next test.
-    let status: number;
-    do {
+    // A rebuild that reads the file in the middle of that write fails. Its event must not reach the next test, so
+    // request the page until the bundle of the fixed file completes. `waitForEvent` bounds the wait.
+    let settled = false;
+    const completed = fixedPromise.finally(() => (settled = true));
+    completed.catch(() => {});
+    let page = { status: 0, body: "" };
+    const requestPage = async () => {
       const response = await fetch(serverUrl.href);
-      await response.blob();
-      status = response.status;
-    } while (status !== 200);
-    await fixedPromise;
+      page = { status: response.status, body: await response.text() };
+    };
+    do await requestPage();
+    while (!settled);
+    await completed.catch(error => {
+      throw new Error(`${error.message}. The page answers ${page.status}: ${page.body}`);
+    });
+    // The last answer can be older than the bundle.
+    if (page.status !== 200) await requestPage();
+    expect({ status: page.status, body: page.status === 200 ? "" : page.body }).toEqual({ status: 200, body: "" });
 
     return errors;
   }

@@ -4232,19 +4232,12 @@ static bool isUncalledMockOfHookInPlaceOfFile(Zig::GlobalObject* globalObject, J
     });
 }
 
-static bool isRequiringMockOfPreload(JSModuleMock* mock)
-{
-    return !mock->isOfHook && !mock->isOfVitest() && mock->importsOriginal;
-}
-
 static bool isMockOfHookBehindLoadedMock(Zig::GlobalObject* globalObject, JSModuleMock* ofPreload, JSModuleMock* mockOfHook, const String& specifier)
 {
-    if (!isRequiringMockOfPreload(ofPreload) || ofPreload->state != JSModuleMock::State::Settled || !mockOfHook->isFromPreload || isBuiltinModuleKey(specifier) || isInNodeModules(specifier))
-        return false;
-    if (!mockOfHook->factory || (mockOfHook->importsOriginal && !mockOfHook->isOfVitest()))
+    if (ofPreload->isOfHook || ofPreload->state != JSModuleMock::State::Settled || !mockOfHook->isFromPreload || isBuiltinModuleKey(specifier) || isInNodeModules(specifier))
         return false;
     auto file = Bun::compiledModuleForPath(specifier);
-    return file && JSC::AOT::isESModule(*file) && JSC::AOT::isMockLoadedInPreload(globalObject, *file) && globalObject->onLoadPlugins.pendingCompiledMocks.containsIf([&](const auto& waiting) { return waiting.second.get() == mockOfHook; });
+    return file && JSC::AOT::isMockLoadedInPreload(globalObject, *file) && globalObject->onLoadPlugins.pendingCompiledMocks.containsIf([&](const auto& waiting) { return waiting.second.get() == mockOfHook; });
 }
 
 // Mirrors packagesToRestore in unmockModule(), for the module of a preload mock.

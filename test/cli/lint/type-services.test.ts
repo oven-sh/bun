@@ -157,3 +157,87 @@ describe("`export *` from a package that the file also requires, and that has ot
     expect([0, names.length]).toContain(errors.length);
   });
 });
+
+// https://github.com/oven-sh/bun/issues/50523
+describe("a rule asks about an import with a type error that no check of the run reports", () => {
+  // `read` returns what `apply` infers from a callback, and every statement of demo.ts has a rule ask for it. Only
+  // demo.ts is linted, so nobody reports the errors of lib.ts, and the first answer is stored for the other
+  // statements. A statement then takes the queries that it takes when lib.ts has no error.
+  const keys = Array.from({ length: 20 }, (_, i) => `k${i}: { a: 1 }`).join(", ");
+  const apply = `const data = { ${keys} };\ndeclare function apply<T>(fn: (c: typeof data) => T): T;\n`;
+  const read = (body: string) => `${apply}export function read() {\n  return apply(c => ${body});\n}\n`;
+  const idOf = (argument: string) => `type R = import("./m").Id<${argument}>;\n`;
+  const noError = read("c.k0.a");
+  const es2022 = { lib: ["es2022"] };
+  const withoutIterables = { target: "es2015", lib: ["es5"] };
+  const called = { ruleName: "no-deprecated", declared: "", statement: "read();\n", flags: [] as string[] };
+  const passed = {
+    ruleName: "no-misused-promises",
+    declared: "declare function take(f: () => void): void;\n",
+    statement: "take(read);\n",
+    flags: ["--type-check"],
+  };
+
+  async function queriesForEachStatement(
+    lib: string,
+    { ruleName, declared, statement, flags }: typeof called,
+    compilerOptions: object,
+  ) {
+    const [few, many] = await Promise.all(
+      [20, 60].map(async statements => {
+        using dir = tempDir("bun-lint-late-error", {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [], ...compilerOptions } }),
+          "m.ts": "export type Id<T> = T;\n",
+          "lib.ts": lib,
+          "demo.ts": 'import { read } from "./lib";\n' + declared + statement.repeat(statements),
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "lint", "--timing", "--threads=1", ...rule(ruleName), ...flags, "demo.ts"],
+          env,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        const summary = /^.*No problems in 1 file/m.exec(stderr)?.[0];
+        return { stdout, summary, queries: Number(/ (\d+) type checker queries/.exec(stderr)?.[1]), exitCode };
+      }),
+    );
+    expect(few).toEqual({ stdout: "", summary: "✓ No problems in 1 file", queries: expect.any(Number), exitCode: 0 });
+    expect(many).toEqual({ ...few, queries: expect.any(Number) });
+    return (many.queries - few.queries) / 40;
+  }
+
+  test.concurrent.each([
+    ["a property that doesn't exist", read("c.k0.missing"), noError, called, es2022],
+    [
+      "a property that doesn't exist, under `@ts-expect-error`",
+      read("\n    // @ts-expect-error\n    c.k0.missing"),
+      noError,
+      called,
+      es2022,
+    ],
+    ["a spread of what isn't iterable", read("[...c.k0]"), noError, called, es2022],
+    [
+      "a name that doesn't exist in the type arguments of `import()`",
+      idOf("{ x: Missing }") + read("(c as unknown as R).x"),
+      "type R = { x: number };\n" + read("(c as unknown as R).x"),
+      called,
+      es2022,
+    ],
+    [
+      "a generator without the global type `Generator`",
+      read("(function* () { yield c.k0; })()"),
+      read("c.k0"),
+      called,
+      withoutIterables,
+    ],
+    ["a property that doesn't exist, with `--type-check`", read("c.k0.missing"), noError, passed, es2022],
+  ])("%s", async (_, withError, withoutError, asked, compilerOptions) => {
+    const [wrong, right] = await Promise.all(
+      [withError, withoutError].map(lib => queriesForEachStatement(lib, asked, compilerOptions)),
+    );
+    expect(right).toBeGreaterThan(0);
+    expect(wrong).toBe(right);
+  });
+});

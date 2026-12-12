@@ -5869,11 +5869,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let checker = boxed_checker(None);
     let (type_checked, only_emitted): (Vec<FileId>, Vec<FileId>) = (to_check.into_iter())
         .partition(|&file| file_work.is_some() || checker.reports_semantic_errors(file));
-    if let Some(work) = file_work {
-        for &file in &type_checked {
-            if (work.requested)(file) == Requested::All && checker.reports_semantic_errors(file) {
-                program.set_check_pending(file);
-            }
+    // The kind of check that `Request::after_file` follows.
+    let wanted = match request.plan_options.skips_file_diagnostics {
+        true => Requested::Types,
+        false => Requested::All,
+    };
+    for &file in &type_checked {
+        let requested = file_work.map_or(wanted, |work| (work.requested)(file));
+        if requested == Requested::All && checker.reports_semantic_errors(file) {
+            program.set_check_pending(file);
         }
     }
     // What `Program.Emit` transforms before any file is checked (`Options::emits_first`), in program order.
@@ -6019,11 +6023,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         rendered.shared_sort_by_as_go(compare_diagnostics);
         found.lock().push(rendered);
-    };
-    // The kind of check that `Request::after_file` follows.
-    let wanted = match request.plan_options.skips_file_diagnostics {
-        true => Requested::Types,
-        false => Requested::All,
     };
     // Only the walk of a file notes where tsgo creates a cloned type parameter, and a checker that is renewed forgets it.
     program.order_clones_as_created(file_work.is_none() && wanted == Requested::All);

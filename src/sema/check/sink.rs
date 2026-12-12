@@ -1011,10 +1011,10 @@ impl Checker<'_, '_> {
         } else if self.is_type_checked
             && self.task.file != Some(callback.file)
             && self.reports_semantic_errors(callback.file)
-            && self.is_error_still_reported_in(callback.file)
+            && self.p.is_check_pending(callback.file)
         {
             // `Emit` runs after every file's check. Here it runs after that of the task's file, and the check of
-            // `callback.file` may still come. Nothing is stored, so it evaluates this itself and calls the callback.
+            // `callback.file` is still to come. Nothing is stored, so it evaluates this itself and calls the callback.
             self.store_nothing_in_progress();
         }
     }
@@ -1232,7 +1232,10 @@ impl Checker<'_, '_> {
         // `GetGlobalDiagnostics` runs after the last `checkSourceFile` and before `Emit` or a baseline writer. Whatever
         // those two are the first to evaluate isn't stored, so the check of a later file that needs it evaluates it
         // again and reports.
-        if self.is_type_checked && diagnostic.file == NOWHERE.0
+        let is_global_reported_too_late = self.is_type_checked
+            && diagnostic.file == NOWHERE.0
+            && self.p.is_any_check_registered();
+        if is_global_reported_too_late
             || self.is_reported_too_late(owner, (diagnostic.file, diagnostic.start))
         {
             return self.store_nothing_in_progress();
@@ -1328,7 +1331,8 @@ impl Checker<'_, '_> {
     /// diagnostics are collected. Here it runs after those of the task's file. Returns true if only
     /// `Emit` or a baseline writer causes a diagnostic at `start` in `file`, another checked file, because no
     /// check requests `owner` or a query in progress in time. The caller then stores no result, so
-    /// the check of a later file that does request it evaluates it and reports.
+    /// the check of a later file that does request it evaluates it and reports. What is resolved on demand at
+    /// `start` only counts if a check reports the type errors of `file`.
     pub(super) fn is_reported_too_late(
         &self,
         owner: Option<Query>,
@@ -1338,7 +1342,7 @@ impl Checker<'_, '_> {
             && file != NOWHERE.0
             && self.task.file != Some(file)
             && self.reports_semantic_errors(file)
-            && (self.bound(file).is_resolved_on_demand(start)
+            && (self.bound(file).is_resolved_on_demand(start) && self.p.is_check_registered(file)
                 || !self.is_requested_by_check_in_time(owner, &self.stack, file))
     }
 

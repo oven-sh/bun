@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b361c28c461916bd1af659d056d0836ae7004213d44ed7ca8411056791c3406b.
+// Written against that file with the SHA-256 81885dc9fba5b3cb0a9d85c59b774fd1121ad5dd68b27a7d7250edc096193ad7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -522,7 +522,7 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   if (USES_THREADS) {
     const { onSpawnedThread } = require("internal/threads");
     const ofEveryThread = {
-      nextTick(cb: TickCallback, ...args: unknown[]) {
+      nextTick(cb: TickCallback, ..._args: unknown[]) {
         if (typeof cb !== "function" || !onSpawnedThread()) return nextTick.$apply(undefined, arguments);
         require("internal/process/next_tick_queue").nextTick.$apply(undefined, arguments);
       },

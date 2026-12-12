@@ -129,8 +129,6 @@ allows src/aot/lower/commonjs/path_comparisons.rs a member of a path that is a p
         b"dirname"
             | b"join"
     )
-allows src/aot/lower/call/assignment_to_new_object.rs a callee that is compared with Object.assign
-    ExprKind::Dot { name, .. } => self.file.queries.atom_bytes(name) == b"__assign",
 allows src/aot/compile/bind_stage.rs a path of a WebAssembly file
     let named = named.filter(|it| files.atoms.bytes(it.1).ends_with(b".wasm"));
 allows src/aot/load/import_functions.rs the callee of a call that makes code from a string
@@ -324,6 +322,43 @@ finds src/aot/modules/quiet_files.rs ==
     PropKey::Name(name) if self.input.files.atoms.bytes(name) == b"get"
 allows src/aot/modules/quiet_files.rs the exports of the module's own parameter
     name == known::exports && self.is_variable(object, CommonJsVariable::Module)
+allows src/aot/load/contents/held_requires.rs the require of the module's own parameter or of import.meta
+    let Some((object, MemberKey::Name(known::require))) = hir.member_key(expression) else {
+        return false;
+    };
+allows src/aot/load/contents/held_requires.rs a member of a function in hand
+    match kind {
+        ExprKind::Dot { obj, name, .. } if obj == value && name == known::bind => {}
+    }
+allows src/aot/load/contents/held_requires.rs the function that a call hands its arguments on to
+    match hir.member_key(callee) {
+        Some((function, MemberKey::Name(known::call))) => {
+            (function, 1)
+        }
+    }
+allows src/aot/load/contents/held_requires.rs a name that a pattern takes out of node:module
+    specifiers.any(|it| it.imported == known::createRequire)
+        || properties.any(|it| matches!(it.key, PropKey::Name(known::createRequire)))
+allows src/aot/load/contents/scan.rs places that may hold a require
+    match kind {
+        ExprKind::Ident(known::require | known::module)
+        | ExprKind::Dot {
+            name: known::require,
+            ..
+        } => self.mentions_of_require.push(expression),
+        ExprKind::Index { .. } => match self.request.hir.member_key(expression) {
+            Some((_, MemberKey::Name(known::require))) => {
+                self.mentions_of_require.push(expression);
+            }
+            Some((_, MemberKey::Name(known::createRequire))) => {
+                self.reads_create_require = true;
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+finds src/aot/load/contents/held_requires.rs ==
+    ExprKind::Dot { name, .. } if name == known::bind => {}
 allows src/sema/import_sites/made_requires.rs members that define accessors
     if name == known::__defineGetter__ || name == known::__defineSetter__);
 allows src/aot/lower/call/written_operands.rs a parent that is written as a prototype

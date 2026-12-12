@@ -73,6 +73,71 @@ describe.each([
   });
 });
 
+test("the code for reads that may be of one element does not grow with the number of their pairs", async () => {
+  async function sizeWith(numberOfTerms: number) {
+    const terms = Array.from({ length: numberOfTerms }, (_, k) => `sum += x[${k}] * y[at + ${k}] * word[i];`);
+    using dir = tempDir("threads-many-aliases", {
+      "main.ts": `
+        const word = new Int32Array(new SharedArrayBuffer(4096)), list: number[] = [];
+        for (let i = 0; i < 1000; i++) list.push(0.5);
+        function kernel(x: number[], y: number[], count: number, at: number) {
+          let sum = 0;
+          for (let i = 0; i < count; i++) { ${terms.join(" ")} }
+          return sum;
+        }
+        const thread = new Thread(() => { if (word[1000]) list[word[0]] = 1; });
+        word[1] = 1;
+        let sum = 0;
+        for (let round = 0; round < 100; round++) sum += kernel(list, [list, list][word[0]], 20 + (word[0] & 1), word[1] & 7);
+        console.log(sum);
+        thread.join();
+        export {};`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    expect(await run(bunExe(), "compile", join(String(dir), "main.ts"), "--outfile", executable)).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await run(executable)).toEqual({ stdout: `${25 * numberOfTerms}\n`, stderr: "", exitCode: 0 });
+    return Bun.file(executable).size;
+  }
+  const [few, many] = await Promise.all([sizeWith(2), sizeWith(300)]);
+  expect(many - few).toBeLessThan(2_000_000);
+}, 120_000);
+
+describe("a preempted loop", () => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-preempted-loops", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const source = join(import.meta.dir, "compiled-preempted-loops-fixture.js");
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  const env = { ...preemptedOnOneVM, BUN_JSC_jsThreadTimeSlice: "200", BUN_JSC_logJSThreadScheduler: "1" };
+
+  // One at a time: for each preemption the monitor needs a core.
+  test.each(["growth", "shrinking", "kind", "hole", "resize", "detach", "own length", "stores"])(
+    "stays in its typed copy until another Thread of the VM changes what it reads: %s",
+    async name => {
+      const { stdout, stderr, exitCode } = await runWith(env, executable, name);
+      expect(stdout).toBe("ok\n");
+      expect(Number(/(\d+) bursts resumed/.exec(stderr)?.[1])).toBeGreaterThan(10);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("does not make the owner of its list lock for later stores", async () => {
+    const { stdout, stderr, exitCode } = await runWith(env, executable, "later stores");
+    expect(stdout).toBe("ok\n");
+    expect(Number(/(\d+) locks by stubs/.exec(stderr)?.[1])).toBeLessThan(100_000);
+    expect(exitCode).toBe(0);
+  });
+});
+
 test("a call of a method that is assigned to a prototype is compiled once", async () => {
   const source = (calls: number) => `
     function Counter() {

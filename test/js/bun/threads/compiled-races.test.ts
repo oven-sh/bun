@@ -5,8 +5,10 @@ import { totalmem } from "node:os";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 
-async function run(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+const run = (...cmd: string[]) => runWith({}, ...cmd);
+
+async function runWith(env: Record<string, string>, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
@@ -28,12 +30,12 @@ async function dirForExecutable(name: string, files: Record<string, string>) {
   };
 }
 
-async function compileAndRun(text: string, args: string[] = [], flags: string[] = []) {
+async function compileAndRun(text: string, args: string[] = [], flags: string[] = [], env = {}) {
   using dir = await dirForExecutable("threads-compiled-races", { "races.js": text });
   const executable = join(String(dir), isWindows ? "races.exe" : "races");
   const source = join(String(dir), "races.js");
   expect(await run(bunExe(), "compile", ...flags, source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
-  return await run(executable, ...args);
+  return await runWith(env, executable, ...args);
 }
 
 test("random operations race", async () => {
@@ -438,6 +440,23 @@ test.concurrent(
 );
 
 test.concurrent(
+  "a thread that has no property caches yet asks instanceof and then changes a prototype",
+  async () => {
+    const result = await compileAndRun(`
+    class Item {}
+    const above = {}, values = [new Proxy({}, {}), Object.create(above)];
+    console.log(new Thread(() => {
+      const isItem = values[process.argv.length >> 9] instanceof Item;
+      Object.freeze(above);
+      return isItem;
+    }).join());
+  `);
+    expect(result).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "proof checks test the order of keys inside a shared operation",
   async () => {
     const program = `
@@ -536,6 +555,93 @@ test.concurrent.each([
   `;
     const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
     expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent.each([
+  ["bind()", "a => a + i - i", "x.bind(null, j)() === j", `mine["p" + (i & 3)] = i`],
+  ["a spread", "[1, 1]", "((a, b) => a === b)(...x)", "mine[Symbol.iterator] = function* () { yield 2; yield 2; }"],
+  ["Object.assign()", "new Item()", "Object.assign(x, { a: j, c: j }) === x", "Object.setPrototypeOf(mine, above)"],
+  ["a run of stores", "new Item()", "(x.b = j, x.c = j, true)", "Object.setPrototypeOf(mine, above)"],
+])(
+  "proof checks allow another thread to change an object behind the test for %s",
+  async (_, made, use, change) => {
+    const program = `${onFourThreads}
+    class Item { a = 1; }
+    const above = { c: 1 };
+    const make = i => ${made};
+    const holder = { value: make(0) };
+    console.log(onFourThreads(() => {
+      let wrong = 0;
+      for (let i = 0; i < ${isDebug || isASAN ? 2000 : 40_000}; i++) {
+        const mine = holder.value = make(i);
+        for (let j = 0; j < 20; j++) {
+          const x = holder.value;
+          if (!(${use})) wrong++;
+        }
+        ${change};
+      }
+      return wrong;
+    }).join());
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent.each(["mine[0] + mine.length !== 3", "seen.has(mine) || (i < 3 && !seen.add(mine))"])(
+  "proof checks allow another thread to change a list that was just published: %s",
+  async isWrong => {
+    const program = `${onFourThreads}
+    const holder = { value: [1, 1] };
+    console.log(onFourThreads(id => {
+      const seen = new Set();
+      let wrong = 0, delay = 1;
+      for (let i = 0; i < ${isDebug || isASAN ? 10_000 : 100_000}; i++) {
+        if (id & 1) {
+          holder.value[Symbol.iterator] = null;
+          continue;
+        }
+        const mine = holder.value = [1, 1];
+        // A loop would make the compiler forget what it knows of the list.
+        ${Array(100).fill("delay = Math.sqrt(delay + 1);").join(" ")}
+        if (delay > 0 && (${isWrong})) wrong++;
+      }
+      return wrong;
+    }).join());
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "proof checks allow a reader to settle a striped table that a loop is searching",
+  async () => {
+    const program = `${onFourThreads}
+    import { heapStats } from "bun:jsc";
+    function make() {
+      const map = new Map();
+      for (let key = 0; key < 100; key++) map.set(key, 1);
+      return map;
+    }
+    const maps = Array.from({ length: 100 }, () => new Thread(make).join());
+    console.log(heapStats().objectTypeCounts.StripedTable > 0);
+    console.log(onFourThreads(() => {
+      let total = 0;
+      for (const map of maps) {
+        for (let key = 0; key < ${isDebug || isASAN ? 1000 : 20_000}; key++) if (map.has(key)) total += map.get(key);
+        for (const value of map.values()) total += value;
+      }
+      return total;
+    }).join());
+  `;
+    const env = { BUN_JSC_contendedWritesToStripeMap: "1" };
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"], env);
+    expect(result).toEqual({ stdout: "true\n20000,20000,20000,20000\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );

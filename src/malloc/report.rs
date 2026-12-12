@@ -63,8 +63,8 @@ pub(crate) enum Misuse {
 #[inline(never)]
 pub(crate) fn misuse(what: Misuse, address: usize) -> ! {
     // The panic allocates, perhaps with a lock held for which a turn at the commons waits.
-    if commons::ENABLED && os::tls::get().is_started() {
-        os::tls::get().stop_sharing_slabs();
+    if commons::ENABLED {
+        crate::mi_thread_stop_sharing_slabs();
     }
     let what = match what {
         Misuse::NotLive => "double free or use of a freed block",

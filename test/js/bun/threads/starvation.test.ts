@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 
@@ -66,4 +66,171 @@ test.concurrent.skipIf(isWindows)("waiting Threads leave the program its file de
   expect(
     await run(["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", bunExe(), "--useJSThreads", "-e", source]),
   ).toEqual(done);
+});
+
+const countIn = (log: string, what: string) =>
+  Number(
+    log
+      .match(new RegExp(`(\\d+) ${what}`, "g"))
+      ?.at(-1)
+      ?.split(" ")[0],
+  );
+
+test.concurrent("nobody spins for work while long-running Threads use every core", async () => {
+  const source = `
+    const state = { isOver: 0, isOld: 0 };
+    new Thread(() => {
+      for (const start = performance.now(); !Atomics.load(state, "isOver"); )
+        if (performance.now() - start > 150 && !Atomics.exchange(state, "isOld", 1)) Atomics.notify(state, "isOld");
+    });
+    Atomics.wait(state, "isOld", 0);
+    for (let i = 0; i < 100; i++) Atomics.wait(state, "isOver", 0, 1);
+    Atomics.store(state, "isOver", 1);`;
+  const env = { WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadsKeptApart: "16", BUN_JSC_logJSThreadScheduler: "1" };
+  const { stderr, exitCode } = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(countIn(stderr, "spins")).toBeLessThan(50);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("a Thread that joins its children in order is left the next of them", async () => {
+  const source = `
+    const state = { step: 0, first: 0 };
+    new Thread(() => {
+      const oldest = new Thread(() => {
+        Atomics.store(state, "step", 1);
+        Atomics.notify(state, "step");
+        while (Atomics.load(state, "step") < 2);
+        for (const end = performance.now() + 10; performance.now() < end; );
+        Atomics.wait(state, "first", 0);
+      });
+      for (const i of [1, 2, 3]) new Thread(() => (Atomics.compareExchange(state, "first", 0, i), Atomics.notify(state, "first")));
+      Atomics.wait(state, "step", 0);
+      Atomics.store(state, "step", 2);
+      oldest.join();
+    }).join();
+    console.log(state.first);`;
+  const env = {
+    BUN_JSC_jsThreadCarriers: "1",
+    BUN_JSC_jsThreadsKeptApart: "16",
+    BUN_JSC_jsThreadTimeSlice: "60000000",
+  };
+  // Nothing tells the oldest that its parent has got into join(), so an attempt can come too early. Stealing in order always gives 1.
+  let result;
+  for (let attempts = 10; attempts-- && (!result || result.stdout === "1\n");)
+    result = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(result).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("waiters of one VM go on in their order, with a timeout or without", async () => {
+  const source = `
+    const [state, order] = [{ waiting: 0, gate: 0 }, []];
+    const wait = () => {
+      const place = Atomics.add(state, "waiting", 1);
+      if (place === 5) return void Atomics.notify(state, "gate");
+      Atomics.wait(state, "gate", 0, place === 2 ? 1e9 : Infinity);
+      order.push(place);
+    };
+    await Promise.all(Array.from({ length: 6 }, () => new Thread(wait).asyncJoin()));
+    console.log(order.join());`;
+  const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_maxJSThreads: "1", BUN_JSC_jsThreadTimeSlice: "60000000" };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual({
+    stdout: "0,1,2,3,4\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("Threads that queue up for a Lock do not each get a VM", async () => {
+  const source = `
+    const lock = new Lock();
+    const hold = () => lock.hold(() => { for (const end = performance.now() + 1; performance.now() < end; ); });
+    await Promise.all(Array.from({ length: 200 }, () => new Thread(hold).asyncJoin()));`;
+  const env = {
+    WTF_numberOfProcessorCores: "4",
+    BUN_JSC_jsThreadsKeptApart: "512",
+    BUN_JSC_jsThreadTimeSlice: "60000000",
+    BUN_JSC_logJSThreadScheduler: "1",
+  };
+  const { stderr, exitCode } = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(countIn(stderr, "carriers")).toBeLessThan(50);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("a Thread starts behind many that want a Lock whose holder waits for it", async () => {
+  const source = `
+    const [lock, state] = [new Lock(), { hasRun: 0 }];
+    const threads = Array.from({ length: 20 }, () => new Thread(() => lock.hold(() => Atomics.wait(state, "hasRun", 0))));
+    new Thread(() => (Atomics.store(state, "hasRun", 1), Atomics.notify(state, "hasRun")));
+    await Promise.all(threads.map(thread => thread.asyncJoin()));
+    console.log("done");`;
+  const env = {
+    WTF_numberOfProcessorCores: "4",
+    BUN_JSC_jsThreadsKeptApart: "512",
+    BUN_JSC_jsThreadTimeSlice: "60000000",
+  };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual(done);
+});
+
+test.concurrent("Threads that want no Lock come to run side by side while others queue up for one", async () => {
+  const source = `
+    const [lock, state] = [new Lock(), { started: 0, running: 0, isOver: 0 }];
+    const spin = ms => { for (const end = performance.now() + ms; performance.now() < end; ); };
+    const contend = () => { for (Atomics.add(state, "started", 1); !Atomics.load(state, "isOver"); ) lock.hold(() => spin(1)); };
+    for (let i = 0; i < 10; i++) new Thread(contend);
+    while (Atomics.load(state, "started") < 10) await Bun.sleep(1);
+    const work = () => {
+      if (Atomics.add(state, "running", 1) === 5) Atomics.store(state, "isOver", 1);
+      Atomics.wait(state, "isOver", 0, 2);
+      Atomics.sub(state, "running", 1);
+    };
+    while (!Atomics.load(state, "isOver")) await Promise.all(Array.from({ length: 8 }, () => new Thread(work).asyncJoin()));
+    console.log("done");`;
+  const env = { WTF_numberOfProcessorCores: "8", BUN_JSC_jsThreadsKeptApart: "512", BUN_JSC_jsThreadTimeSlice: "5000" };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual(done);
+});
+
+describe.each([1, 2, 8])("with %d cores and every VM behind a Lock", cores => {
+  async function medianTimeOfTurns(timeSlice: number, ...args: string[]) {
+    const env = {
+      WTF_numberOfProcessorCores: `${cores}`,
+      BUN_JSC_jsThreadsKeptApart: "512",
+      BUN_JSC_jsThreadTimeSlice: `${timeSlice * 1000}`,
+      // Or join() would run the new Thread itself.
+      BUN_JSC_useJSThreadInlineJoin: args.includes("joins") ? "0" : "1",
+    };
+    const result = await run(
+      [bunExe(), "--useJSThreads", join(import.meta.dir, "starvation-lock-fixture.js"), ...args],
+      env,
+    );
+    expect(result).toEqual({ stdout: expect.stringContaining(`"turns":7,`), stderr: "", exitCode: 0 });
+    return JSON.parse(result.stdout).medianTime;
+  }
+
+  const sleepers = [
+    ["a Thread", "joins"],
+    ["a Thread", "waits for"],
+    ["main", "joins"],
+    ["main", "waits for"],
+  ];
+
+  // With such a slice nothing is ever overdue.
+  test.concurrent.each(sleepers)("%s holds it and %s a new Thread, which starts at once", async (holder, need) => {
+    await medianTimeOfTurns(60_000, holder, need);
+  });
+
+  // The rest one at a time, since they keep cores busy.
+  test.each([...sleepers, ["a Thread", "spins for"]])(
+    "%s holds it and %s a new Thread, while another computes",
+    async (holder, need) => {
+      await medianTimeOfTurns(2, holder, need, "computes");
+    },
+  );
+
+  // A turn that is held up takes at least 50 slices. On one core so does any start beside a Thread that forks, Lock or not.
+  if (cores > 1) {
+    test("the holder is not held up in each turn", async () => {
+      const slice = isDebug || isASAN ? 25 : 10;
+      expect(await medianTimeOfTurns(slice, "a Thread", "waits for", "computes", "forks")).toBeLessThan(45 * slice);
+    });
+  }
 });

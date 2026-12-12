@@ -478,9 +478,12 @@ pub extern "C" fn mi_thread_share_slabs() {
 }
 
 /// For a thread that will keep writing to its next blocks. A core prefetches the lines next to those that it uses, which
-/// takes them from the thread whose they are.
+/// takes them from the thread whose they are. It takes no lock.
 pub fn mi_thread_stop_sharing_slabs() {
-    thread::Thread::current().inspect(|it| it.stop_sharing_slabs());
+    let me = os::tls::get();
+    if me.is_started() {
+        me.stop_sharing_slabs();
+    }
 }
 
 /// Gives the system the free memory in the calling thread's pages.

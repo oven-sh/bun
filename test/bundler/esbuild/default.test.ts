@@ -5010,10 +5010,21 @@ describe.concurrent("bundler", () => {
     onAfterBundle(api) {
       expect(api.readFile("/out.js").match(/(?<=\[)delete.*?(?=\](, \[|\)))/g)).toEqual([
         `delete 0, delete b["c"], delete b?.c`,
-        `delete 0, delete e["f"], delete e?.f`,
+        `delete globalThis.ident, delete e["f"], delete e?.f`,
         `delete dot.chain, delete h["i"], delete h?.i`,
       ]);
     },
+  });
+  itBundled("default/DefineDeleteTargetInStrictMode", {
+    files: {
+      "/entry.js": /* js */ `
+        export let local = globalThis.local = globalThis.foo = 1
+        console.log(delete window.foo, typeof foo, delete a.local, globalThis.local, delete a.hot, delete a.nan)
+      `,
+    },
+    define: { "window.foo": "foo", "a.local": "local", "a.hot": "import.meta.hot", "a.nan": "NaN" },
+    target: "bun",
+    run: { stdout: "true undefined true 1 true true" },
   });
   itBundled("default/KeepNamesTreeShaking", {
     minifyIdentifiers: true,

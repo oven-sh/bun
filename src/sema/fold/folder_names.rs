@@ -552,7 +552,10 @@ impl<'s> Folder<'_, 's> {
         }
         Some(match value {
             DefineValue::Constant(constant) => self.decide(e, Decision::Constant(constant)),
-            DefineValue::GlobalPath([_]) if self.is_delete_operand(e) => {
+            DefineValue::GlobalPath([_])
+                if self.is_delete_operand(e)
+                    && self.bound.runtime.binding_of_defined_path(e) != Binding::Free =>
+            {
                 self.decide(e, Decision::Constant(Constant::Number(0.0)))
             }
             DefineValue::GlobalPath(path) => self.decide(e, Decision::GlobalPath(path)),

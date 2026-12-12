@@ -93,11 +93,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         flags: DefineFlags,
         used_as: UsedAs,
     ) -> bool {
-        // Only a property can be deleted, and "delete a" or "delete undefined" is an error in strict mode
-        if used_as == UsedAs::DeleteTarget
-            && !matches!(value, DefineExpr::Parts(parts) if parts.len() > 1)
-        {
-            *e = self.new_expr(E::Number::new(0.0), e.loc);
+        if used_as == UsedAs::DeleteTarget {
+            *e = (self.instantiate_delete_target(e.loc, value))
+                .unwrap_or_else(|| self.new_expr(E::Number::new(0.0), e.loc));
             return true;
         }
         let new = self.instantiate_define_expr(e.loc, value, used_as);
@@ -110,6 +108,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         *e = new;
         true
+    }
+
+    /// Only a property can be deleted, and "delete a" or "delete undefined" is an error in strict mode.
+    #[cold]
+    fn instantiate_delete_target(&mut self, loc: Loc, value: &'a DefineExpr) -> Option<Expr> {
+        let DefineExpr::Parts(parts) = value else {
+            return None;
+        };
+        if parts.len() > 1 {
+            return Some(self.instantiate_define_expr(loc, value, UsedAs::DeleteTarget))
+                .filter(|it| !matches!(it.data, Data::ESpecial(E::Special::HotDisabled)));
+        }
+        let id = self.instantiate_define_expr(loc, value, UsedAs::Value);
+        let name = self.arena.alloc_slice_copy(self.unbound_name(&id)?);
+        Some(self.instantiate_define_parts(loc, &[b"globalThis", name], UsedAs::DeleteTarget))
     }
 
     /// "console.log.bind(console)" => "(() => {}).bind(console)". Any other call below a dropped path is dropped.

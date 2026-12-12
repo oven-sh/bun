@@ -24,4 +24,4 @@ for (const remove of [() => delete held.fixed, () => delete held["fixed"], () =>
   console.log(remove(), "fixed" in held);
 }
 globalThis.a = { free: 1, local: 2 };
-console.log(delete a.free, delete a.local, globalThis.a, free, local);
+console.log(delete a.free, delete a.local, globalThis.a, typeof free, local);

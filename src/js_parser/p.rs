@@ -5332,7 +5332,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// The name of the global variable that `expr` reads.
-    fn unbound_name(&self, expr: &Expr) -> Option<&'a [u8]> {
+    pub(crate) fn unbound_name(&self, expr: &Expr) -> Option<&'a [u8]> {
         let js_ast::ExprData::EIdentifier(id) = expr.data else {
             return None;
         };

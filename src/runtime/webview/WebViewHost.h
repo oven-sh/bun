@@ -9,6 +9,7 @@
 #include <wtf/RefCounted.h>
 #include <wtf/Ref.h>
 #include <wtf/text/WTFString.h>
+#include <wtf/URL.h>
 
 namespace Bun {
 
@@ -57,6 +58,10 @@ public:
 
     // Delegate IMP / block callbacks — fire inside CFRunLoop.
     void onNavigationFinished();
+    void onProvisionalNavigationStarted();
+    void onNavigationCommitted();
+    // type is a _WKSameDocumentNavigationType.
+    void onSameDocumentNavigation(long type);
     void onNavigationFailed(const WTF::String& err);
     void onEvalComplete(id result, id error);
     void onScreenshotComplete(id nsimage, id error);
@@ -73,10 +78,20 @@ private:
     void doNativeClick(float x, float y, uint8_t button, uint8_t modifiers, uint8_t clickCount);
 
     uint32_t m_viewId = 0;
+    void reportNavigation();
+    void traversalStarted(const WTF::String& from, bool back);
     // One-at-a-time: the parent's WriteBarrier slot enforces serialization
     // (INVALID_STATE on overlap), and the block correlation in ObjCRuntime
     // (single m_evalTarget) requires it.
     bool m_navPending = false;
+    // A document load is before its commit, or between its commit and its finish. Its finish ends the pending navigate().
+    bool m_provisionalLoading = false;
+    bool m_documentLoading = false;
+    // What the pending navigate() loads, as WebKit parsed it.
+    WTF::URL m_navTargetUrl;
+    // Where the last goBack() or goForward() goes, until a commit follows it.
+    WTF::String m_traversalUrl;
+    bool m_traversalIsBack = false;
     bool m_evalPending = false;
     bool m_screenshotPending = false;
     // Stashed by screenshotIPC; read by onScreenshotComplete to pick the

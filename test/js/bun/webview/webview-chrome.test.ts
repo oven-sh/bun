@@ -1086,6 +1086,548 @@ it("chrome: onNavigated fires with committed URL", async () => {
   expect(urls[urls.length - 1]).toContain("data:text/html");
 });
 
+// A local server for the navigation-event tests below: http:// pages get
+// real history entries, fragments, subframes and the back-forward cache,
+// which data: URLs do not exercise the same way.
+function navServer() {
+  // Some tests register an unload handler to keep a page out of the
+  // back-forward cache. Newer Chrome lets a page do that only with this header.
+  const htmlHeaders = { "content-type": "text/html; charset=utf-8", "permissions-policy": "unload=(self)" };
+  const page = (body: string) => new Response(body, { headers: htmlHeaders });
+  // /late.gif answers once this resolves. holdImages() replaces it with a
+  // promise the test releases, so a load event waits for the test.
+  // holdDocuments() does the same for /slow-doc, so its commit waits, and
+  // says when the server has the request.
+  let imagesReleased: Promise<void> = Promise.resolve();
+  let documentsReleased: Promise<void> = Promise.resolve();
+  let documentRequested = () => {};
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === "/outer") return page('<title>outer</title><iframe src="/inner"></iframe>');
+      if (path === "/inner") return page("<title>inner</title>inner");
+      // An SPA router rewriting the URL while the document is still loading.
+      if (path === "/spa") return page("<title>SPA</title><script>history.replaceState({}, '', '/app/home')</script>");
+      // A document whose load event trails its commit: the image holds it back.
+      if (path === "/slow-load") return page('<title>slow-load</title><img src="/late.gif">');
+      // A page that adds an <iframe> once it has loaded. The main frame reports
+      // a stop of its own when that iframe has finished.
+      if (path === "/adds-iframe") {
+        return page(
+          "<title>adds-iframe</title><script>addEventListener('load', () => document.body.append(Object.assign(document.createElement('iframe'), { src: '/inner' })))</script>",
+        );
+      }
+      // A document that cuts its own load short: no load event fires for it.
+      if (path === "/stops-itself") {
+        return page('<title>stops-itself</title><img src="/late.gif"><script>window.stop()</script>');
+      }
+      // The same, and it then goes to /target.
+      if (path === "/stop-redirect") {
+        return page("<title>stop-redirect</title><script>window.stop(); location.href = '/target'</script>");
+      }
+      // A page that reloads itself when it comes back from the back-forward cache.
+      if (path === "/reloads-on-restore") {
+        return page(
+          "<title>reloads-on-restore</title><script>addEventListener('pageshow', e => { if (e.persisted) location.reload(); })</script>",
+        );
+      }
+      // A hashchange handler that is busy for a moment, goes to /target, and stays busy.
+      if (path === "/leaves-on-hash") {
+        return page(
+          "<title>leaves-on-hash</title><script>const busy = ms => { const end = performance.now() + ms; while (performance.now() < end); }; addEventListener('hashchange', () => { busy(5); location.href = '/target'; busy(50); })</script>",
+        );
+      }
+      // A frameset: the renderer loads a document for a #fragment navigation.
+      if (path === "/frameset") {
+        return page('<title>frameset</title><frameset cols="100%"><frame src="/inner"></frameset>');
+      }
+      // A document that commits when the test lets the server answer.
+      // no-store: a history traversal asks the server again, not the HTTP cache.
+      if (path === "/slow-doc") {
+        documentRequested();
+        await documentsReleased;
+        return new Response('<title>slow-doc</title><img src="/late.gif">', {
+          headers: { ...htmlHeaders, "cache-control": "no-store" },
+        });
+      }
+      if (path === "/late.gif") {
+        await imagesReleased;
+        return new Response("GIF89a", { headers: { "content-type": "image/gif", "cache-control": "no-store" } });
+      }
+      return page(`<title>T${path}</title><body>${path}</body>`);
+    },
+  });
+  return {
+    server,
+    base: `http://127.0.0.1:${server.port}`,
+    holdImages() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      imagesReleased = promise;
+      return resolve;
+    },
+    holdDocuments() {
+      const released = Promise.withResolvers<void>();
+      const requested = Promise.withResolvers<void>();
+      documentsReleased = released.promise;
+      documentRequested = requested.resolve;
+      return { requested: requested.promise, release: released.resolve };
+    },
+    [Symbol.dispose]: () => void server.stop(true),
+  };
+}
+
+it("chrome: onNavigated fires once per main-frame commit; an iframe's navigation does not count", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const seen: string[] = [];
+  view.onNavigated = (url: string) => seen.push(url.replace(srv.base, ""));
+  await view.navigate(srv.base + "/outer");
+  // The <iframe src=/inner> commits its own Page.frameNavigated, with
+  // frame.parentId set. It must neither fire the callback nor replace view.url.
+  expect(seen).toEqual(["/outer"]);
+  expect(view.url).toBe(srv.base + "/outer");
+  expect(view.title).toBe("outer");
+  // An iframe added after the load commits before its own load event, so its
+  // Page.frameNavigated has been handled by the time this evaluate resolves.
+  const frameCount = await view.evaluate(`new Promise(resolve => {
+    const frame = document.createElement("iframe");
+    frame.onload = () => resolve(frames.length);
+    frame.src = "/late";
+    document.body.append(frame);
+  })`);
+  expect(frameCount).toBe(2);
+  expect(seen).toEqual(["/outer"]);
+  expect(view.url).toBe(srv.base + "/outer");
+});
+
+it("chrome: view.url keeps the #fragment", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/page#frag");
+  // Chrome reports the fragment in frame.urlFragment, separate from frame.url.
+  expect(view.url).toBe(srv.base + "/page#frag");
+  expect(await view.evaluate("location.href")).toBe(srv.base + "/page#frag");
+});
+
+it("chrome: same-document navigations settle and update view.url", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/doc");
+  const seen: string[] = [];
+  view.onNavigated = (url: string) => seen.push(url.replace(srv.base, ""));
+
+  // Only the fragment differs: Chrome answers Page.navigate and then sends
+  // Page.navigatedWithinDocument, never Page.loadEventFired.
+  await view.navigate(srv.base + "/doc#section");
+  expect(view.url).toBe(srv.base + "/doc#section");
+  expect(view.loading).toBe(false);
+
+  // history.pushState from the page: view.url follows, and onNavigated does
+  // not fire for a commit that the page made.
+  await view.evaluate("history.pushState({}, '', '/pushed?x=1#h'), 0");
+  expect(view.url).toBe(srv.base + "/pushed?x=1#h");
+  expect(seen).toEqual(["/doc#section"]);
+
+  // Back across the pushState entry is a same-document history traversal.
+  await view.goBack();
+  expect(view.url).toBe(srv.base + "/doc#section");
+  expect(await view.evaluate("location.pathname + location.hash")).toBe("/doc#section");
+  await view.goForward();
+  expect(view.url).toBe(srv.base + "/pushed?x=1#h");
+  expect(view.title).toBe("T/doc");
+
+  expect(seen).toEqual(["/doc#section", "/doc#section", "/pushed?x=1#h"]);
+});
+
+it("chrome: a #fragment navigate() resolves while an iframe the page added finishes", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const failed: string[] = [];
+  view.onNavigationFailed = (e: Error) => void failed.push(e.message);
+  await view.navigate(srv.base + "/adds-iframe");
+  // Each iframe finishes around the navigation behind it, and the main frame
+  // then reports that it stopped loading. That stop can land between Chrome's
+  // answer and the commit. It does not end the navigation: the commit does.
+  for (let i = 0; i < 10; i++) {
+    await view.evaluate("document.body.append(Object.assign(document.createElement('iframe'), { src: '/inner' })), 0");
+    await view.navigate(srv.base + "/adds-iframe#n" + i);
+    expect(view.url).toBe(srv.base + "/adds-iframe#n" + i);
+  }
+  expect({ failed, loading: view.loading }).toEqual({ failed: [], loading: false });
+});
+
+it("chrome: a #fragment navigate() on a frameset page loads the document and settles", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/frameset");
+  // Chrome's reply says same-document, then the renderer loads the page again.
+  await view.navigate(srv.base + "/frameset#x");
+  expect({ url: view.url, title: view.title, loading: view.loading }).toEqual({
+    url: srv.base + "/frameset#x",
+    title: "frameset",
+    loading: false,
+  });
+});
+
+it("chrome: a replaceState while the document loads does not settle navigate() early", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/first");
+  const seen: [string, boolean][] = [];
+  view.onNavigated = (url: string) => seen.push([url.replace(srv.base, ""), view.loading]);
+  // /spa's inline script calls history.replaceState before the load event.
+  // That commit is the page's own: view.url follows it, and navigate() still
+  // waits for the load, so the title is known and loading is false once it
+  // resolves.
+  await view.navigate(srv.base + "/spa");
+  expect({ url: view.url, title: view.title, loading: view.loading, seen }).toEqual({
+    url: srv.base + "/app/home",
+    title: "SPA",
+    loading: false,
+    seen: [["/spa", true]],
+  });
+  // A later pushState by the loaded page is its own navigation again, and a
+  // cross-document goBack() after it still waits for the old page.
+  await view.evaluate("history.pushState({}, '', '/app/next'), 0");
+  await view.goBack(); // same-document: /app/next -> /app/home
+  expect({ url: view.url, title: view.title }).toEqual({ url: srv.base + "/app/home", title: "SPA" });
+  await view.goBack(); // cross-document: back to /first
+  expect({ url: view.url, title: view.title, seen: seen.slice(1).map(([url]) => url) }).toEqual({
+    url: srv.base + "/first",
+    title: "T/first",
+    seen: ["/app/home", "/first"],
+  });
+});
+
+it("chrome: a cross-document goBack() waits for the load when the page being left calls replaceState()", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/slow-load");
+  // An unload handler keeps the page out of the back-forward cache, so the
+  // traversal loads it again.
+  await view.evaluate("addEventListener('unload', () => {}), 0");
+  await view.navigate(srv.base + "/leaving");
+  // A router that saves its scroll position as the page goes away. Chrome has
+  // answered the traversal by then, so this commit lands behind the reply. It
+  // is the page's own and must not end goBack() before the target has loaded.
+  await view.evaluate("addEventListener('beforeunload', () => history.replaceState({ scroll: 1 }, '')), 0");
+  const release = srv.holdImages();
+  const committed = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  view.onNavigated = (url: string) => {
+    seen.push(url.replace(srv.base, ""));
+    if (url === srv.base + "/slow-load") committed.resolve();
+  };
+  const started = view.goBack();
+  // The target has committed and its image is held: goBack() is still pending.
+  await committed.promise;
+  const whileHeld = await Promise.race([started.then(() => "goBack() settled"), view.evaluate("document.readyState")]);
+  expect(whileHeld).not.toBe("goBack() settled");
+  release();
+  await started;
+  expect({
+    url: view.url,
+    title: view.title,
+    readyState: await view.evaluate("document.readyState"),
+    seen,
+  }).toEqual({ url: srv.base + "/slow-load", title: "slow-load", readyState: "complete", seen: ["/slow-load"] });
+  // The slot is free, and a navigation inside the loaded document ends on its commit.
+  await view.navigate(srv.base + "/slow-load#done");
+  expect(view.url).toBe(srv.base + "/slow-load#done");
+});
+
+it("chrome: a cross-document goBack() is not ended by a #fragment change of the page being left", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/slow-doc");
+  // An unload handler keeps the page out of the back-forward cache, and
+  // no-store keeps it out of the HTTP cache, so the traversal asks the server.
+  await view.evaluate("addEventListener('unload', () => {}), 0");
+  await view.navigate(srv.base + "/leaving");
+  // A page that rewrites its fragment all the time (a scroll spy). Chrome
+  // answers the traversal at once and commits it when the server has answered,
+  // so these commits land in between. They are same-document commits, like a
+  // traversal's own can be, but they do not land on the entry it asked for.
+  await view.evaluate("setInterval(() => location.replace('#n' + performance.now()), 5), 0");
+  const held = srv.holdDocuments();
+  const fragments: string[] = [];
+  let releaseAt = Infinity;
+  view.addEventListener("Page.navigatedWithinDocument", () => {
+    if (fragments.push(view.url.replace(srv.base, "")) === releaseAt) held.release();
+  });
+  const started = view.goBack();
+  // The server has the request for /slow-doc, so Chrome has answered the
+  // traversal. The server answers when three more of those commits have
+  // arrived behind that. None ends goBack(): the final state is the target
+  // document, loaded, not a /leaving#n fragment.
+  await held.requested;
+  releaseAt = fragments.length + 3;
+  await started;
+  expect({
+    url: view.url,
+    title: view.title,
+    readyState: await view.evaluate("document.readyState"),
+    sawFragment: fragments.some(u => u.startsWith("/leaving#n")),
+  }).toEqual({ url: srv.base + "/slow-doc", title: "slow-doc", readyState: "complete", sawFragment: true });
+});
+
+// The script of #48010 with a data: URL in place of example.com.
+it("chrome: navigate() to another #fragment of the current page resolves", async () => {
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const page = html("<title>doc</title><p id=one>one</p><p id=two>two</p>");
+  await view.navigate(page + "#one");
+  await view.navigate(page + "#two");
+  expect(view.url).toBe(page + "#two");
+  expect(await view.evaluate("location.hash")).toBe("#two");
+  // The slot is free again.
+  await view.navigate(page + "#one");
+  expect({ url: view.url, title: view.title, loading: view.loading }).toEqual({
+    url: page + "#one",
+    title: "doc",
+    loading: false,
+  });
+});
+
+// A new tab is at about:blank, so about:blank#x is a same-document navigation.
+it("chrome: the first navigate() of a view to about:blank#x resolves", async () => {
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate("about:blank#x");
+  expect({ url: view.url, loading: view.loading }).toEqual({ url: "about:blank#x", loading: false });
+});
+
+it("chrome: a constructor url of about:blank#x settles", async () => {
+  const navigated = Promise.withResolvers<string>();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200, url: "about:blank#x" });
+  view.onNavigated = navigated.resolve;
+  view.onNavigationFailed = navigated.reject;
+  expect(await navigated.promise).toBe("about:blank#x");
+  // Chrome answers in order, so the title fetch that ends the navigation has
+  // its reply when this resolves, and the slot is free for the next one.
+  expect(await view.evaluate("location.href")).toBe("about:blank#x");
+  expect({ url: view.url, loading: view.loading }).toEqual({ url: "about:blank#x", loading: false });
+  await view.navigate(html("<title>next</title>"));
+  expect(view.title).toBe("next");
+});
+
+// Polls the page until the expression gives the value. False after 2000 round trips.
+async function pageReaches(view: InstanceType<typeof Bun.WebView>, expression: string, value: unknown) {
+  for (let i = 0; i < 2000; i++) if ((await view.evaluate(expression)) === value) return true;
+  return false;
+}
+
+// Puts the view on /slow-load through a load that the page starts. The image
+// of that document is held, so it has committed and has not fired its load
+// event when this returns. Returns what releases the image.
+async function pageStartsSlowLoad(view: InstanceType<typeof Bun.WebView>, srv: ReturnType<typeof navServer>) {
+  await view.navigate(srv.base + "/first");
+  const release = srv.holdImages();
+  const committed = Promise.withResolvers<void>();
+  view.onNavigated = (url: string) => {
+    if (url === srv.base + "/slow-load") committed.resolve();
+  };
+  await view.evaluate("location.href = '/slow-load', 0");
+  await committed.promise;
+  // Chrome loads the document again for a #fragment navigation that comes
+  // right behind the commit. One round trip later it stays in the document.
+  await view.evaluate("1");
+  return release;
+}
+
+it("chrome: a #fragment navigate() on a document that still loads waits for its load", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const release = await pageStartsSlowLoad(view, srv);
+  const started = view.navigate(srv.base + "/slow-load#x");
+  // The page is at #x, and navigate() is still pending.
+  expect(await pageReaches(view, "location.hash", "#x")).toBe(true);
+  const whileHeld = await Promise.race([
+    started.then(() => "navigate() settled"),
+    view.evaluate("document.readyState"),
+  ]);
+  expect(whileHeld).toBe("interactive");
+  release();
+  await started;
+  expect({
+    url: view.url,
+    title: view.title,
+    loading: view.loading,
+    readyState: await view.evaluate("document.readyState"),
+  }).toEqual({ url: srv.base + "/slow-load#x", title: "slow-load", loading: false, readyState: "complete" });
+});
+
+it("chrome: goBack() over a same-document entry of a document that still loads waits for its load", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const release = await pageStartsSlowLoad(view, srv);
+  const seen: string[] = [];
+  view.onNavigated = (url: string) => void seen.push(url.replace(srv.base, ""));
+  await view.evaluate("history.pushState({}, '', '/slow-load#a'), 0");
+  const started = view.goBack();
+  // The page is back at /slow-load, and goBack() is still pending.
+  expect(await pageReaches(view, "location.hash", "")).toBe(true);
+  const whileHeld = await Promise.race([started.then(() => "goBack() settled"), view.evaluate("document.readyState")]);
+  expect(whileHeld).toBe("interactive");
+  release();
+  await started;
+  expect({ url: view.url, seen, readyState: await view.evaluate("document.readyState") }).toEqual({
+    url: srv.base + "/slow-load",
+    seen: ["/slow-load"],
+    readyState: "complete",
+  });
+});
+
+// Chrome loads "#a:~:text=b" with the directive and drops it from the
+// document's URL. A history entry keeps it, and the commit of a traversal
+// onto that entry does not have it.
+it("chrome: view.url is location.href for a text directive, and goBack() onto its entry resolves", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const hrefs: [string, string][] = [];
+  const record = async () => void hrefs.push([view.url, (await view.evaluate("location.href")) as string]);
+  await view.navigate(srv.base + "/p#a:~:text=p");
+  await record();
+  await view.navigate(srv.base + "/p#b:~:text=p");
+  await record();
+  await view.navigate(srv.base + "/p#:~:text=p");
+  await record();
+  await view.navigate(srv.base + "/q#:~:text=q");
+  await record();
+  await view.navigate(srv.base + "/q#end");
+  await view.goBack();
+  await record();
+  await view.goBack();
+  await record();
+  expect(hrefs.map(([url]) => url.replace(srv.base, ""))).toEqual(["/p#a", "/p#b", "/p", "/q", "/q", "/p"]);
+  for (const [url, href] of hrefs) expect(url).toBe(href);
+});
+
+// Chrome escapes a backslash in the JSON of its events and replies.
+it("chrome: view.url is location.href for a URL that Chrome has to escape", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/q#a\\b");
+  const loaded = [view.url, await view.evaluate("location.href")];
+  await view.navigate(srv.base + "/q#c\\d");
+  const sameDocument = [view.url, await view.evaluate("location.href")];
+  await view.goBack();
+  expect({ loaded, sameDocument, back: view.url }).toEqual({
+    loaded: [srv.base + "/q#a\\b", srv.base + "/q#a\\b"],
+    sameDocument: [srv.base + "/q#c\\d", srv.base + "/q#c\\d"],
+    back: srv.base + "/q#a\\b",
+  });
+});
+
+// window.stop() cuts the load of the document short: it is complete and
+// fires no load event. The main frame reports that it stopped loading.
+it("chrome: navigate() to a document that stops its own load resolves", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const release = srv.holdImages();
+  await view.navigate(srv.base + "/stops-itself");
+  expect({ url: view.url, title: view.title, loading: view.loading }).toEqual({
+    url: srv.base + "/stops-itself",
+    title: "stops-itself",
+    loading: false,
+  });
+  // A navigation inside that document ends on its commit.
+  await view.navigate(srv.base + "/stops-itself#x");
+  expect(view.url).toBe(srv.base + "/stops-itself#x");
+  release();
+});
+
+// The page leaves the document of a navigation at the moment that ends it: a
+// stop of the frame, or a restore from the back-forward cache. The document it
+// goes to continues the navigation, and the load of that one ends it.
+it("chrome: a navigation ends on a loaded document when the page leaves as it ends", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const state = () => view.evaluate("location.pathname + ' ' + document.readyState");
+  await view.navigate(srv.base + "/stop-redirect");
+  const afterStop = await state();
+  await view.navigate(srv.base + "/reloads-on-restore");
+  await view.navigate(srv.base + "/b");
+  await view.goBack();
+  const afterRestore = await state();
+  expect({ afterStop, afterRestore }).toEqual({
+    afterStop: "/target complete",
+    afterRestore: "/reloads-on-restore complete",
+  });
+  // The slot is free, and a navigation inside the document ends on its commit.
+  await view.navigate(srv.base + "/reloads-on-restore#done");
+  expect(view.url).toBe(srv.base + "/reloads-on-restore#done");
+});
+
+// Chrome answers the title fetch behind the commit with an error when the
+// document is gone by then. That does not reject the navigation.
+it("chrome: a #fragment navigate() resolves when a hashchange handler leaves the document", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/leaves-on-hash");
+  const seen: string[] = [];
+  const failed: string[] = [];
+  view.onNavigated = (url: string) => void seen.push(url.replace(srv.base, ""));
+  view.onNavigationFailed = (e: Error) => void failed.push(e.message);
+  await view.navigate(srv.base + "/leaves-on-hash#go");
+  expect(await pageReaches(view, "location.pathname + ' ' + document.readyState", "/target complete")).toBe(true);
+  expect({ first: seen[0], failed }).toEqual({ first: "/leaves-on-hash#go", failed: [] });
+});
+
+it("chrome: view.title is the text of the title, not its JSON", async () => {
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(html('<meta charset="utf-8"><title>Caf\u00e9 \u2014 "q" \\ z</title>'));
+  expect(view.title).toBe('Caf\u00e9 \u2014 "q" \\ z');
+});
+
+it("chrome: goBack() to a page restored from the back-forward cache resolves", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  await view.navigate(srv.base + "/a#top");
+  await view.navigate(srv.base + "/b");
+  const seen: string[] = [];
+  view.onNavigated = (url: string) => seen.push(url.replace(srv.base, ""));
+  // Chrome restores /a from its back-forward cache: Page.frameNavigated
+  // arrives with type "BackForwardCacheRestore" and no load event follows.
+  // (If this Chrome build decides not to cache the page, it is a regular
+  // load and the expectations are the same.)
+  await view.goBack();
+  expect(view.url).toBe(srv.base + "/a#top");
+  expect(view.title).toBe("T/a");
+  expect(view.loading).toBe(false);
+  expect(await view.evaluate("document.title")).toBe("T/a");
+  await view.goForward();
+  expect(view.url).toBe(srv.base + "/b");
+  expect(view.title).toBe("T/b");
+  expect(seen).toEqual(["/a#top", "/b"]);
+});
+
+// Chrome also keeps a page in its back-forward cache that has not loaded yet.
+// Restored, it goes on loading, and goBack() ends with its load event. (A
+// Chrome that does not cache the page loads it again, with the same result.)
+it("chrome: goBack() onto a page that was cached before it had loaded waits for its load", async () => {
+  using srv = navServer();
+  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  const release = await pageStartsSlowLoad(view, srv);
+  await view.navigate(srv.base + "/other");
+  const committed = Promise.withResolvers<void>();
+  view.onNavigated = (url: string) => {
+    if (url === srv.base + "/slow-load") committed.resolve();
+  };
+  const started = view.goBack();
+  // The page is back and its image is held: goBack() is still pending.
+  await committed.promise;
+  const whileHeld = await Promise.race([started.then(() => "goBack() settled"), view.evaluate("document.readyState")]);
+  expect(whileHeld).not.toBe("goBack() settled");
+  release();
+  await started;
+  expect({ url: view.url, title: view.title, readyState: await view.evaluate("document.readyState") }).toEqual({
+    url: srv.base + "/slow-load",
+    title: "slow-load",
+    readyState: "complete",
+  });
+});
+
 it("chrome: press() dispatches keydown/keyup pair", async () => {
   await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
   // Listeners in the HTML so they're live before any press. evaluate() wraps

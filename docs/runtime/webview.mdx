@@ -194,6 +194,10 @@ await view.navigate("file:///path/to/index.html");
 
 `navigate()` resolves when the main frame's `load` event fires. After it resolves, `view.url` and `view.title` reflect the new page, and `view.loading` is `false`.
 
+A URL that only adds or changes the `#fragment` of the current page stays in the same document, and the browser fires no `load` event for it. `navigate()` then resolves when the browser has moved to the new URL. If the document is still loading at that time, `navigate()` resolves when that load ends. If the browser loads the document again instead (Chrome does for a frameset page), `navigate()` resolves after that load. If the page cancels the navigation (a Navigation API handler that calls `preventDefault()`), `navigate()` does not resolve.
+
+With the Chrome backend the same applies to `goBack()` and `goForward()` over an entry that the main frame made in the current document, such as a `#fragment` entry or a `history.pushState()` entry. `goBack()` and `goForward()` onto a page that Chrome kept whole in its back-forward cache resolve when Chrome has restored it.
+
 If the navigation fails (DNS failure, connection refused, invalid URL), the promise rejects with an `Error` describing the failure.
 
 Only one navigation may be in flight per view at a time. Calling `navigate()` while another is pending throws `ERR_INVALID_STATE` synchronously.
@@ -223,6 +227,8 @@ view.onNavigationFailed = error => {
 ```
 
 These fire **before** the corresponding `navigate()` promise settles, so by the time `await view.navigate(...)` returns, your callback has already run. Set to `null` to remove.
+
+`onNavigated` fires when the main frame goes to a document, and for a navigation inside the document that the view starts. It does not fire for a navigation inside an `<iframe>`, or for a `history.pushState()`, `history.replaceState()` or fragment change that the page makes. With the Chrome backend `view.url` follows those changes of the page.
 
 ---
 
@@ -573,7 +579,7 @@ Operations on **different views** are fully independent and run in parallel — 
 
 | Property             | Type                                             | Description                                                                                 |
 | -------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `url`                | `string` _(readonly)_                            | The current URL. Updated when a navigation completes. Empty string before first navigation. |
+| `url`                | `string` _(readonly)_                            | The main frame's URL and its `#fragment` as of the last navigation. Empty before the first. |
 | `title`              | `string` _(readonly)_                            | The page's `<title>`. Updated when a navigation completes.                                  |
 | `loading`            | `boolean` _(readonly)_                           | `true` while a navigation is in flight.                                                     |
 | `onNavigated`        | `((url: string, title: string) => void) \| null` | Fires after each successful navigation, before the `navigate()` promise resolves.           |
@@ -583,7 +589,7 @@ Operations on **different views** are fully independent and run in parallel — 
 
 | Method                         | Returns                                             | Description                                                                                                     |
 | ------------------------------ | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `navigate(url)`                | `Promise<void>`                                     | Load a URL. Resolves on the main frame's `load` event.                                                          |
+| `navigate(url)`                | `Promise<void>`                                     | Load a URL. Resolves on the main frame's `load` event. A `#fragment` change resolves without one.               |
 | `evaluate(script)`             | `Promise<unknown>`                                  | Run a JS expression in the page and return its JSON-serialized result.                                          |
 | `screenshot(options?)`         | `Promise<Blob \| Buffer \| string \| {name, size}>` | Capture the viewport. See [Screenshots](#screenshots).                                                          |
 | `click(x, y, options?)`        | `Promise<void>`                                     | Native click at viewport coordinates.                                                                           |

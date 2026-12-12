@@ -971,7 +971,17 @@ impl QuicSession {
                 // streams (RFC 9000 s10.2.1). Raw QUIC only.
                 if remote && self.with_state(|st| st.graceful_close == 1) && !self.is_http() {
                     stream.suppress_announce();
-                    stream.close_raw_silently();
+                    let close_waits = if let Some((_, code, _)) = self.pending_graceful.get() {
+                        *code == 0 && self.has_opened_stream()
+                    } else {
+                        self.close_after_streams.get() && self.deferred_close.get().is_some()
+                    };
+                    if close_waits {
+                        // No CONNECTION_CLOSE yet, and raw QUIC has no GOAWAY that stops new streams.
+                        stream.refuse();
+                    } else {
+                        stream.close_raw_silently();
+                    }
                     return Ok(());
                 }
                 if remote && stream.is_announce_suppressed() {
@@ -1662,11 +1672,13 @@ impl QuicSession {
     }
 
     fn apply_graceful_close(&self, app: bool, code: u64, reason: Vec<u8>) {
-        if self.is_http() && !app && code == 0 && self.has_opened_stream() {
-            // RFC 9114 §5.2. lsquic can't send a GOAWAY until the handshake creates the
-            // control stream. An opened stream proves the handshake finished.
-            if let Some(c) = self.conn() {
-                c.going_away();
+        if code == 0 && self.has_opened_stream() {
+            if self.is_http() {
+                // RFC 9114 §5.2. lsquic can't send a GOAWAY until the handshake creates the
+                // control stream. An opened stream proves the handshake finished.
+                if let Some(c) = self.conn() {
+                    c.going_away();
+                }
             }
             self.close_after_streams.set(true);
             self.deferred_close
@@ -1711,12 +1723,12 @@ impl QuicSession {
         Ok(())
     }
 
-    /// True if lsquic has opened a stream. Like Node, pending streams don't delay a graceful close.
+    /// True if lsquic has opened a stream that script can have. Like Node, pending streams don't delay a graceful close.
     fn has_opened_stream(&self) -> bool {
         self.streams.get().iter().any(|&(_, s)| {
             // SAFETY: pointers in `streams` are unregistered before their
             // owner is destroyed (registry invariant).
-            unsafe { !(*s).is_pending() }
+            unsafe { !(*s).is_pending() && !(*s).is_announce_suppressed() }
         })
     }
 

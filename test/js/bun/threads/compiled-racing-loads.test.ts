@@ -25,3 +25,4 @@ async function expectToPass(name: string) {
 }
 
 test.each(["testIsRepeated", "testIsRepeatedBehindLoad", "testIsRepeatedBehindCall"])("%s", expectToPass);
+test("loadIsUsedBehindNextLoad", () => expectToPass("loadIsUsedBehindNextLoad"));

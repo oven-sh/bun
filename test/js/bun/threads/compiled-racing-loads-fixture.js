@@ -40,6 +40,13 @@ const cases = [
     if (a.zero) return;
     if (a.state === 5 && stateOf(b, b.zero) !== 5 && a.state === 5) fail();
   },
+  function loadIsUsedBehindNextLoad(a, b) {
+    b.state = 5;
+    if (a.zero) return;
+    const first = a.state;
+    const second = b.state;
+    if (first !== 5 && second === 5) fail();
+  },
 ];
 
 const name = process.argv[2];

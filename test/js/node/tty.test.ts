@@ -684,6 +684,9 @@ describe.concurrent("stdio in a terminal", () => {
   }
   const eol = isWindows ? "\r\n" : "\n";
   const STATUS_CONTROL_C_EXIT = 0xc000013a;
+  // A destroy() releases the reader with any listeners gone, and with an error.
+  const destroys = ["removeAllListeners().destroy()", `on("error", () => {}).destroy(new Error("mine"))`];
+  const releases = ["pause()", "unref()", "destroy()", ...destroys];
 
   describe("raw mode", () => {
     const rawReadScript = `process.stdin.setRawMode(true); process.stdin.setEncoding("utf8"); forwardData(process.stdin);`;
@@ -738,7 +741,7 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData("kept");
     });
 
-    it.each(["pause()", "unref()", "destroy()"])("%s lets the process exit during a raw read", async call => {
+    it.each(releases)("%s lets the process exit during a raw read", async call => {
       await using child = await spawnChild(
         `${rawReadScript} await settleEventLoop(); process.stdin.${call}; control.end();`,
       );
@@ -792,7 +795,7 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData(text + eol);
     });
 
-    it.each(["pause()", "unref()", "destroy()"])("%s lets the process exit during a line read", async call => {
+    it.each(releases)("%s lets the process exit during a line read", async call => {
       await using child = await spawnChild(
         `${lineReadScript} await settleEventLoop(); process.stdin.${call}; control.end();`,
       );
@@ -969,6 +972,27 @@ describe.concurrent("stdio in a terminal", () => {
     expect(await child.receive()).toBe("resumed");
     child.type("two\r");
     await child.expectData(isRaw ? "two\r" : `two${eol}`);
+  });
+
+  it.each(destroys)("a subprocess reads the input after %s", async call => {
+    await using child = await spawnChild(
+      `
+        forwardData(process.stdin);
+        await settleEventLoop();
+        process.stdin.${call};
+        const grandchild = Bun.spawn([process.execPath, "grandchild.js"], { stdio: ["inherit", "pipe", "inherit"] });
+        for await (const chunk of grandchild.stdout) send(["grandchild", String(Buffer.from(chunk))]);
+        await grandchild.exited;
+        control.end();
+      `,
+      {
+        "grandchild.js": `process.stdin.once("data", chunk => process.stdout.write(chunk, () => process.exit(0))); process.stdout.write("ready|");`,
+      },
+    );
+    await child.expectData("ready|", "grandchild");
+    child.type("one\r");
+    await child.expectData(`one${eol}`, "grandchild");
+    expect(await child.proc.exited).toBe(0);
   });
 
   it("readline edits a line and ends on Ctrl+D", async () => {

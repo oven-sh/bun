@@ -1994,6 +1994,45 @@ it.skipIf(isWindows)(
   },
 );
 
+// A recursive `Dir` does not enter a symlink to a directory (dir.test.ts) and shares the walker of readdir.
+// Every recursive readdir of node enters it.
+// Windows: the thread-pool walker opens a subdirectory with `no_follow` (`readdir_open` in node_fs.rs) and does not
+// enter a junction. The sync walker does, so the forms differ there.
+it.skipIf(isWindows)("readdir({ recursive: true }) enters a symlink to a directory in every form", async () => {
+  using dir = tempDir("readdir-recursive-symlink-follow", {
+    "root/inside.txt": "x",
+    "root/sub/a.txt": "x",
+    "outside/secret.txt": "x",
+  });
+  const root = join(String(dir), "root");
+  fs.symlinkSync(join(String(dir), "outside"), join(root, "link"));
+  fs.symlinkSync("inside.txt", join(root, "filelink"));
+  const below = (entry: string | Dirent) =>
+    typeof entry === "string" ? entry : relative(root, join(entry.parentPath, entry.name));
+
+  const names = { recursive: true } as const;
+  const dirents = { recursive: true, withFileTypes: true } as const;
+  const viaCallback = (options: typeof names | typeof dirents) => {
+    const { promise, resolve, reject } = Promise.withResolvers<(string | Dirent)[]>();
+    fs.readdir(root, options as typeof names, (err, entries) => (err ? reject(err) : resolve(entries)));
+    return promise;
+  };
+  const found = {
+    "readdirSync": readdirSync(root, names),
+    "readdir(cb)": await viaCallback(names),
+    "promisify(readdir)": await promisify(fs.readdir)(root, names),
+    "promises.readdir": await promises.readdir(root, names),
+    "readdirSync withFileTypes": readdirSync(root, dirents),
+    "readdir(cb) withFileTypes": await viaCallback(dirents),
+    "promisify(readdir) withFileTypes": await promisify(fs.readdir)(root, dirents),
+    "promises.readdir withFileTypes": await promises.readdir(root, dirents),
+  };
+  const followed = ["filelink", "inside.txt", "link", "link/secret.txt", "sub", "sub/a.txt"];
+  expect(Object.fromEntries(Object.entries(found).map(([form, entries]) => [form, entries.map(below).sort()]))).toEqual(
+    Object.fromEntries(Object.keys(found).map(form => [form, followed])),
+  );
+});
+
 describe("readSync", () => {
   it("rejects the read when the length argument detaches the destination buffer during coercion", () => {
     const fd = openSync(import.meta.dir + "/readFileSync.txt", "r");

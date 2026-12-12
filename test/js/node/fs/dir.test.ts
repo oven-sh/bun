@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { bunExe, dtUnknownReaddir, isWindows, tempDir } from "harness";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -241,5 +242,214 @@ describe("Dir explicit resource management", () => {
     dir.closeSync();
     expect(() => dir[Symbol.dispose]()).not.toThrow();
     await expect(dir[Symbol.asyncDispose]()).resolves.toBeUndefined();
+  });
+});
+
+// node's Dir recurses only where dirent.isDirectory() is true, so a symlink to
+// a directory is listed and not entered. Recursive fs.readdir enters it.
+describe("recursive opendir and symlinks to directories", () => {
+  function makeTree(prefix: string) {
+    const dir = tempDir(prefix, {
+      "root/inside.txt": "x",
+      "root/sub/a.txt": "x",
+      "outside/secret.txt": "x",
+      "follow/inside.txt": "x",
+    });
+    const base = String(dir);
+    const root = path.join(base, "root");
+    // On Windows a junction is a link to a directory that needs no privilege. Elsewhere the type is ignored.
+    fs.symlinkSync(path.join(base, "outside"), path.join(root, "link"), "junction");
+    fs.symlinkSync(root, path.join(root, "sub", "up"), "junction"); // a cycle
+    fs.symlinkSync(root, path.join(base, "rootlink"), "junction");
+    fs.symlinkSync(path.join(base, "outside"), path.join(base, "follow", "link"), "junction");
+    if (!isWindows) {
+      fs.symlinkSync("self", path.join(root, "self"));
+      fs.symlinkSync("missing", path.join(root, "dangling"));
+      fs.symlinkSync("inside.txt", path.join(root, "filelink"));
+    }
+    return {
+      root,
+      rootLink: path.join(base, "rootlink"),
+      // No cycle below this one, so a walk that enters symlinks ends.
+      follow: path.join(base, "follow"),
+      [Symbol.dispose]: () => dir[Symbol.dispose](),
+    };
+  }
+  const expected = isWindows
+    ? ["inside.txt", "link", "sub", "sub/a.txt", "sub/up"]
+    : ["dangling", "filelink", "inside.txt", "link", "self", "sub", "sub/a.txt", "sub/up"];
+
+  // With `encoding: "buffer"` an entry is a Buffer of the path below the root.
+  const relative = (root: string) => (entry: fs.Dirent | Buffer) =>
+    (Buffer.isBuffer(entry)
+      ? entry.toString()
+      : path.relative(root, path.join(entry.parentPath, entry.name))
+    ).replaceAll("\\", "/");
+
+  const openers: Record<string, (root: string, options: fs.OpenDirOptions) => Promise<fs.Dir>> = {
+    "opendirSync": async (root, options) => fs.opendirSync(root, options),
+    "opendir": (root, options) =>
+      new Promise((resolve, reject) => fs.opendir(root, options, (err, dir) => (err ? reject(err) : resolve(dir)))),
+    "promises.opendir": (root, options) => fs.promises.opendir(root, options),
+    "new Dir": async (root, options) => new (fs.Dir as any)(1, root, options),
+  };
+  const readers: Record<string, (dir: fs.Dir) => Promise<(fs.Dirent | Buffer)[]>> = {
+    "readSync": async dir => {
+      const entries: fs.Dirent[] = [];
+      for (let entry; (entry = dir.readSync());) entries.push(entry);
+      dir.closeSync();
+      return entries;
+    },
+    "read()": async dir => {
+      const entries: fs.Dirent[] = [];
+      for (let entry; (entry = await dir.read());) entries.push(entry);
+      await dir.close();
+      return entries;
+    },
+    "read(cb)": async dir => {
+      const entries: fs.Dirent[] = [];
+      for (;;) {
+        const { promise, resolve, reject } = Promise.withResolvers<fs.Dirent | null>();
+        dir.read((err, entry) => (err ? reject(err) : resolve(entry)));
+        const entry = await promise;
+        if (!entry) break;
+        entries.push(entry);
+      }
+      dir.closeSync();
+      return entries;
+    },
+    "for await": async dir => {
+      const entries: fs.Dirent[] = [];
+      for await (const entry of dir) entries.push(entry);
+      return entries;
+    },
+  };
+
+  async function walkEveryForm(root: string, options: fs.OpenDirOptions) {
+    const found: Record<string, string[] | string> = {};
+    for (const [openName, open] of Object.entries(openers)) {
+      for (const [readName, read] of Object.entries(readers)) {
+        found[`${openName} + ${readName}`] = await open(root, options)
+          .then(read)
+          .then(
+            entries => entries.map(relative(root)).sort(),
+            err => String(err?.code ?? err),
+          );
+      }
+    }
+    return found;
+  }
+  const everyForm = (value: string[]) =>
+    Object.fromEntries(
+      Object.keys(openers).flatMap(openName =>
+        Object.keys(readers).map(readName => [`${openName} + ${readName}`, value]),
+      ),
+    );
+
+  it("lists a symlink to a directory and does not enter it", async () => {
+    using tree = makeTree("opendir-recursive-symlink");
+    expect(await walkEveryForm(tree.root, { recursive: true })).toEqual(everyForm(expected));
+  });
+
+  // This pins the walk alone, not the shape of an entry. Bun returns a Buffer of each path here. node returns Dirents
+  // with Buffer names and throws ERR_INVALID_ARG_TYPE at the first subdirectory (path.join of a Buffer in its Dir).
+  it("does the same with `encoding: 'buffer'`", async () => {
+    using tree = makeTree("opendir-recursive-symlink-buffer");
+    expect(await walkEveryForm(tree.root, { recursive: true, encoding: "buffer" })).toEqual(everyForm(expected));
+  });
+
+  it("reports the symlink as a symlink", () => {
+    using tree = makeTree("opendir-recursive-symlink-type");
+    using dir = fs.opendirSync(tree.root, { recursive: true });
+    const types: Record<string, string> = {};
+    for (let entry; (entry = dir.readSync());) {
+      if (entry.isSymbolicLink()) types[relative(tree.root)(entry)] = entry.isDirectory() ? "directory" : "symlink";
+    }
+    expect(types).toEqual(
+      isWindows
+        ? { "link": "symlink", "sub/up": "symlink" }
+        : { "dangling": "symlink", "filelink": "symlink", "link": "symlink", "self": "symlink", "sub/up": "symlink" },
+    );
+  });
+
+  it("read() and readSync() on one Dir walk by the same rule", async () => {
+    using tree = makeTree("opendir-recursive-symlink-mixed");
+    const found: Record<string, string[]> = {};
+    {
+      const dir = fs.opendirSync(tree.root, { recursive: true });
+      const entries = [(await dir.read())!];
+      for (let entry; (entry = dir.readSync());) entries.push(entry);
+      dir.closeSync();
+      found["read() first"] = entries.map(relative(tree.root)).sort();
+    }
+    {
+      const dir = fs.opendirSync(tree.root, { recursive: true });
+      const entries = [dir.readSync()!];
+      for (let entry; (entry = await dir.read());) entries.push(entry);
+      await dir.close();
+      found["readSync() first"] = entries.map(relative(tree.root)).sort();
+    }
+    expect(found).toEqual({ "read() first": expected, "readSync() first": expected });
+  });
+
+  // Windows: the thread-pool walker opens the root with `no_follow` (`readdir_open` in node_fs.rs), which opens the
+  // junction and not its target. The sync walker opens the target, so the read forms differ there.
+  it.skipIf(isWindows)("enters a root that is a symlink to a directory", async () => {
+    using tree = makeTree("opendir-recursive-symlink-root");
+    expect(await walkEveryForm(tree.rootLink, { recursive: true })).toEqual(everyForm(expected));
+  });
+
+  it("without `recursive` lists the directory alone", async () => {
+    using tree = makeTree("opendir-symlink-flat");
+    expect(await walkEveryForm(tree.root, {})).toEqual(everyForm(expected.filter(name => !name.includes("/"))));
+  });
+
+  // Where readdir reports no entry types the walker asks lstat for the kind of each entry.
+  describe.skipIf(!dtUnknownReaddir.available)("on a filesystem whose readdir reports DT_UNKNOWN", () => {
+    let env: NodeJS.Dict<string>;
+    // Compiles the shim.
+    beforeAll(async () => {
+      env = await dtUnknownReaddir.env();
+    }, 30_000);
+
+    it("lists a symlink to a directory and does not enter it", async () => {
+      using tree = makeTree("opendir-recursive-symlink-dt-unknown");
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const fs = require("fs");
+            const path = require("path");
+            const [root, follow] = process.argv.slice(1);
+            const below = from => entry => path.relative(from, path.join(entry.parentPath, entry.name));
+            const viaReadSync = [];
+            const dir = fs.opendirSync(root, { recursive: true });
+            for (let entry; (entry = dir.readSync()); ) viaReadSync.push(entry);
+            dir.closeSync();
+            const viaIterator = [];
+            for await (const entry of await fs.promises.opendir(root, { recursive: true })) viaIterator.push(entry);
+            console.log(JSON.stringify({
+              "readSync": viaReadSync.map(below(root)).sort(),
+              "for await": viaIterator.map(below(root)).sort(),
+              "readdirSync": fs.readdirSync(follow, { recursive: true }).sort(),
+              "promises.readdir": (await fs.promises.readdir(follow, { recursive: true })).sort(),
+            }));
+          `,
+          tree.root,
+          tree.follow,
+        ],
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(dtUnknownReaddir.marker);
+      const followed = ["inside.txt", "link", "link/secret.txt"];
+      expect({ result: JSON.parse(stdout || "null"), exitCode }).toEqual({
+        result: { "readSync": expected, "for await": expected, "readdirSync": followed, "promises.readdir": followed },
+        exitCode: 0,
+      });
+    });
   });
 });

@@ -762,6 +762,20 @@ fn cargo_prints_its_warning_count_line_after_the_crates_diagnostics() {
     );
 }
 
+#[test]
+fn list_workspace_lints_prints_one_name_on_each_line() {
+    let out = Command::new(CARGO_MORDANT)
+        .arg("--list-workspace-lints")
+        .output()
+        .expect("run cargo-mordant --list-workspace-lints");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "bool_beside_option\nbool_cluster\nderived_field\nfield_valid_only_when\n\
+         options_as_enum\nunused_pub\n"
+    );
+    assert!(out.status.success());
+}
+
 /// One indented `name  level  description` line per lint under a `mordant` heading.
 #[test]
 fn list_prints_each_lint_with_its_level() {

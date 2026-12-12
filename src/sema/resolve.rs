@@ -2341,15 +2341,32 @@ impl<K: std::hash::Hash + Eq, V> Memo<K, V> {
     }
 }
 
+#[derive(Copy, Clone)]
+enum CachedResolution<'h> {
+    Found(ResolvedModule<'h>),
+    NotFound {
+        /// See `Resolver::unclaimed_content_mapper_file_of`.
+        unclaimed: Option<&'h [u8]>,
+    },
+}
+
+impl<'h> CachedResolution<'h> {
+    fn module(&self) -> Option<ResolvedModule<'h>> {
+        match *self {
+            CachedResolution::Found(module) => Some(module),
+            CachedResolution::NotFound { .. } => None,
+        }
+    }
+}
+
 /// A resolver's memo tables.
 struct Caches<'h> {
     packages: Memo<&'h [u8], Option<Package<'h>>>,
     dirs: Memo<&'h [u8], bool>,
     files: Memo<&'h [u8], bool>,
     /// The results of `resolve_module_name`. The key is `Resolver::redirect`, the directory, `//`, the mode as a digit, and
-    /// the specifier. No directory contains `//`. `Err`: the name isn't resolved, and this is its
-    /// `UnclaimedContentMapperFile`.
-    resolved: Memo<&'h [u8], Result<ResolvedModule<'h>, Option<&'h [u8]>>>,
+    /// the specifier. No directory contains `//`.
+    resolved: Memo<&'h [u8], CachedResolution<'h>>,
     /// `knownSymlinks.Directories`: the symlink target of a package directory in `node_modules`.
     /// `None`: it isn't a symlink.
     linked_packages: Memo<&'h [u8], Option<&'h [u8]>>,
@@ -3085,15 +3102,17 @@ impl<'h> Resolver<'h> {
     ) -> Option<ResolvedModule<'h>> {
         let key = resolution_key(self.redirect, spec, from, mode);
         if let Some(&known) = self.caches.resolved.get_ref(key.as_slice()) {
-            return known.ok();
+            return known.module();
         }
         let outcome = Outcome::default();
-        let found = self.find_module(spec, from, mode, None, &outcome);
-        let found = found.ok_or_else(|| {
-            let unclaimed = outcome.unclaimed_candidate.take();
-            unclaimed.map(|path| self.keep(&path))
-        });
-        self.caches.resolved.insert_ref(self.keep(&key), found).ok()
+        let found = match self.find_module(spec, from, mode, None, &outcome) {
+            Some(module) => CachedResolution::Found(module),
+            None => CachedResolution::NotFound {
+                unclaimed: (outcome.unclaimed_candidate.take()).map(|path| self.keep(&path)),
+            },
+        };
+        let known = self.caches.resolved.insert_ref(self.keep(&key), found);
+        known.module()
     }
 
     /// Records in `tracer` every step of `resolve_module_name`, also of a name whose result is cached.
@@ -3171,8 +3190,10 @@ impl<'h> Resolver<'h> {
             return None;
         }
         let key = resolution_key(self.redirect, spec, from, mode);
-        let known = self.caches.resolved.get_ref(key.as_slice())?;
-        known.as_ref().err().copied().flatten()
+        match *self.caches.resolved.get_ref(key.as_slice())? {
+            CachedResolution::Found(_) => None,
+            CachedResolution::NotFound { unclaimed } => unclaimed,
+        }
     }
 
     /// `resolve_module_name`, plus `PackageId.String()`, which is `None` if `PackageId.Name` is empty.

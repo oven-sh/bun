@@ -73,6 +73,7 @@ pub(crate) fn options_from_bundler<'r>(
             has_no_bundle: input.aot.runs_tests || input.aot.runs_in_place,
             is_told_to_minify_syntax: input.bundle_options.minify_syntax
                 && !input.bundle_options.is_library,
+            keeps_names: input.bundle_options.keep_names,
         },
         lists_modules: input.bundle_options.metafile,
         minifies_identifiers: input.bundle_options.minify_identifiers

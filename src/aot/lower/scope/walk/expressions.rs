@@ -320,6 +320,7 @@ impl Walker<'_, '_> {
                         owner,
                         reader: context.function,
                         enclosing_loop: context.enclosing_loop,
+                        is_conditional: context.is_conditional || context.enclosing_loop.is_some(),
                         time,
                     });
                     let is_made_at_entry =

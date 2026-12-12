@@ -20,7 +20,7 @@ use super::order::{FileText, SitePosition};
 use super::plan::{Member, Shape};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::synthetic_exports::SyntheticExports;
-use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules};
+use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules, parent_of_pattern};
 use super::{BindInput, DescribedPart, ModuleRef, WrittenDescriptor, find_library_files};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -618,6 +618,18 @@ impl<'a, 's> Text<'a, 's> {
         }
     }
 
+    /// What stands around the pattern that `expression` is a default or a computed key of.
+    fn parent_of_pattern_with(&self, expression: ExprId) -> Option<Parent> {
+        let (hir, bound) = (self.hir, self.bound);
+        match bound.parent_of_expr(expression) {
+            Parent::PatPropDefault(property) | Parent::PatKey(property) => {
+                Some(parent_of_pattern(bound, hir[property].value))
+            }
+            Parent::PatElemDefault(element) => Some(parent_of_pattern(bound, hir[element].pat)),
+            _ => None,
+        }
+    }
+
     fn climb(&self, expression: ExprId, callback: Option<FnId>) -> Option<(SitePosition, bool)> {
         let (hir, bound) = (self.hir, self.bound);
         let mut position = SitePosition::InOrder;
@@ -627,45 +639,54 @@ impl<'a, 's> Text<'a, 's> {
             if has_own_this && position == SitePosition::Late {
                 return Some((position, has_own_this));
             }
+            let around_pattern = match node {
+                Node::Expression(child) => self.parent_of_pattern_with(child),
+                Node::Statement(_) | Node::Function(_) => None,
+            };
+            if around_pattern.is_some() {
+                position = position.max(SitePosition::Sometimes);
+            }
             node = match node {
-                Node::Expression(child) => match bound.parent_of_expr(child) {
-                    Parent::Expr(user) if user.is_some() => {
-                        if !self.always_evaluates(user, child) {
-                            position = position.max(SitePosition::Sometimes);
+                Node::Expression(child) => {
+                    match around_pattern.unwrap_or_else(|| bound.parent_of_expr(child)) {
+                        Parent::Expr(user) if user.is_some() => {
+                            if !self.always_evaluates(user, child) {
+                                position = position.max(SitePosition::Sometimes);
+                            }
+                            Node::Expression(user)
                         }
-                        Node::Expression(user)
-                    }
-                    Parent::Prop(property)
-                    | Parent::PropKey(property)
-                    | Parent::MethodKey(property) => {
-                        Node::Expression(bound.prop_owner[property.idx()])
-                    }
-                    Parent::VarInit(declaration) => {
-                        Node::Statement(bound.var_stmt[declaration.idx()])
-                    }
-                    Parent::Stmt(user) => {
-                        let always_runs = matches!(
-                            hir[user].kind,
-                            StmtKind::Expr(_)
-                                | StmtKind::Throw(_)
-                                | StmtKind::ExportAssign(_)
-                                | StmtKind::If { .. }
-                                | StmtKind::Switch { .. }
-                        );
-                        if !always_runs {
-                            position = position.max(SitePosition::Sometimes);
+                        Parent::Prop(property)
+                        | Parent::PropKey(property)
+                        | Parent::MethodKey(property) => {
+                            Node::Expression(bound.prop_owner[property.idx()])
                         }
-                        Node::Statement(user)
+                        Parent::VarInit(declaration) => {
+                            Node::Statement(bound.var_stmt[declaration.idx()])
+                        }
+                        Parent::Stmt(user) => {
+                            let always_runs = matches!(
+                                hir[user].kind,
+                                StmtKind::Expr(_)
+                                    | StmtKind::Throw(_)
+                                    | StmtKind::ExportAssign(_)
+                                    | StmtKind::If { .. }
+                                    | StmtKind::Switch { .. }
+                            );
+                            if !always_runs {
+                                position = position.max(SitePosition::Sometimes);
+                            }
+                            Node::Statement(user)
+                        }
+                        Parent::FnBody(function) => Node::Function(function),
+                        Parent::ParamDefault(parameter) => {
+                            position = position.max(SitePosition::Sometimes);
+                            Node::Function(bound.param_fn[parameter.idx()])
+                        }
+                        Parent::MemberInit(_) => return Some((SitePosition::Late, true)),
+                        Parent::File => return Some((position, has_own_this)),
+                        _ => return has_own_this.then_some((SitePosition::Late, true)),
                     }
-                    Parent::FnBody(function) => Node::Function(function),
-                    Parent::ParamDefault(parameter) => {
-                        position = position.max(SitePosition::Sometimes);
-                        Node::Function(bound.param_fn[parameter.idx()])
-                    }
-                    Parent::MemberInit(_) => return Some((SitePosition::Late, true)),
-                    Parent::File => return Some((position, has_own_this)),
-                    _ => return has_own_this.then_some((SitePosition::Late, true)),
-                },
+                }
                 Node::Statement(child) => match bound.parent_of_stmt(child) {
                     Parent::File => return Some((position, has_own_this)),
                     Parent::FnBody(function) => Node::Function(function),

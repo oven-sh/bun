@@ -1,4 +1,4 @@
-// Under: --aot-harden=proof-checks,ignore-told-ranges: the bounds of a group that takes no part are -1, -1, which is lawful: no net of these words may stop at them, however the group is read.
+// Under: --aot-harden=proof-checks,bounds-checks: the bounds of a group that takes no part are -1, -1, which is lawful: no net of these words may stop at them, however the group is read.
 const many = process.argv.length > 99;
 function read(subject: string, table: Map<string, number>): string {
   const m = /^(\d+)?(?:-(\d+))?(x)?$/.exec(subject);

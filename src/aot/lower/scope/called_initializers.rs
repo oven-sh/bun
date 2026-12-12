@@ -36,7 +36,7 @@ pub(in crate::lower) fn find_function_that_initializes(
         FnKind::Expr => written.name.is_none(),
         _ => false,
     };
-    if !has_no_name_of_its_own || !written.is_strict || matches!(written.body, FnBody::None) {
+    if !has_no_name_of_its_own || !written.is_strict() || matches!(written.body, FnBody::None) {
         return None;
     }
     if written.flags.contains(Flags::ASYNC) || written.flags.contains(Flags::GENERATOR) {

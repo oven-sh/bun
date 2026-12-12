@@ -324,6 +324,29 @@ describe("url", () => {
     // A path whose first segment merely starts with "." gets no guard.
     expect(util.inspect(new URL("foo:/.foo"), { showHidden: true })).toContain("pathname_start: 4,");
   });
+  it("the getters of URLContext only read data properties", () => {
+    let context: any;
+    (Object.prototype as any)[util.inspect.custom] = function () {
+      if (this.constructor?.name === "URLContext") context = this;
+      return this;
+    };
+    try {
+      util.inspect(new URL("http://a:1/?x"), { showHidden: true });
+    } finally {
+      delete (Object.prototype as any)[util.inspect.custom];
+    }
+    expect([context.hasPort, context.hasSearch, context.hasHash]).toEqual([true, true, false]);
+    expect(Object.getOwnPropertyDescriptor(context.constructor, "prototype")!.writable).toBe(false);
+    const hasPort = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(context), "hasPort")!.get!;
+    const receivers = [
+      { port: 1 },
+      Object.create({ port: 1 }),
+      Object.defineProperty({}, "port", { get: expect.unreachable }),
+      new Proxy({ port: 1 }, { get: expect.unreachable, getOwnPropertyDescriptor: expect.unreachable }),
+    ];
+    expect(receivers.map(it => hasPort.call(it))).toEqual([true, false, false, false]);
+  });
+
   it("works", () => {
     const inputs = [
       [

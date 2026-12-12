@@ -2,12 +2,13 @@
 //! 1240, 1241, 1270, 1271.
 //!
 //! Mirrors `getLegacyDecoratorCallSignature`, `getESDecoratorCallSignature`, `resolveDecorator`, `checkDecorator` and
-//! `checkGrammarDecorator` in TypeScript 7.0.2's checker.go and grammarchecks.go.
+//! `checkGrammarDecorator` in TypeScript 7.1's checker.go and grammarchecks.go.
 
-use super::call::{CallLike, ExpectsReturn, ResolvedCall};
+use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The source span of a decorator.
 #[derive(Copy, Clone)]
@@ -72,8 +73,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: self.atoms().intern(name),
             ty,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         });
         self.types().intern_synth_sig(SynthSig {
@@ -82,7 +82,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -94,7 +94,7 @@ impl<'p, 's> Checker<'p, 's> {
         ret: TypeId,
     ) -> TypeId {
         let signature = self.synthetic_signature(this, params, ret);
-        self.type_of_signature(signature, false)
+        self.type_of_signature(signature, SignatureKind::Call)
     }
 
     /// `tryCreateTypeReference` for the global type `name`, whose resolver has `reportErrors`.
@@ -400,6 +400,7 @@ impl<'p, 's> Checker<'p, 's> {
         });
         self.synth(Shape {
             props: vec_from_iter_in(members, self.arena),
+            has_no_instantiable_symbol: true,
             ..Shape::new_in(self.arena)
         })
     }
@@ -477,7 +478,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             DecoratorOwner::Member(_) => {
-                if params.len() <= 2 {
+                if self.parameter_count(params) <= 2 {
                     2
                 } else {
                     3
@@ -503,9 +504,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `checkDecorators` never visits decorators on a missing declaration or on a `this` parameter.
         for &(start, end) in &hir.stray_decorators {
             self.never_checked.borrow_mut().push((start, end));
-            self.reported.retain(|d| {
-                d.start < start || d.start >= end || d.by_emit || is_binder_diagnostic(d.code)
-            });
+            self.reported
+                .retain(|d| d.start < start || d.start >= end || is_binder_diagnostic(d.code));
         }
         for i in 0..hir.decorators.len() {
             let (owner, e) = hir.decorators[i];
@@ -527,10 +527,7 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 self.never_checked.borrow_mut().push((at_sign + 1, end));
                 self.reported.retain(|d| {
-                    d.start <= at_sign
-                        || d.start >= end
-                        || d.by_emit
-                        || is_binder_diagnostic(d.code)
+                    d.start <= at_sign || d.start >= end || is_binder_diagnostic(d.code)
                 });
                 continue;
             }
@@ -663,11 +660,17 @@ impl<'p, 's> Checker<'p, 's> {
                 self.resolution_start = self.stack.len();
             }
             let outer_errors = self.call_resolution_errors.take();
+            self.last_call_outcome = CallOutcome::Chosen;
             let own = self.resolve_decorator(file, owner, e);
+            let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
             self.call_resolution_errors = outer_errors;
             self.resolution_start = resolution_start;
-            // "this inner resolution sets the resolvedSignature first"
-            let assigned = self.decorators_in_progress[at].resolved;
+            // "this inner resolution sets the resolvedSignature first". For a decorator that no candidate accepts,
+            // `resolveCall` has assigned its own result since ("Preemptively cache the result").
+            let assigned = match outcome {
+                CallOutcome::Chosen => self.decorators_in_progress[at].resolved,
+                _ => None,
+            };
             resolved = assigned.or(own);
             if assigned.is_none() && self.assigns_links_since(serial) {
                 self.decorators_in_progress[at].resolved = resolved;
@@ -767,8 +770,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(apparent) {
             return any_signature;
         }
-        let sigs = self.signatures(apparent, false);
-        let constructs = self.signatures(apparent, true).len();
+        let sigs = self.signatures(apparent, SignatureKind::Call);
+        let constructs = self.signatures(apparent, SignatureKind::Construct).len();
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
             return any_signature;
         }
@@ -800,7 +803,7 @@ impl<'p, 's> Checker<'p, 's> {
                     false => self.sig_params_with_first(sig, 0),
                 };
                 Self::min_args(&params) == 0
-                    && !params.last().is_some_and(|p| p.rest)
+                    && !params.last().is_some_and(|p| p.is_rest())
                     && params.len() < self.decorator_argument_count(file, owner, &params)
             })
         {
@@ -817,7 +820,7 @@ impl<'p, 's> Checker<'p, 's> {
                 2349,
                 e,
                 apparent,
-                (false, false),
+                (SignatureKind::Call, false),
                 Some(head),
             );
             return any_signature;

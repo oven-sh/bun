@@ -31,56 +31,6 @@
 namespace WebCore {
 using namespace JSC;
 
-String identifierToString(JSGlobalObject& lexicalGlobalObject, const Identifier& identifier)
-{
-    if (identifier.isSymbol()) [[unlikely]] {
-        auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject.vm());
-        throwTypeError(&lexicalGlobalObject, scope, SymbolCoercionError);
-        return {};
-    }
-
-    return identifier.string();
-}
-
-static inline bool throwIfInvalidByteString(JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, const String& string)
-{
-    if (!string.containsOnlyLatin1()) [[unlikely]] {
-        throwTypeError(&lexicalGlobalObject, scope);
-        return true;
-    }
-    return false;
-}
-
-String identifierToByteString(JSGlobalObject& lexicalGlobalObject, const Identifier& identifier)
-{
-    VM& vm = lexicalGlobalObject.vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    auto string = identifierToString(lexicalGlobalObject, identifier);
-    RETURN_IF_EXCEPTION(scope, {});
-    if (throwIfInvalidByteString(lexicalGlobalObject, scope, string)) [[unlikely]]
-        return {};
-    return string;
-}
-
-String valueToByteString(JSGlobalObject& lexicalGlobalObject, JSValue value)
-{
-    VM& vm = lexicalGlobalObject.vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    auto string = value.toWTFString(&lexicalGlobalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    if (throwIfInvalidByteString(lexicalGlobalObject, scope, string)) [[unlikely]]
-        return {};
-    return string;
-}
-
-String identifierToUSVString(JSGlobalObject& lexicalGlobalObject, const Identifier& identifier)
-{
-    return replaceUnpairedSurrogatesWithReplacementCharacter(identifierToString(lexicalGlobalObject, identifier));
-}
-
 String valueToUSVString(JSGlobalObject& lexicalGlobalObject, JSValue value)
 {
     VM& vm = lexicalGlobalObject.vm();

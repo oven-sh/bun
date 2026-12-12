@@ -157,8 +157,8 @@ fn base_and_extra_bits(index: usize, group_bits: usize) -> (usize, usize) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     BlockHeader,
-    Stored { left: usize },
-    Symbols,
+    Stored { left: usize, ends_stream: bool },
+    Symbols { ends_stream: bool },
     Done,
 }
 
@@ -169,26 +169,28 @@ pub(crate) struct Deflate64 {
     /// Of the first byte of the next input.
     taken_bits: usize,
     state: State,
-    is_last_block: bool,
     /// A block that uses them takes 10 bits, and to set them takes as long as thousands of those.
     has_fixed_codes: bool,
-    lengths: Code,
-    distances: Code,
+    /// Boxed, because the input chooses what is in them: they lie apart from objects (`global_allocator/sorted.rs`).
+    lengths: Box<Code>,
+    distances: Box<Code>,
 }
 
 impl Deflate64 {
     pub(crate) fn new() -> Result<Box<Self>, Problem> {
         let mut window = Vec::new();
         window.try_reserve_exact(WINDOW_LEN + ROUND_LEN + LONGEST_MATCH)?;
+        // By its alignment, which is all that `global_allocator/sorted.rs` learns of it.
+        const { assert!(align_of::<Code>() < 4) };
+        let code = || Box::try_new(Code::EMPTY).map_err(|_| bun_alloc::AllocError);
         let inflater = Box::try_new(Self {
             window,
             handed_out: 0,
             taken_bits: 0,
             state: State::BlockHeader,
-            is_last_block: false,
             has_fixed_codes: false,
-            lengths: Code::EMPTY,
-            distances: Code::EMPTY,
+            lengths: code()?,
+            distances: code()?,
         });
         inflater.map_err(|_| bun_alloc::AllocError.into())
     }
@@ -236,21 +238,27 @@ impl Deflate64 {
                     bits.check()?;
                     read?;
                 }
-                State::Stored { left: 0 } => self.end_block(bits),
-                State::Stored { left } => {
+                State::Stored {
+                    left: 0,
+                    ends_stream,
+                } => self.end_block(bits, ends_stream),
+                State::Stored { left, ends_stream } => {
                     let count = left.min(bits.rest().len());
                     if count == 0 {
                         return (!is_last).ok_or(Problem::IncompleteStream).map(|()| true);
                     }
                     self.window.extend_from_slice(bits.rest().split_at(count).0);
                     bits.position += 8 * count;
-                    self.state = State::Stored { left: left - count };
+                    self.state = State::Stored {
+                        left: left - count,
+                        ends_stream,
+                    };
                 }
-                State::Symbols if !is_last && bits.rest().len() < LONGEST_SYMBOL => {
+                State::Symbols { .. } if !is_last && bits.rest().len() < LONGEST_SYMBOL => {
                     return Ok(true);
                 }
-                State::Symbols => {
-                    let read = self.read_symbol(bits);
+                State::Symbols { ends_stream } => {
+                    let read = self.read_symbol(bits, ends_stream);
                     bits.check()?;
                     read?;
                 }
@@ -260,9 +268,9 @@ impl Deflate64 {
         Ok(false)
     }
 
-    fn end_block(&mut self, bits: &mut Bits<'_>) {
+    fn end_block(&mut self, bits: &mut Bits<'_>, ends_stream: bool) {
         self.state = State::BlockHeader;
-        if self.is_last_block {
+        if ends_stream {
             self.state = State::Done;
             bits.position = bits.position.next_multiple_of(8);
         }
@@ -271,13 +279,13 @@ impl Deflate64 {
     #[inline(never)]
     #[optimize(size)]
     fn read_block_header(&mut self, bits: &mut Bits<'_>) -> Result<(), Problem> {
-        self.is_last_block = bits.take(1) == 1;
-        self.state = State::Symbols;
+        let ends_stream = bits.take(1) == 1;
+        self.state = State::Symbols { ends_stream };
         match bits.take(2) {
             0 => {
                 bits.position = bits.position.next_multiple_of(8);
                 let (left, complement) = (bits.take(16), bits.take(16));
-                self.state = State::Stored { left };
+                self.state = State::Stored { left, ends_stream };
                 (left ^ complement == 0xffff).ok_or(damaged(Damage::StoredLengths))
             }
             1 if self.has_fixed_codes => Ok(()),
@@ -344,14 +352,14 @@ impl Deflate64 {
     }
 
     #[inline]
-    fn read_symbol(&mut self, bits: &mut Bits<'_>) -> Result<(), Problem> {
+    fn read_symbol(&mut self, bits: &mut Bits<'_>, ends_stream: bool) -> Result<(), Problem> {
         let (base, extra_bits) = match self.lengths.decode(bits) {
             Some(literal @ ..END_OF_BLOCK) => {
                 self.window.push(literal as u8);
                 return Ok(());
             }
             Some(END_OF_BLOCK) => {
-                self.end_block(bits);
+                self.end_block(bits, ends_stream);
                 return Ok(());
             }
             Some(symbol @ ..285) => base_and_extra_bits(usize::from(symbol - 257), 2),

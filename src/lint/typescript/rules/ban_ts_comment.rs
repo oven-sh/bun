@@ -103,38 +103,38 @@ fn find_directive_in_comment(comment: Token<'_>) -> Option<MatchedTsDirective<'_
 
 /// oxlint's `find_ts_comment_directive`, plus the matches it then ignores. Only a `\n` ends a line.
 fn oxlint_find_directive_in_comment(comment: Token<'_>) -> Option<MatchedTsDirective<'_>> {
-    let (value, is_block) = (comment.comment_value(), comment.kind() == TokenKind::Block);
-    if comment.kind() == TokenKind::Shebang {
+    let (value, kind) = (comment.comment_value(), comment.kind());
+    if kind == TokenKind::Shebang {
         return None;
     }
-    let line = match strings::last_index_of_char(value, b'\n').filter(|_| is_block) {
+    let line = match strings::last_index_of_char(value, b'\n').filter(|_| kind == TokenKind::Block) {
         Some(at) => value.get(at + 1..)?,
         None => value,
     };
     let found = directive_at(
-        after_comment_decoration(line, is_block),
+        after_comment_decoration(line, kind),
         &["expect-error", "ignore", "nocheck", "check"],
     )?;
     // A pragma has two slashes.
-    let is_not_pragma = is_block || strings::trim_unicode_whitespace_start(value).starts_with(b"/");
+    let is_not_pragma = kind == TokenKind::Block || strings::trim_unicode_whitespace_start(value).starts_with(b"/");
     (!(is_not_pragma && matches!(found.directive, "check" | "nocheck"))).then_some(found)
 }
 
 impl BanTsComment {
     fn check<'a>(&self, cx: &mut Cx<'a, Self>) {
         let file = cx.file();
-        let is_oxlint = file.language().is_oxlint;
+        let tool = file.language().tool();
         for comment in file.comments() {
-            let found = match is_oxlint {
-                true => oxlint_find_directive_in_comment(comment),
-                false => find_directive_in_comment(comment),
+            let found = match tool {
+                Tool::Oxlint => oxlint_find_directive_in_comment(comment),
+                Tool::Eslint => find_directive_in_comment(comment),
             };
             let Some(MatchedTsDirective { directive, description }) = found else {
                 continue;
             };
             // oxlint doesn't care where the comment is.
             if directive == "nocheck"
-                && !is_oxlint
+                && tool == Tool::Eslint
                 && let Some(first_statement) = file.body().first()
             {
                 let start = first_statement.export_span().unwrap_or_else(|| first_statement.span()).start;
@@ -149,14 +149,14 @@ impl BanTsComment {
                 _ => &self.ts_nocheck,
             };
             // oxlint points at the comment's content.
-            let report_span = match cx.language().is_oxlint {
-                true => comment.comment_value_span(),
-                false => comment.span(),
+            let report_span = match cx.language().tool() {
+                Tool::Oxlint => comment.comment_value_span(),
+                Tool::Eslint => comment.span(),
             };
             match option {
                 DirectiveConfig::Allowed => {}
                 // In oxlint it's a fix. It rewrites the comment's content and replaces every `@ts-ignore` in it.
-                DirectiveConfig::Banned if directive == "ignore" && cx.language().is_oxlint => {
+                DirectiveConfig::Banned if directive == "ignore" && cx.language().is_oxlint() => {
                     cx.report(report_span, TS_IGNORE_INSTEAD_OF_EXPECT_ERROR).fix(|fixer| {
                         let value = comment.comment_value();
                         let parts: Vec<&[u8]> = strings::split(value, TS_IGNORE).collect();
@@ -184,9 +184,9 @@ impl BanTsComment {
                 }
                 DirectiveConfig::AllowedWithDescription(format) => {
                     // oxlint counts bytes, and checks the format whatever the length is.
-                    let length = match is_oxlint {
-                        true => strings::trim_unicode_whitespace(description).len(),
-                        false => get_string_length(strings::trim_js_whitespace(description)),
+                    let length = match tool {
+                        Tool::Oxlint => strings::trim_unicode_whitespace(description).len(),
+                        Tool::Eslint => get_string_length(strings::trim_js_whitespace(description)),
                     };
                     let is_short = (length as f64) < self.minimum_description_length;
                     if is_short {
@@ -197,7 +197,7 @@ impl BanTsComment {
                                 number_to_string(self.minimum_description_length),
                             );
                     }
-                    if (is_oxlint || !is_short)
+                    if (tool == Tool::Oxlint || !is_short)
                         && let Some(format) = format
                         && !format.test(description)
                     {

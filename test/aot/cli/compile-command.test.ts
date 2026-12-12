@@ -96,6 +96,8 @@ const rejected: [string[], string][] = [
   [["build", "--compile", "--explain"], "--explain requires --aot"],
   [["build", "--compile", "--aot-huge-heap"], "--aot-huge-heap requires --aot"],
   [["build", "--compile", "--compile-in-place"], "--compile-in-place requires --aot"],
+  [["build", "--compile", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
+  [["compile", "--no-aot", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
   [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
@@ -105,7 +107,7 @@ const rejected: [string[], string][] = [
   ],
   [
     ["compile", "--aot-type-errors=warn"],
-    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-huge-heap",
+    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
   ],
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],
@@ -134,6 +136,14 @@ const publicFlags: Record<string, string[]> = {
     "--aot-order",
     "--aot-record-order",
   ],
+};
+
+const experimentalFlags: Record<string, string[]> = {
+  "": ["--aot"],
+  run: ["--aot"],
+  test: [],
+  build: ["--aot", "--trim", "--app"],
+  compile: ["--aot", "--trim", "--app"],
 };
 
 describe.concurrent("bun compile", () => {
@@ -399,7 +409,12 @@ describe.concurrent("bun compile", () => {
     using dir = tempDir("compile-rejected-api", {
       ...unbuildable,
       "reject.ts": `const requests = [
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", explain: "guards" } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotExplain: "guards" } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, explain: "new", aotExplain: "earlier" } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotAllowCodeFromDisk: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", allowCodeFromDisk: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", functionSource: false } },
   { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(other)}, outfile: "./out" } },
 ];
 for (const request of requests) {
@@ -416,7 +431,13 @@ for (const request of requests) {
     const ran = await bun(folder, "reject.ts");
     expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
       stdout:
-        "compile.aotExplain requires compile.aot: true\n" +
+        "compile.explain requires compile.aot: true\n" +
+        "compile.explain requires compile.aot: true\n" +
+        invalidExplain("new").replace("--explain", "compile.explain") +
+        "\n" +
+        "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
+        "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
+        "compile.functionSource: false requires compile.aot: true\n" +
         "compile.aot can't cross-compile. It only builds for the platform it runs on\n",
       exitCode: 0,
     });
@@ -502,6 +523,8 @@ if (process.argv[2] === "first") {
     if (command === "build") {
       expect(help).not.toContain("--no-script");
     }
+    const experimental = [...help.matchAll(/^ +(--[a-z]+) +\(EXPERIMENTAL\) /gm)].map(match => match[1]);
+    expect(experimental).toEqual(experimentalFlags[command]);
   });
 
   test.each([

@@ -1416,10 +1416,9 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         }
     }
 
-    /// A maximal run of `NameChar`s at the cursor and whether it starts with
-    /// a `NameStartChar` (a `Name`) or not (only an `Nmtoken`); `None` if the
-    /// character at the cursor cannot start either.
-    fn scan_name_run(&mut self) -> Option<(&'a [U], bool)> {
+    /// A maximal run of `NameChar`s at the cursor, as a `Name` or an
+    /// `Nmtoken`; `None` if the character at the cursor cannot start either.
+    fn scan_name_run(&mut self) -> Option<Kind<'a, U>> {
         let start = self.pos;
         let c = self.peek();
         let (is_name, len) = if c < 0x80 {
@@ -1442,7 +1441,12 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         };
         self.pos += len;
         self.scan_name_chars();
-        Some((&self.src[start..self.pos], is_name))
+        let run = &self.src[start..self.pos];
+        Some(if is_name {
+            Kind::Name(run)
+        } else {
+            Kind::Nmtoken(run)
+        })
     }
 
     /// `Name ';'` after `&` or `%`.
@@ -2090,8 +2094,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 }
                 _ if c < 0x20 => return Err(self.err_invalid_char()),
                 _ => match self.scan_name_run() {
-                    Some((run, true)) => break (Kind::Name(run), pos),
-                    Some((run, false)) => break (Kind::Nmtoken(run), pos),
+                    Some(kind) => break (kind, pos),
                     None => {
                         let len = if c >= 0x80 {
                             self.check_non_ascii_char()?

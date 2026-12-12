@@ -438,11 +438,18 @@ impl OwnedURL {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum HttpScheme {
+    #[default]
+    Https,
+    Http,
+}
+
 /// What `S3Credentials` keeps of an endpoint. See `URL::parse_s3_endpoint`.
 pub struct S3Endpoint {
     /// `host[:port][/prefix]`, the form `URL::host_with_path` returns.
     pub host_with_path: Box<[u8]>,
-    pub is_http: bool,
+    pub scheme: HttpScheme,
 }
 
 impl<'a> URL<'a> {
@@ -551,10 +558,18 @@ impl<'a> URL<'a> {
         let Some(url) = normalized else {
             return Some(S3Endpoint {
                 host_with_path: Box::from(as_written.host_with_path()),
-                is_http: as_written.is_http(),
+                scheme: if as_written.is_http() {
+                    HttpScheme::Http
+                } else {
+                    HttpScheme::Https
+                },
             });
         };
-        let is_http = url.protocol().eq_ascii(b"http");
+        let scheme = if url.protocol().eq_ascii(b"http") {
+            HttpScheme::Http
+        } else {
+            HttpScheme::Https
+        };
         // `whatwg::URL::hostname` is the host with its port.
         let mut host_with_path = url.hostname().to_owned_slice();
         if host_with_path.is_empty() {
@@ -566,7 +581,7 @@ impl<'a> URL<'a> {
         host_with_path.extend_from_slice(strings::without_suffix_comptime(path.slice(), b"/"));
         Some(S3Endpoint {
             host_with_path: host_with_path.into_boxed_slice(),
-            is_http,
+            scheme,
         })
     }
 

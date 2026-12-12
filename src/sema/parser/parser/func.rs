@@ -158,7 +158,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // In oxc, `await` and `yield` inside a type mean what they mean around the type. So for oxc the type parameters
         // and the return type are parsed in the function's context.
         let outer = self.context;
-        if self.options.dialect.oxc {
+        if self.options.dialect.is_oxc() {
             let cleared = ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL;
             self.context = outer & !cleared | signature_context(flags);
         }
@@ -205,12 +205,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
         };
         // Without a body, the whole function is reported instead.
-        if self.options.is_javascript
+        if self.options.language.is_javascript()
             && (!matches!(body, FnBody::None) || flags.contains(Flags::MISSING_BODY))
         {
             self.js_error_at_type(ret, 8010);
         }
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind,
             flags,
@@ -224,8 +224,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -367,7 +366,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let list = (less_than, self.lx.end);
             oxc::empty_type_parameters(&mut self.f.diagnostics, list);
         }
-        if self.options.is_javascript
+        if self.options.language.is_javascript()
             && let [first, .., last] | [first @ last] = self.s.type_params[base..]
         {
             self.js_error((first.start, last.end), 8004, b"");
@@ -516,7 +515,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // oxc parses the parameters of a signature inside a type in the context around the type. At the top level, an
         // `await` there is treated like one outside the type.
         let cleared = match self.has_context(ctx::TYPE) {
-            true if self.options.dialect.oxc => self.cleared_in_types,
+            true if self.options.dialect.is_oxc() => self.cleared_in_types,
             true => self.cleared_in_types | ctx::TOP_LEVEL,
             false => ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL,
         };
@@ -609,7 +608,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if self.has_context(ctx::TYPE) {
                 flags |= modifier_flags;
             }
-            if self.options.is_javascript {
+            if self.options.language.is_javascript() {
                 self.check_js_parameter_modifiers(first, start.pos);
             }
             let list = self.take_modifiers(first);
@@ -817,7 +816,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             p.next();
             // oxc accepts the arrow function and reports the line break.
-            p.token() == T::EqualsGreaterThan && (!p.newline_before() || p.options.dialect.oxc)
+            p.token() == T::EqualsGreaterThan && (!p.newline_before() || p.options.dialect.is_oxc())
         });
         if !is_arrow {
             return None;
@@ -905,7 +904,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if !self.is_identifier() && self.token() != T::Const {
                 return Tristate::False;
             }
-            if !self.options.is_jsx || self.is_flow() {
+            if !self.options.language.has_jsx() || self.is_flow() {
                 return Tristate::Unknown;
             }
             // "JSX overrides"
@@ -963,7 +962,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         // For oxc, an `async` arrow function's type parameters and return type are parsed in its context, as in
         // `function_rest_with_error_code`.
-        let type_context = match self.options.dialect.oxc && flags.contains(Flags::ASYNC) {
+        let type_context = match self.options.dialect.is_oxc() && flags.contains(Flags::ASYNC) {
             true => (ctx::AWAIT, ctx::TOP_LEVEL),
             false => (0, 0),
         };
@@ -975,7 +974,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             false => Ambiguity::Disallowed,
         };
         // oxc first parses the parameters as an expression, in the context around the arrow function.
-        let outer_context = match self.options.dialect.oxc {
+        let outer_context = match self.options.dialect.is_oxc() {
             true => self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL),
             false => 0,
         };
@@ -1074,10 +1073,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.has_failed() {
             return None;
         }
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             self.js_error_at_type(ret, 8010);
         }
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Arrow,
             flags,
@@ -1091,8 +1090,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -1188,7 +1186,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.note_parameters(Span::EMPTY, Span::new(param.0, 1));
         }
         let (body, open) = self.arrow_function_body(flags, allow_return_type);
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Arrow,
             flags,
@@ -1202,8 +1200,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             anchor,
             start,
             text_start: start,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));

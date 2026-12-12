@@ -15,6 +15,7 @@
 use super::errors_names_and_exports::is_valid_type_only_alias_use_site;
 use super::*;
 use crate::bind::{Decl, ScopeId, ScopeKind};
+use crate::check::errors_jsx::JsxFactory;
 use crate::program::SymbolTable;
 
 /// `isInRightSideOfImportOrExportAssignment`
@@ -318,8 +319,8 @@ impl Checker<'_, '_> {
             return;
         }
         let (factory, fragment_factory) = (
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, false),
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, true),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         let looks_up_fragment_factory =
             fragment_factory != factory && self.atoms().bytes(fragment_factory) != b"null";

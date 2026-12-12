@@ -331,13 +331,19 @@ pub(crate) enum HeldAbout {
 pub(crate) struct ManifestFailure {
     /// The messages to log, stored as errors.
     pub(crate) msgs: Vec<bun_ast::Msg>,
-    /// The registry answered 404, so it has no package of this name.
-    pub(crate) is_missing: bool,
-    /// True if no attempt got a response about the package. `fail_update_requests` reads this.
-    pub(crate) is_unanswered: bool,
-    /// An optional dependency that needs the manifest only logs a warning.
-    pub(crate) spares_optional: bool,
+    pub(crate) cause: FailureCause,
     pub(crate) reported: FailureReport,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureCause {
+    /// The registry answered 404, so it has no package of this name.
+    Missing,
+    /// No attempt got a response about the package. `fail_update_requests` reads this.
+    Unanswered,
+    /// The only cause that is an error for an optional dependency too.
+    Unparsable,
+    Other,
 }
 
 impl ManifestFailure {
@@ -355,9 +361,7 @@ impl Default for ManifestFailure {
     fn default() -> Self {
         ManifestFailure {
             msgs: Vec::new(),
-            is_missing: false,
-            is_unanswered: false,
-            spares_optional: true,
+            cause: FailureCause::Other,
             reported: FailureReport::NotYet,
         }
     }
@@ -859,19 +863,63 @@ pub struct CatalogUpdateInfo {
     pub new_version_literal: Option<Box<[u8]>>,
 }
 
-pub struct UpdateTargetWorkspace {
-    pub is_root: bool,
-    pub name_hash: PackageNameHash,
-    pub name: Box<[u8]>,
+pub enum UpdateTargetWorkspace {
+    Root,
+    Member {
+        name_hash: PackageNameHash,
+        name: Box<[u8]>,
+    },
 }
 
 impl UpdateTargetWorkspace {
-    /// Root is unique, so `is_root` alone identifies it; members match by hash then name.
-    pub fn matches(&self, is_root: bool, name_hash: PackageNameHash, name: &[u8]) -> bool {
-        if self.is_root || is_root {
-            return self.is_root && is_root;
+    pub fn matches(&self, importer: Importer<'_>) -> bool {
+        match (self, importer) {
+            (Self::Root, Importer::Root) => true,
+            (Self::Root, Importer::Member { .. }) | (Self::Member { .. }, Importer::Root) => false,
+            (
+                Self::Member { name_hash, name },
+                Importer::Member {
+                    name_hash: other_hash,
+                    name: other,
+                },
+            ) => *name_hash == other_hash && &**name == other,
         }
-        self.name_hash == name_hash && &*self.name == name
+    }
+}
+
+/// A borrowed [`UpdateTargetWorkspace`].
+#[derive(Clone, Copy)]
+pub enum Importer<'a> {
+    Root,
+    Member {
+        name_hash: PackageNameHash,
+        name: &'a [u8],
+    },
+}
+
+impl<'a> Importer<'a> {
+    pub(crate) fn new(
+        tag: crate::resolution::Tag,
+        name_hash: PackageNameHash,
+        name: &'a [u8],
+    ) -> Self {
+        if tag == crate::resolution::Tag::Root {
+            Importer::Root
+        } else {
+            Importer::Member { name_hash, name }
+        }
+    }
+}
+
+impl From<Importer<'_>> for UpdateTargetWorkspace {
+    fn from(importer: Importer<'_>) -> Self {
+        match importer {
+            Importer::Root => Self::Root,
+            Importer::Member { name_hash, name } => Self::Member {
+                name_hash,
+                name: Box::from(name),
+            },
+        }
     }
 }
 
@@ -2814,7 +2862,7 @@ fn parse_runtime_root(
             json,
             &mut (),
             bun_install::Features {
-                is_main: true,
+                kind: bun_install::PackageKind::Main,
                 dev_dependencies: true,
                 optional_dependencies: true,
                 workspaces: true,

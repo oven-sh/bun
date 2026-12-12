@@ -1,4 +1,4 @@
-use crate::{Options, Rejection, Scratch};
+use crate::{Language, Options, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::*;
 use bun_sema::resolve::Dialect;
@@ -24,8 +24,7 @@ const ILL_FORMED_STRINGS: &[(&[u8], &[u8])] = &[
 
 fn javascript(compiles: bool) -> Options {
     Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         compiles,
         recovers: true,
         dialect: Dialect {
@@ -38,7 +37,7 @@ fn javascript(compiles: bool) -> Options {
 
 fn tsx(compiles: bool) -> Options {
     Options {
-        is_jsx: true,
+        language: Language::Tsx,
         compiles,
         recovers: true,
         ..Default::default()

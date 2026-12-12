@@ -511,7 +511,7 @@ mod tests {
 
     use super::*;
     use crate::builtins::u32_at;
-    use crate::cut_model::RemovableBytes;
+    use crate::cut_model::{Contents, RemovableBytes};
     use crate::elf_program_headers::ProgramHeaderTable;
     use crate::elf_ranges::tests::toy_elf;
     use crate::macho_ranges::tests::toy_macho;
@@ -1065,7 +1065,7 @@ mod tests {
                 .iter()
                 .map(|span| RemovableBytes {
                     range: span.addresses,
-                    is_code: false,
+                    contents: Contents::Data,
                     can_be_cut: true,
                     can_be_filled: true,
                 })

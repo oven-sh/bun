@@ -767,10 +767,7 @@ impl Services<'_, '_, '_> {
     }
 
     fn enclosing_declaration(&self, at: NodeRef) -> Option<Enclosing> {
-        Some(Enclosing {
-            node: at.node,
-            ..Enclosing::at_scope(at.file, self.scope_at(at)?)
-        })
+        Some(Enclosing::at_node(at.file, self.scope_at(at)?, at.node))
     }
 
     /// `ProvideSignatureHelp` at an argument, if `node` is a call or a `new`.

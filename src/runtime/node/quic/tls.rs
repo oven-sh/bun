@@ -5,9 +5,10 @@ use bun_boringssl_sys as ssl;
 use bun_core::SensitiveCString;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 pub(super) struct TlsConfig {
-    pub is_server: bool,
+    pub role: TlsRole,
     pub alpn: Vec<u8>,
     /// Ends with a NUL.
     pub servername: Vec<u8>,
@@ -108,11 +109,7 @@ fn tls13_policy_for_ciphers(ciphers: &[u8]) -> Option<c_int> {
 }
 
 impl TlsConfig {
-    pub(super) fn from_js(
-        global: &JSGlobalObject,
-        tls: JSValue,
-        is_server: bool,
-    ) -> JsResult<Self> {
+    pub(super) fn from_js(global: &JSGlobalObject, tls: JSValue, role: TlsRole) -> JsResult<Self> {
         let mut given = bun_http::ssl_config::Builder::default();
         if tls.is_object()
             && let Some(v) = tls.get(global, "ca")?
@@ -122,9 +119,9 @@ impl TlsConfig {
                 certificates.iter().map(Vec::as_slice),
             ));
         }
-        let trust = global.bun_vm().tls_config(given, is_server);
+        let trust = global.bun_vm().tls_config(given, role);
         let mut config = TlsConfig {
-            is_server,
+            role,
             alpn: Vec::new(),
             // As in Node: https://github.com/nodejs/node/blob/v26.5.0/src/quic/tlscontext.h#L182
             servername: b"localhost\0".to_vec(),
@@ -335,7 +332,7 @@ impl TlsContext {
             ..Default::default()
         };
         let session_id_context =
-            (!config.is_server).then(|| client_session_id_context(&options, config));
+            (config.role == TlsRole::Client).then(|| client_session_id_context(&options, config));
         let built = match &session_id_context {
             Some(id) => options.create_ssl_context_with_digest(id, &mut err),
             None => options.create_ssl_context(&mut err),
@@ -376,7 +373,7 @@ impl TlsContext {
             if config.keylog {
                 ssl::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
-            if config.is_server {
+            if config.role == TlsRole::Server {
                 ssl::SSL_CTX_set_select_certificate_cb(ctx, Some(client_hello_cb));
                 if config.verify_client {
                     // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).

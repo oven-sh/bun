@@ -83,10 +83,10 @@ impl OperatorAssignment {
             return;
         }
         let replacement = assign_op_text(Some(op));
-        let is_oxlint = cx.language().is_oxlint;
-        let is_same_reference = |e: Expr<'a>| match is_oxlint {
-            true => oxlint_is_same_reference(target, e),
-            false => is_same_reference(target, e, true),
+        let tool = cx.language().tool();
+        let is_same_reference = |e: Expr<'a>| match tool {
+            Tool::Oxlint => oxlint_is_same_reference(target, e),
+            Tool::Eslint => is_same_reference(target, e, true),
         };
         if is_same_reference(left) {
             // Skip a default value in a destructuring assignment.

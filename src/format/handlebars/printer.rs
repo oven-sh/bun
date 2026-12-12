@@ -8,6 +8,7 @@ use super::lexer::id_len;
 use super::tokenizer::is_void_tag;
 use crate::FormatOptions;
 use crate::css::doc::{self, Doc, Elements, IndentCommand, Line};
+use crate::front_matter::Language;
 use crate::options::EmbeddedLanguageFormatting;
 use crate::stack::Stack;
 use crate::text;
@@ -340,13 +341,12 @@ impl<'a> Printer<'a> {
                 return None;
             }
             let language = &raw[front_matter.explicit_language.0..front_matter.explicit_language.1];
-            let is_toml = language == b"toml" || (language.is_empty() && raw.starts_with(b"+++"));
-            let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+            let kind = Language::of(language, raw);
             let value =
                 strings::trim_js_whitespace_start(&raw[front_matter.value.0..front_matter.value.1]);
             let value = match crate::front_matter::trim_end_to_last_line(value) {
-                b"" if is_yaml || is_toml => Doc::EMPTY,
-                value if is_yaml => crate::yaml::document(value, self.options)
+                b"" if kind.is_some() => Doc::EMPTY,
+                value if kind == Some(Language::Yaml) => crate::yaml::document(value, self.options)
                     .and_then(doc::text_to_doc)
                     .ok()?,
                 _ => return None,

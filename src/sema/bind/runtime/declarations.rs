@@ -105,8 +105,8 @@ pub(super) fn is_var_scope(kind: ScopeKind) -> bool {
 
 pub(super) fn scope_boundary(hir: &File<'_>, kind: ScopeKind) -> (Option<CodeUnit>, Option<bool>) {
     match kind {
-        ScopeKind::File => (Some(CodeUnit::File), Some(hir.is_strict)),
-        ScopeKind::Fn(f) => (Some(CodeUnit::Function(f)), Some(hir[f].is_strict)),
+        ScopeKind::File => (Some(CodeUnit::File), Some(hir.is_strict())),
+        ScopeKind::Fn(f) => (Some(CodeUnit::Function(f)), Some(hir[f].is_strict())),
         ScopeKind::FieldInitializer(m) => (Some(CodeUnit::FieldInitializer(m)), None),
         ScopeKind::Class(_) => (None, Some(true)),
         ScopeKind::Module(m) if hir.is_strict_namespace(m) => (None, Some(true)),

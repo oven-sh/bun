@@ -308,9 +308,9 @@ const DOM_PROPERTIES_IGNORE_CASE: [&str; 7] = [
 ];
 
 /// Returns the elements the attribute `name` is valid on, as they're printed, unless it's valid on all of them.
-fn allowed_tags(name: &[u8], is_oxlint: bool) -> Option<&'static str> {
+fn allowed_tags(name: &[u8], tool: Tool) -> Option<&'static str> {
     let tags = ATTRIBUTE_TAGS_MAP.list().value_of(name)?;
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         return Some(tags);
     }
     Some(UPSTREAM_ATTRIBUTE_TAGS_MAP.list().value_of(name).unwrap_or(tags)).filter(|it| !it.is_empty())
@@ -342,21 +342,21 @@ fn exists_in_react_version(name: &[u8], version: &mut dyn FnMut() -> Version) ->
 fn get_standard_name(
     name: &[u8],
     folded: &[u8],
-    is_oxlint: bool,
+    tool: Tool,
     version: &mut dyn FnMut() -> Version,
 ) -> Option<&'static str> {
     // oxlint doesn't check the React version.
-    let mut exists = |it: &&'static str| is_oxlint || exists_in_react_version(it.as_bytes(), version);
+    let mut exists = |it: &&'static str| tool == Tool::Oxlint || exists_in_react_version(it.as_bytes(), version);
     let shared = DOM_PROPERTIES_NAMES.list().find_ignoring_ascii_case(folded).filter(&mut exists);
     if shared.is_some_and(|it| it.as_bytes() == name) {
         return shared;
     }
     // Only oxlint has `mask-type`.
-    let camel = DOM_ATTRIBUTES_TO_CAMEL.list().value_of(name).filter(|it| is_oxlint || *it != "maskType");
-    if !is_oxlint && camel.is_some() {
+    let camel = DOM_ATTRIBUTES_TO_CAMEL.list().value_of(name).filter(|it| tool == Tool::Oxlint || *it != "maskType");
+    if tool == Tool::Eslint && camel.is_some() {
         return camel;
     }
-    let own = if is_oxlint { OXLINT_NAMES.list() } else { ESLINT_NAMES.list() };
+    let own = if tool == Tool::Oxlint { OXLINT_NAMES.list() } else { ESLINT_NAMES.list() };
     let own = own.find_ignoring_ascii_case(folded).filter(exists);
     if own.is_some_and(|it| it.as_bytes() == name) {
         return own;
@@ -365,10 +365,10 @@ fn get_standard_name(
 }
 
 /// `data-a`, `data-a-b`. Not `data-xml..` in any case, not `data-a:b`.
-fn is_valid_data_attr(name: &[u8], is_oxlint: bool) -> bool {
+fn is_valid_data_attr(name: &[u8], tool: Tool) -> bool {
     name.strip_prefix(b"data-").is_some_and(|data_name| {
         // Upstream accepts a bare `data-`.
-        !(is_oxlint && data_name.is_empty())
+        !(tool == Tool::Oxlint && data_name.is_empty())
             && !data_name.get(..3).is_some_and(|it| it.eq_ignore_ascii_case(b"xml"))
             && !strings::contains_char(data_name, b':')
     })
@@ -401,14 +401,14 @@ impl Rule for NoUnknownProperty {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Option<Version>> {
-        (!file.language().is_oxlint || is_jsx(file)).then_some(None)
+        (!file.language().is_oxlint() || is_jsx(file)).then_some(None)
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let (attributes, file, is_oxlint) = (jsx.attrs(), cx.file(), cx.language().is_oxlint);
+        let (attributes, file, tool) = (jsx.attrs(), cx.file(), cx.language().tool());
         let Some(tag) = jsx.tag().filter(|_| !attributes.is_empty()) else {
             return;
         };
@@ -417,14 +417,14 @@ impl Rule for NoUnknownProperty {
             (_, Some(name)) => name.bytes(),
             // oxlint has no name for `<this>` and skips `<a:b>`. Upstream still checks the `data-*` attributes of
             // `<a:b>`.
-            (_, None) if is_oxlint => return,
+            (_, None) if tool == Tool::Oxlint => return,
             (ExprTag::This, None) => b"this".as_slice(),
             (_, None) => &b""[..],
         };
         let is_fbt = matches!(el_type, b"fbt" | b"fbs");
         // Skip components. `fbt` and `fbs` aren't DOM elements either, but upstream still checks their `data-*`
         // attributes.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             let starts_with_lowercase = match el_type.first() {
                 Some(first) if first.is_ascii() => first.is_ascii_lowercase(),
                 _ => {
@@ -449,21 +449,21 @@ impl Rule for NoUnknownProperty {
                 continue;
             };
             // Upstream uses the source text, which can contain whitespace and comments: `a : b`.
-            if !is_oxlint && strings::contains_char(actual_name, b':') {
+            if tool == Tool::Eslint && strings::contains_char(actual_name, b':') {
                 actual_name = file.slice(key.span(file));
             }
             if self.ignore.iter().any(|it| **it == *actual_name) {
                 continue;
             }
-            if is_valid_data_attr(actual_name, is_oxlint) {
+            if is_valid_data_attr(actual_name, tool) {
                 if !self.require_data_lowercase {
                     continue;
                 }
                 // oxlint reports the name, here and everywhere below, and uses Unicode properties.
-                if is_oxlint && any_char(actual_name, char::is_uppercase) {
+                if tool == Tool::Oxlint && any_char(actual_name, char::is_uppercase) {
                     cx.report(key.span(file), OXLINT_DATA_LOWERCASE_REQUIRED)
                         .help_with(|| format!("Use '{}' instead", bstr::BStr::new(&actual_name.to_ascii_lowercase())));
-                } else if !is_oxlint && !text::is_lower_case(actual_name) {
+                } else if tool == Tool::Eslint && !text::is_lower_case(actual_name) {
                     cx.report(attribute, DATA_LOWERCASE_REQUIRED)
                         .data("name", actual_name)
                         .data("lowerCaseName", text::to_lower_case(actual_name));
@@ -472,23 +472,23 @@ impl Rule for NoUnknownProperty {
             }
             // oxlint doesn't have these two.
             let is_aria = is_valid_aria_property(actual_name)
-                || (!is_oxlint && matches!(actual_name, b"aria-colindextext" | b"aria-rowindextext"));
+                || (tool == Tool::Eslint && matches!(actual_name, b"aria-colindextext" | b"aria-rowindextext"));
             if !is_valid_html_tag || is_aria {
                 continue;
             }
             // For upstream the Kelvin sign lowercases to `k`.
-            let folded = match is_oxlint || actual_name.is_ascii() {
+            let folded = match tool == Tool::Oxlint || actual_name.is_ascii() {
                 true => Cow::Borrowed(actual_name),
                 false => text::to_lower_case(actual_name),
             };
-            let in_any_case = DOM_PROPERTIES_IGNORE_CASE.iter().take(if is_oxlint { 5 } else { 7 });
+            let in_any_case = DOM_PROPERTIES_IGNORE_CASE.iter().take(if tool == Tool::Oxlint { 5 } else { 7 });
             let name = in_any_case.map(|it| it.as_bytes()).find(|it| it.eq_ignore_ascii_case(&folded));
             let name = name.unwrap_or(actual_name);
-            if let Some(tags) = allowed_tags(name, is_oxlint) {
+            if let Some(tags) = allowed_tags(name, tool) {
                 if lists_tag(tags.as_bytes(), el_type) {
                     continue;
                 }
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     cx.report(key.span(file), OXLINT_INVALID_PROP_ON_TAG).help_with(|| {
                         let prop = bstr::BStr::new(actual_name);
                         format!("Property '{prop}' is only allowed on: {tags}")
@@ -503,24 +503,24 @@ impl Rule for NoUnknownProperty {
             }
             let state = &mut cx.state;
             let mut version = || *state.get_or_insert_with(|| get_react_version_from_context(file));
-            let standard_name = get_standard_name(name, &folded, is_oxlint, &mut version);
+            let standard_name = get_standard_name(name, &folded, tool, &mut version);
             if standard_name.is_some_and(|it| it.as_bytes() == name) {
                 continue;
             }
             let span = key.span(file);
             // oxlint suggests what upstream fixes.
-            match (standard_name, is_oxlint) {
-                (Some(prop), true) => cx
+            match (standard_name, tool) {
+                (Some(prop), Tool::Oxlint) => cx
                     .report(span, OXLINT_UNKNOWN_PROP)
                     .help_with(|| format!("Use '{prop}' instead"))
                     .suggest_with(USE_STANDARD_NAME, &[("x1", prop.as_bytes())], |fixer| fixer.replace(span, prop)),
-                (None, true) => cx.report(span, OXLINT_UNKNOWN_PROP).help("Remove unknown property"),
-                (Some(standard_name), false) => cx
+                (None, Tool::Oxlint) => cx.report(span, OXLINT_UNKNOWN_PROP).help("Remove unknown property"),
+                (Some(standard_name), Tool::Eslint) => cx
                     .report(attribute, UNKNOWN_PROP_WITH_STANDARD_NAME)
                     .data("name", actual_name)
                     .data("standardName", standard_name)
                     .fix(|fixer| fixer.replace(span, standard_name)),
-                (None, false) => cx.report(attribute, UNKNOWN_PROP).data("name", actual_name),
+                (None, Tool::Eslint) => cx.report(attribute, UNKNOWN_PROP).data("name", actual_name),
             };
         }
     }

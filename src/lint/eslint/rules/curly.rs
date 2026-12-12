@@ -108,7 +108,7 @@ fn is_followed_by_else_for_oxlint(block: Stmt<'_>) -> bool {
 
 fn is_one_liner(statement: Stmt<'_>) -> bool {
     let file = statement.file();
-    if file.language().is_oxlint && statement.tag() != StmtTag::Empty {
+    if file.language().is_oxlint() && statement.tag() != StmtTag::Empty {
         return file.line_of(statement.span().start)
             == file.line_of(end_without_semicolon_for_oxlint(statement));
     }
@@ -154,7 +154,7 @@ fn needs_semicolon<'a>(file: &'a File<'a>, closing: Token<'a>) -> bool {
 fn remove_braces<'a>(fixer: Fixer<'a>, body: Stmt<'a>) -> Option<Fix> {
     let (file, span) = (fixer.file(), body.span());
     // oxlint just removes the braces, and adds a space after a `do`.
-    if file.language().is_oxlint {
+    if file.language().is_oxlint() {
         let is_after_do =
             matches!(body.parent(), Node::Stmt(parent) if parent.tag() == StmtTag::DoWhile);
         let space: &[u8] = if is_after_do { b" " } else { b"" };
@@ -206,18 +206,18 @@ impl Curly {
         }
         let block = body.as_block();
         let only = block.and_then(|it| it.first().filter(|_| it.len() == 1));
-        let is_oxlint = body.file().language().is_oxlint;
-        let are_braces_necessary = || match is_oxlint {
-            true => {
+        let tool = body.file().language().tool();
+        let are_braces_necessary = || match tool {
+            Tool::Oxlint => {
                 ast_utils::are_braces_necessary_if(body, || is_followed_by_else_for_oxlint(body))
             }
-            false => ast_utils::are_braces_necessary(body),
+            Tool::Eslint => ast_utils::are_braces_necessary(body),
         };
         let expected = match self.mode {
             Mode::All => Some(true),
             _ if block.is_some() && (only.is_none() || are_braces_necessary()) => Some(true),
             Mode::Multi => Some(false),
-            Mode::MultiLine if is_oxlint => {
+            Mode::MultiLine if tool == Tool::Oxlint => {
                 (!is_collapsed_one_liner_for_oxlint(body)).then_some(true)
             }
             Mode::MultiLine => (!is_collapsed_one_liner(body)).then_some(true),
@@ -244,9 +244,9 @@ impl Curly {
         cx: &Cx<'a, Self>,
     ) {
         let body = check.body;
-        let chain = match cx.language().is_oxlint {
-            true => first_of_chain(body, chains),
-            false => None,
+        let chain = match cx.language().tool() {
+            Tool::Oxlint => first_of_chain(body, chains),
+            Tool::Eslint => None,
         };
         let report = |message: &'static Message| match chain {
             Some(first) => cx.report(body, message).called_with(first),

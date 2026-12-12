@@ -18,8 +18,8 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion, apply_fixes,
-    is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, Ending, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion,
+    apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
@@ -119,6 +119,16 @@ enum Which<'h> {
     WithHelp(&'h RuleFilter<'h>),
 }
 
+/// A script inside a file.
+#[derive(Copy, Clone)]
+pub(crate) struct EmbeddedScript<'h> {
+    pub(crate) kind: ScriptKind,
+    /// Which rules run.
+    pub(crate) filter: &'h RuleFilter<'h>,
+    /// [`File::is_later_script`]
+    pub(crate) is_later: bool,
+}
+
 /// Overrides for linting a text differently from a plain file.
 #[derive(Copy, Clone, Default)]
 struct How<'h> {
@@ -127,10 +137,7 @@ struct How<'h> {
     fixes: Fixes,
     /// See [`LintOptions::physical_path_len`].
     physical_path_len: Option<usize>,
-    /// Set if it's a script inside a file: its language, and which rules run.
-    script: Option<(ScriptKind, &'h RuleFilter<'h>)>,
-    /// [`File::is_later_script`]
-    is_later_script: bool,
+    script: Option<EmbeddedScript<'h>>,
     /// Set if the file isn't JavaScript: the arguments of [`File::in_language`].
     in_language: Option<(&'h [u8], &'h Parsed, LineBreaks)>,
     rules: Which<'h>,
@@ -339,7 +346,7 @@ impl Context<'_, '_> {
         is_fixed: bool,
     ) {
         // oxlint only runs one fix pass, and it does write `const a = 1; const a = 2;` for two `var`s.
-        let is_compared = self.fixes() && !file.language().is_oxlint;
+        let is_compared = self.fixes() && !file.language().is_oxlint();
         if !is_compared || result.messages.iter().any(|it| it.is_fatal) {
             return;
         }
@@ -360,7 +367,7 @@ impl Context<'_, '_> {
         let was_made = result.had_types || Framework::of(&path).is_some();
         let has_extra_help = |it: &LintMessage| matches!(&it.rule_id, Some(RuleId::Known(meta) | RuleId::Named(meta, _)) if meta.plugin == Plugin::BunTest || meta.follows_oxlint || meta.has_hints);
         let has_help =
-            linted.config.language.is_oxlint || result.messages.iter().any(has_extra_help);
+            linted.config.language.is_oxlint() || result.messages.iter().any(has_extra_help);
         if was_made || !has_help || linted.config.dialect.is_some() {
             return Vec::new();
         }
@@ -378,7 +385,7 @@ impl Context<'_, '_> {
             rules: Which::None,
             ..How::default()
         };
-        let result = match Framework::of(path).filter(|_| config.language.is_oxlint) {
+        let result = match Framework::of(path).filter(|_| config.language.is_oxlint()) {
             Some(framework) => {
                 self.verify_scripts_filtered(framework, path, text, config, Some(&no_rule))
             }
@@ -465,19 +472,16 @@ impl Context<'_, '_> {
         result
     }
 
-    /// Like [`Self::verify`], for a script in the file at `path`, in the language `kind`. Only the rules that `filter`
-    /// accepts run.
+    /// Like [`Self::verify`], for a script in the file at `path`.
     pub(crate) fn verify_script(
         &self,
         path: &[u8],
         text: &[u8],
         config: &ResolvedConfig,
-        (kind, is_later_script): (ScriptKind, bool),
-        filter: &RuleFilter,
+        script: EmbeddedScript,
     ) -> LintResult {
         let how = How {
-            script: Some((kind, filter)),
-            is_later_script,
+            script: Some(script),
             ..How::default()
         };
         self.verify_as(path, text, config, &how)
@@ -513,7 +517,7 @@ impl Context<'_, '_> {
             again: Some(again),
             ..How::default()
         };
-        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint);
+        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint());
         let mut linted = match framework {
             // Its scripts are linted one by one, so all the rules run again.
             Some(framework) => self.verify_scripts(framework, &path, &text, &config),
@@ -562,7 +566,7 @@ impl Context<'_, '_> {
         let how = config.language.parse_options(path);
         let (script_kind, text) = match as_what.in_language {
             Some(_) => (Some(ScriptKind::Js), &b""[..]),
-            None => (as_what.script.map(|it| it.0).or(how.script_kind), text),
+            None => (as_what.script.map(|it| it.kind).or(how.script_kind), text),
         };
         bun_sema_parser::with_summary(
             how.dialect,
@@ -602,7 +606,7 @@ impl Context<'_, '_> {
                 if let Some(inferred) = self.inferred {
                     file.set_inferred_globals(inferred);
                 }
-                file.set_later_script(as_what.is_later_script);
+                file.set_later_script(as_what.script.is_some_and(|it| it.is_later));
                 then(Some(&file));
             },
         );
@@ -697,14 +701,14 @@ impl Context<'_, '_> {
             can_lint_with_types: as_what.can_lint_with_types,
             rule_filter: match (as_what.rules, as_what.script) {
                 (Which::None, _) => Some(&no_rule),
-                (_, Some(script)) => Some(script.1),
+                (_, Some(script)) => Some(script.filter),
                 (Which::WithHelp(only), None) => Some(only),
                 (Which::All, None) => options.rule_filter,
             },
             ..options
         };
         let mut result = self.linter.lint(file, config, &options);
-        if config.language.is_oxlint {
+        if config.language.is_oxlint() {
             unused_directives_as_oxlint(&mut result, as_what.script.is_some());
         }
         self.promote_suggestions(&mut result);
@@ -783,7 +787,7 @@ impl Context<'_, '_> {
     ) -> FileResult {
         let (result, text, is_fixed, fixes) = match self.fixes_file(path_to_verify) {
             false => (verify(&text, false), text, false, 0),
-            true if config.language.is_oxlint => {
+            true if config.language.is_oxlint() => {
                 let mut result = verify(&text, false);
                 let mut messages = std::mem::take(&mut result.messages);
                 order_fixes_as_oxlint(&mut messages);
@@ -807,11 +811,10 @@ impl Context<'_, '_> {
                     &|message| self.should_fix(message),
                     verify,
                 );
-                if report.is_circular {
-                    on_circular_fixes(path_to_verify);
-                }
-                if let Some(rules) = report.broken_by {
-                    self.note_broken_fixes(path_to_verify, rules);
+                match report.ending {
+                    Ending::Finished => {}
+                    Ending::Circular => on_circular_fixes(path_to_verify),
+                    Ending::BrokenBy(rules) => self.note_broken_fixes(path_to_verify, rules),
                 }
                 (report.result, report.output, report.is_fixed, report.fixes)
             }

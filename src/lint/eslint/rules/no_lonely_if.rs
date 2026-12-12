@@ -57,11 +57,11 @@ impl Rule for NoLonelyIf {
             && matches!(outer.as_if(), Some((_, _, Some(no))) if no == block)
             && !ast_utils::are_braces_necessary(block)
             // oxlint doesn't report after an `else if`.
-            && !(cx.language().is_oxlint && is_else_if(outer))
+            && !(cx.language().is_oxlint() && is_else_if(outer))
         {
             let whole = node.span();
             // oxlint reports at the keyword.
-            let end = if cx.language().is_oxlint { whole.start + 2 } else { whole.end };
+            let end = if cx.language().is_oxlint() { whole.start + 2 } else { whole.end };
             cx.report(Span::new(whole.start, end), UNEXPECTED_LONELY_IF).fix(|fixer| fix(fixer, node, block));
         }
     }

@@ -128,7 +128,7 @@ impl Reached {
 }
 
 /// `list` is sorted by `key_of`.
-fn with_key<T>(list: &[T], key: Name, key_of: impl Fn(&T) -> Name) -> &[T] {
+pub(super) fn with_key<T>(list: &[T], key: Name, key_of: impl Fn(&T) -> Name) -> &[T] {
     let list = &list[list.partition_point(|it| key_of(it) < key)..];
     &list[..list.partition_point(|it| key_of(it) == key)]
 }

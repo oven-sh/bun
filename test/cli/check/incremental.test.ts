@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isWindows, tempDir } from "harness";
+import { bunExe, isDebug, isWindows, tempDir } from "harness";
 import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { longLimit, spawn } from "../children";
@@ -271,6 +271,67 @@ describe.concurrent("the saved state", () => {
     expect((await it.check()).checked).toBe(2103);
     it.edit({ "f7.ts": ["v7 =", `v7: string =`] });
     const [after, full] = [await it.check(), await it.check("--force")];
+    expect(after).toMatchObject({ output: full.output, checked: 1 });
+  });
+
+  test("a missing reference in another file doesn't make it load every file", async () => {
+    using it = project({
+      "globals.d.ts": `/// <reference path="./missing.d.ts" />\ndeclare const g: 1;`,
+      "a.ts": `export function f(): number { return 1; }`,
+      "b.ts": `export const b = 1;`,
+    });
+    const before = await it.check();
+    expect(before.codes).toEqual(["TS6053"]);
+    it.edit({ "a.ts": ["1", "2"] });
+    expect(await it.check()).toMatchObject({ output: before.output, checked: 1, loaded: before.loaded - 1 });
+  });
+
+  /** Keeps a file's check busy, so that other threads get to its imports first. */
+  const busy = Array.from({ length: isDebug ? 100 : 2000 }, (_, i) => `[${i}].map(it => it);`).join("\n");
+
+  test("a private member that only a later file reads stays unused", async () => {
+    using it = project({
+      "tsconfig.json": config({ noUnusedLocals: true }, { files: ["later.ts"] }),
+      "later.ts": `import "./one";\nimport "./two";\nimport { C } from "./a";
+const read = new C()["secret"];
+export interface Lazy { read: typeof read }`,
+      "one.ts": `export {};`,
+      "two.ts": `export {};`,
+      "a.ts": `import type { Lazy } from "./later";
+export declare const lazy: Lazy;
+export class C { private secret = 1; }
+export function f(): void { "old"; ${busy} }`,
+    });
+    const { output, codes } = await it.check("--threads=4");
+    expect(codes).toEqual(["TS6133"]);
+    it.edit({ "a.ts": ["old", "new"] });
+    expect(await it.check("--threads=4")).toMatchObject({ output, checked: 1 });
+  });
+
+  // The check of `user.ts` never asks for `cycle` or `awaited`.
+  test("what other threads infer for the edited file changes no error, and has no other file checked", async () => {
+    const chain = Array.from({ length: 20 }, (_, i) => [
+      `v${i + 1}.ts`,
+      `import { v as below } from "./v${i}";\nexport const v = (() => ({ ...below, last: ${i} as const }))();`,
+    ]);
+    using it = project({
+      ...Object.fromEntries(chain),
+      "tsconfig.json": config({ lib: ["es5", "es2015.promise"] }),
+      "v0.ts": `export const v = { first: "" };`,
+      "wrong.ts": `declare const u: { then(): void } | string;
+const cycle = [cycle];
+async function awaited() { return await u; }
+export interface Lazy { cycle: typeof cycle; awaited: typeof awaited }`,
+      "user.ts": `import { v } from "./v20";
+import type { Lazy } from "./wrong";
+export declare const lazy: Lazy;
+${busy}
+export const shown: never = v.first;`,
+    });
+    await it.check("--threads=4");
+    it.edit({ "user.ts": ["v.first", "v"] });
+    const [after, full] = [await it.check("--threads=4"), await it.check("--threads=4", "--force")];
+    expect(full.codes).toEqual(expect.arrayContaining(["TS2322", "TS7022", "TS1320"]));
     expect(after).toMatchObject({ output: full.output, checked: 1 });
   });
 

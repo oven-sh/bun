@@ -5723,6 +5723,7 @@ fn check_named_files(
             return report;
         }
     }
+    let files_of_full_check = to_check.len();
     let mut with_include_problems = Vec::new();
     if let Some(is_reached) = &is_reached {
         if request.plan_options.reports_only_requested_paths {
@@ -5744,6 +5745,10 @@ fn check_named_files(
     if let bun_sema::resolve::Visits::Only(name) = &program.files.options.visits {
         to_check.retain(|&file| program.files.module(file).file_name() == &name[..]);
     }
+    // If many files are checked, their tasks spread the inference over the threads.
+    const LEAST_FILES_PER_CHECKED_FILE: usize = 4;
+    let to_infer = (pass.as_ref().map(|it| it.to_infer))
+        .filter(|_| to_check.len() * LEAST_FILES_PER_CHECKED_FILE <= files_of_full_check);
     let report = check_loaded_files(LoadedFiles {
         host,
         request,
@@ -5764,6 +5769,7 @@ fn check_named_files(
         checking,
         file_work: None,
         files_left_to_loader: &[],
+        to_infer,
         found_by_pass: pass.map(|it| it.found),
         reparser: spares_trees.then_some(bun_sema::program::Reparser {
             host,
@@ -5816,6 +5822,7 @@ struct LoadedFiles<'a, 's> {
     checking: Instant,
     file_work: Option<&'a compile::FileWork<'a, 's>>,
     files_left_to_loader: &'a [FileId],
+    to_infer: Option<incremental::ToInfer<'a>>,
     /// `incremental::Pass::found`
     found_by_pass: Option<&'a mut Option<incremental::Found>>,
     /// `Some`: a file's function bodies are freed once it's checked.
@@ -5843,6 +5850,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         checking,
         file_work,
         files_left_to_loader,
+        to_infer,
         found_by_pass,
         reparser,
     } = loaded;
@@ -6038,6 +6046,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         /// The files in which the native stack ran out.
         incomplete: Vec<FileId>,
     }
+    // The file that the tasks of `Checker::infer_ahead` visit. Its trees stay as they are.
+    let visited_ahead = to_infer.and_then(|_| to_check.last().copied());
     let free_trees = |files: Vec<FileId>| {
         for file in files {
             // What is kept has a reader beyond this task, or is freed with all the others when the last pass ends.
@@ -6276,7 +6286,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let parse_leaf = |index: usize| {
         let mut awaits_parse = awaits_parse[index].lock();
         if *awaits_parse {
-            // SAFETY: only the task that checks a leaf reads it, and that takes the lock first.
+            // SAFETY: only the tasks that visit a leaf read it, and they call this first.
             unsafe { program.files.parse_leaf(host, to_check[index]) };
         }
         std::mem::take(&mut *awaits_parse)
@@ -6352,6 +6362,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         } else {
             threads.min(files.len()).max(1)
         };
+        let to_infer = (to_infer.zip(visited_ahead))
+            .filter(|_| threads > 1 && !is_last_round && expected == Requested::All);
+        (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
         // order.
@@ -6709,7 +6722,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let passes_over_depth_limit = file_work.is_some() && is_last_round;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
                 checker.allow_refused_instantiations_of_next_file();
-                checker.wait_for_evaluations(workers > 1);
+                checker.wait_for_evaluations(workers > 1 || to_infer.is_some());
                 let step = file_steps::count(FileStep::Check);
                 let began = step.as_ref().map(|it| it.now());
                 let check_began = times_files.then(Instant::now);
@@ -6861,13 +6874,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);
                 } else if program.files.modules[file.idx()].is_leaf
+                    && visited_ahead != Some(file)
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
                     trees_to_free.push(file);
                     if frees_texts && checked.has_no_diagnostics() {
                         texts_to_free.push(file);
                     }
-                } else if let Some(reparser) = reparser {
+                } else if let Some(reparser) = reparser.filter(|_| visited_ahead != Some(file)) {
                     trees_to_trim.push((file, reparser));
                 }
                 accept(Outcome {
@@ -7037,6 +7051,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
                 keep_the_trees_that_are_left();
                 if activity.active == 0 {
+                    program.infers_ahead.store(false, Ordering::Relaxed);
                     first = take_first_unchecked_file();
                     if first.is_some() {
                         is_active = is_called_again;
@@ -7053,7 +7068,53 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 activity.changes != seen
             }
         };
+        let (declarations, declarations_taken) = (OnceLock::new(), AtomicUsize::new(0));
+        let infer_ahead = |to_infer: incremental::ToInfer<'_>, visited: FileId| {
+            const ROUND: u32 = (1 << 30) + (1 << 27);
+            let is_too_late = || !program.infers_ahead.load(Ordering::Relaxed);
+            let _reading = bun_sema::program::ReadingTask::begin();
+            let all = declarations.get_or_init(|| {
+                parse_leaf(to_check.len() - 1);
+                let mut all = to_infer(program.files, &is_too_late).unwrap_or_default();
+                // What a later file does to an earlier one, like using a private member, counts only if a check asks for it.
+                let rank = |file: FileId| program.files.rank_of_file(file);
+                all.retain(|it| rank(it.file) < rank(visited));
+                all
+            });
+            let take = || {
+                let at = declarations_taken.fetch_add(1, Ordering::Relaxed);
+                (at < all.len() && !is_too_late()).then_some(at)
+            };
+            // Every declaration that leads to a cycle or a limit is inferred up to there, and discarded.
+            const MOST_TIME_LOST: Duration = Duration::from_millis(50);
+            let (mut spare, mut time_lost) = (None, Duration::ZERO);
+            while time_lost < MOST_TIME_LOST
+                && let Some(first) = take()
+            {
+                let (mut at, mut began) = (first, Instant::now());
+                let mut checker = new_checker(expected, spare);
+                checker.begin_task(first_round + ROUND, first as u32);
+                checker.see_commits(false);
+                checker.begin_ahead_of(visited);
+                while checker.infer_ahead(all[at])
+                    && let Some(next) = take()
+                {
+                    (at, began) = (next, Instant::now());
+                }
+                time_lost += began.elapsed();
+                checker.end_task_after_commits();
+                spare = Some(checker.into_spare());
+            }
+        };
+        const THREADS_PER_FIRST_FILE: usize = 4;
+        let beginning_with_files = workers.min(threads.div_ceil(THREADS_PER_FIRST_FILE));
+        let threads_started = AtomicUsize::new(0);
         let work = || {
+            if let Some((to_infer, visited)) = to_infer
+                && threads_started.fetch_add(1, Ordering::Relaxed) >= beginning_with_files
+            {
+                infer_ahead(to_infer, visited);
+            }
             let mut run_a_task = worker(true);
             while run_a_task() {
                 ask_idle_threads_to_join();
@@ -7066,6 +7127,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             _ if is_last_round && has_run_out_of_stack.load(Ordering::Relaxed) => {
                 run_with_stack_of_last_round(host, &work)
             }
+            _ if to_infer.is_some() => host.parallel(threads, &|_| work()),
             _ => host.parallel(workers, &|_| work()),
         }
         if logs_round {

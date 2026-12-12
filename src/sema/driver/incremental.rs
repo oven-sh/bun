@@ -5,15 +5,17 @@
 //! - Otherwise the whole program is loaded, and the affected files are checked (`check_program`).
 
 mod affected;
+mod ahead;
 mod inputs;
 mod state;
 
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
 use affected::{Need, affected_files, needs};
+use ahead::declarations_to_infer;
 use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
-use bun_sema::program::{FileId, Files};
+use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::{Host, displayed_path, parent_directory};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
@@ -45,10 +47,15 @@ pub enum Incremental {
     Afresh,
 }
 
+/// `declarations_to_infer`, for the files that `Pass::select` has chosen.
+pub(crate) type ToInfer<'p> =
+    &'p (dyn Fn(&Files<'_>, &dyn Fn() -> bool) -> Option<Vec<Sym>> + Sync);
+
 /// One load of the program, and the check of some of its files.
 pub(crate) struct Pass<'p> {
     /// Takes the files that a full check would check. Returns which files to look at, by `FileId`, or `None` to check nothing.
     pub(crate) select: &'p mut dyn FnMut(&Files<'_>, &[FileId]) -> Option<Vec<bool>>,
+    pub(crate) to_infer: ToInfer<'p>,
     /// Stays `None` if the check stops before the types. Otherwise the `Report` lacks what is here.
     pub(crate) found: &'p mut Option<Found>,
 }
@@ -256,6 +263,7 @@ impl Check<'_> {
         view: View<'_>,
         project: Project,
         select: &mut dyn FnMut(&Files<'_>, &[FileId]) -> Option<Vec<bool>>,
+        to_infer: ToInfer<'_>,
     ) -> (Report, Option<Found>) {
         let Context { host, stamps, .. } = *self.context;
         drop(std::mem::take(&mut *self.parked.lock()));
@@ -269,6 +277,7 @@ impl Check<'_> {
         let mut found = None;
         let pass = Pass {
             select,
+            to_infer,
             found: &mut found,
         };
         ((self.context.check)(&host, project, Some(pass)), found)
@@ -310,15 +319,12 @@ impl Check<'_> {
         let mut project = self.project.clone();
         project.files.retain(|it| need_of(it) >= Need::Name);
         project.options.files.clone_from(&project.files);
-        let mut index_of = Vec::new();
+        let index_of: OnceLock<Vec<u32>> = OnceLock::new();
         // Whatever the check looks into has to be as it is in the whole program, and in the same order.
         let mut select = |loaded: &Files<'_>, _: &[FileId]| {
             let index = |path: &[u8]| by_path.get(path).copied().unwrap_or(NO_FILE);
-            index_of = loaded
-                .modules
-                .iter()
-                .map(|it| index(it.file_name()))
-                .collect();
+            let indices = loaded.modules.iter().map(|it| index(it.file_name()));
+            let index_of = index_of.get_or_init(|| indices.collect());
             let is_seen = |&index: &u32| needs.get(index as usize) > Some(&Need::Imports);
             let mut seen = loaded.order.to_vec();
             seen.retain(|it| is_seen(&index_of[it.idx()]));
@@ -334,30 +340,33 @@ impl Check<'_> {
             });
             let order = seen.iter().map(|it| index_of[it.idx()]);
             let is_selected = |&index: &u32| is_affected.get(index as usize) == Some(&true);
-            let has_problems = !loaded.files_with_include_problems().is_empty();
+            let with_problems = loaded.files_with_include_problems();
+            let has_problems = (with_problems.iter()).any(|it| is_selected(&index_of[it.idx()]));
             (order.eq(in_old.iter().copied().filter(is_seen))
                 && !is_same.contains(&false)
                 && !has_problems)
                 .then(|| index_of.iter().map(is_selected).collect())
         };
         let view = View::Without(&|path| need_of(path) <= Need::Name);
-        let (report, found) = self.pass(view, project, &mut select);
+        let (report, found) = self.pass(view, project, &mut select, &|loaded, is_too_late| {
+            declarations_to_infer(loaded, &files, &is_affected, index_of.get()?, is_too_late)
+        });
         let found = found.filter(|it| it.searching.is_empty() && report.diagnostics.is_empty());
         let state = State {
             queries: old.queries.clone(),
             files,
             ..*old
         };
-        self.finish(report, state, &is_affected, &found?, &index_of)
+        self.finish(report, state, &is_affected, &found?, index_of.get()?)
     }
 
     /// `has_other_inputs`: see `affected_files`.
     fn check_program(&self, old: &State, has_other_inputs: bool) -> Option<Report> {
         let Context { host, stamps, .. } = *self.context;
-        let (mut files, mut is_affected, mut index_of) = (Vec::new(), Vec::new(), Vec::new());
+        let selected = OnceLock::new();
         let mut select = |loaded: &Files<'_>, to_check: &[FileId]| {
             let mut order = loaded.order.to_vec();
-            index_of = vec![NO_FILE; loaded.modules.len()];
+            let mut index_of = vec![NO_FILE; loaded.modules.len()];
             (order.iter().zip(0..)).for_each(|(id, index)| index_of[id.idx()] = index);
             for (index, id) in index_of.iter_mut().zip(0..).filter(|it| *it.0 == NO_FILE) {
                 *index = order.len() as u32;
@@ -369,7 +378,7 @@ impl Check<'_> {
                 .map(|&id| by_path.get(loaded.module(id).file_name()));
             let in_old: Vec<u32> = in_old.map(|it| it.copied().unwrap_or(NO_FILE)).collect();
             let importers = loaded.first_importers();
-            files = map_in_parallel(host, order.len(), &|index| {
+            let mut files = map_in_parallel(host, order.len(), &|index| {
                 let (id, before) = (order[index], old.files.get(in_old[index] as usize));
                 let mut file = describe(host, stamps, loaded, id, &index_of, before);
                 file.facts.first_importer =
@@ -384,8 +393,10 @@ impl Check<'_> {
                 files.iter_mut().for_each(|it| it.set(flag, false));
                 (ids.iter()).for_each(|it| files[index_of[it.idx()] as usize].set(flag, true));
             }
-            is_affected = affected_files(&old.files, &files, &in_old, has_other_inputs)
+            let is_affected = affected_files(&old.files, &files, &in_old, has_other_inputs)
                 .unwrap_or_else(|| vec![true; files.len()]);
+            let (_, is_affected, index_of) =
+                selected.get_or_init(|| (files, is_affected, index_of));
             Some(
                 index_of
                     .iter()
@@ -394,8 +405,12 @@ impl Check<'_> {
             )
         };
         let queries = Queries::default();
-        let (mut report, found) =
-            self.pass(View::Whole(&queries), self.project.clone(), &mut select);
+        let (view, project) = (View::Whole(&queries), self.project.clone());
+        let (mut report, found) = self.pass(view, project, &mut select, &|loaded, is_too_late| {
+            let (files, is_affected, index_of) = selected.get()?;
+            declarations_to_infer(loaded, files, is_affected, index_of, is_too_late)
+        });
+        let (files, is_affected, index_of) = selected.into_inner().unwrap_or_default();
         let Some(found) = found else {
             // No state with such an error is saved, so the other files have none. The old one stays for the run after the fix.
             report.files_not_checked = files.iter().filter(|it| it.has(IS_CHECKED)).count();

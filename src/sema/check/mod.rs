@@ -398,6 +398,8 @@ pub struct Program<'s> {
     files_that_search_program: Guarded<crate::util::FxHashSet<FileId>>,
     /// See `Checker::note_effect_on_errors_of`.
     files_that_share_errors: Guarded<crate::util::FxHashSet<FileId>>,
+    /// `Checker::infer_ahead` is in use. Clearing it ends the calls in progress. Relaxed: it publishes nothing.
+    pub infers_ahead: std::sync::atomic::AtomicBool,
     /// See `Checker::note_reported_once`.
     files_reporting_once: Guarded<crate::util::FxHashSet<FileId>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
@@ -917,6 +919,7 @@ impl<'s> Program<'s> {
             declarations_left: Default::default(),
             files_that_search_program: Default::default(),
             files_that_share_errors: Default::default(),
+            infers_ahead: Default::default(),
             files_reporting_once: Default::default(),
             unions_awaited: Default::default(),
             clones_created: Default::default(),
@@ -1274,6 +1277,7 @@ impl<'s> Program<'s> {
             keeps_bodies_private: false,
             file_with_known_order: None,
             awaits_evaluations: false,
+            is_ahead: false,
             evaluations: Vec::new(),
             waited_for_evaluations: std::time::Duration::ZERO,
             recent_instantiations: Default::default(),
@@ -2988,6 +2992,8 @@ pub struct Checker<'p, 's> {
     file_with_known_order: Option<FileId>,
     /// See `wait_for_evaluations`.
     awaits_evaluations: bool,
+    /// See `infer_ahead`.
+    is_ahead: bool,
     /// What the task has entered in `commit::Evaluations`.
     evaluations: Vec<commit::OwnEvaluation>,
     /// How long the checker has waited for evaluations of other tasks.

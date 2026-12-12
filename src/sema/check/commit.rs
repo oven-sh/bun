@@ -21,7 +21,7 @@
 //! - **A file doesn't change under a statement.** The first time a task looks up a node of some file in a table, hit or
 //!   miss, it records the number of the last commit that has stored everything (`View::snapshot_of`). Until its own
 //!   walk reaches the next statement or deferred node with nothing in progress, entries under that file's nodes with a
-//!   higher number don't exist for it.
+//!   higher number don't exist for it. The exception is `Checker::waits_for_evaluation`, with nothing in progress in that file.
 //! - **The file a task visits doesn't change during the visit.** Its snapshot is taken when the visit begins and kept
 //!   to the end (`View::pin`). The task finds its own entries in its task-local part.
 //! - **A commit is valid or none of it is stored.** Some results depend on which of two evaluations came first in their
@@ -793,7 +793,7 @@ struct Claim {
 /// here, nor for a claim. It has no other wait: a task enters and waits only during `Checker::check_file`, which runs no other
 /// task and asks no other thread for anything (`Checker::wait_for_evaluations`). So it gets to the end of a statement or of
 /// its file, and removes there what it has entered, whether it commits, has been discarded, or has met an error or a limit.
-/// The waiting task holds no lock and evaluates nothing inside a `OnceLock`.
+/// The waiting task holds no lock and evaluates nothing inside a `OnceLock`. A call of `Checker::infer_ahead` is like a statement.
 #[derive(Default)]
 struct Evaluations {
     shards: [EvaluationShard; 32],
@@ -1285,7 +1285,7 @@ impl<'s> Checker<'_, 's> {
         self.discard_if_missed_cycle_member();
         // A commit here would store the members of a cycle that are in other files, and withhold those in this one.
         let is_awaited = self.is_evaluation_awaited();
-        if (self.is_commit_due() || is_awaited && !self.task.is_trusted())
+        if (self.is_commit_due() || (is_awaited || self.is_ahead) && !self.task.is_trusted())
             && !self.task.was_discarded()
             && !self.task.has_resolved_a_cycle()
             && !self.task.commits_after_file_only()
@@ -1763,11 +1763,52 @@ impl Checker<'_, '_> {
         self.awaits_evaluations = waits;
     }
 
+    /// Infers and commits the type of a top-level declaration that a check in progress is likely to ask for. To other tasks this is
+    /// a visit that commits between statements and is then discarded. It's never first, so it decides no cycle.
+    ///
+    /// Returns false if the task can commit no more, and has to end.
+    pub fn infer_ahead(&mut self, sym: Sym) -> bool {
+        use crate::bind::Decl;
+        self.instantiation_count = 0;
+        match *self.files().symbol(sym).decls {
+            [Decl::Fn(func)] => _ = self.return_type_of_fn(sym.file, func),
+            [Decl::Class(_)] => _ = self.base_types(sym),
+            [Decl::Alias(_)] => _ = self.declared_type(sym),
+            [Decl::Var(_), ..] | [_, Decl::Var(_)] => _ = self.type_of_symbol(sym),
+            _ => {}
+        }
+        if self.ran_out_of_stack()
+            || self.task.commits_after_file_only()
+            || self.task.commits_only_between_files()
+        {
+            self.task.discard();
+        }
+        self.idle_between_statements();
+        !self.task.was_discarded()
+    }
+
+    /// The round doesn't wait for a call of `infer_ahead` whose result nothing will ask for.
+    #[inline]
+    pub(super) fn discard_if_no_longer_ahead(&self) {
+        if self.is_ahead && !self.p.infers_ahead.load(Ordering::Relaxed) {
+            self.task.discard();
+        }
+    }
+
+    /// For what must only happen if a check really gets there. Returns true if the task is one of `infer_ahead`.
+    pub(super) fn discard_if_ahead(&self) -> bool {
+        if self.is_ahead {
+            self.task.discard();
+        }
+        self.is_ahead
+    }
+
     /// Call where the task has found no result of `query`, which is about `file`, and is about to evaluate it. Returns true if
     /// it has waited for another task that did: then the result may be there.
     #[cold]
     #[inline(never)]
     pub(super) fn waits_for_evaluation(&mut self, query: Query, file: FileId) -> bool {
+        self.discard_if_no_longer_ahead();
         if self.task.file == Some(file) || self.in_variance_computation || self.task.was_discarded()
         {
             return false;
@@ -1775,6 +1816,22 @@ impl Checker<'_, '_> {
         // What's in progress there must not find its own result.
         let is_about_file = |it: &Query| it.file_that_names_it() == Some(file);
         let may_wait = || !self.stack.iter().any(is_about_file);
+        // As after a wait that has ended before it began.
+        if self.p.infers_ahead.load(Ordering::Relaxed)
+            && may_wait()
+            && let Some(view) = self.task.view()
+        {
+            view.see_newest(file);
+            let (p, task) = (self.p, &self.task);
+            let is_known = match query {
+                Query::Symbol(sym) => p.symbol_types.get(task, &sym).is_some(),
+                Query::Return(file, func) => p.fn_return_types.get(task, &(file, func)).is_some(),
+                _ => false,
+            };
+            if is_known {
+                return true;
+            }
+        }
         let evaluations = &self.p.commits.evaluations;
         let began = Instant::now();
         let entered = evaluations.enter(query, self.task.number(), may_wait);

@@ -3,7 +3,7 @@
 //! `tsc` hashes the declaration file, which takes types. This takes syntax alone: the top-level statements without the function
 //! bodies that can't change a type, and which of them mention which. A dependency too many costs time, one too few loses an error.
 
-use super::{BindTime, FileId, Files};
+use super::{BindTime, FileId, Files, Sym};
 use crate::atom::{Atom, Interner};
 use crate::bind::{
     Bound, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, SymFlags, UNREACHABLE,
@@ -123,6 +123,8 @@ pub struct Surface {
     pub calls: Vec<Import>,
     /// The exports that are known to have no `this` parameter.
     pub ignoring_this: Vec<Name>,
+    /// The top-level declarations, exported or not, whose types can take long to infer. Sorted by part.
+    pub inferred: Vec<Export>,
 }
 
 impl Surface {
@@ -296,6 +298,20 @@ impl Files<'_> {
             links: links.finish(),
             imports: imports.iter().map(|it| (it.0.0, it.1, it.2)).collect(),
         }
+    }
+
+    /// For `Surface::inferred`. Empty if the file's types depend on the order in which they're asked for.
+    pub fn top_level_symbols(&self, file: FileId) -> FxHashMap<Name, Sym> {
+        let bound = self.bound(file);
+        if !self.hir(file).has_module_syntax || bound.has_types_that_depend_on_order() {
+            return FxHashMap::default();
+        }
+        let locals = bound.scopes.first().map(|it| it.locals).into_iter();
+        let tables = locals.chain([bound.symbol(bound.file_symbol).exports]);
+        (tables.flat_map(|it| bound.table(it)))
+            .filter(|it| !bound.symbol(it.1).flags.contains(SymFlags::ALIAS))
+            .map(|&(name, id)| (name_of(text_of(&self.atoms, name)), self.sym(file, id)))
+            .collect()
     }
 
     /// By `FileId`: the file whose reference gave it its place in `order`.
@@ -652,6 +668,18 @@ impl<'a, 's> Builder<'a, 's> {
                     self.add_use(other, part);
                     self.parts[part as usize].namespace = None;
                 }
+                let is_inferred = match decl {
+                    Decl::Fn(it) => hir[it].ret.is_none(),
+                    Decl::Class(it) => {
+                        let base = hir[it].extends;
+                        base.is_some() && matches!(hir[base].kind, ExprKind::Call(_))
+                    }
+                    _ => matches!(decl, Decl::Var(_) | Decl::Alias(_)),
+                };
+                if is_inferred {
+                    let name = name_of(name);
+                    self.surface.inferred.push(Export { name, part });
+                }
                 if is_exported {
                     let name = name_of(name);
                     self.surface.exports.push(Export { name, part });
@@ -884,7 +912,11 @@ impl<'a, 's> Builder<'a, 's> {
         .chain(surface.imports.iter_mut().map(|it| &mut it.part))
         .chain(surface.calls.iter_mut().map(|it| &mut it.part))
         .chain(surface.exports.iter_mut().map(|it| &mut it.part))
+        .chain(surface.inferred.iter_mut().map(|it| &mut it.part))
         .for_each(renumber);
+        surface.inferred.retain(|it| it.part != NO_PART);
+        (surface.inferred).shared_sort_unstable_by_key(|it| (it.part, it.name));
+        surface.inferred.dedup();
         surface.calls.retain(|it| it.part != NO_PART);
         for list in [&mut surface.imports, &mut surface.calls] {
             list.shared_sort_unstable();

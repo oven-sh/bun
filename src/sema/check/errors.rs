@@ -420,6 +420,16 @@ impl Checker<'_, '_> {
         self.is_type_checked = true;
     }
 
+    /// Begins a visit of `file` that only calls `infer_ahead`, while another task checks that file.
+    pub fn begin_ahead_of(&mut self, file: FileId) {
+        self.begin_stack_of_file();
+        self.begin_visit(file);
+        self.is_ahead = true;
+        self.set_first_in_order(false, false);
+        self.set_first_in_round(false);
+        self.wait_for_evaluations(true);
+    }
+
     fn begin_visit(&mut self, file: FileId) {
         self.references_of_declared_aliases.clear();
         self.member_types_asked.clear();
@@ -703,7 +713,9 @@ impl Checker<'_, '_> {
     /// What is printed for `file` depends on files that its imports don't lead to. An incremental check has to know.
     #[cold]
     pub(super) fn note_search_of_program(&self, file: FileId) {
-        self.p.files_that_search_program.lock().insert(file);
+        if !self.discard_if_ahead() {
+            self.p.files_that_search_program.lock().insert(file);
+        }
     }
 
     /// The check in progress adds an error to `file`, or takes one away. If that's a later file, its own check may not, so an
@@ -714,6 +726,7 @@ impl Checker<'_, '_> {
             && file.idx() < self.files().modules.len()
             && self.is_checked_no_later_than(current, file)
             && self.reports_semantic_errors(file)
+            && !self.discard_if_ahead()
         {
             self.p
                 .files_that_share_errors
@@ -725,7 +738,10 @@ impl Checker<'_, '_> {
     /// An error that `is_reported_once` was reported in `file`, whether a directive suppresses it or not. An incremental check has
     /// to know where such errors go.
     pub(super) fn note_reported_once(&self, code: u32, file: FileId) {
-        if crate::check::is_reported_once(code) && file.idx() < self.files().modules.len() {
+        if crate::check::is_reported_once(code)
+            && file.idx() < self.files().modules.len()
+            && !self.discard_if_ahead()
+        {
             self.p.files_reporting_once.lock().insert(file);
         }
     }

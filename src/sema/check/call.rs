@@ -2023,6 +2023,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `chooseOverload`
     fn choose_overload(&mut self, s: &mut CallState<'_>, relation: Relation) -> Option<SigId> {
+        self.discard_if_no_longer_ahead();
         s.candidates_for_argument_error.clear();
         s.candidate_for_argument_arity_error = None;
         s.candidate_for_type_argument_error = None;

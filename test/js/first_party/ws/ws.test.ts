@@ -3,7 +3,7 @@ import { spawn } from "bun";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import crypto from "crypto";
 import { EventEmitter, once } from "events";
-import { bunEnv, bunExe, isASAN, tls as serverIdentity, tempDir } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isASAN, tls as serverIdentity, tempDir } from "harness";
 import { createServer, request } from "http";
 import https from "https";
 import { HttpsProxyAgent } from "https-proxy-agent";
@@ -2211,4 +2211,16 @@ describe("client TLS options", () => {
       expect(await dial(server.url, { ...trust, crl: read("ca2-crl-agent3.pem") })).toBe("refused");
     });
   });
+});
+
+it("an uncaught throw in a 'message' listener on a node:http server ends the process", async () => {
+  await expectToEndAtThrow(`
+    const { WebSocketServer, WebSocket } = require("ws");
+    const server = require("node:http").createServer();
+    new WebSocketServer({ server }).on("connection", ws => ws.on("message", boom));
+    server.listen(0, "127.0.0.1", () => {
+      const client = new WebSocket("ws://127.0.0.1:" + server.address().port);
+      client.on("open", () => client.send("hi"));
+      client.on("error", () => {});
+    });`);
 });

@@ -3,7 +3,7 @@
 // Usage: require('zlib/iter') or require('node:zlib/iter')
 // Requires: --experimental-stream-iter (gated at module resolution)
 
-process.emitWarning("zlib/iter is an experimental feature and might change at any time", "ExperimentalWarning");
+require("internal/shared").emitExperimentalWarning("zlib/iter");
 
 const {
   compressGzip,

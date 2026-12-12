@@ -175,6 +175,7 @@ impl Walker<'_, '_> {
         )
     }
 
+    #[optimize(speed)]
     pub(super) fn note_name_that_nobody_looks_at(
         &mut self,
         expression: ExprId,
@@ -214,10 +215,12 @@ impl Walker<'_, '_> {
         }
     }
 
+    #[optimize(speed)]
     fn visit_identifier(&mut self, identifier: ExprId, context: Context) {
         self.visit_name(identifier, self.bound.binding(identifier), context);
     }
 
+    #[optimize(speed)]
     fn visit_name(&mut self, identifier: ExprId, binding: Binding, context: Context) {
         let (bound, function) = (self.bound, context.function);
         let is_store = bound.is_store_target(identifier);
@@ -286,6 +289,7 @@ impl Walker<'_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(super) fn record_binding_use(
         &mut self,
         context: Context,

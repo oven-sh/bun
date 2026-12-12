@@ -1,5 +1,7 @@
 #pragma once
 
+#include "HeapLimit.h"
+
 // A counted reference to a VM's handle (bun_jsc::VmHandle): what any thread other than the
 // VM's own uses to post work to it, keep its loop alive, or ask whether it may still run
 // script. Valid however long it is held.
@@ -87,6 +89,7 @@ class GlobalObject;
 class VersionSqlite3;
 
 namespace Bun {
+class GCPerformanceEntries;
 class StrongRootBlock;
 struct IsolatedInternalModule;
 
@@ -228,6 +231,10 @@ public:
 
     WebCore::DOMWrapperWorld& normalWorld() { return *m_normalWorld; }
 
+    // NODE_V8_COVERAGE reports the modules whose code has been collected too.
+    bool keepsModulesForCoverage { false };
+    Vector<Ref<JSC::SourceProvider>> modulesKeptForCoverage;
+
     JSC::ConsoleClient& consoleClient() { return m_consoleClient; }
 
     JSC::GCClient::IsoSubspace& domConstructorSpace() { return m_domConstructorSpace; }
@@ -256,6 +263,14 @@ public:
     std::atomic<unsigned> idleCollectionsPending { 0 };
     // Their GCRequest::didFinishEndPhase, made once (JSC__VM__collectAsyncIdle).
     RefPtr<WTF::SharedTask<void()>> idleCollectionDidFinish;
+
+    // The eden activity callback of the heap is a HeapSampler.
+    bool isSamplingHeap { false };
+
+    // Null until this VM has an observer of node:perf_hooks' 'gc' entries.
+    RefPtr<Bun::GCPerformanceEntries> gcPerformanceEntries;
+    // Bun.gc(true) or gc() is on the stack.
+    bool isForcingCollection { false };
 
     void* bunVM;
     // A count on the Rust VmHandle for this VM: what any *other* thread uses to post work / ref the loop (never bunVM).
@@ -352,6 +367,7 @@ private:
     WorkerKind m_workerKind { WorkerKind::None };
 
 public:
+    Bun::HeapLimitState heapLimit;
     // upstream's `&vm != commonVMOrNull()`
     bool isWorkerVM() const { return m_workerKind != WorkerKind::None; }
     bool isNodeWorkerVM() const { return m_workerKind == WorkerKind::Node; }

@@ -51,11 +51,14 @@ use bun_options_types::schema::api::TransformOptions;
 use bun_ptr::CellExt as _;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_threading::Guarded;
+use bun_watcher::dependencies::{Notice, notify};
 
 use crate::bindgen::{JsLocal, JsScope};
+use crate::bun_cpu_profiler::CPUProfilerConfig;
+use crate::bun_heap_profiler::HeapProfilerConfig;
 use crate::compiled_program::ReservedPages;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
+use crate::virtual_machine::{self, NodeWorkerTiming, VirtualMachine, WorkerLimits, runtime_hooks};
 use crate::webcore::{ErrorReport, GlobalScope, Mailbox, Worker};
 use crate::worker_room_timer::ArmedRoomTimer;
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
@@ -82,6 +85,20 @@ pub(crate) struct Options {
     pub(crate) argv: Vec<SharedString>,
     /// `None`: that of the parent.
     pub(crate) exec_argv: Option<Vec<SharedString>>,
+    pub(crate) resource_limits: ResourceLimits,
+    /// The hooks of `module.register()` run on it.
+    pub(crate) is_module_hooks_thread: bool,
+    /// `--experimental-web-worker`: `internal/worker/web` runs its script, in place of the loader.
+    pub(crate) fetches_its_script: bool,
+}
+
+/// `Bun::WorkerResourceLimits`, in megabytes. What is not above zero is not set.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ResourceLimits {
+    pub(crate) max_old_generation_size: f64,
+    pub(crate) max_young_generation_size: f64,
+    pub(crate) stack_size: f64,
 }
 
 pub(crate) enum ProcessEnv {
@@ -91,19 +108,39 @@ pub(crate) enum ProcessEnv {
     Shared(SharedEnvStore),
 }
 
+impl ProcessEnv {
+    /// Empty if the variables that were given lack it.
+    fn given(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let Self::Given(variables) = self else {
+            return None;
+        };
+        let found = (variables.iter()).find(|[key, _]| key.to_utf8().slice() == name);
+        Some(found.map_or_else(Vec::new, |[_, value]| value.to_utf8().slice().to_vec()))
+    }
+}
+
 pub(crate) struct Plan<'a> {
     pub(crate) id: u32,
     pub(crate) specifier: &'a BunString,
     pub(crate) preloads: &'a [BunString],
     pub(crate) options: Options,
     pub(crate) env: ProcessEnv,
+    /// `env` is the option of a `node:worker_threads` worker, so its `NODE_OPTIONS` count.
+    pub(crate) has_own_node_options: bool,
     pub(crate) mailbox: Mailbox,
     pub(crate) is_unrefed: bool,
 }
 
 pub(crate) enum StartError {
-    InvalidExecArgv(bun_core::ZBox),
+    /// The message of `ERR_WORKER_INVALID_EXEC_ARGV`.
+    InvalidOptions(Vec<u8>),
     Other(BunString),
+}
+
+impl StartError {
+    fn invalid_exec_argv(flag: &[u8]) -> Self {
+        Self::InvalidOptions([b"Initiated Worker with invalid execArgv flags: ", flag].concat())
+    }
 }
 
 /// By the identifier of their execution context.
@@ -125,6 +162,14 @@ pub struct WebWorker {
     arm_test_gate: bool,
     execution_context_id: u32,
     pub(crate) options: Options,
+    /// That of the nearest ancestor that was given one, unless this worker was.
+    inherited_exec_argv: Option<Vec<SharedString>>,
+    /// The `NODE_OPTIONS` that hold here in place of the process's.
+    node_options: Option<Box<[u8]>>,
+    pub(crate) limits: WorkerLimits,
+    cpu_profiler: Option<CPUProfilerConfig>,
+    heap_profiler: Option<HeapProfilerConfig>,
+    node_timing: Option<NodeWorkerTiming>,
     unresolved_specifier: Box<[u8]>,
     /// The specifier is a `data:` or `blob:` URL, or a file on disk, that the build has not seen: the Worker runs it and nothing of the compiled program.
     runs_apart_from_compiled_program: bool,
@@ -140,6 +185,8 @@ pub struct WebWorker {
     requested_terminate: AtomicBool,
     /// `shutdown()` has begun.
     is_shutting_down: AtomicBool,
+    /// What `--watch` was told last.
+    is_settled: AtomicBool,
     /// The thread runs no more script and waits for nothing more: it frees what it holds,
     /// reports to the parent and returns.
     is_returning: AtomicBool,
@@ -153,6 +200,10 @@ pub struct WebWorker {
     /// parent) while its VM was live — as opposed to the thread stopping itself,
     /// or being stopped before it started. Written under the `vm_handle` lock.
     terminated_by_parent: AtomicBool,
+    /// Also once the worker is ending on its own.
+    parent_requested_stop: AtomicBool,
+    /// `trackUnmanagedFds`: what the thread closes when it ends.
+    pub(crate) unmanaged_fds: Guarded<ArrayHashMap<u32, ()>>,
 }
 
 /// The parent's side of a [`WebWorker`].
@@ -226,11 +277,24 @@ pub(crate) fn join_child_workers(children: &Children) {
     }
 }
 
+pub(crate) fn stop_and_join_child_workers(children: &Children) {
+    children.values().iter().for_each(|child| child.terminate());
+    join_child_workers(children);
+}
+
+/// The children of `parent` that have not reported their end.
+pub(crate) fn for_each_running_child(parent: &VirtualMachine, f: &dyn Fn(&WorkerThread)) {
+    for child in parent.child_workers.get().values() {
+        child.with_running_thread(f);
+    }
+}
+
 /// The heap of the thread that `vm` runs on is full, and the RangeError has found
 /// no place where compiled code can be handed it. A worker ends alone, as by an
 /// uncaught error: 'error' on the parent, exit code 1. The main thread goes on.
+/// So does one that has reached `resourceLimits` or `--max-old-space-size`.
 /// Called inside an allocation: nothing here touches the JS heap or runs script.
-pub(crate) fn end_for_exhausted_heap(vm: &VirtualMachine) {
+pub(crate) fn end_for_exhausted_heap(vm: &VirtualMachine, report: ErrorReport) {
     let Some(worker) = vm.worker_ref() else {
         return;
     };
@@ -238,8 +302,15 @@ pub(crate) fn end_for_exhausted_heap(vm: &VirtualMachine) {
         return;
     }
     vm.exit_handler.exit_code.set(1);
-    worker.mailbox.report(ErrorReport::OutOfMemory);
+    worker.mailbox.report(report);
     worker.exit();
+}
+
+/// `fd` is being closed or has another owner now, so `trackUnmanagedFds` leaves it alone at the end of the thread.
+pub fn forget_unmanaged_fd(vm: &VirtualMachine, fd: i32) {
+    if let (Some(worker), Ok(fd)) = (vm.worker_ref(), u32::try_from(fd)) {
+        worker.unmanaged_fds.lock().swap_remove(&fd);
+    }
 }
 
 impl Drop for WorkerThread {
@@ -270,10 +341,34 @@ impl WebWorker {
         &self.options.argv
     }
 
-    /// `None` when the worker inherits the parent's execArgv.
+    /// The `execArgv` of the nearest Worker, from this one up, that was given one. `None` for the process's.
     #[inline]
     pub fn exec_argv(&self) -> Option<&[SharedString]> {
-        self.options.exec_argv.as_deref()
+        (self.options.exec_argv.as_deref()).or(self.inherited_exec_argv.as_deref())
+    }
+
+    pub fn node_options(&self) -> Option<&[u8]> {
+        self.node_options.as_deref()
+    }
+
+    pub(crate) fn node_timing(&self) -> Option<NodeWorkerTiming> {
+        self.node_timing.clone()
+    }
+
+    /// In milliseconds. `None` unless its event loop is running.
+    pub(crate) fn idle_and_active_time(&self) -> Option<(f64, f64)> {
+        let timing = self.node_timing.as_ref()?;
+        timing.utilization.idle_and_active(timing.origin_timer)
+    }
+
+    pub(crate) fn has_parent_requested_stop(&self) -> bool {
+        self.parent_requested_stop.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_interrupt(&self) {
+        if let Some(handle) = &*self.vm_handle.lock() {
+            handle.request_interrupt();
+        }
     }
 
     pub(crate) fn thread_id(&self) -> u32 {
@@ -365,16 +460,85 @@ impl WebWorker {
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
-        if let Some(exec_argv) = &plan.options.exec_argv {
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
-                if let Some(arg) = flags.invalid {
-                    return Err(StartError::InvalidExecArgv(arg));
-                }
-                let parent_allows_addons = transform_options.allow_addons.unwrap_or(true);
-                transform_options.allow_addons = Some(parent_allows_addons && flags.allow_addons);
-                let parent_allows_ffi_cc = transform_options.allow_ffi_cc.unwrap_or(true);
-                transform_options.allow_ffi_cc = Some(parent_allows_ffi_cc && flags.allow_ffi_cc);
+        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let is_node_worker = plan.options.kind == WorkerKind::Node;
+        let own_exec_argv = plan.options.exec_argv.as_deref();
+        let has_own_options = plan.has_own_node_options || own_exec_argv.is_some();
+        let parent_worker = parent.worker_ref();
+        let parent_node_options = parent_worker.and_then(WebWorker::node_options);
+        let own_node_options = (plan.has_own_node_options)
+            .then(|| plan.env.given(b"NODE_OPTIONS"))
+            .flatten()
+            .filter(|_| parent.standalone_module_graph.is_none() && bun_core::env_var::is_trusted())
+            .filter(|text| {
+                let of_process = || {
+                    bun_core::getenv_z(bun_core::env_var::NODE_OPTIONS.key()).unwrap_or_default()
+                };
+                text != parent_node_options.unwrap_or_else(of_process)
+            })
+            .and_then(without_options_of_default_file)
+            .map(Vec::into_boxed_slice);
+        if is_node_worker
+            && (own_node_options.is_some() || own_exec_argv.is_some())
+            && let Some(message) = (hooks.check_node_worker_options)(
+                own_node_options.as_deref(),
+                own_exec_argv.unwrap_or_default(),
+            )
+        {
+            return Err(StartError::InvalidOptions(message));
+        }
+        let node_options = own_node_options.or_else(|| parent_node_options.map(Box::from));
+        let (mut cpu_profiler, mut heap_profiler) = (None, None);
+        if own_exec_argv.is_none() && is_node_worker {
+            // Under the name that the parent was given, one profile would overwrite the other.
+            let parent_cpu_profiler = parent.cpu_profiler_config.take();
+            cpu_profiler = parent_cpu_profiler.clone().map(|config| CPUProfilerConfig {
+                name: Box::default(),
+                ..config
+            });
+            parent.cpu_profiler_config.set(parent_cpu_profiler);
+            let parent_heap_profiler = parent.heap_profiler_config.take();
+            heap_profiler = (parent_heap_profiler.clone())
+                .filter(|config| config.sampling_interval.is_some())
+                .map(|config| HeapProfilerConfig {
+                    name: Box::default(),
+                    ..config
+                });
+            parent.heap_profiler_config.set(parent_heap_profiler);
+        }
+        if let Some(flags) = own_exec_argv.and_then(hooks.parse_worker_exec_argv_flags) {
+            if let Some(arg) = flags.invalid {
+                return Err(StartError::invalid_exec_argv(arg.as_bytes()));
+            }
+            let parent_allows_addons = transform_options.allow_addons.unwrap_or(true);
+            transform_options.allow_addons = Some(parent_allows_addons && flags.allow_addons);
+            let parent_allows_ffi_cc = transform_options.allow_ffi_cc.unwrap_or(true);
+            transform_options.allow_ffi_cc = Some(parent_allows_ffi_cc && flags.allow_ffi_cc);
+            // As in Node, an `execArgv` stands in for the parent's flag: one without it turns the switch off.
+            transform_options.enable_source_maps = flags.enable_source_maps;
+            (cpu_profiler, heap_profiler) = (flags.cpu_profiler, flags.heap_profiler);
+        }
+        let inherited_exec_argv = (parent_worker.filter(|_| own_exec_argv.is_none()))
+            .and_then(WebWorker::exec_argv)
+            .map(<[_]>::to_vec);
+        let mut limits = parent_worker.map_or_else(WorkerLimits::default, |it| it.limits);
+        if has_own_options {
+            let exec_argv = own_exec_argv.or(inherited_exec_argv.as_deref());
+            limits = (hooks.limits_of_worker)(node_options.as_deref(), exec_argv);
+            let is_on_in_env = match plan.env.given(b"NODE_USE_SYSTEM_CA") {
+                Some(value) => bun_core::env_var::string_is_truthy(&value),
+                None => bun_core::env_var::NODE_USE_SYSTEM_CA.get() == Some(true),
+            };
+            if is_on_in_env || !bun_core::Global::default_ca_store_differs(true) {
+                limits.uses_system_ca.get_or_insert(is_on_in_env);
+            }
+            if limits.freezes_intrinsics
+                && !crate::compiled_program::can_load_unused_library_modules()
+            {
+                return Err(StartError::invalid_exec_argv(b"--frozen-intrinsics"));
+            }
+            if limits.refuses_addons {
+                transform_options.allow_addons = Some(false);
             }
         }
         // The worker's `process.env` starts as a copy of the parent's now (as in
@@ -407,6 +571,16 @@ impl WebWorker {
                     .unwrap_or(false),
             execution_context_id: plan.id,
             options: plan.options,
+            inherited_exec_argv,
+            node_options,
+            limits,
+            cpu_profiler,
+            heap_profiler,
+            node_timing: is_node_worker.then(|| NodeWorkerTiming {
+                origin_timer: parent.origin_timer,
+                origin_timestamp: parent.origin_timestamp,
+                utilization: Default::default(),
+            }),
             unresolved_specifier: spec_slice.slice().to_vec().into_boxed_slice(),
             runs_apart_from_compiled_program,
             preloads,
@@ -420,10 +594,13 @@ impl WebWorker {
             })),
             requested_terminate: AtomicBool::new(false),
             is_shutting_down: AtomicBool::new(false),
+            is_settled: AtomicBool::new(true),
             is_returning: AtomicBool::new(false),
             vm_handle: Guarded::new(None),
             exit_called: AtomicBool::new(false),
             terminated_by_parent: AtomicBool::new(false),
+            parent_requested_stop: AtomicBool::new(false),
+            unmanaged_fds: Guarded::default(),
         });
         let thread = WorkerThread {
             worker,
@@ -456,6 +633,17 @@ impl WebWorker {
         thread.set_ref(!plan.is_unrefed);
         Ok(thread)
     }
+
+    fn tell_watcher(&self, notice: Notice) {
+        let settles = matches!(notice, Notice::Settled);
+        let was_settled = self.is_settled.swap(settles, Ordering::Relaxed);
+        if !settles {
+            notify(notice);
+        }
+        if !was_settled {
+            notify(Notice::Settled);
+        }
+    }
 }
 
 impl WorkerThread {
@@ -469,10 +657,13 @@ impl WorkerThread {
         let Some(table_pages) = ReservedPages::try_new(can_wait) else {
             return StartOutcome::NoRoom;
         };
+        self.tell_watcher(Notice::Starting);
         let needs_room = !table_pages.is_empty();
         let worker = Arc::clone(&self.worker);
+        let stack_size = (bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
+            .max((self.options.resource_limits.stack_size * 1024.0 * 1024.0) as usize);
         let spawn = std::thread::Builder::new()
-            .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
+            .stack_size(stack_size)
             .spawn(move || {
                 let start = worker.thread_start.lock().take().expect("not started");
                 let _pages = table_pages.adopt();
@@ -553,6 +744,8 @@ impl WorkerThread {
         let id = self.execution_context_id;
         drop((parent.child_workers).with_mut(|children| children.fetch_swap_remove(&id)));
         self.join_thread();
+        // Until the thread has returned, it can still send `Notice::Ending`.
+        self.tell_watcher(Notice::Settled);
         bun_removable_features::removable_body!(WorkerConstructor, ReturnDefault, {
             start_waiting_children(parent)
         });
@@ -579,9 +772,14 @@ impl WorkerThread {
         }
     }
 
+    pub(crate) fn has_ref(&self) -> bool {
+        self.parent_poll_ref.is_active()
+    }
+
     /// Ask the thread to stop: set `requested_terminate`, raise a
     /// TerminationException in its VM at the next safepoint, wake its loop.
     pub(crate) fn request_termination(&self) {
+        self.parent_requested_stop.store(true, Ordering::Relaxed);
         // The handle's lock is taken *before* the flag is published: a worker
         // that breaks out of its loop because it saw the flag then blocks in
         // shutdown() (unpublish) until `terminated_by_parent` and the stop are
@@ -696,6 +894,11 @@ impl WebWorker {
 
         let exit_code = self.run(init);
 
+        let unmanaged_fds = core::mem::take(&mut *self.unmanaged_fds.lock());
+        for &fd in unmanaged_fds.keys() {
+            crate::webcore_types::serializable::close_descriptor(fd.into(), false);
+        }
+
         // Last: the parent joins this thread from the task that this posts.
         self.will_wait_for_nothing_more();
         (self.mailbox).global_scope_destroyed(exit_code, self.stopped_by_parent());
@@ -725,9 +928,20 @@ impl WebWorker {
         let dot_slash = OnceCell::new();
         let exit_code = VirtualMachine::run_worker(self, init.env_loader, options, |vm| {
             self.start_vm(vm, init.proxy_env_slots, init.process_env);
+            vm.global().expose_gc_to_worker();
+            if let Some(config) = &self.cpu_profiler {
+                vm.start_cpu_profiler(config.clone());
+            }
+            if let Some(config) = &self.heap_profiler {
+                vm.start_heap_profiler(config.clone());
+            }
             self.spin(vm, &dot_slash);
             self.shutdown();
         });
+        // Back to the OS ahead of 'exit', not whenever the allocator's purge delay has passed.
+        // `rss` is the physical footprint there. Elsewhere the next Worker reuses the pages.
+        #[cfg(target_os = "macos")]
+        bun_core::Global::mimalloc_cleanup(true);
         log!(
             "[{}] shutdown: VirtualMachine destroyed",
             self.execution_context_id
@@ -748,6 +962,7 @@ impl WebWorker {
         proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
         process_env: ProcessEnv,
     ) {
+        (vm.global()).apply_resource_limits(&self.options.resource_limits);
         JsScope::of(vm.global(), |cx| match process_env {
             ProcessEnv::OfParent => {}
             ProcessEnv::Given(variables) => cx.create_process_env_from(&variables),
@@ -788,6 +1003,12 @@ impl WebWorker {
             return;
         }
 
+        if (self.node_options().is_some() || self.exec_argv().is_some())
+            && crate::virtual_machine::standalone_module_graph().is_none()
+        {
+            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            (hooks.gate_builtins_of_worker)(vm);
+        }
         vm.load_extra_env();
     }
 
@@ -809,7 +1030,11 @@ impl WebWorker {
             .with_mut(|preload| preload.clone_from(&self.preloads));
 
         // The parent only stored the raw specifier.
-        let path = match resolve_entry_point_specifier(vm, &self.unresolved_specifier, dot_slash) {
+        let resolved = match self.options.fetches_its_script {
+            true => Ok(&*self.unresolved_specifier),
+            false => resolve_entry_point_specifier(vm, &self.unresolved_specifier, dot_slash),
+        };
+        let path = match resolved {
             Ok(p) => p,
             Err(unresolved) => {
                 vm.exit_handler.exit_code.set(1);
@@ -846,7 +1071,12 @@ impl WebWorker {
         // ahead of user code; ours is node:worker_threads' module body.
         if self.options.kind == WorkerKind::Node {
             let global = vm.global();
-            if let Err(err) = JsScope::of(global, |cx| cx.load_node_worker_threads()) {
+            let loaded = JsScope::of(global, |cx| {
+                let hook = cx.load_node_worker_threads(self.options.is_module_hooks_thread)?;
+                hook.inspect(|&it| GlobalScope::set_entry_evaluated_hook(&cx.heap, it));
+                jsc::JsResult::Ok(())
+            });
+            if let Err(err) = loaded {
                 let exception = global.take_exception(err);
                 let _ = vm.uncaught_exception(global, exception, false);
                 if !self.exit_called.load(Ordering::Relaxed) {
@@ -856,6 +1086,7 @@ impl WebWorker {
                 entry_settled(vm);
                 return;
             }
+            crate::debugger::worker_will_load_entry_point(vm, self, path);
         }
 
         // `path` borrows the resolver's process-lifetime string store, the
@@ -865,8 +1096,10 @@ impl WebWorker {
         let promise = match vm.load_entry_point_for_web_worker(path) {
             Ok(p) => p,
             Err(_) => {
-                // process.exit() may have run during load; don't clobber its code.
-                if !self.exit_called.load(Ordering::Relaxed) {
+                // process.exit() or the listeners of 'exit' may have run during load; don't clobber their code.
+                if !self.exit_called.load(Ordering::Relaxed)
+                    && vm.unhandled_error_counter.get() == 0
+                {
                     vm.exit_handler.exit_code.set(1);
                 }
                 self.flush_logs(vm);
@@ -897,10 +1130,8 @@ impl WebWorker {
                 return EntryOutcome::Continue;
             }
             entry_rejection_seen = true;
-            // As in run_command: only an ESM entry reports the origin "unhandledRejection".
-            let is_rejection = !vm.entry_point_is_commonjs();
             let handled =
-                vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), is_rejection);
+                vm.uncaught_exception_of_entry_point(vm.global(), promise.result(vm.jsc_vm()));
             if handled && !self.has_requested_terminate() {
                 EntryOutcome::Continue
             } else {
@@ -935,6 +1166,9 @@ impl WebWorker {
         vm.tick();
         let mut stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
 
+        if !stopped_by_entry && vm.is_event_loop_alive() {
+            self.tell_watcher(Notice::Settled);
+        }
         while !stopped_by_entry && vm.is_event_loop_alive() {
             vm.tick();
             if self.has_requested_terminate() {
@@ -987,6 +1221,7 @@ impl WebWorker {
     fn shutdown(&self) {
         jsc::mark_binding();
         self.is_shutting_down.store(true, Ordering::Release);
+        self.tell_watcher(Notice::Ending);
         bun_analytics::features::workers_terminated.fetch_add(1, Ordering::Relaxed);
         log!("[{}] shutdown", self.execution_context_id);
         drop(self.vm_handle.lock().take());
@@ -1058,43 +1293,13 @@ fn entry_settled(vm: &VirtualMachine) {
     let _ = JsScope::of(vm.global(), GlobalScope::entry_settled);
 }
 
-fn on_unhandled_rejection(
-    vm: &VirtualMachine,
-    _: &JSGlobalObject,
-    error_instance_or_exception: JSValue,
-) {
-    // Prevent recursion
-    vm.on_unhandled_rejection
-        .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
-
-    // The stop was already requested (terminate(), or the worker's own exit):
-    // whatever rejects or throws from here on is a consequence of stopping —
-    // a cancelled lookup, an aborted request — and is not the worker's error
-    // to report. Node: terminate() wins; no 'error' event.
-    if !vm.script_allowed() {
-        return;
-    }
-
-    // The realm that raised the error may be a node:vm context.
-    let global_object = vm.global();
-
-    let mut error_instance = error_instance_or_exception
-        .to_error()
-        .unwrap_or(error_instance_or_exception);
-
-    // A parse failure rejects with a BuildMessage, which doesn't survive structured
-    // clone. Node reports a SyntaxError; build a real one from the formatted parse
-    // error so the subtype reaches the parent intact.
-    if let Some(syntax_error) = error_instance
-        .as_class_ref::<crate::BuildMessage>()
-        .map(|bm| EncodedSlice::utf8(&bm.msg.data.text).to_syntax_error_instance(global_object))
-    {
-        error_instance = syntax_error;
-    }
-
+/// False if the worker was terminated meanwhile.
+fn format_and_dispatch_error(
+    worker: &WebWorker,
+    global_object: &JSGlobalObject,
+    mut error_instance: JSValue,
+) -> bool {
     let mut array: Vec<u8> = Vec::new();
-
-    let worker = vm.worker_ref().expect("Assertion failure: no worker");
 
     let format_result = jsc::console_object::format2(
         jsc::console_object::MessageLevel::Debug,
@@ -1114,10 +1319,64 @@ fn on_unhandled_rejection(
     }
     // Formatting ran script; if this worker was terminated meanwhile there is no error to dispatch.
     if error_instance.is_termination_exception() {
-        return;
+        return false;
     }
     jsc::mark_binding();
     worker.dispatch_error(global_object, BunString::clone_utf8(&array), error_instance);
+    true
+}
+
+fn on_unhandled_rejection(
+    vm: &VirtualMachine,
+    _: &JSGlobalObject,
+    error_instance_or_exception: JSValue,
+) {
+    // Prevent recursion
+    vm.on_unhandled_rejection
+        .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
+
+    // The stop was already requested (terminate(), or the worker's own exit):
+    // whatever rejects or throws from here on is a consequence of stopping —
+    // a cancelled lookup, an aborted request — and is not the worker's error
+    // to report. Node: terminate() wins; no 'error' event.
+    if !vm.script_allowed() {
+        return;
+    }
+
+    vm.exit_handler.exit_code.set(1);
+
+    // The realm that raised the error may be a node:vm context.
+    let global_object = vm.global();
+
+    let mut error_instance = (vm.unreported_throw_of_entry_point(error_instance_or_exception))
+        .or_else(|| error_instance_or_exception.to_error())
+        .unwrap_or(error_instance_or_exception);
+
+    // A parse failure rejects with a BuildMessage, which doesn't survive structured
+    // clone. Node reports a SyntaxError; build a real one from the formatted parse
+    // error so the subtype reaches the parent intact.
+    if let Some(syntax_error) = error_instance
+        .as_class_ref::<crate::BuildMessage>()
+        .map(|bm| EncodedSlice::utf8(&bm.msg.data.text).to_syntax_error_instance(global_object))
+    {
+        error_instance = syntax_error;
+    }
+
+    let worker = vm.worker_ref().expect("Assertion failure: no worker");
+
+    let is_reported = JsScope::of(global_object, |cx| {
+        GlobalScope::report_like_node(cx, JsLocal::new(&cx.heap, error_instance))
+    });
+    match is_reported {
+        Ok(true) => {}
+        Ok(false) if format_and_dispatch_error(worker, global_object, error_instance) => {}
+        Ok(false) => return,
+        // A getter of the error has ended the worker.
+        Err(stopped) => {
+            let _ = stopped.throw(global_object);
+            return;
+        }
+    }
     // node runs the worker's process 'exit' handlers on an uncaught exception (code 1;
     // they may change process.exitCode). Run them before arming termination — a pending
     // termination exception makes dispatchExitInternal skip 'exit' (as terminate() should),
@@ -1144,6 +1403,27 @@ enum Unresolved {
     Because(&'static str),
     /// The transpiler's log has the resolver's error.
     Logged,
+}
+
+/// The `NODE_OPTIONS` of a `.env` file are for other programs. Words that the program put before or after them are its own.
+fn without_options_of_default_file(text: Vec<u8>) -> Option<Vec<u8>> {
+    let of_file = bun_dotenv::env_loader::NODE_OPTIONS_OF_DEFAULT_FILE.get();
+    let Some(of_file) = of_file.filter(|it| !it.is_empty()) else {
+        return Some(text);
+    };
+    // As `process.env` decodes it.
+    let of_file = BunString::clone_utf8(of_file).to_owned_slice();
+    if !bun_core::strings::contains(&text, &of_file) {
+        return Some(text);
+    }
+    let after = (text.strip_prefix(&of_file[..])).and_then(|it| it.strip_prefix(b" "));
+    let own = after.or_else(|| text.strip_suffix(&of_file[..])?.strip_suffix(b" "))?;
+    if own.trim_ascii().is_empty() || bun_core::strings::contains(own, &of_file) {
+        return None;
+    }
+    // What no Worker takes was added for other programs too.
+    let refusal = (runtime_hooks()?.check_node_worker_options)(Some(own), &[]);
+    refusal.is_none().then(|| own.to_vec())
 }
 
 /// The module of this executable that a Worker or `fork()` starts with `specifier`.
@@ -1189,6 +1469,13 @@ fn resolve_entry_point_specifier<'s>(
             Some(entry) => crate::compiled_program::module_key(entry),
             None => str,
         });
+    }
+
+    // The disk does not have it. The Worker mounts what `--vfs-load` names before it imports the file.
+    if bun_resolve_builtins::Gate::Vfs.is_open()
+        && bun_paths::ancestors(str).any(crate::resolver_jsc::is_vfs_root)
+    {
+        return Ok(str);
     }
 
     if let Some(module) = find_module_in_executable(parent, str) {

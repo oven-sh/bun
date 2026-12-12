@@ -25,7 +25,12 @@ function pipeline(...streams) {
       end = options.end;
     }
 
-    pl(
+    let lastStream = streams[streams.length - 1];
+    if (streams.length === 1 && $isJSArray(streams[0])) {
+      lastStream = streams[0][streams[0].length - 1];
+    }
+
+    const stream = pl(
       streams,
       (err, value) => {
         if (err) {
@@ -36,6 +41,10 @@ function pipeline(...streams) {
       },
       { signal, end },
     );
+
+    if (typeof lastStream === "function" && stream.readable) {
+      stream.resume();
+    }
   });
 }
 

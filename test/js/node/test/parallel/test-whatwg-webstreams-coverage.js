@@ -27,32 +27,28 @@ assert.throws(() => {
   Reflect.get(ByteLengthQueuingStrategy.prototype, 'highWaterMark', {});
 }, {
   name: 'TypeError',
-  // Bun: JavaScriptCore's brand-check failure message differs from V8's
-  // "Cannot read private member"; only the error type is asserted.
+  message: /Cannot read private member/,
 });
 
 assert.throws(() => {
   Reflect.get(ByteLengthQueuingStrategy.prototype, 'size', {});
 }, {
   name: 'TypeError',
-  // Bun: JavaScriptCore's brand-check failure message differs from V8's
-  // "Cannot read private member"; only the error type is asserted.
+  message: /Cannot read private member/,
 });
 
 assert.throws(() => {
   Reflect.get(CountQueuingStrategy.prototype, 'highWaterMark', {});
 }, {
   name: 'TypeError',
-  // Bun: JavaScriptCore's brand-check failure message differs from V8's
-  // "Cannot read private member"; only the error type is asserted.
+  message: /Cannot read private member/,
 });
 
 assert.throws(() => {
   Reflect.get(CountQueuingStrategy.prototype, 'size', {});
 }, {
   name: 'TypeError',
-  // Bun: JavaScriptCore's brand-check failure message differs from V8's
-  // "Cannot read private member"; only the error type is asserted.
+  message: /Cannot read private member/,
 });
 
 // Custom Inspect Works

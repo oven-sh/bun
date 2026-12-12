@@ -1,6 +1,14 @@
 // taken directly from https://www.npmjs.com/package/punycode
 "use strict";
 
+if (!require("internal/shared").isInsideNodeModules(10)) {
+  process.emitWarning(
+    "The `punycode` module is deprecated. Please use a userland alternative instead.",
+    "DeprecationWarning",
+    "DEP0040",
+  );
+}
+
 /** Highest positive signed 32-bit float value */
 const maxInt = 2147483647; // aka. 0x7FFFFFFF or 2^31-1
 

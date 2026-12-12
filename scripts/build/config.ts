@@ -954,6 +954,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
   const canary = partial.canary ?? true;
   const canaryRevision = canary ? "1" : "0";
   const fuzzilli = partial.fuzzilli ?? false;
+  const ffi = partial.ffi ?? true;
   const pkgJsonPath = resolve(cwd, "package.json");
   const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as { version: string };
   const version = pkgJson.version;
@@ -973,6 +974,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
     canary,
     canaryRevision,
     fuzzilli,
+    ffi,
     version,
     revision,
     revisionPin,
@@ -1020,6 +1022,7 @@ export type CodegenFields = Pick<
   | "canary"
   | "canaryRevision"
   | "fuzzilli"
+  | "ffi"
   | "version"
   | "revision"
   | "revisionPin"
@@ -1076,6 +1079,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     canary,
     canaryRevision,
     fuzzilli,
+    ffi,
     version,
     revision,
     revisionPin,
@@ -1548,7 +1552,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     codeGenerationFromStrings: partial.codeGenerationFromStrings ?? true,
     webAssembly: partial.webAssembly ?? true,
     shadowRealm: partial.shadowRealm ?? true,
-    ffi: partial.ffi ?? true,
+    ffi,
     unifiedSources: partial.unifiedSources ?? true,
     archiveDeps: partial.archiveDeps ?? false,
     timeTrace: partial.timeTrace ?? false,

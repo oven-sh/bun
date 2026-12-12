@@ -1,5 +1,5 @@
 import { pathToFileURL } from "bun";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "path";
@@ -496,7 +496,7 @@ describe("fs.watchFile", () => {
     await using dir = tempDir("watchfile-throw", {
       ".keep": "",
     });
-    const target = path.join(dir, "does-not-exist.txt");
+    const target = path.join(String(dir), "does-not-exist.txt");
 
     const fixture = /* js */ `
       const fs = require("fs");
@@ -623,4 +623,12 @@ describe("fs.watchFile", () => {
       signalCode: null,
     });
   }, 30_000);
+});
+
+test("an uncaught throw in the listener of fs.watchFile() ends the process", async () => {
+  await expectToEndAtThrow(`
+    const fs = require("node:fs");
+    fs.writeFileSync("target.txt", "0");
+    fs.watchFile("target.txt", { interval: 20 }, boom);
+    setInterval(() => fs.appendFileSync("target.txt", "x"), 20);`);
 });

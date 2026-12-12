@@ -96,9 +96,9 @@ describe.skipIf(os.totalmem() < 10 * 1024 ** 3)("readFileSync at the 2 GiB strin
     return { result: JSON.parse(stdout.trim() || JSON.stringify({ stdout, stderr, exitCode })), exitCode };
   };
 
-  test("2^31 bytes throws ENOMEM instead of aborting", async () => {
+  test("2^31 bytes throws ERR_FS_FILE_TOO_LARGE instead of aborting", async () => {
     const { result, exitCode } = await spawnRead(2 ** 31);
-    expect(result).toEqual({ name: "Error", code: "ENOMEM" });
+    expect(result).toEqual({ name: "RangeError", code: "ERR_FS_FILE_TOO_LARGE" });
     expect(exitCode).toBe(0);
   });
 

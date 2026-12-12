@@ -117,7 +117,12 @@ async function run(cmd: string[], cwd: string, env: Record<string, string | unde
     killSignal: "SIGKILL",
   });
   const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
-  return { stdout, stderr, exitCode, signal: child.signalCode };
+  return {
+    stdout: stdout.replace(/(?<=timeStamp: )[\d.]+/g, "<time>"),
+    stderr: stderr.replace(/^\(node:\d+\)/gm, "(node:<pid>)").replace(/^\(Use `[^ ]+/gm, "(Use `<executable>"),
+    exitCode,
+    signal: child.signalCode,
+  };
 }
 
 /** Nor does a program share an executable that is asked what its own build saw or removed, fails to build, fails today or names further entry points. */

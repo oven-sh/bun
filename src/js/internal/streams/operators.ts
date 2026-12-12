@@ -1,7 +1,7 @@
 "use strict";
 
 const { validateAbortSignal, validateFunction, validateInteger, validateObject } = require("internal/validators");
-const { kWeakHandler, resistStopPropagation } = require("internal/shared");
+const { resistStopPropagation } = require("internal/shared");
 const { finished } = require("internal/streams/end-of-stream");
 
 const MathFloor = Math.floor;
@@ -240,10 +240,9 @@ async function reduce(
   }
   const ac = new AbortController();
   const signal = ac.signal;
-  if (options?.signal) {
-    const opts = resistStopPropagation({ once: true, [kWeakHandler]: this });
-    options.signal.addEventListener("abort", () => ac.abort(), opts);
-  }
+  const abort = () => ac.abort();
+  const outerSignal = options?.signal;
+  outerSignal?.addEventListener("abort", abort, resistStopPropagation({ once: true }));
   let gotAnyItemFromStream = false;
   try {
     for await (const value of this) {
@@ -262,6 +261,7 @@ async function reduce(
       throw new ReduceAwareErrMissingArgs();
     }
   } finally {
+    outerSignal?.removeEventListener("abort", abort);
     ac.abort();
   }
   return initialValue;
@@ -331,7 +331,7 @@ function drop(this: $Node.Readable, number: number, options?: Options) {
     }
   }.$call(this);
 }
-ObjectDefineProperty(drop, "length", { value: 1 });
+ObjectDefineProperty(drop, "length", { __proto__: null, value: 1 });
 
 function take(this: $Node.Readable, number: number, options?: Options) {
   if (options != null) {
@@ -361,7 +361,7 @@ function take(this: $Node.Readable, number: number, options?: Options) {
     }
   }.$call(this);
 }
-ObjectDefineProperty(take, "length", { value: 1 });
+ObjectDefineProperty(take, "length", { __proto__: null, value: 1 });
 
 export default {
   streamReturningOperators: {

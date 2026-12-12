@@ -1,0 +1,51 @@
+--- a/include/lsquic.h
++++ b/include/lsquic.h
+@@ -2281,6 +2281,12 @@
+                             uint64_t *limited);
+ 
+ /**
++ * Version Negotiation packets this (server) engine sent.
++ */
++uint64_t
++lsquic_engine_verneg_count (const lsquic_engine_t *);
++
++/**
+  * PING frames received on this connection.
+  */
+ uint64_t
+--- a/src/liblsquic/lsquic_engine.c
++++ b/src/liblsquic/lsquic_engine.c
+@@ -220,6 +220,7 @@
+      * (es_sreset_burst/es_sreset_rate; burst 0 = unlimited). */
+     uint64_t                           sreset_sent;
+     uint64_t                           sreset_limited;
++    uint64_t                           verneg_sent;
+     double                             sreset_tokens;
+     lsquic_time_t                      sreset_refill;
+     enum {
+@@ -1495,6 +1496,13 @@
+ }
+ 
+ 
++uint64_t
++lsquic_engine_verneg_count (const lsquic_engine_t *engine)
++{
++    return engine->verneg_sent;
++}
++
++
+ static lsquic_conn_t *
+ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
+          struct packin_parse_state *ppstate, const struct sockaddr *sa_local,
+@@ -1594,8 +1602,11 @@
+     case VER_UNSUPPORTED:
+         if ((engine->flags & ENG_SERVER) &&
+                             engine->pub.enp_settings.es_send_verneg)
++        {
++            ++engine->verneg_sent;
+             schedule_req_packet(engine, PACKET_REQ_VERNEG, packet_in,
+                                                 sa_local, sa_peer, peer_ctx);
++        }
+         return NULL;
+     case VER_NOT_SPECIFIED:
+   maybe_send_prst:

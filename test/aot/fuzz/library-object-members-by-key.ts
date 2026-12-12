@@ -125,7 +125,6 @@ export const makers: Record<string, Maker> = {
   "a function that is watched": ["mock node:test", "return mock.fn(() => 1);"],
   "what a watched function remembers": ["mock node:test", "return mock.fn(() => 1).mock;", "c"],
   "the timers of node:test": ["mock node:test", "return mock.timers;"],
-  "what keeps track of calls": ["CallTracker node:assert", "return new CallTracker();", "c"],
   "an assertion that failed": [
     "AssertionError node:assert",
     'return new AssertionError({ message: "no", actual: 1, expected: 2, operator: "strictEqual" });',

@@ -1,0 +1,61 @@
+Let a DTLS 1.2 server continue after a HelloVerifyRequest.
+
+BoringSSL's client answers a HelloVerifyRequest, and its server never sends one.
+A caller that does the stateless cookie exchange of RFC 6347, section 4.2.1
+itself makes the SSL for the second ClientHello, whose message_seq the server
+has to expect and to use for the ServerHello, as it does the record sequence
+number. The HelloVerifyRequest and the first ClientHello are not in the
+transcript, so nothing else has to be carried over.
+
+The client answers every HelloVerifyRequest, as that section says it should: a
+server sends another when it has changed its secret.
+
+--- a/ssl/d1_lib.cc
++++ b/ssl/d1_lib.cc
+@@ -243,3 +243,26 @@
+ 
+   return dtls1_flush(ssl_impl);
+ }
++
++// DTLS_set_initial_sequence_numbers makes the server `ssl`, which has read
++// nothing yet, continue after a HelloVerifyRequest that the caller sent.
++// `message_seq` and `record_seq` are those of the ClientHello with the cookie.
++// It returns one on success and zero on error.
++extern "C" OPENSSL_EXPORT int DTLS_set_initial_sequence_numbers(
++    SSL *ssl, uint16_t message_seq, uint64_t record_seq);
++
++int DTLS_set_initial_sequence_numbers(SSL *ssl, uint16_t message_seq,
++                                      uint64_t record_seq) {
++  auto *ssl_impl = FromOpaque(ssl);
++  if (!SSL_is_dtls(ssl_impl) || !ssl_impl->server ||
++      ssl_impl->s3->hs == nullptr || ssl_impl->s3->hs->state != 0 ||
++      record_seq > DTLSRecordNumber::kMaxSequence) {
++    OPENSSL_PUT_ERROR(SSL, ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
++    return 0;
++  }
++
++  ssl_impl->d1->handshake_read_seq = message_seq;
++  ssl_impl->d1->handshake_write_seq = message_seq;
++  ssl_impl->d1->write_epoch.next_record = DTLSRecordNumber(0, record_seq);
++  return 1;
++}
+--- a/ssl/handshake_client.cc
++++ b/ssl/handshake_client.cc
+@@ -484,7 +484,6 @@
+   SSLImpl *const ssl = hs->ssl;
+   assert(SSL_is_dtls(ssl));
+   assert(msg.type == DTLS1_MT_HELLO_VERIFY_REQUEST);
+-  assert(!hs->received_hello_verify_request);
+ 
+   CBS hello_verify_request = msg.body, cookie;
+   uint16_t server_version;
+@@ -551,8 +550,7 @@
+     return ssl_hs_read_server_hello;
+   }
+ 
+-  if (SSL_is_dtls(ssl) && !hs->received_hello_verify_request &&
+-      msg.type == DTLS1_MT_HELLO_VERIFY_REQUEST) {
++  if (SSL_is_dtls(ssl) && msg.type == DTLS1_MT_HELLO_VERIFY_REQUEST) {
+     if (!handle_hello_verify_request(hs, msg)) {
+       return ssl_hs_error;
+     }

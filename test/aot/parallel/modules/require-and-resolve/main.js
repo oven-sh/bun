@@ -8,8 +8,9 @@ const computed = name => "./" + name;
 const folderURL = pathToFileURL(module.path).href;
 const scrub = text => String(text).replaceAll(folderURL, "<url>").replaceAll(module.path, "<folder>").replaceAll(__dirname, "<folder>");
 
+// An executable records who required a file only where the program reads module.parent or module.children: its require stack ends at the file that asks.
 function describeError(error) {
-  return [error.name, error.code, scrub(error.message)].join(" | ");
+  return [error.name, error.code, scrub(error.message).split("\n").slice(0, 3).join("\n")].join(" | ");
 }
 
 function attempt(what, run) {

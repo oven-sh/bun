@@ -399,6 +399,20 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
   "node:module._initPaths": [heldAs(b.functionIn("builtins/NodeModuleObject", "_initPaths"), "node:module._initPaths")],
   "node:module._cache": requireCacheFunctions,
   "node:module._extensions": functionsOfDefaultLoaders,
+  "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvUnlessOfProcess": [
+    {
+      ...b.functionUsed(
+        processInternal("getEnvAsString"),
+        b.calledByHost({
+          times: "Repeatedly",
+          this: b.undefined,
+          args: [processObject, b.string],
+          result: [b.inspectedByHost],
+        }),
+      ),
+      when: b.whenProgramStores("process.env"),
+    },
+  ],
   "process._rawDebug": [heldAs(processInternal("rawDebug"), "process._rawDebug")],
   "process.allowedNodeEnvironmentFlags": builtBy(
     "buildAllowedNodeEnvironmentFlags",
@@ -476,7 +490,11 @@ const interpretedAsyncFiles = "%InterpretedAsyncFiles%";
 const asyncFunctionsOfInterpreter = [b.functionIn("DisposableStackPrototype", "getAsyncDisposeMethod")];
 
 // The overload for a delay that fits a timer says that it runs no code.
-const timersWithOtherDelays = ["setInterval", "setTimeout"].map(path => ({ path, when: b.whenCallRunsOtherCode }));
+const timersWithOtherDelays = [
+  "setInterval",
+  "setTimeout",
+  "native:NewCppFunction:node/NodeTimers.cpp:functionSetTimeout",
+].map(path => ({ path, when: b.whenCallRunsOtherCode }));
 
 // Each takes its callback first, and queues it with the error where it fails before anything is scheduled.
 const fsMethodsTakingCallback = [
@@ -643,8 +661,11 @@ const nativeCalls = [
     otherMentions: [
       { file: "src/jsc/JSGlobalObject.rs", times: 3 },
       { file: "src/jsc/VirtualMachine.rs" },
-      { file: inBindings("BunProcess.cpp"), times: 6 },
+      // One is behind a listening inspector, and is left out of a compiled program.
+      { file: inBindings("BunProcess.cpp"), times: 7 },
       { file: inBindings("BunProcess.h"), times: 2 },
+      // DEP0005 is left out of a compiled program.
+      { file: inBindings("JSBuffer.cpp") },
     ],
     callers: [
       { file: "src/jsc/VirtualMachine.rs", caller: "unhandled_rejection_owned", times: 4, onBehalfOf: promises },
@@ -663,6 +684,11 @@ const nativeCalls = [
         caller: "maybeEmitEnvNonstringDeprecation",
         onBehalfOf: environmentObjects,
       },
+      {
+        file: inBindings("NodeRequireModule.cpp"),
+        caller: "willImportWithDefaultLoaderOfVM",
+        onBehalfOf: ["native:Cpp:NodeVM.cpp:Bun::createNodeVMBinding"],
+      },
       { file: inBindings("ProcessBindingUV.cpp"), caller: "jsErrname", onBehalfOf: ["process.binding"] },
       {
         file: inBindings("node/crypto/JSKeyObjectConstructor.cpp"),
@@ -678,6 +704,14 @@ const nativeCalls = [
         file: "src/jsc/webcore/EventTarget.rs",
         caller: "warn_of_missing_listener",
         onBehalfOf: ["EventTarget.prototype.addEventListener", "addEventListener"],
+      },
+      {
+        file: "src/jsc/webcore/EventTarget.rs",
+        caller: "warn_of_too_many_listeners",
+        onBehalfOf: [
+          "EventTarget.prototype.addEventListener",
+          "native:Bindgen:EventTarget.bind.ts:addNodeStyleListener",
+        ],
       },
       {
         file: "src/jsc/webcore/MessagePort.rs",
@@ -778,9 +812,12 @@ const nativeCalls = [
     ],
     calls: environmentObjectMade(),
     otherMentions: [
-      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 2 },
+      { file: inBindings("BunProcess.cpp"), times: 2 },
+      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 3 },
       { file: inBindings("JSEnvironmentVariableMap.h") },
       { file: inBindings("JSPropertyIterator.cpp") },
+      // Only for an executable that was started as `node`.
+      { file: inBindings("NodeCommandLine.cpp") },
       { file: inBindings("ZigGlobalObject.cpp"), times: 4 },
       { file: inBindings("ZigGlobalObject.h") },
     ],
@@ -830,7 +867,8 @@ const callsOfInspect = b.nativeCalls({
   through: ["utilInspectFunction"],
   calls: [],
   otherMentions: [
-    { file: inBindings("UtilInspect.cpp") },
+    // The second is inspectLikeNode(), which no compiled program reaches.
+    { file: inBindings("UtilInspect.cpp"), times: 2 },
     { file: inBindings("ZigGlobalObject.cpp"), times: 3 },
     { file: inBindings("ZigGlobalObject.h") },
     { file: inBindings("webcore/streams/WebStreamsInspectCustom.cpp") },

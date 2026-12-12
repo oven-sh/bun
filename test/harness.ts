@@ -742,7 +742,6 @@ const isHeldByEndingProcess = (error: any) => isWindows && (error?.code === "EBU
 
 class DisposableString extends String {
   [Symbol.dispose]() {
-    // `rmSync` does not act on `maxRetries`.
     const deadline = Date.now() + 5000;
     while (true) {
       try {
@@ -912,7 +911,7 @@ export function unprivilegedSpawnOptions(dir: string): { uid?: number; gid?: num
   try {
     fs.chownSync(dir, NOBODY, NOBODY);
     for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
-      fs.lchownSync(join(dir, entry), NOBODY, NOBODY);
+      fs.lchownSync(join(String(dir), entry), NOBODY, NOBODY);
     }
     const tmp = fs.realpathSync(temporaryFolderThatInstalls());
     for (let parent = dirname(fs.realpathSync(dir)); parent !== dirname(parent); parent = dirname(parent)) {
@@ -975,6 +974,33 @@ export async function bunRun(
     exitCode,
     signalCode: proc.signalCode,
   };
+}
+
+/**
+ * Runs `source`, which calls `boom()` where nothing catches it. `boom()` queues work and throws. As in Node.js, only
+ * 'exit' listeners may run after that: a process that goes on prints more and exits with 3.
+ */
+export async function expectToEndAtThrow(
+  source: string,
+  { file = "index.cjs", stdout = "exit 1 1", exitCode = 1 } = {},
+) {
+  using dir = tempDir("ends-at-throw", {
+    [file]: `
+      function boom() {
+        process.on("exit", code => console.log("exit", code, process.exitCode));
+        process.nextTick(() => console.log("tick"));
+        setImmediate(() => console.log("immediate"));
+        setInterval(() => process.exit(3), 0);
+        throw new Error("boom");
+      }
+      ${source}`,
+  });
+  expect(await bunRun(join(String(dir), file))).toEqual({
+    stdout,
+    stderr: expect.stringContaining("error: boom"),
+    exitCode,
+    signalCode: null,
+  });
 }
 
 export function bunTest(file: string, env?: Record<string, string>) {
@@ -2262,8 +2288,9 @@ export function assertManifestsPopulated(absCachePath: string, registryUrl: stri
 // Bun.gc would take the async path, whose conservative scan can land on a
 // stack state that pins dead objects forever under gc()-polling loops.
 Object.defineProperty(globalThis, "gc", {
-  value: function gc(force = true) {
-    return Bun.gc(force);
+  value: function gc(force: boolean | { execution?: string } = true) {
+    if (typeof force === "object" && force?.execution === "async") return Promise.resolve(void Bun.gc(true));
+    return Bun.gc(!!force);
   },
   writable: true,
   enumerable: false,

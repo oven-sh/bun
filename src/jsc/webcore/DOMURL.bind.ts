@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import * as table from "../../codegen/builtins/lib.ts";
 import { createObjectURL, revokeObjectURL } from "../../runtime/webcore/ObjectURLRegistry.bind.ts";
 
 export default b.module({ rustPath: "crate::webcore::dom_url" });
@@ -10,12 +11,12 @@ const read = b.string.usv.local;
 const inspectCustom = {
   args: { depth: b.any, options: b.any },
   returns: b.any,
-  name: "anonymous",
   invalidThis: "accept",
   ...js,
 } as const;
 
 const iterates = { returns: b.instance(() => URLSearchParamsIterator), capability: "heap", passThis: true } as const;
+const needs = (requiredArguments: number) => ({ requiredArguments, webIDL: false, checksTermination: true });
 const size = { getter: b.u32, rustName: "size" } as const;
 
 export const URLSearchParams = b.class({
@@ -26,12 +27,12 @@ export const URLSearchParams = b.class({
   memoryCost: true,
   construct: { args: { init: b.any }, length: 0, passStructure: "onDemand", ...js },
   proto: {
-    append: { args: { name: kept, value: kept }, requiredArguments: 2, throws: true },
-    delete: { args: { name: read, value: read.optional }, requiredArguments: 1, ...heap },
-    get: { args: { name: read }, returns: b.string.local.nullable, requiredArguments: 1, ...heap },
-    getAll: { args: { name: read }, returns: b.jsArray, requiredArguments: 1, passThis: true, ...heap },
-    has: { args: { name: read, value: read.optional }, returns: b.bool, requiredArguments: 1, ...heap },
-    set: { args: { name: kept, value: kept }, requiredArguments: 2, ...heap },
+    append: { args: { name: kept, value: kept }, ...needs(2), throws: true },
+    delete: { args: { name: read, value: read.optional }, ...needs(1), ...heap },
+    get: { args: { name: read }, returns: b.string.local.nullable, ...needs(1), ...heap },
+    getAll: { args: { name: read }, returns: b.jsArray, ...needs(1), passThis: true, ...heap },
+    has: { args: { name: read, value: read.optional }, returns: b.bool, ...needs(1), ...heap },
+    set: { args: { name: kept, value: kept }, ...needs(2), ...heap },
     sort: {},
     entries: iterates,
     keys: iterates,
@@ -57,6 +58,14 @@ export const URLSearchParamsIterator = b.class({
   proto: { next: { returns: b.object, passThis: true, ...heap } },
 });
 
+export const previewURLSearchParamsIterator = b.fn({
+  args: { value: b.any },
+  returns: b.any.returning(table.plainData.fresh.spec, "undefined"),
+  uses: { value: [table.readsContents()] },
+  rustPath: "crate::webcore::URLSearchParamsIterator::preview",
+  ...heap,
+});
+
 export const InvalidURLWord = b.enumeration(["code", "input", "base", "ERR_INVALID_URL"], { toJS: true });
 
 const urlAndBase = { args: { url: read, base: read.optional }, requiredArguments: 1, ...heap } as const;
@@ -67,6 +76,7 @@ export const URL = b.class({
   rustPath: "crate::webcore::DOMURL",
   webIDL: true,
   jsType: "WebCore::JSDOMWrapperType",
+  privateMember: "#context",
   outlivesFeature: true,
   memoryCost: true,
   estimatedSize: true,
@@ -79,7 +89,8 @@ export const URL = b.class({
     revokeObjectURL: { function: revokeObjectURL },
   },
   proto: {
-    href: component,
+    toString: { returns: b.string.local, rustName: "get_href", ...text },
+    href: { ...component, privateMember: "method" },
     origin: { getter: b.string.local, ...text },
     protocol: component,
     username: component,
@@ -88,11 +99,10 @@ export const URL = b.class({
     hostname: component,
     port: component,
     pathname: component,
+    search: { ...component, privateMember: "method" },
+    searchParams: { getter: b.instance(() => URLSearchParams), privateMember: "#searchParams", ...text },
     hash: component,
-    search: component,
-    searchParams: { getter: b.instance(() => URLSearchParams), ...text },
     toJSON: { returns: b.string.local, rustName: "get_href", ...text },
-    toString: { returns: b.string.local, rustName: "get_href", ...text },
     "@@inspectCustom": inspectCustom,
   },
   calledFromCpp: {

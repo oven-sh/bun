@@ -1,18 +1,18 @@
 import * as b from "bun-builtins-table";
 import { datesOfStatsCell } from "./native-cells.ts";
 
-// NodeFSStatBinding.cpp getDateField(): it reads `<name>Ms` off the object that it is entered with, makes a Date of it and puts the Date on that object under its own name, whatever the object is.
-const date = (name: string) =>
+// NodeFSStatBinding.cpp getDateField() and getInstantField(): it reads `source` off the object that it is entered with, makes a `made` of it and puts that on the object under its own name, whatever the object is.
+const lazyTime = (name: string, source: string, made: "Date" | "Temporal.Instant") =>
   ({
     this: b.any,
-    getter: b.union(b.instance("Date"), b.undefined),
+    getter: b.union(b.instance(made), b.undefined),
     capability: "js",
     throws: true,
     runsOnlyOperandCode: true,
     uses: {
       this: [
-        b.runsTransitively(b.named(`${name}Ms`), "ToPrimitive"),
-        b.createdIn(b.instance("Date").fresh, b.nativeCell(datesOfStatsCell)),
+        b.runsTransitively(b.named(source), "ToPrimitive"),
+        b.createdIn(b.instance(made).fresh, b.nativeCell(datesOfStatsCell)),
         b.definesName([name], b.nativeCell(datesOfStatsCell)),
         b.returnedFrom(datesOfStatsCell),
       ],
@@ -60,7 +60,7 @@ const times = ["atime", "mtime", "ctime", "birthtime"];
 const countsOfStats = ["dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks"];
 
 // Bun__createJSStatsObject() and Bun__createJSBigIntStatsObject() put numbers of one kind under every name. What a constructor puts there is in its row:
-// its operands as they are, and that of BigIntStats converts the four times, which it takes in nanoseconds, and puts numbers under the names that end in `Ms`.
+// its operands as they are, and that of BigIntStats converts the four times, which it takes in nanoseconds, and puts bigints under the names that end in `Ms`.
 const stats = (name: string, structure: string, unitOfOperands: "Ms" | "Ns") => {
   const inUnit = (unit: string) => times.map(time => `${time}${unit}`);
   const convertsTimes = unitOfOperands === "Ns";
@@ -71,7 +71,7 @@ const stats = (name: string, structure: string, unitOfOperands: "Ms" | "Ns") => 
     returns: b.instance(name).fresh,
     resultProperties: {
       ...Object.fromEntries(operands.map(operand => [operand, passedOrUndefined(operand)])),
-      ...(convertsTimes ? declareEach(inUnit("Ms"), b.f64) : {}),
+      ...(convertsTimes ? declareEach(inUnit("Ms"), b.bigint) : {}),
     },
     capability: "js",
     throws: true,
@@ -92,7 +92,13 @@ const stats = (name: string, structure: string, unitOfOperands: "Ms" | "Ns") => 
     construct: makesInstance,
     proto: {
       ...declareEach(testsOfKind, testsMode),
-      ...Object.fromEntries(times.map(time => [time, date(time)])),
+      ...Object.fromEntries(times.map(time => [time, lazyTime(time, `${time}Ms`, "Date")])),
+      ...Object.fromEntries(
+        times.map(time => [
+          `${time}Instant`,
+          { ...lazyTime(`${time}Instant`, `${time}${unitOfOperands}`, "Temporal.Instant"), usesFeature: "Temporal" },
+        ]),
+      ),
       "@@toStringTag": b.property(b.string),
     },
   });

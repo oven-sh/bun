@@ -2,6 +2,8 @@
 // machinery is not set up until it is actually used.
 const EventEmitter = require("node:events");
 const AsyncContextFrame = require("internal/async_context_frame");
+const { asyncWrap } = require("internal/shared");
+const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 const { getValidatedPath, throwIfNullBytesInFileName } = require("internal/validators");
 
 // The native `node:fs` binding, shared via `internal/fs/binding`.
@@ -20,10 +22,16 @@ class StatWatcher extends EventEmitter {
   constructor(path: string, options: $Node.WatchFileOptions | undefined) {
     super();
     this._handle = fs.watchFile(path, options, this.#onChange.bind(this));
+    asyncWrap.hooks?.initHandle(this._handle!, "STATWATCHER");
+    activeResources?.track(this, "StatWatcher");
+    if (require("internal/shared").optionOf(options, "persistent") === false) activeResources?.setHasRef(this, false);
   }
 
   #onChange(curr: AnyStats, prev: AnyStats) {
-    this.emit("change", curr, prev);
+    const { hooks } = asyncWrap;
+    const handle = hooks !== undefined && this._handle;
+    if (handle) hooks!.makeCallback(handle, this.emit, this, ["change", curr, prev]);
+    else this.emit("change", curr, prev);
   }
 
   // https://github.com/nodejs/node/blob/9f51c55a47702dc6a0ca3569853dd7ba022bf7bb/lib/internal/fs/watchers.js#L259-L263
@@ -35,15 +43,18 @@ class StatWatcher extends EventEmitter {
     process.nextTick(emitStop, this);
 
     this._handle.close();
+    asyncWrap.hooks?.destroyResource(this._handle);
     this._handle = null;
   }
 
   ref() {
     this._handle?.ref();
+    activeResources?.setHasRef(this, true);
   }
 
   unref() {
     this._handle?.unref();
+    activeResources?.setHasRef(this, false);
   }
 }
 

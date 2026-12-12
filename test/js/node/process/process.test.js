@@ -3,7 +3,23 @@ import { CString, dlopen, ptr } from "bun:ffi";
 import { memoryUsage as jscMemoryUsage } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { familySync } from "detect-libc";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isRoot, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  expectToEndAtThrow,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isRoot,
+  isWindows,
+  tempDir,
+  tls as tlsCert,
+  tmpdirSync,
+} from "harness";
+import { once } from "node:events";
+import { connect as connectTLS, createServer as createTLSServer } from "node:tls";
 import { constants as zlibConstants } from "node:zlib";
 import { cpus, networkInterfaces } from "os";
 import { basename, join, resolve } from "path";
@@ -332,7 +348,7 @@ it("process.env.TZ writes inside a worker do not change the main thread's timezo
   });
 });
 
-it.skipIf(isWindows)("process.env keeps Node's EnvSetter semantics inside a snapshot-env worker", async () => {
+it("process.env keeps Node's EnvSetter semantics inside a snapshot-env worker", async () => {
   // new Worker(file, { env: {...} }) seeds process.env from a snapshot dict;
   // writes inside the worker must still coerce to string, reject symbol keys,
   // and reject accessor descriptors like Node's EnvSetter/EnvDefiner (Node
@@ -884,7 +900,7 @@ it("process.versions", async () => {
   // The version of TypeScript that `bun check` behaves like.
   expect(process.versions.typescript).toMatch(/^\d+\.\d+\.\d+(-[a-z]+(\.\d+)?)?$/);
 
-  expect(process.versions.uv).toBe(isWindows ? "1.51.0" : "1.48.0");
+  expect(process.versions.uv).toBe(isWindows ? "1.51.0" : "1.52.1");
   expect(process.report.getReport().header.componentVersions.uv).toBe(process.versions.uv);
 });
 
@@ -892,9 +908,7 @@ it("process.config", () => {
   expect(process.config.variables.clang).toBeNumber();
   expect(process.config.variables.host_arch).toBeDefined();
   expect(process.config.variables.target_arch).toBeDefined();
-  // Bun does not parse NODE_OPTIONS, so it reports the --without-node-options
-  // value; upstream tests use this key to skip NODE_OPTIONS-dependent cases.
-  expect(process.config.variables.node_without_node_options).toBe(true);
+  expect(process.config.variables.node_without_node_options).toBe(false);
 });
 
 it("process.execArgv", () => {
@@ -914,15 +928,18 @@ it("process.binding", () => {
   expect(() => process.binding("fs_event_wrap")).toThrow();
   expect(() => process.binding("http_parser")).not.toThrow();
   expect(() => process.binding("icu")).toThrow();
-  expect(() => process.binding("inspector")).toThrow();
+  // Only isEnabled() is implemented; test-inspector-enabled.js covers what it
+  // reports under --inspect and after process._debugEnd().
+  expect(() => process.binding("inspector")).not.toThrow();
+  expect(process.binding("inspector").isEnabled).toBeInstanceOf(Function);
   expect(() => process.binding("js_stream")).toThrow();
   expect(() => process.binding("natives")).not.toThrow();
   expect(() => process.binding("os")).toThrow();
   expect(() => process.binding("pipe_wrap")).toThrow();
   expect(() => process.binding("process_wrap")).toThrow();
   expect(() => process.binding("signal_wrap")).toThrow();
-  expect(() => process.binding("spawn_sync")).toThrow();
-  expect(() => process.binding("stream_wrap")).toThrow();
+  expect(() => process.binding("spawn_sync")).not.toThrow();
+  expect(() => process.binding("stream_wrap")).not.toThrow();
   expect(() => process.binding("tcp_wrap")).toThrow();
   expect(() => process.binding("tls_wrap")).toThrow();
   expect(() => process.binding("tty_wrap")).not.toThrow();
@@ -1187,6 +1204,23 @@ describe.concurrent(() => {
       expect(stdout).toBe("captured boom\n");
       expect(stderr).not.toInclude("error: boom");
       expect(exitCode).toBe(0);
+    });
+
+    describe.each([
+      [`process.on("beforeExit", () => console.log("done"));`, 0],
+      [`reportError(new Error("reported")); setImmediate(() => console.log("done"));`, 1],
+    ])("%s comes after a top-level await", (rest, exitCode) => {
+      it("of an unref'd timer", async () => {
+        const source = `process.title; await new Promise(resolve => setTimeout(resolve, 1).unref()); ${rest}`;
+        expect(await bunRun(["-e", source])).toMatchObject({ stdout: "done", exitCode });
+      });
+
+      it.skipIf(isWindows)("of a signal", async () => {
+        const source = `process.once("beforeExit", () => process.kill(process.pid, "SIGUSR2"));
+          await new Promise(resolve => process.once("SIGUSR2", resolve));
+          ${rest}`;
+        expect(await bunRun(["-e", source])).toMatchObject({ stdout: "done", exitCode });
+      });
     });
 
     it("a throw from work scheduled inside beforeExit still reaches uncaughtException", async () => {
@@ -1686,7 +1720,7 @@ describe.concurrent(() => {
     });
     it("process.getgroups", () => {
       expect(process.getgroups()).toBeInstanceOf(Array);
-      expect(process.getgroups().length).toBeGreaterThan(0);
+      expect(process.getgroups()).toContain(process.getegid());
     });
     it("process.getuid", () => {
       expect(typeof process.getuid()).toBe("number");
@@ -1826,6 +1860,18 @@ describe.concurrent(() => {
       }
     });
 
+    it("process.kill(2) takes -0 for 0", () => {
+      const { _kill } = process;
+      let signal;
+      process._kill = (_, it) => ((signal = it), 0);
+      try {
+        process.kill(process.pid, -0);
+      } finally {
+        process._kill = _kill;
+      }
+      expect(signal === 0).toBe(true);
+    });
+
     it("process.kill(2) throws on invalid input", async () => {
       expect(() => process.kill(2147483640, "SIGPOOP")).toThrow();
       expect(() => process.kill(2147483640, 456)).toThrow();
@@ -1838,11 +1884,16 @@ describe.concurrent(() => {
   const undefinedStubs = [
     "_debugEnd",
     "_debugProcess",
-    "_linkedBinding",
     "_startProfilerIdleNotifier",
     "_stopProfilerIdleNotifier",
     "_tickCallback",
   ];
+
+  it("process._linkedBinding", () => {
+    expect(() => process._linkedBinding("x")).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_MODULE", message: "No such binding was linked: x" }),
+    );
+  });
 
   it("process._fatalException", async () => {
     // Returns whether an uncaughtException handler claimed the error
@@ -1856,6 +1907,26 @@ describe.concurrent(() => {
       "false\nuncaughtException\ntrue\nunhandledRejection\ntrue\n",
       0,
     );
+  });
+
+  it("process._fatalException in a Worker logs a throwing capture callback instead of dropping it", async () => {
+    using dir = tempDir("process-test", {
+      "index.js": `
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(
+          \`process.setUncaughtExceptionCaptureCallback(() => { throw new Error("from capture"); });
+           console.log("handled:", process._fatalException(new Error("original")));
+           process.setUncaughtExceptionCaptureCallback(null);\`,
+          { eval: true },
+        );
+        w.on("exit", code => console.log("exit", code));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await bunRun(join(String(dir), "index.js"));
+    expect(stdout).toContain("handled: false");
+    expect(stderr).toContain("from capture");
+    expect(stdout).toContain("exit 0");
+    expect(exitCode).toBe(0);
   });
 
   for (const stub of undefinedStubs) {
@@ -1872,8 +1943,14 @@ describe.concurrent(() => {
     });
   }
 
+  it("process.moduleLoadList names the built-in modules that have loaded", async () => {
+    const script = `require("os"); const list = process.moduleLoadList; const has = id => list.includes("NativeModule " + id);
+         console.log(has("os"), has("zlib")); require("zlib"); console.log(has("zlib"));`;
+    expect(await bunRun(["-e", script])).toSpawn("true false\ntrue");
+  });
+
   const emptyObjectStubs = [];
-  const emptyArrayStubs = ["moduleLoadList", "_preload_modules"];
+  const emptyArrayStubs = ["_preload_modules"];
 
   for (const stub of emptyObjectStubs) {
     it(`process.${stub}`, () => {
@@ -1891,6 +1968,8 @@ describe.concurrent(() => {
     expect(flags.has("require")).toBe(true);
     expect(flags.has("--no_warnings")).toBe(true);
     expect(flags.has("--require=./foo.js")).toBe(true);
+    expect(flags.has("--abort-on-uncaught-exception")).toBe(true);
+    expect(flags.has("--abort_on_uncaught_exception")).toBe(true);
     expect(flags.has("--not-a-real-flag")).toBe(false);
     flags.add("--not-a-real-flag");
     expect(flags.has("--not-a-real-flag")).toBe(false);
@@ -2047,6 +2126,31 @@ console.log(load());
   it("process.report", () => {
     // TODO: write better tests
     JSON.stringify(process.report.getReport(), null, 2);
+  });
+
+  // The report has no list of handles on Windows.
+  it.skipIf(isWindows)("process.report lists TLS sockets whose handshake has to wait", async () => {
+    const clients = [];
+    let accepted = 0;
+    const server = createTLSServer(tlsCert, socket => socket.on("error", () => {}));
+    try {
+      server.on("connection", () => accepted++);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address();
+      const { promise, resolve } = Promise.withResolvers();
+      server.once("secureConnection", () => {
+        const { libuv } = process.report.getReport();
+        resolve([accepted, libuv.filter(it => it.localEndpoint?.port === port && it.remoteEndpoint).length]);
+      });
+      for (let i = 0; i < 40; i++) {
+        clients.push(connectTLS({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {}));
+      }
+      const [expected, listed] = await promise;
+      expect(listed).toBe(expected);
+    } finally {
+      for (const client of clients) client.destroy();
+      server.close();
+    }
   });
 
   // A pending worker.terminate() is delivered at the exception checks inside the
@@ -2296,6 +2400,132 @@ console.log(load());
     expect(await proc.exited).toBe(42);
   });
 
+  describe.concurrent("--abort-on-uncaught-exception", () => {
+    async function run(source, ...flags) {
+      const cmd = [bunExe(), "--abort-on-uncaught-exception", ...flags, "-e", source];
+      await using proc = Bun.spawn(isWindows ? cmd : ["sh", "-c", 'ulimit -c 0 && exec "$@"', "sh", ...cmd], {
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      // What node's common.nodeProcessAborted accepts. Bun.spawn reports the low byte of 0x80000003.
+      const aborted =
+        ["SIGABRT", "SIGILL", "SIGTRAP"].includes(proc.signalCode) || exitCode === 134 || (isWindows && exitCode === 3);
+      return { stdout, stderr, end: aborted ? "abort" : exitCode };
+    }
+    const throws = `throw new Error("boom");`;
+    const throwsLater = `setTimeout(() => { ${throws} }, 0);`;
+    const listens = `process.on("uncaughtException", () => console.log("listener"));`;
+    const monitors = (body = `console.log("monitor")`) => `process.on("uncaughtExceptionMonitor", () => ${body});`;
+    const captures = `process.setUncaughtExceptionCaptureCallback(e => console.log("capture", e.message));`;
+    const domain = `const d = require("domain").create().on("error", e => console.log("domain", e.message));`;
+    const setsDomain = `${domain} process.domain = d;`;
+
+    it.each([
+      ["with no listener", throws],
+      ["ahead of an 'uncaughtException' listener", listens + throwsLater],
+      ["ahead of the monitor", monitors() + throwsLater],
+      ["ahead of the monitor when node:domain is loaded", `require("domain"); ${monitors()} ${throwsLater}`],
+      [
+        "ahead of the monitor in a domain with no 'error' listener",
+        `${monitors()} require("domain").create().run(() => { ${throwsLater} });`,
+      ],
+      ["in the turn that sets process.domain", setsDomain + throws],
+      [
+        "when process.domain is no Domain",
+        `require("domain"); process.domain = { listenerCount: () => 1 }; ${throwsLater}`,
+      ],
+    ])("aborts %s", async (_, source) => {
+      const result = await run(source);
+      expect(result).toEqual({ stdout: "", stderr: expect.stringContaining("error: boom"), end: "abort" });
+      // A requested abort bypasses Bun's crash reporter, like process.abort().
+      expect(result.stderr).not.toMatch(/bun\.report|Bun has crashed/);
+    });
+
+    it.each([
+      ["with no listener", ""],
+      ["ahead of the monitor and an 'uncaughtException' listener", monitors() + listens],
+    ])("aborts at a rejection %s", async (_, setup) => {
+      expect(await run(`${setup} Promise.reject(new Error("boom"));`, "--unhandled-rejections=strict")).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("error: boom"),
+        end: "abort",
+      });
+    });
+
+    it.each([
+      ["with a capture callback", captures + throwsLater, "capture boom\n", 0],
+      ["with a capture callback when the entry point throws", captures + throws, "capture boom\n", 0],
+      [
+        "with a capture callback that the monitor clears",
+        captures + monitors(`process.setUncaughtExceptionCaptureCallback(null)`) + listens + throwsLater,
+        "listener\n",
+        0,
+      ],
+      ["in a timer that starts after process.domain is set", setsDomain + throwsLater, "domain boom\n", 0],
+      [
+        "in a tick that is queued after process.domain is set",
+        `${setsDomain} process.nextTick(() => { ${throws} });`,
+        "domain boom\n",
+        0,
+      ],
+      [
+        "in a domain whose listener the monitor removes",
+        `${domain} ${monitors(`d.removeAllListeners("error")`)} d.run(() => { ${throwsLater} });`,
+        "",
+        1,
+      ],
+    ])("does not abort %s", async (_, source, stdout, end) => {
+      expect(await run(source)).toMatchObject({ stdout, end });
+    });
+  });
+
+  it("dispatches to a capture callback installed inside uncaughtExceptionMonitor", async () => {
+    const source = `
+      process.on("uncaughtExceptionMonitor", () =>
+        process.setUncaughtExceptionCaptureCallback(e => console.log("capture", e.message)),
+      );
+      process.on("uncaughtException", () => console.log("listener"));
+      setTimeout(() => { throw new Error("x") }, 0);`;
+    expect(await bunRun(["-e", source])).toSpawn("capture x");
+  });
+
+  it("the capture callback stays while a domain is entered and left", async () => {
+    const source = `
+      process.setUncaughtExceptionCaptureCallback(() => console.log("captured"));
+      const d = require("domain").create().on("error", () => {});
+      console.log("before", process.hasUncaughtExceptionCaptureCallback());
+      d.enter();
+      console.log("inside", process.hasUncaughtExceptionCaptureCallback());
+      d.exit();
+      console.log("after", process.hasUncaughtExceptionCaptureCallback());
+      setTimeout(() => { throw new Error("x") }, 0);`;
+    expect(await bunRun(["-e", source])).toSpawn("before true\ninside true\nafter true\ncaptured");
+  });
+
+  it("timers run while an unhandledRejection handler keeps rejecting", async () => {
+    const script = `process.on("unhandledRejection", async reason => { await 1; throw reason; });
+         Promise.reject(1);
+         setTimeout(() => { console.log("timer"); process.exit(0); }, 1);`;
+    expect(await bunRun(["-e", script])).toSpawn("timer");
+  });
+
+  it.each([
+    ["to the end", `if (++count < 200) Promise.reject(count);`, "200 0", 0],
+    [
+      "and goes away",
+      `if (++count === 192) process.off("unhandledRejection", listener); Promise.reject(count);`,
+      "192 1",
+      1,
+    ],
+  ])("an unhandledRejection handler keeps rejecting %s", async (_, body, stdout, exitCode) => {
+    const script = `let count = 0;
+         process.on("unhandledRejection", function listener() { ${body} });
+         process.on("exit", code => console.log(count, code));
+         Promise.reject(0);`;
+    expect(await bunRun(["-e", script])).toMatchObject({ stdout, exitCode });
+  });
+
   it("delivers many unhandledRejections in order, including ones queued from the handler", async () => {
     // Pins the observable behaviour: order is preserved, late .catch()
     // suppresses delivery, and a rejection raised from inside the handler is
@@ -2505,7 +2735,7 @@ console.log(load());
     const proc = Bun.spawn([bunExe(), join(import.meta.dir, "process-uncaughtExceptionCaptureCallbackAbort.js")], {
       stderr: "pipe",
     });
-    expect(await proc.exited).toBe(1);
+    expect(await proc.exited).toBe(7);
     expect(await proc.stderr.text()).toContain("bar");
   });
 });
@@ -2516,6 +2746,61 @@ it("process.hasUncaughtExceptionCaptureCallback", () => {
   process.setUncaughtExceptionCaptureCallback(() => {});
   expect(process.hasUncaughtExceptionCaptureCallback()).toBe(true);
   process.setUncaughtExceptionCaptureCallback(null);
+});
+
+// Each script prints the same under node v26.13.0 with the same flags.
+describe.concurrent("process.sourceMapsEnabled", () => {
+  it("is an own getter without a setter", async () => {
+    const script = `
+      const { get, set, enumerable, configurable } = Object.getOwnPropertyDescriptor(process, "sourceMapsEnabled");
+      const assigned = Reflect.set(process, "sourceMapsEnabled", true);
+      console.log(
+        JSON.stringify({ get: typeof get, set: typeof set, enumerable, configurable, assigned, value: process.sourceMapsEnabled }),
+      );
+    `;
+    expect(await bunRun(["-e", script])).toSpawn(
+      JSON.stringify({
+        get: "function",
+        set: "undefined",
+        enumerable: true,
+        configurable: true,
+        assigned: false,
+        value: false,
+      }),
+    );
+  });
+
+  it("setSourceMapsEnabled() refuses what is not a boolean and leaves the switch as it was", async () => {
+    const script = `
+      const refused = [undefined, null, 1, "false", {}, []].map(value => {
+        try {
+          process.setSourceMapsEnabled(value);
+          return "no error";
+        } catch (error) {
+          return [error.name, error.code, error.message];
+        }
+      });
+      console.log(JSON.stringify({ refused, enabled: process.sourceMapsEnabled }));
+    `;
+    const received = [
+      "undefined",
+      "null",
+      "type number (1)",
+      "type string ('false')",
+      "an instance of Object",
+      "an instance of Array",
+    ];
+    expect(await bunRun(["--enable-source-maps", "-e", script])).toSpawn(
+      JSON.stringify({
+        refused: received.map(value => [
+          "TypeError",
+          "ERR_INVALID_ARG_TYPE",
+          `The "enabled" argument must be of type boolean. Received ${value}`,
+        ]),
+        enabled: true,
+      }),
+    );
+  });
 });
 
 // Attaching a handler to a rejected promise used to search the rejections that
@@ -3410,6 +3695,17 @@ describe("default 'warning' listener is registered at startup", () => {
     });
   });
 
+  it.concurrent("the name, the code and the detail of a warning are enumerable", async () => {
+    expect(
+      await run([
+        "--no-warnings",
+        "-e",
+        `process.on("warning", warning => console.log(JSON.stringify(warning)));
+         process.emitWarning("message", { type: "A", code: "B", detail: "c" });`,
+      ]),
+    ).toEqual({ stdout: `{"name":"A","code":"B","detail":"c"}\n`, stderr: "", exitCode: 0 });
+  });
+
   it.concurrent("a user listener installed after removeAllListeners is the only consumer", async () => {
     expect(
       await run([
@@ -3446,6 +3742,12 @@ describe("default 'warning' listener is registered at startup", () => {
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
   });
 
+  it.concurrent("the first warning names the program without .exe", async () => {
+    const { stderr, exitCode } = await run(["-e", `process.argv0 = "/a/tool.exe"; process.emitWarning("made up");`]);
+    expect(stderr).toContain("(Use `tool --trace-warnings");
+    expect(exitCode).toBe(0);
+  });
+
   it.concurrent("the first warning does not call a replaced path.basename", async () => {
     const { stdout, exitCode } = await run([
       "-e",
@@ -3473,6 +3775,12 @@ describe("default 'warning' listener is registered at startup", () => {
        process.emitWarning("made up");`,
     ]);
     expect(stderr).toMatch(/^\(node:\d+\) Warning: made up\n\(Use `REPLACED --trace-warnings/);
+    expect(exitCode).toBe(0);
+  });
+
+  it.concurrent.each(["5", 'new String("/a/b")'])("the first warning is printed if argv0 is %s", async argv0 => {
+    const { stderr, exitCode } = await run(["-e", `process.argv0 = ${argv0}; process.emitWarning("made up");`]);
+    expect(stderr).toMatch(/^\(node:\d+\) Warning: made up\n\(Use `node --trace-warnings/);
     expect(exitCode).toBe(0);
   });
 
@@ -3736,6 +4044,180 @@ describe("NODE_NO_WARNINGS", () => {
   });
 });
 
+it("a fatal uncaught exception exits before already-queued work runs", async () => {
+  await expectToEndAtThrow(`
+    require("fs").stat(".", () => console.log("I/O"));
+    process.on("beforeExit", () => console.log("beforeExit"));
+    setImmediate(() => console.log("immediate"));
+    setTimeout(() => console.log("timer"), 0);
+    process.nextTick(boom);
+    process.nextTick(() => console.log("later tick"));`);
+});
+
+it("a handled uncaughtException keeps the event loop running", async () => {
+  const { stdout } = await runInlineFixture(`
+    process.on("uncaughtException", e => console.log("handled", e.message));
+    require("fs").stat(".", () => console.log("I/O"));
+    setTimeout(() => console.log("timer"), 0);
+    process.nextTick(() => { throw new Error("boom"); });`);
+  expect(stdout.trim().split("\n").sort()).toEqual(["I/O", "handled boom", "timer"]);
+});
+
+describe.concurrent("an uncaught throw in a native callback ends the process", () => {
+  it("under a pending top-level await", async () => {
+    const source = `import crypto from "node:crypto"; crypto.randomBytes(8, boom); await new Promise(() => {});`;
+    await expectToEndAtThrow(source, { file: "index.mjs" });
+  });
+
+  it("after the listener that took an earlier error removed itself", async () => {
+    const source = `
+      const crypto = require("node:crypto");
+      process.on("uncaughtException", function listener(error) {
+        console.log("listener", error.message);
+        process.off("uncaughtException", listener);
+        crypto.randomBytes(8, boom);
+      });
+      crypto.randomBytes(8, () => { throw new Error("first"); });`;
+    await expectToEndAtThrow(source, { stdout: "listener first\nexit 1 1" });
+  });
+
+  it("with status 1 when process.exitCode was set before", async () => {
+    await expectToEndAtThrow(`process.exitCode = 42; require("node:crypto").randomBytes(8, boom);`);
+  });
+});
+
+// These print an uncaught error and go on, so 'beforeExit' fires once the loop is empty. The status stays 1.
+describe.concurrent("the process goes on after a throw in", () => {
+  const listens = handlers => `
+    let served = 0;
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, chunk) {
+          socket.end("echo:" + chunk);
+          if (++served === 2) server.stop(true);
+          throw new Error("from data");
+        },
+        ${handlers}
+      },
+    });
+    function client(message, close) {
+      Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        socket: { open: socket => void socket.write(message), data: (_, chunk) => console.log(String(chunk)), close },
+      });
+    }
+    client("first", () => client("second", () => {}));`;
+
+  it.each([
+    [
+      "the message handler of a Bun.serve websocket",
+      `const server = Bun.serve({
+        port: 0,
+        fetch: (req, server) => void server.upgrade(req),
+        websocket: {
+          message(ws, message) {
+            if (message === "boom") throw new Error("from message");
+            ws.send("echo:" + message);
+          },
+        },
+      });
+      const url = "ws://127.0.0.1:" + server.port;
+      const first = new WebSocket(url);
+      first.onopen = () => {
+        first.send("boom");
+        first.send("first");
+      };
+      first.onmessage = event => {
+        console.log(event.data);
+        const second = new WebSocket(url);
+        second.onopen = () => second.send("second");
+        second.onmessage = event => {
+          console.log(event.data);
+          first.close();
+          second.close();
+          server.stop(true);
+        };
+      };`,
+      "from message",
+    ],
+    ["the data handler of Bun.listen", listens(""), "from data"],
+    ["the error handler of Bun.listen", listens(`error() { throw new Error("from error"); },`), "from error"],
+    [
+      "the ipc handler of Bun.spawn",
+      `const sends = 'process.on("message", () => process.exit(0)); for (const it of ["boom", "first", "second"]) process.send(it);';
+      const child = Bun.spawn({
+        cmd: [process.execPath, "-e", sends],
+        ipc(message) {
+          if (message === "boom") throw new Error("from ipc");
+          console.log("echo:" + message);
+          if (message === "second") child.send("ack");
+        },
+      });
+      await child.exited;`,
+      "from ipc",
+    ],
+  ])("%s", async (_, source, message) => {
+    const listeners = `for (const event of ["beforeExit", "exit"]) process.on(event, code => console.log(event, code));`;
+    expect(await bunRun(["-e", listeners + source])).toMatchObject({
+      stdout: "echo:first\necho:second\nbeforeExit 1\nexit 1",
+      stderr: expect.stringContaining(`error: ${message}`),
+      exitCode: 1,
+    });
+  });
+});
+
+describe.concurrent("the process ends with work pending", () => {
+  const thrown = expect.stringContaining("error: boom");
+  const rejects = `Promise.reject(new Error("boom"));`;
+  it.each([
+    {
+      name: "in the tick after an EventTarget listener throws",
+      source: `const controller = new AbortController();
+        controller.signal.addEventListener("abort", () => { throw new Error("boom"); });
+        controller.signal.addEventListener("abort", () => console.log("second listener"));
+        controller.abort();
+        console.log("dispatched");`,
+      before: "second listener\ndispatched\n",
+    },
+    {
+      name: "in the tick after an async EventTarget listener rejects",
+      source: `const target = new EventTarget();
+        target.addEventListener("x", async () => { throw new Error("boom"); });
+        target.dispatchEvent(new Event("x"));
+        console.log("dispatched");`,
+      before: "dispatched\n",
+    },
+    { name: "at an unhandled rejection", source: rejects },
+    { name: "with --unhandled-rejections=throw", source: rejects, flags: ["--unhandled-rejections=throw"] },
+    { name: "with --unhandled-rejections=strict", source: rejects, flags: ["--unhandled-rejections=strict"] },
+    { name: "at a rejection under a pending top-level await", source: `${rejects} await new Promise(() => {});` },
+    {
+      name: "and prints a reason that is not an error as it is",
+      source: `Promise.reject({ plain: "object" });`,
+      stderr: expect.stringMatching(/^error\n\{\n  plain: "object",\n\}\n\nBun v/),
+    },
+  ])("$name", async ({ source, flags = [], before = "", stderr = thrown }) => {
+    const pending = `process.on("exit", code => console.log("exit", code, process.exitCode));
+      setImmediate(() => process.exit(3));`;
+    expect(await bunRun([...flags, "-e", pending + source])).toMatchObject({
+      stdout: before + "exit 1 1",
+      stderr,
+      exitCode: 1,
+    });
+  });
+});
+
+// toThrow() reads the rejection itself, so it is not an uncaught error.
+it("expect(fn).toThrow() in a script reads the rejection of an async function", async () => {
+  const source = `import { expect } from "bun:test";
+    expect(async () => { throw new Error("captured"); }).toThrow("captured");
+    console.log("after");`;
+  expect(await bunRun(["-e", source])).toSpawn("after");
+});
+
 it("process.exit() does not run microtasks or nextTicks that were queued before it", async () => {
   // Node runs 'exit' handlers and nothing queued before them; the exit-time
   // teardown must discard, not drain, the pre-exit microtask/nextTick queues.
@@ -3846,4 +4328,92 @@ it("the EventEmitter methods that node:process exports act on process", async ()
   expect(received).toEqual(["hello"]);
   expect(ns.off("namespace-event", listener)).toBe(process);
   expect(process.listenerCount("namespace-event")).toBe(0);
+});
+
+it.each(["undefined", "null"])("process.exitCode = %s takes the code back", async value => {
+  const script = `process.exitCode = 42; process.exitCode = ${value}; console.log(process.exitCode)`;
+  expect(await bunRun(["-e", script])).toSpawn("undefined");
+});
+
+it("process.addUncaughtExceptionCaptureCallback() callbacks run from the last to the first until one returns true", async () => {
+  const script = `process.on("uncaughtException", e => console.log("listener", e.message));
+       process.addUncaughtExceptionCaptureCallback(e => e.message === "taken");
+       process.addUncaughtExceptionCaptureCallback(e => console.log("first", e.message));
+       setImmediate(() => { throw new Error("taken") });
+       setImmediate(() => { throw new Error("left") });`;
+  expect(await bunRun(["-e", script])).toSpawn("first taken\nfirst left\nlistener left");
+});
+
+describe.concurrent("active resources", () => {
+  async function run(script) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { lines: stdout.trim().split("\n"), exitCode };
+  }
+
+  it("lists handles until they are closed or unref'd", async () => {
+    const script = `
+      const list = () => console.log(process.getActiveResourcesInfo().join() || "none");
+      const udp = require("dgram").createSocket("udp4");
+      const server = require("http").createServer().listen(0);
+      const child = require("child_process").spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+      const watcher = require("fs").watch(".");
+      const statWatcher = require("fs").watchFile(".", () => {});
+      list();
+      const handles = [udp, server, child, watcher, statWatcher];
+      console.log(process._getActiveHandles().every((handle, i) => handle === handles[i]));
+      for (const handle of handles) handle.unref();
+      list();
+      for (const handle of handles) handle.ref();
+      udp.close(); server.close(); watcher.close(); require("fs").unwatchFile(".");
+      list();
+      child.on("exit", list);`;
+    expect(await run(script)).toEqual({
+      lines: ["UDPWrap,TCPServerWrap,ProcessWrap,FSEventWrap,StatWatcher", "true", "none", "ProcessWrap", "none"],
+      exitCode: 0,
+    });
+  });
+
+  it("does not list a watcher that its signal closed", async () => {
+    const script = `
+      const controller = new AbortController();
+      const watcher = require("fs").watch(".", { signal: controller.signal });
+      watcher.on("close", () => console.log(process._getActiveHandles().includes(watcher)));
+      controller.abort();`;
+    expect(await run(script)).toEqual({ lines: ["false"], exitCode: 0 });
+  });
+
+  it("tells the requests of fs.promises from those with a callback", async () => {
+    const script = `
+      require("fs").promises.stat(".");
+      require("fs").stat(".", () => {});
+      console.log(process.getActiveResourcesInfo().sort().join());
+      process.on("exit", () => console.log(process._getActiveRequests().length));`;
+    expect(await run(script)).toEqual({ lines: ["FSReqCallback,FSReqPromise", "0"], exitCode: 0 });
+  });
+});
+
+it.concurrent("rejections are reported behind the jobs of a callback that threw", async () => {
+  const source = `
+    process.on("uncaughtException", e => console.log("caught", e));
+    process.on("unhandledRejection", e => console.log("unhandled", e));
+    setTimeout(() => {
+      (async () => Promise.reject("a"))().catch(e => console.log("handled", e));
+      Promise.reject("b");
+      throw "c";
+    });`;
+  expect(await bunRun(["-e", source])).toSpawn("caught c\nhandled a\nunhandled b");
+});
+
+it.skipIf(isWindows).concurrent.each(["stdout", "stderr"])("process.report writes to /dev/%s", async name => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `console.error(process.report.writeReport("/dev/${name}"))`],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const status = `\nWriting Node.js report to file: /dev/${name}\nNode.js report completed\n/dev/${name}\n`;
+  expect(stderr).toEndWith(status);
+  expect(JSON.parse(name === "stdout" ? stdout : stderr.slice(0, -status.length)).header.processId).toBe(proc.pid);
+  expect(exitCode).toBe(0);
 });

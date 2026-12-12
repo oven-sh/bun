@@ -1,8 +1,10 @@
 #include "JSCipherConstructor.h"
 #include "JSCipher.h"
+#include "CipherModes.h"
 #include "ErrorCode.h"
 #include "JSBufferEncodingType.h"
 #include "NodeValidator.h"
+#include "ObjectBindings.h"
 #include <JavaScriptCore/TypedArrayInlines.h>
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include "CryptoUtil.h"
@@ -46,7 +48,7 @@ void initAuthenticated(JSGlobalObject* globalObject, ThrowScope& scope, CipherCt
 
     if (ctx.isCcmMode()) {
         if (kind == CipherKind::Decipher && ncrypto::isFipsEnabled()) {
-            ERR::CRYPTO_UNSUPPORTED_OPERATION(scope, globalObject, "CCM encryption not supported in FIPS mode"_s);
+            ERR::CRYPTO_UNSUPPORTED_OPERATION(scope, globalObject, "CCM decryption not supported in FIPS mode"_s);
             return;
         }
 
@@ -127,6 +129,8 @@ JSC_DEFINE_HOST_FUNCTION(constructCipher, (JSC::JSGlobalObject * globalObject, J
     }
 
     std::optional<uint32_t> authTagLength = std::nullopt;
+    JSValue ctsMode;
+    JSValue xtsStandard;
     if (optionsValue.pureToBoolean() != TriState::False) {
         JSValue authTagLengthValue = optionsValue.get(globalObject, Identifier::fromString(vm, "authTagLength"_s));
         RETURN_IF_EXCEPTION(scope, {});
@@ -139,6 +143,33 @@ JSC_DEFINE_HOST_FUNCTION(constructCipher, (JSC::JSGlobalObject * globalObject, J
 
             authTagLength = *maybeAuthTagLength;
         }
+
+        auto getStringOption = [&](ASCIILiteral name, ASCIILiteral path) -> JSValue {
+            if (!optionsValue.isObject())
+                return {};
+            JSValue value = getIfPropertyExistsPrototypePollutionMitigation(vm, globalObject, asObject(optionsValue), Identifier::fromString(vm, name));
+            RETURN_IF_EXCEPTION(scope, {});
+            if (value.isUndefinedOrNull())
+                return {};
+            V::validateString(scope, globalObject, value, path);
+            return value;
+        };
+        ctsMode = getStringOption("ctsMode"_s, "options.ctsMode"_s);
+        RETURN_IF_EXCEPTION(scope, {});
+        xtsStandard = getStringOption("xtsStandard"_s, "options.xtsStandard"_s);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto validateOneOf = [&](JSValue value, ASCIILiteral path, std::initializer_list<ASCIILiteral> allowed, ASCIILiteral reason) {
+            if (!value)
+                return;
+            auto string = value.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, void());
+            if (std::ranges::none_of(allowed, [&](auto item) { return string == item; }))
+                ERR::INVALID_ARG_VALUE(scope, globalObject, path, value, reason);
+        };
+        validateOneOf(ctsMode, "options.ctsMode"_s, { "CS1"_s, "CS2"_s, "CS3"_s }, "must be one of: 'CS1', 'CS2', 'CS3'"_s);
+        RETURN_IF_EXCEPTION(scope, {});
+        validateOneOf(xtsStandard, "options.xtsStandard"_s, { "GB"_s, "IEEE"_s }, "must be one of: 'GB', 'IEEE'"_s);
+        RETURN_IF_EXCEPTION(scope, {});
     }
 
     WTF::String cipherString = cipherValue.toWTFString(globalObject);
@@ -201,6 +232,17 @@ JSC_DEFINE_HOST_FUNCTION(constructCipher, (JSC::JSGlobalObject * globalObject, J
     if (!ctx.init(cipher, encrypt)) {
         throwCryptoError(globalObject, scope, ERR_get_error(), "Failed to initialize cipher"_s);
         return {};
+    }
+
+    // xtsStandard is for SM4-XTS, which BoringSSL does not have.
+    bool refusesCtsMode = ctsMode && !CipherModes::isCts(cipher);
+    if (refusesCtsMode || xtsStandard) {
+        return throwError(globalObject, scope, ErrorCode::ERR_CRYPTO_UNSUPPORTED_OPERATION, makeString(cipherString, " does not support the "_s, refusesCtsMode ? "ctsMode"_s : "xtsStandard"_s, " option"_s));
+    }
+    if (ctsMode) {
+        auto mode = ctsMode.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        CipherModes::setCtsMode(ctx, static_cast<CipherModes::CtsMode>(mode[2] - '1'));
     }
 
     int32_t maxMessageSize = 0;

@@ -177,11 +177,13 @@ test("printing an uncaught error from code without a source map does not leak it
       "-e",
       `
       const thrower = new Function("message", "return () => { throw new Error(message); }");
-      const target = new EventTarget();
       function report(count) {
         for (let i = 0; i < count; i++) {
-          target.addEventListener("x", thrower(Buffer.alloc(1024 * 1024, "x").toString("latin1")), { once: true });
-          target.dispatchEvent(new Event("x"));
+          try {
+            thrower(Buffer.alloc(1024 * 1024, "x").toString("latin1"))();
+          } catch (error) {
+            reportError(error);
+          }
         }
         Bun.gc(true);
         return process.memoryUsage.rss();

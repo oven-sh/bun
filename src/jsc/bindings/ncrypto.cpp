@@ -4,6 +4,7 @@
 #include "wtf/text/WTFString.h"
 
 #include "ncrypto.h"
+#include "node/crypto/CipherModes.h"
 #include "headers-handwritten.h"
 #include <openssl/asn1.h>
 #include <openssl/bn.h>
@@ -805,7 +806,7 @@ bool SafeX509SubjectAltNamePrint(const BIOPointer& out, X509_EXTENSION* ext)
     GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(X509V3_EXT_d2i(ext));
     if (names == nullptr) return false;
 
-    bool ok = true;
+    bool ok = sk_GENERAL_NAME_num(names) > 0;
 
     for (OPENSSL_SIZE_T i = 0; i < sk_GENERAL_NAME_num(names); i++) {
         GENERAL_NAME* gen = sk_GENERAL_NAME_value(names, i);
@@ -928,13 +929,15 @@ BIOPointer X509View::getSubject() const
     return bio;
 }
 
-BIOPointer X509View::getSubjectAltName() const
+BIOPointer X509View::getSubjectAltName(bool* hasExtension) const
 {
+    *hasExtension = false;
     ClearErrorOnReturn clearErrorOnReturn;
     if (cert_ == nullptr) return {};
     BIOPointer bio(BIO_new(BIO_s_mem()));
     if (!bio) return {};
     int index = X509_get_ext_by_NID(cert_, NID_subject_alt_name, -1);
+    *hasExtension = index >= 0;
     if (index < 0 || !SafeX509SubjectAltNamePrint(bio, X509_get_ext(cert_, index))) {
         return {};
     }
@@ -2675,12 +2678,18 @@ const Cipher Cipher::FromName(WTF::StringView name)
 
     if (WTF::equalIgnoringASCIICase(name, "des3"_s)) return Cipher::FromNid(NID_des_ede3_cbc);
 
-    return Cipher(getCipherByName(name));
+    if (auto* cipher = getCipherByName(name)) return Cipher(cipher);
+
+    for (auto& item : Bun::CipherModes::names()) {
+        if (WTF::equalIgnoringASCIICase(name, WTF::StringView::fromLatin1(item.name))) return Cipher(item.cipher);
+    }
+    return {};
 }
 
 const Cipher Cipher::FromNid(int nid)
 {
-    return Cipher(EVP_get_cipherbynid(nid));
+    if (auto* cipher = EVP_get_cipherbynid(nid)) return Cipher(cipher);
+    return Cipher(Bun::CipherModes::fromNid(nid));
 }
 
 const Cipher Cipher::FromCtx(const CipherCtxPointer& ctx)
@@ -2805,6 +2814,7 @@ WTF::String Cipher::getName() const
     if (!cipher_) return {};
     // OBJ_nid2sn(EVP_CIPHER_nid(cipher)) is used here instead of
     // EVP_CIPHER_name(cipher) for compatibility with BoringSSL.
+    if (getNid() == NID_undef) return WTF::String::fromUTF8(Bun::CipherModes::nameOf(cipher_));
     return WTF::String::fromUTF8(OBJ_nid2sn(getNid()));
 }
 

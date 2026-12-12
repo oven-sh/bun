@@ -67,6 +67,7 @@ pub struct StreamingClap<'p, 'a, Id, ArgIterator> {
     pub(crate) unknown_long_flags_are_errors: bool,
     pub(crate) ignored_long_flags: clap::IgnoredLongFlags,
     pub(crate) unknown_long_flags: Option<&'p mut Vec<clap::UnknownLongFlag<'a>>>,
+    pub(crate) node_flags: Option<clap::NodeFlags>,
 }
 
 // ArgIterator is the
@@ -116,8 +117,18 @@ where
 
                 // Copy the slice ref so `&mut self` is free inside the loop.
                 let params = self.params;
+                let dashed_name: Vec<u8>;
+                let mut lookup_name = name;
+                if (self.node_flags).is_some_and(|node| node.reads_underscores)
+                    && strings::contains_char(name, b'_')
+                {
+                    dashed_name = (name.iter())
+                        .map(|&byte| if byte == b'_' { b'-' } else { byte })
+                        .collect();
+                    lookup_name = &dashed_name;
+                }
                 for param in params {
-                    if !param.names.matches_long(name) {
+                    if !param.names.matches_long(lookup_name) {
                         continue;
                     }
 
@@ -126,6 +137,13 @@ where
                         || param.takes_value == clap::Values::ManyOptional
                     {
                         if param.takes_value == clap::Values::None && maybe_value.is_some() {
+                            match self.node_flags.map(|node| (node.unexpected_value)(name)) {
+                                Some(clap::UnexpectedValue::IsIgnored) => {
+                                    return Ok(Some(Arg { param, value: None }));
+                                }
+                                Some(clap::UnexpectedValue::SkipsFlag) => break,
+                                Some(clap::UnexpectedValue::IsRefused) | None => {}
+                            }
                             return Err(self.err(arg, None, Some(name), ArgError::DoesntTakeValue));
                         }
 
@@ -179,6 +197,14 @@ where
                         name,
                         is_from_bun_options: self.iter.last_is_from_bun_options(),
                     });
+                }
+
+                if let Some(node) = self.node_flags
+                    && maybe_value.is_none()
+                    && (node.takes_value)(name)
+                    && (self.iter.remain().first()).is_some_and(|next| !next.starts_with(b"-"))
+                {
+                    let _ = self.iter.next();
                 }
 
                 // unrecognized command
@@ -413,6 +439,7 @@ impl<'p, 'a, Id> StreamingClap<'p, 'a, Id, crate::args::SliceIterator<'a>> {
         params: &'p [clap::Param<Id>],
         words: &'p mut crate::args::SliceIterator<'a>,
         short_aliases: &'static [(&'static [u8], &'static [u8])],
+        node_flags: clap::NodeFlags,
     ) -> Self {
         Self {
             params,
@@ -424,6 +451,7 @@ impl<'p, 'a, Id> StreamingClap<'p, 'a, Id, crate::args::SliceIterator<'a>> {
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
+            node_flags: Some(node_flags),
             unknown_long_flags: None,
         }
     }
@@ -447,6 +475,7 @@ mod tests {
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
+            node_flags: None,
             params,
             iter: &mut iter,
             state: State::Normal,
@@ -484,6 +513,7 @@ mod tests {
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
+            node_flags: None,
             params,
             iter: &mut iter,
             state: State::Normal,
@@ -960,6 +990,7 @@ mod tests {
             unknown_long_flags_are_positional: true,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
+            node_flags: None,
             params: &params,
             iter: &mut iter,
             state: State::Normal,
@@ -1013,6 +1044,7 @@ mod tests {
             unknown_long_flags_are_positional: true,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
+            node_flags: None,
             params: &params,
             iter: &mut iter,
             state: State::Normal,
@@ -1061,6 +1093,7 @@ mod tests {
                 unknown_long_flags_are_positional: false,
                 unknown_long_flags_are_errors: true,
                 ignored_long_flags: Default::default(),
+                node_flags: None,
                 params: &params,
                 iter: &mut iter,
                 state: State::Normal,
@@ -1137,6 +1170,7 @@ mod tests {
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
             ignored_long_flags: Default::default(),
+            node_flags: None,
             params,
             iter,
             state: State::Normal,

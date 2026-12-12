@@ -35,7 +35,5 @@ assert.throws(() => (channel = dc.tracingChannel({ start: '' })), {
 
 // tracingChannel creating with empty nameOrChannels must throw error
 assert.throws(() => (channel = dc.tracingChannel({})), {
-  // BUN: Node lets V8's "Cannot convert undefined or null to object" out of `undefined instanceof Channel`.
-  code: 'ERR_INVALID_ARG_TYPE',
-  message: /The "nameOrChannels\.start" property must be an instance of Channel/,
+  message: /Cannot convert undefined or null to object/,
 });

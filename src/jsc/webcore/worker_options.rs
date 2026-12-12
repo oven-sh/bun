@@ -7,7 +7,7 @@ use bun_core::{SharedString, String as BunString, WTFStringImplStruct};
 
 use super::transfer_list;
 use crate::bindgen::{JsLocal, JsScope, Result};
-use crate::web_worker::Options;
+use crate::web_worker::{Options, ResourceLimits, WorkerKind};
 use crate::{JSArray, JSObject, JSString, JSValue, JsError, JsResult, MarkedList};
 
 #[derive(Default)]
@@ -18,6 +18,8 @@ pub(super) struct Requested<'a> {
     pub(super) worker_data: Option<JsLocal<'a>>,
     pub(super) shares_env: bool,
     pub(super) env: Option<Vec<[SharedString; 2]>>,
+    /// `env` is the option, and not a copy of `process.env`.
+    pub(super) is_env_given: bool,
 }
 
 fn try_push<T>(list: &mut Vec<T>, item: T) -> JsResult<()> {
@@ -51,6 +53,25 @@ fn read_preloads<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Vec
         return Err((cx.heap).error(format_args!("preload must be an array or string")));
     }
     Ok(preloads)
+}
+
+fn read_resource_limits<'a>(
+    cx: &mut JsScope<'a>,
+    limits: JsLocal<'a, JSObject>,
+) -> JsResult<ResourceLimits> {
+    let mut get = |name| -> JsResult<f64> {
+        let value = limits.get_named(cx, name)?.to_js();
+        Ok(if value.is_number() {
+            value.as_number()
+        } else {
+            0.0
+        })
+    };
+    Ok(ResourceLimits {
+        max_old_generation_size: get("maxOldGenerationSizeMb")?,
+        max_young_generation_size: get("maxYoungGenerationSizeMb")?,
+        stack_size: get("stackSizeMb")?,
+    })
 }
 
 fn read_env<'a>(
@@ -87,6 +108,7 @@ impl<'a> Requested<'a> {
     pub(super) fn read(
         cx: &mut JsScope<'a>,
         object: JsLocal<'a, JSObject>,
+        kind: WorkerKind,
         transfer_list: MarkedList<'_, JsLocal<'a, JSObject>>,
     ) -> Result<'a, Self> {
         let mut this = Self::default();
@@ -100,6 +122,11 @@ impl<'a> Requested<'a> {
         this.options.mini = get(cx, "smol")?.is_some_and(JsLocal::to_boolean);
         this.is_unrefed = get(cx, "ref")?.is_some_and(|it| !it.to_boolean());
         this.options.eval_mode = get(cx, "eval")?.is_some_and(JsLocal::to_boolean);
+        if kind == WorkerKind::Node
+            && let Some(limits) = get(cx, "resourceLimits")?.and_then(JsLocal::downcast)
+        {
+            this.options.resource_limits = read_resource_limits(cx, limits)?;
+        }
         if let Some(preload) = get(cx, "preload")? {
             this.preloads = read_preloads(cx, preload)?;
         }
@@ -118,6 +145,7 @@ impl<'a> Requested<'a> {
             this.shares_env |= symbol == JSValue::symbol_for(cx.global(), key);
         }
         if !this.shares_env {
+            this.is_env_given = env.is_some();
             let env = match env.map(|it| it.downcast().ok_or(it)) {
                 Some(Ok(env)) => Some(env),
                 Some(Err(other)) => {

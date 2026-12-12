@@ -144,4 +144,6 @@ private:
 
 using JSReadableStreamConstructor = JSStreamConstructor<JSReadableStream>;
 
+JSC_DECLARE_HOST_FUNCTION(jsFunctionReadableStreamTee);
+
 } // namespace WebCore

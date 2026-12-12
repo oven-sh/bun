@@ -159,8 +159,11 @@ pub(crate) unsafe extern "C" fn OPENSSL_system_realloc(
 /// `ptr` must be null or a live block from `OPENSSL_system_malloc`/`realloc`.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn OPENSSL_system_free(ptr: *mut c_void) {
-    // SAFETY: as for OPENSSL_system_realloc; the default allocator accepts NULL.
-    unsafe { bun_alloc::default_alloc::free(ptr) }
+    // Every `SSL_read` and `SSL_write` frees a null buffer, and null is the allocator's slow path.
+    if !ptr.is_null() {
+        // SAFETY: as for OPENSSL_system_realloc.
+        unsafe { bun_alloc::default_alloc::free(ptr) }
+    }
 }
 
 /// Strips a single trailing `.` (the DNS root label). Mirrors Node.js

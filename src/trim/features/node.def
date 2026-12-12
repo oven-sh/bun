@@ -3,6 +3,8 @@ feature NodeQuic "node:quic"
   cxx-function lsqpack_ ^lsqpack_
   cxx-function us_quic_ ^us_quic_
 
+feature NodeDtls "node:dtls"
+
 feature NodeHttp2 "node:http2"
 
 feature NodeAssert "the diffs in node:assert errors"
@@ -63,3 +65,13 @@ feature Undici "undici"
 feature NodeEvents "node:events"
 
 feature NodeRepl "node:repl"
+
+feature NodeModuleHooks "module.registerHooks and module.register"
+
+feature NodeAsyncHooks "async_hooks.createHook, v8.promiseHooks and node:domain"
+
+feature NodeWasi "node:wasi"
+
+feature NodeOptions "what Node.js modules read of the options and permissions of the process"
+
+feature WebLocks "navigator.locks"

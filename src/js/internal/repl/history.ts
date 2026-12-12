@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/internal/repl/history.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/internal/repl/history.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
@@ -8,6 +8,7 @@ const {
   ArrayPrototypeIndexOf,
   ArrayPrototypeJoin,
   ArrayPrototypePop,
+  ArrayPrototypePushApply,
   ArrayPrototypeShift,
   ArrayPrototypeSplice,
   ArrayPrototypeUnshift,
@@ -314,7 +315,8 @@ class ReplHistory {
   }
 
   [kHasWritePermission]() {
-    return true;
+    const permission = require("internal/process/permission");
+    return !(permission.isEnabled() && permission.has("fs.write", this[kHistoryPath]) === false);
   }
 
   [kValidateOptions](options: Options) {
@@ -341,10 +343,19 @@ class ReplHistory {
         return this[kHandleHistoryInitError](err as Error, onReadyCallback);
       }
 
-      if (data) {
-        this[kHistory] = RegExpPrototypeSymbolSplit(/\r?\n+/, data, this[kSize]);
+      const loadedHistory: string[] = data ? RegExpPrototypeSymbolSplit(/\r?\n+/, data, this[kSize]) : [];
+
+      // Lines can be evaluated while the history file is still being read,
+      // e.g. when the input stream does not support pausing. Such entries
+      // are already in the in-memory history (newest first), so append the
+      // persisted entries to them instead of discarding them.
+      if (this[kHistory].length > 0) {
+        ArrayPrototypePushApply(this[kHistory], loadedHistory);
+        if (this[kHistory].length > this[kSize]) {
+          this[kHistory].length = this[kSize];
+        }
       } else {
-        this[kHistory] = [];
+        this[kHistory] = loadedHistory;
       }
 
       validateArray(this[kHistory], "history");

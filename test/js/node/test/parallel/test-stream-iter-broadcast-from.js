@@ -3,7 +3,8 @@
 
 const common = require('../common');
 const assert = require('assert');
-const { broadcast, Broadcast, from, text } = require('stream/iter');
+const { Broadcast, broadcast, dump, from, text } = require('stream/iter');
+const { setImmediate } = require('timers/promises');
 
 // =============================================================================
 // Broadcast.from
@@ -41,6 +42,28 @@ async function testBroadcastFromStringChunks() {
   const consumer = bc.push();
   const data = await text(consumer);
   assert.strictEqual(data, 'foobar');
+}
+
+async function testBroadcastFromStringInput() {
+  const { broadcast: bc } = Broadcast.from('abc');
+  const consumer = bc.push();
+  const data = await text(consumer);
+  assert.strictEqual(data, 'abc');
+}
+
+async function testBroadcastFromUint8ArrayInput() {
+  const { broadcast: bc } = Broadcast.from(new Uint8Array([97]));
+  const consumer = bc.push();
+  const data = await text(consumer);
+  assert.strictEqual(data, 'a');
+}
+
+async function testBroadcastFromDataViewInput() {
+  const view = new DataView(new Uint8Array([104, 105]).buffer);
+  const { broadcast: bc } = Broadcast.from(view);
+  const consumer = bc.push();
+  const data = await text(consumer);
+  assert.strictEqual(data, 'hi');
 }
 
 async function testBroadcastFromMultipleConsumers() {
@@ -95,34 +118,46 @@ async function testAlreadyAbortedSignal() {
 // =============================================================================
 
 async function testBroadcastFromCancelWhileBlocked() {
-  // Create a slow async source that blocks between yields
-  let sourceFinished = false;
-  async function* slowSource() {
-    const enc = new TextEncoder();
-    yield [enc.encode('chunk1')];
-    // Simulate a long delay - the cancel should unblock this
-    await new Promise((resolve) => setTimeout(resolve, 10000));
-    yield [enc.encode('chunk2')];
-    sourceFinished = true;
-  }
+  let resolveNext;
+  let sourceReturned = false;
+  const source = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          const { promise, resolve } = Promise.withResolvers();
+          resolveNext = resolve;
+          return promise;
+        },
+        return() {
+          sourceReturned = true;
+          return Promise.resolve({ __proto__: null, done: true });
+        },
+      };
+    },
+  };
 
-  const { broadcast: bc } = Broadcast.from(slowSource());
-  const consumer = bc.push();
+  const { writer, broadcast: bc } = Broadcast.from(source);
+  const iter = bc.push()[Symbol.asyncIterator]();
+  const pendingRead = iter.next();
+  await setImmediate();
 
-  // Read the first chunk
-  const iter = consumer[Symbol.asyncIterator]();
-  const first = await iter.next();
-  assert.strictEqual(first.done, false);
-
-  // Cancel while the source is blocked waiting to yield the next chunk
+  let writesAfterCancel = 0;
+  writer.writevSync = () => { writesAfterCancel++; return true; };
   bc.cancel();
+  assert.deepStrictEqual(await pendingRead, {
+    __proto__: null,
+    done: true,
+    value: undefined,
+  });
 
-  // The iteration should complete (not hang)
-  const next = await iter.next();
-  assert.strictEqual(next.done, true);
-
-  // Source should NOT have finished (we cancelled before chunk2)
-  assert.strictEqual(sourceFinished, false);
+  resolveNext({
+    __proto__: null,
+    done: false,
+    value: [new TextEncoder().encode('late')],
+  });
+  await setImmediate();
+  assert.strictEqual(writesAfterCancel, 0);
+  assert.strictEqual(sourceReturned, true);
 }
 
 // =============================================================================
@@ -137,14 +172,22 @@ async function testBroadcastFromSourceError() {
   const { broadcast: bc } = Broadcast.from(failingSource());
   const consumer = bc.push();
   await assert.rejects(async () => {
-    // eslint-disable-next-line no-unused-vars
-    for await (const _ of consumer) { /* consume */ }
+    await dump(consumer);
   }, { message: 'broadcast source boom' });
 }
 
 // =============================================================================
 // Protocol validation
 // =============================================================================
+
+function testBroadcastProtocolReturnsBroadcast() {
+  const { broadcast: expected } = broadcast();
+  const obj = {
+    [Symbol.for('Stream.broadcastProtocol')]() { return expected; },
+  };
+  assert.strictEqual(Broadcast.from(obj), expected);
+  expected.cancel();
+}
 
 function testBroadcastProtocolReturnsNull() {
   const obj = {
@@ -180,11 +223,15 @@ Promise.all([
   testBroadcastFromAsyncIterable(),
   testBroadcastFromNonArrayChunks(),
   testBroadcastFromStringChunks(),
+  testBroadcastFromStringInput(),
+  testBroadcastFromUint8ArrayInput(),
+  testBroadcastFromDataViewInput(),
   testBroadcastFromMultipleConsumers(),
   testAbortSignal(),
   testAlreadyAbortedSignal(),
   testBroadcastFromCancelWhileBlocked(),
   testBroadcastFromSourceError(),
+  testBroadcastProtocolReturnsBroadcast(),
   testBroadcastProtocolReturnsNull(),
   testBroadcastProtocolReturnsString(),
   testBroadcastProtocolReturnsUndefined(),

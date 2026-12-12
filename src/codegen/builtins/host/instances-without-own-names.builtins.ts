@@ -25,6 +25,7 @@ export default b.declarations(
     "Expect",
     "FFI",
     "FetchSession",
+    "File",
     "FileSink",
     "FileSystemRouter",
     "FormData",

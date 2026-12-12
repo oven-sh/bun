@@ -1192,6 +1192,7 @@ const dir = String(
       graph.dispose();
       await hostTurn();
       const text = app.response.text();
+      text.catch(() => {});
       await hostTurn();
       // Graphs disposed while their script awaits a body.
       for (let i = 0; i < 20; i++) {
@@ -4178,6 +4179,8 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
     diagnostics_channel: "host",
     inspector: "host",
     "inspector/promises": "host",
+    "node:test": "host", // one root test per process
+    "node:ffi": "host",
     process: "host",
     readline: "host", // process.stdin
     "readline/promises": "host",
@@ -4202,7 +4205,9 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
         "domain",
         "events",
         "module",
+        "node:sea",
         "node:sqlite",
+        "node:test/reporters",
         "os",
         "path",
         "path/posix",

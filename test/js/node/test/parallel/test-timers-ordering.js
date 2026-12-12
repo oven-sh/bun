@@ -24,13 +24,8 @@
 'use strict';
 require('../common');
 const assert = require('assert');
-let binding;
-if (typeof Bun === 'undefined') {
-  const { internalBinding } = require('internal/test/binding');
-  binding = internalBinding('timers');
-} else {
-  binding = { getLibuvNow: require('bun:internal-for-testing').timerInternals.timerClockMs };
-}
+const { internalBinding } = require('internal/test/binding');
+const binding = internalBinding('timers');
 
 const N = 30;
 

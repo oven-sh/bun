@@ -1,6 +1,8 @@
 #include "config.h"
 #include "JSTransformStream.h"
 
+#include "ErrorCode.h"
+
 #include "BunClientData.h"
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
@@ -71,7 +73,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSTransformStreamConstru
     if (transformer.isUndefined())
         transformer = jsNull();
     else if (!transformer.isObject())
-        return throwVMTypeError(lexicalGlobalObject, scope, "TransformStream constructor takes an object as first argument"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "TransformStream constructor takes an object as first argument"_s);
 
     // The two QueuingStrategy ARGUMENTS convert (left to right) before the constructor steps.
     auto writableStrategy = convertQueuingStrategyDict(lexicalGlobalObject, callFrame->argument(1));
@@ -86,9 +88,9 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSTransformStreamConstru
     auto transformerDict = convertTransformerDict(lexicalGlobalObject, transformer);
     RETURN_IF_EXCEPTION(scope, {});
     if (transformerDict.hasReadableType)
-        return throwVMRangeError(lexicalGlobalObject, scope, "The transformer's 'readableType' property is reserved and must not be present"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE_RangeError, "The transformer's 'readableType' property is reserved and must not be present"_s);
     if (transformerDict.hasWritableType)
-        return throwVMRangeError(lexicalGlobalObject, scope, "The transformer's 'writableType' property is reserved and must not be present"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE_RangeError, "The transformer's 'writableType' property is reserved and must not be present"_s);
 
     double readableHighWaterMark = extractHighWaterMark(lexicalGlobalObject, readableStrategy, 0);
     RETURN_IF_EXCEPTION(scope, {});

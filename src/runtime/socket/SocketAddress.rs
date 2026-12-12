@@ -276,7 +276,9 @@ impl SocketAddress {
         let (ip, presentation) = match (options.address, options.family) {
             (Some(address), _) => {
                 let text = address.to_utf8();
-                let ip = ip_address::parse_uv_inet_pton(&text);
+                // `uv_ip6_addr()` looks at 39 bytes in front of a zone.
+                let cut = strings::index_of_char_usize(&text, b'%').is_some_and(|zone| zone > 39);
+                let ip = ip_address::parse_uv_inet_pton(if cut { &text[..39] } else { &text });
                 let goes_on = strings::index_of_any(&text, b"%\0").is_some();
                 drop(text);
                 (ip, if goes_on { BunString::DEAD } else { address })
@@ -352,6 +354,13 @@ impl SocketAddress {
     ) -> SocketAddress {
         SocketAddress {
             _addr: sockaddr::v6(port_.to_be(), addr, flowinfo, scope_id),
+            _presentation: JsCell::new(BunString::DEAD),
+        }
+    }
+
+    pub(crate) fn from_sockaddr(_addr: sockaddr) -> SocketAddress {
+        SocketAddress {
+            _addr,
             _presentation: JsCell::new(BunString::DEAD),
         }
     }

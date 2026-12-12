@@ -1,6 +1,6 @@
 import net from "node:net";
 import { WASI } from "node:wasi";
-const held = new WASI({}).bindings.fs;
+const held = new WASI({ version: "preview1" }).bindings.fs;
 const kept = held.fstatSync;
 let seen = "not called";
 held.fstatSync = function (fd) {

@@ -3,7 +3,6 @@
 require('../common');
 const assert = require('assert');
 const fs = require('fs');
-const common = require('../common');
 
 function testFd(input, errObj) {
   assert.throws(() => fs.fchown(input, 0, 0, () => {}), errObj);
@@ -11,12 +10,12 @@ function testFd(input, errObj) {
 }
 
 function testUid(input, errObj) {
-  assert.throws(() => fs.fchown(1, input, 0, common.mustNotCall()), errObj);
+  assert.throws(() => fs.fchown(1, input), errObj);
   assert.throws(() => fs.fchownSync(1, input), errObj);
 }
 
 function testGid(input, errObj) {
-  assert.throws(() => fs.fchown(1, 1, input, common.mustNotCall()), errObj);
+  assert.throws(() => fs.fchown(1, 1, input), errObj);
   assert.throws(() => fs.fchownSync(1, 1, input), errObj);
 }
 

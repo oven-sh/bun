@@ -9,6 +9,7 @@ import {
   KeyObject,
   X509Certificate,
 } from "node:crypto";
+import { open } from "node:fs/promises";
 import { BlockList } from "node:net";
 import type { ReadableStreamDefaultReader } from "node:stream/web";
 import { deserialize as v8Deserialize, serialize as v8Serialize } from "node:v8";
@@ -1602,6 +1603,22 @@ describe("the bytes of serialize()", () => {
     expectBytes(make(), hex),
   );
 
+  test("an HMAC key whose length is no multiple of 8", async () => {
+    const algorithm = { name: "HMAC", hash: "SHA-256", length: 9 };
+    const key = await crypto.subtle.importKey("raw", new Uint8Array([0xff, 0x80]), algorithm, true, ["sign"]);
+    const record = (bits: string) => `211d0000000e0000000200000001000000010000000207${bits}00000002000000ff8010`;
+    expectBytes(key, record("09"));
+    expect(() => fromHex("0e000000" + record("11"))).toThrow("Unable to deserialize data.");
+  });
+
+  test.each([
+    ["a DOMException with its stack", "73 010000806d 010000806e 00000000 0100008073"],
+    ["a QuotaExceededError", "74 000000000000f03f 0000000000000040 010000806d 00000000 0100008073"],
+    ["what script transfers", "75 00000000"],
+  ])("only a message has %s", (_, hex) => {
+    expect(() => fromHex("0e000000" + hex)).toThrow("Unable to deserialize data.");
+  });
+
   // Bun 1.4.4 reads this, and not what it writes itself.
   test("the index that is also the marker for named properties is a name", () => {
     expectBytes(Object.assign([], { 0xfffffffd: 1 }), "01fefffffffdffffff0a0000803432393439363732393307ffffffff");
@@ -1790,19 +1807,22 @@ describe("the bytes of serialize()", () => {
   test("a certificate", () =>
     expectDigest(new X509Certificate(pem("agent1-cert")), "1013 76dab660be02132aa9a68ec7215f663f"));
 
-  test.each<[unknown, string]>([
-    [{ a: 1 }, "0e00000002010000806107ffffffff"],
+  // It writes the bytes of Node.js, and still reads those that Bun 1.4.4 wrote.
+  test.each<[unknown, string, string]>([
+    [{ a: 1 }, "ff0f6f22016149027b01", "0e00000002010000806107ffffffff"],
     [
       Buffer.from([1, 2]),
+      "ff0f5c0a020102",
       "ff42554e010e0000000102000000000000001602000000000000000002000000000000001502000000000000000102010000000101000000000000001302ffffffffffffffff",
     ],
     [
       { b: Buffer.from([1]), u: new Uint8Array([2]) },
+      "ff0f6f2201625c0a01012201755c0101027b02",
       "ff42554e010e00000001020000000000000002010000806216020000000000000000010000000000000015010000000000000001010000807516020000000000000000010000000000000015010000000000000002ffffffff010000000101000000000000001303ffffffffffffffff",
     ],
-  ])("node:v8 and %j", (value, hex) => {
+  ])("node:v8 and %j", (value, hex, olderHex) => {
     expect(v8Serialize(value).toString("hex")).toBe(hex);
-    expect(v8Deserialize(Buffer.from(hex, "hex"))).toStrictEqual(value);
+    for (const it of [hex, olderHex]) expect(v8Deserialize(Buffer.from(it, "hex"))).toStrictEqual(value);
   });
 
   test.each<[string, unknown]>([
@@ -2044,6 +2064,20 @@ describe("deserialize() of objects that no serializer writes", () => {
     );
 
   describe.each(ways)("%s", (way, clone) => {
+    test.skipIf(way === "serialize")("a DOMException keeps its stack, and a QuotaExceededError its amounts", () => {
+      const errors = [new DOMException("m", "AbortError"), new QuotaExceededError("q", { quota: 1 })];
+      const describe = (it: any) => [it.constructor, it.name, it.message, it.stack, it.quota, it.requested];
+      expect(errors.map(it => describe(clone(it)))).toEqual(errors.map(describe));
+      expect(clone({ errors }).errors.map(describe)).toEqual(errors.map(describe));
+    });
+
+    test.skipIf(way === "serialize")("an object that needs transfer is not copied, however plain it is", async () => {
+      await using handle = await open(import.meta.path);
+      const flat = Object.assign(Object.create(Object.getPrototypeOf(handle)), { a: 1 });
+      for (const value of [handle, flat, [flat], { flat }, [{ a: 1 }, flat], new Map([[1, flat]])])
+        expect(() => clone(value)).toThrow("Object that needs transfer was found in message but not listed");
+    });
+
     test("small values, again and again", () => {
       for (let length = 0; length < 100; length++) {
         const text = Buffer.alloc(length, "t").toString();
@@ -2139,7 +2173,7 @@ describe("deserialize() of objects that no serializer writes", () => {
       const marked = { marked: 1 };
       (clone(marked), clone(marked));
       markAsUncloneable(marked);
-      for (let i = 0; i < 2; i++) expect(() => clone(marked)).toThrow("The object can not be cloned.");
+      for (let i = 0; i < 2; i++) expect(() => clone(marked)).toThrow("Cannot clone object of unsupported type.");
     });
 
     test("objects whose properties are not in the order of their slots", () => {
@@ -2188,7 +2222,7 @@ describe("deserialize() of objects that no serializer writes", () => {
       }
       const marked = {};
       markAsUncloneable(marked);
-      expect(() => clone(marked)).toThrow("The object can not be cloned.");
+      expect(() => clone(marked)).toThrow("Cannot clone object of unsupported type.");
     });
 
     test("small objects of every length, with every kind of value at the end", () => {

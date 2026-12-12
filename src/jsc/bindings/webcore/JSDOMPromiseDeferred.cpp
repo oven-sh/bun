@@ -62,7 +62,10 @@ void DeferredPromise::callFunction(JSGlobalObject& lexicalGlobalObject, ResolveM
     });
     switch (mode) {
     case ResolveMode::Resolve:
-        deferred()->resolve(&lexicalGlobalObject, vm, resolution);
+        if (m_fulfillsWithoutThenLookup)
+            deferred()->fulfill(vm, resolution);
+        else
+            deferred()->resolve(&lexicalGlobalObject, vm, resolution);
         break;
     case ResolveMode::Reject:
         deferred()->reject(vm, resolution);

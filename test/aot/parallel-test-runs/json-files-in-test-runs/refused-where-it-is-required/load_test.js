@@ -76,7 +76,7 @@ test("each file by itself", async () => {
     try {
       console.log(name + ": loaded " + show(load()));
     } catch (error) {
-      console.log(name + ": " + error.name + ": " + error.message);
+      console.log(name + ": " + error.name + ": " + error.message.replace(import.meta.dir, "<folder>"));
     }
   }
 }, 60_000);

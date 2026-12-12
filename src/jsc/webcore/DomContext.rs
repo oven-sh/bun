@@ -157,6 +157,9 @@ impl DomContext {
     }
 
     fn stop_active_objects(&self) {
+        if !self.active_objects.has_stopped() {
+            cpp::release_web_locks(self.identifier());
+        }
         self.active_objects.stop();
         self.keep_alive_until_stopped.set_active(false);
     }

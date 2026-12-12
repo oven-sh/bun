@@ -356,12 +356,7 @@ impl CompressionStreamCoder {
                             if remaining.is_empty() {
                                 return Ok(Progress::Done);
                             }
-                            // After a gzip member, it has to be another one (RFC 1952 §2.2).
-                            if s.container() != inflate::Container::Gzip {
-                                return Err(CodecError::TrailingJunk);
-                            }
-                            s.reset();
-                            self.ended = false;
+                            return Err(CodecError::TrailingJunk);
                         }
                         inflate::Status::NeedsDictionary => {
                             return Err(CodecError::Message("Missing dictionary"));

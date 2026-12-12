@@ -12,10 +12,24 @@ use bun_trim::{
 };
 
 use super::{CompileFailure, CompileProduct, CompileRequest};
-use crate::cli::startup_options::{INSPECTOR_REQUIREMENT, read_exec_argv};
+use crate::cli::node_options::is_flag_of_node_alone;
+use crate::cli::startup_options::{INSPECTOR_REQUIREMENT, read_exec_argv, split_option_words};
 
 pub(crate) fn collect_exec_argv_requirements(exec_argv: &[u8]) -> Vec<OptionRequirement> {
-    read_exec_argv(exec_argv).requirements
+    let mut requirements = read_exec_argv(exec_argv).requirements;
+    let words = split_option_words(exec_argv);
+    let of_node = words.iter().find(|word| is_flag_of_node_alone(word));
+    let of_report = words.iter().find(|word| word.starts_with(b"--report-"));
+    for (flag, feature) in [
+        (of_node, Feature::NodeOptions),
+        (of_report, Feature::ProcessReport),
+    ] {
+        requirements.extend(flag.map(|flag| OptionRequirement {
+            requirement: RuntimeRequirement::Feature(feature),
+            label: flag.as_slice().into(),
+        }));
+    }
+    requirements
 }
 
 // An embedded `--inspect` admits the inspector too, and is listed already.

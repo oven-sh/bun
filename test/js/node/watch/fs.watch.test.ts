@@ -5,6 +5,7 @@ import {
   bunExe,
   bunRun,
   bunRunAsScript,
+  expectToEndAtThrow,
   isASAN,
   isDebug,
   isLinux,
@@ -583,7 +584,7 @@ describe("fs.watch", () => {
     const ac = new AbortController();
     const promise = new Promise((resolve, reject) => {
       const watcher = fs.watch(filepath, { signal: ac.signal });
-      watcher.once("error", err => (err.message === "The operation was aborted." ? resolve(undefined) : reject(err)));
+      watcher.once("error", err => (err.message === "This operation was aborted" ? resolve(undefined) : reject(err)));
       watcher.once("close", () => reject());
     });
     await Bun.sleep(10);
@@ -597,7 +598,7 @@ describe("fs.watch", () => {
     const signal = AbortSignal.abort();
     await new Promise((resolve, reject) => {
       const watcher = fs.watch(filepath, { signal });
-      watcher.once("error", err => (err.message === "The operation was aborted." ? resolve(undefined) : reject(err)));
+      watcher.once("error", err => (err.message === "This operation was aborted" ? resolve(undefined) : reject(err)));
       watcher.once("close", () => reject());
     });
   });
@@ -1421,11 +1422,13 @@ describe("fs.watch", () => {
         if (depth < 2) for (const name of ["sub0", "sub1"]) makeTree(path.join(top, name), depth + 1);
         for (const name of ["g0.txt", "g1.txt"]) fs.writeFileSync(path.join(top, name), "");
       }
-      // Returns the entries under `top` in readdir order, each directory before its contents.
+      // Returns the entries under `top` in the order of the file system, each directory before its contents.
+      // fs.readdirSync() sorts them.
       function listTree(top: string, rel: string): string[] {
-        return fs.readdirSync(top, { withFileTypes: true }).flatMap(entry => {
-          const name = path.join(rel, entry.name);
-          return entry.isDirectory() ? [name, ...listTree(path.join(top, entry.name), name)] : [name];
+        return [...new Bun.Glob("*").scanSync({ cwd: top, onlyFiles: false })].flatMap(entry => {
+          const name = path.join(rel, entry);
+          const full = path.join(top, entry);
+          return fs.statSync(full).isDirectory() ? [name, ...listTree(full, name)] : [name];
         });
       }
       makeTree(path.join(root, "mixed"), 0);
@@ -1450,7 +1453,43 @@ describe("fs.watch", () => {
   );
 });
 
+test.skipIf(!isLinux)("recursive watch goes on past a link that leads nowhere, in the encoding asked for", async () => {
+  using dir = tempDir("fs-watch-link", {});
+  fs.symlinkSync("before", path.join(String(dir), "before"));
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const names = new Set<string>();
+  const watcher = fs.watch(String(dir), { recursive: true, encoding: "buffer" }, (_, name) => {
+    names.add(Buffer.isBuffer(name) + " " + name);
+    if (String(name) === "last") resolve();
+  });
+  try {
+    watcher.on("error", reject);
+    fs.symlinkSync("after", path.join(String(dir), "after"));
+    fs.writeFileSync(path.join(String(dir), "last"), "");
+    await promise;
+    expect([...names]).toEqual(["true after", "true last"]);
+  } finally {
+    watcher.close();
+  }
+});
+
 describe("fs.promises.watch", () => {
+  test.skipIf(!isLinux)("a recursive watch keeps the events that arrive while the loop body runs", async () => {
+    using dir = tempDir("fs-promises-watch-burst", {});
+    const expected = Array.from({ length: 20 }, (_, i) => `f${i}`);
+    const events = fs.promises.watch(String(dir), { recursive: true })[Symbol.asyncIterator]();
+    let next = events.next();
+    for (const name of expected) fs.writeFileSync(path.join(String(dir), name), "");
+    const names = new Set<string | null>();
+    while (names.size < expected.length) {
+      names.add((await next).value.filename);
+      await new Promise(setImmediate);
+      if (names.size < expected.length) next = events.next();
+    }
+    await events.return!();
+    expect([...names]).toEqual(expected);
+  });
+
   test("add file/folder to folder", async () => {
     let count = 0;
     const root = path.join(testDir, "add-promise-directory");
@@ -2254,7 +2293,7 @@ test("fs.watch wrapper reference survives GC across event, abort and close paths
         const watcher = fs.watch(dir, { signal: ac.signal }, () => {});
         const gotAbort = new Promise((resolve, reject) => {
           watcher.once("error", err =>
-            err.message === "The operation was aborted." ? resolve() : reject(err),
+            err.message === "This operation was aborted" ? resolve() : reject(err),
           );
         });
         Bun.gc(true);
@@ -2302,6 +2341,32 @@ test("fs.watch wrapper reference survives GC across event, abort and close paths
   expect(stdout.trim()).toBe("OK");
   expect(exitCode).toBe(0);
 }, 30_000);
+
+describe("a callback that throws", () => {
+  const keepsWriting = `
+    const fs = require("node:fs");
+    const timer = setInterval(() => fs.writeFileSync(__dirname + "/x", String(Date.now())), 20);`;
+
+  test.each([
+    `fs.watch(__dirname, boom)`,
+    `(async () => { for await (const _ of fs.promises.watch(__dirname, { ignore: boom })); })()`,
+  ])("ends the process: %s", watch => expectToEndAtThrow(keepsWriting + watch));
+
+  test("reaches an 'uncaughtException' listener", async () => {
+    using dir = tempDir("watch-caught", {
+      "index.cjs": `${keepsWriting}
+        const watcher = fs.watch(__dirname, () => { throw new Error("boom"); });
+        process.on("uncaughtException", error => {
+          console.log("caught", error.message);
+          watcher.close();
+          clearInterval(timer);
+        });`,
+    });
+    const result = await bunRun(path.join(String(dir), "index.cjs"));
+    expect(result.stdout).toStartWith("caught boom");
+    expect(result).toSpawn();
+  });
+});
 
 // The crash did not reproduce in every process, so this runs several children.
 test.skipIf(!isWindows)("closing a watcher on a symlink with a relative target does not crash (windows)", async () => {
@@ -2918,4 +2983,19 @@ describe.concurrent.skipIf(!isWindows)("fs.watch on Windows", () => {
       for (const watch of watches) watch[Symbol.dispose]();
     }
   });
+});
+
+test.concurrent("async_hooks sees the end of a watcher that could not start", async () => {
+  using dir = tempDir("watch-hooks", {});
+  const script = `
+    let id;
+    require("node:async_hooks").createHook({
+      init(asyncId, type) { if (type === "FSEVENTWRAP") id = asyncId; },
+      destroy(asyncId) { if (asyncId === id) require("node:fs").writeSync(1, "destroyed\\n"); },
+    }).enable();
+    try { require("node:fs").watch("missing"); } catch (error) { console.log(error.code); }
+    setImmediate(() => {});`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("ENOENT\ndestroyed\n");
+  expect(await proc.exited).toBe(0);
 });

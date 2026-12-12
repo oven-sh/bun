@@ -5,6 +5,8 @@ import { EventTarget } from "./EventTarget.bind.ts";
 const js = { capability: "js", throws: true } as const;
 const allocates = { capability: "heap", throws: true } as const;
 const withThis = { ...allocates, passThis: true } as const;
+/** A class of `src/js` that can be cloned makes its own clones. */
+const readsClone = { ...js, passThis: true } as const;
 const name = b.string.atom;
 const time = b.f64.loose.finite;
 const each = <T>(names: readonly string[], value: T) => Object.fromEntries(names.map(name => [name, value]));
@@ -43,11 +45,11 @@ export const PerformanceEntry = b.class({
 
 export const UserTimingJSON = b.dictionary({ ...partsOfEntry, detail: b.any }, { toJS: true });
 const userTiming = {
-  detail: { getter: b.any, ...withThis },
-  toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", enumerable: false, ...withThis },
+  detail: { getter: b.any, ...readsClone },
+  toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", enumerable: false, ...readsClone },
 };
 
-export const PerformanceMarkOptions = b.dictionary({ detail: b.any, startTime: time.optional }, { webIDL: true });
+export const PerformanceMarkOptions = b.dictionary({ detail: b.any, startTime: b.any }, { webIDL: true });
 const markOptions = PerformanceMarkOptions.nullable.default({});
 export const PerformanceMark = b.class({
   rustPath: "crate::webcore::PerformanceMark",
@@ -78,39 +80,46 @@ export const PerformanceMeasure = b.class({
   proto: userTiming,
 });
 
-const never = (getter: typeof b.f64 | typeof b.string) => ({ getter, rustName: "never" });
+/** In the order of `Attribute` in PerformanceResourceTiming.rs. */
+const attributesOfResource = [
+  "initiatorType",
+  "nextHopProtocol",
+  "workerStart",
+  "redirectStart",
+  "redirectEnd",
+  "fetchStart",
+  "domainLookupStart",
+  "domainLookupEnd",
+  "connectStart",
+  "connectEnd",
+  "secureConnectionStart",
+  "requestStart",
+  "finalResponseHeadersStart",
+  "firstInterimResponseStart",
+  "responseStart",
+  "responseEnd",
+  "transferSize",
+  "encodedBodySize",
+  "decodedBodySize",
+  "deliveryType",
+  "responseStatus",
+  "renderBlockingStatus",
+  "contentType",
+  "contentEncoding",
+];
 export const PerformanceResourceTiming = b.class({
   rustPath: "crate::webcore::PerformanceResourceTiming",
   extends: PerformanceEntry,
   webIDL: true,
+  nodeInvalidThis: true,
   construct: "illegal",
   proto: {
-    ...each(["initiatorType", "nextHopProtocol"], never(b.string)),
-    ...each(
-      [
-        "workerStart",
-        "redirectStart",
-        "redirectEnd",
-        "fetchStart",
-        "domainLookupStart",
-        "domainLookupEnd",
-        "connectStart",
-        "connectEnd",
-        "secureConnectionStart",
-        "requestStart",
-        "responseStart",
-        "responseEnd",
-        "transferSize",
-        "encodedBodySize",
-        "decodedBodySize",
-      ],
-      never(b.f64),
-    ),
-    serverTiming: { getter: b.jsArray, ...allocates },
-    toJSON: { returns: b.object, checksTermination: true, rustName: "to_json", ...allocates },
+    ...each(attributesOfResource, { getter: b.any, ...readsClone }),
+    toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...readsClone },
   },
 });
 
+const never = (getter: typeof b.f64 | typeof b.string) => ({ getter, rustName: "never" });
 export const PerformanceServerTiming = b.class({
   rustPath: "crate::webcore::PerformanceServerTiming",
   webIDL: true,
@@ -220,7 +229,7 @@ export const Performance = b.class({
     toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...withThis },
     ...lists({ webIDL: false }),
     clearResourceTimings: {},
-    setResourceTimingBufferSize: { args: { maxSize: b.u32.wrap }, requiredArguments: 1 },
+    setResourceTimingBufferSize: { args: { maxSize: b.any }, requiredArguments: 1, ...js },
     mark: {
       args: { name: name.refusingSymbolAsNode, options: markOptions },
       returns: b.instance(() => PerformanceEntry),
@@ -238,7 +247,23 @@ export const Performance = b.class({
       ...js,
     },
     clearMeasures: clear,
-    markResourceTiming: { length: 7, invalidThis: "undefined" },
+    markResourceTiming: {
+      args: {
+        timingInfo: b.any,
+        requestedUrl: name,
+        initiatorType: b.any,
+        globalScope: b.any,
+        cacheMode: b.any,
+        bodyInfo: b.any,
+        responseStatus: b.any,
+        deliveryType: b.any,
+      },
+      returns: b.instance(() => PerformanceEntry),
+      length: 7,
+      // undici calls it without a receiver.
+      invalidThis: "accept",
+      ...js,
+    },
   },
   calledFromCpp: {
     createForRealm: { static: true, returns: b.any, capability: "heap" },

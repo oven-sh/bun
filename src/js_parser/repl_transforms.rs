@@ -267,6 +267,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                             options: Expr::EMPTY,
                             import_record_index: u32::MAX,
                             namespace_ref: bun_ast::Ref::NONE,
+                            phase_source: false,
                         },
                         stmt.loc,
                     );

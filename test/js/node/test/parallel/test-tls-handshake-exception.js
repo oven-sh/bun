@@ -52,8 +52,6 @@ if (process.argv[2] === 'child') {
   const { spawnSync } = require('child_process');
   const result = spawnSync(process.execPath, [__filename, 'child']);
   const stderr = result.stderr.toString();
-  // Bun: the uncaught-exception banner prints `error: <message>` for a plain
-  // Error (named error classes keep their name); accept either casing.
-  const ok = /error: eyecatcher/i.test(stderr);
+  const ok = stderr.includes('Error: eyecatcher');
   assert(ok, stderr);
 }

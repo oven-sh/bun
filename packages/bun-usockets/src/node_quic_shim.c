@@ -35,6 +35,10 @@ struct us_nq_vtable {
                            const struct sockaddr *old_peer);
     void (*on_origin)(void *conn_ctx, const unsigned char *chunk, size_t len,
                       int fin);
+    void (*on_h3_settings)(void *conn_ctx, uint64_t max_field_section_size,
+                           uint64_t qpack_max_table_capacity,
+                           uint64_t qpack_blocked_streams,
+                           int enable_connect_protocol, int h3_datagram);
     SSL_CTX *(*lookup_cert)(void *owner, const struct sockaddr *local,
                             const char *sni);
     void *(*on_new_mini_conn)(void *owner, lsquic_conn_t *c);
@@ -172,6 +176,17 @@ static void nq_on_origin(lsquic_conn_t *c, const unsigned char *chunk,
     if (ctx) {
         struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
         vt->on_origin(ctx, chunk, len, fin);
+    }
+}
+static void nq_on_h3_settings(lsquic_conn_t *c, uint64_t max_field_section_size,
+                              uint64_t qpack_max_table_capacity,
+                              uint64_t qpack_blocked_streams,
+                              int enable_connect_protocol, int h3_datagram) {
+    void *ctx = (void *) lsquic_conn_get_ctx(c);
+    if (ctx) {
+        struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
+        vt->on_h3_settings(ctx, max_field_section_size, qpack_max_table_capacity,
+                           qpack_blocked_streams, enable_connect_protocol, h3_datagram);
     }
 }
 static void nq_on_path_switch(lsquic_conn_t *c, int validated, int is_preferred,
@@ -377,6 +392,7 @@ static const struct lsquic_stream_if nq_stream_if = {
     .on_early_data_failed = nq_on_early_data_failed,
     .on_path_switch = nq_on_path_switch,
     .on_origin = nq_on_origin,
+    .on_h3_settings = nq_on_h3_settings,
 };
 
 static SSL_CTX *nq_lookup_cert(void *cert_ctx, const struct sockaddr *local,
@@ -452,6 +468,7 @@ NQ_SET(init_max_streams_uni, unsigned)
 NQ_SET(max_udp_payload_size_rx, unsigned short)
 NQ_SET(datagrams, int)
 NQ_SET(h3_datagram, int)
+NQ_SET(ext_http_prio, int)
 NQ_SET(send_prst, int)
 NQ_SET(honor_prst, int)
 NQ_SET(sreset_burst, unsigned)

@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/internal/repl/utils.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/internal/repl/utils.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
@@ -11,6 +11,8 @@ const {
   Boolean,
   FunctionPrototypeBind,
   MathMin,
+  ObjectGetOwnPropertyDescriptor,
+  ObjectGetPrototypeOf,
   RegExpPrototypeExec,
   SafeSet,
   SafeStringIterator,
@@ -27,9 +29,7 @@ const {
 // stays deferred until isRecoverableError/isValidSyntax first runs.
 const acorn = require("internal/repl/acorn");
 
-const { sendInspectorCommand, getBuiltinLibs } = require("internal/repl/node-shims");
-
-const { ERR_INSPECTOR_NOT_AVAILABLE } = require("internal/repl/node-errors").codes;
+const { getBuiltinLibs, isProxy } = require("internal/repl/node-shims");
 
 const { clearLine, clearScreenDown, cursorTo, moveCursor } = require("internal/readline/callbacks");
 
@@ -126,6 +126,14 @@ function isRecoverableError(e: unknown, code: string) {
   } catch {
     return recoverable;
   }
+}
+
+function getClassName(object: object) {
+  const prototype = isProxy(object) ? null : ObjectGetPrototypeOf(object);
+  if (prototype === null || isProxy(prototype)) return;
+  const constructor = ObjectGetOwnPropertyDescriptor(prototype, "constructor")?.value;
+  if (typeof constructor !== "function" || isProxy(constructor)) return;
+  return ObjectGetOwnPropertyDescriptor(constructor, "name")?.value;
 }
 
 function setupPreview(
@@ -293,78 +301,48 @@ function setupPreview(
       input = `(${input})`;
       wrapped = true;
     }
-    sendInspectorCommand(
-      session => {
-        session.post(
-          "Runtime.evaluate",
-          {
-            expression: input,
-            throwOnSideEffect: true,
-            timeout: 333,
-            contextId: repl[contextSymbol],
-          },
-          (error, preview) => {
-            if (error) {
-              callback(error);
-              return;
-            }
-            const { result } = preview;
-            if (result.value !== undefined) {
-              callback(null, inspect(result.value, previewOptions));
-              // Ignore EvalErrors, SyntaxErrors and ReferenceErrors. It is not clear
-              // where they came from and if they are recoverable or not. Other errors
-              // may be inspected.
-            } else if (
-              preview.exceptionDetails &&
-              (result.className === "EvalError" ||
-                result.className === "SyntaxError" ||
-                // Report ReferenceError in case the strict mode is active
-                // for input that has no completions.
-                (result.className === "ReferenceError" && (hasCompletions || !isInStrictMode(repl))))
-            ) {
-              callback(null, null);
-            } else if (result.objectId) {
-              // The writer options might change and have influence on the inspect
-              // output. The user might change e.g., `showProxy`, `getters` or
-              // `showHidden`. Use `inspect` instead of `JSON.stringify` to keep
-              // `Infinity` and similar intact.
-              const inspectOptions = inspect(
-                {
-                  ...repl.writer.options,
-                  colors: false,
-                  depth: 1,
-                  compact: true,
-                  breakLength: Infinity,
-                },
-                previewOptions,
-              );
-              session.post(
-                "Runtime.callFunctionOn",
-                {
-                  functionDeclaration: `(v) =>
-                    Reflect
-                    .getOwnPropertyDescriptor(globalThis, 'util')
-                    .get().inspect(v, ${inspectOptions})`,
-                  objectId: result.objectId,
-                  arguments: [result],
-                },
-                (error, preview) => {
-                  if (error) {
-                    callback(error);
-                  } else {
-                    callback(null, preview.result.value);
-                  }
-                },
-              );
-            } else {
-              // Either not serializable or undefined.
-              callback(null, result.unserializableValue || result.type);
-            }
-          },
-        );
-      },
-      () => callback(new ERR_INSPECTOR_NOT_AVAILABLE()),
-    );
+    const { evaluateWithoutSideEffects } = require("internal/repl/side_effect_free");
+    const preview = evaluateWithoutSideEffects(input, repl[contextSymbol] ?? globalThis, 333);
+    if (preview === undefined) {
+      callback(null, null);
+      return;
+    }
+    const { value, thrown } = preview;
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+      callback(null, inspect(value, previewOptions));
+      return;
+    }
+    if (thrown) {
+      // Ignore EvalErrors, SyntaxErrors and ReferenceErrors. It is not clear
+      // where they came from and if they are recoverable or not. Other errors
+      // may be inspected.
+      const className = getClassName(value);
+      if (
+        className === "EvalError" ||
+        className === "SyntaxError" ||
+        // Report ReferenceError in case the strict mode is active
+        // for input that has no completions.
+        (className === "ReferenceError" && (hasCompletions || !isInStrictMode(repl)))
+      ) {
+        callback(null, null);
+        return;
+      }
+    }
+    let inspected: string | undefined;
+    try {
+      inspected = inspect(value, {
+        ...repl.writer.options,
+        getters: false,
+        showHidden: false,
+        sorted: false,
+        maxArrayLength: 100,
+        colors: false,
+        depth: 1,
+        compact: true,
+        breakLength: Infinity,
+      });
+    } catch {}
+    callback(null, inspected);
   }
 
   const showPreview = (showCompletion = true) => {
@@ -811,7 +789,10 @@ function getREPLResourceName() {
   return `REPL${nextREPLResourceNumber++}`;
 }
 
-const globalBuiltins = new SafeSet(vm.runInNewContext("Object.getOwnPropertyNames(globalThis)"));
+// Creating a new context is expensive, so only do it on first use.
+let globalBuiltins: Set<string> | undefined;
+const getGlobalBuiltins = (): Set<string> =>
+  (globalBuiltins ??= new SafeSet(vm.runInNewContext("Object.getOwnPropertyNames(globalThis)")))!;
 
 // node-shims' getBuiltinLibs() also excludes Bun-specific entries (`bun*`,
 // `undici`, `ws`) so completion doesn't offer e.g. `node:undici`.
@@ -840,7 +821,7 @@ interface Exports {
   isValidSyntax: typeof isValidSyntax;
   kContextId: typeof kContextId;
   getREPLResourceName: typeof getREPLResourceName;
-  globalBuiltins: typeof globalBuiltins;
+  getGlobalBuiltins: typeof getGlobalBuiltins;
   getReplBuiltinLibs: typeof getReplBuiltinLibs;
   setReplBuiltinLibs: typeof setReplBuiltinLibs;
   fixReplRequire: typeof fixReplRequire;
@@ -855,7 +836,7 @@ __node_module__.exports = {
   isValidSyntax,
   kContextId,
   getREPLResourceName,
-  globalBuiltins,
+  getGlobalBuiltins,
   getReplBuiltinLibs,
   setReplBuiltinLibs,
   fixReplRequire,

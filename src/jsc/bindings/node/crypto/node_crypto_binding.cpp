@@ -16,6 +16,7 @@
 #include "wtf/ForbidHeapAllocation.h"
 #include "wtf/Noncopyable.h"
 #include "ncrypto.h"
+#include "CipherModes.h"
 #include "NodeCryptoJob.h"
 #include "NodeValidator.h"
 #include "JSSign.h"
@@ -34,6 +35,8 @@
 #include "CryptoGenKeyPair.h"
 #include "CryptoKeys.h"
 #include "CryptoDhJob.h"
+#include "CryptoKem.h"
+#include "CryptoPkcs12.h"
 #include "CryptoSignJob.h"
 
 using namespace JSC;
@@ -41,8 +44,10 @@ using namespace JSC;
 namespace Bun {
 
 extern "C" void Bun__NodeCryptoJob__schedule(JSGlobalObject*, NodeCryptoJob*, EncodedJSValue callback);
-void NodeCryptoJob::schedule(JSGlobalObject* globalObject, JSValue callback, std::unique_ptr<NodeCryptoJob>&& job)
+void NodeCryptoJob::schedule(JSGlobalObject* globalObject, AsyncHooksEvent request, JSValue callback, std::unique_ptr<NodeCryptoJob>&& job)
 {
+    if (JSValue tracked = emitAsyncHooksEvent(defaultGlobalObject(globalObject), request, callback)) [[unlikely]]
+        callback = tracked;
     Bun__NodeCryptoJob__schedule(globalObject, job.release(), JSValue::encode(callback));
 }
 
@@ -85,21 +90,30 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCurves, (JSC::JSGlobalObject * lexicalGlobalObject
     return JSValue::encode(result);
 }
 
+static EncodedJSValue sortedArrayOf(JSC::JSGlobalObject* globalObject, Vector<String>& names)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    std::ranges::sort(names, [](auto& a, auto& b) { return codePointCompareLessThan(a, b); });
+    JSArray* result = JSC::constructEmptyArray(globalObject, nullptr, names.size());
+    RETURN_IF_EXCEPTION(scope, {});
+    for (size_t i = 0; i < names.size(); i++) {
+        result->putDirectIndex(globalObject, i, JSC::jsString(vm, names[i]));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return JSValue::encode(result);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsGetHashes, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto names = ncrypto::getDigestNames();
-    JSArray* result = JSC::constructEmptyArray(lexicalGlobalObject, nullptr, names.size());
-    RETURN_IF_EXCEPTION(scope, {});
-
-    for (size_t i = 0; i < names.size(); i++) {
-        result->putDirectIndex(lexicalGlobalObject, i, JSC::jsNontrivialString(vm, names[i].name));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-
-    return JSValue::encode(result);
+    Vector<String> names;
+    for (auto& digest : ncrypto::getDigestNames())
+        names.append(digest.name);
+    RELEASE_AND_RETURN(scope, sortedArrayOf(lexicalGlobalObject, names));
 }
 
 // For pbkdf2(), which is in Rust.
@@ -114,38 +128,14 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCiphers, (JSC::JSGlobalObject * lexicalGlobalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     ncrypto::MarkPopErrorOnReturn mark_pop_error_on_return;
 
-    // Create an array to store cipher names
-    JSC::JSArray* result = JSC::constructEmptyArray(lexicalGlobalObject, nullptr);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    struct CipherPushContext {
-        JSC::JSGlobalObject* globalObject;
-        JSC::JSArray* array;
-        int index;
-        JSC::VM& vm;
-        JSC::ThrowScope& scope;
-    };
-
-    CipherPushContext ctx = {
-        lexicalGlobalObject,
-        result,
-        0,
-        vm,
-        scope,
-    };
-
-    auto callback = [](const EVP_CIPHER* cipher, const char* name, const char* /*unused*/, void* arg) {
-        auto* ctx = static_cast<CipherPushContext*>(arg);
-        RETURN_IF_EXCEPTION(ctx->scope, );
-        auto cipherStr = JSC::jsString(ctx->vm, String::fromUTF8(name));
-        ctx->array->putDirectIndex(ctx->globalObject, ctx->index++, cipherStr);
-        RETURN_IF_EXCEPTION(ctx->scope, );
-    };
-
-    EVP_CIPHER_do_all_sorted(callback, &ctx);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    return JSValue::encode(result);
+    Vector<String> names { "aes128"_s, "aes192"_s, "aes256"_s, "des3"_s };
+    EVP_CIPHER_do_all_sorted([](const EVP_CIPHER*, const char* name, const char*, void* names) {
+        static_cast<Vector<String>*>(names)->append(String::fromUTF8(name));
+    },
+        &names);
+    for (auto& item : CipherModes::names())
+        names.append(String::fromLatin1(item.name));
+    RELEASE_AND_RETURN(scope, sortedArrayOf(lexicalGlobalObject, names));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsCertVerifySpkac, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -333,7 +323,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCipherInfo, (JSC::JSGlobalObject * lexicalGlobalOb
     JSObject* result = JSC::constructEmptyObject(vm, lexicalGlobalObject->nullPrototypeObjectStructure());
     Bun::putDirectNamed(vm, result, "mode"_s, modeLabel.isEmpty() ? jsUndefined() : jsString(vm, String::fromUTF8(modeLabel)));
     Bun::putDirectNamed(vm, result, "name"_s, jsString(vm, name.convertToASCIILowercase()));
-    Bun::putDirectNamed(vm, result, "nid"_s, jsNumber(cipher.getNid()));
+    Bun::putDirectNamed(vm, result, "nid"_s, cipher.getNid() == NID_undef ? jsUndefined() : jsNumber(cipher.getNid()));
     Bun::putDirectNamed(vm, result, "keyLength"_s, jsNumber(keyLength));
     // Stream ciphers do not have a meaningful block size
     Bun::putDirectNamed(vm, result, "blockSize"_s, cipher.isStreamMode() ? jsUndefined() : jsNumber(blockSize));
@@ -390,6 +380,13 @@ __attribute__((minsize)) JSValue createNodeCryptoBinding(Zig::GlobalObject* glob
         globalObject->m_JSDiffieHellmanGroupClassStructure.constructor(globalObject));
     obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "diffieHellman"_s)),
         JSFunction::create(vm, globalObject, 2, "diffieHellman"_s, jsDiffieHellman, ImplementationVisibility::Public, NoIntrinsic), 0);
+
+    obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "encapsulate"_s)),
+        JSFunction::create(vm, globalObject, 2, "encapsulate"_s, jsEncapsulate, ImplementationVisibility::Public, NoIntrinsic), 0);
+    obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "decapsulate"_s)),
+        JSFunction::create(vm, globalObject, 3, "decapsulate"_s, jsDecapsulate, ImplementationVisibility::Public, NoIntrinsic), 0);
+    obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "parsePKCS12"_s)),
+        JSFunction::create(vm, globalObject, 2, "parsePKCS12"_s, jsParsePKCS12, ImplementationVisibility::Public, NoIntrinsic), 0);
 
     obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "generatePrime"_s)),
         JSFunction::create(vm, globalObject, 3, "generatePrime"_s, jsGeneratePrime, ImplementationVisibility::Public, NoIntrinsic), 0);

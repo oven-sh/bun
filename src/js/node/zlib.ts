@@ -15,6 +15,7 @@ const ObjectDefineProperties = Object.defineProperties;
 const ObjectFreeze = Object.freeze;
 const ReflectDefineProperty = Reflect.defineProperty;
 const TypedArrayPrototypeFill = Uint8Array.prototype.fill;
+const TypedArrayPrototypeGetByteLength = (Uint8Array.prototype as any).__lookupGetter__("byteLength");
 const ArrayPrototypeForEach = Array.prototype.forEach;
 const NumberIsNaN = Number.isNaN;
 const NumberIsInteger = Number.isInteger;
@@ -25,9 +26,11 @@ const kMaxLength = $requireMap.$get("buffer")?.exports.kMaxLength ?? BufferModul
 
 const { Transform, finished } = require("node:stream");
 const owner_symbol = Symbol("owner_symbol");
+const { asyncWrap, optionOf } = require("internal/shared");
 const {
   checkRangesOrGetDefault,
   clampZlibChunkSize,
+  validateBoolean,
   validateFunction,
   validateFiniteNumber,
 } = require("internal/validators");
@@ -92,7 +95,9 @@ function isForHandleAlone(opts: ZlibOptions | undefined) {
         return false;
     }
   }
-  return opts.flush === undefined && opts.finishFlush === undefined;
+  return (
+    opts.flush === undefined && opts.finishFlush === undefined && optionOf(opts, "rejectGarbageAfterEnd") === undefined
+  );
 }
 
 // What is wrong with a larger one shows when it is used.
@@ -173,6 +178,8 @@ function zlibBufferSyncAtOnce(
   buffer: ZlibInput,
   opts: ZlibOptions | undefined,
 ) {
+  // Hooks are told of a handle for each call.
+  if (asyncWrap.hooks) return;
   let maxOutputLength = kMaxLength;
   if (opts !== undefined) {
     if (!isForHandleAlone(opts) || opts.info) return;
@@ -181,7 +188,10 @@ function zlibBufferSyncAtOnce(
     if (typeof max !== "number" || !(max >= 1 && max <= kMaxLength)) return;
     maxOutputLength = max;
   }
-  if (typeof buffer !== "string" && !$isTypedArrayView(buffer)) {
+  if ($isTypedArrayView(buffer)) {
+    // A stream goes by the property.
+    if (buffer.byteLength !== TypedArrayPrototypeGetByteLength.$call(buffer)) return;
+  } else if (typeof buffer !== "string") {
     if (!isAnyArrayBuffer(buffer)) return;
     buffer = Buffer.from(buffer) as Buffer;
   }
@@ -194,6 +204,20 @@ function zlibBufferSyncAtOnce(
   return output;
 }
 
+let hasWarnedAboutInstantiation = false;
+function deprecateInstantiation(target, opts) {
+  if (!hasWarnedAboutInstantiation) {
+    hasWarnedAboutInstantiation = true;
+    process.emitWarning(
+      `Instantiating ${target.name} without the 'new' keyword has been deprecated.`,
+      "DeprecationWarning",
+      "DEP0184",
+      target,
+    );
+  }
+  return new target(opts);
+}
+
 function zlibBufferSync(engine: $Node.ZlibBase, buffer: ZlibInput) {
   if (typeof buffer === "string") {
     buffer = Buffer.from(buffer) as Buffer;
@@ -201,7 +225,7 @@ function zlibBufferSync(engine: $Node.ZlibBase, buffer: ZlibInput) {
     if (isAnyArrayBuffer(buffer)) {
       buffer = Buffer.from(buffer) as Buffer;
     } else {
-      throw $ERR_INVALID_ARG_TYPE("buffer", "string, Buffer, TypedArray, DataView, or ArrayBuffer", buffer);
+      throw $ERR_INVALID_ARG_TYPE("buffer", ["string", "Buffer", "TypedArray", "DataView", "ArrayBuffer"], buffer);
     }
   }
   buffer = processChunkSync(engine, buffer, engine._finishFlushFlag);
@@ -212,9 +236,14 @@ function zlibBufferSync(engine: $Node.ZlibBase, buffer: ZlibInput) {
 function zlibOnError(this: ZlibHandle, message: string, errno: number, code: string) {
   const self = this[owner_symbol];
   // There is no way to cleanly recover. Continuing only obscures problems.
-  const error: ZlibError = new Error(message);
-  error.errno = errno;
-  error.code = code;
+  let error: ZlibError;
+  if (code === "ERR_TRAILING_JUNK_AFTER_STREAM_END") {
+    error = $ERR_TRAILING_JUNK_AFTER_STREAM_END();
+  } else {
+    error = new Error(message);
+    error.errno = errno;
+    error.code = code;
+  }
   self.destroy(error);
   self[kError] = error;
 }
@@ -243,7 +272,7 @@ interface ZlibHandle extends $Bindgen.CompressionStream {
   [owner_symbol]: $Node.ZlibBase;
   /** Set only while a write is on the threadpool. */
   buffer: (View & { [kAfterFlush]?: () => void }) | null;
-  cb: () => void;
+  cb: (error?: Error) => void;
   afterWrite?: (() => void) | null;
   availOutBefore: number;
   availInBefore: number;
@@ -269,6 +298,7 @@ interface ZlibOptions extends Omit<$Node.TransformOptions, "flush" | "encoding">
   dictionary?: View | ArrayBuffer | SharedArrayBuffer;
   info?: boolean;
   maxOutputLength?: number;
+  rejectGarbageAfterEnd?: boolean;
   params?: Record<string, number | boolean>;
   pledgedSrcSize?: number;
 }
@@ -292,6 +322,7 @@ declare global {
       _defaultFullFlushFlag: number;
       _info: boolean | undefined;
       _maxOutputLength: number;
+      _rejectGarbageAfterEnd: boolean;
       reset(): void;
       flush(kind?: number | (() => void), callback?: () => void): void;
       close(callback?: () => void): void;
@@ -354,12 +385,16 @@ function ZlibBase(
     finishFlush = checkRangesOrGetDefault(opts.finishFlush, "options.finishFlush", FLUSH_BOUND[flushBoundIdx][0], FLUSH_BOUND[flushBoundIdx][1], finishFlush);
     // prettier-ignore
     maxOutputLength = checkRangesOrGetDefault(opts.maxOutputLength, "options.maxOutputLength", 1, kMaxLength, kMaxLength);
+    const rejectGarbageAfterEnd = optionOf(opts, "rejectGarbageAfterEnd");
+    if (rejectGarbageAfterEnd !== undefined) validateBoolean(rejectGarbageAfterEnd, "options.rejectGarbageAfterEnd");
 
-    if (opts.encoding || opts.objectMode || opts.writableObjectMode) {
+    // The native handle takes only buffers: https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L277-L284
+    if (opts.encoding || opts.objectMode || opts.writableObjectMode || opts.decodeStrings === false) {
       opts = { ...opts };
       opts.encoding = null;
       opts.objectMode = false;
       opts.writableObjectMode = false;
+      opts.decodeStrings = true;
     }
   }
 
@@ -381,11 +416,17 @@ function ZlibBase(
   this._defaultFullFlushFlag = fullFlush;
   this._info = opts && opts.info;
   this._maxOutputLength = maxOutputLength;
+
+  // As in Node.js, this can read the copy from above (own enumerable keys only): https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L305
+  if (optionOf(opts, "rejectGarbageAfterEnd") === true) this._rejectGarbageAfterEnd = true;
 }
 $toClass(ZlibBase, "ZlibBase", Transform);
 ZlibBase.prototype[kFlushBound] = FLUSH_BOUND[FLUSH_BOUND_IDX_NORMAL];
+// Node.js stores this on every stream. Here a stream gets a new enumerable key only if the option is set (#46270).
+ZlibBase.prototype._rejectGarbageAfterEnd = false;
 
 ObjectDefineProperty(ZlibBase.prototype, "_closed", {
+  __proto__: null,
   configurable: true,
   enumerable: true,
   get(this: $Node.ZlibBase) {
@@ -398,6 +439,7 @@ ObjectDefineProperty(ZlibBase.prototype, "_closed", {
 // that have this concept, where it stands for the number of bytes read
 // *from* the stream (that is, net.Socket/tls.Socket & file system streams).
 ObjectDefineProperty(ZlibBase.prototype, "bytesRead", {
+  __proto__: null,
   configurable: true,
   get: function (this: $Node.ZlibBase) {
     return this.bytesWritten;
@@ -620,6 +662,11 @@ function processChunkSync(self: $Node.ZlibBase, chunk: View, flushFlag: number):
     }
   }
 
+  if (availInAfter > 0 && self._rejectGarbageAfterEnd) {
+    _close(self);
+    throw $ERR_TRAILING_JUNK_AFTER_STREAM_END();
+  }
+
   self.bytesWritten = inputRead;
   _close(self);
 
@@ -775,6 +822,13 @@ function processCallback(this: ZlibHandle, uncounted = 0, fullChunk?: Buffer) {
     // This applies to streams where we don't check data past the end of
     // what was consumed; that is, everything except Gunzip/Unzip.
 
+    if (self._rejectGarbageAfterEnd) {
+      const err = $ERR_TRAILING_JUNK_AFTER_STREAM_END();
+      self.destroy(err);
+      this.cb(err);
+      return;
+    }
+
     self.push(null);
   }
 
@@ -843,7 +897,17 @@ function initZlib(
     dictionary = validateDictionary(opts.dictionary);
   }
 
-  handle.init(windowBits, level, memLevel, strategy, writeState, processCallback, dictionary);
+  asyncWrap.hooks?.initZlib(handle);
+  handle.init(
+    windowBits,
+    level,
+    memLevel,
+    strategy,
+    writeState,
+    processCallback,
+    dictionary,
+    optionOf(opts, "rejectGarbageAfterEnd") === true,
+  );
 
   if (stream) {
     ZlibBase.$apply(stream, [opts, mode, handle, zlibDefaultOpts]);
@@ -906,44 +970,44 @@ Zlib.prototype.params = function params(this: $Node.Zlib, level: number, strateg
 };
 
 function Deflate(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof Deflate)) return new Deflate(opts) as any;
+  if (!(this instanceof Deflate)) return deprecateInstantiation(Deflate, opts);
   Zlib.$apply(this, [opts, DEFLATE]);
 }
 $toClass(Deflate, "Deflate", Zlib);
 
 function Inflate(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof Inflate)) return new Inflate(opts) as any;
+  if (!(this instanceof Inflate)) return deprecateInstantiation(Inflate, opts);
   Zlib.$apply(this, [opts, INFLATE]);
 }
 $toClass(Inflate, "Inflate", Zlib);
 
 function Gzip(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof Gzip)) return new Gzip(opts) as any;
+  if (!(this instanceof Gzip)) return deprecateInstantiation(Gzip, opts);
   Zlib.$apply(this, [opts, GZIP]);
 }
 $toClass(Gzip, "Gzip", Zlib);
 
 function Gunzip(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof Gunzip)) return new Gunzip(opts) as any;
+  if (!(this instanceof Gunzip)) return deprecateInstantiation(Gunzip, opts);
   Zlib.$apply(this, [opts, GUNZIP]);
 }
 $toClass(Gunzip, "Gunzip", Zlib);
 
 function DeflateRaw(this: $Node.Zlib, opts?: ZlibOptions): void {
   if (opts && opts.windowBits === 8) opts.windowBits = 9;
-  if (!(this instanceof DeflateRaw)) return new DeflateRaw(opts) as any;
+  if (!(this instanceof DeflateRaw)) return deprecateInstantiation(DeflateRaw, opts);
   Zlib.$apply(this, [opts, DEFLATERAW]);
 }
 $toClass(DeflateRaw, "DeflateRaw", Zlib);
 
 function InflateRaw(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof InflateRaw)) return new InflateRaw(opts) as any;
+  if (!(this instanceof InflateRaw)) return deprecateInstantiation(InflateRaw, opts);
   Zlib.$apply(this, [opts, INFLATERAW]);
 }
 $toClass(InflateRaw, "InflateRaw", Zlib);
 
 function Unzip(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof Unzip)) return new Unzip(opts) as any;
+  if (!(this instanceof Unzip)) return deprecateInstantiation(Unzip, opts);
   Zlib.$apply(this, [opts, UNZIP]);
 }
 $toClass(Unzip, "Unzip", Zlib);
@@ -964,7 +1028,7 @@ function createSyncMethod(
       zlibBufferSyncAtOnce(Handle, init, mode, buffer, opts) ?? zlibBufferSync(new (ctor as ZlibClass)(opts), buffer)
     );
   };
-  ObjectDefineProperty(fn, "name", { value: methodName });
+  ObjectDefineProperty(fn, "name", { __proto__: null, value: methodName });
   return fn;
 }
 
@@ -981,7 +1045,7 @@ function createAsyncMethod(
     if (prepareOpts !== undefined) opts = prepareOpts(buffer, opts);
     return zlibBuffer(new (ctor as ZlibClass)(opts), buffer, callback!, opts);
   };
-  ObjectDefineProperty(fn, "name", { value: methodName });
+  ObjectDefineProperty(fn, "name", { __proto__: null, value: methodName });
   return fn;
 }
 
@@ -1037,6 +1101,7 @@ function initBrotli(
 
   const dictionary = validateDictionary(opts?.dictionary);
 
+  asyncWrap.hooks?.initZlib(handle);
   if (!handle.init(brotliInitParamsArray, writeState, processCallback, dictionary)) {
     throw $ERR_ZLIB_INITIALIZATION_FAILED();
   }
@@ -1051,13 +1116,13 @@ $toClass(Brotli, "Brotli", Zlib);
 Brotli.prototype[kFlushBound] = FLUSH_BOUND[FLUSH_BOUND_IDX_BROTLI];
 
 function BrotliCompress(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof BrotliCompress)) return new BrotliCompress(opts) as any;
+  if (!(this instanceof BrotliCompress)) return deprecateInstantiation(BrotliCompress, opts);
   Brotli.$apply(this, [opts, BROTLI_ENCODE]);
 }
 $toClass(BrotliCompress, "BrotliCompress", Brotli);
 
 function BrotliDecompress(this: $Node.Zlib, opts?: ZlibOptions): void {
-  if (!(this instanceof BrotliDecompress)) return new BrotliDecompress(opts) as any;
+  if (!(this instanceof BrotliDecompress)) return deprecateInstantiation(BrotliDecompress, opts);
   Brotli.$apply(this, [opts, BROTLI_DECODE]);
 }
 $toClass(BrotliDecompress, "BrotliDecompress", Brotli);
@@ -1098,7 +1163,15 @@ function initZstd(handle: $Bindgen.NativeZstd, opts: ZlibOptions | undefined, mo
 
   const dictionary = validateDictionary(opts?.dictionary);
 
-  handle.init(initParamsArray, opts?.pledgedSrcSize, writeState, processCallback, dictionary);
+  asyncWrap.hooks?.initZlib(handle);
+  handle.init(
+    initParamsArray,
+    opts?.pledgedSrcSize,
+    writeState,
+    processCallback,
+    dictionary,
+    optionOf(opts, "rejectGarbageAfterEnd") === true,
+  );
 }
 
 class Zstd extends (ZlibBase as unknown as ZlibBaseConstructor) {
@@ -1245,10 +1318,12 @@ const zlib = {
 
 ObjectDefineProperties(zlib, {
   constants: {
+    __proto__: null,
     enumerable: true,
     value: ObjectFreeze(constants),
   },
   codes: {
+    __proto__: null,
     enumerable: true,
     value: ObjectFreeze(codes),
   },
@@ -1259,50 +1334,50 @@ ObjectDefineProperties(zlib, {
 {
   // prettier-ignore
   const { Z_OK, Z_STREAM_END, Z_NEED_DICT, Z_ERRNO, Z_STREAM_ERROR, Z_DATA_ERROR, Z_MEM_ERROR, Z_BUF_ERROR, Z_VERSION_ERROR, Z_NO_COMPRESSION, Z_BEST_SPEED, Z_BEST_COMPRESSION, Z_DEFAULT_COMPRESSION, Z_FILTERED, Z_HUFFMAN_ONLY, Z_RLE, ZLIB_VERNUM, Z_MAX_CHUNK, Z_DEFAULT_LEVEL } = constants;
-  ObjectDefineProperty(zlib, "Z_NO_FLUSH", { value: Z_NO_FLUSH });
-  ObjectDefineProperty(zlib, "Z_PARTIAL_FLUSH", { value: Z_PARTIAL_FLUSH });
-  ObjectDefineProperty(zlib, "Z_SYNC_FLUSH", { value: Z_SYNC_FLUSH });
-  ObjectDefineProperty(zlib, "Z_FULL_FLUSH", { value: Z_FULL_FLUSH });
-  ObjectDefineProperty(zlib, "Z_FINISH", { value: Z_FINISH });
-  ObjectDefineProperty(zlib, "Z_BLOCK", { value: Z_BLOCK });
-  ObjectDefineProperty(zlib, "Z_OK", { value: Z_OK });
-  ObjectDefineProperty(zlib, "Z_STREAM_END", { value: Z_STREAM_END });
-  ObjectDefineProperty(zlib, "Z_NEED_DICT", { value: Z_NEED_DICT });
-  ObjectDefineProperty(zlib, "Z_ERRNO", { value: Z_ERRNO });
-  ObjectDefineProperty(zlib, "Z_STREAM_ERROR", { value: Z_STREAM_ERROR });
-  ObjectDefineProperty(zlib, "Z_DATA_ERROR", { value: Z_DATA_ERROR });
-  ObjectDefineProperty(zlib, "Z_MEM_ERROR", { value: Z_MEM_ERROR });
-  ObjectDefineProperty(zlib, "Z_BUF_ERROR", { value: Z_BUF_ERROR });
-  ObjectDefineProperty(zlib, "Z_VERSION_ERROR", { value: Z_VERSION_ERROR });
-  ObjectDefineProperty(zlib, "Z_NO_COMPRESSION", { value: Z_NO_COMPRESSION });
-  ObjectDefineProperty(zlib, "Z_BEST_SPEED", { value: Z_BEST_SPEED });
-  ObjectDefineProperty(zlib, "Z_BEST_COMPRESSION", { value: Z_BEST_COMPRESSION });
-  ObjectDefineProperty(zlib, "Z_DEFAULT_COMPRESSION", { value: Z_DEFAULT_COMPRESSION });
-  ObjectDefineProperty(zlib, "Z_FILTERED", { value: Z_FILTERED });
-  ObjectDefineProperty(zlib, "Z_HUFFMAN_ONLY", { value: Z_HUFFMAN_ONLY });
-  ObjectDefineProperty(zlib, "Z_RLE", { value: Z_RLE });
-  ObjectDefineProperty(zlib, "Z_FIXED", { value: Z_FIXED });
-  ObjectDefineProperty(zlib, "Z_DEFAULT_STRATEGY", { value: Z_DEFAULT_STRATEGY });
-  ObjectDefineProperty(zlib, "ZLIB_VERNUM", { value: ZLIB_VERNUM });
-  ObjectDefineProperty(zlib, "DEFLATE", { value: DEFLATE });
-  ObjectDefineProperty(zlib, "INFLATE", { value: INFLATE });
-  ObjectDefineProperty(zlib, "GZIP", { value: GZIP });
-  ObjectDefineProperty(zlib, "GUNZIP", { value: GUNZIP });
-  ObjectDefineProperty(zlib, "DEFLATERAW", { value: DEFLATERAW });
-  ObjectDefineProperty(zlib, "INFLATERAW", { value: INFLATERAW });
-  ObjectDefineProperty(zlib, "UNZIP", { value: UNZIP });
-  ObjectDefineProperty(zlib, "Z_MIN_WINDOWBITS", { value: Z_MIN_WINDOWBITS });
-  ObjectDefineProperty(zlib, "Z_MAX_WINDOWBITS", { value: Z_MAX_WINDOWBITS });
-  ObjectDefineProperty(zlib, "Z_DEFAULT_WINDOWBITS", { value: Z_DEFAULT_WINDOWBITS });
-  ObjectDefineProperty(zlib, "Z_MIN_CHUNK", { value: Z_MIN_CHUNK });
-  ObjectDefineProperty(zlib, "Z_MAX_CHUNK", { value: Z_MAX_CHUNK });
-  ObjectDefineProperty(zlib, "Z_DEFAULT_CHUNK", { value: Z_DEFAULT_CHUNK });
-  ObjectDefineProperty(zlib, "Z_MIN_MEMLEVEL", { value: Z_MIN_MEMLEVEL });
-  ObjectDefineProperty(zlib, "Z_MAX_MEMLEVEL", { value: Z_MAX_MEMLEVEL });
-  ObjectDefineProperty(zlib, "Z_DEFAULT_MEMLEVEL", { value: Z_DEFAULT_MEMLEVEL });
-  ObjectDefineProperty(zlib, "Z_MIN_LEVEL", { value: Z_MIN_LEVEL });
-  ObjectDefineProperty(zlib, "Z_MAX_LEVEL", { value: Z_MAX_LEVEL });
-  ObjectDefineProperty(zlib, "Z_DEFAULT_LEVEL", { value: Z_DEFAULT_LEVEL });
+  ObjectDefineProperty(zlib, "Z_NO_FLUSH", { __proto__: null, value: Z_NO_FLUSH });
+  ObjectDefineProperty(zlib, "Z_PARTIAL_FLUSH", { __proto__: null, value: Z_PARTIAL_FLUSH });
+  ObjectDefineProperty(zlib, "Z_SYNC_FLUSH", { __proto__: null, value: Z_SYNC_FLUSH });
+  ObjectDefineProperty(zlib, "Z_FULL_FLUSH", { __proto__: null, value: Z_FULL_FLUSH });
+  ObjectDefineProperty(zlib, "Z_FINISH", { __proto__: null, value: Z_FINISH });
+  ObjectDefineProperty(zlib, "Z_BLOCK", { __proto__: null, value: Z_BLOCK });
+  ObjectDefineProperty(zlib, "Z_OK", { __proto__: null, value: Z_OK });
+  ObjectDefineProperty(zlib, "Z_STREAM_END", { __proto__: null, value: Z_STREAM_END });
+  ObjectDefineProperty(zlib, "Z_NEED_DICT", { __proto__: null, value: Z_NEED_DICT });
+  ObjectDefineProperty(zlib, "Z_ERRNO", { __proto__: null, value: Z_ERRNO });
+  ObjectDefineProperty(zlib, "Z_STREAM_ERROR", { __proto__: null, value: Z_STREAM_ERROR });
+  ObjectDefineProperty(zlib, "Z_DATA_ERROR", { __proto__: null, value: Z_DATA_ERROR });
+  ObjectDefineProperty(zlib, "Z_MEM_ERROR", { __proto__: null, value: Z_MEM_ERROR });
+  ObjectDefineProperty(zlib, "Z_BUF_ERROR", { __proto__: null, value: Z_BUF_ERROR });
+  ObjectDefineProperty(zlib, "Z_VERSION_ERROR", { __proto__: null, value: Z_VERSION_ERROR });
+  ObjectDefineProperty(zlib, "Z_NO_COMPRESSION", { __proto__: null, value: Z_NO_COMPRESSION });
+  ObjectDefineProperty(zlib, "Z_BEST_SPEED", { __proto__: null, value: Z_BEST_SPEED });
+  ObjectDefineProperty(zlib, "Z_BEST_COMPRESSION", { __proto__: null, value: Z_BEST_COMPRESSION });
+  ObjectDefineProperty(zlib, "Z_DEFAULT_COMPRESSION", { __proto__: null, value: Z_DEFAULT_COMPRESSION });
+  ObjectDefineProperty(zlib, "Z_FILTERED", { __proto__: null, value: Z_FILTERED });
+  ObjectDefineProperty(zlib, "Z_HUFFMAN_ONLY", { __proto__: null, value: Z_HUFFMAN_ONLY });
+  ObjectDefineProperty(zlib, "Z_RLE", { __proto__: null, value: Z_RLE });
+  ObjectDefineProperty(zlib, "Z_FIXED", { __proto__: null, value: Z_FIXED });
+  ObjectDefineProperty(zlib, "Z_DEFAULT_STRATEGY", { __proto__: null, value: Z_DEFAULT_STRATEGY });
+  ObjectDefineProperty(zlib, "ZLIB_VERNUM", { __proto__: null, value: ZLIB_VERNUM });
+  ObjectDefineProperty(zlib, "DEFLATE", { __proto__: null, value: DEFLATE });
+  ObjectDefineProperty(zlib, "INFLATE", { __proto__: null, value: INFLATE });
+  ObjectDefineProperty(zlib, "GZIP", { __proto__: null, value: GZIP });
+  ObjectDefineProperty(zlib, "GUNZIP", { __proto__: null, value: GUNZIP });
+  ObjectDefineProperty(zlib, "DEFLATERAW", { __proto__: null, value: DEFLATERAW });
+  ObjectDefineProperty(zlib, "INFLATERAW", { __proto__: null, value: INFLATERAW });
+  ObjectDefineProperty(zlib, "UNZIP", { __proto__: null, value: UNZIP });
+  ObjectDefineProperty(zlib, "Z_MIN_WINDOWBITS", { __proto__: null, value: Z_MIN_WINDOWBITS });
+  ObjectDefineProperty(zlib, "Z_MAX_WINDOWBITS", { __proto__: null, value: Z_MAX_WINDOWBITS });
+  ObjectDefineProperty(zlib, "Z_DEFAULT_WINDOWBITS", { __proto__: null, value: Z_DEFAULT_WINDOWBITS });
+  ObjectDefineProperty(zlib, "Z_MIN_CHUNK", { __proto__: null, value: Z_MIN_CHUNK });
+  ObjectDefineProperty(zlib, "Z_MAX_CHUNK", { __proto__: null, value: Z_MAX_CHUNK });
+  ObjectDefineProperty(zlib, "Z_DEFAULT_CHUNK", { __proto__: null, value: Z_DEFAULT_CHUNK });
+  ObjectDefineProperty(zlib, "Z_MIN_MEMLEVEL", { __proto__: null, value: Z_MIN_MEMLEVEL });
+  ObjectDefineProperty(zlib, "Z_MAX_MEMLEVEL", { __proto__: null, value: Z_MAX_MEMLEVEL });
+  ObjectDefineProperty(zlib, "Z_DEFAULT_MEMLEVEL", { __proto__: null, value: Z_DEFAULT_MEMLEVEL });
+  ObjectDefineProperty(zlib, "Z_MIN_LEVEL", { __proto__: null, value: Z_MIN_LEVEL });
+  ObjectDefineProperty(zlib, "Z_MAX_LEVEL", { __proto__: null, value: Z_MAX_LEVEL });
+  ObjectDefineProperty(zlib, "Z_DEFAULT_LEVEL", { __proto__: null, value: Z_DEFAULT_LEVEL });
 }
 
 export default zlib;

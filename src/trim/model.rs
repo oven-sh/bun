@@ -85,6 +85,8 @@ pub struct UsedFeatures {
     /// The program's code names `Bun.build` and may ask it for more than a bundle: by `check`, `dts`, `compile`, `plugins` or a `target` that starts with "bun-". `Bun.serve` brings the bundler too, for its `app`, and only bundles with it.
     pub names_bun_build: bool,
     pub can_reach_test_runner: bool,
+    /// Those of `Feature::all_that_leave_with_their_module` whose module has a record in the image. An import that nothing reads is no use, and still loads its module.
+    pub of_modules_in_image: FeatureSet,
 }
 
 impl UsedFeatures {
@@ -99,6 +101,7 @@ impl UsedFeatures {
             starts_workers_from_unseen_code: true,
             names_bun_build: false,
             can_reach_test_runner: true,
+            of_modules_in_image: FeatureSet::EMPTY,
         }
     }
 
@@ -116,6 +119,7 @@ impl UsedFeatures {
             starts_workers_from_unseen_code: true,
             names_bun_build: features.contains(&Feature::Bundler),
             can_reach_test_runner: features.contains(&Feature::Test),
+            of_modules_in_image: FeatureSet::EMPTY,
         }
     }
 

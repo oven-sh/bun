@@ -3,6 +3,7 @@ import {
   bunEnv,
   bunExe,
   bunRun,
+  expectToEndAtThrow,
   isIPv6,
   isLinux,
   isWindows,
@@ -2884,4 +2885,35 @@ test.concurrent.skipIf(isWindows).each(
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: `reply ${by}\naccepted by ${by}\n`, stderr: "", exitCode: 0 });
+});
+
+test.concurrent("an uncaught throw in a worker's 'message' listener ends the primary", async () => {
+  await expectToEndAtThrow(`
+    const cluster = require("node:cluster");
+    if (cluster.isPrimary) {
+      cluster.fork().on("message", boom);
+    } else {
+      process.send("hi");
+      process.on("disconnect", () => process.exit(0));
+      setInterval(() => {}, 1e9);
+    }`);
+});
+
+// A worker gets its connections as descriptors from the primary.
+test.concurrent("an uncaught throw in a socket's 'data' listener ends the worker", async () => {
+  const source = `
+    const cluster = require("node:cluster");
+    const net = require("node:net");
+    if (cluster.isPrimary) {
+      const worker = cluster.fork();
+      worker.on("exit", (code, signal) => console.log("worker exit", code, signal));
+      worker.on("message", port => {
+        const client = net.connect(port, "127.0.0.1", () => client.write("x"));
+        client.on("error", () => {});
+      });
+    } else {
+      const server = net.createServer(socket => socket.on("data", boom));
+      server.listen(0, "127.0.0.1", () => process.send(server.address().port));
+    }`;
+  await expectToEndAtThrow(source, { stdout: "exit 1 1\nworker exit 1 null", exitCode: 0 });
 });

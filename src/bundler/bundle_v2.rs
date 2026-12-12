@@ -1593,17 +1593,17 @@ pub mod bv2_impl {
             ) -> bool {
                 let names = names.into();
                 let ok = match target_source_stamp {
-                    Some(source_stamp) => {
+                    Some(source_stamp) => module.source().is_ok_and(|source| {
                         __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
                             self.encoder,
-                            module.source,
+                            &source,
                             module.name,
                             module.url,
                             source_stamp,
                             depth,
                             &names,
                         )
-                    }
+                    }),
                     None => __bun_jsc_bytecode_link_encoder_add_internal_module(
                         self.encoder,
                         id,
@@ -1647,7 +1647,7 @@ pub mod bv2_impl {
             external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
         ) -> Option<Box<[u8]>> {
             __bun_jsc_generate_internal_module_bytecode_from_source(
-                module.source,
+                &module.source().ok()?,
                 module.name,
                 module.url,
                 source_stamp,
@@ -1777,8 +1777,12 @@ pub mod bv2_impl {
                 .iter()
                 .map(|s| s.as_bytes().to_vec().into_boxed_slice())
                 .collect();
-            ct.options.conditions =
-                options::ESMConditions::init(Target::Browser.default_conditions(), false, &[])?;
+            ct.options.conditions = options::ESMConditions::init(
+                Target::Browser.default_conditions(),
+                false,
+                true,
+                &[],
+            )?;
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.
             if this_compile {
@@ -5751,6 +5755,7 @@ pub mod bv2_impl {
                         Target::Bun,
                         bun_resolve_builtins::HardcodedModule::Cfg {
                             rewrite_jest_for_tests: self.transpiler.options.rewrite_jest_for_tests,
+                            is_for_runtime: false,
                         },
                     ) {
                         // When bundling node builtins, remove the "node:" prefix.

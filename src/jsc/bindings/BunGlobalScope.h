@@ -10,6 +10,9 @@ using namespace JSC;
 class GlobalScope : public JSC::JSGlobalObject {
     using Base = JSC::JSGlobalObject;
 
+protected:
+    void finishCreation(JSC::VM& vm);
+
 public:
     GlobalScope(JSC::VM& vm, JSC::Structure* structure)
         : Base(vm, structure)

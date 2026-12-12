@@ -147,6 +147,11 @@ impl<const SSL: bool> Response<SSL> {
         c::uws_res_send_when_complete(&self.as_http1())
     }
 
+    /// The next write adds to the chunk before it, if that has not left.
+    pub fn join_next_chunk(&self) {
+        c::uws_res_join_next_chunk(&self.as_http1())
+    }
+
     /// Defers the close to the end of the read uws is parsing. False: not parsing, the caller closes now. `drop_corked`: what waits in the cork buffer isn't sent.
     pub fn close_after_message_if_parsing(&self, drop_corked: bool) -> bool {
         c::uws_res_close_after_message_if_parsing(&self.as_http1(), drop_corked)
@@ -607,6 +612,15 @@ impl<'a> AnyResponse<'a> {
         }
     }
 
+    /// See `Response::join_next_chunk`. HTTP/1 only.
+    pub fn join_next_chunk(self) {
+        match self {
+            AnyResponse::SSL(r) => r.join_next_chunk(),
+            AnyResponse::TCP(r) => r.join_next_chunk(),
+            AnyResponse::H3(_) | AnyResponse::H2(_) => {}
+        }
+    }
+
     /// HTTP/2: END_STREAM on the HEADERS frame, or `content-length: 0`. A QUIC FIN is only seen by a read after dispatch.
     pub fn request_body_ended(self) -> bool {
         match self {
@@ -987,6 +1001,7 @@ mod c {
         pub(super) safe fn uws_res_is_connect_request(res: &Http1Response) -> bool;
         pub(super) safe fn uws_res_uncork(res: &Http1Response);
         pub(super) safe fn uws_res_send_corked(res: &Http1Response);
+        pub(super) safe fn uws_res_join_next_chunk(res: &Http1Response);
         pub(super) safe fn uws_res_send_when_complete(res: &Http1Response);
         pub(super) safe fn uws_res_close_after_message_if_parsing(
             res: &Http1Response,

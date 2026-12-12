@@ -1,0 +1,549 @@
+// Port of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/vfs/providers/real.js
+const { ArrayPrototypePush, MathMin, StringPrototypeStartsWith, setOwnProperty } = require("internal/node_primordials");
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { VirtualProvider } = require("internal/vfs/provider");
+const { VirtualFileHandle } = require("internal/vfs/file_handle");
+const { getOptions } = require("internal/vfs/util");
+const { isIterable } = require("internal/streams/utils");
+const { isArrayBufferView } = require("node:util/types");
+const { getValidatedFsPath, parseFileMode, validateBoolean } = require("internal/validators");
+const { createEACCES, createEBADF, createEBUSY, createENOENT } = require("internal/vfs/errors");
+
+const kReadFileUnknownBufferLength = 8192;
+const kWriteFileMaxChunkSize = 512 * 1024;
+
+function isCustomIterable(obj) {
+  return isIterable(obj) && !isArrayBufferView(obj) && typeof obj !== "string";
+}
+
+function checkAborted(signal) {
+  if (signal?.aborted) {
+    throw $makeAbortError(undefined, { cause: signal.reason });
+  }
+}
+
+class RealFileHandle extends VirtualFileHandle {
+  #fd;
+
+  #checkClosed(syscall) {
+    if (this.closed) {
+      throw createEBADF(syscall);
+    }
+  }
+
+  #readFileResult(buffer, bytesRead, options) {
+    buffer = buffer.subarray(0, bytesRead);
+    const encoding = typeof options === "string" ? options : options?.encoding;
+    if (encoding && encoding !== "buffer") {
+      buffer = buffer.toString(encoding);
+    }
+    return buffer;
+  }
+
+  #readFileUnknownSizeResult(buffers, totalRead, options) {
+    return this.#readFileResult(Buffer.concat(buffers, totalRead), totalRead, options);
+  }
+
+  constructor(path, flags, mode, fd) {
+    super(path, flags, mode);
+    this.#fd = fd;
+  }
+
+  readSync(buffer, offset, length, position) {
+    this.#checkClosed("read");
+    return fs.readSync(this.#fd, buffer, offset, length, position);
+  }
+
+  async read(buffer, offset, length, position) {
+    this.#checkClosed("read");
+    return new Promise((resolve, reject) => {
+      fs.read(this.#fd, buffer, offset, length, position, (err, bytesRead) => {
+        if (err) reject(err);
+        else resolve({ __proto__: null, bytesRead, buffer });
+      });
+    });
+  }
+
+  writeSync(buffer, offset, length, position) {
+    this.#checkClosed("write");
+    return fs.writeSync(this.#fd, buffer, offset, length, position);
+  }
+
+  async write(buffer, offset, length, position) {
+    this.#checkClosed("write");
+    return new Promise((resolve, reject) => {
+      fs.write(this.#fd, buffer, offset, length, position, (err, bytesWritten) => {
+        if (err) reject(err);
+        else resolve({ __proto__: null, bytesWritten, buffer });
+      });
+    });
+  }
+
+  readFileSync(options) {
+    this.#checkClosed("read");
+    const size = fs.fstatSync(this.#fd).size;
+    if (size === 0) {
+      const buffers = [];
+      let totalRead = 0;
+
+      while (true) {
+        const buffer = Buffer.allocUnsafe(kReadFileUnknownBufferLength);
+        const read = fs.readSync(this.#fd, buffer, 0, buffer.byteLength, totalRead);
+        if (read === 0) break;
+        ArrayPrototypePush(buffers, buffer.subarray(0, read));
+        totalRead += read;
+      }
+
+      return this.#readFileUnknownSizeResult(buffers, totalRead, options);
+    }
+
+    const buffer = Buffer.allocUnsafe(size);
+    let bytesRead = 0;
+    while (bytesRead < buffer.byteLength) {
+      const read = fs.readSync(this.#fd, buffer, bytesRead, buffer.byteLength - bytesRead, bytesRead);
+      if (read === 0) break;
+      bytesRead += read;
+    }
+
+    return this.#readFileResult(buffer, bytesRead, options);
+  }
+
+  async readFile(options) {
+    this.#checkClosed("read");
+    const size = (await this.stat()).size;
+    if (size === 0) {
+      const buffers = [];
+      let totalRead = 0;
+
+      while (true) {
+        const buffer = Buffer.allocUnsafe(kReadFileUnknownBufferLength);
+        const { bytesRead: read } = await this.read(buffer, 0, buffer.byteLength, totalRead);
+        if (read === 0) break;
+        ArrayPrototypePush(buffers, buffer.subarray(0, read));
+        totalRead += read;
+      }
+
+      return this.#readFileUnknownSizeResult(buffers, totalRead, options);
+    }
+
+    const buffer = Buffer.allocUnsafe(size);
+    let bytesRead = 0;
+    while (bytesRead < buffer.byteLength) {
+      const { bytesRead: read } = await this.read(buffer, bytesRead, buffer.byteLength - bytesRead, bytesRead);
+      if (read === 0) break;
+      bytesRead += read;
+    }
+
+    return this.#readFileResult(buffer, bytesRead, options);
+  }
+
+  writeFileSync(data, options) {
+    this.#checkClosed("write");
+    fs.writeFileSync(this.#fd, data, options);
+  }
+
+  // Writes the whole buffer at the descriptor's current position, at most
+  // kWriteFileMaxChunkSize per call, the way writeFileHandle() does.
+  async #writeAll(buffer, signal) {
+    let written = 0;
+    while (written < buffer.byteLength) {
+      checkAborted(signal);
+      const { bytesWritten } = await this.write(
+        buffer,
+        written,
+        MathMin(kWriteFileMaxChunkSize, buffer.byteLength - written),
+        null,
+      );
+      written += bytesWritten;
+    }
+  }
+
+  #fsync() {
+    this.#checkClosed("fsync");
+    return new Promise((resolve, reject) => {
+      fs.fsync(this.#fd, err => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
+  async writeFile(data, options) {
+    this.#checkClosed("write");
+    if (!isCustomIterable(data)) {
+      return new Promise((resolve, reject) => {
+        fs.writeFile(this.#fd, data, options, err => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
+
+    // The chunks are written one at a time through the descriptor, the way
+    // writeFileHandle() does.
+    // `flush` is not part of that: `filehandle.writeFile()` ignores it, but
+    // reopening the path used to fsync once at the end, so that is kept here
+    // instead of being multiplied by the number of chunks.
+    const opts = getOptions(options, {
+      encoding: "utf8",
+      mode: 0o666,
+      flush: false,
+    });
+    const flush = opts.flush ?? false;
+    validateBoolean(flush, "options.flush");
+    parseFileMode(opts.mode, "mode", 0o666);
+    // An already aborted signal must not end up waiting on a source that
+    // never yields, so it is read before the first next().
+    checkAborted(opts.signal);
+
+    const encoding = opts.encoding || "utf8";
+    for await (const chunk of data) {
+      await this.#writeAll(isArrayBufferView(chunk) ? chunk : Buffer.from(chunk, encoding), opts.signal);
+      // An abort that arrived while the write was in flight must surface
+      // before the source is asked for another chunk.
+      checkAborted(opts.signal);
+    }
+    if (flush) await this.#fsync();
+  }
+
+  statSync(options) {
+    this.#checkClosed("fstat");
+    return fs.fstatSync(this.#fd, options);
+  }
+
+  async stat(options) {
+    this.#checkClosed("fstat");
+    return new Promise((resolve, reject) => {
+      fs.fstat(this.#fd, options, (err, stats) => {
+        if (err) reject(err);
+        else resolve(stats);
+      });
+    });
+  }
+
+  truncateSync(len = 0) {
+    this.#checkClosed("ftruncate");
+    fs.ftruncateSync(this.#fd, len);
+  }
+
+  async truncate(len = 0) {
+    this.#checkClosed("ftruncate");
+    return new Promise((resolve, reject) => {
+      fs.ftruncate(this.#fd, len, err => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
+  closeSync() {
+    if (!this.closed) {
+      fs.closeSync(this.#fd);
+      super.closeSync();
+    }
+  }
+
+  async close() {
+    if (!this.closed) {
+      return new Promise((resolve, reject) => {
+        fs.close(this.#fd, err => {
+          if (err) reject(err);
+          else {
+            super.closeSync();
+            resolve();
+          }
+        });
+      });
+    }
+  }
+}
+
+function isInside(folder, file) {
+  return file === folder || StringPrototypeStartsWith(file, folder.endsWith(path.sep) ? folder : folder + path.sep);
+}
+
+function isSymbolicLink(file) {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+    return false;
+  }
+}
+
+class RealFSProvider extends VirtualProvider {
+  #rootPath;
+
+  constructor(rootPath) {
+    super();
+    this.#rootPath = path.resolve(getValidatedFsPath(rootPath, "rootPath"));
+    setOwnProperty(this, "readonly", false);
+    setOwnProperty(this, "supportsSymlinks", true);
+  }
+
+  get rootPath() {
+    return this.#rootPath;
+  }
+
+  #toRealPath(vfsPath) {
+    const realPath = path.resolve(this.#rootPath, vfsPath.startsWith("/") ? vfsPath.slice(1) : vfsPath);
+    if (!isInside(this.#rootPath, realPath)) throw createENOENT("open", vfsPath);
+    return realPath;
+  }
+
+  /** Resolves a VFS path to a real filesystem path. One that does not exist yet goes by its deepest ancestor that does. */
+  #resolvePath(vfsPath, followSymlinks = true, mayCreate = false) {
+    const root = this.#rootPath;
+    const realPath = this.#toRealPath(vfsPath);
+    let current = followSymlinks ? realPath : path.dirname(realPath);
+    for (; current.length > root.length; current = path.dirname(current)) {
+      let resolved;
+      try {
+        resolved = fs.realpathSync(current);
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+        if (mayCreate && isSymbolicLink(current)) throw createENOENT("open", vfsPath);
+        continue;
+      }
+      if (isInside(root, resolved)) return current === realPath ? resolved : realPath;
+      // The root may have another spelling.
+      if (root === path.sep || isInside(fs.realpathSync.native(root), fs.realpathSync.native(current))) break;
+      throw createENOENT("open", vfsPath);
+    }
+    return realPath;
+  }
+
+  #resolveEntry(vfsPath, syscall) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    if (realPath === this.#rootPath) throw createEBUSY(syscall, vfsPath);
+    return realPath;
+  }
+
+  openSync(vfsPath, flags, mode) {
+    const realPath = this.#resolvePath(vfsPath, true, true);
+    const fd = fs.openSync(realPath, flags, mode);
+    return new RealFileHandle(vfsPath, flags, mode ?? 0o644, fd);
+  }
+
+  async open(vfsPath, flags, mode) {
+    const realPath = this.#resolvePath(vfsPath, true, true);
+    return new Promise((resolve, reject) => {
+      fs.open(realPath, flags, mode, (err, fd) => {
+        if (err) reject(err);
+        else resolve(new RealFileHandle(vfsPath, flags, mode ?? 0o644, fd));
+      });
+    });
+  }
+
+  statSync(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.statSync(realPath, options);
+  }
+
+  async stat(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.promises.stat(realPath, options);
+  }
+
+  lstatSync(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    return fs.lstatSync(realPath, options);
+  }
+
+  async lstat(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    return fs.promises.lstat(realPath, options);
+  }
+
+  readdirSync(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.readdirSync(realPath, options);
+  }
+
+  async readdir(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.promises.readdir(realPath, options);
+  }
+
+  mkdirSync(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    return fs.mkdirSync(realPath, options);
+  }
+
+  async mkdir(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    return fs.promises.mkdir(realPath, options);
+  }
+
+  rmdirSync(vfsPath) {
+    const realPath = this.#resolveEntry(vfsPath, "rmdir");
+    fs.rmdirSync(realPath);
+  }
+
+  async rmdir(vfsPath) {
+    const realPath = this.#resolveEntry(vfsPath, "rmdir");
+    return fs.promises.rmdir(realPath);
+  }
+
+  unlinkSync(vfsPath) {
+    const realPath = this.#resolveEntry(vfsPath, "unlink");
+    fs.unlinkSync(realPath);
+  }
+
+  async unlink(vfsPath) {
+    const realPath = this.#resolveEntry(vfsPath, "unlink");
+    return fs.promises.unlink(realPath);
+  }
+
+  renameSync(oldVfsPath, newVfsPath) {
+    const oldRealPath = this.#resolveEntry(oldVfsPath, "rename");
+    const newRealPath = this.#resolveEntry(newVfsPath, "rename");
+    fs.renameSync(oldRealPath, newRealPath);
+  }
+
+  async rename(oldVfsPath, newVfsPath) {
+    const oldRealPath = this.#resolveEntry(oldVfsPath, "rename");
+    const newRealPath = this.#resolveEntry(newVfsPath, "rename");
+    return fs.promises.rename(oldRealPath, newRealPath);
+  }
+
+  readlinkSync(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    const target = fs.readlinkSync(realPath, options);
+    // Translate absolute targets within rootPath to VFS-relative
+    if (path.isAbsolute(target)) {
+      const rootWithSep = this.#rootPath + path.sep;
+      if (target === this.#rootPath) {
+        return "/";
+      }
+      if (StringPrototypeStartsWith(target, rootWithSep)) {
+        return "/" + target.slice(rootWithSep.length).replace(/\\/g, "/");
+      }
+    }
+    return target;
+  }
+
+  async readlink(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath, false);
+    const target = await fs.promises.readlink(realPath, options);
+    // Translate absolute targets within rootPath to VFS-relative
+    if (path.isAbsolute(target)) {
+      const rootWithSep = this.#rootPath + path.sep;
+      if (target === this.#rootPath) {
+        return "/";
+      }
+      if (StringPrototypeStartsWith(target, rootWithSep)) {
+        return "/" + target.slice(rootWithSep.length).replace(/\\/g, "/");
+      }
+    }
+    return target;
+  }
+
+  symlinkSync(target, vfsPath, type) {
+    // Validate target resolves within rootPath
+    if (path.isAbsolute(target)) {
+      throw createEACCES("symlink", vfsPath);
+    }
+    const realPath = this.#resolvePath(vfsPath, false);
+    if (!isInside(this.#rootPath, path.resolve(path.dirname(realPath), target))) {
+      throw createEACCES("symlink", vfsPath);
+    }
+    fs.symlinkSync(target, realPath, type);
+  }
+
+  async symlink(target, vfsPath, type) {
+    // Validate target resolves within rootPath
+    if (path.isAbsolute(target)) {
+      throw createEACCES("symlink", vfsPath);
+    }
+    const realPath = this.#resolvePath(vfsPath, false);
+    if (!isInside(this.#rootPath, path.resolve(path.dirname(realPath), target))) {
+      throw createEACCES("symlink", vfsPath);
+    }
+    return fs.promises.symlink(target, realPath, type);
+  }
+
+  // path.relative handles case-insensitivity on Windows, which matters here
+  // because fs.realpathSync (a JS impl) preserves case but fs.promises.realpath
+  // (native) canonicalizes the drive letter and other components.
+  #resolvedToVfsPath(resolved, vfsPath, syscall) {
+    const rel = path.relative(this.#rootPath, resolved);
+    if (rel === "") return "/";
+    if (rel === ".." || StringPrototypeStartsWith(rel, ".." + path.sep) || path.isAbsolute(rel)) {
+      throw createEACCES(syscall, vfsPath);
+    }
+    return "/" + rel.replace(/\\/g, "/");
+  }
+
+  realpathSync(vfsPath, options) {
+    const realPath = this.#toRealPath(vfsPath);
+    const resolved = fs.realpathSync(realPath, options);
+    return this.#resolvedToVfsPath(resolved, vfsPath, "realpath");
+  }
+
+  async realpath(vfsPath, options) {
+    const realPath = this.#toRealPath(vfsPath);
+    const resolved = await fs.promises.realpath(realPath, options);
+    return this.#resolvedToVfsPath(resolved, vfsPath, "realpath");
+  }
+
+  accessSync(vfsPath, mode) {
+    const realPath = this.#resolvePath(vfsPath);
+    fs.accessSync(realPath, mode);
+  }
+
+  async access(vfsPath, mode) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.promises.access(realPath, mode);
+  }
+
+  lchmodSync(vfsPath, mode) {
+    if (fs.lchmodSync === undefined) {
+      throw $ERR_METHOD_NOT_IMPLEMENTED("lchmodSync");
+    }
+    const realPath = this.#resolvePath(vfsPath, false);
+    fs.lchmodSync(realPath, mode);
+  }
+
+  copyFileSync(srcVfsPath, destVfsPath, mode) {
+    const srcRealPath = this.#resolvePath(srcVfsPath);
+    const destRealPath = this.#resolvePath(destVfsPath, true, true);
+    fs.copyFileSync(srcRealPath, destRealPath, mode);
+  }
+
+  async copyFile(srcVfsPath, destVfsPath, mode) {
+    const srcRealPath = this.#resolvePath(srcVfsPath);
+    const destRealPath = this.#resolvePath(destVfsPath, true, true);
+    return fs.promises.copyFile(srcRealPath, destRealPath, mode);
+  }
+
+  get supportsWatch() {
+    return true;
+  }
+
+  watch(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.watch(realPath, options);
+  }
+
+  watchAsync(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.promises.watch(realPath, options);
+  }
+
+  watchFile(vfsPath, options) {
+    const realPath = this.#resolvePath(vfsPath);
+    return fs.watchFile(realPath, options, () => {});
+  }
+
+  unwatchFile(vfsPath, listener) {
+    const realPath = this.#toRealPath(vfsPath);
+    fs.unwatchFile(realPath, listener);
+  }
+}
+
+export default {
+  RealFSProvider,
+};

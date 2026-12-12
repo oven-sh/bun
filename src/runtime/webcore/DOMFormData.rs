@@ -11,7 +11,7 @@ use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
 use bun_jsc::{JSArray, JSObject, JSString, JsResult, PreparedString};
 use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
 
-use super::blob::{Blob, BlobExt as _, RefCountedBlob};
+use super::blob::{Blob, BlobExt as _, RefCountedBlob, create_file};
 use crate::generated_bindgen::blob::js_Blob;
 use crate::generated_bindgen::form_data::js_FormDataIterator;
 
@@ -52,7 +52,7 @@ impl File {
             // `self.blob` has the old name too, so this does not release it.
             blob.name.set(String::from_wtf(self.name.clone()));
         }
-        let object = js_Blob::create(heap, Blob::new(blob)).as_value();
+        let object = create_file(heap, blob);
         self.object.set(Some(object.downgrade()));
         object.as_value()
     }

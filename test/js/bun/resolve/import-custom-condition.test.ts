@@ -232,4 +232,34 @@ describe("module-sync", () => {
     const { outputs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], target: "browser" });
     expect(await outputs[0].text()).toContain("CommonJS");
   });
+
+  it.concurrent("is dropped by --no-require-module in the processes of bun test --parallel", async () => {
+    const test = `require("bun:test").test("name", () => console.log("is " + require("first").name));`;
+    const cwd = tempDirWithFiles("module-sync", { ...files, "a.test.cjs": test, "b.test.cjs": test });
+    const cmd = [bunExe(), "test", "--parallel=2", "--no-require-module"];
+    await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect((stdout + stderr).match(/^is .*/gm)).toEqual(["is CommonJS", "is CommonJS"]);
+    expect(exitCode).toBe(0);
+  });
+
+  it.concurrent.each([
+    ["ES module", "node", []],
+    ["CommonJS", "node", ["--no-require-module"]],
+    ["CommonJS", undefined, ["--no-require-module"]],
+  ])("gives the %s as %s with %j, and the ES module to a bundle", async (expected, argv0, flags) => {
+    const cwd = tempDirWithFiles("module-sync", {
+      ...files,
+      "entry.cjs": `console.log(require("first").name);`,
+      "build.cjs": `
+        require("./entry.cjs");
+        Bun.build({ entrypoints: ["entry.cjs"], target: "node" })
+          .then(({ outputs }) => outputs[0].text())
+          .then(text => console.log(text.includes("ES module")));
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...flags, "build.cjs"], argv0, cwd, env: bunEnv });
+    expect(await proc.stdout.text()).toBe(expected + "\ntrue\n");
+    expect(await proc.exited).toBe(0);
+  });
 });

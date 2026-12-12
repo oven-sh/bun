@@ -23,6 +23,7 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForNapiClass { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSSQLStatement { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSSQLDatabase { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForNodeFFIDynamicLibrary { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteDatabaseSync { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteStatementSync { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteStatementSyncIterator { nullptr };
@@ -136,5 +137,7 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForJSPrivateKeyObject { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForJSConnectionsList { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForJSV8Serializer { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForJSV8Deserializer { nullptr };
 };
 } // namespace WebCore

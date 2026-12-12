@@ -29,6 +29,11 @@ pub(crate) fn init() {
     }
 }
 
+/// In a watched directory, each line would be followed by a line about itself.
+pub(crate) fn is_own_name(name: &[u8]) -> bool {
+    (env_var::BUN_WATCHER_TRACE.get()).is_some_and(|path| bun_paths::basename(path) == name)
+}
+
 /// Write trace events to the trace file if enabled.
 /// This is called from the watcher thread, so no locking is needed.
 /// Events are assumed to be already deduped by path.
@@ -38,6 +43,14 @@ pub(crate) fn write_events(watchlist: &WatchList, events: &[WatchEvent], changed
     let Some(file) = guard.as_ref() else {
         return;
     };
+
+    let is_about_trace = |event: &WatchEvent| {
+        let names = event.names(changed_files);
+        !names.is_empty() && names.iter().all(|name| is_own_name(name))
+    };
+    if events.iter().all(is_about_trace) {
+        return;
+    }
 
     // `bun_sys::File::buffered_writer()` wraps `std::io::BufWriter` which
     // owns its own heap buffer.

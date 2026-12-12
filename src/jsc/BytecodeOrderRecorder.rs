@@ -224,16 +224,22 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
         crate::cached_bytecode::__bun_jsc_host_builtins(),
     )
     .ok();
+    let mut internal_sources = Vec::new();
     graph.for_each_builtin_bytecode(&mut |id, payload, entry_offset| {
-        if let Some(module) = builtins.as_ref().and_then(|builtins| builtins.module(id)) {
+        if let Some(module) = builtins.as_ref().and_then(|builtins| builtins.module(id))
+            && let Ok(source) = module.source()
+        {
             bytecode.push(RecordedSource {
                 payload: payload.cast::<u8>().cast_const(),
                 entry_offset,
             });
             module_names.push(module.name);
-            named.push(bytecode_order::Named::InternalModule(module.source));
+            internal_sources.push(source);
         }
     });
+    for source in &internal_sources {
+        named.push(bytecode_order::Named::InternalModule(source));
+    }
     let names = bytecode_order::names_of_all(&named);
     if let Some(path) = bytecode_order::names_out() {
         let mut out = Vec::new();
@@ -370,9 +376,12 @@ fn write_replacing(path: &[u8], text: &[u8]) -> bun_sys::Maybe<()> {
     let dir = bun_sys::Dir::open(bun_paths::dirname(&final_path).unwrap_or(b"."))?;
 
     let mut tmpname_buf = bun_paths::path_buffer_pool::get();
-    let tmpname: &bun_core::ZStr =
-        bun_resolver::fs::FileSystem::tmpname(b".order", &mut tmpname_buf[..], u64::from(pid))
-            .map_err(|_| bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open))?;
+    let tmpname: &bun_core::ZStr = bun_resolver::fs::FileSystem::tmpname(
+        b".order",
+        &mut tmpname_buf[..],
+        bun_core::fast_random(),
+    )
+    .map_err(|_| bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open))?;
     let tmpfile = bun_sys::Tmpfile::create_with_mode(dir.fd(), tmpname, 0o600)?;
     tmpfile.file.write_all(text)?;
     // Not `Tmpfile::finish`: that removes an empty directory that is in the way.
@@ -409,13 +418,13 @@ pub(crate) fn names_for_testing(
                 crate::cached_bytecode::__bun_jsc_host_builtins(),
             )
             .ok();
-            let Some(module) = builtins
+            let Some(source) = builtins
                 .as_ref()
-                .and_then(|builtins| builtins.module(builtins.find(text)?))
+                .and_then(|builtins| builtins.module(builtins.find(text)?)?.source().ok())
             else {
                 return BytecodeOrderNames::Unknown;
             };
-            bytecode_order::Named::InternalModule(module.source).names()
+            bytecode_order::Named::InternalModule(&source).names()
         }
     };
     let Some(names) = names else {

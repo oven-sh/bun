@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4c73ad1978cefd870065b89eaf36d4c329a29a24f0008fcb06e721058f973a51.
+// Written against that file with the SHA-256 827f1097df916330d68884287e94825fe9c31789a9354d47b0911606ce6ec6b3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -8,8 +8,6 @@ const Readable = require("internal/streams/readable");
 const Writable = require("internal/streams/writable");
 const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
-// `bun run` loads node:fs/promises here. A test that has replaced a built-in function hears the calls of that load.
-if (CAN_REPLACE_BUILT_IN_FUNCTIONS) require("node:fs/promises");
 const fileHandles = require("internal/fs/file_handles");
 type FileHandleInternals = NonNullable<typeof fileHandles.internals>;
 type FileHandle = $Node.FileHandle;
@@ -20,7 +18,7 @@ type ErrorCallback = (error?: Error | null) => void;
 /** `node:fs`, the `fs` option of a stream, or the operations of a `FileHandle`. */
 interface StreamFs {
   open?(
-    path: string | null | undefined,
+    path: string | Uint8Array | null | undefined,
     flags: string | number,
     mode: number,
     callback: (error: Error | null, fd?: number) => void,
@@ -71,7 +69,7 @@ declare global {
     interface FileStreamFields {
       fd: number | null;
       // null / undefined only for the internal fast-path WriteStream, which is given a FileSink and no path.
-      path: string | null | undefined;
+      path: string | Uint8Array | null | undefined;
       flags: string | number;
       mode: number;
       start: number | undefined;
@@ -102,7 +100,7 @@ declare global {
 }
 type FileStream = $Node.ReadStream | $Node.WriteStream;
 
-const { validateInteger, validateInt32, validateFunction } = require("internal/validators");
+const { validateInteger, validateInt32, validateFunction, getValidatedFsPath } = require("internal/validators");
 
 const isWindows = process.platform === "win32";
 const windowsHandleToFd = $bindgen("node_fs_binding.bind.ts", "windowsHandleToFd");
@@ -192,15 +190,6 @@ function streamFileHandleClose(this: FileHandle, fd: FD, cb: ErrorCallback) {
   this.close().then(() => cb(), cb);
 }
 
-function getValidatedPath(p: string | URL | null | undefined): string {
-  if (typeof p !== "string") {
-    const path = require("internal/url").toPathIfFileURL(p);
-    if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
-    return path;
-  }
-  return require("node:path").resolve(p);
-}
-
 function copyObject<T extends object>(source: T): T {
   const target = {} as T;
   // Node tests for prototype lookups, so { ...source } will not work.
@@ -271,7 +260,7 @@ function extendStoredBase([Class, StoredBase]: Function[]) {
 
 function ReadStream(
   this: $Node.ReadStream,
-  path: string | URL | null | undefined,
+  path: string | Uint8Array | URL | null | undefined,
   options?: FileStreamOptions | string | null,
 ): void {
   if (!(this instanceof ReadStream)) {
@@ -279,6 +268,8 @@ function ReadStream(
   }
 
   options = copyObject(getStreamOptions(options));
+
+  if (options.highWaterMark === undefined) options.highWaterMark = 64 * 1024;
 
   // Only buffers are supported.
   options.decodeStrings = true;
@@ -291,7 +282,7 @@ function ReadStream(
   } else if (fd == null) {
     this[kFs] = customFs || fs;
     this.fd = null;
-    this.path = getValidatedPath(path);
+    this.path = getValidatedFsPath(path as any);
     const { flags, mode } = options;
     this.flags = flags === undefined ? "r" : flags;
     this.mode = mode === undefined ? 0o666 : mode;
@@ -370,9 +361,11 @@ const readStreamPrototype = ReadStream.prototype;
 
 Object.defineProperty(readStreamPrototype, "autoClose", {
   get(this: $Node.ReadStream) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("ReadStream");
     return this._readableState.autoDestroy;
   },
   set(this: $Node.ReadStream, val: boolean) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("ReadStream");
     this._readableState.autoDestroy = val;
   },
 });
@@ -530,7 +523,7 @@ function closeAfterSync(stream: FileStream, err: Error | null | undefined, cb: E
 
 function WriteStream(
   this: $Node.WriteStream,
-  path: string | URL | null | undefined,
+  path: string | Uint8Array | URL | null | undefined,
   options?: FileStreamOptions | string | null,
 ): void {
   if (!(this instanceof WriteStream)) {
@@ -554,7 +547,7 @@ function WriteStream(
     // Internal $fastPath callers (writableFromFileSink) discard .path; do not
     // resolve it - path.resolve("") needs process.cwd(), which throws when
     // the cwd has been deleted (Node still spawns children in that state).
-    this.path = fastPath ? (path as string | null | undefined) : getValidatedPath(path);
+    this.path = fastPath ? (path as string | null | undefined) : getValidatedFsPath(path as any);
     const { flags, mode } = options;
     this.flags = flags === undefined ? "w" : flags;
     this.mode = mode === undefined ? 0o666 : mode;
@@ -813,7 +806,7 @@ function underscoreWriteFast(this: $Node.WriteStream, data: Buffer, encoding: st
   }
   try {
     if (fileSink === true) {
-      fileSink = this[kWriteStreamFastPath] = Bun.file(this.path!).writer() as FileSink;
+      fileSink = this[kWriteStreamFastPath] = Bun.file(this.path as string).writer() as FileSink;
       this.fd = fileSink._getFd();
     }
 
@@ -1016,9 +1009,11 @@ writeStreamPrototype.destroySoon = writeStreamPrototype.end;
 
 Object.defineProperty(writeStreamPrototype, "autoClose", {
   get(this: $Node.WriteStream) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("WriteStream");
     return this._writableState.autoDestroy;
   },
   set(this: $Node.WriteStream, val: boolean) {
+    if (!Object.hasOwn(this, kFs)) throw $ERR_INVALID_THIS("WriteStream");
     this._writableState.autoDestroy = val;
   },
 });
@@ -1039,11 +1034,17 @@ function thenIfPromise<T>(maybePromise: Promise<T> | T, cb: ErrorCallback) {
   }
 }
 
-function writableFromFileSink(fileSink: FileSink) {
+function writableFromFileSink(fileSink: FileSink, prototype: object) {
   $assert(typeof fileSink === "object", "fileSink is not an object");
   $assert(typeof fileSink.write === "function", "fileSink.write is not a function");
   $assert(typeof fileSink.end === "function", "fileSink.end is not a function");
-  const w: $Node.WriteStream = new WriteStream("", { $fastPath: true });
+  let w: $Node.WriteStream = Object.create(prototype);
+  const made: any = WriteStream.$call(w, "", { $fastPath: true });
+  // It makes another object if the program has changed what `instanceof WriteStream` says.
+  if (made !== w) {
+    ("unlikely");
+    w = Object.setPrototypeOf(made, prototype);
+  }
   $assert(w[kWriteStreamFastPath] === true, "fast path not enabled");
   w[kWriteStreamFastPath] = fileSink;
   w.path = undefined;

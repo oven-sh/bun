@@ -151,6 +151,10 @@ pub(crate) fn create_job(
     salt: ThreadIsolated<StringOrBuffer<'static>>,
     callback: JSValue,
 ) {
+    let callback = cx.vm().callback_of_async_hooks_request(
+        bun_jsc::virtual_machine::AsyncHooksEvent::PBKDF2Request,
+        callback,
+    );
     Job::<Pbkdf2Job>::schedule(
         cx,
         Pbkdf2Job {

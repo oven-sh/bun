@@ -4,7 +4,8 @@
 pub mod HardcodedModule;
 
 pub use HardcodedModule::{
-    Alias, Cfg, HardcodedModule as Module, are_internals_sealed, expose_internals_enabled,
-    seal_internals, set_expose_internals_enabled, set_stream_iter_enabled, stream_iter_enabled,
+    Alias, Cfg, Gate, HardcodedModule as Module, POLICIES, are_internals_sealed,
+    expose_internals_enabled, node_builtin_ids, resolve_bare_ffi_as_package, seal_internals,
+    set_expose_internals_enabled,
 };
 pub mod node_builtins;

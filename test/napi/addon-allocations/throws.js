@@ -47,7 +47,8 @@ const sameNames = () => ({ ...Object.fromEntries(many(i => [String.fromCharCode(
 function renamed() {
   const [form, file] = [new FormData(), new File([""], lend())];
   form.append("a", file, "new");
-  file.name = "other";
+  // The `name` of a File has no setter, and that of a Blob has.
+  Reflect.set(Blob.prototype, "name", "other", file);
   return form;
 }
 

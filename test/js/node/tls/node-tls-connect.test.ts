@@ -8,6 +8,7 @@ import {
   bunExe,
   bunRun,
   tls as COMMON_CERT_,
+  expectToEndAtThrow,
   isASAN,
   isWindows,
   nodeExe,
@@ -3701,6 +3702,16 @@ describe("throwing 'secureConnect' listener", () => {
     expect(JSON.parse(stdout.trim())).toEqual({ uncaught: "boom-secureConnect", socketError: null });
     expect(exitCode).toBe(0);
   });
+
+  it("ends the process when nothing listens for uncaughtException", async () => {
+    await expectToEndAtThrow(`
+      const tls = require("node:tls");
+      const server = tls.createServer(${JSON.stringify(COMMON_CERT_)}, () => {}).listen(0, "127.0.0.1", () => {
+        tls.connect({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false })
+          .on("secureConnect", boom)
+          .on("error", error => console.log("socket error", error.message));
+      });`);
+  });
 });
 
 describe.concurrent("a client paused while connecting", () => {
@@ -6227,7 +6238,9 @@ describe("signature algorithms a peer may sign with", () => {
       accepted.resolve(socket.authorized);
       socket.end();
     });
-    server.on("tlsClientError", error => accepted.resolve((error as NodeJS.ErrnoException).code!));
+    server.on("tlsClientError", (error, socket) =>
+      accepted.resolve(String(socket.authorizationError ?? (error as NodeJS.ErrnoException).code)),
+    );
     await once(server.listen(0, "127.0.0.1"), "listening");
     const port = (server.address() as AddressInfo).port;
     const client = tls.connect({ port, host: "127.0.0.1", servername: "localhost", ...clientOptions });
@@ -7579,4 +7592,54 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
       intact: true,
     });
   });
+});
+
+it("unref() of a TLSSocket over a TLSSocket lets the process exit", async () => {
+  const inner = tls.createServer(COMMON_CERT_, socket => socket.on("error", () => {}).write("hello"));
+  await using outer = tls.createServer(COMMON_CERT_, socket =>
+    inner.emit(
+      "connection",
+      socket.on("error", () => {}),
+    ),
+  );
+  await once(outer.listen(0, "127.0.0.1"), "listening");
+  const source = `
+    const tls = require("node:tls");
+    const socket = tls.connect({ host: "127.0.0.1", port: ${(outer.address() as AddressInfo).port}, rejectUnauthorized: false }, () => {
+      const inner = tls.connect({ socket, rejectUnauthorized: false });
+      inner.once("data", data => (console.log(String(data)), inner.unref()));
+    });`;
+  expect(await bunRun(["-e", source])).toSpawn("hello");
+});
+
+it.each(["client", "server"])("what a %s writes until the event loop turns leaves as one record", async writer => {
+  const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+  async function write(socket: tls.TLSSocket) {
+    socket.write("a");
+    await new Promise(tick => process.nextTick(tick));
+    socket.write("b");
+    await new Promise(tick => process.nextTick(tick));
+    socket.write("c");
+    await Promise.resolve();
+    socket.end("d");
+  }
+  function read(socket: tls.TLSSocket) {
+    const chunks: string[] = [];
+    socket.on("data", chunk => chunks.push(String(chunk))).on("end", () => resolve(chunks));
+  }
+  await using server = tls.createServer(COMMON_CERT_, socket => {
+    socket.on("error", reject);
+    (writer === "server" ? write : read)(socket);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+  const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }, () => {
+    (writer === "client" ? write : read)(client);
+  });
+  client.on("error", reject);
+  try {
+    expect(await promise).toEqual(["a", "bcd"]);
+  } finally {
+    client.destroy();
+  }
 });

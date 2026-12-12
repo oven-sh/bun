@@ -6,7 +6,6 @@ const {
   cares,
   createResolverClass,
   defaultResolverSetServers,
-  emitInvalidHostnameWarning,
   errorCodes,
   getDefaultResultOrder,
   parseLookupOptions,
@@ -39,15 +38,7 @@ function lookup(hostname: string | null | undefined, options?: unknown, callback
   }
   const parsed = parseLookupOptions(options);
 
-  if (!hostname) {
-    emitInvalidHostnameWarning(hostname);
-    if (parsed.all) {
-      process.nextTick(callback!, null, []);
-    } else {
-      process.nextTick(callback!, null, null, parsed.family === 6 ? 6 : 4);
-    }
-    return {};
-  }
+  if (!hostname) throw $ERR_INVALID_ARG_VALUE("hostname", hostname, "must be a non-empty string");
 
   const matchedFamily = isIP(hostname);
   if (matchedFamily !== 0) {

@@ -9,11 +9,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsError,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe));
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDeepStrictEqual,
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDeepEqual,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe));
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionPartialDeepStrictEqual,
+JSC_DEFINE_HOST_FUNCTION(jsFunction_isDeepStrictEqual,
+    (JSC::JSGlobalObject * globalObject,
+        JSC::CallFrame* callframe));
+
+JSC_DEFINE_HOST_FUNCTION(jsFunction_isPartialDeepStrictEqual,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe));
 

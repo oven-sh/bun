@@ -226,6 +226,12 @@ unsafe extern "C" {
     pub(super) safe fn JSC__JSObject__realmMayBeNull(
         object: JsLocal<'_, JSObject>,
     ) -> Option<NonNull<JSGlobalObject>>;
+    pub(super) safe fn JSC__JSObject__callDirectly<'a>(
+        function: JsLocal<'a, Callable>,
+        heap: &JsHeap<'a>,
+        this: JsLocal<'a>,
+        arguments: &FfiSlice<'_, JSValue>,
+    ) -> Maybe<'a>;
     pub(super) safe fn JSC__JSObject__call<'a>(
         function: JsLocal<'a, Callable>,
         global: &JSGlobalObject,

@@ -3,6 +3,7 @@ import { estimateShallowMemoryUsageOf, jscDescribe } from "bun:jsc";
 import {
   bunEnv,
   bunExe,
+  expectToEndAtThrow,
   isASAN,
   isCI,
   isDebug,
@@ -3243,7 +3244,7 @@ it("settings that change after they were validated are refused, not sent", async
     const client = http2.connect("http://localhost", { createConnection: () => transport });
     client.on("connect", () => {
       let sent = 0;
-      wire.read();
+      while (wire.read() !== null);
       wire.on("data", chunk => (sent += chunk.length));
       for (const settings of [
         changing("customSettings", {}, many),
@@ -3297,15 +3298,20 @@ describe("arguments that reach the native session unchecked", () => {
         ? http2.connect("http://localhost", { createConnection: () => transport })
         : http2.performServerHandshake(transport);
     await once(session, "connect");
+    function readAll() {
+      const chunks = [];
+      for (let chunk; (chunk = wire.read()) !== null;) chunks.push(chunk);
+      return Buffer.concat(chunks);
+    }
     native(session).flush();
-    wire.read();
+    readAll();
     return {
       session,
       transport,
       wire,
       frames() {
         native(session).flush();
-        const bytes = wire.read() ?? Buffer.alloc(0);
+        const bytes = readAll();
         const frames = [];
         for (let at = 0; at < bytes.length; at += 9 + bytes.readUIntBE(at, 3)) {
           frames.push([bytes[at + 3], bytes.readUInt32BE(at + 5), bytes.readUIntBE(at, 3)]);
@@ -5864,7 +5870,7 @@ it("http2 materializes pseudo, known, unknown and all-digit header names the sam
         ...["cookie", "c=1", "cookie", "d=2"],
         ...["x-unknown", "u1", "x-unknown", "u2"],
       ],
-      sensitive: ["authorization"],
+      sensitive: ["authorization", "cookie", "cookie"],
     });
     expect(first.response).toEqual({
       headers: {
@@ -6990,7 +6996,7 @@ it.each([
   [
     "req.socket.destroy() after write()",
     (req, res) => (res.write("BO"), res.end("DY"), req.socket.destroy()),
-    "2\r\nBO\r\n2\r\nDY\r\n0\r\n\r\n",
+    "4\r\nBODY\r\n0\r\n\r\n",
   ],
 ])("http2 allowHTTP1 fallback sends the whole response when res.end() is followed by %s", async (_, respond, body) => {
   const server = http2.createSecureServer({ ...TLS_CERT, allowHTTP1: true }, respond);
@@ -9270,7 +9276,8 @@ it.skipIf(!isLinux)("a send that the kernel refuses, and takes in the same turn,
     neighbor.ping(() => {});
 
     expect({ encodable: await encodable, unencodable: await unencodable, sessionErrors }).toEqual({
-      encodable: ["ERR_HTTP2_SESSION_ERROR"],
+      // The peer refuses the long field, behind its answer to the first request.
+      encodable: [],
       unencodable: ["ERR_HTTP2_SESSION_ERROR"],
       sessionErrors: ["ERR_HTTP2_SESSION_ERROR: Session closed with error code 9"],
     });
@@ -9279,9 +9286,69 @@ it.skipIf(!isLinux)("a send that the kernel refuses, and takes in the same turn,
     // Calls back only once every session is closed.
     await new Promise(resolve => server.close(resolve));
     expect({ goaways, closes, sessionErrors: sessionErrors.length }).toEqual({
-      goaways: [http2.constants.NGHTTP2_INTERNAL_ERROR],
+      goaways: [],
       closes: 1,
       sessionErrors: 1,
+    });
+  } finally {
+    client?.destroy();
+    neighbor?.destroy();
+    server.close();
+  }
+});
+
+it.skipIf(!isLinux)("a send that the kernel refuses hides no session error of a push in the same turn", async () => {
+  const { symbols: libc } = dlopen(libcPathForDlopen(), {
+    close: { args: ["int"], returns: "int" },
+    dup: { args: ["int"], returns: "int" },
+    dup2: { args: ["int", "int"], returns: "int" },
+    socket: { args: ["int", "int", "int"], returns: "int" },
+  });
+  const server = http2.createServer({ maxSendHeaderBlockLength: 100000 });
+  const sockets = [];
+  const sessionErrors = [];
+  const closed = Promise.withResolvers();
+  let client, neighbor;
+  server.on("connection", socket => sockets.push(socket));
+  server.on("stream", stream => {
+    const { session } = stream;
+    stream.on("error", () => {});
+    session.on("error", err => sessionErrors.push(`${err.code}: ${err.message}`));
+    session.on("close", closed.resolve);
+    const { fd } = sockets.find(socket => socket.remotePort === session.socket.remotePort)._handle;
+    // Outside of the read, so that only the neighbor takes the cork.
+    setImmediate(() => {
+      const connection = libc.dup(fd);
+      const unconnected = libc.socket(2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
+      if (Math.min(fd, connection, unconnected) <= 2) return closed.reject(new Error("no descriptors"));
+      libc.dup2(unconnected, fd);
+      stream.respond();
+      neighbor.ping(() => {});
+      libc.dup2(connection, fd);
+      libc.close(connection);
+      libc.close(unconnected);
+      stream.pushStream({ ":path": "/", "test-header": Buffer.alloc(90000, "A").toString() }, (err, pushed) =>
+        pushed?.on("error", () => {}),
+      );
+      session.ping(() => {});
+      neighbor.ping(() => {});
+    });
+  });
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    [client, neighbor] = [0, 1].map(() => http2.connect(`http://127.0.0.1:${server.address().port}`));
+    await Promise.all([client, neighbor].map(session => once(session, "remoteSettings")));
+    await Promise.all([client, neighbor].map(session => new Promise(resolve => session.ping(resolve))));
+    const goaways = [];
+    client.on("error", () => {}).on("goaway", code => goaways.push(code));
+    const peerClosed = new Promise(resolve => client.on("close", resolve));
+    const req = client.request({ ":path": "/" }).on("error", () => {});
+    const [headers] = await once(req, "response");
+    await Promise.all([closed.promise, peerClosed]);
+    expect({ status: headers[":status"], sessionErrors, goaways }).toEqual({
+      status: 200,
+      sessionErrors: ["ERR_HTTP2_SESSION_ERROR: Session closed with error code 9"],
+      goaways: [http2.constants.NGHTTP2_COMPRESSION_ERROR],
     });
   } finally {
     client?.destroy();
@@ -9338,6 +9405,30 @@ it("PerformanceObserver receives http2 session and stream entries", async () => 
     expect(typeof streamEntry.detail.timeToFirstHeader).toBe("number");
   } finally {
     observer.disconnect();
+    server.close();
+  }
+});
+
+it("write() and end() on a request that waits for a stream slot", async () => {
+  const server = http2.createServer({ settings: { maxConcurrentStreams: 1 } });
+  server.on("stream", stream => {
+    stream.respond();
+    stream.pipe(stream);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  try {
+    await once(client, "remoteSettings");
+    const [first, second] = [1, 2].map(() => client.request({ ":method": "POST" }));
+    second.write("second");
+    // A request is corked for its first tick.
+    await new Promise(resolve => process.nextTick(resolve));
+    second.end();
+    first.end("first");
+    const bodies = await Promise.all([first.toArray(), second.toArray()]);
+    expect(bodies.map(chunks => Buffer.concat(chunks).toString())).toEqual(["first", "second"]);
+  } finally {
+    client.destroy();
     server.close();
   }
 });
@@ -11375,6 +11466,66 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
     };
     await withRawClient(onStream, run, NGHTTP2_CANCEL);
   });
+});
+
+it.concurrent.each([
+  ["stream", "boom", "() => {}"],
+  ["response", `stream => (stream.respond({ ":status": 200 }), stream.end("ok"))`, "boom"],
+])("an uncaught throw in a '%s' listener ends the process", async (_, onStream, onResponse) => {
+  await expectToEndAtThrow(`
+    const http2 = require("http2");
+    const server = http2.createServer().on("stream", ${onStream}).listen(0, "127.0.0.1", () => {
+      const client = http2.connect("http://127.0.0.1:" + server.address().port).on("error", () => {});
+      client.request({ ":path": "/" }).on("response", ${onResponse}).on("error", () => {}).end();
+    });`);
+});
+
+// No collection can free it, and the collector would count it until the next full one.
+it.concurrent("DATA that waits for the flow-control window does not count as memory of the JS heap", async () => {
+  const source = `
+    import { heapStats } from "bun:jsc";
+    import http2 from "node:http2";
+    const body = Buffer.alloc(16 << 20);
+    const server = http2.createServer().on("stream", stream => {
+      stream.respond();
+      Bun.gc(true);
+      const before = heapStats().extraMemorySize;
+      stream.end(body);
+      console.log(heapStats().extraMemorySize - before < body.length / 2);
+      process.exit(0);
+    });
+    server.listen(0, "127.0.0.1", () => http2.connect("http://127.0.0.1:" + server.address().port).request());`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("true\n");
+  expect(await proc.exited).toBe(0);
+});
+
+it.concurrent("a write callback that throws is an uncaught exception, and the stream goes on", async () => {
+  const source = `
+    import http2 from "node:http2";
+    const events = [];
+    process.on("uncaughtException", error => events.push("uncaught " + error.message));
+    const server = http2.createServer().on("stream", stream => {
+      stream.respond();
+      // Larger than the flow-control window, so that native code calls the callbacks.
+      stream.write(Buffer.alloc(200_000), () => {
+        throw new Error("boom");
+      });
+      stream.write(Buffer.alloc(200_000), () => events.push("second callback"));
+      stream.end();
+    });
+    server.listen(0, "127.0.0.1", () => {
+      let received = 0;
+      const request = http2.connect("http://127.0.0.1:" + server.address().port).request();
+      request.on("data", chunk => (received += chunk.length));
+      request.on("end", () => {
+        console.log(JSON.stringify({ received, events }));
+        process.exit(0);
+      });
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.json()).toEqual({ received: 400_000, events: ["uncaught boom", "second callback"] });
+  expect(await proc.exited).toBe(0);
 });
 
 describe("pskCallback", () => {

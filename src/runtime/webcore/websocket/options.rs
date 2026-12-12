@@ -103,6 +103,19 @@ fn read_tls<'a>(
     }
 }
 
+/// The `connect` option of an `Agent` of src/js/thirdparty/undici.ts.
+fn connect_options_of_dispatcher<'a>(
+    cx: &mut JsScope<'a>,
+    options: JsLocal<'a, JSObject>,
+) -> JsResult<Option<JsLocal<'a, JSObject>>> {
+    let Some(dispatcher) = get(cx, options, "dispatcher")?.and_then(JsLocal::downcast::<JSObject>)
+    else {
+        return Ok(None);
+    };
+    let connect = dispatcher.get_option_by_symbol_for(cx, "::bunundiciconnect::")?;
+    Ok(connect.and_then(JsLocal::downcast))
+}
+
 impl<'a> Options<'a> {
     /// `optional (DOMString or sequence<DOMString> or WebSocketOptions)`
     pub(super) fn from_argument(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> JsResult<Self> {
@@ -132,9 +145,14 @@ impl<'a> Options<'a> {
         if let Some(protocols) = protocols {
             options.protocols = read_protocols(cx, protocols)?;
         }
+        let mut tls_is_of_dispatcher = false;
         if let Some(tls) = get(cx, object, "tls")?.and_then(JsLocal::downcast) {
             (options.tls, options.check_server_identity) =
                 read_tls(cx, tls, c"tls.checkServerIdentity")?;
+        } else if let Some(connect) = connect_options_of_dispatcher(cx, object)? {
+            (options.tls, options.check_server_identity) =
+                read_tls(cx, connect, c"connect.checkServerIdentity")?;
+            tls_is_of_dispatcher = true;
         }
         // As in the `ws` package, `undefined` turns it off too.
         if (object.get_option(cx, "perMessageDeflate")?).is_some_and(|it| !it.to_boolean()) {
@@ -142,6 +160,9 @@ impl<'a> Options<'a> {
         }
         if let Some(proxy) = get(cx, object, "proxy")? {
             options.read_proxy(cx, proxy)?;
+        }
+        if tls_is_of_dispatcher && let Some(proxy) = &mut options.proxy {
+            proxy.tls.get_or_insert_default();
         }
         Ok(options)
     }

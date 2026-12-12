@@ -16902,11 +16902,14 @@ describe.concurrent("the flags of the runtime that take no value", () => {
     "--trace-env-native-stack",
     "--trace-exit",
     "--expose-internals",
+    "--abort_on_uncaught_exception",
   ];
   // Flags that some of these commands have themselves, with a different meaning.
   const taken = ["--help", "--silent", "--prefer-offline", "--no-env-file", "--check", "--interactive"];
   // These flags and --use-system-ca are mutually exclusive.
   const exclusive = ["--use-openssl-ca", "--use-bundled-ca"];
+  // These commands cannot enforce the permission model, so they refuse its flags.
+  const isRefused = (flag: string) => /^--(permission|allow-)/.test(flag);
   async function runtimeFlags() {
     const { stdout, exitCode } = await bunIn(import.meta.dir, ["--help"]);
     expect(exitCode).toBe(0);
@@ -16914,7 +16917,7 @@ describe.concurrent("the flags of the runtime that take no value", () => {
     expect(listed).toContain("--bun");
     expect(listed).toContain("--smol");
     expect(listed).not.toContain("--cwd");
-    return [...listed, ...hidden].filter(flag => !taken.includes(flag) && !exclusive.includes(flag));
+    return [...listed, ...hidden].filter(flag => ![...taken, ...exclusive].includes(flag) && !isRefused(flag));
   }
   const project = (dependencies?: Record<string, string>) =>
     tempDir("install-runtime-flags", {

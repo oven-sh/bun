@@ -14,7 +14,7 @@ use super::webidl::{self, IterationKind, Pair, StringType, try_push};
 use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::domurl::js_URLSearchParamsIterator;
 use crate::js_object::Identifier;
-use crate::{JSArray, JSObject, JSString, JsResult};
+use crate::{ErrorCode, JSArray, JSObject, JSString, JsResult};
 
 /// To release a string can run the finalizer of an addon, so none is while `pairs` is borrowed.
 #[derive(Default)]
@@ -59,12 +59,6 @@ fn match_in_few_steps(ours: &[Pair], theirs: &[Pair]) -> Option<bool> {
     Some(true)
 }
 
-/// What is wrong with an argument, which is thrown once all of it has been converted.
-enum Refusal {
-    NoPair,
-    TooMany,
-}
-
 type Converted = SmallVec<[Pair; 16]>;
 
 fn take(pairs: &mut Converted) -> BabyVec<Pair> {
@@ -78,7 +72,7 @@ fn take(pairs: &mut Converted) -> BabyVec<Pair> {
 }
 
 enum Init {
-    Pairs(core::result::Result<BabyVec<Pair>, Refusal>),
+    Pairs(core::result::Result<BabyVec<Pair>, AllocError>),
     Search(WTFString),
 }
 
@@ -90,8 +84,13 @@ impl Init {
         let Some(object) = init.downcast::<JSObject>() else {
             return Ok(Self::Search(StringType::Usv.convert(cx, init)?));
         };
-        let Some(method) = object.iterator_method(cx)? else {
+        let Some(method) = object.iterator_property(cx)? else {
             return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
+        };
+        let Some(method) = method.as_callable() else {
+            let message = format_args!("Query pairs must be iterable");
+            let error = (cx.heap).error_with_code(ErrorCode::ERR_ARG_NOT_ITERABLE, message);
+            return Err(error.into_js_error(cx.global()));
         };
         let (mut pairs, mut refusal) = (Converted::new(), None);
         let limit = String::max_length() / size_of::<Pair>();
@@ -101,9 +100,9 @@ impl Init {
                 Some(pair) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
                     pairs.push(pair);
                 }
-                pair => {
+                _ => {
                     pairs = Converted::new();
-                    refusal = Some(pair.map_or(Refusal::NoPair, |_| Refusal::TooMany));
+                    refusal = Some(AllocError);
                 }
             }
             Ok(())
@@ -204,11 +203,7 @@ impl URLSearchParams {
         let init = Init::convert(cx, init)?;
         let structure = new_target.structure(cx)?;
         let pairs = match init {
-            Init::Pairs(Ok(pairs)) => pairs,
-            Init::Pairs(Err(Refusal::TooMany)) => return Err(AllocError.into()),
-            Init::Pairs(Err(Refusal::NoPair)) => {
-                return Err(cx.heap.type_error(format_args!("Type error")));
-            }
+            Init::Pairs(pairs) => pairs?,
             Init::Search(search) => {
                 let pairs = parse(search.to_encoded_slice())?;
                 cx.heap.release(search)?;
@@ -398,6 +393,10 @@ impl URLSearchParams {
         options: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         let Some(wrapper) = this.as_wrapper::<Self>() else {
+            if this.downcast::<JSObject>().is_none() {
+                let message = format_args!("Value of \"this\" must be of type URLSearchParams");
+                return Err((cx.heap).error_with_code(ErrorCode::ERR_INVALID_THIS, message));
+            }
             return Ok(this);
         };
         let levels = depth.to_js().to_number(cx.global())?;
@@ -496,30 +495,53 @@ impl URLSearchParamsIterator {
         this
     }
 
-    pub(crate) fn next<'a>(
+    #[inline]
+    fn value_at<'a>(
         &self,
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
-    ) -> Result<'a, JsLocal<'a, JSObject>> {
+        index: usize,
+    ) -> Result<'a, Option<JsLocal<'a>>> {
         let Some(target) = js_URLSearchParamsIterator::target(this, heap) else {
-            return Ok(heap.create_iterator_result(None));
+            return Ok(None);
         };
-        let (params, index) = (target.payload_guard(), self.index.get());
-        self.index.set(index + 1);
+        let params = target.payload_guard();
         let one = |part: fn(&Pair) -> &WTFString| {
             let string = params.pair_at(index, |pair| heap.prepare_string_with_cache(part(pair)));
             string.map(|it| it.finish(heap).as_value())
         };
-        let value = match self.kind {
+        Ok(match self.kind {
             IterationKind::Keys => one(|pair| &pair.0),
             IterationKind::Values => one(|pair| &pair.1),
             IterationKind::Entries => (params.name_and_value_at(heap, index))
                 .map(|pair| this.realm(heap).create_pair(pair))
                 .transpose()?,
-        };
+        })
+    }
+
+    pub(crate) fn next<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, JsLocal<'a, JSObject>> {
+        let value = self.value_at(this, heap, self.index.replace(self.index.get() + 1))?;
         if value.is_none() {
             js_URLSearchParamsIterator::clear_target(this);
         }
         Ok(heap.create_iterator_result(value))
+    }
+
+    /// What `next()` would still return.
+    pub(crate) fn preview<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, JsLocal<'a>> {
+        let Some(this) = value.as_wrapper::<Self>() else {
+            return Ok(JsLocal::UNDEFINED);
+        };
+        let iterator = this.payload_guard();
+        let target = js_URLSearchParamsIterator::target(this, heap);
+        let end = target.map_or(0, |it| it.payload_guard().pairs.borrow().len());
+        let values = heap.create_array(iterator.index.get()..end, |heap, index| {
+            Ok((iterator.value_at(this, heap, index)?).unwrap_or(JsLocal::UNDEFINED))
+        })?;
+        Ok(values.as_value())
     }
 }

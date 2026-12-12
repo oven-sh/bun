@@ -8,6 +8,7 @@ use crate::builtins::table::{is_symbol_name, text_of_name};
 use core::ops::Range;
 use std::sync::OnceLock;
 
+#[optimize(speed)]
 fn find_builtin_name(hash: u64, bytes: &[u8]) -> Option<BuiltinName> {
     static NAMES: OnceLock<hashbrown::HashTable<BuiltinName>> = OnceLock::new();
     let hash_of_name = |&name: &BuiltinName| StringTable::hash_of(text_of_name(name));
@@ -75,6 +76,7 @@ impl StringTable {
         std::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, bytes)
     }
 
+    #[optimize(speed)]
     pub fn of_distinct_strings<'a>(
         count: usize,
         string_at: &(dyn Fn(usize) -> (&'a StringTable, StringId) + Sync),
@@ -164,6 +166,7 @@ impl StringTable {
         self.add_hashed(hash, &joined)
     }
 
+    #[optimize(speed)]
     fn add_hashed(&mut self, hash: u64, bytes: &[u8]) -> StringId {
         let id = StringId::new(self.len());
         self.bytes.extend_from_slice(bytes);
@@ -217,6 +220,7 @@ impl StringTable {
     }
 
     #[inline]
+    #[optimize(speed)]
     pub fn get(&self, id: StringId) -> &[u8] {
         let index = id.index();
         &self.bytes[self.start_of(index)..self.ends[index] as usize]
@@ -224,6 +228,7 @@ impl StringTable {
 
     /// The place in `bytes` of the string with the number `index`, which may be one past the last.
     #[inline]
+    #[optimize(speed)]
     fn start_of(&self, index: usize) -> usize {
         let before = index.checked_sub(1);
         before.map_or(0, |before| self.ends[before] as usize)
@@ -272,6 +277,7 @@ impl StringTable {
         (0..self.len()).map(StringId::new)
     }
 
+    #[optimize(speed)]
     fn find_hashed(&self, hash: u64, bytes: &[u8]) -> Option<StringId> {
         self.ids.find(hash, |&id| self.get(id) == bytes).copied()
     }

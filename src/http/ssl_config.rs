@@ -12,6 +12,39 @@ use bun_wyhash::Wyhash;
 
 type CStrSlice = Option<Box<[SensitiveCString]>>;
 
+/// The `tls.setDefaultCACertificates()` list. It is long, so the configs that fall back on it share it.
+pub struct DefaultCa {
+    hash: u64,
+    certs: Box<[SensitiveCString]>,
+}
+
+impl PartialEq for DefaultCa {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other) || (self.hash == other.hash && self.certs == other.certs)
+    }
+}
+
+impl DefaultCa {
+    pub fn new(certs: impl IntoIterator<Item: AsRef<[u8]>>) -> Arc<Self> {
+        let certs: Box<[SensitiveCString]> = (certs.into_iter())
+            .map(|cert| SensitiveCString::new(cert.as_ref()))
+            .collect();
+        let mut hasher = Wyhash::init(0);
+        for cert in &certs {
+            hasher.update(cert.as_bytes());
+            hasher.update(&[0]);
+        }
+        Arc::new(Self {
+            hash: hasher.final_(),
+            certs,
+        })
+    }
+
+    pub fn certs(&self) -> impl Iterator<Item = &[u8]> {
+        self.certs.iter().map(SensitiveCString::as_bytes)
+    }
+}
+
 pub struct SSLConfig {
     pub server_name: Option<SensitiveCString>,
 
@@ -26,8 +59,8 @@ pub struct SSLConfig {
     pub key: CStrSlice,
     pub cert: CStrSlice,
     pub ca: CStrSlice,
-    /// `ca` is the `tls.setDefaultCACertificates()` list. A server trusts it without naming it to clients, as in Node.
-    pub ca_is_default: bool,
+    /// In place of `ca`. A server trusts it without naming it to clients, as in Node.
+    default_ca: Option<Arc<DefaultCa>>,
     pub crl: CStrSlice,
 
     pub secure_options: u32,
@@ -121,7 +154,7 @@ impl Builder {
         self,
         reject_unauthorized: bool,
         default_ciphers: Option<&[u8]>,
-        default_ca: Option<&[Box<[u8]>]>,
+        default_ca: Option<&Arc<DefaultCa>>,
     ) -> SSLConfig {
         let mut config = self.config;
         config.reject_unauthorized = i32::from(reject_unauthorized);
@@ -139,17 +172,11 @@ impl Builder {
         }
         if config.ca.is_none()
             && config.ca_file_name.is_none()
-            && let Some(certs) = default_ca
+            && let Some(default_ca) = default_ca
         {
             // A client's shared context may have the list, or lack it.
             config.requires_custom_request_ctx = true;
-            config.ca = Some(
-                certs
-                    .iter()
-                    .map(|cert| SensitiveCString::new(cert))
-                    .collect(),
-            );
-            config.ca_is_default = true;
+            config.default_ca = Some(Arc::clone(default_ca));
         }
         config
     }
@@ -166,7 +193,7 @@ impl SSLConfig {
         key: None,
         cert: None,
         ca: None,
-        ca_is_default: false,
+        default_ca: None,
         crl: None,
         secure_options: 0,
         session_timeout: 0,
@@ -203,8 +230,18 @@ impl SSLConfig {
 
     /// The `ca` certificates. `None` means the built-in store, and an empty list trusts nothing.
     pub fn ca_bytes(&self) -> Option<impl Iterator<Item = &[u8]>> {
-        let ca = self.ca.as_ref()?;
-        Some(ca.iter().map(SensitiveCString::as_bytes))
+        Some(self.ca_list()?.iter().map(SensitiveCString::as_bytes))
+    }
+
+    pub fn ca_is_default(&self) -> bool {
+        self.default_ca.is_some()
+    }
+
+    fn ca_list(&self) -> Option<&[SensitiveCString]> {
+        match (&self.ca, &self.default_ca) {
+            (None, Some(default_ca)) => Some(&default_ca.certs),
+            (ca, _) => ca.as_deref(),
+        }
     }
 
     /// Extract the raw `*const SSLConfig` from an optional shared handle for
@@ -229,7 +266,7 @@ impl SSLConfig {
             allow_partial_trust_chain: i32::from(self.allow_partial_trust_chain),
             key: self.key.as_deref().into(),
             cert: self.cert.as_deref().into(),
-            ca: self.ca.as_deref().into(),
+            ca: self.ca_list().into(),
             secure_options: self.secure_options,
             ssl_min_version: self.ssl_min_version,
             ssl_max_version: self.ssl_max_version,
@@ -241,7 +278,7 @@ impl SSLConfig {
             crl: self.crl.as_deref().into(),
             sigalgs: self.sigalgs.as_ref().map(CStrRef::from),
             ecdh_curve: self.ecdh_curve.as_ref().map(CStrRef::from),
-            ca_is_default: i32::from(self.ca_is_default),
+            ca_is_default: i32::from(self.ca_is_default()),
         }
     }
 
@@ -267,7 +304,7 @@ impl SSLConfig {
             && self.key == other.key
             && self.cert == other.cert
             && self.ca == other.ca
-            && self.ca_is_default == other.ca_is_default
+            && self.default_ca == other.default_ca
             && self.crl == other.crl
             && self.secure_options == other.secure_options
             && self.session_timeout == other.session_timeout
@@ -329,7 +366,10 @@ impl SSLConfig {
         hasher.update(&self.secure_options.to_ne_bytes());
         hasher.update(&self.session_timeout.to_ne_bytes());
         hasher.update(&[self.allow_partial_trust_chain as u8]);
-        hasher.update(&[self.ca_is_default as u8]);
+        hasher.update(&[u8::from(self.ca_is_default())]);
+        if let Some(default_ca) = &self.default_ca {
+            hasher.update(&default_ca.hash.to_ne_bytes());
+        }
         hash_cstr!(sigalgs);
         hash_cstr!(ecdh_curve);
         hasher.update(&self.ssl_min_version.to_ne_bytes());
@@ -371,7 +411,7 @@ impl Clone for SSLConfig {
             key: self.key.clone(),
             cert: self.cert.clone(),
             ca: self.ca.clone(),
-            ca_is_default: self.ca_is_default,
+            default_ca: self.default_ca.clone(),
             crl: self.crl.clone(),
             secure_options: self.secure_options,
             session_timeout: self.session_timeout,

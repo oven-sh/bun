@@ -5,6 +5,7 @@ use crate::Error;
 use crate::lexer::{self as js_lexer, T};
 use crate::p::P;
 use crate::parser::{FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope};
+use crate::ts_strip::{EntryKind, UnsupportedKind};
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::EFlags;
 use bun_ast::flags;
@@ -192,10 +193,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
-                    if Self::IS_TYPESCRIPT_ENABLED
-                        && p.skip_type_script_type_arguments::<false, false>()?
-                    {
-                        continue;
+                    if Self::IS_TYPESCRIPT_ENABLED {
+                        let type_args_lo = p.lexer.start as u32;
+                        if p.skip_type_script_type_arguments::<false, false>()? {
+                            p.ts_strip_blank_from(type_args_lo);
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -214,6 +217,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "namespace foo {}";
         let name_loc = p.lexer.loc();
         let name_text = p.lexer.identifier;
+        // amaro rejects the deprecated identifier-named `module N {}` form
+        // (in `declare` contexts too) before doing anything else.
+        if p.ts_strip_active()
+            && p.lexer.token == T::TIdentifier
+            && p.source.contents[loc.to_usize()..].starts_with(b"module")
+        {
+            p.ts_strip_record_span(
+                EntryKind::Unsupported(UnsupportedKind::ModuleKeyword),
+                loc.start as u32,
+                u32::try_from(p.lexer.end).expect("int cast"),
+            );
+        }
         p.lexer.next()?;
 
         // Generate the namespace object
@@ -261,7 +276,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !p.stack_check.is_safe_to_recurse() {
                 return Err(crate::Error::StackOverflow);
             }
-            stmts.push(p.parse_type_script_namespace_stmt(dot_loc, &mut _opts)?);
+            let inner = p.parse_type_script_namespace_stmt(dot_loc, &mut _opts)?;
+            if !(p.ts_strip_active() && matches!(inner.data, StmtData::STypeScript(_))) {
+                stmts.push(inner);
+            }
         } else if opts.is_typescript_declare && p.lexer.token != T::TOpenBrace {
             p.lexer.expect_or_insert_semicolon()?;
         } else {
@@ -399,8 +417,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true)?;
             }
-            return Ok(p.s(S::TypeScript {}, loc));
+            return Ok(p.erased_stmt(loc));
         }
+
+        // Reaching here means the namespace has runtime output, which
+        // strip-only mode cannot express.
+        p.ts_strip_reject(UnsupportedKind::Namespace, loc.start as u32);
 
         let mut arg_ref = Ref::NONE;
         if !opts.is_typescript_declare {
@@ -548,8 +570,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.is_typescript_declare {
             // "import type foo = require('bar');"
             // "import type foo = bar.baz;"
-            return Ok(p.s(S::TypeScript {}, loc));
+            return Ok(p.erased_stmt(loc));
         }
+
+        // A live `import foo = …` has runtime semantics strip mode cannot
+        // express.
+        p.ts_strip_reject(UnsupportedKind::ImportEquals, loc.start as u32);
 
         let ref_ = p
             .declare_symbol(SymbolKind::Constant, default_name_loc, default_name)
@@ -727,8 +753,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.has_non_local_export_declare_inside_namespace = true;
             }
 
-            return Ok(p.s(S::TypeScript {}, loc));
+            return Ok(p.erased_stmt(loc));
         }
+
+        p.ts_strip_reject(UnsupportedKind::Enum, loc.start as u32);
 
         p.has_enum_stmts = true;
 

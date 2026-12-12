@@ -962,6 +962,7 @@ impl TypeTable {
         functions.clear();
     }
 
+    #[optimize(speed)]
     fn add_hash(&mut self, hash: u64) -> TypeId {
         let id = TypeId::new(self.hashes.len());
         self.hashes.push(hash);

@@ -22,7 +22,7 @@ export const EventName = b.enumeration(
 const flag = b.bool.loose.default(false);
 const init = (members = {}) =>
   b.dictionary({ bubbles: flag, cancelable: flag, composed: flag, ...members }, { webIDL: true });
-const construct = (options: ReturnType<typeof init>, expected?: string | string[]) => ({
+const construct = (options: ReturnType<typeof init>, expected?: string[]) => ({
   args: { type: b.string.atom, options: options.nullable.default({}) },
   ...(expected && { expected: { options: expected } }),
   requiredArguments: 1,
@@ -30,6 +30,7 @@ const construct = (options: ReturnType<typeof init>, expected?: string | string[
   passStructure: true,
   fresh: true,
 });
+const missingAsNode = { webIDL: false, checksTermination: true } as const;
 const initArguments = { type: b.string.atom, bubbles: flag, cancelable: flag };
 const phases = {
   NONE: { constant: 0 },
@@ -43,12 +44,14 @@ export const Event = b.class({
   rustPath: "crate::webcore::Event",
   webIDL: true,
   final: false,
-  structSize: 8,
+  structSize: 16,
   jsType: "WebCore::JSEventType",
   outlivesFeature: true,
-  construct: construct(EventInit, ["object"]),
+  nodeInvalidThis: true,
+  construct: { ...construct(EventInit, ["object"]), ...missingAsNode },
   internalFields: { type: b.string.atom, target: b.any, currentTarget: b.any },
-  own: { isTrusted: { getter: b.bool, pure: true } },
+  // Node.js has it on the prototype only. The standard has it on the instance only.
+  own: { isTrusted: { getter: b.bool, pure: true, alsoOnPrototype: true } },
   proto: {
     type: { internalField: "type" },
     target: { internalField: "target", ifEmpty: null },
@@ -66,7 +69,7 @@ export const Event = b.class({
     stopPropagation: {},
     stopImmediatePropagation: {},
     preventDefault: {},
-    initEvent: { args: initArguments, requiredArguments: 1, capability: "heap", passThis: true },
+    initEvent: { args: initArguments, requiredArguments: 1, capability: "heap", passThis: true, ...missingAsNode },
     ...phases,
   },
   static: phases,
@@ -78,7 +81,8 @@ export const CustomEvent = b.class({
   extends: Event,
   webIDL: true,
   outlivesFeature: true,
-  construct: construct(CustomEventInit, 'The "options" argument must be of type object.'),
+  nodeInvalidThis: true,
+  construct: { ...construct(CustomEventInit, ["object"]), ...missingAsNode },
   internalFields: { detail: b.any },
   proto: {
     detail: { internalField: "detail" },
@@ -88,6 +92,7 @@ export const CustomEvent = b.class({
       length: 1,
       capability: "heap",
       passThis: true,
+      ...missingAsNode,
     },
   },
 });

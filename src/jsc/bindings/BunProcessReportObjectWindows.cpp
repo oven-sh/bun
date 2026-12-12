@@ -3,6 +3,7 @@
 #if OS(WINDOWS)
 
 #include "BunProcess.h"
+#include "BunString.h"
 #include "ZigGlobalObject.h"
 #include "FormatStackTraceForJS.h"
 #include "headers.h" // For Bun__Process__createExecArgv and other exports
@@ -17,8 +18,6 @@
 #include "JavaScriptCore/NumberPrototype.h"
 #include "wtf-bindings.h"
 
-#define STRINGIFY_IMPL(x) #x
-#define STRINGIFY(x) STRINGIFY_IMPL(x)
 #include "wtf/text/WTFString.h"
 #include "wtf/text/StringView.h"
 #include "wtf/text/ASCIILiteral.h"
@@ -29,7 +28,6 @@
 #include "wtf/text/OrdinalNumber.h"
 #include <windows.h>
 #include <psapi.h>
-#include <versionhelpers.h>
 #include <time.h>
 
 namespace Bun {
@@ -37,11 +35,14 @@ namespace Bun {
 using namespace JSC;
 
 // External functions
-extern "C" EncodedJSValue Bun__Process__createExecArgv(JSGlobalObject*);
+extern "C" uint64_t Bun__Os__getFreeMemory(void);
+extern "C" BunString Bun__Os__releaseString();
+extern "C" BunString Bun__Os__version();
+extern "C" EncodedJSValue Bun__Os__hostname(JSGlobalObject*);
 extern "C" EncodedJSValue Bun__Os__createReportCpus(JSGlobalObject*);
 extern "C" EncodedJSValue Bun__Os__createReportNetworkInterfaces(JSGlobalObject*);
 
-JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Process* process)
+JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Process* process, const ProcessReportRequest& request)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -53,22 +54,8 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
         JSObject* header = constructEmptyObject(globalObject, globalObject->objectPrototype());
         RETURN_IF_EXCEPTION(scope, {});
 
-        Bun::putDirectNamed(vm, header, "reportVersion"_s, jsNumber(3));
-        Bun::putDirectNamed(vm, header, "event"_s, jsString(vm, String("JavaScript API"_s)));
-        Bun::putDirectNamed(vm, header, "trigger"_s, jsString(vm, String("GetReport"_s)));
-        Bun::putDirectNamed(vm, header, "filename"_s, jsNull());
-
-        // Timestamps
-        double time = WTF::jsCurrentTime();
-        char timeBuf[64] = { 0 };
-        Bun::toISOString(vm, time, timeBuf);
-
-        Bun::putDirectNamed(vm, header, "dumpEventTime"_s, JSC::numberToString(vm, time, 10));
-        Bun::putDirectNamed(vm, header, "dumpEventTimeStamp"_s, jsString(vm, String::fromLatin1(timeBuf)));
-
-        // Process info
-        Bun::putDirectNamed(vm, header, "processId"_s, jsNumber(GetCurrentProcessId()));
-        Bun::putDirectNamed(vm, header, "threadId"_s, jsNumber(0));
+        putReportHeaderStart(vm, globalObject, header, request);
+        RETURN_IF_EXCEPTION(scope, {});
 
         // Working directory
         {
@@ -81,172 +68,51 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
             }
         }
 
-        // Command line
-        JSValue commandLine = JSValue::decode(Bun__Process__createExecArgv(globalObject));
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, header, "commandLine"_s, commandLine);
-
-        // Node version
-        Bun::putDirectNamed(vm, header, "nodejsVersion"_s, jsString(vm, String::fromLatin1(REPORTED_NODEJS_VERSION)));
-        Bun::putDirectNamed(vm, header, "wordSize"_s, jsNumber(64));
-
-        // Platform info
-#if CPU(X86_64)
-        Bun::putDirectNamed(vm, header, "arch"_s, jsString(vm, String("x64"_s)));
-#elif CPU(ARM64)
-        Bun::putDirectNamed(vm, header, "arch"_s, jsString(vm, String("arm64"_s)));
-#endif
-        Bun::putDirectNamed(vm, header, "platform"_s, jsString(vm, String("win32"_s)));
-
-        // Component versions - just add the minimum needed
-        JSObject* versions = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        Bun::putDirectNamed(vm, versions, "node"_s, jsString(vm, String(REPORTED_NODEJS_VERSION ""_s)));
-        Bun::putDirectNamed(vm, versions, "v8"_s, jsString(vm, String(ASCIILiteral::fromLiteralUnsafe(REPORTED_NODEJS_V8_VERSION))));
-        Bun::putDirectNamed(vm, versions, "uv"_s, jsString(vm, String(ASCIILiteral::fromLiteralUnsafe(reportedLibuvVersion))));
-        Bun::putDirectNamed(vm, versions, "modules"_s, jsString(vm, String(ASCIILiteral::fromLiteralUnsafe(STRINGIFY(REPORTED_NODEJS_ABI_VERSION)))));
-        Bun::putDirectNamed(vm, header, "componentVersions"_s, versions);
-        RETURN_IF_EXCEPTION(scope, {});
-
-        // Release info
-        JSObject* release = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, release, "name"_s, jsString(vm, String("node"_s)));
-        Bun::putDirectNamed(vm, release, "sourceUrl"_s, jsString(vm, String("https://nodejs.org/download/release/v" REPORTED_NODEJS_VERSION "/node-v" REPORTED_NODEJS_VERSION ".tar.gz"_s)));
-        Bun::putDirectNamed(vm, release, "headersUrl"_s, jsString(vm, String("https://nodejs.org/download/release/v" REPORTED_NODEJS_VERSION "/node-v" REPORTED_NODEJS_VERSION "-headers.tar.gz"_s)));
-#if CPU(X86_64)
-        Bun::putDirectNamed(vm, release, "libUrl"_s, jsString(vm, String("https://nodejs.org/download/release/v" REPORTED_NODEJS_VERSION "/win-x64/node.lib"_s)));
-#elif CPU(ARM64)
-        Bun::putDirectNamed(vm, release, "libUrl"_s, jsString(vm, String("https://nodejs.org/download/release/v" REPORTED_NODEJS_VERSION "/win-arm64/node.lib"_s)));
-#endif
-        Bun::putDirectNamed(vm, header, "release"_s, release);
-
         // OS info
         Bun::putDirectNamed(vm, header, "osName"_s, jsString(vm, String("Windows_NT"_s)));
 
-        // Windows version info
-        OSVERSIONINFOEXW osvi;
-        ZeroMemory(&osvi, sizeof(OSVERSIONINFOEXW));
-        osvi.dwOSVersionInfoSize = sizeof(OSVERSIONINFOEXW);
+        Bun::putDirectNamed(vm, header, "osRelease"_s, jsString(vm, OwnedString::adopt(Bun__Os__releaseString()).transferToWTFString()));
+        Bun::putDirectNamed(vm, header, "osVersion"_s, jsString(vm, OwnedString::adopt(Bun__Os__version()).transferToWTFString()));
+#if CPU(X86_64)
+        Bun::putDirectNamed(vm, header, "osMachine"_s, jsString(vm, String("x86_64"_s)));
+#elif CPU(ARM64)
+        Bun::putDirectNamed(vm, header, "osMachine"_s, jsString(vm, String("arm64"_s)));
+#endif
 
-        DWORDLONG conditionMask = 0;
-        VER_SET_CONDITION(conditionMask, VER_MAJORVERSION, VER_GREATER_EQUAL);
-        VER_SET_CONDITION(conditionMask, VER_MINORVERSION, VER_GREATER_EQUAL);
-        VER_SET_CONDITION(conditionMask, VER_BUILDNUMBER, VER_GREATER_EQUAL);
-
-        osvi.dwMajorVersion = 10;
-        osvi.dwMinorVersion = 0;
-        osvi.dwBuildNumber = 0;
-
-        if (VerifyVersionInfoW(&osvi, VER_MAJORVERSION | VER_MINORVERSION | VER_BUILDNUMBER, conditionMask)) {
-            Bun::putDirectNamed(vm, header, "osRelease"_s, jsString(vm, String("10.0"_s)));
-        } else {
-            Bun::putDirectNamed(vm, header, "osRelease"_s, jsString(vm, String("6.1"_s)));
-        }
-
-        Bun::putDirectNamed(vm, header, "osVersion"_s, jsString(vm, String("Windows"_s)));
-
-        // Host name
-        {
-            WCHAR hostname[MAX_COMPUTERNAME_LENGTH + 1];
-            DWORD size = static_cast<DWORD>(std::size(hostname));
-            if (GetComputerNameW(hostname, &size)) {
-                Bun::putDirectNamed(vm, header, "host"_s, jsString(vm, String({ reinterpret_cast<const char16_t*>(hostname), static_cast<size_t>(size) })));
-            } else {
-                Bun::putDirectNamed(vm, header, "host"_s, jsEmptyString(vm));
-            }
-        }
+        JSValue host = JSValue::decode(Bun__Os__hostname(globalObject));
+        RETURN_IF_EXCEPTION(scope, {});
+        Bun::putDirectNamed(vm, header, "host"_s, host);
 
         JSValue cpus = JSValue::decode(Bun__Os__createReportCpus(globalObject));
         RETURN_IF_EXCEPTION(scope, {});
         Bun::putDirectNamed(vm, header, "cpus"_s, cpus);
 
-        JSValue networkInterfaces = JSValue::decode(Bun__Os__createReportNetworkInterfaces(globalObject));
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, header, "networkInterfaces"_s, networkInterfaces);
+        if (!process->m_reportSettings.excludeNetwork) {
+            JSValue networkInterfaces = JSValue::decode(Bun__Os__createReportNetworkInterfaces(globalObject));
+            RETURN_IF_EXCEPTION(scope, {});
+            Bun::putDirectNamed(vm, header, "networkInterfaces"_s, networkInterfaces);
+        }
 
         Bun::putDirectNamed(vm, report, "header"_s, header);
         RETURN_IF_EXCEPTION(scope, {});
     }
 
-    // JavaScript stack
-    {
-        JSObject* javascriptStack = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        RETURN_IF_EXCEPTION(scope, {});
+    JSValue javascriptStack = constructReportJavaScriptStack(vm, globalObject, request);
+    RETURN_IF_EXCEPTION(scope, {});
+    Bun::putDirectNamed(vm, report, "javascriptStack"_s, javascriptStack);
 
-        javascriptStack->putDirect(vm, vm.propertyNames->message, jsString(vm, String("Error [ERR_SYNTHETIC]: JavaScript Callstack"_s)), 0);
-
-        WTF::Vector<StackFrame> stackFrames;
-        vm.interpreter.getStackTrace(javascriptStack, stackFrames, 1);
-
-        String name = "Error"_s;
-        String message = "JavaScript Callstack"_s;
-        OrdinalNumber line = OrdinalNumber::beforeFirst();
-        OrdinalNumber column = OrdinalNumber::beforeFirst();
-        WTF::String sourceURL;
-
-        WTF::String stackProperty = Bun::formatStackTrace(
-            vm, globalObject, globalObject, name, message,
-            line, column,
-            sourceURL, stackFrames, nullptr);
-        RETURN_IF_EXCEPTION(scope, {});
-
-        WTF::String stack;
-        size_t firstLine = stackProperty.find('\n');
-        if (firstLine != WTF::notFound) {
-            stack = stackProperty.substring(firstLine + 1);
-        }
-
-        JSArray* stackArray = constructEmptyArray(globalObject, nullptr);
-        RETURN_IF_EXCEPTION(scope, {});
-
-        stack.split('\n', [&](const WTF::StringView& line) {
-            stackArray->push(globalObject, jsString(vm, line.toString().trim(isASCIIWhitespace)));
-            RETURN_IF_EXCEPTION(scope, );
-        });
-        RETURN_IF_EXCEPTION(scope, {});
-
-        javascriptStack->putDirect(vm, vm.propertyNames->stack, stackArray, 0);
-
-        JSObject* errorProperties = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, errorProperties, "code"_s, jsString(vm, String("ERR_SYNTHETIC"_s)));
-        Bun::putDirectNamed(vm, javascriptStack, "errorProperties"_s, errorProperties);
-
-        Bun::putDirectNamed(vm, report, "javascriptStack"_s, javascriptStack);
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-
-    // JavaScript heap
-    {
-        JSObject* heap = constructEmptyObject(globalObject, globalObject->objectPrototype());
-        RETURN_IF_EXCEPTION(scope, {});
-
-        JSObject* heapSpaces = constructEmptyObject(globalObject);
-        Bun::putDirectNamed(vm, heapSpaces, "read_only_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "new_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "old_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "code_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "shared_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "trusted_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "new_large_object_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "large_object_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "code_large_object_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "shared_large_object_space"_s, constructEmptyObject(globalObject));
-        Bun::putDirectNamed(vm, heapSpaces, "trusted_large_object_space"_s, constructEmptyObject(globalObject));
-
-        Bun::putDirectNamed(vm, heap, "totalMemory"_s, jsNumber(WTF::ramSize()));
-        Bun::putDirectNamed(vm, heap, "usedMemory"_s, jsNumber(vm.heap.size()));
-        Bun::putDirectNamed(vm, heap, "memoryLimit"_s, jsNumber(WTF::ramSize()));
-        Bun::putDirectNamed(vm, heap, "heapSpaces"_s, heapSpaces);
-
-        Bun::putDirectNamed(vm, report, "javascriptHeap"_s, heap);
-        RETURN_IF_EXCEPTION(scope, {});
-    }
+    if (!request.isOfWorker)
+        Bun::putDirectNamed(vm, report, "javascriptHeap"_s, constructReportJavaScriptHeap(vm, globalObject));
 
     // Resource usage
     {
         JSObject* resourceUsage = constructEmptyObject(globalObject, globalObject->objectPrototype());
         RETURN_IF_EXCEPTION(scope, {});
+
+        uint64_t freeMemory = Bun__Os__getFreeMemory();
+        Bun::putDirectNamed(vm, resourceUsage, "free_memory"_s, jsNumber(freeMemory));
+        Bun::putDirectNamed(vm, resourceUsage, "total_memory"_s, jsNumber(WTF::ramSize()));
+        Bun::putDirectNamed(vm, resourceUsage, "available_memory"_s, jsNumber(freeMemory));
 
         HANDLE hProcess = GetCurrentProcess();
         PROCESS_MEMORY_COUNTERS_EX pmc;
@@ -272,17 +138,23 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
             double userSeconds = ul_user.QuadPart / 10000000.0;
             double kernelSeconds = ul_kernel.QuadPart / 10000000.0;
 
-            Bun::putDirectNamed(vm, resourceUsage, "userCpuSeconds"_s, jsNumber(userSeconds));
-            Bun::putDirectNamed(vm, resourceUsage, "kernelCpuSeconds"_s, jsNumber(kernelSeconds));
+            putReportCpuUsage(vm, globalObject, resourceUsage, userSeconds, kernelSeconds);
         } else {
-            Bun::putDirectNamed(vm, resourceUsage, "userCpuSeconds"_s, jsNumber(0));
-            Bun::putDirectNamed(vm, resourceUsage, "kernelCpuSeconds"_s, jsNumber(0));
+            putReportCpuUsage(vm, globalObject, resourceUsage, 0, 0);
         }
 
         JSObject* pageFaults = constructEmptyObject(globalObject);
         Bun::putDirectNamed(vm, pageFaults, "IORequired"_s, jsNumber(pmc.PageFaultCount));
         Bun::putDirectNamed(vm, pageFaults, "IONotRequired"_s, jsNumber(0));
         Bun::putDirectNamed(vm, resourceUsage, "pageFaults"_s, pageFaults);
+
+        IO_COUNTERS ioCounters;
+        ZeroMemory(&ioCounters, sizeof(ioCounters));
+        GetProcessIoCounters(hProcess, &ioCounters);
+        JSObject* fsActivity = constructEmptyObject(globalObject);
+        Bun::putDirectNamed(vm, fsActivity, "reads"_s, jsNumber(ioCounters.ReadOperationCount));
+        Bun::putDirectNamed(vm, fsActivity, "writes"_s, jsNumber(ioCounters.WriteOperationCount));
+        Bun::putDirectNamed(vm, resourceUsage, "fsActivity"_s, fsActivity);
 
         Bun::putDirectNamed(vm, report, "resourceUsage"_s, resourceUsage);
         RETURN_IF_EXCEPTION(scope, {});
@@ -324,15 +196,15 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
     RETURN_IF_EXCEPTION(scope, {});
     Bun::putDirectNamed(vm, report, "libuv"_s, libuvArray);
 
-    // Workers (empty for now)
-    JSArray* workersArray = constructEmptyArray(globalObject, nullptr);
+    JSValue workers = constructReportWorkers(vm, globalObject, request);
     RETURN_IF_EXCEPTION(scope, {});
-    Bun::putDirectNamed(vm, report, "workers"_s, workersArray);
+    Bun::putDirectNamed(vm, report, "workers"_s, workers);
 
-    // Environment variables
-    JSObject* env = globalObject->processEnvObject();
-    RETURN_IF_EXCEPTION(scope, {});
-    Bun::putDirectNamed(vm, report, "environmentVariables"_s, env);
+    if (!process->m_reportSettings.excludeEnv) {
+        JSObject* env = globalObject->processEnvObject();
+        RETURN_IF_EXCEPTION(scope, {});
+        Bun::putDirectNamed(vm, report, "environmentVariables"_s, env);
+    }
 
     return report;
 }

@@ -26,6 +26,8 @@
 #include "ConsoleObject.h"
 #include "StrongRootBlock.h"
 #include "IsolatedModuleCache.h"
+#include "GCPerformanceEntries.h"
+#include "DOMExceptionBinding.h"
 
 namespace WebCore {
 using namespace JSC;
@@ -120,6 +122,9 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 
     vm->clientData = clientData; // ~VM deletes this pointer.
     clientData->m_normalWorld = DOMWrapperWorld::create(*vm);
+    // A worker does it with its own limits, before it runs script.
+    if (workerKind == WorkerKind::None)
+        Bun::applyResourceLimits(*vm, {});
 
     vm->heap.addMarkingConstraint(makeUnique<WebCore::DOMGCOutputConstraint>(*vm, clientData->heapData()));
 
@@ -268,9 +273,10 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
     deleteSubspaceTable<JSC::GCClient::IsoSubspace>(this);
 }
 
-void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
+void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+    Bun::reconcileStacksOfDOMExceptionsAtGCEnd(vm, collectionScope);
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

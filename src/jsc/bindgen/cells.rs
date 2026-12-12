@@ -311,6 +311,25 @@ impl WeakValue {
     }
 }
 
+impl<'a> JsHeap<'a> {
+    /// An object for native code to keep in place of `value`. It keeps `value` alive only while `owner` is alive.
+    pub fn create_ephemeron(
+        &self,
+        owner: JsLocal<'a, JSObject>,
+        value: JsLocal<'a, JSObject>,
+    ) -> JsLocal<'a, JSObject> {
+        JSC__JSWeakMap__createEphemeron(self, owner, value)
+    }
+
+    /// `None` once the value has been collected.
+    pub fn value_of_ephemeron(
+        &self,
+        ephemeron: JsLocal<'a, JSObject>,
+    ) -> Option<JsLocal<'a, JSObject>> {
+        JSC__JSWeakMap__valueOfEphemeron(ephemeron).get()
+    }
+}
+
 /// A `JSC::JSCellButterfly`: a fixed number of slots, each for a `T`.
 pub struct Slots<T>(PhantomData<fn(T) -> T>);
 
@@ -376,6 +395,14 @@ unsafe extern "C" {
     fn JSC__WeakImpl__allocate(cell: JSValue) -> OwnedWeakImpl;
     fn JSC__WeakImpl__get(weak: NonNull<WeakImpl>) -> JSValue;
     fn JSC__WeakImpl__deallocate(weak: NonNull<WeakImpl>);
+    safe fn JSC__JSWeakMap__createEphemeron<'a>(
+        heap: &JsHeap<'a>,
+        owner: JsLocal<'a, JSObject>,
+        value: JsLocal<'a, JSObject>,
+    ) -> JsLocal<'a, JSObject>;
+    safe fn JSC__JSWeakMap__valueOfEphemeron<'a>(
+        ephemeron: JsLocal<'a, JSObject>,
+    ) -> OrEmpty<JsLocal<'a, JSObject>>;
     safe fn JSC__JSCellButterfly__tryCreate(heap: &JsHeap<'_>, count: u32) -> JSValue;
     fn JSC__JSCellButterfly__length(slots: JSValue) -> u32;
     fn JSC__JSCellButterfly__get(slots: JSValue, index: u32) -> JSValue;
@@ -414,6 +441,11 @@ impl<'a> DirectValue<'a> {
     #[inline]
     pub fn downcast<U: JsCellClass>(self) -> Option<JsLocal<'a, U>> {
         U::is_instance(self.0).then(|| JsLocal::from_raw(self.0))
+    }
+
+    #[inline]
+    pub fn symbol(self) -> Option<JsLocal<'a>> {
+        (!self.is_empty() && self.0.is_symbol()).then(|| JsLocal::from_raw(self.0))
     }
 
     #[inline]

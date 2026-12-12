@@ -1,20 +1,23 @@
-// Bridge between node:async_hooks createHook() and the process.nextTick
-// queue (builtins/ProcessObjectInternals.ts). Enabled `init` hooks are pushed
-// into `tickInitHooks` so the nextTick hot path pays only an array-length
-// check when no hook is enabled.
+// What process.nextTick and the modules that own a resource need of async_hooks before anybody asks for it.
 //
-// The array identity must stay stable (push/splice only, never reassign):
-// the nextTick closure captures it once at setup.
-//
-// Currently only TickObject `init` events are delivered (enough for
-// console.log/stream.write tick-coalescing tests); promise, timer and native
-// resource events are still unimplemented.
+// internal/async_hooks pushes its function into `tickInitHooks` when it starts to track resources, so nextTick pays an array-length check until then.
+// The array identity must stay stable: the nextTick closure captures it once at setup.
 const tickInitHooks: Array<(asyncId: number, type: string, triggerAsyncId: number, resource: object) => void> = [];
-let nextAsyncId = 1;
+
+const running: { tickToRun: ((tock: any) => any) | undefined; lastAsyncId: number } = {
+  tickToRun: undefined,
+  lastAsyncId: 1,
+};
 
 export default {
   tickInitHooks,
+  running,
   newAsyncId() {
-    return ++nextAsyncId;
+    return ++running.lastAsyncId;
+  },
+  symbols: {
+    owner_symbol: Symbol("owner_symbol"),
+    async_id_symbol: Symbol("async_id_symbol"),
+    trigger_async_id_symbol: Symbol("trigger_async_id_symbol"),
   },
 };

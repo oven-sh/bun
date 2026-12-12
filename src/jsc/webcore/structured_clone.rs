@@ -7,15 +7,17 @@ use bun_core::RacyBytes;
 
 use bun_removable_features::{removable_body, removable_body_behind_value};
 
+use super::envelope::Envelope;
 use super::transfer_list;
 use crate::bindgen::{self, BufferSource, Error, IntoError, JsHeap, JsLocal, JsScope};
 use crate::generated_bindgen::structured_clone::CloneContext as Context;
 use crate::js_array_buffer::SharedBytesAs;
+use crate::js_object::Enumerable;
 use crate::virtual_machine::VirtualMachine;
-use crate::webcore::MessagePortRef;
+use crate::webcore::DOMException;
 use crate::{
-    DOMExceptionCode, JSArray, JSArrayBuffer, JSArrayBufferView, JSObject, JsError, MarkedList,
-    SerializeFor, Stopped,
+    BuiltinName, DOMExceptionCode, ErrorCode, JSArray, JSArrayBuffer, JSArrayBufferView, JSObject,
+    JSString, JsError, MarkedList, SerializeFor, Stopped, WeakDomContext,
 };
 
 #[path = "structured_clone/copier.rs"]
@@ -34,12 +36,15 @@ mod names;
 mod serializer;
 #[path = "structured_clone/table.rs"]
 mod table;
+#[path = "structured_clone/transferable.rs"]
+mod transferable;
 #[path = "structured_clone/value.rs"]
 mod value;
 
 use message::Attachments;
 pub(crate) use message::{Message, TransferList, each_in};
 use serializer::{Dialect, Request};
+pub(crate) use transferable::{is_js_transferable, port_of};
 
 /// As wide as a value, so that a `Result` of either fits two registers.
 #[repr(u64)]
@@ -58,7 +63,9 @@ pub(crate) enum Failure {
     Invalid,
     Unspecified,
     DataClone,
+    Uncloneable,
     Untransferable,
+    BufferIsDetached,
     BufferListedTwice,
     BufferOfWasmMemory,
     BufferDetachedMeanwhile,
@@ -67,6 +74,8 @@ pub(crate) enum Failure {
     PortIsGone,
     PortIsSource,
     InvalidTransferable,
+    NestedListedTwice,
+    NotForVmContext,
 }
 
 impl From<JsError> for Failure {
@@ -102,8 +111,11 @@ impl<'a> IntoError<'a> for Failure {
             Self::BufferOfWasmMemory => {
                 return heap.type_error(format_args!("Cannot transfer a WebAssembly.Memory"));
             }
+            Self::NotForVmContext => return not_for_vm_context(heap),
             Self::DataClone => "",
-            Self::Untransferable => "Cannot transfer object marked as untransferable",
+            Self::Uncloneable => "Cannot clone object of unsupported type.",
+            Self::Untransferable => "Cannot transfer object of unsupported type.",
+            Self::BufferIsDetached => "An ArrayBuffer is detached and could not be cloned.",
             Self::BufferListedTwice => "Transfer list contains duplicate ArrayBuffer",
             Self::BufferDetachedMeanwhile => {
                 "ArrayBuffer in transfer list was detached during serialization"
@@ -115,12 +127,33 @@ impl<'a> IntoError<'a> for Failure {
             Self::PortIsGone => "MessagePort in transfer list is already detached",
             Self::PortIsSource => "Transfer list contains source port",
             Self::InvalidTransferable => "Found invalid value in transferList.",
+            Self::NestedListedTwice => "The transfer list is invalid.",
         };
         heap.dom_exception(DOMExceptionCode::DataCloneError, format_args!("{message}"))
     }
 }
 
+/// `error_with_code` makes its errors in the realm of the thread.
+fn not_for_vm_context<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+    let error = heap.create_error(format_args!(
+        "A message object could not be deserialized successfully in the target vm.Context"
+    ));
+    if let Some(error) = error.downcast::<JSObject>() {
+        let code = heap.create_latin1_string(b"ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE");
+        error.define(heap, BuiltinName::code, code, Enumerable::Yes);
+    }
+    Error::from_value(error)
+}
+
 impl Failure {
+    /// `message` is no rope.
+    #[cold]
+    fn throw_data_clone_error<'a>(cx: &mut JsScope<'a>, message: JsLocal<'a, JSString>) -> Self {
+        let code = DOMExceptionCode::DataCloneError as u8;
+        let exception = DOMException::create_with_code(&cx.heap, code, message);
+        (Error::from_value(exception.as_value()).into_js_error(cx.global())).into()
+    }
+
     /// As [`JsScope::catch`].
     #[cold]
     pub(crate) fn catch(self, cx: &mut JsScope<'_>) -> core::result::Result<(), Stopped> {
@@ -162,6 +195,10 @@ impl Purpose {
 
     fn has_blobs(self) -> bool {
         !self.crosses_processes
+    }
+
+    fn has_transferables(self) -> bool {
+        self.context == Context::WorkerPostMessage && !self.leaves_memory()
     }
 
     fn leaves_memory(self) -> bool {
@@ -277,13 +314,18 @@ fn clone_through_message<'a>(
 ) -> Result<JsLocal<'a>> {
     let mut message = Message::empty();
     message.write(cx, value, purpose, transfer_list)?;
-    let is_port = |it: JsLocal<'a, JSObject>| it.as_wrapper::<MessagePortRef>().is_some();
     let ports = each_in(transfer_list).enumerate();
     let ports: Vec<_> = ports
-        .filter_map(|it| is_port(it.1).then_some(it.0))
+        .filter_map(|it| port_of(&cx.heap, it.1).map(|_| it.0))
         .collect();
-    let port_at = |index: usize| Some(transfer_list?.get(*ports.get(index)?)?.as_value());
-    message.consume(&cx.heap, Some(&port_at))
+    let port_at =
+        |_: &JsHeap<'a>, index: usize| Some(transfer_list?.get(*ports.get(index)?)?.as_value());
+    message.consume(cx, Some(&port_at))
+}
+
+/// As `structuredClone(value)`, but nothing is shared and no script takes part.
+pub(crate) fn copy<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<JsLocal<'a>> {
+    clone_through_message(cx, value, Purpose::COPY, None)
 }
 
 #[inline]
@@ -302,16 +344,22 @@ pub(crate) fn structured_clone<'a>(
     options: JsLocal<'a>,
 ) -> bindgen::Result<'a, JsLocal<'a>> {
     let Some(value) = value else {
-        return Err((cx.heap).type_error(format_args!("structuredClone requires 1 argument")));
+        // As Node words it.
+        let message =
+            format_args!("The \"The value argument must be specified\" argument must be specified");
+        return Err(cx.heap.error_with_code(ErrorCode::MISSING_ARGS, message));
     };
     let copy = if options.is_undefined_or_null() {
         clone(cx, value)
     } else {
         MarkedList::scope(|list| {
-            transfer_list::read_options(cx, options, list)?;
+            transfer_list::read_for_structured_clone(cx, options, list)?;
             bindgen::Result::Ok(match transfer_list::unless_empty(list) {
                 None => clone(cx, value),
-                list => clone_through_message(cx, value, Purpose::POST_MESSAGE, list),
+                list => Envelope::new(cx, value, list).and_then(|envelope| {
+                    let context = WeakDomContext::current(&cx.heap);
+                    envelope.into_value(cx, &context)
+                }),
             })
         })?
     };

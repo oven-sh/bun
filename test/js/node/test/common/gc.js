@@ -1,9 +1,68 @@
 'use strict';
 
 const wait = require('timers/promises').setTimeout;
+const assert = require('assert');
+const common = require('../common');
+// TODO(joyeecheung): rewrite checkIfCollectable to use this too.
+const { setImmediate: setImmediatePromisified } = require('timers/promises');
+const gcTrackerMap = new WeakMap();
+const gcTrackerTag = 'NODE_TEST_COMMON_GC_TRACKER';
 
-// TODO(joyeecheung): merge ongc.js and gcUntil from common/index.js
-// into this.
+/**
+ * Installs a garbage collection listener for the specified object.
+ * Uses async_hooks for GC tracking, which may affect test functionality.
+ * A full setImmediate() invocation passes between a global.gc() call and the listener being invoked.
+ * @param {object} obj - The target object to track for garbage collection.
+ * @param {object} gcListener - The listener object containing the ongc callback.
+ * @param {Function} gcListener.ongc - The function to call when the target object is garbage collected.
+ */
+function onGC(obj, gcListener) {
+  const async_hooks = require('async_hooks');
+
+  const onGcAsyncHook = async_hooks.createHook({
+    init: common.mustCallAtLeast(function(id, type) {
+      if (this.trackedId === undefined) {
+        assert.strictEqual(type, gcTrackerTag);
+        this.trackedId = id;
+      }
+    }),
+    destroy(id) {
+      assert.notStrictEqual(this.trackedId, -1);
+      if (id === this.trackedId) {
+        this.gcListener.ongc();
+        onGcAsyncHook.disable();
+      }
+    },
+  }).enable();
+  onGcAsyncHook.gcListener = gcListener;
+
+  gcTrackerMap.set(obj, new async_hooks.AsyncResource(gcTrackerTag));
+  obj = null;
+}
+
+/**
+ * Repeatedly triggers garbage collection until a specified condition is met or a maximum number of attempts is reached.
+ * This utility must be run in a Node.js instance that enables --expose-gc.
+ * @param {string|Function} [name] - Optional name, used in the rejection message if the condition is not met.
+ * @param {Function} condition - A function that returns true when the desired condition is met.
+ * @param {number} maxCount - Maximum number of garbage collections that should be tried.
+ * @param {object} gcOptions - Options to pass into the global gc() function.
+ * @returns {Promise} A promise that resolves when the condition is met, or rejects after 10 failed attempts.
+ */
+async function gcUntil(name, condition, maxCount = 10, gcOptions) {
+  for (let count = 0; count < maxCount; ++count) {
+    await setImmediatePromisified();
+    if (gcOptions) {
+      await global.gc(gcOptions);
+    } else {
+      await global.gc();  // Passing in undefined is not the same as empty.
+    }
+    if (condition()) {
+      return;
+    }
+  }
+  throw new Error(`Test ${name} failed`);
+}
 
 // This function can be used to check if an object factor leaks or not,
 // but it needs to be used with care:
@@ -120,96 +179,10 @@ async function checkIfCollectableByCounting(fn, ctor, count, waitTime = 20) {
   throw new Error(`${name} cannot be collected`);
 }
 
-// Upstream Node's onGC uses async_hooks (AsyncResource + destroy hook) with the
-// documented contract "a full setImmediate() invocation passes between a
-// global.gc() call and the listener being invoked". Bun's async_hooks does not
-// fire destroy on GC, so this shim uses a WeakRef checked synchronously by the
-// --expose-gc shim (common/index.js) right after Bun.gc(true): releaseWeakRefs
-// clears [[KeptAlive]] (so entries added by new WeakRef() / an earlier deref()
-// don't survive the collection), then one more collection+sweep fires ongc()
-// for any ref that cleared. No async hop, so the one-setImmediate contract
-// holds regardless of concurrent-task-queue vs setImmediate ordering
-// (test-net-connect-memleak.js saw the FR callback land after the check on the
-// CI linux-x64 binary only). The sweep is NOT scheduled from onGC(): polling
-// deref() on still-live targets each tick chained [[KeptAlive]] across the
-// getAll loop in test-gc-http-client-connaborted and the last request never
-// became collectable on that same CI binary.
-var onGCPending = [];
-function onGCSweep() {
-  for (let i = onGCPending.length - 1; i >= 0; i--) {
-    if (onGCPending[i].ref.deref() === undefined) {
-      const { ongc } = onGCPending[i];
-      onGCPending.splice(i, 1);
-      ongc();
-    }
-  }
-}
-function onGCSweepSync(releaseWeakRefs, collect) {
-  if (onGCPending.length === 0) return;
-  // [[KeptAlive]] (from new WeakRef()/deref()) would otherwise hold targets
-  // through the collection below.
-  releaseWeakRefs();
-  collect(true);
-  onGCSweep();
-  // A target whose retention chain drops on the next turn (the TLS socket's
-  // secureConnect listener in test-tls-connect-memleak) is not collectable
-  // yet; one nextTick later it is, and nextTick drains before setImmediate.
-  if (onGCPending.length > 0) process.nextTick(() => {
-    releaseWeakRefs();
-    collect(true);
-    onGCSweep();
-  });
-}
-
-var finalizationRegistry = new FinalizationRegistry(heldValue => {
-  heldValue.ongc();
-})
-
-function onGC(value, holder) {
-  if (holder?.ongc) {
-    let fired = false;
-    const ongc = () => { if (fired) return; fired = true; holder.ongc(); };
-    onGCPending.push({ ref: new WeakRef(value), ongc });
-    finalizationRegistry.register(value, { ongc });
-  }
-}
-
-/**
- * Repeatedly triggers garbage collection until a specified condition is met or a maximum number of attempts is reached.
- * @param {string|Function} [name] - Optional name, used in the rejection message if the condition is not met.
- * @param {Function} condition - A function that returns true when the desired condition is met.
- * @returns {Promise} A promise that resolves when the condition is met, or rejects after 10 failed attempts.
- */
-function gcUntil(name, condition) {
-  if (typeof name === 'function') {
-    condition = name;
-    name = undefined;
-  }
-  return new Promise((resolve, reject) => {
-    let count = 0;
-    function gcAndCheck() {
-      setImmediate(() => {
-        count++;
-        global.gc();
-        if (condition()) {
-          resolve();
-        } else if (count < 10) {
-          gcAndCheck();
-        } else {
-          reject(name === undefined ? undefined : 'Test ' + name + ' failed');
-        }
-      });
-    }
-    gcAndCheck();
-  });
-}
-
-
 module.exports = {
   checkIfCollectable,
   runAndBreathe,
   checkIfCollectableByCounting,
   onGC,
-  onGCSweepSync,
   gcUntil,
 };

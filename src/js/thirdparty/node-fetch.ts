@@ -256,7 +256,8 @@ async function fetch(
 // https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/index.js#L70-L217
 function toNodeFetchError(error) {
   // An abort with a reason of its own, such as AbortSignal.timeout(), keeps rejecting with that reason.
-  if (error instanceof DOMException) return error.name === "AbortError" ? new AbortError(error.message) : error;
+  if (error instanceof DOMException)
+    return error.name === "AbortError" ? new AbortError("The operation was aborted.") : error;
   // Native fetch() sets a numeric `errno` on a request that failed, and none on a bad argument.
   if (!(error instanceof TypeError) || typeof (error as any).errno !== "number") return error;
   const { code, path } = error as any;

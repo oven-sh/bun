@@ -370,6 +370,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn named_variable(&mut self, symbol: SymbolId) -> NamedVariable {
         match self.types.positions.named_variables.get(symbol) {
             Some(named) => named,

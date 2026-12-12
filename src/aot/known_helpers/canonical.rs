@@ -136,6 +136,7 @@ pub(super) fn canonical_function(
 }
 
 impl Writer<'_, '_> {
+    #[optimize(speed)]
     fn is_stopped(&mut self) -> bool {
         self.is_unsupported |=
             self.found.bytes.len() > self.input.max_bytes || !self.may_become_known();
@@ -166,6 +167,7 @@ impl Writer<'_, '_> {
         self.found.bytes.push(byte);
     }
 
+    #[optimize(speed)]
     fn number(&mut self, number: u32) {
         for byte in number.to_le_bytes() {
             self.found.bytes.push(byte);

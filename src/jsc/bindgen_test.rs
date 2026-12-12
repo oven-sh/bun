@@ -1425,7 +1425,7 @@ impl TestMemberFunctions {
     }
 
     pub(crate) fn length_of(text: JsLocal<'_, JSString>) -> u32 {
-        text.latin1().map_or(0, |it| it.characters().len() as u32)
+        (text.to_js().as_string()).map_or(0, |it| it.length() as u32)
     }
 
     pub(crate) fn itself<'a>(

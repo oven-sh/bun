@@ -5,6 +5,7 @@ use std::rc::Rc;
 use bun_core::WTFString;
 
 use super::performance::Performance;
+use super::performance_resource_timing::{Attributes, PerformanceResourceTiming};
 use super::structured_clone::{Message, Purpose};
 use super::transfer_list::type_error;
 use crate::bindgen::{
@@ -13,6 +14,7 @@ use crate::bindgen::{
 use crate::generated_bindgen::performance::{
     PerformanceEntryJSON, PerformanceEntryType as EntryType, PerformanceMarkOptions,
     UserTimingJSON, js_PerformanceEntry as js, js_PerformanceMark, js_PerformanceMeasure,
+    js_PerformanceResourceTiming,
 };
 use crate::js_object::Inherited;
 use crate::js_ref::JsCellRefExt as _;
@@ -41,7 +43,12 @@ impl core::ops::Deref for PerformanceEntryRef {
 
 pub(super) type Object<'a> = JsWrapper<'a, PerformanceEntryRef>;
 pub(super) type Name<'a> = JsLocal<'a, JSAtomString>;
-type Detail = Option<Box<Message>>;
+
+enum Detail {
+    None,
+    Value(Box<Message>),
+    Resource(Box<Attributes>),
+}
 
 impl EntryType {
     pub(super) fn parse<'a>(heap: &JsHeap<'a>, name: Name<'a>) -> Option<Self> {
@@ -51,14 +58,36 @@ impl EntryType {
     }
 }
 
+pub(super) fn clone_value<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+) -> Result<'a, Box<Message>> {
+    let mut message = Box::new(Message::empty());
+    (message.write(cx, value, Purpose::COPY, None))
+        .map_err(|failure| failure.into_error(&cx.heap))?;
+    Ok(message)
+}
+
 fn clone_detail<'a>(cx: &mut JsScope<'a>, detail: JsLocal<'a>) -> Result<'a, Detail> {
     if detail.is_undefined_or_null() {
-        return Ok(None);
+        return Ok(Detail::None);
     }
-    let mut message = Box::new(Message::empty());
-    (message.write(cx, detail, Purpose::COPY, None))
-        .map_err(|failure| failure.into_error(&cx.heap))?;
-    Ok(Some(message))
+    clone_value(cx, detail).map(Detail::Value)
+}
+
+/// What is no number is taken if it converts to one, and has Node's error if not.
+fn start_time_of_mark<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, f64> {
+    if value.is_undefined() {
+        return Ok(Performance::now());
+    }
+    let time = value.to_js().to_number(cx.global())?;
+    if time.is_finite() {
+        Ok(time)
+    } else if value.to_js().is_number() {
+        Err((cx.heap).type_error(format_args!("The provided value is non-finite")))
+    } else {
+        Err((cx.throw_invalid_arg_type(c"startTime", c"number", value)).into())
+    }
 }
 
 impl PerformanceEntry {
@@ -78,7 +107,7 @@ impl PerformanceEntry {
         name: Name<'a>,
         options: &PerformanceMarkOptions<'a>,
     ) -> Result<'a, Rc<Self>> {
-        let time = options.start_time.unwrap_or_else(Performance::now);
+        let time = start_time_of_mark(cx, options.start_time)?;
         if time < 0.0 {
             return Err(type_error(&cx.heap));
         }
@@ -95,6 +124,23 @@ impl PerformanceEntry {
     ) -> Result<'a, Rc<Self>> {
         let detail = clone_detail(cx, detail)?;
         Ok(Self::new(name, EntryType::Measure, start, end, detail))
+    }
+
+    pub(super) fn new_resource(
+        url: Name<'_>,
+        start: f64,
+        end: f64,
+        attributes: Box<Attributes>,
+    ) -> Rc<Self> {
+        let detail = Detail::Resource(attributes);
+        Self::new(url, EntryType::Resource, start, end, detail)
+    }
+
+    pub(super) fn attributes(&self) -> Option<&Attributes> {
+        match &self.detail {
+            Detail::Resource(attributes) => Some(attributes),
+            _ => None,
+        }
     }
 
     pub(super) fn kind(&self) -> EntryType {
@@ -115,16 +161,22 @@ impl PerformanceEntry {
     }
 
     pub(super) fn memory_cost(&self) -> usize {
-        let detail = self.detail.as_ref().map_or(0, |it| it.memory_cost());
+        let detail = match &self.detail {
+            Detail::None => 0,
+            Detail::Value(value) => value.memory_cost(),
+            Detail::Resource(_) => size_of::<Attributes>(),
+        };
         size_of::<Self>() + self.name.byte_length() + detail
     }
 
     fn create_object<'a>(this: Rc<Self>, realm: &JsHeap<'a>) -> Object<'a> {
         let (kind, this) = (this.kind, PerformanceEntryRef(this));
-        let object = if kind == EntryType::Mark {
-            js_PerformanceMark::create(realm, this, PerformanceMark).base()
-        } else {
-            js_PerformanceMeasure::create(realm, this, PerformanceMeasure).base()
+        let object = match kind {
+            EntryType::Mark => js_PerformanceMark::create(realm, this, PerformanceMark).base(),
+            EntryType::Resource => {
+                js_PerformanceResourceTiming::create(realm, this, PerformanceResourceTiming).base()
+            }
+            _ => js_PerformanceMeasure::create(realm, this, PerformanceMeasure).base(),
         };
         object.set_js_ref_weak();
         object
@@ -152,28 +204,28 @@ impl PerformanceEntry {
         })
     }
 
-    fn detail<'a>(this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
-        if let Some(detail) = js::detail(this, heap) {
+    fn detail<'a>(this: Object<'a>, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
+        if let Some(detail) = js::detail(this, &cx.heap) {
             return Ok(detail);
         }
         let detail = match &this.payload_guard().detail {
-            Some(detail) => (detail.read(heap)).map_err(|failure| failure.into_error(heap))?,
-            None => JsLocal::NULL,
+            Detail::Value(it) => (it.read(cx)).map_err(|failure| failure.into_error(&cx.heap))?,
+            _ => JsLocal::NULL,
         };
-        js::set_detail(this, heap, detail);
+        js::set_detail(this, &cx.heap, detail);
         Ok(detail)
     }
 
-    fn to_json_with_detail<'a>(this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
+    fn to_json_with_detail<'a>(this: Object<'a>, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
         let entry = this.payload_guard();
         UserTimingJSON {
-            name: entry.get_name(this, heap)?,
+            name: entry.get_name(this, &cx.heap)?,
             entry_type: entry.kind,
             start_time: entry.start_time,
             duration: entry.duration,
-            detail: Self::detail(this, heap)?,
+            detail: Self::detail(this, cx)?,
         }
-        .into_js(heap)
+        .into_js(&cx.heap)
     }
 
     // ── bindings ──
@@ -291,17 +343,17 @@ impl PerformanceMark {
     pub(crate) fn get_detail<'a>(
         &self,
         this: JsWrapper<'a, Self>,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        PerformanceEntry::detail(this.base(), heap)
+        PerformanceEntry::detail(this.base(), cx)
     }
 
     pub(crate) fn to_json<'a>(
         &self,
         this: JsWrapper<'a, Self>,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        PerformanceEntry::to_json_with_detail(this.base(), heap)
+        PerformanceEntry::to_json_with_detail(this.base(), cx)
     }
 }
 
@@ -312,34 +364,17 @@ impl PerformanceMeasure {
     pub(crate) fn get_detail<'a>(
         &self,
         this: JsWrapper<'a, Self>,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        PerformanceEntry::detail(this.base(), heap)
+        PerformanceEntry::detail(this.base(), cx)
     }
 
     pub(crate) fn to_json<'a>(
         &self,
         this: JsWrapper<'a, Self>,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        PerformanceEntry::to_json_with_detail(this.base(), heap)
-    }
-}
-
-/// Nothing makes one.
-pub enum PerformanceResourceTiming {}
-
-impl PerformanceResourceTiming {
-    pub(crate) fn get_never<T>(&self) -> T {
-        match *self {}
-    }
-
-    pub(crate) fn get_server_timing<'a>(&self, _: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArray>> {
-        match *self {}
-    }
-
-    pub(crate) fn to_json<'a>(&self, _: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSObject>> {
-        match *self {}
+        PerformanceEntry::to_json_with_detail(this.base(), cx)
     }
 }
 

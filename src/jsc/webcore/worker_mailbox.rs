@@ -12,6 +12,7 @@ use super::envelope::{Envelope, Queue};
 use super::error_event::ErrorEvent;
 use super::event_target::{EventTarget, Target};
 use super::global_scope::GlobalScope;
+use super::message_event::MessageEvent;
 use super::message_port::MESSAGES_PER_TURN;
 use super::structured_clone::{Message, Purpose};
 use crate::bindgen::{JsHeap, JsLocal, JsScope};
@@ -78,7 +79,13 @@ pub(super) fn drain<'a>(
             envelope.discard();
             continue;
         };
-        let event = envelope.into_event(cx, context)?;
+        let event = match envelope.into_event(cx, context) {
+            Ok(event) => event,
+            Err(failure) => {
+                failure.catch(cx)?;
+                MessageEvent::create(&cx.heap, EventName::MessageError, JsLocal::NULL).base()
+            }
+        };
         EventTarget::fire(target, cx, event)?;
         // Only that realm has a queue for `process.nextTick()`.
         JsScope::of(VirtualMachine::get().global(), |cx| cx.drain_microtasks())?;
@@ -87,15 +94,18 @@ pub(super) fn drain<'a>(
 
 #[derive(Clone, Copy)]
 pub(super) enum Question {
-    HeapSnapshot,
+    HeapSnapshot { exposes_numeric_values: bool },
     HeapStatistics,
     StartCpuProfile,
     StopCpuProfile,
+    StartHeapProfile { interval: usize, stack_depth: u32 },
+    StopHeapProfile,
     CpuUsage,
 }
 
 pub(super) enum Answer {
     Nothing,
+    Boolean(bool),
     Text(BunString),
     HeapStatistics {
         size: usize,
@@ -111,7 +121,12 @@ pub(super) const EMPTY_CPU_PROFILE: &str =
 impl Question {
     fn answer(self, vm: &crate::VM) -> Answer {
         match self {
-            Self::HeapSnapshot => Answer::Text(bun_heap_profiler::generate_heap_snapshot_v8(vm)),
+            Self::HeapSnapshot {
+                exposes_numeric_values,
+            } => Answer::Text(bun_heap_profiler::generate_heap_snapshot_v8(
+                vm,
+                exposes_numeric_values,
+            )),
             Self::HeapStatistics => Answer::HeapStatistics {
                 size: vm.heap_size(),
                 capacity: vm.heap_capacity(),
@@ -129,6 +144,13 @@ impl Question {
                 let profile = profile.filter(|it| !it.is_empty());
                 Answer::Text(profile.unwrap_or_else(|| BunString::static_(EMPTY_CPU_PROFILE)))
             }
+            Self::StartHeapProfile {
+                interval,
+                stack_depth,
+            } => Answer::Boolean(bun_heap_profiler::start_sampling(vm, interval, stack_depth)),
+            Self::StopHeapProfile => Some(bun_heap_profiler::stop_sampling(vm))
+                .filter(|it| !it.is_empty())
+                .map_or(Answer::Boolean(false), Answer::Text),
             Self::CpuUsage => Answer::CpuUsage(bun_sys::thread_cpu_usage().unwrap_or_default()),
         }
     }
@@ -148,6 +170,8 @@ pub(crate) enum ErrorReport {
     },
     /// The heap of the worker is full, so the parent makes the error.
     OutOfMemory,
+    /// The same, by `resourceLimits` or `--max-old-space-size`.
+    HeapSizeLimit,
     /// The thread was to start after the constructor had returned.
     FailedToStart,
     /// The thread has no event loop. It holds the name of the errno.
@@ -236,11 +260,7 @@ impl Mailbox {
     // ── for the worker ──
 
     fn post_to_parent(&self, news: ToParent) {
-        let task = Box::new(ToParentTask {
-            worker_id: self.worker_id,
-            news,
-            node: ConcurrentTask::default(),
-        });
+        let task = ToParentTask::new(self.worker_id, news);
         drop(self.parent.post_intrusive(task, |it| &mut it.node));
     }
 
@@ -348,6 +368,8 @@ pub(super) enum ToParent {
     Messages,
     Error(ErrorReport),
     Answer(u64, Answer),
+    /// From the parent itself: the worker has no thread.
+    NoScript(BunString),
     Destroyed {
         exit_code: i32,
         stopped_by_parent: bool,
@@ -358,6 +380,17 @@ pub struct ToParentTask {
     pub(super) worker_id: u32,
     pub(super) news: ToParent,
     node: ConcurrentTask,
+}
+
+impl ToParentTask {
+    pub(super) fn new(worker_id: u32, news: ToParent) -> Box<Self> {
+        let node = ConcurrentTask::default();
+        Box::new(Self {
+            worker_id,
+            news,
+            node,
+        })
+    }
 }
 
 impl BoxedTask for ToParentTask {

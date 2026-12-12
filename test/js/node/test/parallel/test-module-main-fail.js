@@ -11,9 +11,8 @@ for (const entryPoint of entryPoints) {
     execFileSync(node, [entryPoint], { stdio: 'pipe' });
   } catch (e) {
     const error = e.toString();
-    // assert.match(error, /MODULE_NOT_FOUND/);
-    // assert.match(error, /Cannot find module/);
-    assert.match(error, /not found/);
+    assert.match(error, /MODULE_NOT_FOUND/);
+    assert.match(error, /Cannot find module/);
     assert(error.includes(entryPoint));
     continue;
   }

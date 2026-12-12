@@ -5,12 +5,33 @@
 #include "JavaScriptCore/VM.h"
 #include "JavaScriptCore/VMTraps.h"
 #include "JavaScriptCore/VMTrapsInlines.h"
+#include "JavaScriptCore/LazyClassStructure.h"
+#include "JavaScriptCore/LazyClassStructureInlines.h"
 #include "JavaScriptCore/TypeError.h"
+#include "JavaScriptCore/JSWebAssemblyModule.h"
+#include "JavaScriptCore/WebAssemblyModuleConstructor.h"
+#include "JavaScriptCore/WebAssemblyModulePrototype.h"
 #include "BunClientData.h"
+#include "NodeCommandLine.h"
 
 namespace Bun {
 
 using namespace JSC;
+
+void GlobalScope::finishCreation(JSC::VM& vm)
+{
+    Base::finishCreation(vm);
+    ASSERT(inherits(info()));
+
+    // Without %AbstractModuleSource%, which a compiled program does not have.
+    if (!Bun__pretendsToBeNode) {
+        m_webAssemblyModuleStructure.initLater([](LazyClassStructure::Initializer& init) {
+            init.setPrototype(WebAssemblyModulePrototype::create(init.vm, init.global, WebAssemblyModulePrototype::createStructure(init.vm, init.global, init.global->objectPrototype())));
+            init.setStructure(JSWebAssemblyModule::createStructure(init.vm, init.global, init.prototype));
+            init.setConstructor(WebAssemblyModuleConstructor::create(init.vm, WebAssemblyModuleConstructor::createStructure(init.vm, init.global, init.global->functionPrototype()), uncheckedDowncast<WebAssemblyModulePrototype>(init.prototype)));
+        });
+    }
+}
 
 bool GlobalScope::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {

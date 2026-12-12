@@ -168,6 +168,7 @@ impl DateHeaderTimer {
 /// Samples the event loop for every enabled `monitorEventLoopDelay()` histogram of this thread, with one timer.
 pub(crate) struct EventLoopDelayMonitor {
     enabled: UnsafeCell<Vec<EnabledInterval>>,
+    per_iteration: UnsafeCell<Vec<EnabledIteration>>,
     pub(crate) event_loop_timer: EventLoopTimer,
 }
 
@@ -177,10 +178,19 @@ struct EnabledInterval {
     next: Timespec,
 }
 
+/// https://github.com/nodejs/node/blob/v26.12.1/src/histogram.cc#L2746
+struct EnabledIteration {
+    interval: std::rc::Weak<Interval>,
+    after_poll_ns: u64,
+    before_poll_ns: u64,
+    timeout_ns: Option<u64>,
+}
+
 impl Default for EventLoopDelayMonitor {
     fn default() -> Self {
         Self {
             enabled: UnsafeCell::default(),
+            per_iteration: UnsafeCell::default(),
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::EventLoopDelayMonitor),
         }
     }
@@ -189,6 +199,16 @@ impl Default for EventLoopDelayMonitor {
 impl EventLoopDelayMonitor {
     pub(crate) fn enable(&self, interval: &Rc<Interval>) {
         let now = Timespec::now(TimespecMockMode::ForceRealTime);
+        if interval.sample_per_iteration {
+            // SAFETY: JS thread; the borrow ends at this statement, which runs no JS.
+            unsafe { &mut *self.per_iteration.get() }.push(EnabledIteration {
+                interval: Rc::downgrade(interval),
+                after_poll_ns: now.ns(),
+                before_poll_ns: now.ns(),
+                timeout_ns: Some(0),
+            });
+            return;
+        }
         // SAFETY: JS thread; the borrow ends at this statement, which runs no JS.
         unsafe { &mut *self.enabled.get() }.push(EnabledInterval {
             interval: Rc::downgrade(interval),
@@ -199,6 +219,9 @@ impl EventLoopDelayMonitor {
 
     pub(crate) fn disable(&self, interval: &Rc<Interval>) {
         // SAFETY: as `enable`.
+        unsafe { &mut *self.per_iteration.get() }
+            .retain(|enabled| !core::ptr::eq(enabled.interval.as_ptr(), Rc::as_ptr(interval)));
+        // SAFETY: as `enable`.
         unsafe { &mut *self.enabled.get() }
             .retain(|enabled| !core::ptr::eq(enabled.interval.as_ptr(), Rc::as_ptr(interval)));
         self.schedule();
@@ -207,7 +230,48 @@ impl EventLoopDelayMonitor {
     pub(crate) fn disable_all(&self) {
         // SAFETY: as `enable`.
         unsafe { &mut *self.enabled.get() }.clear();
+        // SAFETY: as `enable`.
+        unsafe { &mut *self.per_iteration.get() }.clear();
         self.schedule();
+    }
+
+    #[inline]
+    pub(crate) fn samples_iterations(&self) -> bool {
+        // SAFETY: as `enable`.
+        !unsafe { &*self.per_iteration.get() }.is_empty()
+    }
+
+    #[cold]
+    pub(crate) fn before_poll(&self, timeout: Option<&Timespec>) {
+        let now_ns = Timespec::now(TimespecMockMode::ForceRealTime).ns();
+        // SAFETY: as `enable`.
+        for enabled in unsafe { &mut *self.per_iteration.get() } {
+            enabled.before_poll_ns = now_ns;
+            enabled.timeout_ns = timeout.map(Timespec::ns);
+        }
+    }
+
+    #[cold]
+    pub(crate) fn after_poll(&self, vm: &VirtualMachine) {
+        let now_ns = Timespec::now(TimespecMockMode::ForceRealTime).ns();
+        let mut allocated = 0;
+        // SAFETY: as `enable`.
+        unsafe { &mut *self.per_iteration.get() }.retain_mut(|enabled| {
+            let Some(interval) = enabled.interval.upgrade() else {
+                return false;
+            };
+            let polled_ns = now_ns.saturating_sub(enabled.before_poll_ns);
+            let late_ns =
+                (enabled.timeout_ns).map_or(0, |timeout| polled_ns.saturating_sub(timeout));
+            let busy_ns = enabled.before_poll_ns.saturating_sub(enabled.after_poll_ns);
+            allocated += interval.record((busy_ns + late_ns).max(1));
+            enabled.after_poll_ns = now_ns;
+            true
+        });
+        if allocated > 0 {
+            vm.jsc_vm()
+                .report_extra_memory_allocated(bun_jsc::JSValue::UNDEFINED, allocated);
+        }
     }
 
     pub(crate) fn on_fire(&self, now: &Timespec, vm: &VirtualMachine) {
@@ -290,6 +354,8 @@ pub(crate) struct All {
     pub(crate) thread_id: std::thread::ThreadId,
     pub(crate) timers: TimerHeap,
     pub(crate) active_timer_count: Cell<i32>,
+    /// Those of `active_timer_count` that are not `Timeout` objects.
+    pub(crate) native_ref_count: Cell<i32>,
     /// Whether we have emitted a warning for passing a negative timeout duration
     pub(crate) warned_negative_number: Cell<bool>,
     /// Whether we have emitted a warning for passing NaN for the timeout duration
@@ -318,6 +384,7 @@ impl All {
             thread_id: std::thread::current().id(),
             timers: TimerHeap::default(),
             active_timer_count: Cell::new(0),
+            native_ref_count: Cell::new(0),
             warned_negative_number: Cell::new(false),
             warned_not_number: Cell::new(false),
             zero_delay_is_due_when_idle: Cell::new(false),
@@ -531,6 +598,12 @@ impl All {
         !vm.has_queued_work() && vm.uws_loop().active_count() <= own
     }
 
+    #[cfg(not(windows))]
+    pub(crate) fn first_deadline(&self) -> Option<Timespec> {
+        // SAFETY: `peek` returns a live heap node.
+        (self.timers.peek()).map(|first| unsafe { (*first).next.get() })
+    }
+
     /// Whether the first timer does not wait for its deadline. See `EventLoopTimer::is_due_when_idle`.
     fn is_due_when_idle(&self) -> bool {
         self.timers.peek().is_some_and(|first| {
@@ -576,6 +649,13 @@ impl All {
     }
 
     pub(crate) fn drain_timers(&self, vm: &VirtualMachine) {
+        /// The frames from here to a callback (1.4 KB on Windows x64) have words that they never write, such as spill slots.
+        /// The collector scans those, and would find there what the loop's last task was working on.
+        #[inline(never)]
+        fn clear_dead_frames() {
+            core::hint::black_box(&mut [0usize; 192]);
+        }
+
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
@@ -587,7 +667,11 @@ impl All {
             is_idle: self.zero_delay_is_due_when_idle.get() && self.is_idle(vm),
             is_past_delay: false,
         };
+        let mut is_first = true;
         while let Some(t) = self.next(&mut drain) {
+            if core::mem::take(&mut is_first) {
+                clear_dead_frames();
+            }
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
             if fold_timer(vm, fired).is_err() {
@@ -611,6 +695,13 @@ impl All {
 
     /// `uws_loop` is the calling VM's uws loop.
     pub(crate) fn increment_timer_ref(&self, delta: i32, uws_loop: &bun_uws_sys::Loop) {
+        self.native_ref_count.update(|count| count + delta);
+        self.increment_timeout_ref(delta, uws_loop);
+    }
+
+    /// For a `Timeout` object.
+    #[inline]
+    pub(crate) fn increment_timeout_ref(&self, delta: i32, uws_loop: &bun_uws_sys::Loop) {
         let old = self.active_timer_count.get();
         let new = old + delta;
         debug_assert!(new >= 0);

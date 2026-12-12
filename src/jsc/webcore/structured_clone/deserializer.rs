@@ -8,6 +8,7 @@ use super::format::{
 };
 use super::message::{Attached, Attachment, Ports};
 use super::table::Hash;
+use super::transferable::Received;
 use super::value::Kind;
 use super::{Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, crypto_key, poll};
 use crate::bindgen::{Fillable, Fresh, FreshIfFillable, JsHeap, JsLocal};
@@ -18,7 +19,7 @@ use crate::js_array_buffer::ArrayBufferContents;
 use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
 use crate::js_object::Identifier;
 use crate::js_string::RacyText;
-use crate::webcore::DOMException;
+use crate::webcore::{DOMException, QuotaExceededError};
 use crate::webcore_types::serializable;
 use crate::{
     JSArray, JSArrayBuffer, JSBigInt, JSFinalObject, JSMap, JSSet, JSString, JSValue, JsResult,
@@ -29,6 +30,15 @@ use crate::{
 pub(super) struct Envelope<'m, 'a> {
     pub(super) attached: Attached<'m>,
     pub(super) ports: Ports<'m, 'a>,
+    pub(super) receiver: Receiver<'m, 'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Receiver<'m, 'a> {
+    Ordinary,
+    /// It has only what the language has.
+    VmContext,
+    WithTransferables(&'m Received<'m, 'a>),
 }
 
 #[derive(Default)]
@@ -408,6 +418,9 @@ pub(super) fn read_message<'a>(
 ) -> Result<JsLocal<'a>> {
     let mut input = Reader { rest: bytes.into() };
     let mut ahead = input;
+    if let Receiver::WithTransferables(_) = envelope.receiver {
+        return read(heap, bytes, input, format::VERSION, true, Some(envelope));
+    }
     match ahead.u8()? {
         tag::UNDEFINED..=tag::DOUBLE => input.immediate(),
         tag @ (tag::LATIN1 | tag::UTF16) => {
@@ -556,11 +569,33 @@ enum Attempts {
 
 impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     #[inline]
-    fn run(&mut self) -> Result<JsLocal<'a>> {
-        let result = match self.value(Attempts::One) {
+    fn root(&mut self) -> Result<JsLocal<'a>> {
+        match self.value(Attempts::One) {
             Err(Failure::Suspended) => self.resume(),
             result => result,
-        }?;
+        }
+    }
+
+    #[inline]
+    fn receiver(&self) -> Receiver<'i, 'a> {
+        (self.envelope.as_ref()).map_or(Receiver::Ordinary, |it| it.receiver)
+    }
+
+    #[cold]
+    fn data_of_transferables(&mut self, received: &Received<'_, 'a>) -> Result<()> {
+        for _ in 0..received.count() {
+            self.suspend_at_depth = MAX_NESTED_CALLS;
+            received.data.push(self.root()?);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn run(&mut self) -> Result<JsLocal<'a>> {
+        let result = self.root()?;
+        if let Receiver::WithTransferables(received) = self.receiver() {
+            self.data_of_transferables(received)?;
+        }
         for &(number, length) in &self.scratch.late_lengths {
             let array = self.made(number).fresh::<JSArray>().unwrap();
             array.lengthen_with_holes(self.heap, length);
@@ -1673,10 +1708,31 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let object = heap.create_reg_exp_object(pattern, flags);
                 self.pooled_since_14(object.ok_or(Failure::Invalid)?)
             }
+            tag::DOM_EXCEPTION
+            | tag::DOM_EXCEPTION_WITH_STACK
+            | tag::QUOTA_EXCEEDED_ERROR
+            | tag::CRYPTO_KEY
+            | tag::BLOB
+            | tag::CERTIFICATE
+            | tag::KEY_OBJECT
+                if matches!(self.receiver(), Receiver::VmContext) =>
+            {
+                return Err(Failure::NotForVmContext);
+            }
             tag::DOM_EXCEPTION => {
                 let (message, name) = (self.string()?, self.string()?);
                 let exception = DOMException::create(heap, message, name);
                 self.pooled_since_14(exception.as_value().as_value())
+            }
+            tag::DOM_EXCEPTION_WITH_STACK | tag::QUOTA_EXCEEDED_ERROR => {
+                self.dom_exception_with_stack(tag)?
+            }
+            tag::TRANSFERABLE => {
+                let Receiver::WithTransferables(received) = self.receiver() else {
+                    return Err(Failure::Invalid);
+                };
+                let object = received.refer_to(self.input.u32()? as usize);
+                object.ok_or(Failure::Invalid)?
             }
             tag::ERROR => {
                 let subtag = usize::from(self.input.u8()?);
@@ -1697,7 +1753,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             tag::ATTACHMENT => self.attached_value()?,
             tag::PORT => {
                 let index = self.input.u32()? as usize;
-                let port = self.envelope()?.ports.and_then(|port_at| port_at(index));
+                let port = self.envelope()?.ports.and_then(|it| it(heap, index));
                 port.ok_or(Failure::Invalid)?
             }
             tag::CRYPTO_KEY => {
@@ -1725,6 +1781,22 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
             _ => return Err(Failure::Invalid),
         })
+    }
+
+    /// Only a message has one.
+    #[cold]
+    fn dom_exception_with_stack(&mut self, tag: u8) -> Result<JsLocal<'a>> {
+        self.envelope()?;
+        let exception = if tag == tag::QUOTA_EXCEEDED_ERROR {
+            let amounts = [self.input.f64()?, self.input.f64()?];
+            let [quota, requested] = amounts.map(|it| Some(it).filter(|it| !it.is_nan()));
+            QuotaExceededError { quota, requested }.create(self.heap, self.string()?)
+        } else {
+            let (message, name) = (self.string()?, self.string()?);
+            DOMException::create(self.heap, message, name)
+        };
+        DOMException::set_stack(exception, self.nullable_string()?);
+        Ok(self.pooled(exception.as_value().as_value()))
     }
 
     fn long_counted(&mut self) -> Result<RacyBytes<'i>> {
@@ -1780,6 +1852,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
 
     fn attached_value(&mut self) -> Result<JsLocal<'a>> {
         let (heap, index) = (self.heap, self.input.u32()? as usize);
+        let is_for_vm_context = matches!(self.receiver(), Receiver::VmContext);
         let pooled = match self.envelope()?.attached.all().get(index) {
             Some(Attachment::Module(module)) => {
                 return Ok(module.to_js(heap).as_value());
@@ -1787,6 +1860,9 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             Some(Attachment::Memory(memory)) => {
                 let memory = heap.try_create_shared_wasm_memory(memory.as_ref());
                 return memory.map(JsLocal::as_value).ok_or(Failure::Invalid);
+            }
+            Some(Attachment::Native(_)) if is_for_vm_context => {
+                return Err(Failure::NotForVmContext);
             }
             Some(Attachment::Native(shared)) => shared.to_js(heap.default_realm()),
             _ => return Err(Failure::Invalid),

@@ -7,6 +7,13 @@
 #include "JavaScriptCore/JSArrayBufferView.h"
 #include "JavaScriptCore/JSArrayBuffer.h"
 #include "headers-handwritten.h"
+#include "streams/JSReadableByteStreamController.h"
+#include "streams/JSReadableStream.h"
+#include "streams/JSReadableStreamDefaultController.h"
+#include "streams/JSReadableStreamReaderBase.h"
+#include "streams/JSWritableStream.h"
+#include "streams/JSWritableStreamDefaultController.h"
+#include "streams/JSWritableStreamDefaultWriter.h"
 #include "JSBuffer.h"
 #include "MarkedList.h"
 #include "Bindgen/JSStringUTF8View.h"
@@ -728,6 +735,23 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_spawnThreadsForTesting, (JSC::JSGlobalObject
     }
     return JSValue::encode(jsNumber(firstError));
 #endif
+}
+
+// [controller, reader or writer]
+JSC_DEFINE_HOST_FUNCTION(jsFunction_webStreamParts, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    JSValue value = callFrame->argument(0);
+    MarkedArgumentBuffer parts;
+    auto append = [&](JSCell* cell) { parts.append(cell ? JSValue(cell) : jsUndefined()); };
+    if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(value)) {
+        JSObject* controller = readable->m_controller.get();
+        append(controller && (controller->inherits<WebCore::JSReadableStreamDefaultController>() || controller->inherits<WebCore::JSReadableByteStreamController>()) ? controller : nullptr);
+        append(readable->m_reader.get());
+    } else if (auto* writable = dynamicDowncast<WebCore::JSWritableStream>(value)) {
+        append(writable->m_controller.get());
+        append(writable->m_writer.get());
+    }
+    return JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), parts));
 }
 
 }

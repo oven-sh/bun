@@ -26,6 +26,7 @@
 #pragma once
 
 #include "CryptoAlgorithmIdentifier.h"
+#include "CryptoAlgorithmParameters.h"
 #include "CryptoKeyFormat.h"
 #include "CryptoKeyPair.h"
 #include "CryptoKeyUsage.h"
@@ -42,8 +43,6 @@
 
 namespace WebCore {
 
-class CryptoAlgorithmParameters;
-class CryptoKey;
 class ScriptExecutionContext;
 
 using KeyData = std::variant<Vector<uint8_t>, JsonWebKey>;
@@ -59,19 +58,23 @@ public:
     using KeyCallback = Function<void(CryptoKey&)>;
     using KeyOrKeyPairCallback = Function<void(KeyOrKeyPair&&)>;
     // FIXME: https://bugs.webkit.org/show_bug.cgi?id=169395
-    using VectorCallback = Function<void(const Vector<uint8_t>&)>;
+    using VectorCallback = Function<void(Vector<uint8_t>&&)>;
     using ExceptionCallback = Function<void(ExceptionCode, const String&)>;
+    // For an ExceptionCallback: the BoringSSL error of the job that failed on the work pool, or 0.
+    static uint32_t takeErrorOfJob();
     using KeyDataCallback = Function<void(CryptoKeyFormat, KeyData&&)>;
     // sharedKey, ciphertext
     using VectorPairCallback = Function<void(Vector<uint8_t>&&, Vector<uint8_t>&&)>;
 
-    virtual void encrypt(const CryptoAlgorithmParameters&, Ref<CryptoKey>&&, Vector<uint8_t>&&, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
-    virtual void decrypt(const CryptoAlgorithmParameters&, Ref<CryptoKey>&&, Vector<uint8_t>&&, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
+    virtual void encrypt(CryptoAlgorithmParameters&&, Ref<CryptoKey>&&, Vector<uint8_t>&&, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
+    virtual void decrypt(CryptoAlgorithmParameters&&, Ref<CryptoKey>&&, Vector<uint8_t>&&, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
     virtual void sign(const CryptoAlgorithmParameters&, Ref<CryptoKey>&&, Vector<uint8_t>&&, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
     virtual void verify(const CryptoAlgorithmParameters&, Ref<CryptoKey>&&, Vector<uint8_t>&& signature, Vector<uint8_t>&&, BoolCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
     virtual void digest(Vector<uint8_t>&&, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
     virtual void generateKey(const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap, KeyOrKeyPairCallback&&, ExceptionCallback&&, ScriptExecutionContext&);
-    virtual void deriveBits(const CryptoAlgorithmParameters&, Ref<CryptoKey>&&, std::optional<size_t> length, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
+    virtual void deriveBits(CryptoAlgorithmParameters&&, Ref<CryptoKey>&&, std::optional<size_t> length, VectorCallback&&, ExceptionCallback&&, ScriptExecutionContext&, WorkQueue&);
+    void validateAndImportKey(CryptoKeyFormat, KeyData&&, const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap, KeyCallback&&, ExceptionCallback&&);
+    // The operations take arguments that CryptoAlgorithmValidation accepted.
     // FIXME: https://bugs.webkit.org/show_bug.cgi?id=169262
     virtual void importKey(CryptoKeyFormat, KeyData&&, const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap, KeyCallback&&, ExceptionCallback&&);
     virtual void exportKey(CryptoKeyFormat, Ref<CryptoKey>&&, KeyDataCallback&&, ExceptionCallback&&);

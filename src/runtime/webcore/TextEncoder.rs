@@ -6,7 +6,9 @@ use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{JSArrayBufferView, JSString, JsResult};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
-use crate::generated_bindgen::text_encoder::{TextEncoderEncodeIntoResult, TextEncoderEncoding};
+use crate::generated_bindgen::text_encoder::{
+    TextEncoderEncodeIntoResult, TextEncoderEncoding, TextEncoderInspected,
+};
 
 type Bytes<'a> = JsLocal<'a, BufferSource>;
 
@@ -61,6 +63,23 @@ impl TextEncoder {
 
     pub(crate) fn get_encoding<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a, JSString> {
         TextEncoderEncoding::Utf8.to_js_string(heap).upcast()
+    }
+
+    pub(crate) fn inspect_custom<'a>(
+        this: JsLocal<'a>,
+        heap: &JsHeap<'a>,
+        depth: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        if depth.to_js().is_number() && depth.to_js().as_number() < 0.0 {
+            return Ok(this);
+        }
+        if this.as_wrapper::<Self>().is_none() {
+            return Err(heap.type_error(format_args!(
+                "Cannot read private member #encoding from an object whose class did not declare it"
+            )));
+        }
+        let encoding = TextEncoderEncoding::Utf8;
+        TextEncoderInspected { encoding }.into_js(heap)
     }
 
     pub(crate) fn encode<'a>(

@@ -2,9 +2,11 @@
 
 use core::cell::{Cell, OnceCell, RefCell};
 use core::num::NonZeroUsize;
+use core::sync::atomic::Ordering;
 
 use bun_collections::smallvec::SmallVec;
 use bun_core::WTFString;
+use bun_options_types::node_module_flags::pretends_to_be_node;
 use bun_ptr::CellExt as _;
 
 use super::abort_signal::{AbortSignalRef, ListenerRemoval};
@@ -13,9 +15,10 @@ use super::global_scope::GlobalScope;
 use super::message_event::MessageEvent;
 use super::ordered::{Cursor, Ordered};
 use crate::bindgen::{
-    Error, JsHeap, JsHidden, JsLocal, JsScope, JsStructure, JsWrapper, PropertyKey, Result, Slots,
-    to_js,
+    Callable, Error, JsHeap, JsHidden, JsLocal, JsScope, JsStructure, JsWrapper, PropertyKey,
+    Result, Slots, to_js,
 };
+use crate::bun_string_jsc::{ErrorKind, error_instance};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{
     Bun__EventTarget__reportRejection, Bun__EventTarget__reportRejectionOnNextTick,
@@ -23,8 +26,10 @@ use crate::generated_bindgen::event_target::{
 };
 use crate::js_function::{CreateJSFunctionOptions, ImplementationVisibility};
 use crate::js_object::Enumerable;
+use crate::virtual_machine::isBunTest;
+use crate::virtual_machine_exports::report_unhandled_error;
 use crate::{
-    BuiltinName, ErrorCode, JSArray, JSFunction, JSObject, JSValue, JsResult, Stopped,
+    BuiltinName, ErrorCode, JSArray, JSFunction, JSObject, JSValue, JsError, JsResult, Stopped,
     StringBuilder, WeakDomContext,
 };
 
@@ -45,6 +50,10 @@ pub struct Overrides {
     pub dispatch: Option<Dispatch>,
     /// Script sees the global object in its place.
     pub is_global_scope: bool,
+    /// `events.defaultMaxListeners` applies to it.
+    pub has_default_max_listeners: bool,
+    /// Node's `util.inspect(target, { depth: -1 })`, which a warning quotes, prints `[Name]`.
+    pub has_name_in_brackets: bool,
 }
 
 pub type Dispatch = for<'a> fn(
@@ -58,6 +67,8 @@ impl Overrides {
         did_change_listeners: None,
         dispatch: None,
         is_global_scope: false,
+        has_default_max_listeners: true,
+        has_name_in_brackets: false,
     };
 }
 
@@ -76,11 +87,15 @@ bitflags::bitflags! {
         const ONCE = 1 << 2;
         const PASSIVE = 1 << 3;
         const RESISTS_STOP_PROPAGATION = 1 << 4;
+        /// Node's `kWeakHandler`: another object keeps the callback alive, and the slot has an ephemeron.
+        const WEAK = 1 << 5;
+        /// It gets [`Event::node_value`] in place of the event.
+        const NODE_STYLE = 1 << 6;
     }
 }
 
 struct Listener {
-    /// The address of what is in `slot`.
+    /// The address of the callback. That of a `WEAK` one can be another object's until `remove_collected`.
     callback: NonZeroUsize,
     slot: Slot,
     flags: Flags,
@@ -116,7 +131,11 @@ pub(super) struct Slot(u32);
 struct Listeners {
     groups: RefCell<SmallVec<[Group; 1]>>,
     next_id: Cell<u64>,
+    /// The default is taken when it is first needed.
+    max: Cell<Option<f64>>,
+    has_warned_of_max: Cell<bool>,
     has_had_capture: Cell<bool>,
+    has_had_weak: Cell<bool>,
     first_is_taken: Cell<bool>,
     others_taken: Cell<u32>,
     /// An index in `otherKept`. What is there is the index of the next free one, or nothing if none from here on has been used.
@@ -225,6 +244,28 @@ impl EventTarget {
         self.count(name.to_js_string(heap)) > 0
     }
 
+    pub(super) fn has_strong_listeners(&self, heap: &JsHeap<'_>, name: EventName) -> bool {
+        let is_strong = |(_, it): (u64, &Listener)| !it.flags.contains(Flags::WEAK);
+        let find = |group: &mut Group| Some(group.listeners.iter().any(is_strong));
+        (self.listeners.get())
+            .and_then(|it| it.with_group(name.to_js_string(heap).atom(), find))
+            .unwrap_or(false)
+    }
+
+    /// 0 is no limit.
+    fn max_listeners(&self, heap: &JsHeap<'_>) -> f64 {
+        let max = &self.listeners().max;
+        let value = max.get().unwrap_or_else(|| {
+            if self.overrides.has_default_max_listeners {
+                GlobalScope::default_max_listeners(heap)
+            } else {
+                0.0
+            }
+        });
+        max.set(Some(value));
+        value
+    }
+
     // ── values that the object keeps alive ──
 
     pub(super) fn keep<'a>(
@@ -280,6 +321,21 @@ impl EventTarget {
         .downcast()
     }
 
+    /// `None` if it is weak and has been collected.
+    #[inline]
+    fn callback<'a>(
+        this: Target<'a>,
+        heap: &JsHeap<'a>,
+        slot: Slot,
+        flags: Flags,
+    ) -> Option<Callback<'a>> {
+        let kept = Self::kept(this, heap, slot)?;
+        if flags.contains(Flags::WEAK) {
+            return heap.value_of_ephemeron(kept);
+        }
+        Some(kept)
+    }
+
     fn keep_instead<'a>(this: Target<'a>, heap: &JsHeap<'a>, slot: Slot, value: Callback<'a>) {
         let Some(index) = slot.0.checked_sub(1) else {
             return js::set_first_kept(this, heap, value.as_value());
@@ -324,11 +380,13 @@ impl EventTarget {
         callback: Callback<'a>,
         flags: Flags,
         signal: Option<JsWrapper<'a, AbortSignalRef>>,
+        weak_owner: Option<JsLocal<'a, JSObject>>,
     ) -> Result<'a, ()> {
         let signal = signal.map(JsWrapper::payload_guard);
         if signal.as_ref().is_some_and(|it| it.aborted()) {
             return Ok(());
         }
+        self.remove_collected(this, heap);
         let listeners = self.listeners();
         let identity = flags & (Flags::CAPTURE | Flags::ATTRIBUTE);
         let group = listeners.position(kind.atom());
@@ -336,7 +394,14 @@ impl EventTarget {
         let (None, Some(address)) = (same, NonZeroUsize::new(callback.address())) else {
             return Ok(());
         };
-        let slot = Self::keep(this, heap, callback)?;
+        let (kept, flags) = match weak_owner {
+            None => (callback, flags),
+            Some(owner) => {
+                listeners.has_had_weak.set(true);
+                (heap.create_ephemeron(owner, callback), flags | Flags::WEAK)
+            }
+        };
+        let slot = Self::keep(this, heap, kept)?;
         let id = listeners.next_id.replace(listeners.next_id.get() + 1);
         let listener = Listener {
             callback: address,
@@ -370,6 +435,35 @@ impl EventTarget {
         if let Some((_group, removed)) = self.listeners.get().and_then(|it| it.remove(group, id)) {
             Self::release(this, heap, removed.slot);
             self.did_change(this, heap, Change::Removed);
+        }
+    }
+
+    #[cold]
+    fn remove_if<'a>(
+        &self,
+        this: Target<'a>,
+        heap: &JsHeap<'a>,
+        condition: &dyn Fn(&Group, &Listener) -> bool,
+    ) {
+        let Some(listeners) = self.listeners.get() else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for group in listeners.groups.borrow().iter() {
+            let found = group.listeners.iter().filter(|it| condition(group, it.1));
+            ids.extend(found.map(|it| it.0));
+        }
+        for id in ids {
+            self.remove(this, heap, id);
+        }
+    }
+
+    #[inline]
+    fn remove_collected<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>) {
+        if self.listeners.get().is_some_and(|it| it.has_had_weak.get()) {
+            self.remove_if(this, heap, &|_, it| {
+                Self::callback(this, heap, it.slot, it.flags).is_none()
+            });
         }
     }
 
@@ -415,7 +509,7 @@ impl EventTarget {
         let kind = name.to_js_string(heap);
         match (target.find_event_handler(kind), value.downcast()) {
             (None, None) => {}
-            (None, Some(new)) => target.add(this, heap, kind, new, Flags::ATTRIBUTE, None)?,
+            (None, Some(new)) => target.add(this, heap, kind, new, Flags::ATTRIBUTE, None, None)?,
             (Some((id, _)), None) => target.remove(this, heap, id),
             (Some((id, slot)), Some(new)) => {
                 Self::keep_instead(this, heap, slot, new);
@@ -497,7 +591,7 @@ impl EventTarget {
             {
                 continue;
             }
-            let Some(callback) = Self::kept(this, &cx.heap, slot) else {
+            let Some(callback) = Self::callback(this, &cx.heap, slot, flags) else {
                 continue;
             };
             if flags.contains(Flags::ONCE) {
@@ -529,6 +623,9 @@ impl EventTarget {
     }
 
     pub(crate) fn global_scope_for<'a>(heap: &JsHeap<'a>, this: JsLocal<'a>) -> Option<Target<'a>> {
+        if this.is_undefined_or_null() && pretends_to_be_node() {
+            return None;
+        }
         Some(GlobalScope::target(heap.realm_of_global_receiver(this)?))
     }
 
@@ -557,7 +654,46 @@ impl EventTarget {
             let target = self.as_seen_by_script(this, &cx.heap);
             return Ok(warn_of_missing_listener(cx, target, kind, given)?);
         };
-        self.add_with_options(this, &cx.heap, kind, callback, options)
+        self.add_with_options(this, &cx.heap, kind, callback, options)?;
+        self.check_max_listeners(this, cx, kind)
+    }
+
+    #[inline]
+    fn check_max_listeners<'a>(
+        &self,
+        this: Target<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+    ) -> Result<'a, ()> {
+        let Some(listeners) = self.listeners.get() else {
+            return Ok(());
+        };
+        // Every listener has a slot.
+        let at_most = f64::from(listeners.others_taken.get()) + 1.0;
+        if (listeners.max.get()).is_some_and(|max| at_most <= max || max == 0.0) {
+            return Ok(());
+        }
+        self.count_against_max_listeners(this, cx, kind)
+    }
+
+    #[inline(never)]
+    fn count_against_max_listeners<'a>(
+        &self,
+        this: Target<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+    ) -> Result<'a, ()> {
+        let listeners = self.listeners();
+        let max = self.max_listeners(&cx.heap);
+        if max == 0.0 || listeners.has_warned_of_max.get() {
+            return Ok(());
+        }
+        let count = self.count(kind);
+        if count as f64 <= max {
+            return Ok(());
+        }
+        listeners.has_warned_of_max.set(true);
+        warn_of_too_many_listeners(cx, this, kind, count, max)
     }
 
     pub(super) fn add_with_options<'a>(
@@ -569,10 +705,10 @@ impl EventTarget {
         options: OptionsToAdd<'a>,
     ) -> Result<'a, ()> {
         let mut flags = Flags::empty();
-        let signal = match options {
+        let (signal, weak_owner) = match options {
             OptionsToAdd::Capture(capture) => {
                 flags.set(Flags::CAPTURE, capture);
-                None
+                (None, None)
             }
             OptionsToAdd::Options(options) => {
                 flags.set(Flags::CAPTURE, options.capture);
@@ -580,10 +716,10 @@ impl EventTarget {
                 flags.set(Flags::PASSIVE, options.passive);
                 let resists = options.resist_stop_propagation;
                 flags.set(Flags::RESISTS_STOP_PROPAGATION, resists);
-                options.signal
+                (options.signal, options.weak_owner.downcast())
             }
         };
-        self.add(this, heap, kind, callback, flags, signal)
+        self.add(this, heap, kind, callback, flags, signal, weak_owner)
     }
 
     pub(crate) fn remove_event_listener<'a>(
@@ -595,6 +731,7 @@ impl EventTarget {
         options: OptionsToRemove,
     ) {
         let Some(callback) = callback else { return };
+        self.remove_collected(this, heap);
         let mut flags = Flags::empty();
         flags.set(
             Flags::CAPTURE,
@@ -662,6 +799,7 @@ impl EventTarget {
             },
         };
         let target = this.payload_guard();
+        target.remove_collected(this, heap);
         let listeners = target.listeners.get();
         let groups = listeners.filter(|_| target.context().is_some()).map(|it| {
             let copy = |group: &Group| {
@@ -677,7 +815,7 @@ impl EventTarget {
         let by_type = heap.create_object(groups.iter().map(|(kind, listeners)| {
             let described = listeners.iter().filter_map(|&(slot, flags)| {
                 Some(ListenerForInspector {
-                    callback: Self::kept(this, heap, slot)?,
+                    callback: Self::callback(this, heap, slot, flags)?,
                     capture: flags.contains(Flags::CAPTURE),
                     passive: flags.contains(Flags::PASSIVE),
                     once: flags.contains(Flags::ONCE),
@@ -708,31 +846,52 @@ fn call_listener<'a>(
         Some(function) => (function, Event::current_target(event, &cx.heap)),
         None if flags.contains(Flags::ATTRIBUTE) => return Ok(()),
         None => match listener.get(cx, BuiltinName::handleEvent) {
-            Err(error) => return cx.report(error.into()),
+            Err(error) => return report_throw(cx, error.into()),
             Ok(method) => {
                 let Some(method) = method.as_callable() else {
                     let error = cx.heap.type_error(format_args!(
                         "'handleEvent' property of event listener should be callable"
                     ));
-                    return cx.report(error);
+                    return report_throw(cx, error);
                 };
                 (method, listener.as_value())
             }
         },
     };
     context.enter(cx, |cx| {
-        let arguments = [event.as_value().as_value()];
-        let Some(result) = function.call_or_report(cx, this, &arguments)? else {
-            return Ok(());
+        let argument = if flags.contains(Flags::NODE_STYLE) {
+            Event::node_value(event, &cx.heap)
+        } else {
+            event.as_value().as_value()
+        };
+        let result = match function.call_directly(cx, this, &[argument]) {
+            Ok(result) => result,
+            Err(error) => return report_throw(cx, error.into()),
         };
         if let Some(object) = result.downcast::<JSObject>() {
-            return report_if_it_rejects(cx, object).or_else(|error| cx.report(error));
+            return report_if_it_rejects(cx, object).or_else(|error| report_throw(cx, error));
         }
         if flags.contains(Flags::ATTRIBUTE) && result.is_false() {
             event.payload_guard().prevent_default();
         }
         Ok(())
     })
+}
+
+/// `emitUncaughtException` of Node's lib/internal/event_target.js: the dispatch and its caller finish first.
+#[cold]
+fn report_throw<'a>(cx: &mut JsScope<'a>, error: Error<'a>) -> core::result::Result<(), Stopped> {
+    // The test runner wants to know which test, or which `expect(fn).toThrow()`, it came from.
+    if isBunTest.load(Ordering::Relaxed) {
+        return cx.report(error);
+    }
+    let error = error.into_js_error(cx.global());
+    if error == JsError::Terminated || cx.heap.has_pending_termination() {
+        return cx.report(error.into());
+    }
+    let thrown = cx.global().take_error(error);
+    report_rejection_on_next_tick(cx, JsLocal::new(&cx.heap, thrown))
+        .or_else(|error| cx.catch(error))
 }
 
 /// `addCatch` of Node's lib/internal/event_target.js.
@@ -769,7 +928,9 @@ pub(crate) fn report_rejection<'a>(
     cx: &mut JsScope<'a>,
     reason: JsLocal<'a>,
 ) -> core::result::Result<(), Stopped> {
-    cx.report(Error::from_value(reason))
+    // Not in an `Exception`, which is printed without the error's properties if it has no frames.
+    report_unhandled_error(cx.global(), reason.to_js());
+    cx.take_termination()
 }
 
 #[cold]
@@ -780,17 +941,64 @@ fn warn_of_missing_listener<'a>(
     given: &str,
 ) -> JsResult<()> {
     let warning = cx.global().create_error_instance(format_args!(
-        "addEventListener called with {given} listener, which has no effect."
+        "addEventListener called with {given} which has no effect."
     ));
-    let heap = &cx.heap;
+    let name = b"AddEventListenerArgumentTypeWarning";
+    describe_warning(&cx.heap, warning, name, target, kind);
+    let absent = JSValue::UNDEFINED;
+    cx.global().emit_warning(warning, absent, absent, absent)
+}
+
+#[cold]
+fn warn_of_too_many_listeners<'a>(
+    cx: &mut JsScope<'a>,
+    target: Target<'a>,
+    kind: EventType<'a>,
+    count: usize,
+    max: f64,
+) -> Result<'a, ()> {
+    let has_brackets = target.payload_guard().overrides.has_name_in_brackets;
+    let (open, close) = if has_brackets { ("[", "]") } else { ("", "") };
+    let name = target.class_name(&cx.heap)?;
+    let global = cx.global();
+    let mut message = StringBuilder::init();
+    let text = format_args!("Possible EventTarget memory leak detected. {count} ");
+    message.append_latin1(std::fmt::format(text).as_bytes());
+    message.append_string(&bun_core::String::from_wtf(kind.to_atom()));
+    message.append_latin1(b" listeners added to ");
+    message.append_latin1(open.as_bytes());
+    message.append_string(&name);
+    let text = format_args!(
+        "{close}. MaxListeners is {max}. Use events.setMaxListeners() to increase limit"
+    );
+    message.append_latin1(std::fmt::format(text).as_bytes());
+    let message = message.to_string(global)?.to_bun_string(global)?;
+    let warning = error_instance(&message, global, ErrorKind::Error);
+    describe_warning(
+        &cx.heap,
+        warning,
+        b"MaxListenersExceededWarning",
+        target.as_value(),
+        kind,
+    );
+    warning.put(cx.global(), b"count", JSValue::js_number(count as f64));
+    let absent = JSValue::UNDEFINED;
+    Ok(cx.global().emit_warning(warning, absent, absent, absent)?)
+}
+
+fn describe_warning<'a>(
+    heap: &JsHeap<'a>,
+    warning: JSValue,
+    name: &[u8],
+    target: JsLocal<'a, JSObject>,
+    kind: EventType<'a>,
+) {
     if let Some(warning) = JsLocal::new(heap, warning).downcast::<JSObject>() {
-        let name = heap.create_latin1_string(b"AddEventListenerArgumentTypeWarning");
+        let name = heap.create_latin1_string(name);
         warning.define(heap, BuiltinName::name, name, Enumerable::Yes);
         warning.define(heap, BuiltinName::target, target, Enumerable::Yes);
         warning.define(heap, BuiltinName::type_, kind, Enumerable::Yes);
     }
-    let absent = JSValue::UNDEFINED;
-    cx.global().emit_warning(warning, absent, absent, absent)
 }
 
 #[cold]
@@ -815,22 +1023,21 @@ pub(crate) fn get_event_listeners<'a>(
     target: JsLocal<'a>,
     kind: EventType<'a>,
 ) -> Result<'a, JsLocal<'a, JSArray>> {
-    let heap = &cx.heap;
     let Some(this) = target.as_wrapper::<EventTarget>() else {
-        return Err(heap.error_with_code(
-            ErrorCode::INVALID_ARG_TYPE,
-            format_args!("ERR_INVALID_ARG_TYPE: first argument must be of type EventEmitter"),
-        ));
+        let expected = "an instance of EventEmitter or EventTarget";
+        let error =
+            (cx.global()).throw_invalid_argument_type_value2("emitter", expected, target.to_js());
+        return Err(error.into());
     };
-    let target = this.payload_guard();
+    let (heap, target) = (&cx.heap, this.payload_guard());
     let slots = target.listeners.get().and_then(|it| {
         it.with_group(kind.atom(), |group| {
-            let slots = group.listeners.iter().map(|(_, it)| it.slot);
-            Some(slots.collect::<SmallVec<[Slot; 8]>>())
+            let slots = group.listeners.iter().map(|(_, it)| (it.slot, it.flags));
+            Some(slots.collect::<SmallVec<[_; 8]>>())
         })
     });
-    let callbacks =
-        (slots.into_iter().flatten()).filter_map(|it| EventTarget::kept(this, heap, it));
+    let callbacks = (slots.into_iter().flatten())
+        .filter_map(|(slot, flags)| EventTarget::callback(this, heap, slot, flags));
     heap.create_array(callbacks, to_js::any)
 }
 
@@ -840,9 +1047,124 @@ pub(crate) fn count_event_listeners<'a>(
     target: JsLocal<'a>,
     kind: JsLocal<'a>,
 ) -> JsResult<Option<u32>> {
-    let Some(this) = target.as_wrapper::<EventTarget>() else {
+    let of_global = || {
+        let object = target.downcast::<JSObject>()?;
+        EventTarget::global_scope_for(&cx.heap, object.as_value())
+    };
+    let Some(this) = target.as_wrapper().or_else(of_global) else {
         return Ok(None);
     };
     let kind = kind.to_atom_string(cx)?;
-    Ok(Some(this.payload_guard().count(kind) as u32))
+    let target = this.payload_guard();
+    target.remove_collected(this, &cx.heap);
+    Ok(Some(target.count(kind) as u32))
+}
+
+pub(crate) fn get_max_listeners<'a>(heap: &JsHeap<'a>, target: JsLocal<'a>) -> Option<f64> {
+    let this = target.as_wrapper::<EventTarget>()?;
+    Some(this.payload_guard().max_listeners(heap))
+}
+
+pub(crate) fn set_max_listeners<'a>(heap: &JsHeap<'a>, target: JsLocal<'a>, count: f64) {
+    if let Some(this) = target.as_wrapper::<EventTarget>() {
+        let target = this.payload_guard();
+        target.listeners().max.set(Some(count));
+        target.listeners().has_warned_of_max.set(false);
+    } else if target.is_undefined() {
+        GlobalScope::set_default_max_listeners(heap, count);
+    }
+}
+
+pub(crate) fn call_abort_listener<'a>(
+    cx: &mut JsScope<'a>,
+    signal: JsLocal<'a>,
+    listener: JsLocal<'a, Callable>,
+) -> Result<'a, ()> {
+    let event = Event::create(&cx.heap, EventName::Abort);
+    if let Some(target) = signal.as_wrapper::<EventTarget>() {
+        Event::begin_dispatch(event, &cx.heap, target.as_value());
+    }
+    let result = listener.call(cx, JsLocal::UNDEFINED, &[event.as_value().as_value()]);
+    Event::end_dispatch(event);
+    result.map(drop)
+}
+
+pub(crate) fn abort_with_reason<'a>(
+    cx: &mut JsScope<'a>,
+    signal: JsLocal<'a>,
+    reason: JsLocal<'a>,
+) -> core::result::Result<(), Stopped> {
+    match signal.as_wrapper::<AbortSignalRef>() {
+        Some(signal) => Ok(signal.payload_guard().abort_with(cx, reason)?),
+        None => Ok(()),
+    }
+}
+
+// ── `NodeEventTarget` of Node's lib/internal/event_target.js ──
+
+pub(crate) fn add_node_style_listener<'a>(
+    cx: &mut JsScope<'a>,
+    target: JsLocal<'a>,
+    kind: EventType<'a>,
+    callback: Callback<'a>,
+    once: bool,
+) -> Result<'a, ()> {
+    let Some(this) = target.as_wrapper::<EventTarget>() else {
+        return Ok(());
+    };
+    let mut flags = Flags::NODE_STYLE;
+    flags.set(Flags::ONCE, once);
+    let target = this.payload_guard();
+    target.add(this, &cx.heap, kind, callback, flags, None, None)?;
+    target.check_max_listeners(this, cx, kind)
+}
+
+/// `event` has `value` as its `data` or `detail`.
+pub(crate) fn emit_event<'a>(
+    cx: &mut JsScope<'a>,
+    target: JsLocal<'a>,
+    event: JsLocal<'a>,
+    value: JsLocal<'a>,
+) -> core::result::Result<(), Stopped> {
+    let (Some(this), Some(event)) = (target.as_wrapper(), event.as_wrapper::<Event>()) else {
+        return Ok(());
+    };
+    let state = event.payload_guard();
+    if state.is_being_dispatched() {
+        return Ok(());
+    }
+    state.set_emitted(Some(value));
+    let result = EventTarget::dispatch(this, cx, event);
+    state.set_emitted(None);
+    result
+}
+
+pub(crate) fn event_names<'a>(
+    heap: &JsHeap<'a>,
+    target: JsLocal<'a>,
+) -> Result<'a, JsLocal<'a, JSArray>> {
+    let mut names = Vec::new();
+    if let Some(this) = target.as_wrapper::<EventTarget>() {
+        let target = this.payload_guard();
+        target.remove_collected(this, heap);
+        if let Some(listeners) = target.listeners.get() {
+            let groups = listeners.groups.borrow();
+            names.extend(
+                groups
+                    .iter()
+                    .map(|it| bun_core::String::from_wtf(it.kind.clone())),
+            );
+        }
+    }
+    heap.create_array(names, to_js::string)
+}
+
+pub(crate) fn remove_listeners_of_type<'a>(
+    heap: &JsHeap<'a>,
+    target: JsLocal<'a>,
+    kind: EventType<'a>,
+) {
+    if let Some(this) = target.as_wrapper::<EventTarget>() {
+        (this.payload_guard()).remove_if(this, heap, &|group, _| group.is_for(kind.atom()));
+    }
 }

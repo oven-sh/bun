@@ -5,7 +5,7 @@ use bun_zlib::deflate::{self, Flush};
 use bun_zlib::{Deflater, GZIP_ID, Inflater, inflate};
 
 use crate::node::node_zlib_binding::{
-    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen, Z_BUF_ERROR,
+    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen, Z_BUF_ERROR, Z_STREAM_ERROR,
 };
 
 mod _impl {
@@ -51,12 +51,26 @@ mod _impl {
             mem_level: i32,
             strategy: i32,
             write_state: JsLocal<'_>,
-            process_callback: JsLocal<'_>,
-            dictionary: JsLocal<'_>,
+            process_callback: Option<JsLocal<'_>>,
+            dictionary: Option<JsLocal<'_>>,
+            reject_garbage_after_end: bool,
         ) -> JsResult<()> {
             let global = cx.global();
             let this_value = this_value.to_js();
             self.throw_unless_idle(global)?;
+
+            let Some(process_callback) = process_callback else {
+                const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+                bun_core::Output::print_error(format_args!(
+                    "WARNING: You are likely using a version of node-tar or npm that is \
+                     incompatible with this version of Node.js.{EOL}Please use either the \
+                     version of npm that is bundled with Node.js, or a version of npm (> 5.5.1 \
+                     or < 5.4.0) or node-tar (> 4.0.1) that is compatible with Node.js 9 and \
+                     above.{EOL}"
+                ));
+                bun_core::Output::flush();
+                return Err(global.throw_missing_arguments_value(&["writeCallback"]));
+            };
 
             // `flush_write_result` writes two u32s into this array, so the
             // caller-supplied array must hold at least 2 elements.
@@ -89,10 +103,11 @@ mod _impl {
             // Bind the ArrayBuffer view to a local so the borrowed byte_slice() outlives
             // the call to `Context::init` below (E0716 otherwise).
             let dictionary_buf;
-            let dictionary = if dictionary.is_undefined() {
+            let dictionary_value =
+                dictionary.map_or(bun_jsc::JSValue::UNDEFINED, |value| value.to_js());
+            let dictionary = if dictionary_value.is_undefined() {
                 &[]
             } else {
-                let dictionary_value = dictionary.to_js();
                 dictionary_buf = match dictionary_value.as_array_buffer(global) {
                     Some(buf) => buf,
                     None => {
@@ -130,6 +145,7 @@ mod _impl {
                 mem_level,
                 strategy,
                 dictionary,
+                reject_garbage_after_end,
             );
             if result.is_err() {
                 self.close();
@@ -166,7 +182,11 @@ pub(crate) use _impl::NativeZlib;
 
 enum State {
     Deflate(Box<Deflater>),
-    Inflate(Box<Inflater>),
+    Inflate {
+        inflater: Box<Inflater>,
+        /// `options.rejectGarbageAfterEnd`: what follows a gzip member stays in the input, and `zlib.ts` refuses it.
+        reject_garbage_after_end: bool,
+    },
 }
 
 /// Input for a deflater, until it is worth the way to another thread.
@@ -184,26 +204,27 @@ impl PutAside {
         input: &mut &[u8],
         mut out: BorrowedCursor<'_, u8>,
         flush: Flush,
-    ) -> bun_zlib::Result<()> {
+    ) -> bun_zlib::Result<deflate::Status> {
         if self.takes_next && self.bytes.try_reserve(input.len()).is_ok() {
-            if deflater.deflate(&mut &[][..], out, flush)? == deflate::Status::NeedsInput {
+            let status = deflater.deflate(&mut &[][..], out, flush)?;
+            if status == deflate::Status::NeedsInput {
                 self.bytes.extend_from_slice(core::mem::take(input));
             }
-            return Ok(());
+            return Ok(status);
         }
         if let Some(mut left @ [_, ..]) = self.bytes.get(self.read..) {
             let flush = if input.is_empty() { flush } else { Flush::None };
-            deflater.deflate(&mut left, out.reborrow(), flush)?;
+            let status = deflater.deflate(&mut left, out.reborrow(), flush)?;
             self.read = self.bytes.len() - left.len();
             if !left.is_empty() {
-                return Ok(());
+                return Ok(status);
             }
             *self = Self::default();
             if input.is_empty() {
-                return Ok(());
+                return Ok(status);
             }
         }
-        deflater.deflate(input, out, flush).map(drop)
+        deflater.deflate(input, out, flush)
     }
 }
 
@@ -219,6 +240,8 @@ pub(crate) struct Context {
     put_aside: PutAside,
     max_put_aside: usize,
     gzip_id_bytes_read: u8,
+    /// GZIP only: Node's `output_emitted_ && !stream_complete_` (https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1127-L1137).
+    has_emitted_part_of_member: bool,
     write_result: Result<[usize; 2], Error>,
 }
 
@@ -258,6 +281,7 @@ impl Context {
             put_aside: PutAside::default(),
             max_put_aside: 0,
             gzip_id_bytes_read: 0,
+            has_emitted_part_of_member: false,
             write_result: Ok([0, 0]),
         }
     }
@@ -269,11 +293,13 @@ impl Context {
         mem_level: c_int,
         strategy: c_int,
         dictionary: &[u8],
+        reject_garbage_after_end: bool,
     ) -> bun_zlib::Result<()> {
         use NodeMode::*;
         self.flush = Flush::None;
         self.level = level;
         self.has_largest_window = matches!(window_bits, 0 | 15);
+        self.has_emitted_part_of_member = false;
         self.max_put_aside = 1 << window_bits.min(mem_level.saturating_add(7)).clamp(0, 15);
         self.dictionary = dictionary.to_vec();
 
@@ -302,7 +328,10 @@ impl Context {
                 };
                 State::Deflate(Deflater::new(container, options)?)
             }
-            _ => State::Inflate(Box::new(Inflater::from_zlib_window_bits(window_bits)?)),
+            _ => State::Inflate {
+                inflater: Box::new(Inflater::from_zlib_window_bits(window_bits)?),
+                reject_garbage_after_end,
+            },
         });
 
         match self.set_dictionary() {
@@ -326,7 +355,7 @@ impl Context {
             (DEFLATE | DEFLATERAW, Some(State::Deflate(deflater))) => {
                 deflater.set_dictionary(&self.dictionary)
             }
-            (INFLATERAW, Some(State::Inflate(inflater))) => {
+            (INFLATERAW, Some(State::Inflate { inflater, .. })) => {
                 inflater.set_dictionary(&self.dictionary)
             }
             _ => Ok(()),
@@ -381,13 +410,26 @@ impl Context {
     fn step(&mut self, input: &mut &[u8], mut out: BorrowedCursor<'_, u8>) -> Result<(), Error> {
         const Z_NEED_DICT: c_int = 2;
         let failed = |error| zlib_error(error, "Zlib error");
-        let inflater = match &mut self.state {
+        let (inflater, reject_garbage_after_end) = match &mut self.state {
             None => return Err(failed(bun_zlib::Error::Internal)),
             Some(State::Deflate(deflater)) => {
-                let result = self.put_aside.deflate(deflater, input, out, self.flush);
-                return result.map_err(failed);
+                let written = out.written();
+                let status = self
+                    .put_aside
+                    .deflate(deflater, input, out.reborrow(), self.flush);
+                if self.mode == NodeMode::GZIP {
+                    if status == Ok(deflate::Status::StreamEnd) {
+                        self.has_emitted_part_of_member = false;
+                    } else {
+                        self.has_emitted_part_of_member |= out.written() != written;
+                    }
+                }
+                return status.map(drop).map_err(failed);
             }
-            Some(State::Inflate(inflater)) => inflater,
+            Some(State::Inflate {
+                inflater,
+                reject_garbage_after_end,
+            }) => (inflater, *reject_garbage_after_end),
         };
         let mut gives_dictionary = self.mode != NodeMode::INFLATERAW;
         loop {
@@ -415,6 +457,7 @@ impl Context {
                 // Another member of the archive, or trailing garbage. Trailing zero bytes are padding.
                 inflate::Status::StreamEnd
                     if self.mode == NodeMode::GUNZIP
+                        && !reject_garbage_after_end
                         && input.first().is_some_and(|&byte| byte != 0) =>
                 {
                     inflater.reset();
@@ -491,7 +534,7 @@ impl CompressionContext for Context {
                 Ok(()) => Ok(0),
                 Err(error) => Err(zlib_error(error, "Zlib error")),
             }),
-            State::Inflate(inflater) => {
+            State::Inflate { inflater, .. } => {
                 let left = inflate_all(inflater, input, out, max, is_gzip, &self.dictionary);
                 if left.is_none() {
                     inflater.reset();
@@ -531,12 +574,20 @@ impl CompressionContext for Context {
         self.put_aside = PutAside::default();
     }
 
-    fn reset(&mut self, _: Unseen) -> Result<(), Error> {
+    fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
+        // https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1282-L1294
+        if self.has_emitted_part_of_member || (self.mode == NodeMode::GZIP && dropped.output) {
+            return Err(Error::init(
+                c"Cannot reset a gzip stream with an incomplete member; end the stream or start a new gzip compressor",
+                Z_STREAM_ERROR,
+                c"ERR_ZLIB_INCOMPLETE_FRAME",
+            ));
+        }
         self.put_aside = PutAside::default();
         match (self.mode, &mut self.state) {
             (NodeMode::UNZIP, _) => {}
             (_, Some(State::Deflate(deflater))) => deflater.reset(),
-            (_, Some(State::Inflate(inflater))) => inflater.reset(),
+            (_, Some(State::Inflate { inflater, .. })) => inflater.reset(),
             (_, None) => {
                 return Err(zlib_error(
                     bun_zlib::Error::Internal,

@@ -224,6 +224,14 @@ describe("crypto.hash", () => {
     }
   });
 
+  test.each([
+    [{ customization: 1 }, "ERR_INVALID_ARG_TYPE"],
+    [{ functionName: "a\0" }, "ERR_INVALID_ARG_VALUE"],
+  ])("validates the options of cSHAKE: %j", (options, code) => {
+    expect(() => crypto.hash("sha256", "x", options as any)).toThrow(expect.objectContaining({ code }));
+    expect(() => crypto.createHash("sha256", options as any)).toThrow(expect.objectContaining({ code }));
+  });
+
   const input = readFileSync(path("utf8_test_text.txt"));
   [
     "blake2b256",

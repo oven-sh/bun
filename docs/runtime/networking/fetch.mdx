@@ -75,7 +75,7 @@ const response = await fetch("http://example.com", {
 
 Bun sends the `headers` directly to the proxy in `CONNECT` requests (for HTTPS targets) or in the proxy request (for HTTP targets). If you provide a `Proxy-Authorization` header, it overrides any credentials in the proxy URL.
 
-Without a `proxy` option, Bun reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (upper or lower case) each time `fetch` runs, so a change to `process.env` applies to the next request. `ALL_PROXY` is used for `http:` and `https:` URLs when the variable for the scheme is unset, as in curl, but not in Node.js. Bun ignores a value that names another kind of proxy, such as `socks5://`, and a request with the `unix` option never uses a proxy from the environment.
+Without a `proxy` option, Bun reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (upper or lower case) each time `fetch` runs, so a change to `process.env` applies to the next request. `ALL_PROXY` is used for `http:` and `https:` URLs when the variable for the scheme is unset, as in curl, but not in Node.js. Bun ignores a value that names another kind of proxy, such as `socks5://`, and a request with the `unix` option never uses a proxy from the environment. When Bun [runs as `node`](/runtime/nodejs-compat#running-as-node), `fetch` only uses these variables with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`.
 
 `no_proxy` lists hosts that bypass the proxy. Bun reads `NO_PROXY` when `no_proxy` is unset or empty, as curl and Node.js do. Entries are separated by commas or whitespace.
 

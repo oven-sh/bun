@@ -2,7 +2,9 @@
 // error, read a member off it. Then it asks the table that the build of this Bun wrote whether the row says so. No program shows these today where a call by name on an
 // object of the host goes to code that nobody has seen; a row that says too little is believed as soon as such a call is bound to it.
 import { expect } from "bun:test";
-import { bunExe } from "harness";
+import { bunExe, tempDir } from "harness";
+import { promises, readFile, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { readTable, type Overload, type Parameter, type Place } from "./built-ins-alone/table";
 import { builtinTableOf } from "./harness/builtin-table";
 import { test } from "./supported";
@@ -149,5 +151,71 @@ test("what takes a list of promises reads `constructor` off each", async () => {
     const believed = lists.filter(list => !handsEverythingOver(list));
     expect(believed, method).not.toBeEmpty();
     for (const list of believed) expect(list.namedMembers, method).toContain("constructor");
+  }
+});
+
+test("readFile fills the view under `buffer` of its options, answers a Buffer over it, and calls a function there", async () => {
+  using dir = tempDir("read-file-into-a-view", { "text.txt": "hello world" });
+  const file = join(String(dir), "text.txt");
+  const viaCallback = (options: object) =>
+    new Promise<Buffer>((resolve, reject) =>
+      readFile(file, options as never, (error, data) => (error ? reject(error) : resolve(data))),
+    );
+  const forms = {
+    readFileSync: async (options: object) => readFileSync(file, options as never) as unknown as Buffer,
+    readFileCb: viaCallback,
+    readFile: (options: object) => promises.readFile(file, options as never) as unknown as Promise<Buffer>,
+  };
+  for (const [name, read] of Object.entries(forms)) {
+    const view = new Uint8Array(16);
+    const data = await read({ buffer: view });
+    view[0] = 72;
+    expect([data.buffer === view.buffer, data.toString()], name).toEqual([true, "Hello world"]);
+    const receivers: unknown[] = [];
+    const options = {
+      buffer(size: number) {
+        receivers.push(this, size);
+        return new Uint8Array(size);
+      },
+    };
+    await read(options);
+    expect(receivers, name).toEqual([options, 11]);
+
+    const optionsOf = (row: Overload) =>
+      row.parameters.find(({ operand }) =>
+        typeof operand === "string"
+          ? false
+          : "argument" in operand
+            ? operand.argument === 1
+            : operand.argumentsFrom <= 1,
+      )!;
+    const paths = [`%NodeJSFS%.prototype.${name}`];
+    if (name === "readFileSync") paths.push("native:Bindgen:node_fs_binding.bind.ts:readFileSync");
+    for (const path of paths) {
+      const rows = rowsOf(path).filter(row => takesAnObject(optionsOf(row)));
+      expect(rows, path).not.toBeEmpty();
+      for (const row of rows) {
+        const bag = optionsOf(row);
+        expect(bag.namedMembers, path).toContain("buffer");
+        const kept = (row.transfers as { from: Place & { path?: unknown[] }; to: Place }[]).filter(
+          ({ from, to }) => from.place === "Member" && from.path?.join() === "buffer" && to.place === "NativeMemory",
+        );
+        expect(kept, path).not.toBeEmpty();
+        const buffers = name === "readFile" ? row.result.type.parts.flatMap(part => part.contents ?? []) : [row.result];
+        expect(buffers, path).not.toBeEmpty();
+        for (const { type } of buffers) expect(type.freshness, path).not.toBe("Yes");
+        if (name === "readFileSync") {
+          expect(bag.calledMembers, path).toContain("buffer");
+        } else {
+          const calls = (row.handlerCalls as { callee: Place & { path?: unknown[] }; times: string }[]).filter(
+            ({ callee }) => callee.place === "Member" && callee.path?.join() === "buffer",
+          );
+          expect(
+            calls.map(call => call.times),
+            path,
+          ).toEqual(["Later"]);
+        }
+      }
+    }
   }
 });

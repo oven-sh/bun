@@ -19,9 +19,13 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+// Flags: --expose-internals --no-warnings
+
 'use strict';
 require('../common');
 const assert = require('assert');
+const { internalBinding } = require('internal/test/binding');
+const timersBinding = internalBinding('timers');
 
 // setImmediate should run clear its queued cbs once per event loop turn
 // but immediates queued while processing the current queue should happen
@@ -38,11 +42,8 @@ const QUEUE = 10;
 function run() {
   if (hit === 0) {
     setTimeout(() => { ticked = true; }, 1);
-    const now = Date.now();
-    // BUN: blocking duration changed from 2ms to 20ms as our Date.now() is slightly less precise
-    // than Node on Windows, and setTimeout() uses a different clock than Date.now(), so sometimes
-    // this loop will finish blocking for 2ms but the setTimeout() will not fire yet
-    while (Date.now() - now < 20);
+    const now = timersBinding.getLibuvNow();
+    while (timersBinding.getLibuvNow() - now < 2);
   }
 
   if (ticked) return;

@@ -555,6 +555,7 @@ impl<Id> ComptimeClap<Id> {
             unknown_long_flags_are_errors: opt.unknown_long_flags_are_errors,
             ignored_long_flags: opt.ignored_long_flags,
             unknown_long_flags: opt.unknown_long_flags,
+            node_flags: opt.node_flags,
         };
 
         while let Some(arg) = stream.next()? {
@@ -609,6 +610,18 @@ impl<Id> ComptimeClap<Id> {
     }
 
     // All fields are owned, so `Drop` handles cleanup; no explicit deinit needed.
+
+    #[cold]
+    pub(crate) fn clear_flag(&mut self, long: &[u8]) {
+        for param in self.table.params() {
+            match param.takes_value {
+                _ if !param.names.matches_long(long) => {}
+                Values::None => self.flags[param.id] = false,
+                Values::OneOptional => self.single_options[param.id] = None,
+                _ => {}
+            }
+        }
+    }
 
     #[inline]
     pub(crate) fn flag(&self, name: &[u8]) -> bool {

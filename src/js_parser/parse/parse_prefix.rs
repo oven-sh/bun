@@ -7,6 +7,7 @@ use crate::parser::{
     AsyncPrefixExpression, AwaitOrYield, DeferredErrors, FnOrArrowDataParse, ParenExprOpts,
     ParseClassOptions, PropertyOpts, SkipTypeParameterResult, TypeParameterFlag, prefill,
 };
+use crate::ts_strip::{EntryKind, UnsupportedKind};
 use bun_ast::e::UnaryFlags;
 use bun_ast::expr::EFlags;
 use bun_ast::g::{Arg, PropertyKind};
@@ -570,7 +571,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Even anonymous classes can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let _ = p.skip_type_script_type_parameters(
+            let _ = p.erase_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
             )?;
@@ -632,7 +633,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Even anonymous classes can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let _ = p.skip_type_script_type_parameters(
+            let _ = p.erase_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
             )?;
@@ -950,11 +951,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // "<T>(x)"
             // "<T>(x) => {}"
+            let type_params_lo = p.lexer.start as u32;
             match p.try_skip_type_script_type_parameters_then_open_paren_with_backtracking()? {
                 SkipTypeParameterResult::DidNotSkipAnything => {}
                 result => {
+                    p.ts_strip_record_to_here(
+                        EntryKind::ArrowTypeParams { is_async: false },
+                        type_params_lo,
+                    );
                     p.lexer.expect(T::TOpenParen)?;
-                    return p.parse_paren_expr(
+                    let value = p.parse_paren_expr(
                         loc,
                         level,
                         ParenExprOpts {
@@ -962,7 +968,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 == SkipTypeParameterResult::DefinitelyTypeParameters,
                             ..Default::default()
                         },
-                    );
+                    )?;
+                    if p.ts_strip_active()
+                        && (value.loc.start != loc.start
+                            || !matches!(value.data, js_ast::ExprData::EArrow(_)))
+                    {
+                        p.ts_strip_reject(UnsupportedKind::TypeAssertion, type_params_lo);
+                    }
+                    return Ok(value);
                 }
             }
 
@@ -970,6 +983,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
             p.lexer.expect_greater_than::<false>()?;
+            if p.ts_strip_active() {
+                let value = p.parse_expr(Level::Prefix)?;
+                p.ts_strip_reject(UnsupportedKind::TypeAssertion, type_params_lo);
+                return Ok(value);
+            }
             return p.parse_prefix(level, errors, flags);
         }
 

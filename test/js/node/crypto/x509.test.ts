@@ -349,10 +349,10 @@ describe("X509Certificate.subjectAltName", () => {
     expect(cert.toLegacyObject().subjectaltname).toBeUndefined();
   });
 
-  test("is the empty string when the extension holds an empty GeneralNames sequence", () => {
+  test("is malformed when the extension holds an empty GeneralNames sequence", () => {
     const cert = new X509Certificate(emptySanCertPem);
-    expect(cert.subjectAltName).toBe("");
-    expect(cert.toLegacyObject().subjectaltname).toBe("");
+    expect(() => cert.subjectAltName).toThrow(expect.objectContaining({ code: "ERR_CRYPTO_OPERATION_FAILED" }));
+    expect(cert.toLegacyObject().subjectaltname).toBe("DNS:");
   });
 });
 

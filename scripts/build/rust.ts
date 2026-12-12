@@ -333,6 +333,14 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     // crash traces out of process, so nothing reads it.
     args.push("-Zbuild-std-features=panic-unwind,default");
   }
+  if (cfg.release) {
+    // bun_aot is at opt-level z (Cargo.toml), whose inline threshold of 5 leaves one-line accessors as calls.
+    args.push(
+      "-Zprofile-rustflags",
+      "--config",
+      `profile.release.package.bun_aot.rustflags=["-Cllvm-args=-inline-threshold=25"]`,
+    );
+  }
 
   // ─── rustflags ───
   // CARGO_ENCODED_RUSTFLAGS: U+001F-separated so multi-arg flags survive.
@@ -406,6 +414,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // loses some at-exit allocations it previously found (bun-info, bun-audit,
   // issue 30205), turning benign at-exit state into reported leaks.
   if (!cfg.asan) rustflags.push("-Zshare-generics=y");
+  // The release profile has crates at opt-level s and z.
+  else if (cfg.release) rustflags.push("-Zshare-generics=n");
   rustflags.push(...rustCpuTargetFlags(cfg));
   // `bun_core::build_options::ENABLE_ASAN = cfg!(bun_asan)` — must agree with
   // the C++ `ASAN_ENABLED` macro so Global::exit() picks the same libc exit

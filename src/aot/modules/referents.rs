@@ -227,6 +227,7 @@ impl Library<'_, '_> {
 }
 
 impl NamedValues for LinkedProject<'_, '_> {
+    #[optimize(speed)]
     fn find_named_value(&self, file: FileId, expression: ExprId) -> Option<NamedValue> {
         let referent = static_referent(self, file, expression).referent;
         if let StaticReferent::Function(function) = referent
@@ -278,16 +279,19 @@ impl<'s> ReferentContext<'s> for LinkedProject<'_, 's> {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn hir(&self, file: FileId) -> &File<'s> {
         self.files.hir(file)
     }
 
     #[inline]
+    #[optimize(speed)]
     fn bound(&self, file: FileId) -> &Bound<'s> {
         self.files.bound(file)
     }
 
     #[inline]
+    #[optimize(speed)]
     fn builtin_of_expression(&self, file: FileId, expr: ExprId) -> Option<BuiltinId> {
         let resolved = parsed_source(self.files, file)?.builtins.of_expr(expr)?;
         self.builtin_of_resolved(file, expr, resolved)

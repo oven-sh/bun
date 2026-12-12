@@ -246,6 +246,7 @@ impl Listener {
         let vm = VirtualMachine::get();
 
         let mut socket_config = SocketConfig::from_js(vm, opts, cx.global(), SocketMode::Server)?;
+        crate::permission::check_socket(cx.global(), socket_config.fd)?;
 
         let port = socket_config.port;
         if port.is_some() {
@@ -650,7 +651,7 @@ impl Listener {
         if path.is_empty() || path[0] == 0 {
             return;
         }
-        let _ = bun_sys::unlink(&bun_paths::Path::from(path));
+        bun_sys::permission::unlink_socket(&bun_paths::Path::from(path));
     }
 
     pub(crate) fn get_unix(&self) -> Option<&[u8]> {
@@ -702,7 +703,13 @@ impl Listener {
     }
 
     pub(crate) fn connect(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::connect_inner(&cx.js_thread(), None, None, options.to_js())
+        Self::connect_inner(
+            &cx.js_thread(),
+            None,
+            None,
+            options.to_js(),
+            super::HandlersOwner::Bun,
+        )
     }
 
     /// `Bun.connect`, and node:net's dial (which hands in the socket it already made).
@@ -711,6 +718,7 @@ impl Listener {
         prev_maybe_tcp: Option<&RefPtr<TCPSocket>>,
         prev_maybe_tls: Option<&RefPtr<TLSSocket>>,
         opts: JSValue,
+        owner: super::HandlersOwner,
     ) -> JsResult<JSValue> {
         // What script of a disposed `Bun.ModuleGraph` opens is closed at once and reports nothing.
         // Dialing would report: a port that refuses (a listener the same script just made is one,
@@ -730,6 +738,12 @@ impl Listener {
         // `mark_inactive` skips the listener-release branch.
         let mut socket_config = SocketConfig::from_js(vm, opts, cx.global(), SocketMode::Client)?;
         let handlers = Rc::clone(&socket_config.handlers);
+        handlers.owner.set(owner);
+        if socket_config.fd.is_none() && (prev_maybe_tcp.is_some() || prev_maybe_tls.is_some()) {
+            crate::permission::check_again(cx.global(), crate::permission::Scope::Net, b"")?;
+        } else {
+            crate::permission::check_socket(cx.global(), socket_config.fd)?;
+        }
 
         let port = socket_config.port;
         let mut owned_ssl_ctx = prebuilt_ssl_ctx(vm, cx.global(), opts, &mut socket_config, false)?;
@@ -873,7 +887,7 @@ fn connect_finish<const IS_SSL: bool>(
     maybe_previous: Option<&RefPtr<NewSocket<IS_SSL>>>,
     handlers: Rc<Handlers>,
     connection: UnixOrHost,
-    local_binding: Option<(Box<[u8]>, u16)>,
+    local_binding: Option<super::handlers::LocalBinding>,
     mut ssl: Option<&mut SSLConfig>,
     ssl_ctx: Option<&boring_sys::OwnedSslCtx>,
     default_data: JSValue,

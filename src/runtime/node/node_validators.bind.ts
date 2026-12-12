@@ -22,6 +22,7 @@ const validator = (name: string, args: Operands, uses: Uses, returns?: b.Type, l
     capability: "js",
     throws: true,
     runsOnlyOperandCode: true,
+    hiddenInStackTraces: true,
     uses: uses as table.SignatureColumns["uses"],
     reads: [],
     writes: [],

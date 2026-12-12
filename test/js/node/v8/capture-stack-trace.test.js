@@ -835,7 +835,9 @@ test("CallFrame.p.toString", () => {
   Error.prepareStackTrace = (e, s) => s;
   const e = new Error();
   Error.captureStackTrace(e);
-  expect(e.stack[0].toString().includes("<anonymous>")).toBe(true);
+  expect(e.stack[0].toString()).toBe(
+    `${e.stack[0].getFileName()}:${e.stack[0].getLineNumber()}:${e.stack[0].getColumnNumber()}`,
+  );
 });
 
 // TODO: line numbers are wrong in a release build
@@ -1453,12 +1455,12 @@ test("captureStackTrace does not crash when stackTraceLimit is non-numeric", () 
     Error.stackTraceLimit = "foo";
     const obj = {};
     expect(() => Error.captureStackTrace(obj)).not.toThrow();
-    expect(typeof obj.stack).toBe("string");
+    expect(typeof obj.stack).toBe("undefined");
 
     delete Error.stackTraceLimit;
     const obj2 = {};
     expect(() => Error.captureStackTrace(obj2)).not.toThrow();
-    expect(typeof obj2.stack).toBe("string");
+    expect(typeof obj2.stack).toBe("undefined");
   } finally {
     Error.stackTraceLimit = origLimit;
   }
@@ -1482,7 +1484,7 @@ test.concurrent.each([
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout: stdout.trim(), signalCode: proc.signalCode }).toEqual({ stdout: "undefined", signalCode: null });
+  expect({ stdout: stdout.trim(), signalCode: proc.signalCode }).toEqual({ stdout: "string", signalCode: null });
   expect(exitCode).toBe(0);
 });
 
@@ -2237,6 +2239,12 @@ test.each([
   );
 });
 
+test("Error.captureStackTrace of a node:vm context throws for a Proxy too", () => {
+  expect(() => runInContext("Error.captureStackTrace(new Proxy({}, {}))", createContext({}))).toThrow(
+    expect.objectContaining({ name: "TypeError", message: "invalid_argument" }),
+  );
+});
+
 test("Error.captureStackTrace accepts objects that aren't themselves a Proxy", () => {
   const context = createContext({});
   const inherits = Object.create(new Proxy({}, {}));
@@ -2382,4 +2390,27 @@ test.concurrent("a stack taken while a CommonJS module loads names the frame of 
     stderr: "",
   });
   expect(exitCode).toBe(0);
+});
+
+test("a stack keeps its frames when a message getter reads it", () => {
+  const read = error => error.stack;
+  let isReading = false;
+  class Reading extends Error {
+    get message() {
+      if (!isReading) {
+        isReading = true;
+        read(this);
+        isReading = false;
+      }
+      return "message";
+    }
+  }
+  Error.prepareStackTrace = (_, frames) => (frames.length ? "frames" : "none");
+  const stacks = new Set();
+  for (let i = 0; i < 2000; i++) {
+    const error = new Reading();
+    Error.captureStackTrace(error);
+    stacks.add(read(error)).add(Reflect.get(error, "stack"));
+  }
+  expect([...stacks]).toEqual(["frames"]);
 });

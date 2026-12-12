@@ -117,6 +117,7 @@ class FSEvent {
     dispatchNativeEvent(owner, eventType, filename);
   }
   close() {
+    require("internal/shared").asyncWrap.hooks?.destroyResource(this);
     closeNativeWatcher(this.#owner);
   }
   ref() {
@@ -126,6 +127,8 @@ class FSEvent {
     unrefNativeWatcher(this.#owner);
   }
 }
+
+const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 
 function assertFSEventHandle(handle: unknown) {
   if (!(handle instanceof FSEvent)) {
@@ -161,8 +164,12 @@ class FSWatcher extends EventEmitter {
 
     this.#ignoreMatcher = createIgnoreMatcher(options?.ignore);
     this.#listener = listener;
+    const handle = new FSEvent(this);
+    let onEvent = this.#onEvent.bind(this);
+    const { hooks } = require("internal/shared").asyncWrap;
+    if (hooks !== undefined) onEvent = hooks.bindCallback(hooks.initHandle(handle, "FSEVENTWRAP"), onEvent);
     try {
-      this.#watcher = fs.watch(path, options || {}, this.#onEvent.bind(this));
+      this.#watcher = fs.watch(path, options || {}, onEvent);
     } catch (e: any) {
       e.path = path;
       e.filename = path;
@@ -171,16 +178,24 @@ class FSWatcher extends EventEmitter {
       // reporting the failure. The option defaults to true, so an absent value
       // still throws; any other falsy value suppresses.
       if (options?.throwIfNoEntry !== undefined && !options.throwIfNoEntry && e.code === "ENOENT") {
-        this._handle = new FSEvent(this);
+        this._handle = handle;
         return;
       }
+      hooks?.destroyResource(handle);
       throw e;
     }
-    this._handle = new FSEvent(this);
+    this._handle = handle;
+    activeResources?.track(this, "FSEventWrap", FSWatcher.#isOpen);
+    if (require("internal/shared").optionOf(options, "persistent") === false) activeResources?.setHasRef(this, false);
+  }
+
+  static #isOpen(watcher: FSWatcher) {
+    return watcher.#watcher != null;
   }
 
   #onEvent(eventType: string, filenameOrError: string | Buffer | Error | undefined, fromAbort = false) {
     if (eventType === "close") {
+      this.#watcher = null;
       if (this.#silentClose) return;
       // close on next microtask tick to avoid long-running function calls when
       // we're trying to detach the watcher
@@ -262,9 +277,11 @@ class FSWatcher extends EventEmitter {
     };
     refNativeWatcher = function refNativeWatcher(watcher) {
       watcher.#watcher?.ref();
+      activeResources?.setHasRef(watcher, true);
     };
     unrefNativeWatcher = function unrefNativeWatcher(watcher) {
       watcher.#watcher?.unref();
+      activeResources?.setHasRef(watcher, false);
     };
   }
 }

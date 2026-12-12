@@ -122,6 +122,10 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
     int expected;
     int rc;
 
+    // UV_TTY_MODE_RAW_VT only differs on Windows.
+    if (mode == 3)
+        mode = 1;
+
     if (state.mode == mode)
         return 0;
 
@@ -131,7 +135,7 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
         } while (rc == -1 && errno == EINTR);
 
         if (rc == -1)
-            return errno;
+            return -errno;
 
         /* This is used for uv_tty_reset_mode() */
         do {
@@ -196,7 +200,7 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
         state.mode = mode;
     }
 
-    return rc;
+    return -rc;
 }
 
 extern "C" int Bun__ttySetMode(int fd, int mode, void* rawState, int drain)
@@ -241,7 +245,7 @@ extern "C" double WTF__parseDate(const Latin1Character* string, size_t length)
 }
 
 namespace Bun {
-String base64URLEncodeToString(const Vector<uint8_t>& data)
+String base64URLEncodeToString(const Vector<uint8_t>& data, WTF::FailureAction onAllocationFailure)
 {
     auto size = data.size();
     size_t encodedLength = ((size * 4) + 2) / 3;
@@ -253,7 +257,9 @@ String base64URLEncodeToString(const Vector<uint8_t>& data)
         return String();
 
     std::span<Latin1Character> ptr;
-    auto result = String::createUninitialized(encodedLength, ptr);
+    auto result = onAllocationFailure == WTF::FailureAction::Crash ? String::createUninitialized(encodedLength, ptr) : String::tryCreateUninitialized(encodedLength, ptr);
+    if (result.isNull()) [[unlikely]]
+        return result;
 
     encodedLength = WTF__base64URLEncode(reinterpret_cast<const char*>(data.begin()), data.size(), reinterpret_cast<char*>(ptr.data()), encodedLength);
     if (result.length() != encodedLength) {

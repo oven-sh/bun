@@ -12,14 +12,12 @@ namespace Zig {
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionTty_isatty, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    VM& vm = globalObject->vm();
-    if (callFrame->argumentCount() < 1) {
+    JSValue argument = callFrame->argument(0);
+    if (!argument.isInt32AsAnyInt()) {
         return JSValue::encode(jsBoolean(false));
     }
 
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    int fd = callFrame->argument(0).toInt32(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
+    int fd = argument.asInt32AsAnyInt();
 
 #if !OS(WINDOWS)
     bool isTTY = isatty(fd);

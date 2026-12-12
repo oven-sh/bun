@@ -574,6 +574,11 @@ extern "C"
     withRes(res, [](auto *uwsRes) { uwsRes->sendCorked(); });
   }
 
+  void uws_res_join_next_chunk(uws_http1_res_r res)
+  {
+    withRes(res, [](auto *uwsRes) { uwsRes->joinNextChunk(); });
+  }
+
   void uws_res_send_when_complete(uws_http1_res_r res)
   {
     withRes(res, [](auto *uwsRes) { uwsRes->sendWhenComplete(); });

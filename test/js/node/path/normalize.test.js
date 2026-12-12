@@ -30,6 +30,70 @@ describe("path.normalize", () => {
     assert.strictEqual(path.win32.normalize("foo/bar\\baz"), "foo\\bar\\baz");
   });
 
+  test("win32 names with a colon", () => {
+    const { join, normalize } = path.win32;
+    const wide = text => ("\u65e5" + text).slice(1);
+    const long = Buffer.alloc(600, "n").toString();
+    for (const [input, expected] of [
+      ["ab:", ".\\ab:"],
+      ["ab:/c", ".\\ab:\\c"],
+      ["ab:c", "ab:c"],
+      ["ab:c/d:", ".\\ab:c\\d:"],
+      ["ab:/../c", ".\\c"],
+      ["ab:c/../d", "d"],
+      ["./C:a", ".\\C:a"],
+      ["a\\\\bc:d", "a\\bc:d"],
+      ["c:ab:", "c:ab:"],
+      ["C:\\a\\.\\bc:", "C:\\a\\bc:"],
+      ["\\a\\bc:", "\\a\\bc:"],
+      ["\\\\a\\b\\cd:\\e", "\\\\a\\b\\cd:\\e"],
+      ["\\\\.\\ab:", "\\\\.\\ab:"],
+      ["\\\\?\\ab:c", "\\\\?\\ab:c"],
+    ]) {
+      for (const form of [input, wide(input)]) {
+        assert.strictEqual(normalize(form), expected);
+        assert.strictEqual(join(form), expected);
+      }
+      assert.strictEqual(join("x", input), normalize(`x\\${input}`));
+      assert.strictEqual(join(input, long), normalize(`${input}\\${long}`));
+    }
+  });
+
+  test("win32 devices", () => {
+    const { join, normalize, resolve } = path.win32;
+    for (const [base, up, expected] of [
+      ["\\\\.\\pipe\\", "..\\C:\\s", "\\\\.\\pipe\\C:\\s"],
+      ["\\\\.\\pipe\\a", "..\\..\\C:\\s", "\\\\.\\pipe\\C:\\s"],
+      ["\\\\?\\Volume{x}\\a", "../../../UNC/host/share", "\\\\?\\Volume{x}\\UNC\\host\\share"],
+      ["\\\\?\\.\\\\pipe", ".././../PhysicalDrive0", "\\\\?\\pipe\\PhysicalDrive0"],
+      ["\\\\?\\pipe", "..\\?\\..\\C:\\s", "\\\\?\\pipe\\C:\\s"],
+      ["\\\\.\\pipe\\a", "..\\..", "\\\\.\\pipe"],
+      ["\\\\.\\pipe\\a", "..\\b", "\\\\.\\pipe\\b"],
+    ]) {
+      for (const form of [base, ("\u65e5" + base).slice(1)]) {
+        const results = [join(form, up), normalize(`${form}\\${up}`), resolve(form, up)];
+        assert.deepStrictEqual(results, [expected, expected, expected]);
+      }
+    }
+  });
+
+  test("win32 server names", () => {
+    const { dirname, join, normalize, parse, resolve } = path.win32;
+    for (const [input, expected] of [
+      ["//a/b/c", ["//a/b/", "//a/b/", "\\\\a\\b\\c", "\\\\a\\b\\c"]],
+      ["//.../b/c", ["//.../b/", "//.../b/", "\\\\...\\b\\c", "\\\\...\\b\\c"]],
+      ["//..a/b/c", ["//..a/b/", "//..a/b/", "\\\\..a\\b\\c", "\\\\..a\\b\\c"]],
+      ["//./b/c", ["//./b/", "//./b/", "\\\\.\\b\\c", "\\\\.\\b\\c"]],
+      ["///b/c", ["/", "///b", "\\b\\c", "C:\\b\\c"]],
+    ]) {
+      for (const form of [input, ("\u65e5" + input).slice(1)]) {
+        assert.deepStrictEqual([parse(form).root, dirname(form), normalize(form), resolve("C:\\x", form)], expected);
+        assert.strictEqual(join(form), normalize(form));
+      }
+    }
+    assert.strictEqual(join("//a", "b"), "\\\\a\\b\\");
+  });
+
   test("posix", () => {
     assert.strictEqual(path.posix.normalize("./fixtures///b/../b/c.js"), "fixtures/b/c.js");
     assert.strictEqual(path.posix.normalize("/foo/../../../bar"), "/bar");

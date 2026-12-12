@@ -1,7 +1,7 @@
 use core::ffi::c_uint;
 
 use crate::bindgen::{
-    Callable, Collection, DirectValue, Fillable, Fresh, JsHeap, JsHidden, JsLocal, JsScope, Maybe,
+    Collection, DirectValue, Fillable, Fresh, JsHeap, JsHidden, JsLocal, JsScope, Maybe,
     OrdinaryElements,
 };
 use crate::{
@@ -287,10 +287,10 @@ unsafe extern "C" {
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
     ) -> Maybe<'a>;
-    safe fn JSC__JSObject__iteratorMethod<'a>(
+    safe fn JSC__JSObject__iteratorProperty<'a>(
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
-    ) -> Maybe<'a, Callable>;
+    ) -> Maybe<'a>;
     safe fn JSC__JSObject__putToStringTag(
         object: JsLocal<'_, Fresh<'_, Fillable>>,
         heap: &JsHeap<'_>,
@@ -347,7 +347,6 @@ unsafe extern "C" {
         value: JsLocal<'_>,
         enumerable: Enumerable,
     );
-    safe fn JSC__JSObject__addErrorInfo(object: JsLocal<'_, JSObject>, heap: &JsHeap<'_>);
     safe fn JSC__JSObject__getOwnDataByBuiltinName<'a>(
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
@@ -384,6 +383,11 @@ unsafe extern "C" {
         name: JsLocal<'a, JSAtomString>,
     ) -> Maybe<'a>;
     safe fn JSC__JSObject__getOption<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &EncodedSlice<'_>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getOptionBySymbolFor<'a>(
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
         name: &EncodedSlice<'_>,
@@ -427,6 +431,15 @@ unsafe extern "C" {
         object: JsLocal<'_, JSObject>,
         heap: &JsHeap<'_>,
     ) -> bool;
+    safe fn JSC__JSObject__transferMode<'a>(
+        object: JsLocal<'a, JSObject>,
+        heap: &JsHeap<'a>,
+    ) -> JsLocal<'a>;
+    safe fn JSC__JSValue__describeAsUncloneable<'a>(
+        value: JsLocal<'a>,
+        global: &JSGlobalObject,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSGlobalObject__transferHooks<'a>(global: &JSGlobalObject) -> Maybe<'a, JSObject>;
     safe fn JSC__JSObject__mayHaveEnumerableNames(collection: JsLocal<'_, Collection>) -> bool;
     safe fn JSC__JSObject__directElement<'a>(
         object: JsLocal<'a, OrdinaryElements>,
@@ -532,6 +545,18 @@ impl<'a> JsLocal<'a, JSObject> {
         })
     }
 
+    /// As [`get_option`](Self::get_option), for the key `Symbol.for(name)`.
+    pub fn get_option_by_symbol_for(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &'static str,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let (global, name) = (cx.global(), EncodedSlice::latin1(name.as_bytes()));
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getOptionBySymbolFor(self, global, &name).get()
+        })
+    }
+
     /// The value of an own data property that its structure lists.
     #[inline]
     pub fn get_direct(
@@ -602,11 +627,6 @@ impl<'a> JsLocal<'a, JSObject> {
         enumerable: Enumerable,
     ) {
         JSC__JSObject__putDirectByBuiltinName(self, heap, key, value.as_value(), enumerable);
-    }
-
-    /// `line`, `column`, `sourceURL` and `stack`, from the frames that are running. Aborts as `define` does.
-    pub fn add_error_info(self, heap: &JsHeap<'a>) {
-        JSC__JSObject__addErrorInfo(self, heap);
     }
 
     /// The value of an own data property.
@@ -701,10 +721,12 @@ impl<'a> JsLocal<'a, JSObject> {
         Ok(prototype.and_then(JsLocal::downcast))
     }
 
-    /// `object[Symbol.iterator]`, unless that is `undefined` or `null`. It throws if it cannot be called.
-    pub fn iterator_method(self, cx: &mut JsScope<'a>) -> JsResult<Option<JsLocal<'a, Callable>>> {
+    /// `object[Symbol.iterator]`, unless that is `undefined` or `null`.
+    pub fn iterator_property(self, cx: &mut JsScope<'a>) -> JsResult<Option<JsLocal<'a>>> {
         let global = cx.global();
-        crate::call_check_slow(global, || JSC__JSObject__iteratorMethod(self, global).get())
+        crate::call_check_slow(global, || {
+            JSC__JSObject__iteratorProperty(self, global).get()
+        })
     }
 
     /// Whether its properties are all there is to it. To find out can give it another class.
@@ -729,6 +751,35 @@ impl<'a> JsLocal<'a, JSObject> {
 
     pub fn is_marked_as_untransferable(self, heap: &JsHeap<'a>) -> bool {
         JSC__JSObject__isMarkedAsUntransferable(self, heap)
+    }
+
+    /// What `markTransferMode()` of `internal/worker/js_transferable` says of it, or `undefined`: a number, or the
+    /// port that it stands for in a `vm` context.
+    #[inline]
+    pub fn transfer_mode(self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+        JSC__JSObject__transferMode(self, heap)
+    }
+}
+
+impl<'a> JsScope<'a> {
+    /// The message of Node for a symbol or an object that no clone takes.
+    #[cold]
+    pub fn describe_as_uncloneable(
+        &mut self,
+        value: JsLocal<'a>,
+    ) -> JsResult<JsLocal<'a, JSString>> {
+        assert!(value.to_js().is_symbol() || value.to_js().is_object());
+        let global = self.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSValue__describeAsUncloneable(value, global).get()
+        })
+    }
+
+    /// Loads `internal/worker/transfer_hooks`.
+    #[cold]
+    pub fn transfer_hooks(&mut self) -> JsResult<JsLocal<'a, JSObject>> {
+        let global = self.global();
+        crate::call_null_is_throw(global, || JSC__JSGlobalObject__transferHooks(global).get())
     }
 }
 

@@ -65,6 +65,13 @@ impl DirectoryRoute {
         debug_assert!(url_prefix.last() == Some(&b'/'));
         debug_assert!(!strings::contains(url_prefix, b"//"));
 
+        let resolved;
+        let root = if crate::permission::is_enabled() {
+            resolved = crate::permission::check_tree(global, root)?;
+            &resolved
+        } else {
+            root
+        };
         let root = match File::openat(
             Fd::cwd(),
             root,

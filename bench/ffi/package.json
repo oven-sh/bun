@@ -3,6 +3,7 @@
   "scripts": {
     "bench:bun": "bun bun.js",
     "bench:node": "node node.mjs",
+    "bench:calls": "bun calls.mjs && node calls.mjs",
     "deps": "cd src && bun run deps",
     "build": "cd src && bun run build",
     "bench:deno": "deno run -A --unstable deno.js",

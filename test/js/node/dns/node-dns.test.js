@@ -760,24 +760,14 @@ describe("dns.lookupService", () => {
   });
 });
 
-// Deprecated reference: https://nodejs.org/api/deprecations.html#DEP0118
-describe("lookup deprecated behavior", () => {
+// https://nodejs.org/api/deprecations.html#DEP0118
+describe("lookup without a hostname", () => {
   it.each([undefined, false, null, NaN, ""])("dns.lookup(%p)", async domain => {
-    const calls = [];
-    const lookup = options => new Promise(resolve => dns.lookup(domain, options, (...it) => resolve(calls.push(it))));
-    const done = Promise.all([undefined, 6, { all: true }].map(lookup));
-    expect(calls).toEqual([]);
-    await done;
-    expect(calls).toEqual([
-      [null, null, 4],
-      [null, null, 6],
-      [null, []],
-    ]);
-    expect(await Promise.all([undefined, 6, { all: true }].map(it => dns_promises.lookup(domain, it)))).toEqual([
-      { address: null, family: 4 },
-      { address: null, family: 6 },
-      [],
-    ]);
+    const expected = expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" });
+    for (const options of [undefined, 6, { all: true }]) {
+      expect(() => dns.lookup(domain, options, () => {})).toThrow(expected);
+      await expect(dns_promises.lookup(domain, options)).rejects.toEqual(expected);
+    }
   });
 });
 
@@ -1300,7 +1290,7 @@ describe("resolve record types", () => {
     await once(socket, "listening");
     const resolver = new dns_promises.Resolver({ timeout: 5000, tries: 1 });
     resolver.setServers(["127.0.0.1:" + socket.address().port]);
-    return { socket, queries, resolver };
+    return { socket, queries, resolver, seen };
   }
 
   test.concurrent("each type goes out as its own RR type and decodes into its own shape", async () => {
@@ -1788,7 +1778,7 @@ describe("resolve record types", () => {
     expect(await bunRun(["-e", script])).toSpawn("store");
   });
 
-  test.concurrent("answers that need no I/O arrive under --watch after an uncaught error", async () => {
+  test.concurrent("answers that need no I/O arrive under --hot after an uncaught error", async () => {
     using dir = tempDir("dns-watch", {
       "index.js": `
         const dns = require("node:dns");
@@ -1803,7 +1793,7 @@ describe("resolve record types", () => {
       `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "--watch", "--no-clear-screen", "index.js"],
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.js"],
       env: bunEnv,
       cwd: String(dir),
       stderr: "ignore",
@@ -1852,7 +1842,13 @@ describe("resolve record types", () => {
     [4, "ENOTIMP"],
     [5, "EREFUSED"],
   ])("after rcode %d, Bun.dns.lookup() asks the next server and resolve4() fails as in Node", async (rcode, code) => {
-    const servers = await Promise.all([startFakeServer(() => rcode), startFakeServer()]);
+    const first = await startFakeServer(() => rcode);
+    const second = await startFakeServer((qname, rrtype) => {
+      // The first server is done with this question. The next query for it can have the same random id.
+      first.seen.clear();
+      return byType[rrtype].answers(qname);
+    });
+    const servers = [first, second];
     try {
       const script = `
         dns.setServers(${JSON.stringify(servers.flatMap(it => it.resolver.getServers()))});

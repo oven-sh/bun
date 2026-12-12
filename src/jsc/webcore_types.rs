@@ -541,6 +541,8 @@ pub mod store {
         pub mime_type: MimeType,
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
+        /// Where each part of `new Blob(parts)` ends: a chunk of its stream holds bytes of one part.
+        pub part_ends: std::sync::OnceLock<Box<[SizeType]>>,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -873,6 +875,7 @@ pub mod store {
                 mime_type,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
+                part_ends: std::sync::OnceLock::new(),
             }
         }
 
@@ -967,6 +970,7 @@ pub mod serializable {
         Blob,
         BlockList,
         Histogram,
+        SocketAddress,
     }
 
     /// What an object and its clones have in common.
@@ -982,6 +986,12 @@ pub mod serializable {
             heap: &JsHeap<'_>,
             from: &mut RacyBytes<'_>,
         ) -> Result<Option<JSValue>, AllocError>;
+        fn __bun_close_transferred_descriptor(descriptor: i64, is_socket: bool);
+    }
+
+    /// The message that carried it to another thread was dropped. `descriptor` is the number that JavaScript saw.
+    pub fn close_descriptor(descriptor: i64, is_socket: bool) {
+        __bun_close_transferred_descriptor(descriptor, is_socket);
     }
 
     impl Class {
@@ -990,7 +1000,7 @@ pub mod serializable {
         }
     }
 
-    /// `None` unless it is a `BlockList` or a `Histogram`.
+    /// `None` unless it is a `BlockList`, a `Histogram` or a `SocketAddress`.
     pub(crate) fn share(value: JSValue) -> Option<Box<dyn Shared>> {
         __bun_share_with_clones(value)
     }

@@ -6,27 +6,30 @@ use bun_core::{SharedString, WTFString, WTFStringImplStruct};
 use super::format::{
     self, Allocation, MAX_DEPTH, NON_INDEX_PROPERTIES, TERMINATOR, Tagged, Text, Writer, tag,
 };
-use super::message::{Attachment, Attachments, Transferred};
+use super::message::{Attachment, Attachments, Transferred, check_again, each_in};
 use super::names::{Mark, Name, Names};
 use super::table::{Addresses, Hash, Identities, IndexTable, RecentAddresses};
+use super::transferable::{self, CLONEABLE, Transferable};
 use super::value::{Class, Kind};
 use super::{
     Context, Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, STEPS_PER_POLL, crypto_key,
     poll,
 };
 use crate::bindgen::{
-    BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, OrdinaryElements,
+    BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, JsWrapper,
+    OrdinaryElements,
 };
 use crate::crypto_key::KeyType;
+use crate::generated_bindgen::message_port::js_MessageChannel;
 use crate::js_array::Elements;
 use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
-use crate::webcore::DOMException;
+use crate::webcore::{DOMException, MessageChannel, MessagePortRef, QuotaExceededError};
 use crate::webcore_types::serializable;
 use crate::{
     BuiltinName, ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSBigInt,
-    JSCompiledObject, JSFinalObject, JSObject, JSString, JSValue, MarkedList,
+    JSCompiledObject, JSFinalObject, JSObject, JSString, JSValue, MarkedList, Strong,
 };
 
 /// In bytes. The receiver of a message takes over the copy of such a buffer.
@@ -542,7 +545,8 @@ struct Serializer<'s, 'a> {
     depth: u32,
     suspend_at_depth: u32,
     shape_count: u32,
-    transferred: Option<&'s Transferred>,
+    transferred: Option<&'s Transferred<'s, 'a>>,
+    cloned_by_script: Option<Box<ClonedByScript>>,
     held: MarkedList<'s, DirectValue<'a>>,
     entries: MarkedList<'s, JsLocal<'a, JSMapOrSetIterator>>,
     /// What keeps the ids in `lists.known` from being reused.
@@ -550,11 +554,18 @@ struct Serializer<'s, 'a> {
     lists: &'s mut Lists,
 }
 
-pub(super) struct Request<'r> {
+/// Their indices come after those of `Transferred::transferables`.
+#[derive(Default)]
+struct ClonedByScript {
+    addresses: Addresses,
+    objects: Vec<Strong>,
+}
+
+pub(super) struct Request<'r, 'a> {
     pub(super) purpose: Purpose,
     pub(super) dialect: Dialect,
     pub(super) has_version: bool,
-    pub(super) transferred: Option<&'r Transferred>,
+    pub(super) transferred: Option<&'r Transferred<'r, 'a>>,
     pub(super) attachments: &'r mut Attachments,
 }
 
@@ -563,7 +574,7 @@ pub(super) struct Request<'r> {
 pub(super) fn serialize<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
-    request: Request<'_>,
+    request: Request<'_, 'a>,
     finish: &mut dyn FnMut(&mut Writer),
 ) -> Result<()> {
     let Request {
@@ -599,12 +610,19 @@ pub(super) fn serialize<'a>(
             suspend_at_depth: MAX_NESTED_CALLS,
             shape_count: 0,
             transferred,
+            cloned_by_script: None,
             held: rooted.held,
             entries: rooted.entries,
             structures: rooted.structures,
             lists: &mut scratch.lists,
         };
-        let result = serializer.run(value);
+        let mut result = serializer.run(value);
+        if result.is_ok()
+            && (serializer.listed_transferable_count() != 0
+                || serializer.cloned_by_script.is_some())
+        {
+            result = serializer.data_of_transferables();
+        }
         let result = result.map(|()| finish(&mut serializer.out.writer));
         serializer.out.writer.finish(&mut scratch.allocation);
         scratch.finish(rooted.objects.len(), result.is_err());
@@ -1191,7 +1209,7 @@ impl<'a> Serializer<'_, 'a> {
                     self.out.short_latin1(object.flags(&mut [0; 16]));
                 }
             }
-            Kind::Symbol => return Err(Failure::DataClone),
+            Kind::Symbol(symbol) => return Err(self.uncloneable(symbol)),
             Kind::Immediate(_) | Kind::String(_) | Kind::FinalObject(_) | Kind::Array(_) => {
                 unreachable!()
             }
@@ -1205,9 +1223,17 @@ impl<'a> Serializer<'_, 'a> {
     #[inline]
     fn check_cloneable(&self, object: JsLocal<'a, JSObject>) -> Result<()> {
         if object.is_marked_as_uncloneable(self.world.heap()) {
-            return Err(Failure::DataClone);
+            return Err(Failure::Uncloneable);
         }
         Ok(())
+    }
+
+    #[cold]
+    fn uncloneable(&mut self, value: JsLocal<'a>) -> Failure {
+        match self.world.cx.describe_as_uncloneable(value) {
+            Ok(message) => Failure::throw_data_clone_error(self.world.cx, message),
+            Err(error) => error.into(),
+        }
     }
 
     #[inline]
@@ -1317,7 +1343,7 @@ impl<'a> Serializer<'_, 'a> {
         }
     }
 
-    /// `None` if what it says is not true of all its objects, or if they cannot be cloned.
+    /// `None` if what it says is not true of all its objects, or if they are not cloned by their properties.
     #[inline(never)]
     fn look_up_structure(
         &mut self,
@@ -1339,6 +1365,7 @@ impl<'a> Serializer<'_, 'a> {
         if object.listing() != Listing::OfStructure
             || self.lists.known_count() > Lists::MAX_KNOWN
             || self.check_cloneable(object.upcast()).is_err()
+            || transferable::is_marked(self.world.heap(), object.upcast())
         {
             return Ok(None);
         }
@@ -1444,7 +1471,7 @@ impl<'a> Serializer<'_, 'a> {
 
     #[inline(never)]
     fn object_of_unknown_structure(&mut self, object: JsLocal<'a, JSFinalObject>) -> Result<()> {
-        if !self.open(object.upcast(), tag::OBJECT)? {
+        if self.marked_object(object.upcast())? || !self.open(object.upcast(), tag::OBJECT)? {
             return Ok(());
         }
         if object.listing() == Listing::None {
@@ -1915,7 +1942,7 @@ impl<'a> Serializer<'_, 'a> {
 
     fn buffer(&mut self, buffer: JsLocal<'a, JSArrayBuffer>) -> Result<()> {
         if buffer.is_detached() {
-            return Err(Failure::DataClone);
+            return Err(Failure::BufferIsDetached);
         }
         if let Some(index) = (self.transferred).and_then(|it| it.buffers.find(buffer.address())) {
             self.out.writer.tagged_u32(tag::TRANSFERRED_BUFFER, index);
@@ -2003,13 +2030,11 @@ impl<'a> Serializer<'_, 'a> {
 
     fn other_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
         let class = Class::of(object);
-        if let Class::Port(_) = class
-            && let Some(index) = (self.transferred).and_then(|it| it.ports.find(object.address()))
-        {
-            self.out.writer.tagged_u32(tag::PORT, index);
-            return Ok(());
+        match class {
+            Class::Port(port) => return self.port(port),
+            Class::Other if self.marked_object(object)? => return Ok(()),
+            _ => self.check_cloneable(object)?,
         }
-        self.check_cloneable(object)?;
         match class {
             Class::Date(time) => {
                 if self.record(object) {
@@ -2026,8 +2051,11 @@ impl<'a> Serializer<'_, 'a> {
                     self.error(error)?;
                 }
             }
-            Class::Port(_) => {
-                return Err(Failure::PortNotListed);
+            Class::Port(_) => unreachable!(),
+            Class::Channel(channel) => {
+                if self.record(object) {
+                    self.channel(channel)?;
+                }
             }
             Class::CryptoKey(key) => {
                 if self.purpose.leaves_memory() && !key.is_extractable() {
@@ -2056,11 +2084,7 @@ impl<'a> Serializer<'_, 'a> {
             }
             Class::DomException(exception) => {
                 if self.record(object) {
-                    self.out.writer.u8(tag::DOM_EXCEPTION);
-                    let heap = self.world.heap();
-                    for part in [DOMException::message, DOMException::name] {
-                        (self.out).untagged_string(heap, &*part(exception, heap).resolve(heap)?);
-                    }
+                    self.dom_exception(exception)?;
                 }
             }
             Class::Certificate(certificate) => {
@@ -2087,6 +2111,145 @@ impl<'a> Serializer<'_, 'a> {
             Class::Other => return self.native_or_plain_object(object),
         }
         Ok(())
+    }
+
+    fn port(&mut self, port: JsWrapper<'a, MessagePortRef>) -> Result<()> {
+        let object = port.as_value();
+        let Some(index) = (self.transferred).and_then(|it| it.ports.find(object.address())) else {
+            self.check_cloneable(object)?;
+            return Err(Failure::PortNotListed);
+        };
+        self.out.writer.tagged_u32(tag::PORT, index);
+        Ok(())
+    }
+
+    /// In Node its ports are own properties.
+    fn channel(&mut self, channel: JsWrapper<'a, MessageChannel>) -> Result<()> {
+        let heap = self.world.heap();
+        let ports = [
+            (b"port1", js_MessageChannel::port1(channel, heap)),
+            (b"port2", js_MessageChannel::port2(channel, heap)),
+        ];
+        self.out.writer.u8(tag::OBJECT);
+        for (name, port) in ports {
+            self.out.short_latin1(name);
+            self.port(port.ok_or(Failure::DataClone)?)?;
+        }
+        self.out.writer.u32(TERMINATOR);
+        Ok(())
+    }
+
+    fn dom_exception(&mut self, exception: JsWrapper<'a, DOMException>) -> Result<()> {
+        // An older Bun may read the bytes.
+        let has_stack = !self.purpose.leaves_memory();
+        let mut stack = None;
+        if has_stack {
+            let cx = self.world.script()?;
+            let value = exception.as_value().get(cx, BuiltinName::stack)?;
+            let value = value
+                .as_string()
+                .map(|it| it.to_js().to_bun_string(cx.global()));
+            stack = value.transpose()?;
+        }
+        let (out, heap) = (&mut self.out, self.world.heap());
+        let message = DOMException::message(exception, heap).resolve(heap)?;
+        match exception.downcast::<QuotaExceededError>() {
+            Some(error) if has_stack => {
+                let QuotaExceededError { quota, requested } = *error.payload_guard();
+                out.writer.u8(tag::QUOTA_EXCEEDED_ERROR);
+                for amount in [quota, requested] {
+                    out.writer.u64(amount.unwrap_or(f64::NAN).to_bits());
+                }
+                out.untagged_string(heap, &message);
+            }
+            _ => {
+                out.writer.u8(match has_stack {
+                    true => tag::DOM_EXCEPTION_WITH_STACK,
+                    false => tag::DOM_EXCEPTION,
+                });
+                out.untagged_string(heap, &message);
+                out.untagged_string(heap, &*DOMException::name(exception, heap).resolve(heap)?);
+            }
+        }
+        if has_stack {
+            out.nullable_string(heap, stack);
+        }
+        Ok(())
+    }
+
+    /// False, with nothing written, unless it stands for a port or script takes care of it.
+    fn marked_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<bool> {
+        let mode = object.transfer_mode(self.world.heap());
+        if let Some(port) = mode.as_wrapper() {
+            return self.port(port).map(|()| true);
+        }
+        let Some(mode) = mode.as_int32().filter(|_| self.purpose.has_transferables()) else {
+            return Ok(false);
+        };
+        let listed = (self.transferred).and_then(|it| it.transferables.find(object.address()));
+        let index = match listed {
+            Some(index) => index,
+            None => self.clone_by_script(object, mode)?,
+        };
+        self.out.writer.tagged_u32(tag::TRANSFERABLE, index);
+        Ok(true)
+    }
+
+    fn clone_by_script(&mut self, object: JsLocal<'a, JSObject>, mode: i32) -> Result<u32> {
+        self.check_cloneable(object)?;
+        match mode {
+            CLONEABLE => {}
+            0 => return Err(Failure::Uncloneable),
+            _ => return Err(Failure::PortNotListed),
+        }
+        let first = self.listed_transferable_count() as u32;
+        let cloned = self.cloned_by_script.get_or_insert_default();
+        let known = cloned.addresses.find_or_push(object.address());
+        if known.is_none() {
+            cloned.objects.push(object.to_strong(self.world.heap()));
+        }
+        Ok(first + known.unwrap_or(cloned.objects.len() as u32 - 1))
+    }
+
+    #[inline]
+    fn listed_transferable_count(&self) -> usize {
+        self.transferred.map_or(0, |it| it.transferables.len())
+    }
+
+    /// It can hold more that script clones.
+    #[cold]
+    fn data_of_transferables(&mut self) -> Result<()> {
+        let (transferred, mut all) = (self.transferred, Vec::new());
+        let list = transferred.and_then(|it| it.list);
+        // As in Node, a nested port that is gone is noticed after `[kTransfer]()`.
+        let given_count = transferred.map_or(0, |it| it.given_count);
+        check_again(self.world.heap(), list, given_count)?;
+        for object in each_in(list) {
+            if transferred.is_some_and(|it| it.transferables.find(object.address()).is_some()) {
+                self.data_of(object.as_value(), true, &mut all)?;
+            }
+        }
+        let first = all.len();
+        while let Some(cloned) = &self.cloned_by_script
+            && let Some(object) = cloned.objects.get(all.len() - first)
+        {
+            let object = JsLocal::new(self.world.heap(), object.get());
+            self.data_of(object, false, &mut all)?;
+        }
+        (self.out.attachments).push(Attachment::Transferables(all.into()));
+        Ok(())
+    }
+
+    fn data_of(
+        &mut self,
+        object: JsLocal<'a>,
+        is_listed: bool,
+        all: &mut Vec<Transferable>,
+    ) -> Result<()> {
+        let (transferable, data) = Transferable::of(self.world.script()?, object, is_listed)?;
+        all.push(transferable);
+        self.suspend_at_depth = MAX_NESTED_CALLS;
+        self.run(data)
     }
 
     fn native_or_plain_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
@@ -2123,7 +2286,7 @@ impl<'a> Serializer<'_, 'a> {
             return Ok(());
         }
         if !object.is_ordinary_data(self.world.script()?) {
-            return Err(Failure::DataClone);
+            return Err(self.uncloneable(object.as_value()));
         }
         self.descend_by_lookup(object)
     }

@@ -1066,6 +1066,7 @@ impl<'a, 's> FileScan<'a, 's> {
         }
     }
 
+    #[optimize(speed)]
     fn scan(mut self) -> FileUnits {
         let is_library = match self.input.library.kind(self.file) {
             SourceKind::RuntimeFunctions => {

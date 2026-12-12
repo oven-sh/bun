@@ -1587,7 +1587,11 @@ impl<'l> Loader<'l> {
                 mistake(parts.concat())
             };
             let cannot_load = |why: Vec<u8>| {
-                let why = why.strip_prefix(b"ResolveMessage: ").unwrap_or(&why);
+                let why = (why.strip_prefix(b"Error [ERR_MODULE_NOT_FOUND]: "))
+                    .or_else(|| {
+                        (why.strip_prefix(b"Error: ")).filter(|it| it.starts_with(b"Cannot find "))
+                    })
+                    .unwrap_or(&why);
                 let why = why.strip_suffix(b" imported from .").unwrap_or(why);
                 mistake([b"Cannot load the plugin \"", &specifier[..], b"\"\n  ", why].concat())
             };

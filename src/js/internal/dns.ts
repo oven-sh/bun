@@ -1,7 +1,7 @@
 // What "node:dns" and "node:dns/promises" share.
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/dns/utils.js
 const { isIP } = require("internal/net/isIP");
-const { hasObserver, reportUncaughtException, startPerf, stopPerf } = require("internal/shared");
+const { asyncWrap, hasObserver, reportUncaughtException, startPerf, stopPerf } = require("internal/shared");
 const {
   validateArray,
   validateBoolean,
@@ -24,7 +24,7 @@ const internalErrorName: (err: number) => string = $bindgen("node_util_binding.b
 const getRuntimeDefaultResultOrderOption = $bindgen("dns_internals.bind.ts", "getRuntimeDefaultResultOrderOption");
 const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
 const preferAsyncStack = $bindgen("dns_internals.bind.ts", "preferAsyncStack");
-const setConnectResultOrder = $bindgen("dns_internals.bind.ts", "setConnectResultOrder");
+const setConnectResultOrder: (order: string) => void = $bindgen("dns_internals.bind.ts", "setConnectResultOrder");
 
 type Callback = (this: ReqWrap, err: Error | null, result?: any, second?: any) => void;
 type Query = (this: ResolverBase, name: string, ...args: any[]) => unknown;
@@ -110,11 +110,14 @@ class DNSException extends Error {
   declare syscall: string;
   declare hostname?: string;
 
-  constructor(code: number | string, syscall: string, hostname?: string) {
+  constructor(code: number | string | NodeJS.ErrnoException, syscall: string, hostname?: string) {
     let errno: number | undefined;
     if (typeof code === "number") {
       errno = code;
       code = code === UV_EAI_NODATA || code === UV_EAI_NONAME ? "ENOTFOUND" : internalErrorName(code);
+    } else if (typeof code === "object") {
+      // ERR_ACCESS_DENIED
+      code = code.code!;
     }
     super(`${syscall} ${code}${hostname ? ` ${hostname}` : ""}`);
     this.errno = errno;
@@ -126,6 +129,15 @@ class DNSException extends Error {
   get ["constructor"]() {
     return Error;
   }
+}
+
+const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
+
+function failsForLackOfPermission(req, name: string) {
+  const error = require("internal/process/permission").accessError("net", name);
+  if (error === undefined) return false;
+  process.nextTick(() => req.oncomplete(error));
+  return true;
 }
 
 const IANA_DNS_PORT = 53;
@@ -316,19 +328,6 @@ function parseLookupOptions(options: any): LookupOptions {
   return { family, hints, all, order };
 }
 
-let invalidHostnameWarningEmitted = false;
-
-// Node.js 25 throws ERR_INVALID_ARG_VALUE instead. fastify up to 4.28.1 and hot-shots 17 pass no host, so Bun answers as Node.js 24 does.
-function emitInvalidHostnameWarning(hostname: unknown) {
-  if (invalidHostnameWarningEmitted) return;
-  invalidHostnameWarningEmitted = true;
-  process.emitWarning(
-    `The provided hostname "${String(hostname)}" is not a valid hostname, and is supported in the dns module solely for compatibility.`,
-    "DeprecationWarning",
-    "DEP0118",
-  );
-}
-
 function stopObserving(req: ReqWrap, detail: object) {
   if (hasObserver("dns")) stopPerf(req, kPerfHooksContext, { detail });
 }
@@ -383,6 +382,11 @@ const completeLookupAll = guardCompletion(onlookupall);
 const completeLookupService = guardCompletion(onlookupservice);
 const completeQuery = guardCompletion(onresolve);
 
+function trackRequest(req: ReqWrap, type: string) {
+  const { hooks } = asyncWrap;
+  if (hooks !== undefined) req.oncomplete = hooks.wrapRequest(type, req.oncomplete, req);
+}
+
 // These three throw a DNSException if the binding does not start the request.
 
 function startLookup(hostname: string, options: LookupOptions, callback: Callback, promise?: Promise<unknown>) {
@@ -392,6 +396,7 @@ function startLookup(hostname: string, options: LookupOptions, callback: Callbac
   req.family = family;
   req.hostname = hostname;
   req.oncomplete = options.all ? completeLookupAll : completeLookup;
+  trackRequest(req, "GETADDRINFOREQWRAP");
   if (promise) setPromise(req, promise);
 
   const order =
@@ -401,6 +406,7 @@ function startLookup(hostname: string, options: LookupOptions, callback: Callbac
         ? DNS_ORDER_IPV6_FIRST
         : DNS_ORDER_VERBATIM;
 
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;
   const err = cares.getaddrinfo(req, hostname, family, hints, order);
   if (err) throw new DNSException(err, "getaddrinfo", hostname);
   if (hasObserver("dns")) {
@@ -416,8 +422,10 @@ function startLookupService(address: string, port: number, callback: Callback, p
   req.hostname = address;
   req.port = port;
   req.oncomplete = completeLookupService;
+  trackRequest(req, "GETNAMEINFOREQWRAP");
   if (promise) setPromise(req, promise);
 
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, address)) return req;
   const err = cares.getnameinfo(req, address, port);
   if (err) throw new DNSException(err, "getnameinfo", address);
   if (hasObserver("dns")) {
@@ -440,8 +448,10 @@ function startQuery(
   req.hostname = hostname;
   req.oncomplete = completeQuery;
   req.ttl = ttl;
+  trackRequest(req, "QUERYWRAP");
   if (promise) setPromise(req, promise);
 
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;
   const err = resolver._handle[bindingName](req, hostname);
   if (err) throw new DNSException(err, bindingName, hostname);
   if (hasObserver("dns")) {
@@ -483,7 +493,6 @@ export default {
   cares,
   createResolverClass,
   defaultResolverSetServers,
-  emitInvalidHostnameWarning,
   errorCodes,
   getDefaultResultOrder,
   parseLookupOptions,

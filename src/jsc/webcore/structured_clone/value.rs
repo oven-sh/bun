@@ -1,6 +1,6 @@
 use crate::bindgen::{DirectValue, JsHidden, JsLocal, JsWrapper, RegExpObject};
 use crate::crypto_key::{JSCryptoKey, JSKeyObject, JSX509Certificate};
-use crate::webcore::{DOMException, MessagePortRef};
+use crate::webcore::{DOMException, MessageChannel, MessagePortRef};
 use crate::{
     ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSBigInt,
     JSCompiledObject, JSFinalObject, JSMap, JSObject, JSSet, JSString, JSType, JSWebAssemblyMemory,
@@ -14,7 +14,7 @@ pub(super) enum Kind<'a> {
     Immediate(JsLocal<'a>),
     String(JsLocal<'a, JSString>),
     BigInt(JsLocal<'a, JSBigInt>),
-    Symbol,
+    Symbol(JsLocal<'a>),
     Accessor(JsHidden<'a, GetterSetter>),
     CustomAccessor,
     OtherCell,
@@ -56,7 +56,7 @@ impl<'a> Kind<'a> {
     #[inline(never)]
     fn of_uncommon(value: DirectValue<'a>) -> Self {
         let kind = match value.js_type() {
-            JSType::Symbol => Some(Self::Symbol),
+            JSType::Symbol => value.symbol().map(Self::Symbol),
             JSType::CustomGetterSetter => Some(Self::CustomAccessor),
             JSType::GetterSetter => value.accessor().map(Self::Accessor),
             JSType::DerivedArray => value.downcast().map(Self::Array),
@@ -81,6 +81,7 @@ pub(super) enum Class<'a> {
     Boxed(JsLocal<'a>),
     Error(JsLocal<'a, ErrorInstance>),
     Port(JsWrapper<'a, MessagePortRef>),
+    Channel(JsWrapper<'a, MessageChannel>),
     CryptoKey(JsLocal<'a, JSCryptoKey>),
     WasmModule(JsLocal<'a, JSWebAssemblyModule>),
     WasmMemory(JsLocal<'a, JSWebAssemblyMemory>),
@@ -95,7 +96,10 @@ impl<'a> Class<'a> {
         if object.to_js().is_date() {
             return Self::Date(object.to_js().get_unix_timestamp());
         }
-        (object.downcast().map(Self::Error)).unwrap_or_else(|| Self::of_uncommon(object))
+        match object.downcast() {
+            Some(error) => (object.as_wrapper()).map_or(Self::Error(error), Self::DomException),
+            None => Self::of_uncommon(object),
+        }
     }
 
     #[inline(never)]
@@ -104,7 +108,7 @@ impl<'a> Class<'a> {
         let boxed = boxed.map(JsLocal::internal_value);
         (boxed.filter(|it| !it.to_js().is_symbol()).map(Self::Boxed))
             .or_else(|| object.as_wrapper().map(Self::Port))
-            .or_else(|| object.as_wrapper().map(Self::DomException))
+            .or_else(|| object.as_wrapper().map(Self::Channel))
             .or_else(|| object.downcast().map(Self::CryptoKey))
             .or_else(|| object.downcast().map(Self::KeyObject))
             .or_else(|| object.downcast().map(Self::Certificate))

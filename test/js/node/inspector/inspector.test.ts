@@ -1,6 +1,32 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir } from "harness";
+import { on, once } from "node:events";
 import inspector from "node:inspector";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+// Node prints this and blocks while a CDP frontend is still attached at exit.
+const DISCONNECT_NOTICE = "Waiting for the debugger to disconnect...";
+
+// Children that drive Runtime.evaluate or Debugger.* over the protocol go
+// through JSC's InjectedScript, which misses RELEASE_AND_RETURN at
+// JSInjectedScriptHostPrototype.cpp jsInjectedScriptHostPrototypeFunctionEvaluateWithScopeExtension
+// and JSJavaScriptCallFrame::scopeChain (constructArray return). Both live in
+// the prebuilt WebKit, so validateExceptionChecks aborts the child before the
+// test can observe anything. The debugger thread's global is also never
+// destroyed, so state it allocates that the stop()-time Bun.gc sweep misses is
+// reported by LSAN at exit. Strip both from the child so these tests observe
+// process behavior, not WebKit scope-discipline noise.
+const inspectorChildEnv = (() => {
+  const {
+    BUN_JSC_validateExceptionChecks,
+    BUN_JSC_dumpSimulatedThrows,
+    BUN_DESTRUCT_VM_ON_EXIT,
+    LSAN_OPTIONS,
+    ...env
+  } = bunEnv;
+  return { ...env, ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0" };
+})();
 
 test("inspector.url()", () => {
   expect(inspector.url()).toBeUndefined();
@@ -191,7 +217,7 @@ test("inspector.open() serves the DevTools protocol and /json discovery endpoint
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "fixture.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -206,7 +232,7 @@ test("inspector.open() serves the DevTools protocol and /json discovery endpoint
 
   expect(summary.url).toStartWith("ws://127.0.0.1:");
   expect(summary.alreadyActivatedError).toContain("already activated");
-  expect(summary.version).toEqual({ "Browser": expect.stringContaining("Bun/"), "Protocol-Version": "1.1" });
+  expect(summary.version).toEqual({ "Browser": `node.js/${process.version}`, "Protocol-Version": "1.1" });
   expect(summary.list).toEqual([
     expect.objectContaining({
       type: "node",
@@ -283,7 +309,7 @@ test("inspector.close() followed by inspector.open() starts a new server", async
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "fixture.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -341,7 +367,7 @@ test("inspector.open() can be retried after a failed start", async () => {
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "fixture.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -374,7 +400,7 @@ test("inspector.open() with wait=true does not hang the process after a bind fai
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "fixture.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -396,7 +422,8 @@ process.stderr.write("WAITING_FOR_DEBUGGER\\n");
 inspector.waitForDebugger();
 const resumedByClient = globalThis.__resumed_by_client === true;
 console.log(JSON.stringify({ resumedByClient }));
-inspector.close();
+// No inspector.close(): the test asserts Node's exit handshake, which only
+// runs when a frontend is still attached at process.exit().
 process.exit(resumedByClient ? 0 : 7);
 `;
 
@@ -407,7 +434,7 @@ test("inspector.waitForDebugger() blocks until a client resumes the process", as
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "fixture.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -443,17 +470,23 @@ test("inspector.waitForDebugger() blocks until a client resumes the process", as
   ws.send(JSON.stringify({ id: 2, method: "Runtime.runIfWaitingForDebugger", params: {} }));
 
   // Keep draining stderr so the pipe cannot fill while the fixture finishes.
+  const waitingToDisconnect = Promise.withResolvers<void>();
   const drained = (async () => {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
       stderrText += decoder.decode(value);
+      if (stderrText.includes(DISCONNECT_NOTICE)) waitingToDisconnect.resolve();
     }
+    waitingToDisconnect.resolve();
   })();
+
+  await waitingToDisconnect.promise;
+  expect(stderrText).toContain(DISCONNECT_NOTICE);
+  ws.close();
 
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   await drained;
-  ws.close();
 
   expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ resumedByClient: true });
   expect(exitCode).toBe(0);
@@ -484,7 +517,7 @@ test("inspector.waitForDebugger() blocks again on the second call after a fronte
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "fixture.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -644,6 +677,28 @@ test.concurrent.skipIf(isWindows)("the listening line does not wait for what pro
   expect((await readLine(proc.stderr)).slice(0, 37)).toBe("Debugger listening on ws://127.0.0.1:");
 });
 
+test("process.env is an object, and a Proxy in its place is a Proxy", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const session = new inspector.Session();
+      session.connect();
+      const show = () =>
+        session.post("Runtime.evaluate", { expression: "process.env", generatePreview: true }, (_, { result }) =>
+          session.post("Runtime.getProperties", { objectId: result.objectId, ownProperties: true }, (_, properties) =>
+            console.log(result.subtype, properties.result.some(it => it.name === "Mixed_Case"))));
+      show();
+      process.env = new Proxy({}, new Proxy({}, { get: (_, trap) => console.log(trap) }));
+      show();`,
+    ],
+    env: { ...inspectorChildEnv, Mixed_Case: "1" },
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "undefined true\nproxy false\n", exitCode: 0 });
+});
+
 test("Runtime.consoleAPICalled is emitted while the Runtime domain is enabled", () => {
   const session = new inspector.Session();
   session.connect();
@@ -688,7 +743,7 @@ test("Runtime.consoleAPICalled encodes -0/NaN/Infinity/bigint as unserializableV
   }
 });
 
-test("Session errors carry Node's ERR_INSPECTOR_* codes and post() validates its arguments", () => {
+test("Session errors carry Node's ERR_INSPECTOR_* codes and post() validates its arguments", async () => {
   const session = new inspector.Session();
   expect(() => session.post("Runtime.enable")).toThrow(
     expect.objectContaining({ code: "ERR_INSPECTOR_NOT_CONNECTED", message: "Session is not connected" }),
@@ -712,7 +767,31 @@ test("Session errors carry Node's ERR_INSPECTOR_* codes and post() validates its
   expect(() => session.post("Runtime.enable", (() => {}) as any, () => {})).toThrow(
     expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
   );
-  expect(() => session.post("Nonexistent.domain")).toThrow(expect.objectContaining({ code: "ERR_INSPECTOR_COMMAND" }));
+  expect(() => session.post("Nonexistent.domain")).not.toThrow();
+  expect(session.post("Nonexistent.domain")).toBeUndefined();
+  expect(session.post("Runtime.enable")).toBeUndefined();
+  expect(session.post("Runtime.disable")).toBeUndefined();
+  session.post("Network.enable");
+  expect(session.post("Network.getResponseBody", { requestId: "nope" })).toBeUndefined();
+  expect(session.post("Network.getRequestPostData", { requestId: "nope" })).toBeUndefined();
+  expect(session.post("Network.streamResourceContent", { requestId: "nope" })).toBeUndefined();
+  {
+    const { promise, resolve } = Promise.withResolvers<any>();
+    session.post("Network.getResponseBody", { requestId: "nope" }, err => resolve(err));
+    const bodyErr = await promise;
+    expect(bodyErr).toBeInstanceOf(Error);
+    expect(bodyErr.code).toBe("ERR_INSPECTOR_COMMAND");
+  }
+  session.post("Network.disable");
+  expect(session.post("NodeWorker.enable", { waitForDebuggerOnStart: false })).toBeUndefined();
+  for (const method of ["Nonexistent.domain", "NodeWorker.noSuchMethod"]) {
+    const { promise, resolve } = Promise.withResolvers<any>();
+    session.post(method, resolve);
+    const unknownErr = await promise;
+    expect(unknownErr).toBeInstanceOf(Error);
+    expect(unknownErr.code).toBe("ERR_INSPECTOR_COMMAND");
+    expect(unknownErr.message).toBe(`Inspector error -32601: '${method}' wasn't found`);
+  }
   session.disconnect();
 
   // connectToMainThread() throws ERR_INSPECTOR_NOT_WORKER on the main thread.
@@ -728,6 +807,8 @@ test("the method-specific event fires before inspectorNotification, like Node", 
     session.on("Runtime.consoleAPICalled", () => order.push("method"));
     session.on("inspectorNotification", () => order.push("generic"));
     session.post("Runtime.enable");
+    // Runtime.executionContextCreated, once for each context that is alive.
+    expect(new Set(order.splice(0))).toEqual(new Set(["generic"]));
     console.log("ordered");
     expect(order).toEqual(["method", "generic"]);
   } finally {
@@ -863,6 +944,101 @@ test("a console argument whose toString throws does not break console.log", asyn
   }
 });
 
+test("Network.requestWillBeSent / webSocketCreated populate initiator.stack with the caller's frames", () => {
+  const session = new inspector.Session();
+  session.connect();
+  try {
+    const events: any[] = [];
+    session.on("Network.requestWillBeSent", m => events.push(m.params));
+    session.on("Network.webSocketCreated", m => events.push(m.params));
+    session.post("Network.enable");
+    function callerFrame() {
+      inspector.Network.requestWillBeSent({
+        requestId: "r1",
+        timestamp: 0,
+        wallTime: 0,
+        request: { url: "http://x/", method: "GET", headers: {} },
+      });
+      inspector.Network.webSocketCreated({ requestId: "ws1", url: "ws://x/" });
+    }
+    callerFrame();
+    expect(events).toHaveLength(2);
+    const thisFile = import.meta.path;
+    for (const evt of events) {
+      expect(evt.initiator.type).toBe("script");
+      const frames = evt.initiator.stack?.callFrames;
+      expect(Array.isArray(frames)).toBe(true);
+      const firstUser = frames.find((f: any) => f.url === thisFile);
+      expect(firstUser).toMatchObject({ functionName: "callerFrame", url: thisFile });
+      expect(typeof firstUser.lineNumber).toBe("number");
+    }
+    session.post("Network.disable");
+  } finally {
+    session.disconnect();
+  }
+});
+
+test("a Network/DOMStorage listener that mutates its event does not affect the next session", () => {
+  // One validation pass fans out to every enabled session; like Node, which
+  // serializes per channel, each session must get its own copy of the payload.
+  const a = new inspector.Session();
+  const b = new inspector.Session();
+  a.connect();
+  b.connect();
+  try {
+    a.post("Network.enable");
+    b.post("Network.enable");
+    a.post("DOMStorage.enable");
+    b.post("DOMStorage.enable");
+    a.on("Network.requestWillBeSent", m => {
+      m.params.request.url = "mutated";
+      m.params.request.headers.x = "mutated";
+      m.params.initiator.type = "mutated";
+    });
+    a.on("Network.responseReceived", m => (m.params.response.status = -1));
+    a.on("DOMStorage.domStorageItemAdded", m => (m.params.storageId.securityOrigin = "mutated"));
+    const seenByB: any[] = [];
+    b.on("Network.requestWillBeSent", m => seenByB.push(m.params));
+    b.on("Network.responseReceived", m => seenByB.push(m.params));
+    b.on("DOMStorage.domStorageItemAdded", m => seenByB.push(m.params));
+
+    inspector.Network.requestWillBeSent({
+      requestId: "r1",
+      timestamp: 0,
+      wallTime: 0,
+      request: { url: "http://x/", method: "GET", headers: { x: "1" } },
+    });
+    inspector.Network.responseReceived({
+      requestId: "r1",
+      timestamp: 0,
+      type: "Fetch",
+      response: { url: "http://x/", status: 200, statusText: "OK", headers: {} },
+    });
+    inspector.DOMStorage.domStorageItemAdded({
+      storageId: { securityOrigin: "http://x", storageKey: "k", isLocalStorage: true },
+      key: "key",
+      newValue: "v",
+    });
+
+    expect(
+      seenByB.map(p => [
+        p.request?.url,
+        p.request?.headers?.x,
+        p.initiator?.type,
+        p.response?.status,
+        p.storageId?.securityOrigin,
+      ]),
+    ).toEqual([
+      ["http://x/", "1", "script", undefined, undefined],
+      [undefined, undefined, undefined, 200, undefined],
+      [undefined, undefined, undefined, undefined, "http://x"],
+    ]);
+  } finally {
+    a.disconnect();
+    b.disconnect();
+  }
+});
+
 // Activating breakpoints on a debugger that was attached at runtime (after the
 // entry module has already been linked) used to crash the inspected process:
 // JSC's clearCode discarded the module's UnlinkedModuleProgramCodeBlock, and
@@ -891,7 +1067,7 @@ export { after };
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--inspect=127.0.0.1:0/runtime-attach", "entry.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stdin: "pipe",
     stdout: "pipe",
@@ -984,7 +1160,8 @@ let beforeOpen = 1;
 inspector.open(0, "127.0.0.1", true);
 const mod = await import("./mod.mjs");
 console.log(JSON.stringify({ after: mod.after, beforeOpen }));
-inspector.close();
+// No inspector.close(): the test asserts Node's exit handshake, which only
+// runs when a frontend is still attached at process.exit().
 process.exit(0);
 `,
     "mod.mjs": `
@@ -997,7 +1174,7 @@ export { after };
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "entry.mjs"],
-    env: bunEnv,
+    env: inspectorChildEnv,
     cwd: String(dir),
     stdout: "pipe",
     stderr: "pipe",
@@ -1013,12 +1190,15 @@ export { after };
     stderrText += decoder.decode(value);
     wsUrl = stderrText.match(/Debugger listening on (ws:\S+)/)?.[1];
   }
+  const waitingToDisconnect = Promise.withResolvers<void>();
   const stderrDrained = (async () => {
     for (;;) {
       const { value, done } = await stderrReader.read();
       if (done) break;
       stderrText += decoder.decode(value);
+      if (stderrText.includes(DISCONNECT_NOTICE)) waitingToDisconnect.resolve();
     }
+    waitingToDisconnect.resolve();
   })();
 
   const ws = new WebSocket(wsUrl);
@@ -1077,6 +1257,11 @@ export { after };
   // the socket first. The JSON on stdout is the real proof the resume landed.
   ws.send(JSON.stringify({ id: nextId++, method: "Debugger.resume" }));
 
+  awaiting = "the exit handshake";
+  await waitingToDisconnect.promise;
+  expect(stderrText).toContain(DISCONNECT_NOTICE);
+  ws.close();
+
   const stdoutReader = proc.stdout.getReader();
   let stdoutText = "";
   for (;;) {
@@ -1084,12 +1269,11 @@ export { after };
     if (done) break;
     stdoutText += decoder.decode(value);
   }
-  ws.close();
   await stderrDrained;
 
   expect(JSON.parse(stdoutText.trim().split("\n").at(-1)!)).toEqual({ after: 1, beforeOpen: 1 });
   expect(await proc.exited).toBe(0);
-});
+}, 30_000);
 
 // JSC's Debugger.scriptParsed classifies a script with scriptType ("program",
 // "module" or "webassembly"); V8 clients read isModule and scriptLanguage. The
@@ -1177,4 +1361,480 @@ test("disconnect does not clobber a console method reassigned by user code", () 
   } finally {
     console.log = before;
   }
+});
+
+// Line 0 is a comment, 1/3/4/8 are blank, the `if` on line 5 folds away and the
+// quotes on line 2 are rewritten: nothing about the transpiler's output lines
+// up with this file, which is what makes it a position oracle.
+const transpileShiftFixture = `// leading comment
+
+const s = 'single quotes';
+
+
+if (1 > 0) {
+  // folded
+}
+
+function f() {
+  debugger;
+}
+setInterval(f, 50);
+`;
+
+/** Starts main.js of `dir` under --inspect-brk, and connects to the URL that `banner` finds in its stderr. */
+async function inspectBrk(dir: string, banner = /Debugger listening on (ws:\S+)/) {
+  await using stack = new AsyncDisposableStack();
+  const proc = stack.use(
+    Bun.spawn({
+      cmd: [bunExe(), "--inspect-brk=0", "main.js"],
+      env: inspectorChildEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    }),
+  );
+  let stderr = "";
+  for await (const chunk of proc.stderr.values({ preventCancel: true })) {
+    if (banner.test((stderr += Buffer.from(chunk)))) break;
+  }
+  expect(stderr).toMatch(banner);
+  const ws = stack.adopt(new WebSocket(banner.exec(stderr)![1]), ws => ws.close());
+  const incoming = on(ws, "message", { close: ["close"] });
+  await Promise.race([once(ws, "open"), once(ws, "close")]);
+  expect(ws.readyState, stderr).toBe(WebSocket.OPEN);
+
+  const messages: any[] = [];
+  const events = (method: string) => messages.filter(it => it.method === method).map(it => it.params);
+  async function until(what: string, find: () => any) {
+    while (!find()) {
+      const { value, done } = await incoming.next();
+      if (done) throw new Error(`the inspector closed before ${what}`);
+      messages.push(JSON.parse(value[0].data));
+    }
+    return find();
+  }
+  let lastId = 0;
+  async function send(method: string, params: unknown = {}) {
+    const id = ++lastId;
+    ws.send(JSON.stringify({ id, method, params }));
+    const { error, result } = await until(`the answer to ${method}`, () => messages.find(it => it.id === id));
+    expect(error).toBeUndefined();
+    return result;
+  }
+  /** Lets the program start with `method`, and resumes it from the first pause up to the second. */
+  async function twoPauses(method = "Runtime.runIfWaitingForDebugger") {
+    await send(method);
+    const first = await until("the first pause", () => events("Debugger.paused")[0]);
+    await send("Debugger.resume");
+    return [first, await until("the second pause", () => events("Debugger.paused")[1])];
+  }
+  const main = () => events("Debugger.scriptParsed").find(it => String(it.url ?? it.sourceURL).endsWith("main.js"));
+  return Object.assign(stack.move(), { send, events, twoPauses, main });
+}
+
+const lineOf = (pause: any) => pause.callFrames[0].location.lineNumber;
+
+test("CDP clients see positions and source from the file the user wrote", async () => {
+  using dir = tempDir("inspector-positions", { "main.js": transpileShiftFixture });
+  await using client = await inspectBrk(dir);
+  await client.send("Runtime.enable");
+  await client.send("Debugger.enable");
+  expect((await client.twoPauses()).map(lineOf)).toEqual([2, 10]);
+
+  const { scriptId, sourceMapURL, endLine, url } = client.main();
+  const { scriptSource } = await client.send("Debugger.getScriptSource", { scriptId });
+  expect(scriptSource).toBe(transpileShiftFixture);
+  expect(sourceMapURL).toBe("");
+  expect(endLine).toBe(13);
+
+  // A breakpoint is named in the same coordinates and comes back in them.
+  const resolved = await client.send("Debugger.setBreakpointByUrl", { lineNumber: 1, url });
+  expect(resolved.locations[0].lineNumber).toBe(2);
+}, 30_000);
+
+test("JSC-protocol clients keep seeing generated positions and Bun's source map", async () => {
+  using dir = tempDir("inspector-positions", { "main.js": transpileShiftFixture });
+  await using client = await inspectBrk(dir, /Listening:\s*\n\s*(ws:\S+)/);
+  await client.send("Inspector.enable");
+  await client.send("Runtime.enable");
+  await client.send("Debugger.enable");
+  await client.send("Debugger.setBreakpointsActive", { active: true });
+  await client.send("Debugger.setPauseOnDebuggerStatements", { enabled: true });
+  expect((await client.twoPauses("Inspector.initialized")).map(lineOf)).toEqual([0, 4]);
+
+  const { scriptId, sourceMapURL } = client.main();
+  const { scriptSource } = await client.send("Debugger.getScriptSource", { scriptId });
+  expect(scriptSource).toContain("//# sourceMappingURL=data:application/json;base64,");
+  expect(scriptSource.split("\n")[0]).toBe("debugger;");
+  expect(sourceMapURL).toStartWith("data:application/json");
+}, 30_000);
+
+const lazyShiftFixture = `// leading comment
+
+const value = 'single quotes';
+
+
+if (1 > 0) {
+  // folded
+}
+
+export function poke() {
+  return value.length;
+}
+setInterval(poke, 50);
+`;
+
+test("a by-URL breakpoint set before its script parses is re-resolved through the map", async () => {
+  using dir = tempDir("inspector-preparse-bp", {
+    "main.js": `await import("./lazy.js");\n`,
+    "lazy.js": lazyShiftFixture,
+  });
+  await using client = await inspectBrk(dir);
+  await client.send("Runtime.enable");
+  await client.send("Debugger.enable");
+  const url = pathToFileURL(join(String(dir), "lazy.js")).href;
+  const { breakpointId } = await client.send("Debugger.setBreakpointByUrl", { lineNumber: 10, url });
+  expect(breakpointId).toBeString();
+
+  const [, hit] = await client.twoPauses();
+  expect(lineOf(hit)).toBe(10);
+  expect(hit.hitBreakpoints).toEqual([breakpointId]);
+  // The client never hears of the binding to line 10 of the transpiler's output.
+  const resolvedAt = client.events("Debugger.breakpointResolved").map(it => it.location.lineNumber);
+  expect([...new Set(resolvedAt)]).toEqual([10]);
+}, 30_000);
+
+async function stdoutOf(source: string) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: inspectorChildEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  return stdout.trim();
+}
+
+test("pending posts at disconnect settle with node's -32000 error", async () => {
+  const stdout = await stdoutOf(`const inspector = require("node:inspector");
+const session = new inspector.Session();
+session.connect();
+session.post("Runtime.evaluate", { expression: "new Promise(() => {})", awaitPromise: true }, err => {
+  console.log(JSON.stringify({ code: err?.code, message: err?.message }));
+});
+session.disconnect();`);
+  expect(JSON.parse(stdout)).toEqual({
+    code: "ERR_INSPECTOR_COMMAND",
+    message: "Inspector error -32000: Execution context was destroyed.",
+  });
+});
+
+test("Runtime.evaluate and Runtime.callFunctionOn run in the vm context that they name", async () => {
+  const stdout = await stdoutOf(`const vm = require("node:vm");
+const session = new (require("node:inspector").Session)();
+session.connect();
+globalThis.main = 1;
+const context = vm.createContext({ own: 2 });
+vm.runInContext("let lexical = 3", context);
+const print = (error, answer) =>
+  console.log(error?.message ?? answer.result.value ?? answer.result.description.split("\\n")[0]);
+for (const [contextId, expression] of [[2, "added = own + lexical"], [2, "main"], [1, "main"], [3, "main"]])
+  session.post("Runtime.evaluate", { contextId, expression }, print);
+session.post("Runtime.callFunctionOn", { executionContextId: 2, functionDeclaration: "function () { return this.own }" }, print);
+const functionDeclaration = "function () { return typeof own + typeof main }";
+session.post("Runtime.callFunctionOn", { executionContextId: 2, functionDeclaration }, print);
+session.post("Runtime.callFunctionOn", { uniqueContextId: "2", functionDeclaration }, print);
+session.post("Runtime.callFunctionOn", { executionContextId: 1, functionDeclaration }, print);
+session.post("Runtime.evaluate", { contextId: 2, expression: "({ inner: {} })" }, (_, { result: { objectId } }) => {
+  session.post("Runtime.callFunctionOn", { objectId, functionDeclaration }, print);
+  session.post("Runtime.getProperties", { objectId, ownProperties: true }, (_, { result: [inner] }) =>
+    session.post("Runtime.callFunctionOn", { objectId: inner.value.objectId, functionDeclaration }, print));
+});
+for (const includeCommandLineAPI of [true, false])
+  session.post("Runtime.evaluate", { contextId: 2, expression: "typeof keys", includeCommandLineAPI }, print);
+for (const contextId of ["x", null, 1.5]) session.post("Runtime.evaluate", { contextId, expression: "main" }, print);
+console.log(context.added, Object.getOwnPropertyNames(globalThis).some(name => name.includes("Evaluation")));`);
+  expect(stdout.split("\n")).toEqual([
+    "5",
+    "ReferenceError: main is not defined",
+    "1",
+    "Inspector error -32000: Cannot find context with specified id",
+    "2",
+    "numberundefined",
+    "numberundefined",
+    "undefinednumber",
+    "numberundefined",
+    "numberundefined",
+    "function",
+    "undefined",
+    "Inspector error -32602: Invalid parameters",
+    "Inspector error -32602: Invalid parameters",
+    "Inspector error -32602: Invalid parameters",
+    "5 false",
+  ]);
+});
+
+test("session.disconnect() from a paused listener detaches after the dispatch, not mid-pause", async () => {
+  const stdout = await stdoutOf(`const inspector = require("node:inspector");
+const session = new inspector.Session();
+session.connect();
+session.post("Debugger.enable");
+session.on("Debugger.paused", function onPaused() {
+  session.disconnect();
+});
+session.post("Runtime.evaluate", { expression: "debugger; 42" });
+console.log("survived");`);
+  expect(stdout).toBe("survived");
+});
+
+test("Debugger.stepOver from a paused listener re-pauses instead of resuming", async () => {
+  const stdout = await stdoutOf(`const inspector = require("node:inspector");
+const session = new inspector.Session();
+session.connect();
+session.post("Debugger.enable");
+let pauses = 0;
+session.on("Debugger.paused", function onPaused() {
+  pauses++;
+  if (pauses === 1) {
+    session.post("Debugger.stepOver");
+  } else {
+    session.post("Debugger.resume");
+  }
+});
+session.post("Runtime.evaluate", { expression: "debugger; globalThis.x = 1; globalThis.y = 2;" }, function onDone() {
+  console.log(JSON.stringify({ pauses }));
+});`);
+  expect(stdout).toBe(JSON.stringify({ pauses: 2 }));
+});
+
+test("Debugger.paused from a pause nested inside a post() dispatch reaches listeners before execution continues", async () => {
+  const stdout = await stdoutOf(`const inspector = require("node:inspector");
+const session = new inspector.Session();
+session.connect();
+session.post("Debugger.enable");
+let sawPausedDuringDispatch = false;
+let evalOnFrame;
+session.on("Debugger.paused", function onPaused(msg) {
+  sawPausedDuringDispatch = true;
+  session.post(
+    "Debugger.evaluateOnCallFrame",
+    { callFrameId: msg.params.callFrames[0].callFrameId, expression: "1+1" },
+    function onEval(err, res) {
+      evalOnFrame = err ? String(err.message) : res?.result?.value;
+    },
+  );
+  session.post("Debugger.resume");
+});
+session.post("Runtime.evaluate", { expression: "debugger; 42" }, function onDone(err, res) {
+  console.log(JSON.stringify({ sawPausedDuringDispatch, evalOnFrame, result: res?.result?.value }));
+});`);
+  expect(JSON.parse(stdout)).toEqual({ sawPausedDuringDispatch: true, evalOnFrame: 2, result: 42 });
+});
+
+test("Debugger events only reach the in-process Sessions that enabled the domain", async () => {
+  // All in-process Sessions share one JSC frontend, which broadcasts every
+  // event to every adapter; like Node's per-session agents, a Session that
+  // never enabled Debugger must not observe another Session's enable.
+  const stdout = await stdoutOf(`const inspector = require("node:inspector");
+const vm = require("node:vm");
+const a = new inspector.Session();
+const b = new inspector.Session();
+a.connect();
+b.connect();
+let aParsed = 0;
+let bParsed = 0;
+a.on("Debugger.scriptParsed", () => aParsed++);
+b.on("Debugger.scriptParsed", () => bParsed++);
+// Routes to the shared backend, so A has an adapter, without enabling Debugger.
+a.post("Debugger.setAsyncCallStackDepth", { maxDepth: 4 });
+b.post("Debugger.enable");
+vm.runInThisContext("1 + 1", { filename: "probe.js" });
+console.log(JSON.stringify({ aParsed, bSawProbe: bParsed >= 1 }));
+a.disconnect();
+b.disconnect();`);
+  expect(JSON.parse(stdout)).toEqual({ aParsed: 0, bSawProbe: true });
+});
+
+test.skipIf(isWindows).each([
+  [["--inspect=127.0.0.1:0"], false],
+  [["--inspect-port=0"], true],
+])(
+  "a client that comes late to %j sees the lines of the file, and what --inspect kept of the console",
+  async (flags, bySignal) => {
+    using dir = tempDir("inspector-late", {
+      "main.ts": `interface A {\n  a: number;\n}\n\nfor (let i = 0; i < 2; i++) console.log("early");\nsetInterval(() => {\n  debugger;\n}, 10);\n`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "main.ts"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    async function until(stream: ReadableStream<Uint8Array>, wanted: RegExp) {
+      let text = "";
+      for await (const chunk of stream.values({ preventCancel: true })) {
+        const match = wanted.exec((text += Buffer.from(chunk)));
+        if (match) return match[0];
+      }
+      throw new Error(`the stream ended after ${JSON.stringify(text)}`);
+    }
+    await until(proc.stdout, /early\nearly\n/);
+    if (bySignal) (process as any)._debugProcess(proc.pid);
+    const socket = new WebSocket(await until(proc.stderr, /(?<=Debugger listening on )ws:\S+(?=\n)/));
+    const { promise, resolve, reject } = Promise.withResolvers<number>();
+    const logged: string[] = [];
+    socket.onerror = socket.onclose = reject;
+    socket.onopen = () => {
+      socket.send(JSON.stringify({ id: 1, method: "Runtime.enable" }));
+      socket.send(JSON.stringify({ id: 2, method: "Debugger.enable" }));
+    };
+    socket.onmessage = ({ data }) => {
+      const { method, params } = JSON.parse(data);
+      if (method === "Runtime.consoleAPICalled") logged.push(params.args[0].value);
+      if (method === "Debugger.paused") resolve(params.callFrames[0].location.lineNumber);
+    };
+    expect({ line: await promise, logged }).toEqual({ line: 6, logged: bySignal ? [] : ["early", "early"] });
+    proc.kill("SIGKILL");
+  },
+);
+
+test.skipIf(isWindows).concurrent.each([
+  ["no listener", ""],
+  ["a listener", `process.on("SIGUSR1", () => console.log("SIGUSR1"));`],
+  ["a listener that is gone", `process.on("SIGUSR1", console.log).off("SIGUSR1", console.log);`],
+])("--disable-sigusr1 drops the signal, with %s", async (_, setup) => {
+  const script = `
+    ${setup}
+    process.on("SIGUSR2", () => {
+      console.log(require("inspector").url());
+      const child = require("child_process").spawn("sleep", ["60"]);
+      child.on("spawn", () => child.kill("SIGUSR1")).on("exit", (code, signal) => {
+        console.log("child", signal);
+        process.exit();
+      });
+    });
+    setInterval(() => {}, 1000);
+    process.kill(process.pid, "SIGUSR1");
+    process.kill(process.pid, "SIGUSR2");`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--inspect-port=0", "--disable-sigusr1", "-e", script],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\nchild SIGUSR1\n", stderr: "", exitCode: 0 });
+});
+
+test.skipIf(isWindows)("the signal starts a server that lists its target like the one of --inspect", async () => {
+  const script = `
+    process.on("internalMessage", async () => {
+      const list = "http://" + new URL(require("inspector").url()).host + "/json/list";
+      for (const site of ["none", "same-site"]) console.log((await fetch(list, { headers: { "Sec-Fetch-Site": site } })).status);
+      process.exit();
+    });
+    setInterval(() => {}, 1000);
+    process.kill(process.pid, "SIGUSR1");`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--inspect-port=0", "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("200\n403\n");
+  expect(stderr).not.toContain("#");
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)("process._debugProcess() spares a process that SIGUSR1 would end", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `process.stdin.once("data", () => process.exit(5)); console.log("ready")`],
+    env: bunEnv,
+    stdin: "pipe",
+    stdout: "pipe",
+  });
+  await proc.stdout.getReader().read();
+  (process as any)._debugProcess(proc.pid);
+  proc.stdin.write("x");
+  proc.stdin.end();
+  expect(await proc.exited).toBe(5);
+});
+
+test("a session with the main thread that enabled nothing leaves the debugger of another alone as it ends", async () => {
+  using dir = tempDir("inspector-bystander", {
+    "index.js": `
+      const { Session } = require("node:inspector/promises");
+      const { Worker, isMainThread, parentPort } = require("node:worker_threads");
+      if (isMainThread) {
+        new Worker(__filename).on("message", () => {
+          debugger;
+          console.log("resumed");
+        });
+      } else {
+        (async () => {
+          const keepAlive = setInterval(() => {}, 1000);
+          const debugging = new Session();
+          const bystander = new Session();
+          debugging.connectToMainThread();
+          bystander.connectToMainThread();
+          await bystander.post("Runtime.evaluate", { expression: "1" });
+          await debugging.post("Debugger.enable");
+          bystander.disconnect();
+          await debugging.post("Runtime.evaluate", { expression: "1" });
+          debugging.once("Debugger.paused", async () => {
+            require("node:fs").writeSync(1, "paused\\n");
+            await debugging.post("Debugger.resume");
+            debugging.disconnect();
+            clearInterval(keepAlive);
+          });
+          parentPort.postMessage("ready");
+        })();
+      }
+    `,
+  });
+  expect(await bunRun(join(String(dir), "index.js"))).toSpawn("paused\nresumed");
+});
+
+test("each session that enables the debugger hears of a script once", async () => {
+  using dir = tempDir("inspector-script-replay", {
+    "index.js": `
+      const { Session } = require("node:inspector");
+      const counts = [0, 0];
+      const sessions = counts.map((_, i) => {
+        const session = new Session();
+        session.connect();
+        session.on("Debugger.scriptParsed", ({ params }) => (counts[i] += params.url.endsWith("/index.js")));
+        return session;
+      });
+      for (const session of sessions) session.post("Debugger.enable");
+      console.log(JSON.stringify(counts));
+    `,
+  });
+  expect(await bunRun(join(String(dir), "index.js"))).toSpawn("[1,1]");
+});
+
+test("a WebSocket client gets the Network domain with --experimental-network-inspection", async () => {
+  await using server = Bun.serve({ port: 0, fetch: () => new Response("body") });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--experimental-network-inspection",
+      "-e",
+      `const inspector = require("node:inspector");
+       inspector.open(0);
+       console.log(inspector.url());
+       inspector.waitForDebugger();
+       require("node:http").get(${JSON.stringify(server.url.href)}, response => response.resume());
+       setInterval(() => {}, 1000);`,
+    ],
+    env: bunEnv,
+    stderr: "ignore",
+  });
+  const { value } = await proc.stdout.getReader().read();
+  const ws = new WebSocket(new TextDecoder().decode(value).trim());
+  const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+  const seen: string[] = [];
+  ws.onerror = ws.onclose = reject;
+  ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: "Network.enable" }));
+  ws.onmessage = ({ data }) => {
+    const { id, method } = JSON.parse(data as string);
+    if (id === 1) ws.send(JSON.stringify({ id: 2, method: "Runtime.runIfWaitingForDebugger" }));
+    if (method?.startsWith("Network.") && method !== "Network.dataReceived") seen.push(method);
+    if (method === "Network.loadingFinished") resolve(seen);
+  };
+  expect(await promise).toEqual(["Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished"]);
+  ws.close();
+  proc.kill();
 });

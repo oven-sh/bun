@@ -22,6 +22,9 @@ const CLASSES: [KeyClass; 7] = [
     KeyClass::Akp,
 ];
 
+/// In the place of the tag of a class, before `length_bits:u32`.
+const HMAC_WITH_LENGTH: u8 = 7;
+
 /// By tag.
 const ALGORITHMS: [Algorithm; 33] = [
     Algorithm::RsaesPkcs1V15,
@@ -77,7 +80,10 @@ pub(super) fn write(writer: &mut Writer, key: &CryptoKeyProperties, parts: &KeyP
     for usage in (0..USAGES).filter(|usage| key.usages >> usage & 1 != 0) {
         writer.u8(usage);
     }
-    writer.u8(tag_in(&CLASSES, &key.class));
+    match key.length_bits {
+        0 => writer.u8(tag_in(&CLASSES, &key.class)),
+        length_bits => writer.tagged_u32(HMAC_WITH_LENGTH, length_bits),
+    }
     match key.class {
         KeyClass::Hmac => {
             writer.counted(parts.at(0));
@@ -159,15 +165,18 @@ pub(super) fn read<'a>(
         }
         usages |= 1 << usage;
     }
+    let (class, length_bits) = match input.u8()? {
+        HMAC_WITH_LENGTH => (KeyClass::Hmac, input.u32()?),
+        tag => (*CLASSES.get(usize::from(tag)).ok_or(Failure::Invalid)?, 0),
+    };
     let mut key = CryptoKeyProperties {
         usages,
-        class: *CLASSES
-            .get(usize::from(input.u8()?))
-            .ok_or(Failure::Invalid)?,
+        class,
         algorithm: Algorithm::Hmac,
         hash: Algorithm::None,
         is_private: false,
         is_extractable,
+        length_bits,
     };
     if key.class != KeyClass::Hmac {
         key.algorithm = algorithm(input)?;

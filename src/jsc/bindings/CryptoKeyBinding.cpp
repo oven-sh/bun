@@ -151,6 +151,7 @@ struct CryptoKeyProperties {
     CryptoAlgorithmIdentifier hash; // `None` unless the class is HMAC or RSA.
     bool isPrivate;
     bool isExtractable;
+    uint32_t lengthBits; // Zero unless it is an HMAC key whose length is no multiple of 8.
 };
 
 extern "C" bool WebCore__JSCryptoKey__isInstance(EncodedJSValue value) { return !!dynamicDowncast<JSCryptoKey>(JSValue::decode(value)); }
@@ -159,7 +160,7 @@ extern "C" bool WebCore__JSCryptoKey__isExtractable(JSCryptoKey* key) { return k
 static bool exportCryptoKey(const CryptoKey& key, CryptoKeyProperties& properties, KeyParts& parts)
 {
     RELEASE_ASSERT(key.algorithmIdentifier() <= CryptoAlgorithmIdentifier::ML_KEM_1024);
-    properties = { key.usagesBitmap(), key.keyClass(), key.algorithmIdentifier(), CryptoAlgorithmIdentifier::None, key.type() == CryptoKeyType::Private, key.extractable() };
+    properties = { key.usagesBitmap(), key.keyClass(), key.algorithmIdentifier(), CryptoAlgorithmIdentifier::None, key.type() == CryptoKeyType::Private, key.extractable(), 0 };
     auto addExported = [&](ExceptionOr<Vector<uint8_t>>&& exported) {
         if (exported.hasException())
             return false;
@@ -169,6 +170,8 @@ static bool exportCryptoKey(const CryptoKey& key, CryptoKeyProperties& propertie
     switch (key.keyClass()) {
     case CryptoKeyClass::HMAC:
         properties.hash = downcast<CryptoKeyHMAC>(key).hashAlgorithmIdentifier();
+        if (auto lengthBits = downcast<CryptoKeyHMAC>(key).lengthBits(); lengthBits % 8)
+            properties.lengthBits = lengthBits;
         parts.add(downcast<CryptoKeyHMAC>(key).key().span());
         return true;
     case CryptoKeyClass::AES:
@@ -182,7 +185,12 @@ static bool exportCryptoKey(const CryptoKey& key, CryptoKeyProperties& propertie
         return true;
     case CryptoKeyClass::EC:
         parts.add(byteCast<uint8_t>(downcast<CryptoKeyEC>(key).namedCurveString().span8()));
-        return addExported(properties.isPrivate ? downcast<CryptoKeyEC>(key).exportPkcs8() : downcast<CryptoKeyEC>(key).exportRaw());
+        if (!properties.isPrivate)
+            return addExported(downcast<CryptoKeyEC>(key).exportRaw());
+        // Not exportPkcs8(): the clone keeps the encoding that the key came with.
+        if (auto der = marshalEVPKey(downcast<CryptoKeyEC>(key).platformKey(), false))
+            return addExported(WTF::move(*der));
+        return false;
     case CryptoKeyClass::AKP:
         // PKCS#8 embeds the FIPS 203/204 seed when the key has one, so the clone can export it too.
         return addExported(properties.isPrivate ? downcast<CryptoKeyAKP>(key).exportPkcs8() : downcast<CryptoKeyAKP>(key).exportRawPublic());
@@ -238,13 +246,13 @@ static std::unique_ptr<CryptoKeyRSAComponents> rsaComponents(bool isPrivate, Vec
 
 static RefPtr<CryptoKey> importCryptoKey(const CryptoKeyProperties& properties, const String& curve, Vector<Vector<uint8_t>>&& parts)
 {
-    auto [usages, keyClass, algorithm, hash, isPrivate, isExtractable] = properties;
+    auto [usages, keyClass, algorithm, hash, isPrivate, isExtractable, lengthBits] = properties;
     if (parts.isEmpty())
         return nullptr;
     auto&& key = WTF::move(parts[0]);
     switch (keyClass) {
     case CryptoKeyClass::HMAC:
-        return digestAlgorithm(hash) ? CryptoKeyHMAC::importRaw(0, hash, WTF::move(key), isExtractable, usages) : nullptr;
+        return digestAlgorithm(hash) ? CryptoKeyHMAC::importRaw(lengthBits, hash, WTF::move(key), isExtractable, usages) : nullptr;
     case CryptoKeyClass::AES:
         return CryptoKeyAES::isValidAESAlgorithm(algorithm) ? CryptoKeyAES::importRaw(algorithm, WTF::move(key), isExtractable, usages) : nullptr;
     case CryptoKeyClass::Raw:

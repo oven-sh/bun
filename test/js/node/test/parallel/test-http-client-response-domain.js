@@ -21,8 +21,6 @@
 
 'use strict';
 const common = require('../common');
-if (common.isWindows)
-  common.skip('Bun does not support listening on a Windows named pipe yet');
 const assert = require('assert');
 const http = require('http');
 const domain = require('domain');
@@ -51,6 +49,7 @@ function test() {
   }));
 
   const req = http.get({
+    agent: false,
     socketPath: common.PIPE,
     headers: { 'Content-Length': '1' },
     method: 'POST',

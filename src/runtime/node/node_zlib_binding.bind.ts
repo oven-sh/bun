@@ -60,7 +60,7 @@ const compressionStream = <Init extends object, Params extends object>(
 
 export const NativeZlib = compressionStream(
   "crate::node::zlib::native_zlib::NativeZlib",
-  [1, 7],
+  [0, 7],
   {
     args: {
       windowBits: int32,
@@ -68,8 +68,9 @@ export const NativeZlib = compressionStream(
       memLevel: int32,
       strategy: int32,
       writeState: b.any,
-      processCallback: b.any,
-      dictionary: b.any,
+      processCallback: b.any.ifPassed,
+      dictionary: b.any.orAbsent,
+      rejectGarbageAfterEnd: b.bool.default(false),
     },
   },
   { ...method, args: { level: int32, strategy: int32 } },
@@ -92,6 +93,7 @@ export const NativeZstd = compressionStream(
       writeState: b.any,
       processCallback: b.any,
       dictionary: b.any,
+      rejectGarbageAfterEnd: b.bool.default(false),
     },
   },
   {},

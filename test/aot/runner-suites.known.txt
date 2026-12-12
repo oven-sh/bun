@@ -49,6 +49,8 @@ test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use i
 # --aot refuses --watch and --hot, as docs/compiler/debugging.mdx says.
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --hot
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --watch
+# Breakpoints and stepping don't work in a compiled program, as docs/compiler/debugging.mdx says: Debugger.enable is refused.
+test/cli/test/isolation.test.ts: --isolate: an inspector Session that stays connected leaves the next file its own
 # A compiled program has no ShadowRealm, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 3 files
@@ -66,6 +68,10 @@ test/cli/test/isolation.test.ts: --isolate parses the source of an internal modu
 test/cli/test/isolation.test.ts: --isolate: code is generated once for the modules every file loads, however many there are
 test/cli/test/isolation.test.ts: --isolate: require(esm) caches a BunTranspiledModule SourceProvider
 test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, cached module records keep short, Latin-1 and UTF-16 names
+# The frames of a compiled file do not follow its `sourceMappingURL` comment behind process.setSourceMapsEnabled(true).
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a file's process.setSourceMapsEnabled() is for the modules that the file loads
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a file's process.setSourceMapsEnabled() keeps the cached modules that have no source map of their own
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a module that a file loads after a preload's process.setSourceMapsEnabled() is cached for the next file
 # --isolate=modules runs like --isolate in a compiled run, as docs/compiler/debugging.mdx says: each test file gets a global object and builtin modules of its own.
 # One of them also writes to members that stay read-only, and one asks how often the JIT has compiled a function.
 test/cli/test/isolation.test.ts: bun test --isolate=modules > a file runs the code that was compiled for the files before it

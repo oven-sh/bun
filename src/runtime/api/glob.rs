@@ -331,6 +331,10 @@ impl Glob {
             ));
         }
         let match_opts = ScanOpts::new(argument, fn_name)?;
+        if crate::permission::refuses(crate::permission::Scope::FileSystemRead, b"") {
+            let error = syscall::Error::from_code(syscall::E::EACCES, syscall::Tag::scandir);
+            return Err(ScanError::Sys(error));
+        }
 
         fn init_walker<'a, A: walk::Accessor>(
             pattern: &[u8],

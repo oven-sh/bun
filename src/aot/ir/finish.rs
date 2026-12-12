@@ -54,6 +54,7 @@ struct PendingLists<'a> {
 }
 
 impl FunctionBuilder {
+    #[optimize(speed)]
     pub fn finish(mut self) -> (Function, BuilderScratch) {
         self.order_late_parameters_as_declared();
         let FunctionBuilder {
@@ -187,6 +188,7 @@ fn declared_type_of(parameter: &PendingValue) -> Option<TypeId> {
 }
 
 #[inline]
+#[optimize(speed)]
 fn parameter_lists<'a>(block: &PendingBlock, listed_values: &'a [ValueId]) -> [&'a [ValueId]; 3] {
     [
         block.parameters.items(listed_values),
@@ -233,6 +235,7 @@ fn pending_ids_in(pending_words: &[u32], range: &Range<u32>) -> impl Iterator<It
     words.map(|&word| ValueId::from_word(word))
 }
 
+#[optimize(speed)]
 fn arguments_of(target: &PendingTarget, lists: PendingLists<'_>) -> impl Iterator<Item = ValueId> {
     let arguments = pending_ids_in(lists.words, &target.arguments);
     let variable_arguments = target.variable_arguments.items(lists.values);
@@ -340,6 +343,7 @@ impl FinishScratch {
         size
     }
 
+    #[optimize(speed)]
     fn reach_blocks(&mut self, blocks: &mut [PendingBlock], targets: &[PendingTarget]) {
         self.order.clear();
         self.is_reached.clear();
@@ -687,6 +691,7 @@ impl Encoder<'_> {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn encode_value(&mut self, id: ValueId, mut written: Range<usize>) {
         debug_assert!(
             self.values[id.index()].next != IS_PARAMETER,
@@ -744,6 +749,7 @@ impl Encoder<'_> {
         }
     }
 
+    #[optimize(speed)]
     fn encode_target(&mut self, target: &PendingTarget) {
         debug_assert_eq!(
             argument_count(target) + target.proofs.len(),

@@ -151,7 +151,7 @@ pub use bun_core::Timespec;
 /// openssl.cpp's functions that need only an `SSL*`: what the TLS engine over a `us_socket_t` and `SSLWrapper` share.
 pub mod ssl {
     use super::{SslCtx, us_bun_verify_error_t};
-    use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, SSL, SSL_SESSION, X509};
+    use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, OwnedX509Store, SSL, SSL_SESSION, X509};
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
         /// `SSL_new` and the setup of a client or a server. Never null.
@@ -202,6 +202,19 @@ pub mod ssl {
         pub safe fn us_ssl_on_alpn_offer(ssl: &SSL);
         /// Turns on the PSK suites, whose key `us_dispatch_psk` supplies. 0 if a server's hint is too long.
         pub safe fn us_ssl_on_psk(ssl: &SSL, identity_hint: bun_core::CStrRef<'_>) -> c_int;
+        /// Prints the records of this SSL to stderr.
+        pub safe fn us_ssl_enable_trace(ssl: &SSL);
+        /// Turns on `us_dispatch_tls_callback` for this SSL.
+        pub safe fn us_ssl_enable_tls_callbacks(ssl: &SSL, sessions: c_int, ocsp: c_int);
+        /// SAFETY: `data` is readable for `length` bytes.
+        pub fn us_ssl_answer_tls_callback(
+            ssl: &SSL,
+            kind: c_int,
+            data: *const u8,
+            length: usize,
+        ) -> c_int;
+        /// The process-wide default root store.
+        pub safe fn us_get_shared_default_ca_store() -> Option<OwnedX509Store>;
         /// The local certificate: of several, the one the handshake selected.
         pub safe fn us_ssl_get_certificate(ssl: &mut SSL) -> Option<&X509>;
         /// `setKeyCert()` on a server. Returns 0 if `ctx` has no certificate.
@@ -219,6 +232,7 @@ pub mod socket_transfer {
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
         pub safe fn bsd_socket_is_listening(fd: LIBUS_SOCKET_DESCRIPTOR) -> c_int;
+        pub safe fn bsd_socket_listen_before_export(fd: LIBUS_SOCKET_DESCRIPTOR);
         pub fn bsd_socket_export(
             fd: LIBUS_SOCKET_DESCRIPTOR,
             target_pid: c_uint,
@@ -230,6 +244,7 @@ pub mod socket_transfer {
             host: bun_core::CStrRef<'_>,
             port: c_int,
             options: c_int,
+            is_shared: c_int,
             out_port: &mut c_int,
             error: &mut c_int,
         ) -> LIBUS_SOCKET_DESCRIPTOR;
@@ -365,7 +380,7 @@ pub use socket::{
 
 // ───────────────────────────── re-exports ────────────────────────────────────
 
-pub use internal_loop_data::InternalLoopData;
+pub use internal_loop_data::{InternalLoopData, LoopMetrics};
 pub use loop_::{Loop, NOW_NS_UNKNOWN, ThreadLoop};
 pub use socket_kind::SocketKind;
 

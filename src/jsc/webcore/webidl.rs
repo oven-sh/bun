@@ -115,7 +115,7 @@ fn throw_type_error(cx: &mut JsScope<'_>) -> crate::JsError {
     cx.global().throw_type_error(format_args!("Type error"))
 }
 
-/// `sequence<sequence<T>>`. `each` gets `None` for a sequence that is no pair.
+/// `sequence<sequence<T>>`. `each` gets `None` for a sequence that is no pair. Of `USVString`s it is a query, for which that throws as in Node.
 pub fn convert_sequence_of_pairs<'a>(
     cx: &mut JsScope<'a>,
     sequence: JsLocal<'a, JSObject>,
@@ -154,14 +154,9 @@ fn convert_pair<'a>(
         let name = string_type.convert(cx, name.as_value())?;
         return Ok(Some((name, string_type.convert(cx, value.as_value())?)));
     }
-    if item.downcast::<JSObject>().is_none() {
-        let message = format_args!("Value is not a sequence");
-        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
-        return Err(error.into_js_error(cx.global()));
-    }
     let (mut name, mut value, mut has_more) = (None, None, false);
     let mut room = Room::for_elements_of(size_of::<WTFString>());
-    item.try_for_each(cx, |cx, element| {
+    let each = |cx: &mut JsScope<'a>, element| {
         let string = Some(string_type.convert(cx, element)?);
         match (&name, &value) {
             (None, _) => name = string,
@@ -169,8 +164,29 @@ fn convert_pair<'a>(
             _ => has_more = true,
         }
         room.take(cx)
-    })?;
-    Ok(name.zip(value).filter(|_| !has_more))
+    };
+    let (object, is_query) = (item.downcast::<JSObject>(), string_type == StringType::Usv);
+    match object {
+        Some(object) if is_query => {
+            if let Some(method) = object.iterator_property(cx)?.and_then(JsLocal::as_callable) {
+                object.try_for_each_with(cx, method, each)?;
+            }
+        }
+        Some(_) => item.try_for_each(cx, each)?,
+        None if is_query => {}
+        None => {
+            let message = format_args!("Value is not a sequence");
+            let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
+            return Err(error.into_js_error(cx.global()));
+        }
+    }
+    let pair = name.zip(value).filter(|_| !has_more);
+    if pair.is_none() && is_query {
+        let message = format_args!("Each query pair must be an iterable [name, value] tuple");
+        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_TUPLE, message);
+        return Err(error.into_js_error(cx.global()));
+    }
+    Ok(pair)
 }
 
 fn two_strings(array: JsLocal<'_, JSArray>) -> Option<[JsLocal<'_, JSString>; 2]> {
@@ -272,7 +288,8 @@ fn refuse_if_enumerable<'a>(
     }
     Err(match name.as_string() {
         Some(_) => throw_type_error(cx),
-        None => (cx.global()).throw_type_error(format_args!("Cannot convert a symbol to a string")),
+        None => (cx.global())
+            .throw_type_error(format_args!("Cannot convert a Symbol value to a string")),
     })
 }
 

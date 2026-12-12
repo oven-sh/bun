@@ -471,7 +471,7 @@ describe("the texts of the built-in modules", () => {
     });
     const header = Buffer.alloc(48);
     header.write("BUNBLTNS", 0, "latin1");
-    [2, 0, texts.length, 48, recordsEnd, dependenciesEnd, dataOffset, data.length].forEach((word, index) =>
+    [3, 0, texts.length, 48, recordsEnd, dependenciesEnd, dataOffset, data.length].forEach((word, index) =>
       header.writeUInt32LE(word, 8 + 4 * index),
     );
     const padding = Buffer.alloc(dataOffset - recordsEnd);

@@ -1050,7 +1050,15 @@ impl JSGlobalObject {
     /// Runs the `unhandledRejection` machinery, which catches and reports its own exceptions; what
     /// can come back is the VM's termination (taken at this boundary when at loop level).
     pub fn handle_rejected_promises(&self) -> JsResult<()> {
+        // A job of that checkpoint may still attach a handler.
+        if self.bun_vm().event_loop().defers_checkpoint() {
+            return Ok(());
+        }
         crate::from_js_host_call_generic(self, || JSC__JSGlobalObject__handleRejectedPromises(self))
+    }
+
+    pub fn has_rejected_promises(&self) -> bool {
+        JSC__JSGlobalObject__hasRejectedPromises(self)
     }
 
     // The `readableStreamTo*` consumers throw `ERR_INVALID_ARG_TYPE` when
@@ -1346,7 +1354,9 @@ extern "C" fn Bun__resolveWithOnResolve(
     specifier: &BunString,
     source: &BunString,
     query: &mut BunString,
+    loads: bool,
 ) -> bool {
+    use crate::virtual_machine::ResolveMode;
     crate::mark_binding();
     // Skip plugins when an `onResolve` callback is the caller, or a catch-all filter would recurse forever.
     if global.bun_vm().is_in_on_resolve.get() {
@@ -1363,7 +1373,11 @@ extern "C" fn Bun__resolveWithOnResolve(
         specifier_path.as_ref().unwrap_or(specifier),
         source_path.as_ref().unwrap_or(source),
         Some(query),
-        crate::virtual_machine::ResolveMode::EsmResolve,
+        if loads {
+            ResolveMode::Esm
+        } else {
+            ResolveMode::EsmResolve
+        },
         true,
     ) {
         Ok(None) => return false,
@@ -1471,6 +1485,7 @@ unsafe extern "C" {
     safe fn JSC__JSGlobalObject__generateHeapSnapshot(this: &JSGlobalObject) -> JSValue;
 
     safe fn JSC__JSGlobalObject__handleRejectedPromises(this: &JSGlobalObject);
+    safe fn JSC__JSGlobalObject__hasRejectedPromises(this: &JSGlobalObject) -> bool;
 
     safe fn ZigGlobalObject__readableStreamToArrayBuffer(
         this: &JSGlobalObject,
@@ -1550,7 +1565,31 @@ unsafe extern "C" {
         expected: CStrRef<'static>,
     );
     safe fn Bun__Process__emitWorkerEvent(global: &JSGlobalObject, worker: JsLocal<'_>);
-    safe fn Bun__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
+    safe fn Bun__loadNodeWorkerThreadsModule(
+        global: &JSGlobalObject,
+        is_module_hooks_thread: bool,
+    ) -> JSValue;
+    safe fn Bun__constructExperimentalWebWorker(
+        global: &JSGlobalObject,
+        frame: &crate::CallFrame,
+    ) -> JSValue;
+    safe fn Bun__applyResourceLimits(
+        global: &JSGlobalObject,
+        limits: &crate::web_worker::ResourceLimits,
+    );
+    safe fn Bun__exposeGCToWorker(global: &JSGlobalObject);
+}
+
+impl JSGlobalObject {
+    /// Together with those of the flags of the process.
+    pub(crate) fn apply_resource_limits(&self, limits: &crate::web_worker::ResourceLimits) {
+        Bun__applyResourceLimits(self, limits);
+    }
+
+    /// If `--expose-gc` holds for new contexts.
+    pub(crate) fn expose_gc_to_worker(&self) {
+        Bun__exposeGCToWorker(self);
+    }
 }
 
 impl<'a> JsHeap<'a> {
@@ -1653,10 +1692,26 @@ impl<'a> JsScope<'a> {
         crate::call_check_slow(global, || Bun__Process__emitWorkerEvent(global, worker))
     }
 
-    /// `require("node:worker_threads")`
-    pub(crate) fn load_node_worker_threads(&mut self) -> JsResult<()> {
+    /// `require("node:worker_threads")`. For the thread of `module.register()`, returns what to call after its preloads.
+    pub(crate) fn load_node_worker_threads(
+        &mut self,
+        is_module_hooks_thread: bool,
+    ) -> JsResult<Option<JsLocal<'a, JSObject>>> {
         let global = self.global();
-        crate::call_check_slow(global, || Bun__loadNodeWorkerThreadsModule(global))
+        let load = || Bun__loadNodeWorkerThreadsModule(global, is_module_hooks_thread);
+        let start = crate::call_zero_is_throw(global, load)?;
+        Ok(JsLocal::new(&self.heap, start).downcast())
+    }
+
+    /// `new Worker()` of `--experimental-web-worker`. `None` without that flag.
+    pub(crate) fn construct_experimental_web_worker(
+        &mut self,
+        frame: &crate::CallFrame,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let global = self.global();
+        let construct = || Bun__constructExperimentalWebWorker(global, frame);
+        let worker = crate::call_check_slow(global, construct)?;
+        Ok((!worker.is_empty()).then(|| JsLocal::new(&self.heap, worker)))
     }
 
     pub(crate) fn util_inspect_function(&mut self) -> JsResult<JsLocal<'a, Callable>> {

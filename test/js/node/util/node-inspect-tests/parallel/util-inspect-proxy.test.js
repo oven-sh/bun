@@ -111,7 +111,7 @@ test("no assertion failures", () => {
   const proxy4 = new Proxy(proxy1, proxy2);
   const proxy5 = new Proxy(proxy3, proxy4);
   const proxy6 = new Proxy(proxy5, proxy5);
-  const expected0 = "{}";
+  const expected0 = "Proxy({})";
   const expected1 = "Proxy [ {}, {} ]";
   const expected2 = "Proxy [ Proxy [ {}, {} ], {} ]";
   const expected3 = "Proxy [ Proxy [ Proxy [ {}, {} ], {} ], Proxy [ {}, {} ] ]";
@@ -139,17 +139,17 @@ test("no assertion failures", () => {
   assert.strictEqual(util.inspect(proxy5, opts), expected5);
   assert.strictEqual(util.inspect(proxy6, opts), expected6);
   assert.strictEqual(util.inspect(proxy1), expected0);
-  assert.strictEqual(util.inspect(proxy2), expected0);
-  assert.strictEqual(util.inspect(proxy3), expected0);
-  assert.strictEqual(util.inspect(proxy4), expected0);
-  assert.strictEqual(util.inspect(proxy5), expected0);
-  assert.strictEqual(util.inspect(proxy6), expected0);
+  assert.strictEqual(util.inspect(proxy2), "Proxy(Proxy({}))");
+  assert.strictEqual(util.inspect(proxy3), "Proxy(Proxy(Proxy({})))");
+  assert.strictEqual(util.inspect(proxy4), "Proxy(Proxy({}))");
+  assert.strictEqual(util.inspect(proxy5), "Proxy(Proxy(Proxy(Proxy({}))))");
+  assert.strictEqual(util.inspect(proxy6), "Proxy(Proxy(Proxy(Proxy(Proxy({})))))");
 
   // Just for fun, let's create a Proxy using Arrays.
   const proxy7 = new Proxy([], []);
   const expected7 = "Proxy [ [], [] ]";
   assert.strictEqual(util.inspect(proxy7, opts), expected7);
-  assert.strictEqual(util.inspect(proxy7), "[]");
+  assert.strictEqual(util.inspect(proxy7), "Proxy([])");
 
   // Now we're just getting silly, right?
   const proxy8 = new Proxy(Date, []);
@@ -158,8 +158,8 @@ test("no assertion failures", () => {
   const expected9 = "Proxy [ [Function: Date], [Function: String] ]";
   assert.strictEqual(util.inspect(proxy8, opts), expected8);
   assert.strictEqual(util.inspect(proxy9, opts), expected9);
-  assert.strictEqual(util.inspect(proxy8), "[Function: Date]");
-  assert.strictEqual(util.inspect(proxy9), "[Function: Date]");
+  assert.strictEqual(util.inspect(proxy8), "Proxy([Function: Date])");
+  assert.strictEqual(util.inspect(proxy9), "Proxy([Function: Date])");
 
   const proxy10 = new Proxy(() => {}, {});
   const proxy11 = new Proxy(() => {}, {
@@ -170,8 +170,8 @@ test("no assertion failures", () => {
       return proxy11;
     },
   });
-  const expected10 = "[Function (anonymous)]";
-  const expected11 = "[Function (anonymous)]";
+  const expected10 = "Proxy([Function (anonymous)])";
+  const expected11 = "Proxy([Function (anonymous)])";
   assert.strictEqual(util.inspect(proxy10), expected10);
   assert.strictEqual(util.inspect(proxy11), expected11);
 });

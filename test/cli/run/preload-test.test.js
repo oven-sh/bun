@@ -1,9 +1,10 @@
 import { spawnSync } from "bun";
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, tempDir } from "harness";
 import { tmpdir } from "os";
 import { join } from "path";
+import { pathToFileURL } from "url";
 const preloadModule = `
 import {plugin} from 'bun';
 
@@ -382,4 +383,62 @@ plugin({
       expect(await stdout("main ran\n")).toStartWith("microtask\nimmediate\nmain ran\n");
     });
   });
+});
+
+test("the parent of a preloaded module can require", async () => {
+  using dir = tempDir("preload-parent-require", {
+    "preload.cjs": `console.log(module.parent.id, module.parent.require(require.resolve("./other.cjs")));`,
+    "other.cjs": `module.exports = "other";`,
+    "main.cjs": ``,
+  });
+  expect(await bunRun([`--cwd=${dir}`, "-r", "./preload.cjs", "main.cjs"])).toSpawn("internal/preload other");
+});
+
+test.concurrent.each([
+  ["--preload", ""],
+  ["--import", ""],
+  ["--import", "?a=b"],
+  ["--import", "#c"],
+  ["--import", "?a=b#c"],
+])("%s takes a file URL that ends in %j", async (flag, suffix) => {
+  using dir = tempDir("preload-url", {
+    "a b é/preload.mjs": `console.log(import.meta.url);`,
+    "main.mjs": `console.log("main");`,
+  });
+  const url = pathToFileURL(join(String(dir), "a b é/preload.mjs")).href + suffix;
+  expect(await bunRun([`--cwd=${dir}`, flag, url, "main.mjs"])).toSpawn(`${url}\nmain`);
+});
+
+test.concurrent.each(["C#", "a%20b", "a#1", "100%"])("--preload takes file:// and a path through %j", async name => {
+  using dir = tempDir("preload-path", {
+    [`${name}/preload.mjs`]: `console.log("as written");`,
+    "a b/preload.mjs": `console.log("decoded");`,
+    "a.mjs": `console.log("cut");`,
+    "main.mjs": `console.log("main");`,
+  });
+  const url = "file://" + join(String(dir), name, "preload.mjs");
+  expect(await bunRun([`--cwd=${dir}`, "--preload", url, "main.mjs"])).toSpawn("as written\nmain");
+});
+
+test.concurrent.each([true, false])("--preload takes the host of a file URL for no package (%p)", async installed => {
+  let requests = 0;
+  using registry = Bun.serve({ port: 0, fetch: () => (requests++, new Response("", { status: 404 })) });
+  using dir = tempDir("preload-host", {
+    "preload.mjs": `console.log("file");`,
+    "main.mjs": `console.log("main");`,
+    ...(installed && { "node_modules/localhost/package.json": `{ "exports": { "./*": "./index.mjs" } }` }),
+    ...(installed && { "node_modules/localhost/index.mjs": `console.log("package");` }),
+  });
+  const url = pathToFileURL(join(String(dir), "preload.mjs")).href.replace("file://", "file://localhost");
+  const env = { BUN_CONFIG_REGISTRY: registry.url.href };
+  expect(await bunRun([`--cwd=${dir}`, "--preload", url, "main.mjs"], env)).toSpawn("file\nmain");
+  expect(requests).toBe(0);
+});
+
+test.concurrent.each(["pkg", "pkg/index.js"])("--preload finds file://%s in node_modules", async name => {
+  using dir = tempDir("preload-package", {
+    "node_modules/pkg/index.js": `console.log("package");`,
+    "main.mjs": `console.log("main");`,
+  });
+  expect(await bunRun([`--cwd=${dir}`, "--preload", "file://" + name, "main.mjs"])).toSpawn("package\nmain");
 });

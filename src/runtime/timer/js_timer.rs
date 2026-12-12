@@ -1,7 +1,7 @@
 //! What `Timeout` and `Immediate` share.
 
 use bun_jsc::Debugger::{self, AsyncCallType::DOMTimer};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSGlobalObject, JSValue, JsThread, ScriptExecutionStatus, ScriptTimer, Strong};
 
 use crate::jsc_hooks::timer_all_of;
@@ -15,6 +15,14 @@ unsafe extern "C" {
         arguments: JSValue,
         thrown: Option<&mut JSValue>,
     ) -> bool;
+    #[link_name = "Bun__JSTimeout__isCallbackOfProgram"]
+    pub(super) safe fn is_callback_of_program(callback: JSValue) -> bool;
+    /// `callback` without its `AsyncLocalStorage` stores. It stays in its `Bun.ModuleGraph`.
+    #[link_name = "AsyncContextFrame__withoutStores"]
+    pub(super) safe fn without_stores(global: &JSGlobalObject, callback: JSValue) -> JSValue;
+    /// A result of `without_stores`, with the stores of the running script.
+    #[link_name = "AsyncContextFrame__withCurrentStores"]
+    pub(super) safe fn with_current_stores(global: &JSGlobalObject, callback: JSValue) -> JSValue;
 }
 
 #[derive(Copy, Clone)]
@@ -73,7 +81,7 @@ impl LoopHold {
     fn count(vm: &VirtualMachine, waits_in: WaitsIn, delta: i32) {
         let timers = timer_all_of(vm);
         match waits_in {
-            WaitsIn::Heap => timers.increment_timer_ref(delta, vm.uws_loop()),
+            WaitsIn::Heap => timers.increment_timeout_ref(delta, vm.uws_loop()),
             WaitsIn::ImmediateQueue => timers.increment_immediate_ref(delta, vm.uws_loop()),
         }
     }
@@ -106,10 +114,11 @@ pub(super) fn did_cancel(vm: &VirtualMachine, id: u64) {
 }
 
 /// See [`Bun__JSTimeout__call`].
-#[inline]
+#[inline(always)]
 pub(super) fn call(
     vm: &VirtualMachine,
     id: u64,
+    before: AsyncHooksEvent,
     this: JSValue,
     callback: JSValue,
     arguments: Option<JSValue>,
@@ -120,7 +129,16 @@ pub(super) fn call(
     if vm.is_inspector_enabled() {
         Debugger::will_dispatch_async_call(global, DOMTimer, id);
     }
+    let was_tracking = vm.emits_async_hooks_events.get();
+    let owes_after = vm.emit_async_hooks_event(before, this);
+    let reports = thrown.is_none();
     let threw = Bun__JSTimeout__call(global, this, callback, arguments, thrown);
+    // What reports an uncaught exception has emitted it.
+    if owes_after && !(threw && reports) {
+        vm.emit_async_hooks_event(AsyncHooksEvent::TimerAfter, this);
+    } else if !was_tracking && !threw {
+        vm.emit_async_hooks_event_with(AsyncHooksEvent::TimerAfter, this, JSValue::TRUE);
+    }
     if vm.is_inspector_enabled() {
         Debugger::did_dispatch_async_call(global, DOMTimer, id);
     }

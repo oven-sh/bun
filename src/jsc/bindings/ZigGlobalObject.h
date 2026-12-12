@@ -35,6 +35,7 @@ class JSNextTickQueue;
 class Process;
 class SecureContextCache;
 class GCProfilerObserver;
+class ParsedModules;
 
 struct ModuleGraphState;
 } // namespace Bun
@@ -69,6 +70,7 @@ struct node_module;
 #include <node_api.h>
 #include "Bindgen/AdditionsToGlobalObject.h"
 #include "NativeModuleList.h"
+#include "Path.h"
 #include "streams/JSStreamsRuntime.h"
 
 namespace Bun {
@@ -306,8 +308,17 @@ public:
     JSC::JSObject* bunObject() const { return m_bunObject.getInitializedOnMainThread(this); }
 
     uint8_t drainMicrotasks();
+    // With no script on the stack, makes the event loop's async context current: at a checkpoint, and where the host begins a load.
+    void resetAsyncContextAtEventLoop(JSC::VM&);
 
-    void handleRejectedPromises();
+    bool hasRejectedPromises() const { return !m_aboutToBeNotifiedRejectedPromises.isEmpty(); }
+    void handleRejectedPromises()
+    {
+        if (hasRejectedPromises()) [[unlikely]]
+            reportRejectedPromises();
+    }
+    void reportRejectedPromises();
+    uint32_t idOfRejectionBeingReported() const { return m_aboutToBeNotifiedRejectedPromises.idBeingReported(); }
     size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
     void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
@@ -322,6 +333,8 @@ public:
 
     double INSPECT_MAX_BYTES = 50;
     bool isInsideErrorPrepareStackTraceCallback = false;
+    // Set for an object of another realm, and for what a node:vm script threw once its `timeout` or `breakOnSigint` has ended.
+    bool readsStackHeaderWithoutScript = false;
 
     template<typename T>
     using LazyPropertyOfGlobalObject = LazyProperty<JSGlobalObject, T>;
@@ -335,6 +348,29 @@ public:
     {
         return m_nativeModuleDefaults[static_cast<size_t>(slot)];
     }
+
+    // Null while there are no module.registerHooks() or module.register() hooks.
+    JSObject* moduleHooks() const { return m_moduleHooks.get(); }
+    void setModuleHooks(JSObject* hooks)
+    {
+        m_moduleHooks.setMayBeNull(vm(), this, hooks);
+        hasHadModuleHooks = true;
+    }
+    bool hasHadModuleHooks { false };
+    bool isModuleHooksThread { false };
+    bool isShadowRealmLikeNode { false };
+    // process.moduleLoadList, once it has been read.
+    JSC::Weak<JSC::JSArray> m_moduleLoadList;
+    Bun::ParsedModules* parsedModules { nullptr };
+    bool hasWarnedAboutModuleParent { false };
+    uint16_t remainingChecksOfBufferConstructorCaller { 10000 };
+    struct {
+        RefPtr<JSC::ArrayBuffer> memory;
+        size_t used { 0 };
+    } alignedBufferPool;
+    bool nextResolutionSkipsModuleHooks { false };
+    // What `bun:main` imports. Only as `node`.
+    String keyOfEntryPoint;
 
     using DiagnosticsHooksArray = std::array<WriteBarrier<JSObject>, static_cast<size_t>(Bun::DiagnosticsHook::Count)>;
     // Null while nobody is subscribed.
@@ -387,6 +423,7 @@ public:
     V(public, LazyPropertyOfGlobalObject<JSFunction>, m_moduleResolveFilenameFunction)                       \
     /* The user-assigned Module._resolveFilename value; require() throws if it is not callable. */           \
     V(public, WriteBarrier<JSC::Unknown>, m_moduleResolveFilenameOverride)                                   \
+    V(public, WriteBarrier<JSC::Unknown>, m_moduleStat)                                                      \
     V(public, LazyPropertyOfGlobalObject<JSCell>, m_moduleRunMainFunction)                                   \
     V(public, LazyPropertyOfGlobalObject<JSFunction>, m_modulePrototypeUnderscoreCompileFunction)            \
     V(public, LazyPropertyOfGlobalObject<JSFunction>, m_commonJSRequireESMFromHijackedExtensionFunction)     \
@@ -400,9 +437,12 @@ public:
     V(private, ThenablesArray, m_thenables)                                                                  \
     V(private, NativeModuleDefaultsArray, m_nativeModuleDefaults)                                            \
     V(private, DiagnosticsHooksArray, m_diagnosticsHooks)                                                    \
+    V(private, WriteBarrier<JSObject>, m_moduleHooks)                                                        \
                                                                                                              \
     /* Error.prepareStackTrace */                                                                            \
     V(public, WriteBarrier<JSC::Unknown>, m_errorConstructorPrepareStackTraceValue)                          \
+    /* What module.getSourceMapsSupport() answered last. */                                                  \
+    V(public, WriteBarrier<JSObject>, m_sourceMapsSupportObject)                                             \
                                                                                                              \
     /* The innermost open handle scope (Node-API or V8), where new napi_values and V8 handles are */         \
     /* created. You must not pass any napi_values back to a NAPI function without putting them in the */     \
@@ -429,8 +469,10 @@ public:
     V(public, Bun::JSMockModule, mockModule)                                                                 \
                                                                                                              \
     V(public, WriteBarrier<JSObject>, m_processEnvObject)                                                    \
+    V(public, Bun::PathModule, m_pathModule)                                                                 \
                                                                                                              \
     V(public, LazyPropertyOfGlobalObject<Structure>, m_JSS3FileStructure)                                    \
+    V(public, LazyPropertyOfGlobalObject<Structure>, m_JSFileStructure)                                      \
     V(public, LazyPropertyOfGlobalObject<Structure>, m_S3ErrorStructure)                                     \
     /* Set when the realm makes its first error of the class: see SQLError.cpp. */                           \
     V(public, WriteBarrier<Structure>, m_mySQLErrorStructure)                                                \
@@ -459,6 +501,9 @@ public:
     V(public, LazyClassStructure, m_JSNodeSqliteSessionClassStructure)                                       \
     V(public, LazyClassStructure, m_JSNodeSqliteLimitsClassStructure)                                        \
     V(public, LazyClassStructure, m_JSNodeSqliteTagStoreClassStructure)                                      \
+    V(public, LazyClassStructure, m_JSDynamicLibraryClassStructure)                                          \
+    V(public, LazyPropertyOfGlobalObject<Structure>, m_nodeFFIFunctionStructure)                             \
+    V(public, LazyPropertyOfGlobalObject<JSObject>, m_nodeFFILibrariesWithCallbacks)                         \
     V(private, LazyClassStructure, m_NapiClassStructure)                                                     \
     V(private, LazyClassStructure, m_callSiteStructure)                                                      \
     V(public, LazyClassStructure, m_JSBufferClassStructure)                                                  \
@@ -482,6 +527,8 @@ public:
     V(public, LazyClassStructure, m_JSPrivateKeyObjectClassStructure)                                        \
                                                                                                              \
     V(public, LazyClassStructure, m_JSConnectionsListClassStructure)                                         \
+    V(public, LazyClassStructure, m_JSV8SerializerClassStructure)                                            \
+    V(public, LazyClassStructure, m_JSV8DeserializerClassStructure)                                          \
                                                                                                              \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_jsonlParseResultStructure)                           \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_pendingVirtualModuleResultStructure)                 \
@@ -564,6 +611,8 @@ public:
     // Ensure that everything below here has a consistent visibility instead of taking the
     // visibility of the last thing declared with FOR_EACH_GLOBALOBJECT_GC_MEMBER
 public:
+    // The switch that m_sourceMapsSupportObject was made from, as its three bits.
+    uint8_t m_sourceMapsSupportObjectBits = 0;
     WTF::String m_moduleWrapperStart;
     WTF::String m_moduleWrapperEnd;
 
@@ -602,6 +651,9 @@ public:
 
     JSC::JSWeakMap* napiTypeTags() const { return m_napiTypeTags.getInitializedOnMainThread(this); }
 
+    // Something was marked with markTransferMode() of internal/worker/js_transferable.
+    bool hasJSTransferables { false };
+
     JSObject* cryptoObject() const { return m_cryptoObject.getInitializedOnMainThread(this); }
     JSObject* JSDOMFileConstructor() const { return m_JSDOMFileConstructor.getInitializedOnMainThread(this); }
 
@@ -623,6 +675,16 @@ public:
     bool hasOverriddenModuleResolveFilenameFunction = false;
     // De-optimization once `require("module").wrapper` or `require("module").wrap` is written to
     bool hasOverriddenModuleWrapper = false;
+    // The text that each running hook of a module's `_compile` was given, innermost first. The module's own source map is for that text.
+    struct TextGivenToCompileHook {
+        JSC::JSCell* module;
+        const WTF::String& text;
+        const WTF::String& key;
+        TextGivenToCompileHook* outer;
+    };
+    TextGivenToCompileHook* m_textGivenToCompileHook = nullptr;
+    // By filename, the CommonJS modules that ran while source maps were enabled: findSourceMap() answers for as long as the module lives.
+    WTF::HashMap<WTF::String, JSC::Weak<JSC::JSObject>> m_commonJSModulesWithSourceMapsEnabled;
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
     // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be
@@ -636,6 +698,9 @@ public:
     std::unique_ptr<Bun::SecureContextCache> m_secureContextCache;
 
     std::unique_ptr<Bun::ModuleGraphState> m_moduleGraphs;
+
+    // What JSC had left to run when the ticks it ran between two microtasks were interrupted (JSNextTickQueue::wasInterrupted).
+    RefPtr<JSC::MicrotaskQueue> m_microtasksBehindInterruptedTicks;
 
     // Backs node:v8's GCProfiler. Lazily created on first start(); its
     // destructor detaches from the heap so a worker that exits mid-profile

@@ -574,6 +574,8 @@ CLI tools built on top of Bun can use this to install packages, bundle dependenc
 
 Executables built with `--trim` or `bun compile` [leave out the `bun` CLI](/compiler/size), so `BUN_BE_BUN=1` doesn't work there.
 
+An executable built with `--compile-exec-argv="--permission"` exits with an error when `BUN_BE_BUN=1` is set, and ignores `BUN_OPTIONS`.
+
 ---
 
 ## Smaller executables

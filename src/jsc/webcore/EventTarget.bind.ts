@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { targetsOfEventsCell } from "../../codegen/builtins/host/native-cells.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 import { Event } from "./Event.bind.ts";
 
@@ -15,6 +16,7 @@ export const AddEventListenerOptions = b.dictionary(
     passive: flag,
     signal: b.instance(() => AbortSignal).optional,
     kResistStopPropagation: { type: flag, private: true, rustName: "resist_stop_propagation" },
+    kWeakHandler: { type: b.any, private: true, rustName: "weak_owner" },
   },
   { webIDL: true },
 );
@@ -22,6 +24,7 @@ export const ListenerToAdd = b.union({ undefined: b.undefined, null: b.null, obj
 export const OptionsToRemove = b.union({ options: EventListenerOptions, capture: b.bool.loose });
 export const OptionsToAdd = b.union({ options: AddEventListenerOptions, capture: b.bool.loose });
 
+const missingAsNode = { webIDL: false, checksTermination: true } as const;
 const eventHandler = { getter: b.any, capability: "heap", throws: true, passThis: true, setter: true } as const;
 
 export const EventTarget = b.class({
@@ -43,8 +46,9 @@ export const EventTarget = b.class({
   proto: {
     addEventListener: {
       args: { type: b.string.atom, listener: ListenerToAdd, options: OptionsToAdd },
-      expected: { listener: "Argument 2 ('listener') to EventTarget.addEventListener must be an object" },
+      expected: { listener: ["EventListener"] },
       requiredArguments: 2,
+      ...missingAsNode,
       length: 2,
       passThis: true,
       standInForThis: "global_scope_exposed_as",
@@ -52,8 +56,9 @@ export const EventTarget = b.class({
     },
     removeEventListener: {
       args: { type: b.string.atom, listener: b.object.nullable, options: OptionsToRemove },
-      expected: { listener: "Argument 2 ('listener') to EventTarget.removeEventListener must be an object" },
+      expected: { listener: ["EventListener"] },
       requiredArguments: 2,
+      ...missingAsNode,
       length: 2,
       capability: "heap",
       passThis: true,
@@ -61,9 +66,10 @@ export const EventTarget = b.class({
     },
     dispatchEvent: {
       args: { event: b.instance(() => Event) },
-      expected: { event: "Argument 1 ('event') to EventTarget.dispatchEvent must be an instance of Event" },
+      expected: { event: ["Event"] },
       returns: b.bool,
       requiredArguments: 1,
+      ...missingAsNode,
       passThis: true,
       standInForThis: "global_scope_exposed_as",
       ...js,
@@ -97,6 +103,13 @@ export const AbortSignal = b.class({
     reason: { getter: b.any, capability: "heap" },
     onabort: eventHandler,
     throwIfAborted: { capability: "heap", throws: true },
+    /** `callAbortListener` for a compiled program, which has the class of events only if it has signals. */
+    callListener: {
+      args: { listener: b.callable },
+      privateSymbol: "callAbortListener",
+      passThis: true,
+      ...js,
+    },
   },
   static: {
     abort: { args: { reason: b.any }, returns: b.instance(() => AbortSignal), length: 0, capability: "heap" },
@@ -114,6 +127,11 @@ export const AbortSignal = b.class({
     /** It returns the `id`, which is not 0. */
     addAbortAlgorithm: { args: { algorithm: b.any }, returns: b.any, capability: "heap", throws: true, passThis: true },
     removeAbortAlgorithm: { args: { id: b.f64 }, capability: "heap", passThis: true },
+    countDependents: { returns: b.u32 },
+  },
+  calledFromRust: {
+    /** Node.js keeps the set of dependent signals under a symbol of the source signal. */
+    exposeDependents: { capability: "heap" },
   },
 });
 
@@ -150,6 +168,57 @@ export const countEventListeners = b.fn({
   checksTermination: true,
   ...js,
 });
+
+export const getMaxListeners = b.fn({
+  args: { target: b.any },
+  returns: b.f64.optional,
+  uses: { target: table.inspected },
+  reads: ["ExternalState"],
+  capability: "heap",
+});
+/** Without a target it sets the default. */
+export const setMaxListeners = b.fn({
+  args: { target: b.any, count: b.f64 },
+  uses: { target: table.inspected },
+  writes: ["ExternalState"],
+  capability: "heap",
+});
+
+/** As if `abort` were being dispatched on the signal. */
+export const callAbortListener = b.fn({
+  args: { signal: b.any, listener: b.callable },
+  uses: {
+    signal: [...table.retainedByNativeCode, table.storedIn(table.nativeCell(targetsOfEventsCell))],
+    listener: [
+      table.called({
+        afterwards: "TouchesOnlyWhatRowNames",
+        times: "Once",
+        this: table.undefined,
+        args: [table.instance("Event")],
+        result: "Ignored",
+      }),
+    ],
+  },
+  ...js,
+});
+/** Unlike `AbortController.prototype.abort`, it keeps a reason that is `undefined`. */
+export const abortWithReason = b.fn({ args: { signal: b.any, reason: b.any }, ...js });
+
+/** The key of `kWeakHandler` in `AddEventListenerOptions`. */
+export const weakHandlerSymbol = b.fn({
+  returns: b.any,
+  capability: "heap",
+  cppSymbol: "Bun__EventTarget__weakHandlerSymbol",
+});
+
+// For `NodeEventTarget`. They do nothing with a `target` that is no `EventTarget`.
+export const addNodeStyleListener = b.fn({
+  args: { target: b.any, type: b.string.atom, listener: b.object, once: b.bool },
+  ...js,
+});
+export const emitEvent = b.fn({ args: { target: b.any, event: b.any, value: b.any }, ...js });
+export const eventNames = b.fn({ args: { target: b.any }, returns: b.jsArray, capability: "heap", throws: true });
+export const removeListenersOfType = b.fn({ args: { target: b.any, type: b.string.atom }, capability: "heap" });
 
 export const reportRejection = b.fn({ args: { reason: b.any }, export: "Bun__EventTarget__reportRejection", ...js });
 export const reportRejectionOnNextTick = b.fn({

@@ -327,6 +327,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Crypto.bind.ts":
     'typeof Bun & { Crypto: Class<Omit<Crypto, "subtle">>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
   "CryptoHasher.bind.ts": "typeof Bun",
+  "CryptoInternals.bind.ts": null,
   "DOMException.bind.ts": "typeof globalThis",
   "DOMURL.bind.ts": "typeof globalThis & typeof Bun",
   "DevServer.bind.ts": null,
@@ -411,6 +412,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "declared_results_testing.bind.ts": null,
   "dns.bind.ts": "typeof Bun.dns",
   "dns_internals.bind.ts": null,
+  "dtls.bind.ts": null,
   "environment.bind.ts": null,
   "error_jsc.bind.ts": null,
   "event_loop.bind.ts": null,
@@ -451,11 +453,14 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "node_fs_watcher.bind.ts": null,
   "node_http_binding.bind.ts": null,
   "node_http_parser.bind.ts": null,
+  "node_module_binding.bind.ts": null,
   "node_net_binding.bind.ts": null,
+  "node_options_binding.bind.ts": null,
   "node_os.bind.ts": null,
   "node_path.bind.ts": null,
   "node_process.bind.ts": null,
   "node_quic_binding.bind.ts": null,
+  "node_timing.bind.ts": null,
   "node_tls_binding.bind.ts": null,
   "node_url_binding.bind.ts": null,
   "node_util_binding.bind.ts": null,
@@ -466,6 +471,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "pack_command.bind.ts": null,
   "parse_args.bind.ts": null,
   "patch_testing.bind.ts": null,
+  "permission.bind.ts": null,
   "postgres.bind.ts": null,
   "pretty_format.bind.ts": null,
   "prompt.bind.ts": "{ alert: typeof alert; confirm: typeof confirm; prompt: typeof prompt }",
@@ -686,9 +692,13 @@ describe("@types/bun integration test", () => {
       'Cookie.bind.ts: new Cookie().toJSON().sameSite is "none" | "strict" | "lax", not CookieSameSite | undefined',
       // Of `interface Error`.
       "DOMException.bind.ts: new DOMException() has no stack, cause",
+      "DOMException.bind.ts: new QuotaExceededError() has no stack, cause",
       // A published `URL` lacks `searchParams.length`.
       "DOMURL.bind.ts: fileURLToPath(url: string | URL): string: url takes string | URL, not string | URL",
-      ...notPublished("DOMURL.bind.ts: ", "hasHash hasPort hasSearch pathToFileURL().searchParams.length urlContext"),
+      ...notPublished(
+        "DOMURL.bind.ts: ",
+        "hasHash hasPort hasSearch pathToFileURL().searchParams.length previewURLSearchParamsIterator urlContext",
+      ),
       "DOMURL.bind.ts: URL.parse() is URL | null, not URL | null",
       // As `takesEvent`, for the methods of a `Blob`.
       "DOMURL.bind.ts: URL.createObjectURL(object: Blob): `blob:${string}`: object takes Blob | BuildArtifact, not Blob",
@@ -705,12 +715,13 @@ describe("@types/bun integration test", () => {
       ),
       ...notPublished(
         "EventTarget.bind.ts: ",
-        "countEventListeners getEventListeners reportRejection reportRejectionOnNextTick",
+        "abortWithReason addNodeStyleListener callAbortListener countEventListeners emitEvent eventNames getEventListeners getMaxListeners removeListenersOfType reportRejection reportRejectionOnNextTick setMaxListeners weakHandlerSymbol",
       ),
       `EventTarget.bind.ts: new AbortController().signal${takesEvent}`,
       // Only bun:internal-for-testing hands it out.
       "FakeTimers.bind.ts: fakeLibraryTimers is not published",
       "FetchHeaders.bind.ts: lowercaseHeaderNameSIMD is not published",
+      "FetchHeaders.bind.ts: previewHeaders is not published",
       // It is `FormData.from`.
       "FormData.bind.ts: from is not published",
       // A `File` is a `Blob` with more members, which C++ adds and no schema describes.
@@ -744,8 +755,14 @@ describe("@types/bun integration test", () => {
       "Sink.bind.ts: new NetworkSink()._getFd is not published",
       "Sink.bind.ts: new NetworkSink().sinkId is not published",
       "StructuredClone.bind.ts: structuredCloneAdvanced is not published",
+      // Only bun:internal-for-testing hands it out.
+      "TextDecoder.bind.ts: getEncodingFromLabel is not published",
       // Published, and nothing has ever read it.
       "Transpiler.bind.ts: new Transpiler(options?: TranspilerOptions | undefined): Transpiler: options has no jsxOptimizationInline",
+      // @types/node allows a URL, and Node.js v26.12.1 refuses it.
+      "URLPattern.bind.ts: new URLPattern(input: URLPatternInput, baseURL: string | URL, options?: URLPatternOptions | undefined): URLPattern: options takes URLPatternOptions | null | undefined, not string | URL, or baseURL takes string | null | undefined, not string | URL",
+      "URLPattern.bind.ts: new URLPattern().test(input?: URLPatternInput | undefined, baseURL?: string | URL | undefined): boolean: baseURL takes string | null | undefined, not string | URL | undefined",
+      "URLPattern.bind.ts: new URLPattern().exec(input?: URLPatternInput | undefined, baseURL?: string | URL | undefined): URLPatternResult | null: baseURL takes string | null | undefined, not string | URL | undefined",
       // For the `ws` module.
       ...notPublished(
         "WebSocket.bind.ts: ",
@@ -755,13 +772,13 @@ describe("@types/bun integration test", () => {
       // For node:worker_threads.
       ...notPublished(
         "Worker.bind.ts: ",
-        "binding isMarkedAsUntransferable isMessagePortActive markAsUncloneable markAsUntransferable nodeWorkerConstructor postMessageToParent receiveMessageOnPort setEntryEvaluatedHook setParentPort setStdioPorts",
+        "addUnmanagedFd binding configure isMarkedAsUntransferable isMessagePortActive markAsUncloneable markAsUntransferable movePortToVmContext nodeWorkerConstructor postMessageToParent receiveMessageOnPort removeUnmanagedFd setEntryEvaluatedHook setParentPort setStdioPorts transferPort workerWithoutScript",
       ),
       // Published, and it has never been there.
       "Worker.bind.ts: Worker has no data",
       ...notPublished(
         "Worker.bind.ts: new Worker().",
-        "getHeapSnapshot getHeapStatistics startCpuProfileInternal stopCpuProfileInternal cpuUsageInternal",
+        "getHeapSnapshot getHeapStatistics startCpuProfileInternal stopCpuProfileInternal heapProfileInternal cpuUsageInternal loopTimesInternal",
       ),
       `Worker.bind.ts: new Worker()${takesEvent}`,
       // As `takesEvent`, for the `signal` of a Request.
@@ -1514,13 +1531,11 @@ describe("@types/bun integration test", () => {
         "WebGLVertexArrayObjectOES",
       ]),
       diagnostics: [
-        // lib.dom's Blob has no textStream(); node:buffer's Blob declares it
-        // since @types/node 26.5.0 (added to Node.js in v24.19.0 / v26.5.0).
         {
-          code: 2741,
+          code: 2322,
           line: "24154.ts:11:3",
           message:
-            "Property 'textStream' is missing in type 'Blob' but required in type 'import(\"node:buffer\").Blob'.",
+            "Type 'Blob' is not assignable to type 'import(\"node:buffer\").Blob'.\nThe types returned by 'stream()' are incompatible between these types.\nType 'ReadableStream<Uint8Array<ArrayBuffer>>' is missing the following properties from type 'ReadableStream<NonSharedUint8Array>': blob, text, bytes, json",
         },
         {
           code: 2769,

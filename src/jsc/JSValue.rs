@@ -282,6 +282,13 @@ impl JSValue {
     pub fn is_array(self) -> bool {
         self.is_cell() && self.js_type().is_array()
     }
+    /// `Array.isArray`, but `false` where that throws for a revoked proxy.
+    pub fn is_array_or_proxy_of_one(mut self) -> bool {
+        while self.is_cell() && self.js_type() == JSType::ProxyObject {
+            self = self.get_proxy_internal_field(ProxyField::Target);
+        }
+        self.is_array()
+    }
     #[inline]
     pub fn is_date(self) -> bool {
         self.is_cell() && self.js_type() == JSType::JSDate
@@ -795,6 +802,7 @@ impl JSValue {
             })
         }
     }
+    #[inline]
     pub fn to_bun_string(self, global: &JSGlobalObject) -> JsResult<bun_core::String> {
         bun_core::String::from_js(self, global)
     }
@@ -1025,6 +1033,18 @@ impl JSValue {
         } else {
             Ok(Some(v))
         }
+    }
+    /// As Web IDL reads a dictionary: unlike [`get`](Self::get), it sees `Object.prototype`.
+    pub fn get_dictionary_member(
+        self,
+        global: &JSGlobalObject,
+        name: &[u8],
+    ) -> JsResult<Option<JSValue>> {
+        // SAFETY: the bytes are valid for the call.
+        let value = unsafe {
+            crate::cpp::JSC__JSValue__getDictionaryMember(self, global, name.as_ptr(), name.len())
+        }?;
+        Ok((!value.is_undefined()).then_some(value))
     }
     pub fn get_if_property_exists(
         self,
@@ -1771,7 +1791,7 @@ impl FromAny for &[u8] {
 }
 impl FromAny for Box<[bun_core::String]> {
     fn into_js_value(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        bun_string_jsc::to_js_array(global, &self)
+        JSValue::create_array_from_iter(global, self.into_iter(), |text| text.into_js(global))
     }
 }
 
@@ -2424,7 +2444,7 @@ impl JSValue {
     /// `JSValue.isBuffer` — `instanceof Buffer` check via
     /// the C++ `JSBuffer__isBuffer` shim. Accepts any JSValue; the C++ side
     /// handles non-cells (returns false), so no precondition is asserted.
-    pub(crate) fn is_buffer(self, global: &JSGlobalObject) -> bool {
+    pub fn is_buffer(self, global: &JSGlobalObject) -> bool {
         unsafe extern "C" {
             safe fn JSBuffer__isBuffer(global: &JSGlobalObject, value: JSValue) -> bool;
         }
@@ -2565,6 +2585,29 @@ impl JSValue {
         let heap = JsHeap::from_global(global);
         bytes.map_err(|failure| failure.into_error(heap).into_js_error(global))
     }
+}
+
+// HOST_EXPORT(Bun__StructuredClone__copy, c)
+pub fn structured_copy(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
+    let copy = JsScope::of(global, |cx| {
+        structured_clone::copy(cx, JsLocal::new(&cx.heap, value)).map(JsLocal::to_js)
+    });
+    let heap = JsHeap::from_global(global);
+    copy.map_err(|failure| failure.into_error(heap).into_js_error(global))
+}
+
+// HOST_EXPORT(Bun__StructuredClone__serializeForAnotherProcess, c)
+pub fn serialize_for_another_process(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
+    let bytes = value.serialize(global, SerializeFor::AnotherProcess)?;
+    JSValue::create_buffer(global, bytes)
+}
+
+// HOST_EXPORT(Bun__StructuredClone__deserializeFromAnotherProcess, c)
+pub fn deserialize_from_another_process(
+    global: &JSGlobalObject,
+    bytes: &[u8],
+) -> JsResult<JSValue> {
+    JSValue::deserialize(bytes, global, SerializeFor::AnotherProcess)
 }
 
 unsafe extern "C" {

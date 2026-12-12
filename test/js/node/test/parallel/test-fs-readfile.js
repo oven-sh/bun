@@ -53,27 +53,26 @@ for (const e of fileInfo) {
 }
 
 // readFile() and readFileSync() should fail if the file is too big.
-// Bun supports much larger buffers, so this is extremely hard, if possible, to test.
-// {
-//   const kIoMaxLength = 2 ** 31 - 1;
-//
-//   if (!tmpdir.hasEnoughSpace(kIoMaxLength)) {
-//     // truncateSync() will fail with ENOSPC if there is not enough space.
-//     common.printSkipMessage(`Not enough space in ${tmpdir.path}`);
-//   } else {
-//     const file = tmpdir.resolve(`${prefix}-too-large.txt`);
-//     fs.writeFileSync(file, Buffer.from('0'));
-//     fs.truncateSync(file, kIoMaxLength + 1);
-//
-//     fs.readFile(file, common.expectsError({
-//       code: 'ERR_FS_FILE_TOO_LARGE',
-//       name: 'RangeError',
-//     }));
-//     assert.throws(() => {
-//       fs.readFileSync(file);
-//     }, { code: 'ERR_FS_FILE_TOO_LARGE', name: 'RangeError' });
-//   }
-// }
+{
+  const kIoMaxLength = 2 ** 31 - 1;
+
+  if (!tmpdir.hasEnoughSpace(kIoMaxLength)) {
+    // truncateSync() will fail with ENOSPC if there is not enough space.
+    common.printSkipMessage(`Not enough space in ${tmpdir.path}`);
+  } else {
+    const file = tmpdir.resolve(`${prefix}-too-large.txt`);
+    fs.writeFileSync(file, Buffer.from('0'));
+    fs.truncateSync(file, kIoMaxLength + 1);
+
+    fs.readFile(file, common.expectsError({
+      code: 'ERR_FS_FILE_TOO_LARGE',
+      name: 'RangeError',
+    }));
+    assert.throws(() => {
+      fs.readFileSync(file);
+    }, { code: 'ERR_FS_FILE_TOO_LARGE', name: 'RangeError' });
+  }
+}
 
 {
   // Test cancellation, before

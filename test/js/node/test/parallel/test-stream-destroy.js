@@ -119,9 +119,7 @@ const http = require('http');
   }));
 }
 
-if (!('Bun' in globalThis)) {
-  // BUN: deliberate divergence — resume()/pause() still flush buffered data on
-  // destroyed streams so legacy fd-slicer/yauzl/extract-zip don't truncate.
+{
   // resume() and pause() should be no-ops on destroyed streams.
   const r = new Readable({ read() {} });
   r.destroy();

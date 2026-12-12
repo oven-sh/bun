@@ -1,6 +1,7 @@
 //! https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
 
 use core::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, LazyLock};
 
@@ -13,10 +14,12 @@ use bun_ptr::CellExt as _;
 use bun_threading::Guarded;
 
 use super::active_object::{ActiveObject, OwnerContext};
-use super::envelope::event_for;
+use super::dom_context::DomContext;
+use super::envelope::message_error_for;
 use super::event_target::{Change, EventTarget, Overrides, Target};
+use super::message_event::MessageEvent;
 use super::ordered::Ordered;
-use super::structured_clone::{Message, Purpose};
+use super::structured_clone::{self, Message, Purpose};
 use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper, Result};
 use crate::event_loop::EventLoopKeepAlive;
 use crate::generated_bindgen::event::EventName;
@@ -32,14 +35,51 @@ use crate::{
     WeakDomContext,
 };
 
-/// Empty once it is closed.
-type Member = Arc<VmBound<Cell<Weak<BroadcastChannel>>>>;
+#[derive(Default)]
+struct Inbox {
+    messages: VecDeque<Arc<Message>>,
+    is_drain_scheduled: bool,
+}
+
+struct Member {
+    /// Empty once it is closed.
+    channel: VmBound<Cell<Weak<BroadcastChannel>>>,
+    /// The identifier of its context.
+    context: u32,
+    inbox: Guarded<Inbox>,
+}
+
+impl Member {
+    /// Whether the caller has to schedule a drain.
+    fn push(&self, message: Arc<Message>) -> bool {
+        let mut inbox = self.inbox.lock();
+        inbox.messages.push_back(message);
+        !core::mem::replace(&mut inbox.is_drain_scheduled, true)
+    }
+
+    /// How many messages the drain delivers. What arrives from now on schedules another.
+    fn begin_drain(&self) -> usize {
+        let mut inbox = self.inbox.lock();
+        inbox.is_drain_scheduled = false;
+        inbox.messages.len()
+    }
+
+    fn pop(&self) -> Option<Arc<Message>> {
+        const FEW: usize = 64;
+        let messages = &mut self.inbox.lock().messages;
+        let message = messages.pop_front();
+        if messages.is_empty() {
+            messages.shrink_to(FEW);
+        }
+        message
+    }
+}
 
 /// The open channels of a name, on any thread.
 struct Group {
     name: Box<[u16]>,
     hash: u64,
-    members: Guarded<Ordered<Member, 2>>,
+    members: Guarded<Ordered<Arc<Member>, 2>>,
 }
 
 #[derive(Default)]
@@ -72,16 +112,21 @@ static GROUPS: LazyLock<Guarded<Groups>> = LazyLock::new(Guarded::default);
 struct Membership {
     group: Arc<Group>,
     id: u64,
+    member: Arc<Member>,
 }
 
 impl Membership {
-    fn new(name: &WTFStringImplStruct, channel: Weak<BroadcastChannel>) -> Self {
+    fn new(name: &WTFStringImplStruct, channel: Weak<BroadcastChannel>, context: u32) -> Self {
         let name: Box<[u16]> = match name.is_8bit() {
             true => name.latin1_slice().iter().map(|&it| it.into()).collect(),
             false => name.utf16_slice().into(),
         };
         let hash = bun_wyhash::auto_hash(&name);
-        let member = Arc::new(VmBound::new(VirtualMachine::get(), Cell::new(channel)));
+        let member = Arc::new(Member {
+            channel: VmBound::new(VirtualMachine::get(), Cell::new(channel)),
+            context,
+            inbox: Guarded::default(),
+        });
         let mut groups = GROUPS.lock();
         let id = groups.next_id;
         groups.next_id += 1;
@@ -94,48 +139,57 @@ impl Membership {
             (groups.by_name).insert_unique(hash, Arc::clone(&group), |it| it.hash);
             group
         });
-        group.members.lock().push(id, member);
-        Self { group, id }
+        group.members.lock().push(id, Arc::clone(&member));
+        Self { group, id, member }
     }
 
     fn leave(&self) {
         let mut groups = GROUPS.lock();
         let mut members = self.group.members.lock();
-        let member = members.remove(self.id);
+        members.remove(self.id);
         if members.is_empty() {
             groups.remove(&self.group);
         }
         drop((members, groups));
-        if let Some(channel) = member.as_ref().and_then(|it| it.get(VirtualMachine::get())) {
+        if let Some(channel) = self.member.channel.get(VirtualMachine::get()) {
             channel.take();
         }
+        let unread = core::mem::take(&mut self.member.inbox.lock().messages);
+        drop(unread);
     }
 
-    /// A task for each, so that the channels of a thread get one message after the other.
+    /// One task for the channels of a context.
     fn send_to_others(&self, message: Message, has_left: bool) {
         let Group { name, hash, .. } = &*self.group;
         let current = has_left.then(|| GROUPS.lock().find(*hash, name).cloned());
         let current = current.flatten();
-        let members = current.as_ref().unwrap_or(&self.group).members.lock();
-        let others = members.iter().filter(|(id, _)| *id != self.id);
-        let others: SmallVec<[Member; 4]> = others.map(|(_, it)| Arc::clone(it)).collect();
-        drop(members);
-        if others.is_empty() {
-            return;
+        let group = current.as_ref().unwrap_or(&self.group);
+        let message = Arc::new(message);
+        let mut to_wake: SmallVec<[Arc<Member>; 4]> = SmallVec::new();
+        for (id, member) in group.members.lock().iter() {
+            if id != self.id
+                && member.push(Arc::clone(&message))
+                && to_wake.iter().all(|it| it.context != member.context)
+            {
+                to_wake.push(Arc::clone(member));
+            }
         }
-        let copies = core::iter::repeat_n(Arc::new(message), others.len());
-        for (to, message) in others.into_iter().zip(copies) {
-            let vm = to.handle().clone();
-            let node = ConcurrentTask::default();
-            let task = Box::new(BroadcastTask { to, message, node });
-            drop(vm.post_intrusive(task, |it| &mut it.node));
+        // Before a receiver can look whether it is the last.
+        drop(message);
+        for member in to_wake {
+            let task = Box::new(BroadcastTask {
+                group: Arc::clone(group),
+                context: member.context,
+                node: ConcurrentTask::default(),
+            });
+            drop((member.channel.handle()).post_intrusive(task, |it| &mut it.node));
         }
     }
 }
 
 pub struct BroadcastTask {
-    to: Member,
-    message: Arc<Message>,
+    group: Arc<Group>,
+    context: u32,
     node: ConcurrentTask,
 }
 
@@ -149,13 +203,19 @@ impl BoxedTask for BroadcastTask {
 }
 
 impl BroadcastTask {
-    pub fn run(self: Box<Self>, global: &JSGlobalObject) -> JsResult<()> {
-        let channel = self.to.get(global.bun_vm());
-        let Some(channel) = channel.and_then(|it| it.with_taken(|it| it.upgrade())) else {
-            return Ok(());
-        };
-        let result = (channel.context).with_scope(|cx| channel.dispatch_message(cx, self.message));
-        (result.unwrap_or(Ok(()))).map_err(|stopped| stopped.throw(global))
+    /// As in Node: the channels in the order of their creation, each with all that it has waiting.
+    pub fn run(&self, global: &JSGlobalObject) -> JsResult<()> {
+        let members: SmallVec<[Arc<Member>; 4]> = (self.group.members.lock().iter())
+            .filter(|(_, it)| it.context == self.context)
+            .map(|(_, it)| Arc::clone(it))
+            .collect();
+        for member in members {
+            let channel = member.channel.get(global.bun_vm());
+            if let Some(channel) = channel.and_then(|it| it.with_taken(|it| it.upgrade())) {
+                channel.drain().map_err(|stopped| stopped.throw(global))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -180,6 +240,7 @@ impl core::ops::Deref for BroadcastChannelRef {
 }
 
 type Object<'a> = JsWrapper<'a, BroadcastChannelRef>;
+type Completion = core::result::Result<(), Stopped>;
 
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
@@ -195,22 +256,44 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>
 }
 
 impl BroadcastChannel {
-    fn dispatch_message(
-        &self,
-        cx: &mut JsScope<'_>,
+    fn read<'a>(
+        cx: &mut JsScope<'a>,
         mut message: Arc<Message>,
-    ) -> core::result::Result<(), Stopped> {
+    ) -> structured_clone::Result<JsLocal<'a>> {
+        match Arc::get_mut(&mut message) {
+            Some(last) => last.consume(cx, None),
+            None => message.read(cx),
+        }
+    }
+
+    /// With the microtask checkpoint that follows.
+    fn dispatch_message(&self, cx: &mut JsScope<'_>, message: Arc<Message>) -> Completion {
         let object = self.this_value.try_get();
         let Some(object) = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper()) else {
             return Ok(());
         };
-        let data = match Arc::get_mut(&mut message) {
-            Some(last) => last.consume(&cx.heap, None),
-            None => message.read(&cx.heap),
+        let event = match Self::read(cx, message) {
+            Ok(data) => MessageEvent::create(&cx.heap, EventName::Message, data).base(),
+            Err(failure) => message_error_for(cx, failure)?,
         };
-        drop(message);
-        let event = event_for(cx, data)?;
-        EventTarget::fire(object, cx, event)
+        EventTarget::fire(object, cx, event)?;
+        // Only that realm has a queue for `process.nextTick()`.
+        JsScope::of(VirtualMachine::get().global(), |cx| cx.drain_microtasks())
+    }
+
+    fn drain(&self) -> Completion {
+        let member = &self.membership.member;
+        for message in (0..member.begin_drain()).map_while(|_| member.pop()) {
+            let result = (self.context).with_scope(|cx| self.dispatch_message(cx, message));
+            result.unwrap_or(Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// `receiveMessageOnPort()`
+    pub(super) fn receive<'a>(&self, cx: &mut JsScope<'a>) -> Option<Result<'a, JsLocal<'a>>> {
+        let data = Self::read(cx, self.membership.member.pop()?);
+        Some(data.map_err(|failure| failure.into_error(&cx.heap)))
     }
 
     pub(crate) fn do_close(&self) {
@@ -249,10 +332,11 @@ impl BroadcastChannel {
         name: JsLocal<'a, JSString>,
     ) -> JsResult<Object<'a>> {
         let (context, characters) = (WeakDomContext::current(heap), name.resolve(heap)?);
+        let identifier = DomContext::current(heap).identifier();
         let channel = context.create_active_object(|this, context| Self {
             context,
             this_value: JsCell::new(JsRef::empty()),
-            membership: Membership::new(&characters, this),
+            membership: Membership::new(&characters, this, identifier),
             is_closed: Cell::new(false),
             keep_alive: EventLoopKeepAlive::default(),
         });
@@ -277,7 +361,7 @@ impl BroadcastChannel {
         if self.is_closed.get() {
             return Err(cx.heap.dom_exception(
                 DOMExceptionCode::InvalidStateError,
-                format_args!("This BroadcastChannel is closed"),
+                format_args!("BroadcastChannel is closed."),
             ));
         }
         let mut message = Message::empty();

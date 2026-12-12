@@ -982,6 +982,7 @@ impl StringArray {
 impl FFI {
     pub(crate) fn cc<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> JsResult<JSValue> {
         let global_this = cx.global();
+        crate::permission::check(global_this, crate::permission::Scope::Ffi, b"")?;
         if !global_this.bun_vm().allow_ffi_cc() {
             return Err(global_this
                 .err(
@@ -1263,6 +1264,7 @@ impl FFI {
         callback: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
+        crate::permission::check(global_this, crate::permission::Scope::Ffi, b"")?;
         let interface = options.to_js();
         let js_callback = callback.to_js();
         jsc::mark_binding();
@@ -1480,6 +1482,7 @@ impl FFI {
         symbols: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Ffi, b"")?;
         let Some(name_slice) = name else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "dlopen() expects a library path or name as its first argument"
@@ -1642,6 +1645,7 @@ impl FFI {
         symbols: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Ffi, b"")?;
         let object_value = symbols.to_js();
         jsc::mark_binding();
 
@@ -1715,6 +1719,7 @@ impl FFI {
         name: Option<bun_core::String>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Ffi, b"")?;
         let options = options.to_js();
         jsc::mark_binding();
 

@@ -7,6 +7,7 @@
 #include "JSDOMWrapper.h"
 #include "JSDOMWrapperCache.h"
 #include "ZigGlobalObject.h"
+#include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -52,13 +53,35 @@ inline T* boundThisAs(JSC::JSValue value)
     return function ? dynamicDowncast<T>(function->boundThis()) : nullptr;
 }
 
-JSC::GCClient::IsoSubspace* createSubspaceForClass(JSC::VM&, unsigned classIndex, size_t cellSize);
+// The cell of a class with `errorData`.
+class JSErrorWrapper : public JSC::ErrorInstance {
+public:
+    using Base = JSC::ErrorInstance;
 
-inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classIndex, size_t cellSize)
+    // A collection has made a string of the frames, and the engine cannot tell the name and the message for its first line.
+    bool lacksStackHeader() const { return m_stackStringIsFramesOnly && !m_errorInfoMaterialized; }
+    void addStackHeader(const WTF::String&);
+
+protected:
+    JSErrorWrapper(JSC::VM& vm, JSC::Structure* structure)
+        : Base(vm, structure, JSC::ErrorType::Error)
+    {
+    }
+
+    // Left to captureStack().
+    void finishCreation(JSC::VM&) {}
+    // With `isConstructing`, the top frame is that of the constructor, and the stack leaves it out. False if there are no frames.
+    bool captureStack(JSC::VM&, bool isConstructing);
+};
+
+// Without `cellType`, the cell is a JSDestructibleObject.
+JSC::GCClient::IsoSubspace* createSubspaceForClass(JSC::VM&, unsigned classIndex, size_t cellSize, const JSC::HeapCellType& (*cellType)());
+
+inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classIndex, size_t cellSize, const JSC::HeapCellType& (*cellType)() = nullptr)
 {
     if (auto* space = downcast<WebCore::JSVMClientData>(vm.clientData)->clientSubspaces().m_clientSubspaceForBindgenClass[classIndex]) [[likely]]
         return space;
-    return createSubspaceForClass(vm, classIndex, cellSize);
+    return createSubspaceForClass(vm, classIndex, cellSize, cellType);
 }
 
 // Reports a field that holds a cell to a heap snapshot, as a property of that name.

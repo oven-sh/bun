@@ -2,9 +2,13 @@ export default {
   // The tls.Server that accepted this TLSSocket. Cleared by that server's 'connection' listener.
   kAcceptedTLS: Symbol("kAcceptedTLS"),
   kArmHandshakeTimeout: Symbol("kArmHandshakeTimeout"),
+  // net.BoundSocket.prototype method: gives up its handle.
+  kBoundSocketConsume: Symbol("kBoundSocketConsume"),
   // Set while a socket must receive nothing (an idle socket in an http.Agent
   // pool): the read path destroys the socket instead of delivering the bytes.
   kDestroyOnRead: Symbol("kDestroyOnRead"),
+  // The `enableTrace` option, on a tls.Server or a TLSSocket.
+  kEnableTrace: Symbol("kEnableTrace"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
@@ -25,6 +29,8 @@ export default {
   kSNIError: Symbol("kSNIError"),
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
+  // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
+  kInnerTLSServer: Symbol("kInnerTLSServer"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),

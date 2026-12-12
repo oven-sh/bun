@@ -113,6 +113,12 @@ pub(super) mod tag {
     pub(in super::super) const ATTACHED_TEXT: u8 = 113;
     /// As `ARRAY`. The sender has the memory for all of its length.
     pub(in super::super) const ALLOCATED_ARRAY: u8 = 114;
+    /// As `DOM_EXCEPTION`, and the `stack`, as of an `ERROR`.
+    pub(in super::super) const DOM_EXCEPTION_WITH_STACK: u8 = 115;
+    /// `quota:f64 requested:f64 message:String`, and the `stack`. A NaN is `null`.
+    pub(in super::super) const QUOTA_EXCEEDED_ERROR: u8 = 116;
+    /// `index:u32` in `Attachment::Transferables`. The data of each is a `Value` after that of the message.
+    pub(in super::super) const TRANSFERABLE: u8 = 117;
 }
 
 /// By subtag.

@@ -1,17 +1,21 @@
 //! https://w3c.github.io/hr-time/#the-performance-attribute, https://w3c.github.io/user-timing/
 
 use core::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bun_collections::hashbrown::HashTable;
 use bun_collections::smallvec::{SmallVec, smallvec};
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
+use bun_removable_features::{call_removable, removable_definition};
 use bun_sort::SortByNumber as _;
 
+use super::event::Event;
 use super::event_target::{EventTarget, Slot};
 use super::ordered::Ordered;
 use super::performance_entry::{self as entry, Name, PerformanceEntry};
 use super::performance_observer::{self as observer, PerformanceObserver};
+use super::performance_resource_timing::{FetchTimes, Marked};
 use super::transfer_list::type_error;
 use crate::bindgen::{
     Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, StrongWrapper,
@@ -22,9 +26,10 @@ use crate::generated_bindgen::performance::{
     MarkOrTime, PerformanceEntryType as EntryType, PerformanceJSON, PerformanceMarkOptions,
     PerformanceMeasureOptions, PerformanceTimingJSON, StartOrMeasureOptions, js_Performance as js,
 };
+use crate::node_timing::Milestone;
 use crate::virtual_machine::VirtualMachine;
 use crate::virtual_machine_exports::{read_origin_timer, read_origin_timer_start};
-use crate::{JSArray, JSGlobalObject, JsResult, MarkedList, Stopped, StringBuilder};
+use crate::{ErrorCode, JSArray, JSGlobalObject, JsResult, MarkedList, Stopped, StringBuilder};
 
 struct Recorded {
     /// In [`Buffer::in_order`].
@@ -118,20 +123,46 @@ impl Buffer {
     }
 }
 
-/// A mark comes before a measure that starts at the same time.
-fn merge<'b>(marks: Entries<'b>, measures: Entries<'b>) -> Entries<'b> {
-    if measures.is_empty() {
-        return marks;
+/// Of two that start at the same time, the one of `first` comes first.
+fn merge<'b>(first: Entries<'b>, second: Entries<'b>) -> Entries<'b> {
+    if second.is_empty() {
+        return first;
     }
-    let mut merged = Vec::with_capacity(marks.len() + measures.len());
-    let mut measures = measures.into_iter().peekable();
-    for mark in marks {
-        let is_earlier = |it: &&Rc<PerformanceEntry>| it.chronological() < mark.chronological();
-        merged.extend(core::iter::from_fn(|| measures.next_if(is_earlier)));
-        merged.push(mark);
+    let mut merged = Vec::with_capacity(first.len() + second.len());
+    let mut second = second.into_iter().peekable();
+    for entry in first {
+        let is_earlier = |it: &&Rc<PerformanceEntry>| it.chronological() < entry.chronological();
+        merged.extend(core::iter::from_fn(|| second.next_if(is_earlier)));
+        merged.push(entry);
     }
-    merged.extend(measures);
+    merged.extend(second);
     merged
+}
+
+/// https://w3c.github.io/resource-timing/#sec-extensions-performance-interface
+struct Resources {
+    buffer: RefCell<Buffer>,
+    limit: Cell<u32>,
+    /// What waits for room in `buffer`.
+    secondary: RefCell<VecDeque<Rc<PerformanceEntry>>>,
+    is_event_pending: Cell<bool>,
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            buffer: RefCell::default(),
+            limit: Cell::new(250),
+            secondary: RefCell::default(),
+            is_event_pending: Cell::new(false),
+        }
+    }
+}
+
+impl Resources {
+    fn has_room(&self) -> bool {
+        self.buffer.borrow().in_order.len() < self.limit.get() as usize
+    }
 }
 
 struct Registered {
@@ -143,12 +174,14 @@ struct Registered {
 pub struct Performance {
     marks: RefCell<Buffer>,
     measures: RefCell<Buffer>,
+    resources: Resources,
     observers: RefCell<Ordered<Registered, 0>>,
     next_observer_id: Cell<u64>,
     is_delivery_queued: Cell<bool>,
 }
 
 pub(super) type Object<'a> = JsWrapper<'a, Performance>;
+type Completion = core::result::Result<(), Stopped>;
 
 #[cold]
 fn no_such_mark<'a>(cx: &mut JsScope<'a>, name: Name<'a>) -> JsResult<Error<'a>> {
@@ -160,6 +193,54 @@ fn no_such_mark<'a>(cx: &mut JsScope<'a>, name: Name<'a>) -> JsResult<Error<'a>>
     let message = message.to_string(global)?.to_bun_string(global)?;
     let error = error_instance(&message, global, ErrorKind::SyntaxError);
     Ok(Error::from_value(JsLocal::new(&cx.heap, error)))
+}
+
+/// `performance.nodeTiming` has it, or -1.
+#[cold]
+fn time_of_milestone(name: Name<'_>) -> Option<f64> {
+    let name = bun_core::String::from_wtf(name.to_atom());
+    let (milestone, _) = [
+        (Milestone::NodeStart, "nodeStart"),
+        (Milestone::V8Start, "v8Start"),
+        (Milestone::Environment, "environment"),
+        (Milestone::BootstrapComplete, "bootstrapComplete"),
+        (Milestone::LoopStart, "loopStart"),
+        (Milestone::LoopExit, "loopExit"),
+    ]
+    .into_iter()
+    .find(|it| name.eq_ascii(it.1.as_bytes()))?;
+    Some(
+        VirtualMachine::get()
+            .node_timing
+            .milestone(milestone as u32),
+    )
+}
+
+#[inline(never)]
+fn wants_resources(global: &JSGlobalObject) -> bool {
+    removable_definition!(PerformanceTimeline, wants_resources);
+    let heap = JsHeap::from_global(global);
+    Performance::of(heap).is_some_and(|this| {
+        let (performance, target) = (this.payload_guard(), this.base().payload_guard());
+        performance.resources.has_room()
+            || !performance.observers.borrow().is_empty()
+            || target.has_listeners(heap, EventName::ResourceTimingBufferFull)
+    })
+}
+
+#[inline(never)]
+fn add_fetch_times(global: &JSGlobalObject, url: &[u8], times: &FetchTimes) {
+    removable_definition!(PerformanceTimeline, add_fetch_times);
+    JsScope::of(global, |cx| {
+        let url = (cx.heap.create_utf8_string(url))
+            .map_err(|error| error.into_js_error(cx.global()))
+            .and_then(|it| it.as_value().to_atom_string(cx));
+        match (url, Performance::of(cx.heap.default_realm())) {
+            (Ok(url), Some(this)) => this.payload_guard().add_resource(this, times.to_entry(url)),
+            (Ok(_), None) => {}
+            (Err(_), _) => drop(cx.global().clear_exception_except_termination()),
+        }
+    });
 }
 
 fn unless_negative<'a>(heap: &JsHeap<'a>, time: f64) -> Result<'a, f64> {
@@ -181,11 +262,16 @@ impl Performance {
         f: impl FnOnce(Entries<'_>) -> R,
     ) -> R {
         let (marks, measures) = (self.marks.borrow(), self.measures.borrow());
+        let resources = self.resources.buffer.borrow();
         f(match kind {
-            None => merge(marks.entries(name), measures.entries(name)),
+            None => {
+                let of_user = merge(marks.entries(name), measures.entries(name));
+                merge(of_user, resources.entries(name))
+            }
             Some(EntryType::Mark) => marks.entries(name),
             Some(EntryType::Measure) => measures.entries(name),
-            Some(EntryType::Resource | EntryType::Navigation) => Vec::new(),
+            Some(EntryType::Resource) => resources.entries(name),
+            Some(EntryType::Navigation) => Vec::new(),
         })
     }
 
@@ -213,17 +299,19 @@ impl Performance {
         name: Name<'a>,
     ) -> entry::Object<'a> {
         buffer.borrow_mut().add(Rc::clone(&entry));
+        self.queue_for_observers(this, &entry);
+        PerformanceEntry::create_first_object(entry, this.realm(heap), name)
+    }
+
+    #[inline]
+    fn queue_for_observers(&self, this: Object<'_>, entry: &Rc<PerformanceEntry>) {
         let mut is_observed = false;
         for (_, it) in self.observers.borrow().iter() {
-            is_observed |= it.observer.queue_if_observed(&entry);
+            is_observed |= it.observer.queue_if_observed(entry);
         }
         if is_observed && !self.is_delivery_queued.replace(true) {
-            let vm = VirtualMachine::get();
-            let task = PerformanceTask(StrongWrapper::new(this, vm.global()));
-            vm.event_loop()
-                .enqueue_task(Task::from_boxed(Box::new(task)));
+            PerformanceTask::queue(this, Self::deliver);
         }
-        PerformanceEntry::create_first_object(entry, this.realm(heap), name)
     }
 
     fn time_of<'a>(&self, cx: &mut JsScope<'a>, mark: MarkOrTime<'a>) -> Result<'a, f64> {
@@ -232,10 +320,69 @@ impl Performance {
             MarkOrTime::Mark(name) => name,
         };
         let time = (self.marks.borrow().named(name).last()).map(|it| it.entry.get_start_time());
-        match time {
+        match time.or_else(|| time_of_milestone(name)) {
             Some(time) => Ok(time),
             None => Err(no_such_mark(cx, name)?),
         }
+    }
+
+    // ── resource timing ──
+
+    /// https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
+    fn add_resource(&self, this: Object<'_>, entry: Rc<PerformanceEntry>) {
+        self.queue_for_observers(this, &entry);
+        let resources = &self.resources;
+        if resources.has_room() && !resources.is_event_pending.get() {
+            return resources.buffer.borrow_mut().add(entry);
+        }
+        if !resources.is_event_pending.replace(true) {
+            PerformanceTask::queue(this, Self::fire_buffer_full);
+        }
+        resources.secondary.borrow_mut().push_back(entry);
+    }
+
+    /// https://w3c.github.io/resource-timing/#dfn-fire-a-buffer-full-event
+    fn fire_buffer_full<'a>(this: Object<'a>, cx: &mut JsScope<'a>) -> Completion {
+        let performance = this.payload_guard();
+        let resources = &performance.resources;
+        let waiting = || resources.secondary.borrow().len();
+        let mut result = Ok(());
+        while result.is_ok() && waiting() > 0 {
+            let before = waiting();
+            if !resources.has_room() {
+                let event =
+                    Event::create(this.realm(&cx.heap), EventName::ResourceTimingBufferFull);
+                result = EventTarget::dispatch(this.base(), cx, event);
+            }
+            while resources.has_room()
+                && let Some(entry) = resources.secondary.borrow_mut().pop_front()
+            {
+                resources.buffer.borrow_mut().add(entry);
+            }
+            if before <= waiting() {
+                break;
+            }
+        }
+        resources.secondary.take();
+        resources.is_event_pending.set(false);
+        result
+    }
+
+    /// `false` if an entry would be dropped with nobody having seen it.
+    pub fn wants_fetch_times(global: &JSGlobalObject) -> bool {
+        call_removable!(PerformanceTimeline, ReturnDefault, wants_resources, global)
+    }
+
+    /// Runs no script.
+    pub fn add_fetch_times(global: &JSGlobalObject, url: &[u8], times: &FetchTimes) {
+        call_removable!(
+            PerformanceTimeline,
+            ReturnDefault,
+            add_fetch_times,
+            global,
+            url,
+            times
+        )
     }
 
     // ── observers ──
@@ -264,7 +411,7 @@ impl Performance {
         }
     }
 
-    fn deliver<'a>(this: Object<'a>, cx: &mut JsScope<'a>) -> core::result::Result<(), Stopped> {
+    fn deliver<'a>(this: Object<'a>, cx: &mut JsScope<'a>) -> Completion {
         let performance = this.payload_guard();
         performance.is_delivery_queued.set(false);
         MarkedList::scope(|observers| {
@@ -286,7 +433,10 @@ impl Performance {
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        self.marks.borrow().memory_cost() + self.measures.borrow().memory_cost()
+        [&self.marks, &self.measures, &self.resources.buffer]
+            .into_iter()
+            .map(|it| it.borrow().memory_cost())
+            .sum()
     }
 
     #[inline]
@@ -368,11 +518,57 @@ impl Performance {
         self.list(this, heap, kind, Some(name))
     }
 
-    pub(crate) fn clear_resource_timings(&self) {}
+    pub(crate) fn clear_resource_timings(&self) {
+        Buffer::clear(&self.resources.buffer, None);
+    }
 
-    pub(crate) fn set_resource_timing_buffer_size(&self, _: u32) {}
+    pub(crate) fn set_resource_timing_buffer_size<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        size: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        let size = size.to_js();
+        if size.is_symbol() || size.is_big_int() {
+            let kind = if size.is_symbol() { "Symbol" } else { "BigInt" };
+            return Err(cx.heap.error_with_code(
+                ErrorCode::INVALID_ARG_TYPE,
+                format_args!("maxSize is a {kind} and cannot be converted to a number."),
+            ));
+        }
+        // ToUint32. The cast makes 0 of NaN.
+        let size = size.to_number(cx.global())?.trunc();
+        (self.resources.limit).set(size.rem_euclid(4_294_967_296.0) as u32);
+        Ok(())
+    }
 
-    pub(crate) fn mark_resource_timing(&self) {}
+    pub(crate) fn mark_resource_timing<'a>(
+        _: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        timing: JsLocal<'a>,
+        url: Name<'a>,
+        initiator_type: JsLocal<'a>,
+        _global_scope: JsLocal<'a>,
+        cache_mode: JsLocal<'a>,
+        body: JsLocal<'a>,
+        status: JsLocal<'a>,
+        delivery_type: JsLocal<'a>,
+    ) -> Result<'a, entry::Object<'a>> {
+        let marked = Marked {
+            timing,
+            url,
+            initiator_type,
+            cache_mode,
+            body,
+            status,
+            delivery_type,
+        };
+        let entry = marked.to_entry(cx)?;
+        let realm = cx.heap.default_realm();
+        if let Some(this) = Self::of(realm) {
+            this.payload_guard().add_resource(this, Rc::clone(&entry));
+        }
+        Ok(PerformanceEntry::create_first_object(entry, realm, url))
+    }
 
     pub(crate) fn mark<'a>(
         &self,
@@ -445,23 +641,31 @@ impl Performance {
     }
 }
 
-/// Calls the observers for which there are entries.
-pub struct PerformanceTask(StrongWrapper<Performance>);
+type Steps = for<'a> fn(Object<'a>, &mut JsScope<'a>) -> Completion;
+
+/// Calls the observers for which there are entries, or the listeners for a buffer that is full.
+pub struct PerformanceTask(StrongWrapper<Performance>, Steps);
 
 impl BoxedTask for PerformanceTask {
     const TAG: TaskTag = task_tag::PerformanceObservers;
     fn release_unrun(self: Box<Self>) {}
-    /// An observer is called in its own context.
+    /// Script is called in its own context.
     fn context(&self) -> ContextId {
         ContextId::NONE
     }
 }
 
 impl PerformanceTask {
+    fn queue(performance: Object<'_>, steps: Steps) {
+        let vm = VirtualMachine::get();
+        let task = Self(StrongWrapper::new(performance, vm.global()), steps);
+        (vm.event_loop()).enqueue_task(Task::from_boxed(Box::new(task)));
+    }
+
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         JsScope::of(self.0.global(), |cx| {
             let this = JsLocal::new(&cx.heap, self.0.to_js()).as_wrapper();
-            this.map_or(Ok(()), |this| Performance::deliver(this, cx))
+            this.map_or(Ok(()), |this| self.1(this, cx))
         })
         .map_err(|stopped| stopped.throw(global))
     }

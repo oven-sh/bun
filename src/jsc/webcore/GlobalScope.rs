@@ -5,16 +5,19 @@ use core::cell::Cell;
 use super::event::{Event, EventType};
 use super::event_target::{Change, EventTarget, Overrides, Target};
 use super::message_port::MessagePortRef;
-use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
+use crate::bindgen::{Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
 use crate::js_object::Writable;
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSObject, Stopped, WeakDomContext};
 
 #[derive(Default)]
 pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
+    /// `events.defaultMaxListeners`, if it has been set.
+    default_max_listeners: Cell<Option<f64>>,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -22,6 +25,7 @@ type Object<'a> = JsWrapper<'a, GlobalScope>;
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
     is_global_scope: true,
+    has_default_max_listeners: false,
     ..Overrides::NONE
 };
 
@@ -89,6 +93,17 @@ impl GlobalScope {
         }
     }
 
+    pub(super) fn default_max_listeners(heap: &JsHeap<'_>) -> f64 {
+        (Self::existing(heap.default_realm()))
+            .and_then(|this| this.payload_guard().default_max_listeners.get())
+            .unwrap_or(10.0)
+    }
+
+    pub(super) fn set_default_max_listeners(heap: &JsHeap<'_>, count: f64) {
+        let this = Self::of(heap.default_realm()).payload_guard();
+        this.default_max_listeners.set(Some(count));
+    }
+
     // ── Bun.serve() ──
 
     /// What `request.params` inherits from. No name of a parameter is found there.
@@ -128,8 +143,35 @@ impl GlobalScope {
         js::set_parent_port(Self::of(heap), heap, port);
     }
 
-    pub(super) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {
+    pub(crate) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {
         js::set_entry_evaluated_hook(Self::of(heap), heap, hook);
+    }
+
+    pub(crate) fn thread_id(_: &JsHeap<'_>) -> u32 {
+        (VirtualMachine::get().worker_ref()).map_or(0, |it| it.thread_id())
+    }
+
+    pub(crate) fn is_of_experimental_web_worker(_: &JsHeap<'_>) -> bool {
+        (VirtualMachine::get().worker_ref()).is_some_and(|it| it.options.fetches_its_script)
+    }
+
+    pub(super) fn set_error_reporter<'a>(heap: &JsHeap<'a>, reporter: JsLocal<'a, Callable>) {
+        js::set_error_reporter(Self::of(heap), heap, reporter);
+    }
+
+    /// Whether the parent has been sent `error` as Node's bootstrap sends one that is not caught.
+    pub(crate) fn report_like_node<'a>(
+        cx: &mut JsScope<'a>,
+        error: JsLocal<'a>,
+    ) -> core::result::Result<bool, Stopped> {
+        let reporter = Self::existing(&cx.heap).and_then(|it| js::error_reporter(it, &cx.heap));
+        match reporter.map(|it| it.call(cx, JsLocal::UNDEFINED, &[error])) {
+            Some(Err(error)) => {
+                let error = error.into_js_error(cx.global());
+                cx.catch(error).map(|()| false)
+            }
+            result => Ok(result.is_some()),
+        }
     }
 
     /// As in Node, `parentPort` delivers nothing while the module that handles its messages is loading.

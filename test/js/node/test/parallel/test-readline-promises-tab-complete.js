@@ -6,9 +6,11 @@ const common = require('../common');
 const readline = require('readline/promises');
 const assert = require('assert');
 const { EventEmitter } = require('events');
-const { utils: {getStringWidth} } = require('readline')[Symbol.for('__BUN_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED__')];
+const { getStringWidth } = require('internal/util/inspect');
 
-common.skipIfDumbTerminal();
+if (process.env.TERM === 'dumb') {
+  common.skip('skipping - dumb terminal');
+}
 
 // This test verifies that the tab completion supports unicode and the writes
 // are limited to the minimum.
@@ -71,20 +73,14 @@ common.skipIfDumbTerminal();
       const expectations = [char, '', last];
 
       rli.on('line', common.mustNotCall());
-      // bun: upstream interleaves per-emit queueMicrotask asserts and ends
-      // with fi.end(); JSC settles the await chain across more microtask
-      // turns than V8, so wait a macrotask per emit instead. rli.close()
-      // here would race the in-flight completion (ERR_USE_AFTER_CLOSE) -
-      // upstream's fi.end() is a no-op on the fake input.
-      common.mustCall(async () => {
-        for (const character of `${char}\t\t`) {
-          fi.emit('data', character);
-          await new Promise((resolve) => setImmediate(resolve));
+      for (const character of `${char}\t\t`) {
+        fi.emit('data', character);
+        queueMicrotask(common.mustCall(() => {
           assert.strictEqual(output, expectations.shift());
           output = '';
-        }
-        fi.end();
-      })();
+        }));
+      }
+      fi.end();
     });
   });
 });
@@ -114,9 +110,9 @@ common.skipIfDumbTerminal();
 
   rli.on('line', common.mustNotCall());
   fi.emit('data', '\t');
-  setImmediate(common.mustCall(() => {
-    assert.match(output, /^Tab completion error:[^]+Error: message/i);
+  queueMicrotask(common.mustCall(() => {
+    assert.match(output, /^Tab completion error: Error: message/);
     output = '';
-    fi.end();
   }));
+  fi.end();
 }

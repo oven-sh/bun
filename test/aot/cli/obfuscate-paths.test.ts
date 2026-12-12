@@ -484,6 +484,7 @@ describe.concurrent("by each way to the path of a module an obfuscated executabl
             stdout: obfuscated ? expect.stringMatching(obfuscated) : both.reference.stdout,
             exitCode: both.reference.exitCode,
           });
+          if (obfuscated) expect(both.reference.stdout).not.toMatch(obfuscated);
           expect(both.reference.exitCode).toBe(0);
           expect(both.held).toEqual(held);
         }),

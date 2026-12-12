@@ -48,6 +48,8 @@ pub struct WebSocketBehavior {
     pub skip_utf8_validation: bool,
     /// `end()` only sends the Close frame, and a protocol error is reported as `ws.ts` reads it.
     pub is_ws_package: bool,
+    /// The inspector takes any `Sec-WebSocket-Key`, as the one of Node.js does.
+    pub allow_any_key: bool,
 }
 
 impl Default for WebSocketBehavior {
@@ -62,6 +64,7 @@ impl Default for WebSocketBehavior {
             auto_pong: true,
             skip_utf8_validation: false,
             is_ws_package: false,
+            allow_any_key: false,
         }
     }
 }
@@ -92,6 +95,7 @@ impl WebSocketBehavior {
             auto_pong,
             skip_utf8_validation,
             is_ws_package: true,
+            allow_any_key: false,
         }
     }
 
@@ -142,8 +146,9 @@ impl<T> core::ops::Deref for UserData<'_, T> {
 }
 
 /// False if the request is for the next route.
-pub(crate) fn prepare_upgrade(req: &Request) -> bool {
-    if req.header(b"sec-websocket-key").unwrap_or_default().len() != 24 {
+pub(crate) fn prepare_upgrade(req: &Request, context: &WebSocketUpgradeContext) -> bool {
+    let key_len = req.header(b"sec-websocket-key").unwrap_or_default().len();
+    if key_len != 24 && (key_len == 0 || !context.behavior.get().allow_any_key) {
         req.set_yield(true);
         return false;
     }
@@ -375,15 +380,12 @@ impl<const SSL: bool> Response<SSL> {
         // SAFETY: the socket is open, as `can_upgrade` checked above.
         unsafe { c::uws_socket_cork(self.socket()) };
 
-        let mut key = [0; 24];
-        let key_len = sec_web_socket_key.len().min(key.len());
-        key[..key_len].copy_from_slice(&sec_web_socket_key[..key_len]);
         self.write_status(b"101 Switching Protocols");
         self.write_header(b"Upgrade", b"websocket");
         self.write_header(b"Connection", b"Upgrade");
         self.write_header(
             b"Sec-WebSocket-Accept",
-            &handshake::compute_accept_value(&key),
+            &handshake::compute_accept_value(sec_web_socket_key),
         );
         if !sec_web_socket_protocol.is_empty() {
             let first = strings::split_once_char(sec_web_socket_protocol, b',');

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
-import { GCProfiler, isStringOneByteRepresentation } from "node:v8";
+import { bunEnv, bunExe, bunRun, tempDir } from "harness";
+import { readdirSync } from "node:fs";
+import { GCProfiler, isStringOneByteRepresentation, promiseHooks } from "node:v8";
 
 describe("v8.isStringOneByteRepresentation", () => {
   test("rejects non-string arguments", () => {
@@ -211,4 +212,185 @@ describe("--expose-gc", () => {
     expect(stdout).toBe("function");
     expect(exitCode).toBe(0);
   });
+});
+
+test("v8.promiseHooks sees the promises of code that was optimized before", async () => {
+  const resolved = (value: number) => Promise.resolve(value);
+  const awaits = async (value: number) => await value;
+  const constructs = (value: number) => new Promise(resolve => resolve(value));
+  for (let i = 0; i < 20_000; i++) {
+    resolved(i);
+    awaits(i);
+    constructs(i);
+  }
+  await 0;
+
+  const seen = new Set<unknown>();
+  const stop = promiseHooks.onInit(promise => void seen.add(promise));
+  const promises = [resolved(1), awaits(1), constructs(1)];
+  stop();
+  expect(promises.map(promise => seen.has(promise))).toEqual([true, true, true]);
+});
+
+test.each(["exact", "extra parameter", "bound", "two"])(
+  "v8.promiseHooks passes the same arguments to: %s",
+  async kind => {
+    const counts = new Set<string>();
+    const make = (name: string) => {
+      const note = (count: number) => void counts.add(`${name}:${count}`);
+      function exact(_promise: unknown) {
+        note(arguments.length);
+      }
+      function extra(_promise: unknown, _second: unknown, _third: unknown) {
+        note(arguments.length);
+      }
+      return (kind === "bound" ? exact.bind(null) : kind === "extra parameter" ? extra : exact) as () => void;
+    };
+    const register = () =>
+      promiseHooks.createHook({
+        init: make("init"),
+        before: make("before"),
+        after: make("after"),
+        settled: make("settled"),
+      });
+    const stops = kind === "two" ? [register(), register()] : [register()];
+    try {
+      for (let i = 0; i < 10; i++) await i;
+    } finally {
+      for (const stop of stops) stop();
+    }
+    expect([...counts].sort()).toEqual(["after:1", "before:1", "init:2", "settled:1"]);
+  },
+);
+
+test("two v8.promiseHooks get the parent, and one anonymous frame of the module is below them", () => {
+  const parent = Promise.resolve();
+  const parents: unknown[] = [];
+  const stacks: string[] = [];
+  const register = () =>
+    promiseHooks.createHook({
+      init: (_promise, it) => void parents.push(it),
+      settled: () => void stacks.push(new Error().stack!),
+    });
+  const stops = [register(), register()];
+  parent.then();
+  Promise.resolve();
+  for (const stop of stops) stop();
+
+  expect(parents.map(it => it === parent)).toEqual([true, true, false, false]);
+  const frames = stacks.map(stack => stack.match(/\S+(?= \(internal:promise_hooks:)/g));
+  expect(frames).toEqual([["<anonymous>"], ["<anonymous>"]]);
+});
+
+/** Prints the code of the error that ends the Worker, if any, and its exit code. */
+const runInWorker = (source: string, resourceLimits?: object) =>
+  bunRun([
+    "-e",
+    `new (require("worker_threads").Worker)(${JSON.stringify(source)}, ${JSON.stringify({ eval: true, resourceLimits })})
+      .on("error", error => console.log(error.code))
+      .on("exit", code => console.log(code));`,
+  ]);
+
+describe.concurrent("heap limit", () => {
+  const leak = `const all = []; for (;;) all.push(new Array(1024).fill({}));`;
+
+  test("--max-old-space-size aborts the process", async () => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--max-old-space-size=32", "-e", leak],
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("JavaScript heap out of memory");
+    expect(proc.exitCode).not.toBe(0);
+  });
+
+  test("long strings from buffers do not count", async () => {
+    const script = `Array.from({ length: 30 }, () => Buffer.alloc(2 ** 21, "a").toString()).length + " " + v8.getHeapStatistics().heap_size_limit`;
+    expect(await bunRun(["--max-old-space-size=32", "-p", script])).toSpawn(`30 ${32 * 2 ** 20}`);
+  });
+
+  test.each([
+    ...["latin1", "ascii", "utf16le", "hex", "base64"].map(encoding => `buffer.toString("${encoding}")`),
+    `new TextDecoder().decode(buffer)`,
+  ])("long strings from %s and their parts do not count", async decode => {
+    const script = `const buffer = Buffer.alloc(2 ** 22, "a");
+          Array.from({ length: 20 }, (_, i) => ${decode}.slice(i % 2))
+            .filter(string => string.charCodeAt(5)).length`;
+    expect(await bunRun(["--max-old-space-size=16", "-p", script])).toSpawn("20");
+  });
+
+  test.each([
+    ["in a loop", leak],
+    [
+      "of long strings",
+      `const all = []; for (let i = 0; i < 100; i++) { all.push((i + "x").repeat(2 ** 20)); all[i].charCodeAt(5); }`,
+    ],
+    [
+      "after long strings from buffers have died",
+      `let strings = Array.from({ length: 60 }, () => Buffer.alloc(5e6, "a").toString("latin1"));
+       strings = undefined;
+       Bun.gc(true);
+       const all = []; for (let i = 0; i < 2e4; i++) all.push(new Array(1024).fill({}));`,
+    ],
+    ["ahead of a loop", `const a = new Array(1e7).fill(0.5), b = new Array(1e6).fill(0.5); for (;;);`],
+  ])("resourceLimits ends the worker alone: allocation %s", async (_, source) => {
+    expect(await runInWorker(source, { maxOldGenerationSizeMb: 32 })).toMatchObject({
+      stdout: "ERR_WORKER_OUT_OF_MEMORY\n1",
+      exitCode: 0,
+    });
+  });
+
+  test("the contents of buffers do not count after long strings from buffers have died", async () => {
+    const source = `
+      const v8 = require("v8");
+      let strings = Array.from({ length: 40 }, () => Buffer.alloc(2 ** 23, "a").toString("latin1"));
+      const buffers = Array.from({ length: 10 }, () => new Uint8Array(2 ** 23));
+      strings = undefined;
+      Bun.gc(true);
+      setImmediate(() => console.log(buffers.length, v8.getHeapStatistics().used_heap_size < 2 ** 24));`;
+    expect(await runInWorker(source, { maxOldGenerationSizeMb: 64 })).toSpawn("10 true\n0");
+  });
+
+  test.each([
+    ["(func)", [4, 1, 2, 0, 11]],
+    ["(func (loop))", [7, 1, 5, 0, 3, 64, 11, 11]],
+  ])("--heapsnapshot-near-heap-limit with calls of %s in the loop", async (_, code) => {
+    using dir = tempDir("heap-limit-wasm", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--max-old-space-size=32",
+        "--heapsnapshot-near-heap-limit=1",
+        "-e",
+        `const bytes = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, ${code}];
+         const { f } = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports;
+         const all = []; for (;;) { all.push(new Array(1024).fill(all)); f(); }`,
+      ],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_JSC_useWasmIPInt: "0" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("JavaScript heap out of memory");
+    expect(readdirSync(String(dir)).filter(name => name.endsWith(".heapsnapshot"))).toHaveLength(1);
+  });
+});
+
+test.concurrent("a Worker ends while it samples allocations of node:vm code", async () => {
+  expect(
+    await runInWorker(`
+      require("v8").startHeapProfile({ sampleInterval: 1 });
+      require("vm").runInThisContext("Array.from({ length: 1e5 }, (_, i) => ({ i }))", { importModuleDynamically() {} });`),
+  ).toSpawn("0");
+});
+
+test.concurrent("nothing runs behind a promise hook that ends its Worker", async () => {
+  expect(
+    await runInWorker(`
+      require("v8").promiseHooks.onBefore(() => process.exit(7));
+      Promise.resolve("handler\\n").then(require("fs").writeSync.bind(null, 1));`),
+  ).toSpawn("7");
 });

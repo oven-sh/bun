@@ -1435,3 +1435,57 @@ test.skipIf(!isWindows)("sending a dgram.Socket fails with ENOTSUP on Windows", 
   expect(await proc.stdout.text()).toBe("ENOTSUP\n");
   expect(await proc.exited).toBe(0);
 });
+
+// A socket can't be told to listen by each of the processes that share it.
+test.concurrent.skipIf(!isWindows)("a BoundSocket is listening when it arrives", async () => {
+  using dir = tempDir("ipc-handle-bound-socket", {
+    "parent.js": `
+const net = require('node:net');
+const child = require('node:child_process').fork('child.js');
+const bound = new net.BoundSocket({ host: '127.0.0.1', port: 0 });
+const { port } = bound.address();
+child.send('bound', bound);
+child.once('message', () => {
+  net.connect(port, '127.0.0.1')
+    .on('connect', () => child.send('listen'))
+    .on('data', data => console.log(String(data)))
+    .on('error', error => console.log(error.code))
+    .on('close', () => child.kill());
+});
+`,
+    "child.js": `
+process.once('message', (_, bound) => {
+  process.once('message', () => require('node:net').createServer(socket => socket.end('served')).listen(bound));
+  process.send('arrived');
+});
+`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("served\n");
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)("a server on a path closes while a child that got one of its sockets runs", async () => {
+  using dir = tempDir("ipc-handle-path", {
+    "parent.js": `
+const child = require('node:child_process').fork('child.js');
+const net = require('node:net');
+const server = net.createServer(socket => {
+  child.send('socket', socket, () => {
+    server.getConnections((error, count) => {
+      server.close(() => {
+        console.log(error, typeof count, child.connected);
+        child.disconnect();
+      });
+    });
+  });
+});
+server.listen('s.sock', () => net.connect('s.sock').resume());
+`,
+    "child.js": `process.on('message', (message, socket) => socket.end());`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "null number true\n", stderr: "", exitCode: 0 });
+});

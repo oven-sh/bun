@@ -60,6 +60,7 @@ impl Framework {
         out.options.conditions = bun_bundler::options::ESMConditions::init(
             out.options.target.default_conditions(),
             out.options.target.is_server_side(),
+            true,
             &[],
         )?;
         if renderer == Graph::Server && self.server_components.is_some() {

@@ -4,6 +4,7 @@ const { kCustomPromisifyArgsSymbol } = require("internal/shared");
 
 function defineCustomPromisify(target, callback) {
   Object.defineProperty(target, kCustomPromisifiedSymbol, {
+    __proto__: null,
     value: callback,
     configurable: true,
   });
@@ -13,6 +14,7 @@ function defineCustomPromisify(target, callback) {
 
 function defineCustomPromisifyArgs(target, args) {
   Object.defineProperty(target, kCustomPromisifyArgsSymbol, {
+    __proto__: null,
     value: args,
     enumerable: false,
   });

@@ -23,6 +23,9 @@ pub struct ZigStackFrame<'a> {
     /// This informs formatters whether to display as a blob URL or not
     pub remapped: bool,
 
+    /// `remap_stack_frame_positions` went through the module's own source map. `function_name` is the name that the map has there.
+    pub by_own_source_map: bool,
+
     /// -1 means not set.
     pub jsc_stack_frame_index: i32,
 }
@@ -65,6 +68,7 @@ impl ZigStackFrame<'_> {
         position: ZigStackFramePosition::INVALID,
         is_async: false,
         remapped: false,
+        by_own_source_map: false,
         jsc_stack_frame_index: -1,
     };
 

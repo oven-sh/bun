@@ -731,17 +731,14 @@ test("no assertion failures 2", () => {
 
   // Tampered error stack or name property (different type than string).
   // Note: Symbols are not supported by `Error#toString()` which is called by accessing the `stack` property.
-  // TODO: Node 20+ changed how it handles the these cases, we should update to match such behavior.
-  // It should now preserve the original name and display the user-defined one as an extra property.
   [
-    [404, "404: foo", "[404]"],
-    [0, "0: foo", "[RangeError: foo]"],
-    [0n, "0: foo", "[RangeError: foo]"],
+    [404, "404 [RangeError]: foo", "[RangeError: foo\n    404]"],
+    [0, "0 [RangeError]: foo", "[RangeError: foo]"],
+    [0n, "0 [RangeError]: foo", "[RangeError: foo]"],
     [null, "null: foo", "[RangeError: foo]"],
-    //[undefined, 'RangeError: foo', '[RangeError: foo]'],
-    [false, "false: foo", "[RangeError: foo]"],
+    [undefined, "RangeError: foo", "[RangeError: foo]"],
+    [false, "false [RangeError]: foo", "[RangeError: foo]"],
     ["", "foo", "[RangeError: foo]"],
-    //[[1, 2, 3], '1,2,3: foo', '[1,2,3]'],
   ].forEach(([value, outputStart, stack]) => {
     let err = new RangeError("foo");
     err.name = value;
@@ -1196,24 +1193,14 @@ test("no assertion failures 2", () => {
     assert.strictEqual(inspect(a, { depth: -1 }), "[Foo]");
     delete a[Symbol.toStringTag];
     Object.setPrototypeOf(a, null);
-    // TODO: null prototypes
-    // assert.strictEqual(inspect(a, { depth: -1 }), '[Foo: null prototype]');
-    assert.strictEqual(inspect(a, { depth: -1 }), "[Object: null prototype]");
+    assert.strictEqual(inspect(a, { depth: -1 }), "[Foo: null prototype]");
     delete a.foo;
-    assert.strictEqual(
-      inspect(a, { depth: -1 }),
-      // TODO: '[Foo: null prototype] {}');
-      "[Object: null prototype] {}",
-    );
+    assert.strictEqual(inspect(a, { depth: -1 }), "[Foo: null prototype] {}");
     Object.defineProperty(a, Symbol.toStringTag, {
       value: "ABC",
       configurable: true,
     });
-    assert.strictEqual(
-      inspect(a, { depth: -1 }),
-      // TODO: '[Foo: null prototype] [ABC] {}'
-      "[Object: null prototype] [ABC] {}",
-    );
+    assert.strictEqual(inspect(a, { depth: -1 }), "[Foo: null prototype] [ABC] {}");
     Object.defineProperty(a, Symbol.toStringTag, {
       value: "Foo",
       configurable: true,
@@ -1277,11 +1264,7 @@ test("no assertion failures 2", () => {
       util.inspect({ a: { b: new ArraySubclass([1, [2], 3]) } }, { depth: 1 }),
       "{ a: { b: [ArraySubclass] } }",
     );
-    assert.strictEqual(
-      util.inspect(Object.setPrototypeOf(x, null)),
-      // TODO: '[ObjectSubclass: null prototype] { foo: 42 }'
-      "[Object: null prototype] { foo: 42 }",
-    );
+    assert.strictEqual(util.inspect(Object.setPrototypeOf(x, null)), "[ObjectSubclass: null prototype] { foo: 42 }");
   }
 
   // Empty and circular before depth.
@@ -1479,7 +1462,7 @@ test("no assertion failures 2", () => {
       }
     }
 
-    assert.throws(() => util.inspect(new ThrowingClass()), /toStringTag error/);
+    assert.strictEqual(util.inspect(new ThrowingClass()), "ThrowingClass {}");
 
     class NotStringClass {
       get [Symbol.toStringTag]() {
@@ -1757,9 +1740,7 @@ test("no assertion failures 2", () => {
       [arr, obj],
     ]);
     let out = util.inspect(weakMap, { showHidden: true });
-    // TODO: WeakMap internals
-    // let expect = 'WeakMap { [ [length]: 0 ] => {}, {} => [ [length]: 0 ] }';
-    let expect = "WeakMap {  }";
+    let expect = "WeakMap { [ [length]: 0 ] => {}, {} => [ [length]: 0 ] }";
     assert.strictEqual(out, expect);
 
     out = util.inspect(weakMap);
@@ -1767,27 +1748,21 @@ test("no assertion failures 2", () => {
     assert.strictEqual(out, expect);
 
     out = util.inspect(weakMap, { maxArrayLength: 0, showHidden: true });
-    // expect = 'WeakMap { ... 2 more items }';
-    expect = "WeakMap {  }";
+    expect = "WeakMap { ... 2 more items }";
     assert.strictEqual(out, expect);
 
     weakMap.extra = true;
     out = util.inspect(weakMap, { maxArrayLength: 1, showHidden: true });
     // It is not possible to determine the output reliable.
-    // expect = 'WeakMap { [ [length]: 0 ] => {}, ... 1 more item, extra: true }';
-    // let expectAlt = 'WeakMap { {} => [ [length]: 0 ], ... 1 more item, extra: true }';
-    assert(
-      out === "WeakMap { extra: true }", //out === expect || out === expectAlt,
-      `Found: "${out}"\nrather than: "WeakMap { extra: true }"`,
-    ); //"${expect}"\nor: "${expectAlt}"`);
+    expect = "WeakMap { [ [length]: 0 ] => {}, ... 1 more item, extra: true }";
+    let expectAlt = "WeakMap { {} => [ [length]: 0 ], ... 1 more item, " + "extra: true }";
+    assert(out === expect || out === expectAlt, `Found: "${out}"\nrather than: "${expect}"\nor: "${expectAlt}"`);
 
     // Test WeakSet
     arr.push(1);
     const weakSet = new WeakSet([obj, arr]);
     out = util.inspect(weakSet, { showHidden: true });
-    // TODO: WeakSet internals
-    // expect = 'WeakSet { [ 1, [length]: 1 ], {} }';
-    expect = "WeakSet {  }";
+    expect = "WeakSet { [ 1, [length]: 1 ], {} }";
     assert.strictEqual(out, expect);
 
     out = util.inspect(weakSet);
@@ -1795,19 +1770,15 @@ test("no assertion failures 2", () => {
     assert.strictEqual(out, expect);
 
     out = util.inspect(weakSet, { maxArrayLength: -2, showHidden: true });
-    //expect = 'WeakSet { ... 2 more items }';
-    expect = "WeakSet {  }";
+    expect = "WeakSet { ... 2 more items }";
     assert.strictEqual(out, expect);
 
     weakSet.extra = true;
     out = util.inspect(weakSet, { maxArrayLength: 1, showHidden: true });
     // It is not possible to determine the output reliable.
-    // expect = 'WeakSet { {}, ... 1 more item, extra: true }';
-    // expectAlt = 'WeakSet { [ 1, [length]: 1 ], ... 1 more item, extra: true }';
-    assert(
-      out === "WeakSet { extra: true }", //out === expect || out === expectAlt,
-      `Found: "${out}"\nrather than: "WeakSet { extra: true }"`,
-    ); //"${expect}"\nor: "${expectAlt}"`);
+    expect = "WeakSet { {}, ... 1 more item, extra: true }";
+    expectAlt = "WeakSet { [ 1, [length]: 1 ], ... 1 more item, extra: true }";
+    assert(out === expect || out === expectAlt, `Found: "${out}"\nrather than: "${expect}"\nor: "${expectAlt}"`);
     // Keep references to the WeakMap entries, otherwise they could be GCed too early.
     assert(obj && arr);
   }
@@ -2344,7 +2315,10 @@ test("no assertion failures 3", () => {
       inspect(get, { getters: true, colors: true }),
       "{ foo: \u001b[36m[Getter:\u001b[39m " + "\u001b[33m1\u001b[39m\u001b[36m]\u001b[39m }",
     );
-    assert.strictEqual(inspect(thrower, { getters: true }), "{ foo: [Getter: <Inspection threw (Oops)>] }");
+    assert.match(
+      inspect(thrower, { getters: true }),
+      /^{\n  foo: \[Getter: <Inspection threw \(Error: Oops\n      at /,
+    );
     assert.strictEqual(inspect(getset, { getters: true }), "{ foo: [Getter/Setter: 1], inc: [Getter: 2] }");
     assert.strictEqual(inspect(getset, { getters: "get" }), "{ foo: [Getter/Setter], inc: [Getter: 3] }");
     assert.strictEqual(inspect(getset, { getters: "set" }), "{ foo: [Getter/Setter: 3], inc: [Getter] }");
@@ -2853,7 +2827,7 @@ test("no assertion failures 3", () => {
     try {
       const trace = require("trace_events").createTracing({ categories: ["fo"] });
       const actualDepth0 = util.inspect({ trace }, { depth: 0 });
-      assert.strictEqual(actualDepth0, "{ trace: [Tracing] }");
+      assert.strictEqual(actualDepth0, "{ trace: Tracing {} }");
       const actualDepth1 = util.inspect({ trace }, { depth: 1 });
       assert.strictEqual(actualDepth1, "{ trace: Tracing { enabled: false, categories: 'fo' } }");
     } catch (err) {
@@ -2946,22 +2920,21 @@ test("no assertion failures 3", () => {
 
     assert.strictEqual(
       inspect(Object.getPrototypeOf(bar), { showHidden: true, getters: true }),
-      "<ref *1> Foo [Map] {\n" +
-        "    [constructor]: [class Bar extends Foo] {\n" +
-        "      [length]: 0,\n" +
-        `      [name]: 'Bar',\n      [prototype]: [Circular *1],\n` +
-        "      [Symbol(Symbol.species)]: [Getter: <Inspection threw " +
-        "(Symbol.prototype.toString requires that |this| be a symbol or a symbol object)>]\n" +
-        "    },\n" +
-        "    [xyz]: [Getter: 'YES!'],\n" +
-        "    [Symbol(nodejs.util.inspect.custom)]: " +
-        "[Function: [nodejs.util.inspect.custom]] {\n" +
-        "      [length]: 0,\n" +
-        "      [name]: '[nodejs.util.inspect.custom]'\n" +
-        "    },\n" +
-        "    [abc]: [Getter: true],\n" +
-        "    [def]: [Getter/Setter: false]\n" +
-        "  }",
+      "<ref *2> Foo [Map] {\n" +
+        "  [constructor]: <ref *1> [class Bar extends Foo] {\n" +
+        "    [length]: 0,\n" +
+        "    [name]: 'Bar',\n" +
+        "    [prototype]: [Circular *2],\n" +
+        "    [Symbol(Symbol.species)]: [Getter] [Circular *1]\n" +
+        "  },\n" +
+        "  [xyz]: [Getter: 'YES!'],\n" +
+        "  [Symbol(nodejs.util.inspect.custom)]: [Function: [nodejs.util.inspect.custom]] {\n" +
+        "    [length]: 0,\n" +
+        "    [name]: '[nodejs.util.inspect.custom]'\n" +
+        "  },\n" +
+        "  [abc]: [Getter: true],\n" +
+        "  [def]: [Getter/Setter: false]\n" +
+        "}",
     );
 
     assert.strictEqual(inspect(Object.getPrototypeOf(bar)), "Foo [Map] {}");

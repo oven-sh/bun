@@ -51,6 +51,7 @@ struct StringSources<'a> {
 }
 
 impl<'a> StringSources<'a> {
+    #[optimize(speed)]
     fn bytes(self, entry: StringEntry) -> &'a [u8] {
         self.tables[entry.tables as usize].strings.get(entry.id)
     }
@@ -195,6 +196,7 @@ impl<'a> ProgramStrings<'a> {
         table
     }
 
+    #[optimize(speed)]
     pub(super) fn list_ids(&self, in_parallel: InParallel<'_>) -> Vec<Vec<Option<StringId>>> {
         let mut steps = StepClock::new(Stage::LinkAndEmit);
         let lengths = self.sources.tables.iter().map(|set| set.lengths.strings);

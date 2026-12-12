@@ -147,6 +147,7 @@ pub(super) struct PushedWords<'a>(pub(super) &'a mut Vec<u32>);
 
 impl Extend<u32> for PushedWords<'_> {
     #[inline]
+    #[optimize(speed)]
     fn extend<I: IntoIterator<Item = u32>>(&mut self, words: I) {
         for word in words {
             self.0.push(word);
@@ -204,6 +205,7 @@ impl ListInArena {
     }
 
     #[inline]
+    #[optimize(speed)]
     pub(super) fn push<T: Copy>(&mut self, arena: &mut Vec<T>, item: T) {
         if self.capacity == 0 {
             self.start = arena.len() as u32;
@@ -373,6 +375,7 @@ impl FunctionBuilder {
         &self.function
     }
 
+    #[optimize(speed)]
     pub fn entry_value(&self, position: EntryPosition) -> Option<ValueId> {
         let index = self.function.entry_parameter_index(position)?;
         let parameters = self.blocks[ENTRY_BLOCK.index()].parameters;
@@ -409,6 +412,7 @@ impl FunctionBuilder {
         self.entry_value(EntryPosition::single(EntryParameter::HiddenRest))
     }
 
+    #[optimize(speed)]
     pub fn create_block(&mut self, handler: Option<Handler>) -> BlockId {
         let block = BlockId::new(self.blocks.len());
         self.blocks.push(PendingBlock::default());
@@ -455,6 +459,7 @@ impl FunctionBuilder {
         self.blocks[block.index()].covering
     }
 
+    #[optimize(speed)]
     pub fn add_parameter(&mut self, block: BlockId, declared: Option<TypeId>) -> ValueId {
         self.assert_takes_parameters(block);
         debug_assert!(
@@ -467,6 +472,7 @@ impl FunctionBuilder {
         parameter
     }
 
+    #[optimize(speed)]
     pub fn add_edge_result(&mut self, block: BlockId) -> ValueId {
         self.assert_takes_parameters(block);
         let parameter = self.add_parameter_value(None);
@@ -571,6 +577,7 @@ impl FunctionBuilder {
         self.position
     }
 
+    #[optimize(speed)]
     pub fn emit(&mut self, opcode: Opcode, fields: &[u32]) -> ValueId {
         debug_assert_eq!(
             visit_value_fields(opcode, fields, 0, &mut |_, _| {}),
@@ -668,6 +675,7 @@ impl FunctionBuilder {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn append_value(
         &mut self,
         block: BlockId,
@@ -729,6 +737,7 @@ impl FunctionBuilder {
         Some(StringId::from_word(self.words[first_field]))
     }
 
+    #[optimize(speed)]
     pub fn terminate(&mut self, kind: TerminatorKind, fields: &[u32], edges: &[Edge<'_>]) {
         debug_assert_eq!(
             visit_terminator_fields(kind, fields, 0, &mut |_, _| {}),

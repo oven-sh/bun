@@ -360,6 +360,34 @@ pub(crate) fn runs(command: &[u8]) -> Result<Runs, Unparsable> {
     ))
 }
 
+/// Whether `bun [run] <target>`, in `cwd`, starts a script or an executable and runs no JavaScript itself.
+#[cold]
+#[inline(never)]
+pub(crate) fn is_script_or_executable(target: &[u8], cwd: &[u8], is_run_command: bool) -> bool {
+    if target.ends_with(b".sh") || target.ends_with(b".lockb") {
+        return true;
+    }
+    if target == b"-" || target.starts_with(b".") || bun_paths::is_absolute(target) {
+        return false;
+    }
+    let is_file = is_runnable_file(target, cwd);
+    // Without `run`, a file with an extension goes before a script.
+    if is_file && !is_run_command && !bun_paths::extension(target).is_empty() {
+        return false;
+    }
+    let nearest = nearest_package_json(cwd);
+    if let Some((_, path, contents)) = &nearest
+        && has_script(target, path, contents).unwrap_or(false)
+    {
+        return true;
+    }
+    !is_file
+        && (is_file_or_executable(target, cwd)
+            || (is_run_command
+                && bun_which::which(env_var::PATH.get().unwrap_or_default(), cwd, target)
+                    .is_some()))
+}
+
 /// `bun run` puts the directory of the `package.json` in `PATH`, in front of every `node_modules/.bin`.
 fn is_executable_beside_package_json(name: &[u8], dir: &[u8], cwd: &[u8]) -> bool {
     // On macOS a directory that can be searched is executable for `which`.
@@ -393,6 +421,37 @@ fn has_script(name: &[u8], path: &[u8], contents: &[u8]) -> Result<bool, Unparsa
             Err(Unparsable(said))
         }
     }
+}
+
+pub(super) enum NoScripts {
+    Unparsable,
+    RootIsNoObject,
+    NoField,
+}
+
+/// The names and the texts, in the order of the file.
+pub(super) fn scripts_of(
+    path: &[u8],
+    contents: &[u8],
+) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, NoScripts> {
+    bun_ast::initialize_store();
+    let source = bun_ast::Source::init_path_string(path, contents);
+    let (log, bump) = (bun_ast::Log::init(), bun_alloc::Arena::new());
+    let json = bun_parsers::json::parse_package_json_utf8(&source, &log, &bump)
+        .map_err(|_| NoScripts::Unparsable)?;
+    if !json.is_object() {
+        return Err(NoScripts::RootIsNoObject);
+    }
+    let Some(bun_ast::ExprData::EObject(scripts)) =
+        json.as_property(b"scripts").map(|it| it.expr.data)
+    else {
+        return Err(NoScripts::NoField);
+    };
+    let text = |it: Option<bun_ast::Expr>| Some(Box::from(it?.as_utf8_string_literal()?));
+    let scripts = scripts.properties.iter();
+    Ok(scripts
+        .filter_map(|it| Some((text(it.key)?, text(it.value)?)))
+        .collect())
 }
 
 /// The path of `name` below `dir`, which is absolute.

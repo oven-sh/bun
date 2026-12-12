@@ -1,14 +1,18 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bee23a6b51043405ebb6a0b9de56cf3ae230c2499bba1f01c3e296229a884093.
+// Written against that file with the SHA-256 a634eefae3a2bc990da0ee70d1fec56dd908807d9e125909d2d8e9895c1bd37f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
   // The tls.Server that accepted this TLSSocket. Cleared by that server's 'connection' listener.
   kAcceptedTLS: Symbol("kAcceptedTLS"),
   kArmHandshakeTimeout: Symbol("kArmHandshakeTimeout"),
+  // net.BoundSocket.prototype method: gives up its handle.
+  kBoundSocketConsume: Symbol("kBoundSocketConsume"),
   // Set while a socket must receive nothing (an idle socket in an http.Agent
   // pool): the read path destroys the socket instead of delivering the bytes.
   kDestroyOnRead: Symbol("kDestroyOnRead"),
+  // The `enableTrace` option, on a tls.Server or a TLSSocket.
+  kEnableTrace: Symbol("kEnableTrace"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
@@ -29,6 +33,8 @@ export default {
   kSNIError: Symbol("kSNIError"),
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
+  // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
+  kInnerTLSServer: Symbol("kInnerTLSServer"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),
@@ -50,20 +56,25 @@ export default {
 
   constructors: { Socket: undefined },
   resumeOfSocket: undefined,
+  // node:tls lays them here, so that a program without it does not hold what node:net calls for its sockets alone.
+  partsOfTLS: undefined,
 } as unknown as {
   readonly kAcceptedTLS: unique symbol;
   readonly kArmHandshakeTimeout: unique symbol;
+  readonly kBoundSocketConsume: unique symbol;
   readonly kDestroyOnRead: unique symbol;
   readonly kSharesWrites: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
+  readonly kEnableTrace: unique symbol;
   readonly kPsk: unique symbol;
   readonly kRealListen: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;
   readonly kSNIContexts: unique symbol;
+  readonly kInnerTLSServer: unique symbol;
   readonly kVerifyError: unique symbol;
   readonly kUpgradeClientTLS: unique symbol;
   readonly kStandaloneWrap: unique symbol;
@@ -74,4 +85,18 @@ export default {
   readonly kUpgradeServerTLS: unique symbol;
   readonly constructors: { Socket: $Node.SocketConstructor | undefined };
   resumeOfSocket: unknown;
+  partsOfTLS:
+    | (Pick<
+        $BunModules["internal/tls"],
+        | "askPskCallback"
+        | "getSessionForReuse"
+        | "hasStreamMethods"
+        | "isValidPskIdentityHint"
+        | "tlsHandshakeError"
+        | "wrapSessionState"
+      > & {
+        callbacks(): typeof import("internal/tls_callbacks").default;
+        acceptedTransport(): typeof import("internal/net/accepted_transport").default;
+      })
+    | undefined;
 };

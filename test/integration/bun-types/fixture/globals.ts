@@ -345,6 +345,8 @@ expectType<BunConsumerConvenienceMethods>();
   const a = new Blob();
   expectType(a.slice()).is<Blob>();
   expectType(a.slice(1, 2, "text/plain")).is<Blob>();
+  expectType(a.textStream()).is<ReadableStream<string>>();
+  new Blob(["a\n"], { endings: "native" });
 }
 
 expectType(await Promise.allKeyed({ count: Promise.resolve(1), text: "text" })).is<{ count: number; text: string }>();

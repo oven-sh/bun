@@ -12,12 +12,9 @@ const {
   ReadableStreamBYOBRequest,
 } = require('stream/web');
 
-let kState;
-if(typeof Bun === "undefined") {
-  ({
-    kState,
-  } = require('internal/webstreams/util'));
-}
+const {
+  kState,
+} = require('internal/webstreams/util');
 
 const {
   open,
@@ -40,9 +37,7 @@ const {
     type: 'bytes',
   });
 
-  if(typeof Bun === "undefined") {
-    assert(r[kState].controller instanceof ReadableByteStreamController);
-  }
+  assert(r[kState].controller instanceof ReadableByteStreamController);
 
   assert.strictEqual(typeof r.locked, 'boolean');
   assert.strictEqual(typeof r.cancel, 'function');
@@ -91,6 +86,7 @@ class Source {
 
   async pull(controller) {
     const byobRequest = controller.byobRequest;
+    // eslint-disable-next-line node-core/must-call-assert
     assert.match(inspect(byobRequest), /ReadableStreamBYOBRequest/);
 
     const view = byobRequest.view;
@@ -107,15 +103,18 @@ class Source {
       this.controller.close();
     }
 
+    // eslint-disable-next-line node-core/must-call-assert
     assert.throws(() => byobRequest.respondWithNewView({}), {
       code: 'ERR_INVALID_ARG_TYPE',
     });
 
     byobRequest.respond(bytesRead);
 
+    // eslint-disable-next-line node-core/must-call-assert
     assert.throws(() => byobRequest.respond(bytesRead), {
       code: 'ERR_INVALID_STATE',
     });
+    // eslint-disable-next-line node-core/must-call-assert
     assert.throws(() => byobRequest.respondWithNewView(view), {
       code: 'ERR_INVALID_STATE',
     });
@@ -128,9 +127,7 @@ class Source {
 
 {
   const stream = new ReadableStream(new Source());
-  if(typeof Bun === "undefined") {
-    assert(stream[kState].controller instanceof ReadableByteStreamController);
-  }
+  assert(stream[kState].controller instanceof ReadableByteStreamController);
 
   async function read(stream) {
     const reader = stream.getReader({ mode: 'byob' });
@@ -154,9 +151,7 @@ class Source {
 
 {
   const stream = new ReadableStream(new Source());
-  if(typeof Bun === "undefined") {
-    assert(stream[kState].controller instanceof ReadableByteStreamController);
-  }
+  assert(stream[kState].controller instanceof ReadableByteStreamController);
 
   async function read(stream) {
     const chunks = [];
@@ -174,9 +169,7 @@ class Source {
 
 {
   const stream = new ReadableStream(new Source());
-  if(typeof Bun === "undefined") {
-    assert(stream[kState].controller instanceof ReadableByteStreamController);
-  }
+  assert(stream[kState].controller instanceof ReadableByteStreamController);
 
   async function read(stream) {
     // eslint-disable-next-line no-unused-vars
@@ -189,9 +182,7 @@ class Source {
 
 {
   const stream = new ReadableStream(new Source());
-  if(typeof Bun === "undefined") {
-    assert(stream[kState].controller instanceof ReadableByteStreamController);
-  }
+  assert(stream[kState].controller instanceof ReadableByteStreamController);
 
   const error = new Error('boom');
 

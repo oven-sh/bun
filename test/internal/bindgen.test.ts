@@ -96,6 +96,7 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.i32.loose.allowBigInt.validateInteger()).toThrow(".validateInteger() refuses a BigInt");
   expect(b.u16.allowBigInt.loose.idlType).toBe(b.u16.loose.allowBigInt.idlType);
   expect(() => b.string.utf8.owned.default("x")).toThrow("cannot have a default");
+  expect(() => b.string.local.refusingSymbolAsNode).toThrow("is for a string that is converted");
   const refCounted = b.class({ rustPath: "T", refCounted: true });
   const inline = b.class({ rustPath: "T" });
   for (const type of [inline, inline.nullable, b.union({ instance: inline, ignored: b.any }), refCounted]) {
@@ -384,7 +385,10 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.class({ rustPath: "T", ownClocks: ["now"] })).toThrow(
     'ownClocks: with extends, a rustPath and construct: "illegal"',
   );
-  for (const options of [{ errorCodeIfCalled: "ERR_X" }, { immutablePrototype: true }])
+  expect(() =>
+    b.class({ rustPath: "T", webIDL: true, construct: "illegal", jsType: "JSC::ObjectType", errorData: true }),
+  ).toThrow("errorData: the class has no extends and no jsType");
+  for (const options of [{ errorData: true }, { errorCodeIfCalled: "ERR_X" }, { immutablePrototype: true }])
     expect(() => b.class({ rustPath: "T", ...options })).toThrow(`${Object.keys(options)}: for webIDL`);
   expect(() => b.class({ rustPath: "T", jsType: "X" as any })).toThrow("jsType: one of JSC::ObjectType, ");
   expect(() => b.class({ rustPath: "T", jsType: "WebCore::JSEventType" })).toThrow("JSEventType is that of Event");
@@ -489,7 +493,7 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.u8.enforceRange().clamp).toThrow(".clamp is another way");
   expect(() => b.f64.finite.finite).toThrow(".finite follows b.f64 or b.f64.loose");
   expect(() => b.string.loose.atom).toThrow(".atom follows b.string");
-  expect(() => b.rest(b.string.atom)).toThrow("b.rest takes what is passed as the JS value itself");
+  expect(() => b.rest(b.string.atom)).toThrow("b.rest takes b.string.local");
   expect(() => b.class({ extends: base, estimatedSize: true })).toThrow(
     "estimatedSize: a class with extends has what its base has",
   );
@@ -3441,7 +3445,10 @@ describe("classes", () => {
       expect(Reflect.ownKeys(prototype)).toEqual(["next", Symbol.toStringTag]);
       expect(Object.prototype.toString.call(iterator)).toBe("[object Headers Iterator]");
       expect(() => prototype.next.call(new URLSearchParams().keys())).toThrow(
-        expect.objectContaining({ code: "ERR_INVALID_THIS", message: "Cannot call next() on a non-Iterator object" }),
+        expect.objectContaining({
+          code: "ERR_INVALID_THIS",
+          message: 'Value of "this" must be of type HeadersIterator',
+        }),
       );
     });
 
@@ -3688,9 +3695,7 @@ itAlways("the keys that only go with webIDL", () => {
   expect(() => (BroadcastChannel.prototype as any)[inspect.custom].call({})).toThrow(
     'Value of "this" must be of type BroadcastChannel',
   );
-  expect(() => BroadcastChannel.prototype.close.call({})).toThrow(
-    "Can only call BroadcastChannel.close on instances of BroadcastChannel",
-  );
+  expect(() => BroadcastChannel.prototype.close.call({})).toThrow('Value of "this" must be of type BroadcastChannel');
   // prototypeBase, and constants
   expect(Object.getPrototypeOf(DOMException.prototype)).toBe(Error.prototype);
   for (const holder of [DOMException, DOMException.prototype])

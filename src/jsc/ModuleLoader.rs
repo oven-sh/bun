@@ -227,12 +227,18 @@ pub fn alias_cfg() -> bun_resolve_builtins::Cfg {
     bun_resolve_builtins::Cfg {
         rewrite_jest_for_tests: crate::virtual_machine::isBunTest
             .load(core::sync::atomic::Ordering::Relaxed),
+        is_for_runtime: true,
     }
 }
 
 #[inline]
 pub fn bun_aliases_get(name: &[u8]) -> Option<bun_resolve_builtins::Alias> {
     HardcodedModule::Alias::get(name, bun_ast::Target::Bun, alias_cfg())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__exposesInternals() -> bool {
+    bun_resolve_builtins::expose_internals_enabled()
 }
 
 /// Node's `--expose-internals`.
@@ -254,8 +260,11 @@ pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSour
 /// `bun test`'s stand-ins for packages ("vitest", "@jest/globals", "bun:test/vitest") don't count.
 // HOST_EXPORT(ModuleLoader__isBuiltin, c)
 pub fn is_builtin(str: &[u8]) -> bool {
-    (str != b"bun:test/vitest"
-        && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, Default::default()))
+    let cfg = bun_resolve_builtins::Cfg {
+        rewrite_jest_for_tests: false,
+        is_for_runtime: true,
+    };
+    (str != b"bun:test/vitest" && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, cfg))
         || exposed_internal_tag(str).is_some()
 }
 

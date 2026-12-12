@@ -670,6 +670,7 @@ impl ESMConditions {
     pub fn init(
         defaults: &[&[u8]],
         allow_addons: bool,
+        allow_module_sync: bool,
         conditions: &[&[u8]],
     ) -> Result<ESMConditions, bun_alloc::AllocError> {
         let mut default_condition_amp = ConditionsMap::default();
@@ -679,7 +680,7 @@ impl ESMConditions {
         let mut style_condition_map = ConditionsMap::default();
 
         // "module-sync" goes with "node": the file is an ES module that `require()` can load.
-        let module_sync = defaults.contains(&b"node".as_slice());
+        let module_sync = allow_module_sync && defaults.contains(&b"node".as_slice());
         let extra = usize::from(allow_addons) + usize::from(module_sync);
         default_condition_amp.reserve(defaults.len() + 2 + extra + conditions.len());
         import_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
@@ -1808,6 +1809,7 @@ impl<'a> BundleOptions<'a> {
             opts.env.files = transform.env_files.clone().into_boxed_slice();
         }
 
+        opts.env.files_add_to_defaults = transform.env_files_add_to_defaults;
         opts.env.disable_default_env_files = transform.disable_default_env_files;
 
         if let Some(origin) = &transform.origin {
@@ -1842,6 +1844,7 @@ impl<'a> BundleOptions<'a> {
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
                 transform.allow_addons.unwrap_or(true),
+                !transform.no_module_sync,
                 &transform
                     .conditions
                     .iter()
@@ -2002,6 +2005,7 @@ pub struct Env {
     pub prefix: Box<[u8]>,
     /// List of explicit env files to load (e..g specified by --env-file args)
     pub(crate) files: Box<[Box<[u8]>]>,
+    pub(crate) files_add_to_defaults: bool,
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
@@ -2013,6 +2017,7 @@ impl Default for Env {
             behavior: api::DotEnvBehavior::disable,
             prefix: Box::default(),
             files: Box::default(),
+            files_add_to_defaults: false,
             disable_default_env_files: false,
         }
     }

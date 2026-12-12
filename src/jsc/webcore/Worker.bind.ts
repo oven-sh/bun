@@ -24,6 +24,7 @@ export const WorkerHeapStatistics = b.dictionary(
   { toJS: true },
 );
 export const ThreadCpuUsage = b.dictionary({ user: b.f64, system: b.f64 }, { toJS: true });
+export const EventLoopTimes = b.dictionary({ idle: b.f64, active: b.f64 }, { toJS: true });
 export const MessageFromPort = b.dictionary({ message: b.any }, { toJS: true });
 
 const eventHandler = { getter: b.any, capability: "heap", throws: true, passThis: true, setter: true } as const;
@@ -57,7 +58,9 @@ export const Worker = b.class({
     getHeapStatistics: request,
     startCpuProfileInternal: { enumerable: false, ...request },
     stopCpuProfileInternal: { enumerable: false, ...request },
+    heapProfileInternal: { args: { interval: b.any, stackDepth: b.any }, length: 0, enumerable: false, ...request },
     cpuUsageInternal: { enumerable: false, ...request },
+    loopTimesInternal: { returns: b.any, capability: "heap", throws: true, enumerable: false },
   },
   calledFromCpp: {
     /** A string, or `undefined`. */
@@ -80,12 +83,32 @@ export const postMessageToParent = b.fn({
 export const binding = b.value({ returns: b.any, ...js });
 export const nodeWorkerConstructor = b.value({ returns: b.any, capability: "heap" });
 
+/** For src/js/internal/worker/bootstrap.ts, ahead of the entry point. `reportError` gets what the worker does not catch. */
+export const configure = b.fn({
+  args: { runsScript: b.bool, preloads: b.array(b.string), reportError: b.callable },
+  capability: "heap",
+});
+/** For `trackUnmanagedFds`. Each answers whether the set has changed. */
+export const addUnmanagedFd = b.fn({ args: { fd: b.u32.wrap }, returns: b.bool });
+export const removeUnmanagedFd = b.fn({ args: { fd: b.u32.wrap }, returns: b.bool });
+/** For `--experimental-web-worker`, if `url` has no script. */
+export const workerWithoutScript = b.fn({ args: { url: b.string }, returns: b.any, capability: "heap", throws: true });
+
+/** Detaches the port, and answers the one that takes its place, or `undefined` if it is closed. */
+export const transferPort = b.fn({ args: { port: b.object.otherAsNull }, returns: b.any, capability: "heap" });
+/** `wrap(port)` and `emit(port, didFail, data, ...ports)` are functions of the context. */
+export const movePortToVmContext = b.fn({
+  args: { port: b.any, wrap: b.callable, emit: b.callable },
+  capability: "heap",
+});
+
 const inBinding = (name: string, options: Parameters<typeof b.fn>[0]) =>
   b.fn({ export: `Bun__WorkerThreads__${name}`, feature: "Worker", capability: "heap", ...options });
 
 export const receiveMessageOnPort = inBinding("receiveMessageOnPort", {
   args: { port: b.any.ifPassed },
   returns: b.any,
+  capability: "js",
   throws: true,
   checksTermination: true,
 });

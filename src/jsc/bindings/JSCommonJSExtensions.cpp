@@ -177,10 +177,31 @@ void onAssign(Zig::GlobalObject* globalObject, JSC::PropertyName propertyName, J
     NodeModuleModule__onRequireExtensionModify(globalObject, &ext, loader, value);
 }
 
+// append-transform (nyc) keeps the loader behind a getter and a setter.
+static void onAccessorMayHaveChanged(JSC::JSObject* extensions, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue value = extensions->get(globalObject, propertyName);
+    if (scope.exception()) [[unlikely]] {
+        if (!scope.tryClearException())
+            return;
+        value = jsUndefined();
+    }
+    RELEASE_AND_RETURN(scope, onAssign(defaultGlobalObject(globalObject), propertyName, value));
+}
+
 bool JSCommonJSExtensions::defineOwnProperty(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, const JSC::PropertyDescriptor& descriptor, bool shouldThrow)
 {
     if (!isAllowedToMutateExtensions(globalObject)) return true;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (descriptor.isAccessorDescriptor()) {
+        bool isDefined = Base::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (isDefined)
+            onAccessorMayHaveChanged(object, globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        return isDefined;
+    }
     JSValue value = descriptor.value();
     if (value) {
         onAssign(defaultGlobalObject(globalObject), propertyName, value);
@@ -196,6 +217,14 @@ bool JSCommonJSExtensions::put(JSC::JSCell* cell, JSC::JSGlobalObject* globalObj
 {
     if (!isAllowedToMutateExtensions(globalObject)) return true;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (JSValue current = asObject(cell)->getDirect(globalObject->vm(), propertyName); current && current.isGetterSetter()) {
+        bool isPut = Base::put(cell, globalObject, propertyName, value, slot);
+        RETURN_IF_EXCEPTION(scope, false);
+        slot.disableCaching();
+        onAccessorMayHaveChanged(asObject(cell), globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        return isPut;
+    }
     onAssign(defaultGlobalObject(globalObject), propertyName, value);
     RETURN_IF_EXCEPTION(scope, false);
     scope.release();

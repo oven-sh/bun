@@ -26,7 +26,7 @@ JSC_DEFINE_HOST_FUNCTION(jsVerifyOneShot, (JSGlobalObject * lexicalGlobalObject,
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!callbackValue.isUndefined()) {
-        NodeCryptoJob::schedule<SignJobCtx>(lexicalGlobalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<SignJobCtx>(lexicalGlobalObject, AsyncHooksEvent::SignRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
 
@@ -57,7 +57,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSignOneShot, (JSGlobalObject * lexicalGlobalObject, C
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!callbackValue.isUndefined()) {
-        NodeCryptoJob::schedule<SignJobCtx>(lexicalGlobalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<SignJobCtx>(lexicalGlobalObject, AsyncHooksEvent::SignRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
 
@@ -83,7 +83,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSignOneShot, (JSGlobalObject * lexicalGlobalObject, C
 
 void SignJobCtx::runTask(JSGlobalObject* globalObject)
 {
-    if (m_unsupportedContext) {
+    if (!m_context.isEmpty() && !isMlDsaNid(m_keyData->asymmetricKey.id())) {
+        m_unsupportedContext = true;
         return;
     }
 
@@ -107,6 +108,11 @@ void SignJobCtx::runTask(JSGlobalObject* globalObject)
     }
 
     if (!ctx) {
+        m_opensslError = ERR_get_error();
+        return;
+    }
+
+    if (!m_context.isEmpty() && !EVP_PKEY_CTX_set1_signature_context_string(*ctx, m_context.begin(), m_context.size())) {
         m_opensslError = ERR_get_error();
         return;
     }
@@ -275,17 +281,21 @@ std::optional<SignJobCtx> SignJobCtx::fromJS(JSGlobalObject* globalObject, Throw
     auto dsaSigEnc = getDSASigEnc(globalObject, scope, keyValue);
     RETURN_IF_EXCEPTION(scope, {});
 
-    // The `context` signing option only applies to Ed448 signatures, which BoringSSL does not
-    // provide, so a provided context always makes the operation itself fail (after input
-    // validation, like Node).
-    bool unsupportedContext = false;
+    Vector<uint8_t> context;
     if (JSObject* keyOptions = keyValue.getObject()) {
         JSValue contextValue = keyOptions->get(globalObject, Identifier::fromString(globalObject->vm(), "context"_s));
         RETURN_IF_EXCEPTION(scope, {});
         if (!contextValue.isUndefined()) {
-            getArrayBufferOrView2(globalObject, scope, contextValue, "context"_s, jsUndefined());
-            RETURN_IF_EXCEPTION(scope, {});
-            unsupportedContext = true;
+            auto* contextView = dynamicDowncast<JSArrayBufferView>(contextValue);
+            if (!contextView) {
+                ERR::INVALID_ARG_INSTANCE(scope, globalObject, "options.context"_s, "Buffer, TypedArray, or DataView"_s, contextValue);
+                return std::nullopt;
+            }
+            if (contextView->byteLength() > 255) {
+                ERR::OUT_OF_RANGE(scope, globalObject, "context string must be at most 255 bytes"_s);
+                return std::nullopt;
+            }
+            context.append(contextView->span());
         }
     }
 
@@ -411,7 +421,7 @@ std::optional<SignJobCtx> SignJobCtx::fromJS(JSGlobalObject* globalObject, Throw
             padding,
             pssSaltLength,
             dsaSigEnc,
-            unsupportedContext,
+            WTF::move(context),
             WTF::move(signature));
     }
 
@@ -423,7 +433,7 @@ std::optional<SignJobCtx> SignJobCtx::fromJS(JSGlobalObject* globalObject, Throw
         padding,
         pssSaltLength,
         dsaSigEnc,
-        unsupportedContext);
+        WTF::move(context));
 }
 
 } // namespace Bun

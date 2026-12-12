@@ -665,7 +665,7 @@ ${indent(type.cppAssign("result", {}), 8)}
         return true;
     }`
     : `    if (!object) [[unlikely]] {
-        ${type.webIDL ? "JSC::throwTypeError(globalObject, scope)" : "ctx.throwNotObject(*globalObject, scope)"};
+        ctx.throwNotObject(*globalObject, scope);
         return false;
     }`
 }
@@ -748,47 +748,17 @@ const isPassedByPointer = (type: Type) => type.layout().size > 16;
 
 type Argument = Signature["args"][number];
 
-/** A converted `String` object is in no frame but this one. */
-const cppHeldArgument = (type: Type, i: number) =>
-  type.cppPrepare("") === null
-    ? cppHeldValue(type, `argument${i}`)
-    : { holder: "JSC::EnsureStillAliveScope", value: `argument${i}.value()` };
-
 /** Lines that declare `argument${i}`, which holds what is converted. `fromParameters`: as for `cppCallBody`. */
 function cppDeclareArgument({ type }: Argument, i: number, fromParameters?: { failure: string }): string[] {
   if (type instanceof VariadicType) return [];
-  if (type instanceof RestType) {
-    return [
-      `Bun::Bindgen::RestArguments argument${i} { *callFrame, ${i} };`,
-      ...(type.element.cppPrepare("") === null
-        ? []
-        : [`argument${i}.convertStringObjects(*globalObject);`, "RETURN_IF_EXCEPTION(scope, {});"]),
-    ];
-  }
+  if (type instanceof RestType) return [`Bun::Bindgen::RestArguments argument${i} { *callFrame, ${i} };`];
   const passed = fromParameters ? `parameter${i}` : `callFrame->argument(${i})`;
-  const prepared = type.cppPrepare(passed);
-  const { holder } = cppHeldArgument(type, i);
-  if (prepared !== null) {
-    return [`${holder} argument${i} = ${prepared};`, `RETURN_IF_EXCEPTION(scope, ${fromParameters?.failure ?? "{}"});`];
-  }
+  const { holder } = cppHeldValue(type, `argument${i}`);
   return [
     !fromParameters && isIfPassed(type)
       ? `${holder} argument${i} = callFrame->argumentCount() > ${i} ? callFrame->uncheckedArgument(${i}) : JSC::JSValue();`
       : `${holder} argument${i} = ${passed};`,
   ];
-}
-
-/** As `cppContext`, for an argument: `value` is the argument or, with `index`, one of a `b.rest`. */
-function cppArgumentContext(
-  lines: string[],
-  { name, expected, validatorExpects }: Argument,
-  i: number,
-  value: string,
-  index?: string,
-): string {
-  if (expected !== undefined || !validatorExpects) return cppContext(lines, i, name, expected, value);
-  const fields = [asciiLiteral(name), asciiLiteral(validatorExpects), value, ...(index ? [index] : [])];
-  return `Bun::Bindgen::asLvalue(Bun::Bindgen::ValidatorArgumentContext { ${fields.join(", ")} })`;
 }
 
 /** What a thunk holds its result to: the words of `.returning`, and a class or a JS string, for which Rust may hand back any JS value. */
@@ -895,12 +865,11 @@ function cppCallBody(
   // Converting a later argument can run JavaScript that detaches or resizes a buffer.
   const readLast: string[] = [];
   const convert = (argument: Argument, i: number): string[] => {
-    const { name, type } = argument;
+    const { name, type, expected } = argument;
     if (type instanceof VariadicType) return [`auto converted${i} = Bun::Bindgen::variadicArguments(callFrame, ${i});`];
     const lines: string[] = [];
     if (type instanceof RestType) {
-      if (!(type.element instanceof LocalStringType)) return [];
-      const ctx = cppArgumentContext(lines, argument, i, `argument${i}.at(index)`, "index");
+      const ctx = cppContext(lines, i, name, expected, `argument${i}.at(index)`);
       return [
         ...lines,
         `for (size_t index = 0; index < argument${i}.size(); ++index) {`,
@@ -911,8 +880,8 @@ function cppCallBody(
         "}",
       ];
     }
-    const { value } = cppHeldArgument(type, i);
-    const ctx = cppArgumentContext(lines, argument, i, value);
+    const { value } = cppHeldValue(type, `argument${i}`);
+    const ctx = cppContext(lines, i, name, expected, value);
     readLast.push(...type.cppReadLast(`converted${i}`, value));
     return [...lines, ...cppDeclareConverted(type, `converted${i}`, value, ctx, name, fromParameters?.failure ?? "{}")];
   };
@@ -1071,7 +1040,8 @@ function cppMemberFunctionDeclarations(type: ClassType): string {
 function cppHeaderForClass(type: ClassType): string {
   const { name, refCounted, structSize } = type;
   const hasFields = type.internalFields.length > 0;
-  const base = type.base ? `JS${type.base.name}` : "JSC::JSDestructibleObject";
+  const root = type.errorData ? "Bun::Bindgen::JSErrorWrapper" : "JSC::JSDestructibleObject";
+  const base = type.base ? `JS${type.base.name}` : root;
   const ownsStruct = type.hasOwnStruct;
   const holdsRef = refCounted && ownsStruct;
   return `
@@ -1117,7 +1087,7 @@ ${cppExtraMemorySize(type, "heapSnapshot") ? "    static size_t estimatedSize(JS
     {
 ${type.final ? "" : `        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(CellType, JS${name});\n`}        if constexpr (mode == JSC::SubspaceAccess::Concurrently)
             return nullptr;
-        return Bun::Bindgen::subspaceForClass(vm, ${type.classIndex}, allocationSize());
+        return Bun::Bindgen::subspaceForClass(vm, ${type.classIndex}, allocationSize()${type.errorData ? `, WebCore::customHeapCellType<JS${name}>` : ""});
     }
 `
 }
@@ -1251,9 +1221,8 @@ static void ${destroy}(JSC::JSCell* cell)
       ? `
 void ${cpp}::destroy(JSC::JSCell* cell)
 {
-    STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(${cpp});
-    ${guard ? guardedCall(removableFeatures(), guard.feature, "Abort", destroy, [destroyed]) : `${destroy}(${destroyed})`};
-}
+${type.errorData ? "" : `    STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(${cpp});\n`}    ${guard ? guardedCall(removableFeatures(), guard.feature, "Abort", destroy, [destroyed]) : `${destroy}(${destroyed})`};
+${type.errorData && !type.base ? "    Base::destroy(cell);\n" : ""}}
 `
       : ""
   }${
@@ -1296,11 +1265,14 @@ ${type.internalFields.map(field => `    Bun::Bindgen::analyzeInternalField(thisO
 const cppCastThisValue = (type: ClassType, value: string) =>
   `${type.forBind ? "Bun::Bindgen::boundThisAs" : "dynamicDowncast"}<${type.cpp}>(${value})`;
 
+const cppThrowPrivateNameError = (name: string) =>
+  `(scope.release(), WebCore::throwPrivateNameError(*globalObject, ${asciiLiteral(name)}))`;
+
 /** What a function throws when `this` is not an instance. */
 const cppThrowThisTypeError = (type: ClassType, member: string) =>
-  type.prototypeBase === "Iterator"
-    ? `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(`Cannot call ${member}() on a non-Iterator object`)}))`
-    : `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(type.className)}, ${asciiLiteral(member)}))`;
+  type.privateMember
+    ? cppThrowPrivateNameError(type.className)
+    : `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(type.className.replace(/ Iterator$/, "Iterator"))}, ${asciiLiteral(member)}))`;
 
 /** The same, in an accessor. */
 const cppThrowThisTypeErrorOfAccessor = (type: ClassType, member: string) =>
@@ -1358,15 +1330,7 @@ ${cppHostFunction(
 `
         : `    auto* thisObject = ${cppCastThisValue(type, "callFrame->thisValue()")};
 ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(globalObject, JSC::JSValue::encode(callFrame->thisValue()));\n    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };\n` : ""}    if (!thisObject) [[unlikely]]
-        ${
-          (fn.signatures[0] as Method).invalidThis === "undefined"
-            ? "return JSC::JSValue::encode(JSC::jsUndefined());"
-            : (fn.signatures[0] as Method).invalidThis === "throwAsNode"
-              ? `return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.className)});`
-              : type.webIDL
-                ? `return ${cppThrowThisTypeError(type, fn.name)};`
-                : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.className)}));`
-        }
+        ${cppReturnForInvalidThis(type, fn)}
 ${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
   throughCaller ? ["JSC::JSValue::encode(callFrame->jsCallee())", toExtern("allArguments")] : [],
@@ -1508,7 +1472,7 @@ const cppGetterLinkage = (type: ClassType) => (type.forBind ? "static " : "");
 const cppSetterPrologue = (type: ClassType, getter?: Getter) => `${cppPrologue}
     auto* thisObject = dynamicDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
-        ${getter?.invalidThis ? cppThrowThisTypeErrorOfAccessor(type, getter.name) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
+        ${getter?.invalidThis ? cppThrowThisTypeErrorOfAccessor(type, getter.name) : type.privateMember ? cppThrowPrivateNameError(type.privateMember) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
         return false;
     }`;
 
@@ -1533,10 +1497,18 @@ function cppInternalFieldAccessor(type: ClassType, accessor: InternalFieldAccess
       : "jsUndefined()";
   return `
 ${cppGetterLinkage(type)}JSC_DECLARE_CUSTOM_GETTER(${getterHostFunctionName(type, accessor)});
-JSC_DEFINE_CUSTOM_GETTER(${getterHostFunctionName(type, accessor)}, (JSC::JSGlobalObject*, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(${getterHostFunctionName(type, accessor)}, (JSC::JSGlobalObject*${type.nodeInvalidThis ? " globalObject" : ""}, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
-    // DOMAttribute: JSC has checked the receiver's ClassInfo.
-    auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));
+${
+  type.nodeInvalidThis
+    ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
+    if (!thisObject) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+        ${cppThrowAsNode(type)}
+    }`
+    : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
+    auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
+}
     JSC::JSValue value = ${field}.get();
     return JSC::JSValue::encode(value ? value : JSC::${ifEmpty});
 }
@@ -1563,6 +1535,26 @@ ${getter.isStatic ? cppPrologue : cppSetterPrologue(type, getter)}
 `;
 }
 
+// Compiled code takes the empty value for the sign of an exception.
+const cppThrowIllegalInvocation = `return JSC::throwTypeError(globalObject, scope, "Illegal invocation"_s), JSC::EncodedJSValue {};`;
+
+function cppThrowAsNode(type: ClassType, how: ClassType["nodeInvalidThis"] = type.nodeInvalidThis): string {
+  return how === "illegalInvocation"
+    ? cppThrowIllegalInvocation
+    : `return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.className)});`;
+}
+
+function cppReturnForInvalidThis(type: ClassType, fn: FunctionDefinition): string {
+  const { invalidThis } = fn.signatures[0] as Method;
+  if (invalidThis === "undefined") return "return JSC::JSValue::encode(JSC::jsUndefined());";
+  if (invalidThis === "throwAsNode") return cppThrowAsNode(type, true);
+  if (invalidThis === "illegalInvocation") return cppThrowAsNode(type, invalidThis);
+  if (type.nodeInvalidThis) return cppThrowAsNode(type);
+  return type.webIDL
+    ? `return ${cppThrowThisTypeError(type, fn.name)};`
+    : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.className)}));`;
+}
+
 function cppGetter(type: ClassType, getter: Getter): string {
   const get = getterHostFunctionName(type, getter);
   const getSymbol = getterSymbolName(type, getter);
@@ -1582,7 +1574,15 @@ ${
     if (!thisObject) [[unlikely]] {
         ${getter.invalidThis === "undefined" ? "return JSC::JSValue::encode(JSC::jsUndefined());" : `${cppThrowThisTypeErrorOfAccessor(type, getter.name)};\n        return {};`}
     }`
-      : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
+      : type.privateMember
+        ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
+    if (!thisObject) [[unlikely]]
+        return ${cppThrowPrivateNameError(getter.privateMember === "method" ? type.className : (getter.privateMember ?? type.privateMember))};`
+        : type.nodeInvalidThis
+          ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
+    if (!thisObject) [[unlikely]]
+        ${getter.alsoOnPrototype ? "return JSC::JSValue::encode(JSC::jsBoolean(false));" : cppThrowAsNode(type)}`
+          : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
 }
 ${
@@ -1650,7 +1650,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
     const isReadOnly = !assignable && !(getter instanceof Getter && getter.ignoresAssignment);
     return row(
       getter.name,
-      `${isReadOnly ? "JSC::PropertyAttribute::ReadOnly | " : ""}JSC::PropertyAttribute::Custom${getter instanceof Getter && getter.looksLikeData ? "Value" : "Accessor"}${type.forBind || isStatic || (getter instanceof Getter && getter.invalidThis) ? "" : " | JSC::PropertyAttribute::DOMAttribute"}${attributes(getter instanceof Getter ? getter.configurable : undefined, getter.enumerable)}`,
+      `${isReadOnly ? "JSC::PropertyAttribute::ReadOnly | " : ""}JSC::PropertyAttribute::Custom${getter instanceof Getter && getter.looksLikeData ? "Value" : "Accessor"}${type.forBind || type.nodeInvalidThis || type.privateMember || isStatic || (getter instanceof Getter && getter.invalidThis) ? "" : " | JSC::PropertyAttribute::DOMAttribute"}${attributes(getter instanceof Getter ? getter.configurable : undefined, getter.enumerable)}`,
       `JSC::HashTableValue::GetterSetterType, ${pointer(isStatic, getter.name, isStatic ? getterSymbolName(type, getter) : getterHostFunctionName(type, getter), true)}, ${assignable ? pointer(isStatic, getter.name, setterHostFunctionName(type, getter), true) : "0"}`,
     );
   };
@@ -1663,7 +1663,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const builtinRow = (builtin: Builtin) =>
     row(
       builtin.name,
-      "JSC::PropertyAttribute::Builtin",
+      `JSC::PropertyAttribute::Builtin${type.enumerable ? "" : " | JSC::PropertyAttribute::DontEnum"}`,
       `JSC::HashTableValue::BuiltinGeneratorType, ${builtinCodeGenerator(builtin)}, ${builtin.length}`,
     );
   const constantRow = (constant: Constant) =>
@@ -1703,7 +1703,13 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
           ),
         ]
       : []),
-    ...rowsOf(type.protoMembers),
+    ...rowsOf(
+      type.protoMembers.toSpliced(
+        type.protoMembers.findLastIndex(member => member instanceof Getter) + 1,
+        0,
+        ...type.ownGetters.filter(getter => getter.alsoOnPrototype),
+      ),
+    ),
   ];
   const constructorRows = rowsOf(type.staticMembers);
   const table = (id: string, rows: string[]) =>
@@ -1744,10 +1750,19 @@ ${privateFunctions
       return `    prototype->putDirectWithoutTransition(vm, ${key}, prototype->getDirect(vm, ${identifier(target)}), static_cast<unsigned>(${flags}));\n`;
     })
     .join("")}${symbolFunctions
-    .map(
-      fn =>
-        `    prototype->putDirectWithoutTransition(vm, ${cppSymbol(fn.name)}, JSC::JSFunction::create(vm, globalObject, ${fn.length}, ${asciiLiteral((fn.signatures[0] as Method).functionName ?? `[${symbolDescription(fn.name)}]`)}, ${functionPointer(fn)}, JSC::ImplementationVisibility::Public), static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));\n`,
-    )
+    .map(fn => {
+      const { functionName, alsoUnderPrivateSymbol } = fn.signatures[0] as Method;
+      const create = `JSC::JSFunction::create(vm, globalObject, ${fn.length}, ${asciiLiteral(functionName ?? `[${symbolDescription(fn.name)}]`)}, ${functionPointer(fn)}, JSC::ImplementationVisibility::Public)`;
+      const put = (key: string, value: string) =>
+        `prototype->putDirectWithoutTransition(vm, ${key}, ${value}, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));`;
+      return alsoUnderPrivateSymbol === undefined
+        ? `    ${put(cppSymbol(fn.name), create)}\n`
+        : `    {
+        auto* function = ${create};
+        ${put(cppSymbol(fn.name), "function")}
+        ${put(`WebCore::builtinNames(vm).${alsoUnderPrivateSymbol}PrivateName()`, "function")}
+    }\n`;
+    })
     .join("")}${symbolBuiltins
     .map(
       builtin =>
@@ -1834,8 +1849,8 @@ ${finishPrototype}
     init.setStructure(${type.cpp}::createStructure(vm, globalObject, prototype));
 ${
   construct
-    ? `    init.setConstructor(Bun::Bindgen::JSClassConstructor::create(vm, globalObject, ${asciiLiteral(name)}, ${type.call ? recordedEntryPoint(classGuard, methodHostFunctionName(type, type.call)) : "Bun::Bindgen::callJSClassConstructor"}, ${type.illegalConstructor ? "Bun::Bindgen::illegalConstructor" : recordedEntryPoint(classGuard, `construct${name}`)}, ${construct.length}, ${span(`JS${name}ConstructorTableValues`, constructorRows)}, prototype${type.base ? `, Bun::Bindgen::constructorForClass<${type.base.cpp}>(globalObject)` : ""}));
-`
+    ? `    init.setConstructor(Bun::Bindgen::JSClassConstructor::create(vm, globalObject, ${asciiLiteral(name)}, ${type.call ? recordedEntryPoint(classGuard, methodHostFunctionName(type, type.call)) : "Bun::Bindgen::callJSClassConstructor"}, ${type.illegalConstructor ? "Bun::Bindgen::illegalConstructor" : recordedEntryPoint(classGuard, `construct${name}`)}, ${construct.length}, ${span(`JS${name}ConstructorTableValues`, type.staticAfterPrototype ? [] : constructorRows)}, prototype${type.base ? `, Bun::Bindgen::constructorForClass<${type.base.cpp}>(globalObject)` : ""}));
+${type.staticAfterPrototype ? `    Bun::reifyStaticPropertyTable(vm, ${type.cpp}::info(), JS${name}ConstructorTableValues, *init.constructor);\n` : ""}`
     : ""
 }}`
 }
@@ -1980,9 +1995,9 @@ JSC::JSValue ${cpp}::getConstructor(JSC::VM& vm, const JSC::JSGlobalObject* glob
 `;
 }
 
-/** The fields follow the struct of the base or the `JSC::JSDestructibleObject`, which is 24 bytes. */
-const offsetOfInternalField = ({ base }: ClassType, index: number): number =>
-  (base ? offsetAfterStruct(base) : 24) + 8 * index;
+/** The fields follow the struct of the base, the `JSC::JSDestructibleObject`, which is 24 bytes, or the `JSC::ErrorInstance`, which is 80. */
+const offsetOfInternalField = ({ base, errorData }: ClassType, index: number): number =>
+  (base ? offsetAfterStruct(base) : errorData ? 80 : 24) + 8 * index;
 const offsetOfPayload = ({ structOwner }: ClassType) =>
   offsetOfInternalField(structOwner, structOwner.internalFields.length);
 /** Of what the C++ class declares: a struct without a `structSize` comes after it. */
@@ -2091,8 +2106,8 @@ ${takeThis}${cppThrowIfArgumentsMissing(fn.signatures[0])}${indent(cppDispatch(f
 }
 
 function creatorOf(fn: FunctionDefinition): string {
-  if (fn.replacesBoundFunction) return "createBoundFunctionReplacement";
-  return fn.namedAsBound ? "createFunctionNamedAsBound" : "createFunction";
+  if (fn.hiddenInStackTraces) return "createFunctionHiddenInStackTraces";
+  return fn.replacesBoundFunction ? "createBoundFunctionReplacement" : "createFunction";
 }
 
 function cppSourceForFunction(fn: FunctionDefinition, guard: Guard | null): string {

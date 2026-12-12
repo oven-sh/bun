@@ -651,6 +651,12 @@ fn build_package_json(
 // scanner-entry.d.ts is NOT included in the build (type definitions only)
 const SCANNER_ENTRY_SOURCE: &[u8] = include_bytes!("./scanner-entry.ts");
 
+/// Whether `script`, the value of `-e`, is what runs a scanner.
+pub fn is_entry(script: &[u8]) -> bool {
+    strings::index_of(SCANNER_ENTRY_SOURCE, b"__SCANNER_MODULE__")
+        .is_some_and(|end| script.starts_with(&SCANNER_ENTRY_SOURCE[..end]))
+}
+
 fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
     let index = strings::index_of(source, placeholder).expect("placeholder in scanner-entry.ts");
     [&source[..index], with, &source[index + placeholder.len()..]].concat()

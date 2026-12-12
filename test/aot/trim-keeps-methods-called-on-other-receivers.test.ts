@@ -9,7 +9,7 @@ import { describe, test } from "./supported";
 // The program never creates an instance, and no two calls of a program are on classes of one feature, so the call is the only use of the feature that the build sees.
 const programs = [
   [
-    `Blob.prototype.text.call({})`,
+    `Blob.prototype.stream.call({})`,
     `Headers.prototype.get.call({}, "a")`,
     `TextDecoder.prototype.decode.call({})`,
     `Bun.Glob.prototype.match.call({}, "a")`,

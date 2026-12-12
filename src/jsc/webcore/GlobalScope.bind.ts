@@ -14,6 +14,7 @@ export const GlobalScope = b.class({
     eventTarget: b.instance(() => EventTarget),
     environmentData: b.any,
     entryEvaluatedHook: b.object,
+    errorReporter: b.callable,
     stdioPorts: b.object,
     parentPort: b.instance(() => MessagePort),
     requestParamsPrototype: b.object,
@@ -26,6 +27,10 @@ export const GlobalScope = b.class({
     setOnerror: { args: { value: b.any }, throws: true, ...ofRealm },
     /** An object, or `undefined`. */
     stdioPorts: { returns: b.any, ...ofRealm },
+    /** That of `node:worker_threads`. */
+    threadId: { returns: b.u32, ...ofRealm },
+    /** `--experimental-web-worker` has started this thread. */
+    isOfExperimentalWebWorker: { returns: b.bool, ...ofRealm },
   },
 });
 

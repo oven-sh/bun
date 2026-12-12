@@ -1,0 +1,23 @@
+# const made = new Blob(); made.constructor = given; const kept = made.constructor; new kept();
+# A control of the-constructor-of-a-blob-is-blob-or-file.ir.
+# RUN: link lookups variables mechanisms=all
+# CHECK-NOT: variable g0 proven=
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="kept" module=m0 declared={type=anything|absent} flags=[IsImmutable]
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="Blob" [isFreeName]
+    v2 = Convert v1 declared={type=builtin(Blob) flags=[IsExpected]}
+    v3 = String string="m"
+    v4 = Construct v2
+    v5 = PropGet v0 key="given" [isFreeName]
+    PropSet v4, v5 key="constructor"
+    v7 = PropGet v4 key="constructor"
+    v8 = Construct v7
+    PutModuleVariable v7 variable=g0
+    v10 = Undefined
+    Return v10
+}

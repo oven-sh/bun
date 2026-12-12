@@ -81,10 +81,21 @@ fn read_iterable<'a>(
     error_for_primitive: fn(&JsHeap<'a>) -> Error<'a>,
     list: List<'_, 'a>,
 ) -> Result<'a, ()> {
+    let error_for_other = |heap: &JsHeap<'a>| not_iterable(heap, name);
+    read_iterable_or(cx, value, &error_for_other, &error_for_primitive, list)
+}
+
+fn read_iterable_or<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    error_for_other: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
+    error_for_primitive: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
+    list: List<'_, 'a>,
+) -> Result<'a, ()> {
     if read_plain_array(value, list) {
         return Ok(());
     }
-    let missing = |cx: &JsScope<'a>| not_iterable(&cx.heap, name);
+    let missing = |cx: &JsScope<'a>| error_for_other(&cx.heap);
     let iterable = value.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
     let method = iterable.get(cx, BuiltinName::iterator)?.as_callable();
     let iterator = method.ok_or_else(|| missing(cx))?.call(cx, iterable, &[])?;
@@ -117,14 +128,34 @@ fn read_member<'a>(
     read_iterable(cx, transfer, "options.transfer", error_for_primitive, list)
 }
 
-/// `StructuredSerializeOptions`, which is neither `undefined` nor `null`, as for all that follow.
-pub(super) fn read_options<'a>(
+/// The second argument of `structuredClone()`, with the errors of Node. It is neither `undefined` nor `null`, as for all that follow.
+pub(super) fn read_for_structured_clone<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
     list: List<'_, 'a>,
 ) -> Result<'a, ()> {
-    let options = options.downcast().ok_or_else(|| type_error(&cx.heap))?;
-    read_member(cx, options, type_error, list)
+    let error = |heap: &JsHeap<'a>, what: core::fmt::Arguments<'_>| {
+        let message = format_args!("Failed to execute 'structuredClone': {what}");
+        heap.error_with_code(ErrorCode::INVALID_ARG_TYPE, message)
+    };
+    let Some(options) = options.downcast::<JSObject>() else {
+        let what = format_args!("Options cannot be converted to a dictionary");
+        return Err(error(&cx.heap, what));
+    };
+    let transfer = options.get_named(cx, "transfer")?;
+    if transfer.is_undefined() {
+        return Ok(());
+    }
+    let error_for_other = |heap: &JsHeap<'a>| {
+        let what = format_args!("transfer in Options cannot be converted to sequence.");
+        error(heap, what)
+    };
+    let error_for_primitive = |heap: &JsHeap<'a>| {
+        let index = list.len();
+        let what = format_args!("transfer in Options[{index}] is not an object.");
+        error(heap, what)
+    };
+    read_iterable_or(cx, transfer, &error_for_other, &error_for_primitive, list)
 }
 
 /// The second argument of `port.postMessage()`.
@@ -147,32 +178,25 @@ pub(super) fn read_for_port<'a>(
     }
 }
 
-/// The second argument of `worker.postMessage()`.
+/// The second argument of `worker.postMessage()` and of the global `postMessage()`.
 pub(super) fn read_for_worker<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     list: List<'_, 'a>,
 ) -> Result<'a, ()> {
-    if value.is_iterable(cx)? {
-        return read_sequence(cx, value, list);
+    if read_plain_array(value, list) {
+        return Ok(());
     }
-    let options = value.downcast::<JSObject>();
-    let options = options.ok_or_else(|| type_error(&cx.heap))?;
-    match options.get_named_if_exists(cx, "transfer")? {
-        Some(transfer) => read_sequence(cx, transfer, list),
-        None => Ok(()),
+    let object = value.downcast::<JSObject>();
+    let object = object.ok_or_else(|| type_error(&cx.heap))?;
+    let method = object.get(cx, BuiltinName::iterator)?;
+    if method.is_undefined_or_null() {
+        return read_member(cx, object, type_error, list);
     }
-}
-
-/// The second argument of the global `postMessage()`.
-pub(super) fn read_for_global_scope<'a>(
-    cx: &mut JsScope<'a>,
-    value: JsLocal<'a>,
-    list: List<'_, 'a>,
-) -> Result<'a, ()> {
-    if value.is_iterable(cx)? {
-        read_sequence(cx, value, list)
-    } else {
-        read_options(cx, value, list)
-    }
+    let message = format_args!("Symbol.iterator property should be callable");
+    let method = (method.as_callable()).ok_or_else(|| cx.heap.type_error(message))?;
+    Ok(object.try_for_each_with(cx, method, |cx, item| {
+        (item.downcast().map(|it| list.push(it)))
+            .ok_or_else(|| type_error(&cx.heap).into_js_error(cx.global()))
+    })?)
 }

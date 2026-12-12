@@ -213,7 +213,7 @@ impl IdCursor<'_> {
             Some(_) => Err(ModuleInfoError::BadModuleInfo),
         }
     }
-    /// A fetch-parameter slot: kinds 0..=3 are constants, 4 reads a string id.
+    /// A fetch-parameter slot: kind 4 reads a string id, the others are constants.
     #[inline]
     pub fn next_fetch(&mut self, kind: u8) -> Result<FetchParameters, ModuleInfoError> {
         Ok(match kind {
@@ -225,6 +225,7 @@ impl IdCursor<'_> {
                 id if id.0 < self.count => FetchParameters(id.0),
                 _ => return Err(ModuleInfoError::BadModuleInfo),
             },
+            5 => FetchParameters::Source,
             _ => return Err(ModuleInfoError::BadModuleInfo),
         })
     }

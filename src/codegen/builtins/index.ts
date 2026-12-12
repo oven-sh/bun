@@ -161,6 +161,11 @@ export async function generate(options: GenerateOptions, handedOver?: Found): Pr
     engineFiles: engine.engineFiles,
     syntaxUses: found.syntaxUses,
   });
+  // The compiler rehearses modules in a realm of the engine alone, on a thread that has no global object of Bun.
+  for (const builtinClass of model.classes) {
+    if (builtinClass.origin !== "Host" || builtinClass.prototypeCppExpression === null) continue;
+    builtinClass.prototypeCppExpression = `globalObject ? ${builtinClass.prototypeCppExpression} : nullptr`;
+  }
   describeCallsRemovableByName(model, features);
 
   const {

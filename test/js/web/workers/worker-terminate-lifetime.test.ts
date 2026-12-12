@@ -1668,15 +1668,37 @@ describe.concurrent("a worker that ends in a listener", () => {
   const places = [
     ["the listener", `const listen = (target, type, end) => target.addEventListener(type, end);`],
     [
-      "the handler of what it throws",
+      "the handler of what an observer throws in it",
       `const listen = (target, type, end) => {
          process.on("uncaughtException", end);
-         target.addEventListener(type, () => {
+         const observer = new PerformanceObserver(() => {
            throw new Error("thrown");
          });
+         performance.mark("a");
+         target.addEventListener(type, () => observer.observe({ type: "mark", buffered: true }));
        };`,
     ],
   ];
+  const ways = [
+    [
+      "dispatchEvent()",
+      `const it = new EventTarget(), target = it, fire = () => it.dispatchEvent(new Event("abort"));`,
+    ],
+    ["abort()", `const it = new AbortController(), target = it.signal, fire = () => it.abort();`],
+  ];
+  const exitOfWorker = (setup: string) => {
+    const worker = `
+      const ran = require("node:worker_threads").workerData;
+      ${setup}
+      listen(target, "abort", () => (ran[0]++, process.exit(3)));
+      target.addEventListener("abort", () => ran[1]++);
+      fire();
+      ran[2]++;`;
+    return run(`
+      const workerData = new Int32Array(new SharedArrayBuffer(12));
+      new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true, workerData })
+        .on("exit", code => console.log("exit", code, workerData.join()));`);
+  };
 
   test.each(places)(
     "terminate() in %s ends a loop around dispatchEvent()",
@@ -1697,29 +1719,24 @@ describe.concurrent("a worker that ends in a listener", () => {
     timeout,
   );
 
-  test.each(
-    [
-      [
-        "dispatchEvent()",
-        `const it = new EventTarget(), target = it, fire = () => it.dispatchEvent(new Event("abort"));`,
-      ],
-      ["abort()", `const it = new AbortController(), target = it.signal, fire = () => it.abort();`],
-    ].flatMap(([name, setup]) => places.map(([place, listen]) => [place, name, listen + setup])),
-  )(
+  test.each(ways.flatMap(([name, setup]) => places.map(([place, listen]) => [place, name, listen + setup])))(
     "process.exit() in %s ends the script that called %s",
     async (_, __, setup) => {
-      const worker = `
-        const ran = require("node:worker_threads").workerData;
-        ${setup}
-        listen(target, "abort", () => (ran[0]++, process.exit(3)));
-        target.addEventListener("abort", () => ran[1]++);
-        fire();
-        ran[2]++;`;
-      const result = await run(`
-        const workerData = new Int32Array(new SharedArrayBuffer(12));
-        new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true, workerData })
-          .on("exit", code => console.log("exit", code, workerData.join()));`);
-      expect(result).toEqual({ stdout: "exit 3 1,0,0\n", stderr: "", exitCode: 0 });
+      expect(await exitOfWorker(setup)).toEqual({ stdout: "exit 3 1,0,0\n", stderr: "", exitCode: 0 });
+    },
+    timeout,
+  );
+
+  test.each(ways)(
+    "process.exit() in the handler of what it throws comes after the script that called %s",
+    async (_, setup) => {
+      const listen = `const listen = (target, type, end) => {
+        process.on("uncaughtException", end);
+        target.addEventListener(type, () => {
+          throw new Error("thrown");
+        });
+      };`;
+      expect(await exitOfWorker(listen + setup)).toEqual({ stdout: "exit 3 1,1,1\n", stderr: "", exitCode: 0 });
     },
     timeout,
   );

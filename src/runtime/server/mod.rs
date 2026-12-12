@@ -459,6 +459,11 @@ impl DispatchedRequest<'_> {
 }
 
 impl<const SSL: bool> NewServer<SSL> {
+    #[cfg(not(windows))]
+    pub(crate) fn listener_fd(&self) -> Option<bun_sys::Fd> {
+        self.listener.get().as_ref().map(|listener| listener.fd())
+    }
+
     pub(crate) const HAS_H3: bool = SSL;
 
     // ── raw-field accessors ──────────────────────────────────────────────────
@@ -1084,7 +1089,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 server_config::Address::Unix(path) if self.config.get().listen_fd.is_none() => {
                     let bytes = path.as_bytes();
                     if !bytes.is_empty() && bytes[0] != 0 {
-                        let _ = bun_sys::unlink(path.as_zstr());
+                        bun_sys::permission::unlink_socket(path.as_zstr());
                     }
                 }
                 server_config::Address::Unix(_) | server_config::Address::Tcp { .. } => {}

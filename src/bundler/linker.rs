@@ -59,6 +59,7 @@ mod hardcoded_module {
             target,
             bun_resolve_builtins::Cfg {
                 rewrite_jest_for_tests: opts.rewrite_jest_for_tests,
+                is_for_runtime: true,
             },
         )
         .map(|a| Alias {
@@ -130,6 +131,8 @@ impl Linker {
     /// `import_path_format` is a runtime arg rather than a const generic —
     /// `options::ImportPathFormat` doesn't derive `ConstParamTy`, and the
     /// crate doesn't enable `adt_const_params`.
+    ///
+    /// The hooks of `node:module` get the names of builtin modules as they are written.
     pub fn link<const IGNORE_RUNTIME: bool, const IS_BUN: bool>(
         log: &Log,
         options: &BundleOptions<'_>,
@@ -137,6 +140,7 @@ impl Linker {
         result: &mut ParseResult,
         origin: &URL<'_>,
         import_path_format: ImportPathFormat,
+        has_module_hooks: bool,
     ) -> crate::Result<()> {
         let (target, rewrite_jest_for_tests) = (options.target, options.rewrite_jest_for_tests);
 
@@ -196,7 +200,8 @@ impl Linker {
                                 continue;
                             }
                             // The `module.import` tracing channel publishes it as it is written.
-                            if replacement.node_builtin && import_record.kind == ImportKind::Dynamic
+                            if replacement.node_builtin
+                                && (import_record.kind == ImportKind::Dynamic || has_module_hooks)
                             {
                                 continue;
                             }
@@ -208,6 +213,13 @@ impl Linker {
                             continue;
                         }
                         if strings::starts_with(import_record.path.text, b"node:") {
+                            if has_module_hooks
+                                || (import_record.path.text.starts_with(b"node:internal/")
+                                    && bun_options_types::node_module_flags::EXPOSE_INTERNALS
+                                        .load(core::sync::atomic::Ordering::Relaxed))
+                            {
+                                continue;
+                            }
                             // if a module is not found here, it is not found at
                             // all so we can just disable it
                             if Self::when_module_not_found::<IS_BUN>(

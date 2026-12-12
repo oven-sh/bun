@@ -12,16 +12,34 @@ STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSClassConstructor, InternalFunction);
 STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(JSClassConstructor);
 static_assert(Counts::maxCellSize <= MarkedSpace::largeCutoff);
 
-NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize)
+NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize, const HeapCellType& (*cellType)())
 {
+    using CellType = WebCore::SubspaceForInit::CellType;
     return WebCore::subspaceForImplSlow(
         vm,
-        WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, WebCore::SubspaceForInit::CellType::Destructible, false },
+        WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, cellType ? CellType::Custom : CellType::Destructible, false },
         WebCore::SubspaceSlots {
             OBJECT_OFFSETOF(WebCore::ExtendedDOMClientIsoSubspaces, m_clientSubspaceForBindgenClass) + classIndex * sizeof(GCClient::IsoSubspace*),
             OBJECT_OFFSETOF(WebCore::ExtendedDOMIsoSubspaces, m_subspaceForBindgenClass) + classIndex * sizeof(IsoSubspace*),
         },
-        nullptr);
+        cellType);
+}
+
+bool JSErrorWrapper::captureStack(VM& vm, bool isConstructing)
+{
+    JSCell* subclassCaller = nullptr;
+    if (isConstructing && vm.topCallFrame->newTarget() != vm.topCallFrame->jsCallee())
+        subclassCaller = vm.topCallFrame->newTarget().asCell();
+    Base::finishCreation(vm, String(), JSValue(), nullptr, TypeNothing, !isConstructing, subclassCaller);
+    return m_returnAddresses || (m_stackTrace && !m_stackTrace->isEmpty());
+}
+
+void JSErrorWrapper::addStackHeader(const String& header)
+{
+    String stack = tryMakeString(header, m_stackString);
+    Locker locker { cellLock() };
+    m_stackString = stack.isNull() ? header : stack;
+    m_stackStringIsFramesOnly = false;
 }
 
 void analyzeInternalField(JSCell* cell, HeapAnalyzer& analyzer, JSValue field, ASCIILiteral name)

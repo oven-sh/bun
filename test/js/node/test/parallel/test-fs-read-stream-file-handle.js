@@ -129,7 +129,7 @@ fs.promises.open(file, 'r').then((handle) => {
     });
   }
   return handle.close();
-}).then(common.mustCall()).catch(console.error);
+}).then(common.mustCall());
 
 // Custom abort reason test
 fs.promises.open(file, 'r').then((handle) => {

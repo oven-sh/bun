@@ -66,7 +66,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     }
 #endif
 
-    // JSC::StackFrame has no receiver, so getThis() is always undefined.
+    // The receiver of a frame serves its names only: getThis() is always undefined.
     m_thisValue.set(vm, this, JSC::jsUndefined());
     if (isStrictFrame) {
         m_flags |= static_cast<unsigned int>(Flags::IsStrict);
@@ -87,6 +87,30 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
 
     m_functionName.set(vm, this, stackFrame.functionName());
     m_sourceURL.set(vm, this, stackFrame.sourceURL());
+    if (JSC::Options::useReceiverInStackTrace()) [[unlikely]] {
+        auto names = frameNames(vm, frame);
+        auto stringOrNull = [&](const String& string) { return string.isEmpty() ? jsNull() : JSValue(jsString(vm, string)); };
+        m_typeName.set(vm, this, stringOrNull(names.typeName));
+        m_methodName.set(vm, this, stringOrNull(names.methodName));
+        m_displayName.set(vm, this, jsString(vm, names.displayName));
+        m_isEngineBuiltin = names.isEngineBuiltin;
+        if (!frame.codeBlock() && !names.promiseIndex && names.typeName.isNull())
+            m_functionName.set(vm, this, jsString(vm, names.displayName));
+        m_promiseIndex = names.promiseIndex;
+        if (!names.evalOrigin.isNull()) {
+            m_evalOrigin.set(vm, this, jsString(vm, names.evalOrigin));
+            m_flags |= static_cast<unsigned int>(Flags::IsEval);
+            if (names.displayName == "eval"_s)
+                m_functionName.set(vm, this, m_displayName.get());
+        } else if (!names.sourceURL.isNull()) {
+            m_sourceURL.set(vm, this, jsString(vm, names.sourceURL));
+            m_hasNamedItsSource = true;
+        }
+        if (names.promiseIndex) {
+            m_functionName.set(vm, this, m_methodName.get());
+            m_flags |= static_cast<unsigned int>(Flags::IsAsync);
+        }
+    }
     m_sourceID = stackFrame.sourceID();
 #if ENABLE(AOT)
     m_compiledModule = stackFrame.compiledModule();
@@ -106,7 +130,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     if (stackFrame.isConstructor()) {
         m_flags |= static_cast<unsigned int>(Flags::IsConstructor);
     }
-    if (isCompiled ? isCompiledHiddenBuiltin || !frame.hasLineAndColumnInfo() : !executable) {
+    if (isCompiled ? isCompiledHiddenBuiltin || !frame.hasLineAndColumnInfo() : !executable && !m_promiseIndex) {
         m_flags |= static_cast<unsigned int>(Flags::IsNative);
     }
     if (stackFrame.isAsync()) {
@@ -122,6 +146,10 @@ void CallSite::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisCallSite->m_thisValue);
     visitor.append(thisCallSite->m_function);
     visitor.append(thisCallSite->m_functionName);
+    visitor.append(thisCallSite->m_typeName);
+    visitor.append(thisCallSite->m_methodName);
+    visitor.append(thisCallSite->m_displayName);
+    visitor.append(thisCallSite->m_evalOrigin);
     visitor.append(thisCallSite->m_sourceURL);
 }
 JSC_DEFINE_HOST_FUNCTION(nativeFrameForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -137,7 +165,7 @@ JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)
     return JSC::JSFunction::create(vm, globalObject, 1, "nativeFrameForTesting"_s, nativeFrameForTesting, ImplementationVisibility::Public);
 }
 
-void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb)
+void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb, bool namesAnonymousFunctions)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = jsUndefined();
@@ -155,13 +183,28 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         functionName = myFunctionName->getString(globalObject);
         RETURN_IF_EXCEPTION(scope, );
     } else if (m_flags & (static_cast<unsigned int>(Flags::IsFunction) | static_cast<unsigned int>(Flags::IsEval))) {
-        functionName = "<anonymous>"_s;
+        if (namesAnonymousFunctions || isConstructor() || isNative() || thisValue.isObject())
+            functionName = "<anonymous>"_s;
     }
 
     std::optional<OrdinalNumber> column = columnNumber().zeroBasedInt() >= 0 ? std::optional(columnNumber()) : std::nullopt;
     std::optional<OrdinalNumber> line = lineNumber().zeroBasedInt() >= 0 ? std::optional(lineNumber()) : std::nullopt;
 
-    if (functionName.length() > 0) {
+    if (m_displayName) [[unlikely]] {
+        functionName = m_displayName->getString(globalObject);
+        RETURN_IF_EXCEPTION(scope, );
+        if (isAsync() && !m_promiseIndex)
+            sb.append("async "_s);
+        sb.append(functionName);
+        if (m_promiseIndex) {
+            sb.append(" (index "_s, *m_promiseIndex, ')');
+            return;
+        }
+        if (m_isEngineBuiltin) {
+            sb.append(functionName.isEmpty() ? "<anonymous>"_s : " (<anonymous>)"_s);
+            return;
+        }
+    } else if (functionName.length() > 0) {
 
         if (isConstructor()) {
             sb.append("new "_s);
@@ -183,7 +226,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         sb.append(functionName);
     }
 
-    if (isNative()) {
+    if (isNative() && !m_hasNamedItsSource) {
         if (functionName.length() > 0) {
             sb.append(" ("_s);
         }
@@ -195,7 +238,11 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         if (functionName.length() > 0) {
             sb.append(" ("_s);
         }
-        if (!mySourceURL || mySourceURL->length() == 0) {
+        if (m_evalOrigin) [[unlikely]] {
+            String origin = m_evalOrigin->getString(globalObject);
+            RETURN_IF_EXCEPTION(scope, );
+            sb.append(origin, ", <anonymous>"_s);
+        } else if (!mySourceURL || mySourceURL->length() == 0) {
             sb.append("unknown"_s);
         } else {
             String url = mySourceURL->getString(globalObject);

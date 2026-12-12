@@ -213,7 +213,7 @@ describe.concurrent("fetch() early rejections are reported when unhandled", () =
     [
       "already aborted signal",
       `fetch("http://127.0.0.1:1/", { signal: AbortSignal.abort() })`,
-      "The operation was aborted",
+      "This operation was aborted",
     ],
     [
       "s3: request signing fails",

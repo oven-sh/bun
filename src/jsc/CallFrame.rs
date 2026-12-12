@@ -76,6 +76,7 @@ impl<'a> ArgumentsSlice<'a> {
         }
     }
 
+    #[inline]
     pub fn eat(&mut self) {
         if self.remaining().is_empty() {
             return;

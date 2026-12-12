@@ -7,13 +7,12 @@ use bun_core::StackCheck;
 use super::format::Text;
 use super::table::{Addresses, Identities};
 use super::value::{Class, Kind};
-use super::{Failure, LONG_STRING, Result, poll};
+use super::{Failure, LONG_STRING, Result, poll, transferable};
 use crate::bindgen::{
     Collection, DirectValue, Fresh, FreshIfFillable, JsHeap, JsLocal, OrdinaryElements,
 };
 use crate::js_final_object::{InlineSlots, Listing, Shape};
 use crate::js_map::JSMapOrSetIterator;
-use crate::webcore::DOMException;
 use crate::{
     JSArray, JSArrayBuffer, JSArrayBufferView, JSFinalObject, JSObject, JSString, JSValue,
     MarkedList, MarkedValues,
@@ -227,7 +226,8 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
 
     #[inline]
     fn check_cloneable(&self, object: JsLocal<'a, JSObject>) -> Result<()> {
-        if object.is_marked_as_uncloneable(self.heap) {
+        if object.is_marked_as_uncloneable(self.heap) || transferable::is_marked(self.heap, object)
+        {
             return Err(GAVE_UP);
         }
         Ok(())
@@ -398,11 +398,6 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                 self.check_cloneable(source)?;
                 let copy = match Class::of(source) {
                     Class::Date(time) => heap.create_date(time),
-                    Class::DomException(exception) => {
-                        let message = DOMException::message(exception, heap);
-                        let name = DOMException::name(exception, heap);
-                        (DOMException::create(heap, message, name).as_value()).as_value()
-                    }
                     Class::Boxed(value) => self.copy_value(value)?.to_object(heap)?.as_value(),
                     _ => return Err(GAVE_UP),
                 };

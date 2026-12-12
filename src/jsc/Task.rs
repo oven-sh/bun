@@ -13,6 +13,7 @@
 //! 3. Add a match arm in `bun_runtime::dispatch::run_task` (and `__bun_release_task_unrun`).
 
 use crate::event_loop::Stopped;
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JsError};
 
 // ─── Task / TaskTag / Taskable ───────────────────────────────────────────────
@@ -34,13 +35,30 @@ pub use bun_event_loop::{Task, TaskTag, Taskable, task_tag};
 /// `has_exception()`, or this fold runs beneath script) is taken now if no script is left to unwind.
 #[cold]
 pub fn report_error_or_terminate(global: &JSGlobalObject, proof: JsError) -> Result<(), Stopped> {
+    fold(global, proof, VirtualMachine::uncaught_exception)
+}
+
+/// `report_error_or_terminate` for a caller that goes on after the report (see
+/// `VirtualMachine::uncaught_exception_keep_alive`).
+#[cold]
+pub fn report_error_or_terminate_keep_alive(
+    global: &JSGlobalObject,
+    proof: JsError,
+) -> Result<(), Stopped> {
+    fold(global, proof, VirtualMachine::uncaught_exception_keep_alive)
+}
+
+type Report = fn(&VirtualMachine, &JSGlobalObject, crate::JSValue, bool) -> bool;
+
+#[inline]
+fn fold(global: &JSGlobalObject, proof: JsError, report: Report) -> Result<(), Stopped> {
     let ex = global.take_exception(proof);
     if ex.is_termination_exception() {
         crate::top_exception_scope::thrown(global);
         return Err(Stopped);
     }
     let vm = global.bun_vm();
-    let _ = vm.uncaught_exception(global, ex, false);
+    let _ = report(vm, global, ex, false);
     if vm.is_shutting_down() {
         return Ok(());
     }

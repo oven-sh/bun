@@ -76,7 +76,7 @@ function warnOnDeactivatedColors(env: Record<string, string | undefined>) {
   }
 }
 
-function getColorDepth(env: Record<string, string | undefined>) {
+function getColorDepth(env: Record<string, string | undefined> = process.env) {
   const FORCE_COLOR = env.FORCE_COLOR;
   // Use level 0-3 to support the same levels as `chalk` does. This is done for
   // consistency throughout the ecosystem.

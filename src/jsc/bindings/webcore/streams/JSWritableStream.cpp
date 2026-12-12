@@ -36,6 +36,8 @@ static JSC_DECLARE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_abort);
 static JSC_DECLARE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_close);
 static JSC_DECLARE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_getWriter);
 static JSC_DECLARE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_locked);
+static JSC_DECLARE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_nodeWritable);
+static JSC_DECLARE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_nodeErrored);
 static JSC_DECLARE_HOST_FUNCTION(jsWritableStreamPrototype_inspectCustom);
 
 using JSWritableStreamPrototype = JSDOMPrototype<JSWritableStream>;
@@ -72,7 +74,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSWritableStreamConstruc
     if (underlyingSink.isUndefined())
         underlyingSink = jsNull();
     else if (!underlyingSink.isObject())
-        return throwVMTypeError(lexicalGlobalObject, scope, "WritableStream constructor takes an object as first argument"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "WritableStream constructor takes an object as first argument"_s);
 
     // WebIDL converts the strategy ARGUMENT before the constructor steps convert the sink.
     auto strategy = convertQueuingStrategyDict(lexicalGlobalObject, callFrame->argument(1));
@@ -85,7 +87,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSWritableStreamConstruc
     auto sink = convertUnderlyingSinkDict(lexicalGlobalObject, underlyingSink);
     RETURN_IF_EXCEPTION(scope, {});
     if (sink.hasType)
-        return throwVMRangeError(lexicalGlobalObject, scope, "The underlying sink's 'type' property is reserved and must not be present"_s);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE_RangeError, "The underlying sink's 'type' property is reserved and must not be present"_s);
 
     initializeWritableStream(stream);
     auto* sizeAlgorithm = extractSizeAlgorithm(strategy);
@@ -142,6 +144,11 @@ template<> void JSWritableStreamPrototype::finishCreation(VM& vm)
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSWritableStream::info(), JSWritableStreamPrototypeTableValues, *this);
+
+    const auto nodeStreamStateAttributes = JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly;
+    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.writable"_s)), CustomGetterSetter::create(vm, jsWritableStreamPrototypeGetter_nodeWritable, nullptr), nodeStreamStateAttributes);
+    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.errored"_s)), CustomGetterSetter::create(vm, jsWritableStreamPrototypeGetter_nodeErrored, nullptr), nodeStreamStateAttributes);
+
     Bun::WebStreams::installInspectCustom(vm, this, jsWritableStreamPrototype_inspectCustom);
     Bun::putToStringTagWithoutTransition(vm, this, info());
 }
@@ -251,6 +258,26 @@ void JSWritableStream::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
 
 // Prototype host functions
 
+JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_nodeWritable, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(thisValue));
+    if (!stream) [[unlikely]]
+        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "WritableStream"_s);
+    return JSValue::encode(jsBoolean(stream->m_state == WritableStreamState::Writable));
+}
+
+JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_nodeErrored, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(thisValue));
+    if (!stream) [[unlikely]]
+        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "WritableStream"_s);
+    return JSValue::encode(jsBoolean(stream->m_state == WritableStreamState::Errored));
+}
+
 JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_locked, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -267,7 +294,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_abort, (JSGlobalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "WritableStream.prototype.abort can only be called on a WritableStream"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStream"_s))));
     if (isWritableStreamLocked(stream))
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Cannot abort a locked WritableStream"_s))));
     auto* promise = writableStreamAbort(lexicalGlobalObject, stream, callFrame->argument(0));
@@ -281,7 +308,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_close, (JSGlobalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "WritableStream.prototype.close can only be called on a WritableStream"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type WritableStream"_s))));
     if (isWritableStreamLocked(stream))
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Cannot close a locked WritableStream"_s))));
     if (writableStreamCloseQueuedOrInFlight(stream))

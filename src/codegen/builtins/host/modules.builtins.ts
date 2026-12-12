@@ -337,6 +337,7 @@ export default b.declarations(
       filename: b.property(b.string, constantUnlessWritten),
       path: b.property(b.string, constantUnlessWritten),
       loaded: b.property(b.bool, constantUnlessWritten),
+      isPreloading: b.property(b.bool),
       paths: b.property(b.any),
       // The graph of requests says which module objects these two lead to.
       parent: b.property(b.union(moduleObject, b.null)),
@@ -403,9 +404,10 @@ export default b.declarations(
   // The setter of each keeps what is stored and the getter answers it, so both read and write as a property does: followStoredLoaderFunctionsOfCommonJS() in AOTFlowRulesCommonJS.cpp finds what the program has stored in the cell.
   b.static("node:module._resolveFilename", b.property(b.any)),
   b.static("node:module.runMain", b.property(b.any)),
+  b.static("node:module._stat", b.property(b.any)),
   b.static("node:module._cache", b.property(moduleCache)),
   b.static("node:module._extensions", b.property(moduleExtensions)),
-  // It returns undefined and converts nothing.
+  // In compiled code it returns undefined and converts nothing.
   b.static("node:module._load", { ...loadsModule, readsStateBeforeConversions: true }),
   // nodeModuleWrapper in NodeModuleModule.cpp keeps nothing: every read calls getWrapperArrayProxy, which makes a proxy of a new array.
   b.static("node:module.wrapper", {
@@ -460,14 +462,28 @@ export default b.declarations(
     uses: { name: b.inspected },
     implementation: b.generic,
   }),
-  ["_preloadModules", "register", "syncBuiltinESMExports"].flatMap(name => b.fn(`node:module.${name}`, doesNothing)),
+  // `findSourceMap`, `register` and `syncBuiltinESMExports` do nothing in compiled code.
+  ["_preloadModules", "findSourceMap", "register", "syncBuiltinESMExports"].flatMap(name =>
+    b.fn(`node:module.${name}`, doesNothing),
+  ),
+  // In compiled code they throw.
+  ["findPackageJSON", "stripTypeScriptTypes"].flatMap(name =>
+    b.fn(`node:module.${name}`, {
+      args: { argument: b.any.optional },
+      returns: b.undefined,
+      capability: "heap",
+      throws: true,
+      uses: { argument: b.inspected },
+      implementation: b.generic,
+    }),
+  ),
   b.fn("node:module.enableCompileCache", {
     args: { options: b.any.optional },
     returns: b.plainData.fresh,
     capability: "js",
     throws: true,
     runsOnlyOperandCode: true,
-    uses: { options: b.optionBag(["directory", "portable"]) },
+    uses: { options: b.optionBag(["directory", "portable", "readOnly"]) },
     reads: externalState,
     writes: externalState,
     implementation: b.generic,
@@ -485,6 +501,23 @@ export default b.declarations(
     reads: externalState,
     implementation: b.generic,
   }),
+  // One frozen object without a prototype, until the switch is set again.
+  b.fn("node:module.getSourceMapsSupport", {
+    returns: b.object,
+    capability: "heap",
+    reads: externalState,
+    implementation: b.generic,
+  }),
+  b.fn("node:module.setSourceMapsSupport", {
+    args: { enabled: b.any.optional, options: b.any.optional },
+    returns: b.undefined,
+    capability: "js",
+    throws: true,
+    runsOnlyOperandCode: true,
+    uses: { enabled: b.inspected, options: b.optionBag(["nodeModules", "generatedCode"]) },
+    writes: externalState,
+    implementation: b.generic,
+  }),
   // It converts its operand to a string and puts fixed text around it.
   b.fn("node:module.wrap", {
     args: { script: b.any.optional },
@@ -493,14 +526,6 @@ export default b.declarations(
     throws: true,
     runsOnlyOperandCode: true,
     uses: { script: [b.runs("ToPrimitive")] },
-    implementation: b.generic,
-  }),
-  b.fn("node:module.findSourceMap", {
-    args: { path: b.any.optional },
-    returns: b.union(b.instance("SourceMap"), b.undefined).fresh,
-    capability: "heap",
-    throws: true,
-    uses: { path: b.inspected },
     implementation: b.generic,
   }),
   // The import and require() each get a function of their own.

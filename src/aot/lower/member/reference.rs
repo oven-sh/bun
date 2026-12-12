@@ -50,6 +50,7 @@ pub(in crate::lower) enum KeyConversion {
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(in crate::lower) fn lower_reference(
         &mut self,
         target: ExprId,

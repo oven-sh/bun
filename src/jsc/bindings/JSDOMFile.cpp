@@ -6,6 +6,7 @@
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/FunctionPrototype.h>
 #include "JSDOMFile.h"
+#include "RemovableFeatures.h"
 
 using Bun::Bindgen::Generated::JSBlob;
 using namespace JSC;
@@ -13,8 +14,9 @@ using namespace JSC;
 extern "C" SYSV_ABI void* JSDOMFile__construct(JSC::JSGlobalObject*, EncodedJSValue bits, EncodedJSValue name, EncodedJSValue options);
 extern "C" SYSV_ABI bool JSDOMFile__hasInstance(EncodedJSValue, JSC::JSGlobalObject*, EncodedJSValue);
 
-// TODO: make this inehrit from JSBlob instead of InternalFunction
-// That will let us remove this hack for [Symbol.hasInstance] and fix the prototype chain.
+JSC_DECLARE_CUSTOM_GETTER(jsBlobPrototypeGetter_lastModified);
+JSC_DECLARE_CUSTOM_GETTER(jsBlobPrototypeGetter_name);
+
 class JSDOMFile : public JSC::InternalFunction {
     using Base = JSC::InternalFunction;
 
@@ -46,12 +48,11 @@ public:
     static JSDOMFile* create(JSC::VM& vm, JSGlobalObject* globalObject)
     {
         auto* zigGlobal = defaultGlobalObject(globalObject);
-        auto structure = createStructure(vm, globalObject, zigGlobal->functionPrototype());
+        auto structure = createStructure(vm, globalObject, Bun::Bindgen::constructorForClass<JSBlob>(zigGlobal));
         auto* object = new (NotNull, JSC::allocateCell<JSDOMFile>(vm)) JSDOMFile(vm, structure);
         object->finishCreation(vm);
 
-        // This is not quite right. But we'll fix it if someone files an issue about it.
-        object->putDirect(vm, vm.propertyNames->prototype, Bun::Bindgen::prototypeForClass<JSBlob>(zigGlobal), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
+        object->putDirect(vm, vm.propertyNames->prototype, zigGlobal->m_JSFileStructure.getInitializedOnMainThread(zigGlobal)->storedPrototypeObject(), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
 
         return object;
     }
@@ -68,10 +69,18 @@ public:
 
     static JSC_HOST_CALL_ATTRIBUTES JSC::EncodedJSValue construct(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
     {
+        BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Bodies, construct);
         auto& vm = JSC::getVM(lexicalGlobalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
-        Structure* structure = Bun::Bindgen::structureForNewTarget(lexicalGlobalObject, callFrame, JSBlob::classIndex);
-        RETURN_IF_EXCEPTION(scope, {});
+        JSObject* newTarget = asObject(callFrame->newTarget());
+        bool isSubclass = newTarget != callFrame->jsCallee();
+        auto* realm = isSubclass ? tryGetFunctionRealm(newTarget) : nullptr;
+        auto* globalObject = defaultGlobalObject(realm ? realm : lexicalGlobalObject);
+        Structure* structure = globalObject->m_JSFileStructure.getInitializedOnMainThread(globalObject);
+        if (isSubclass) [[unlikely]] {
+            structure = InternalFunction::createSubclassStructure(lexicalGlobalObject, newTarget, structure);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
 
         if (callFrame->argumentCount() < 2) [[unlikely]]
             return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, "new File(bits, name) expects at least 2 arguments"_s);
@@ -83,7 +92,7 @@ public:
             return {};
         }
 
-        RELEASE_AND_RETURN(scope, JSValue::encode(JSBlob::create(vm, structure, ptr)));
+        RELEASE_AND_RETURN(scope, JSValue::encode(Bun::JSFile::create(vm, structure, ptr)));
     }
 
     static JSC_HOST_CALL_ATTRIBUTES EncodedJSValue call(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
@@ -97,6 +106,48 @@ public:
 const JSC::ClassInfo JSDOMFile::s_info = { "File"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSDOMFile) };
 
 namespace Bun {
+
+const JSC::ClassInfo JSFile::s_info = { "File"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSFile) };
+
+static JSC_DECLARE_CUSTOM_GETTER(jsFileConstructor);
+static JSC_DEFINE_CUSTOM_GETTER(jsFileConstructor, (JSGlobalObject * globalObject, EncodedJSValue, PropertyName))
+{
+    return JSValue::encode(defaultGlobalObject(globalObject)->JSDOMFileConstructor());
+}
+
+static const HashTableValue JSFilePrototypeTableValues[] = {
+    { "constructor"_s, static_cast<unsigned>(PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, jsFileConstructor, 0 } },
+    { "name"_s, static_cast<unsigned>(PropertyAttribute::ReadOnly | PropertyAttribute::CustomAccessor | PropertyAttribute::DOMAttribute), NoIntrinsic, { HashTableValue::GetterSetterType, jsBlobPrototypeGetter_name, 0 } },
+    { "lastModified"_s, static_cast<unsigned>(PropertyAttribute::ReadOnly | PropertyAttribute::CustomAccessor | PropertyAttribute::DOMAttribute), NoIntrinsic, { HashTableValue::GetterSetterType, jsBlobPrototypeGetter_lastModified, 0 } },
+};
+
+JSFile* JSFile::create(VM& vm, Structure* structure, void* blob)
+{
+    auto* file = new (NotNull, allocateCell<JSFile>(vm)) JSFile(vm, structure, blob);
+    file->finishCreation(vm);
+    return file;
+}
+
+JSFile* JSFile::create(JSGlobalObject* lexicalGlobalObject, void* blob)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return create(getVM(globalObject), globalObject->m_JSFileStructure.getInitializedOnMainThread(globalObject), blob);
+}
+
+Structure* JSFile::createStructure(JSGlobalObject* globalObject)
+{
+    auto& vm = getVM(globalObject);
+    JSC::recordRemovableTableEntry<JSFilePrototypeTableValues, Bun::Feature::Bodies, JSC::RemovedFeatureStub::Throw, jsBlobPrototypeGetter_name>();
+    JSC::recordRemovableTableEntry<JSFilePrototypeTableValues, Bun::Feature::Bodies, JSC::RemovedFeatureStub::Throw, jsBlobPrototypeGetter_lastModified>();
+    auto* prototype = Bun::Bindgen::createClassPrototype(vm, globalObject, Bun::Bindgen::prototypeForClass<Base>(globalObject), info(), JSFilePrototypeTableValues);
+    Bun::putToStringTagWithoutTransition(vm, prototype, info());
+    return Bun::createClassStructure(vm, globalObject, prototype, TypeInfo(static_cast<JSC::JSType>(WebCore::JSDOMWrapperType), StructureFlags), info(), NonArray);
+}
+
+extern "C" SYSV_ABI EncodedJSValue Bun__createJSFile(JSGlobalObject* globalObject, void* blob)
+{
+    return JSValue::encode(JSFile::create(globalObject, blob));
+}
 
 JSC::JSObject* createJSDOMFileConstructor(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
 {

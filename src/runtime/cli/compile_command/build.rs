@@ -97,6 +97,7 @@ pub(crate) fn compile_to_executable(
     // With =strict a Worker runs nothing but compiled code.
     used.starts_workers_from_unseen_code = build.starts_workers_from_unseen_code
         && options.code_generation_from_strings != CodeGenerationFromStrings::Strict;
+    used.of_modules_in_image = build.features_of_modules;
     used.can_reach_test_runner |= options.runs_tests || options.loads_code_from_disk;
     let trimming = trimming::decide_trimming(request, &used)?;
     let untrimmed_outfile = bun_core::env_var::BUN_DEBUG_TEST_UNTRIMMED_OUTFILE

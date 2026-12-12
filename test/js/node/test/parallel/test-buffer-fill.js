@@ -2,9 +2,8 @@
 'use strict';
 const common = require('../common');
 const assert = require('assert');
-// Bun does not expose node's internal/errors or internal/test/binding modules.
-// const { codes: { ERR_OUT_OF_RANGE } } = require('internal/errors');
-// const { internalBinding } = require('internal/test/binding');
+const { codes: { ERR_OUT_OF_RANGE } } = require('internal/errors');
+const { internalBinding } = require('internal/test/binding');
 const SIZE = 28;
 
 const buf1 = Buffer.allocUnsafe(SIZE);
@@ -344,10 +343,10 @@ Buffer.alloc(8, '');
 
 // Testing process.binding. Make sure "start" is properly checked for range
 // errors.
-// assert.throws(
-//   () => { internalBinding('buffer').fill(Buffer.alloc(1), 1, -1, 0, 1); },
-//   { code: 'ERR_OUT_OF_RANGE' }
-// );
+assert.throws(
+  () => { internalBinding('buffer').fill(Buffer.alloc(1), 1, -1, 0, 1); },
+  { code: 'ERR_OUT_OF_RANGE' }
+);
 
 // Make sure "end" is properly checked, even if it's magically mangled using
 // Symbol.toPrimitive.
@@ -368,25 +367,24 @@ Buffer.alloc(8, '');
 
 // Testing process.binding. Make sure "end" is properly checked for range
 // errors.
-// assert.throws(
-//   () => { internalBinding('buffer').fill(Buffer.alloc(1), 1, 1, -2, 1); },
-//   { code: 'ERR_OUT_OF_RANGE' }
-// );
+assert.throws(
+  () => { internalBinding('buffer').fill(Buffer.alloc(1), 1, 1, -2, 1); },
+  { code: 'ERR_OUT_OF_RANGE' }
+);
 
 // Test that bypassing 'length' won't cause an abort.
-// Bun's fill() reads the real byteLength, not the (spoofable) length property.
-// assert.throws(() => {
-//   const buf = Buffer.from('w00t');
-//   Object.defineProperty(buf, 'length', {
-//     value: 1337,
-//     enumerable: true
-//   });
-//   buf.fill('');
-// }, {
-//   code: 'ERR_BUFFER_OUT_OF_BOUNDS',
-//   name: 'RangeError',
-//   message: 'Attempt to access memory outside buffer bounds'
-// });
+assert.throws(() => {
+  const buf = Buffer.from('w00t');
+  Object.defineProperty(buf, 'length', {
+    value: 1337,
+    enumerable: true
+  });
+  buf.fill('');
+}, {
+  code: 'ERR_BUFFER_OUT_OF_BOUNDS',
+  name: 'RangeError',
+  message: 'Attempt to access memory outside buffer bounds'
+});
 
 assert.deepStrictEqual(
   Buffer.allocUnsafeSlow(16).fill('ab', 'utf16le'),

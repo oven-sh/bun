@@ -576,6 +576,9 @@ export async function judgeFreshRows(tablePath: string, only: RegExp | null = nu
 }
 
 if (import.meta.main) {
+  // A row may answer a rejected promise, and what it throws later ends no judging.
+  process.on("unhandledRejection", () => {});
+  process.on("uncaughtException", () => {});
   const found = await judgeFreshRows(
     process.argv[2],
     process.argv[3] === undefined ? null : new RegExp(process.argv[3]),

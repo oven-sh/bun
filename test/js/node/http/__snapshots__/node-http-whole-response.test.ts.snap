@@ -4,7 +4,7 @@ exports[`a response is the same bytes whether its head and body are written at o
 "GET /rope-value "HTTP/1.1 200 OK\\r\\nX-Rope: you asked for /rope-value by GET\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nContent-Length: 5\\r\\n\\r\\nhello"
 GET /rope-body "HTTP/1.1 200 OK\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nContent-Length: 31\\r\\n\\r\\nyou asked for /rope-body by GET"
 GET /callback "HTTP/1.1 200 OK\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nContent-Length: 5\\r\\n\\r\\nhello"
-GET /write-then-end "HTTP/1.1 200 OK\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n3\\r\\nhel\\r\\n2\\r\\nlo\\r\\n0\\r\\n\\r\\n"
+GET /write-then-end "HTTP/1.1 200 OK\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n5\\r\\nhello\\r\\n0\\r\\n\\r\\n"
 GET /trailers "HTTP/1.1 200 OK\\r\\nTrailer: X-After\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n5\\r\\nhello\\r\\n0\\r\\nX-After: done\\r\\n\\r\\n"
 GET /later "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nContent-Length: 5\\r\\n\\r\\nhello"
 GET /in-a-microtask "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nDate: <now>\\r\\nConnection: keep-alive\\r\\nKeep-Alive: timeout=5\\r\\nContent-Length: 5\\r\\n\\r\\nhello"

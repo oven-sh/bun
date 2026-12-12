@@ -9,6 +9,8 @@ type TODO = any;
 declare module "bun" {
   interface Socket {
     $write(data: string | BufferSource, encoding?: string): boolean | number;
+    $holdLoop(): void;
+    $releaseLoop(): void;
   }
 }
 
@@ -224,6 +226,8 @@ interface Console {
 declare function $argument<T = any>(index: number): any | undefined;
 /** returns number of arguments */
 declare function $argumentCount(): number;
+/** The realm's `process`, even if `globalThis.process` is reassigned. Only in `src/js/ahead-of-time/`. */
+declare const $process: typeof process;
 /** array.push(item) */
 declare function $arrayPush(array: T[], item: T): void;
 
@@ -435,6 +439,7 @@ declare function $requireCommonJS(
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule> & {
+  $requireMock: ((id: string, parent: JSCommonJSModule) => [exports: unknown] | undefined) | undefined;
   $traceRequire: ((parent: JSCommonJSModule, id: string, options: unknown) => unknown) | undefined;
 };
 declare const $internalModuleRegistry: InternalFieldObject<any[]>;
@@ -565,6 +570,7 @@ declare interface Function {
 
 interface String {
   $charCodeAt: String["charCodeAt"];
+  $substr: String["substr"];
   // add others as needed
 }
 
@@ -623,6 +629,12 @@ declare function $ERR_MISSING_ARGS(...args: [string, ...string[]]): TypeError;
  * Panics if `oneOf` is empty.
  */
 declare function $ERR_MISSING_ARGS(oneOf: string[]): TypeError;
+declare function $ERR_INVALID_RETURN_PROPERTY_VALUE(
+  expected: string,
+  hook: string,
+  property: string,
+  actual_value: any,
+): TypeError;
 declare function $ERR_INVALID_RETURN_VALUE(expected_type: string, name: string, actual_value: any): TypeError;
 declare function $ERR_TLS_INVALID_PROTOCOL_VERSION(a: string, b: string): TypeError;
 declare function $ERR_TLS_PROTOCOL_VERSION_CONFLICT(version: string, secureProtocol: string): TypeError;
@@ -691,6 +703,9 @@ declare function $ERR_SOCKET_BAD_BUFFER_SIZE(): Error;
 declare function $ERR_SOCKET_DGRAM_IS_CONNECTED(): Error;
 declare function $ERR_SOCKET_DGRAM_NOT_CONNECTED(): Error;
 declare function $ERR_SOCKET_DGRAM_NOT_RUNNING(): Error;
+declare function $ERR_SOCKET_HANDLE_ADOPTED(): Error;
+declare function $ERR_WORKER_HANDLE_NOT_TRANSFERABLE(name: string): Error;
+declare function $ERR_INVALID_FD(fd: unknown): RangeError;
 declare function $ERR_INVALID_CURSOR_POS(): Error;
 declare function $ERR_SCRIPT_EXECUTION_INTERRUPTED(): Error;
 declare function $ERR_MULTIPLE_CALLBACK(): Error;
@@ -699,8 +714,10 @@ declare function $ERR_STREAM_NULL_VALUES(): TypeError;
 declare function $ERR_STREAM_ITER_MISSING_FLAG(): TypeError;
 declare function $ERR_STREAM_CANNOT_PIPE(): Error;
 declare function $ERR_STREAM_WRITE_AFTER_END(): Error;
+declare function $ERR_STREAM_WRITE_AFTER_END_TypeError(): TypeError;
 declare function $ERR_STREAM_UNSHIFT_AFTER_END_EVENT(): Error;
 declare function $ERR_STREAM_PUSH_AFTER_EOF(): Error;
+declare function $ERR_TRAILING_JUNK_AFTER_STREAM_END(): TypeError;
 declare function $ERR_STREAM_UNABLE_TO_PIPE(): Error;
 declare function $ERR_ILLEGAL_CONSTRUCTOR(): TypeError;
 declare function $ERR_SERVER_ALREADY_LISTEN(): Error;

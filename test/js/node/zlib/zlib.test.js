@@ -1,6 +1,6 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
 import { randomFillSync, randomUUID } from "node:crypto";
@@ -144,6 +144,12 @@ describe("zlib", () => {
       gzip.end();
       await new Promise(done => gzip.flush("none", done));
     }
+  });
+
+  it("a stream has an own _rejectGarbageAfterEnd only if the option is set", () => {
+    expect(Object.keys(zlib.createGunzip())).not.toContain("_rejectGarbageAfterEnd");
+    expect(Object.keys(zlib.createGunzip({ rejectGarbageAfterEnd: false }))).not.toContain("_rejectGarbageAfterEnd");
+    expect(Object.keys(zlib.createGunzip({ rejectGarbageAfterEnd: true }))).toContain("_rejectGarbageAfterEnd");
   });
 
   describe('library: "libdeflate"', () => {
@@ -2192,6 +2198,11 @@ describe("deflate finds the matches", () => {
     expect(await lenAfter(random(3).bytes(20000))).toBeLessThan(1.05 * (await lenAfter("{}")));
   });
 });
+
+it.concurrent.each([`on("data", boom).end("hello")`, `resume().write("hello", boom)`])(
+  "an uncaught throw in the callback ends the process: %s",
+  call => expectToEndAtThrow(`require("zlib").createGzip().${call};`),
+);
 
 it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", async () => {
   async function fixture() {

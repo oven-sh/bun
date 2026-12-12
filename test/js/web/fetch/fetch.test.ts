@@ -1,6 +1,7 @@
 // @ts-expect-error no such export
 import { AnyFunction, serve, ServeOptions, Server, sleep, TCPSocketListener } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { randomFillSync } from "crypto";
 import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeFileSync } from "fs";
 import {
   bunEnv,
@@ -59,7 +60,7 @@ afterAll(() => {
 });
 
 const payload = new Uint8Array(1024 * 1024 * 2);
-crypto.getRandomValues(payload);
+randomFillSync(payload);
 
 it("new Request(invalid url) throws", () => {
   expect(() => new Request("http")).toThrow();
@@ -260,7 +261,7 @@ describe("AbortSignal", () => {
         controller.abort();
       }
       await Promise.all([fetch(server.url, { signal: signal }).then(res => res.text()), manualAbort()]);
-    }).toThrow(new DOMException("The operation was aborted."));
+    }).toThrow(new DOMException("This operation was aborted"));
   });
 
   it("AbortAfterFinish", async () => {
@@ -306,7 +307,7 @@ describe("AbortSignal", () => {
       await Promise.all([fetch(server.url, { signal: signal }).then(res => res.text()), manualAbort()]);
       expect.unreachable();
     } catch (e: any) {
-      expect(e?.message).toEqual("The operation was aborted.");
+      expect(e?.message).toEqual("This operation was aborted");
       expect(e?.name).toEqual("AbortError");
       expect(e?.constructor.name).toEqual("DOMException");
     }
@@ -333,7 +334,7 @@ describe("AbortSignal", () => {
       });
       expect.unreachable();
     } catch (ex: any) {
-      expect(ex?.message).toEqual("The operation was aborted.");
+      expect(ex?.message).toEqual("This operation was aborted");
       expect(ex?.name).toEqual("AbortError");
       expect(ex?.constructor.name).toEqual("DOMException");
     }
@@ -364,7 +365,7 @@ describe("AbortSignal", () => {
       });
       expect.unreachable();
     } catch (ex: any) {
-      expect(ex?.message).toEqual("The operation was aborted.");
+      expect(ex?.message).toEqual("This operation was aborted");
       expect(ex?.name).toEqual("AbortError");
       expect(ex?.constructor.name).toEqual("DOMException");
     }
@@ -385,7 +386,7 @@ describe("AbortSignal", () => {
       expect.unreachable();
     } catch (ex: any) {
       expect(ex.name).toBe("TimeoutError");
-      expect(ex.message).toBe("The operation timed out.");
+      expect(ex.message).toBe("The operation was aborted due to timeout");
       expect(ex.constructor.name).toBe("DOMException");
     }
   });

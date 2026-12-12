@@ -87,6 +87,8 @@ pub struct CryptoKeyProperties {
     pub hash: Algorithm,
     pub is_private: bool,
     pub is_extractable: bool,
+    /// Zero unless it is an HMAC key whose length is no multiple of 8.
+    pub length_bits: u32,
 }
 
 unsafe extern "C" {
@@ -169,6 +171,7 @@ impl JsLocal<'_, JSCryptoKey> {
             hash: Algorithm::None,
             is_private: false,
             is_extractable: false,
+            length_bits: 0,
         };
         let parts = WebCore__JSCryptoKey__export(self, &mut properties)?;
         Some((properties, parts))

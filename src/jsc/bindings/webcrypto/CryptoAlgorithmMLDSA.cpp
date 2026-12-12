@@ -29,7 +29,6 @@
 #if ENABLE(WEB_CRYPTO)
 
 #include "CryptoAlgorithmAKPShared.h"
-#include "CryptoAlgorithmMlDsaParams.h"
 #include "CryptoAlgorithmRegistry.h"
 #include "CryptoKeyAKP.h"
 #include "OpenSSLCryptoUniquePtr.h"
@@ -39,11 +38,6 @@
 #include <wtf/text/MakeString.h>
 
 namespace WebCore {
-
-static String mlDsaName(CryptoAlgorithmIdentifier identifier)
-{
-    return CryptoAlgorithmRegistry::singleton().name(identifier);
-}
 
 // Node's PKCS#8 length table for the seedless "expandedKey only" form, which
 // gets a dedicated NotSupportedError before hitting the parser.
@@ -63,18 +57,8 @@ static std::optional<size_t> mlDsaPrivOnlyPkcs8Length(CryptoAlgorithmIdentifier 
 
 void CryptoAlgorithmMLDSA::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usages & ~(CryptoKeyUsageSign | CryptoKeyUsageVerify)) {
-        exceptionCallback(SyntaxError, makeString("Unsupported key usage for an "_s, mlDsaName(m_identifier), " key"_s));
-        return;
-    }
-
     CryptoKeyUsageBitmap privateUsages = usages & CryptoKeyUsageSign;
     CryptoKeyUsageBitmap publicUsages = usages & CryptoKeyUsageVerify;
-    if (!privateUsages) {
-        exceptionCallback(SyntaxError, "Usages cannot be empty when creating a key."_s);
-        return;
-    }
-
     auto result = CryptoKeyAKP::generatePair(parameters.identifier, extractable, publicUsages, privateUsages);
     if (result.hasException()) {
         exceptionCallback(result.releaseException().code(), ""_s);
@@ -137,40 +121,20 @@ ExceptionOr<bool> CryptoAlgorithmMLDSA::platformVerify(const CryptoKeyAKP& key, 
 
 void CryptoAlgorithmMLDSA::sign(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& data, VectorCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    if (key->type() != CryptoKeyType::Private) {
-        exceptionCallback(InvalidAccessError, "Key must be a private key"_s);
-        return;
-    }
-
-    const auto& mlDsaParameters = downcast<CryptoAlgorithmMlDsaParams>(parameters);
-    // Oversized contexts are rejected with a cause-carrying OperationError in
-    // SubtleCrypto::sign; this is only a backstop.
-    if (mlDsaParameters.contextVector().size() > s_maxContextLength) {
-        exceptionCallback(OperationError, ""_s);
-        return;
-    }
+    const auto& mlDsaParameters = std::get<CryptoAlgorithmMlDsaParams>(parameters.dictionary);
 
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [key = WTF::move(key), contextString = mlDsaParameters.contextVector(), data = WTF::move(data)] {
+        [key = WTF::move(key), contextString = mlDsaParameters.context, data = WTF::move(data)] {
             return platformSign(downcast<CryptoKeyAKP>(key.get()), contextString, data);
         });
 }
 
 void CryptoAlgorithmMLDSA::verify(const CryptoAlgorithmParameters& parameters, Ref<CryptoKey>&& key, Vector<uint8_t>&& signature, Vector<uint8_t>&& data, BoolCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext& context, WorkQueue& workQueue)
 {
-    if (key->type() != CryptoKeyType::Public) {
-        exceptionCallback(InvalidAccessError, "Key must be a public key"_s);
-        return;
-    }
-
-    const auto& mlDsaParameters = downcast<CryptoAlgorithmMlDsaParams>(parameters);
-    if (mlDsaParameters.contextVector().size() > s_maxContextLength) {
-        exceptionCallback(OperationError, ""_s);
-        return;
-    }
+    const auto& mlDsaParameters = std::get<CryptoAlgorithmMlDsaParams>(parameters.dictionary);
 
     dispatchOperationInWorkQueue(workQueue, context, WTF::move(callback), WTF::move(exceptionCallback),
-        [key = WTF::move(key), contextString = mlDsaParameters.contextVector(), signature = WTF::move(signature), data = WTF::move(data)] {
+        [key = WTF::move(key), contextString = mlDsaParameters.context, signature = WTF::move(signature), data = WTF::move(data)] {
             return platformVerify(downcast<CryptoKeyAKP>(key.get()), contextString, signature, data);
         });
 }
@@ -178,18 +142,15 @@ void CryptoAlgorithmMLDSA::verify(const CryptoAlgorithmParameters& parameters, R
 void CryptoAlgorithmMLDSA::importKey(CryptoKeyFormat format, KeyData&& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyCallback&& callback, ExceptionCallback&& exceptionCallback)
 {
     static constexpr AkpAlgorithmTraits traits {
-        CryptoKeyUsageVerify,
-        CryptoKeyUsageSign,
         mlDsaPrivOnlyPkcs8Length,
         "Importing an ML-DSA PKCS#8 key without a seed is not supported"_s,
-        "sig"_s,
     };
     importAkpKey(m_identifier, traits, format, WTF::move(data), parameters, extractable, usages, WTF::move(callback), WTF::move(exceptionCallback));
 }
 
 void CryptoAlgorithmMLDSA::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& key, KeyDataCallback&& callback, ExceptionCallback&& exceptionCallback)
 {
-    exportAkpKey(m_identifier, format, WTF::move(key), WTF::move(callback), WTF::move(exceptionCallback));
+    exportAkpKey(format, WTF::move(key), WTF::move(callback), WTF::move(exceptionCallback));
 }
 
 } // namespace WebCore

@@ -445,6 +445,58 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("compile/EnvironmentDoesNotWidenPermission", {
+    compile: {
+      execArgv: ["--permission"],
+    },
+    backend: "cli",
+    files: {
+      "/entry.ts": /* js */ `
+        let code;
+        try {
+          require("fs").readdirSync(".");
+        } catch (error) {
+          code = error.code;
+        }
+        console.log(code, process.permission.has("child"), process.execArgv.join(), process.argv.slice(2).join());
+      `,
+    },
+    run: ["BUN_OPTIONS", "NODE_OPTIONS"].flatMap(name =>
+      ["--allow-fs-read=* --allow-child-process", "--permission-audit", "--preload ./missing.js"].map(value => ({
+        env: { [name]: value },
+        args: ["--allow-fs-read=*", "a"],
+        stdout: "ERR_ACCESS_DENIED false --permission --allow-fs-read=*,a",
+      })),
+    ),
+  });
+
+  const quoted = { stdout: "", stderr: "error: --permission can't be quoted or precede a quoted word", exitCode: 1 };
+  for (const [name, ...execArgv] of [
+    ["Plain", "--permission"],
+    ["Quoted", "--smol", "'--permission'"],
+    ["BeforeQuoted", "--permission", "'--allow-fs-read=/a b'"],
+  ]) {
+    const result = name === "Plain" ? { stdout: "program false" } : quoted;
+    itBundled(`compile/PermissionRefusesBunBeBun${name}`, {
+      compile: { execArgv },
+      backend: "cli",
+      files: {
+        "/entry.ts": /* js */ `console.log("program", process.permission.has("child"));`,
+      },
+      run: [
+        {
+          env: { BUN_BE_BUN: "1" },
+          args: ["-p", "1 + 1"],
+          stdout: "",
+          stderr: "error: BUN_BE_BUN is set, but this executable was compiled with --permission. Run bun instead.",
+          exitCode: 1,
+        },
+        { env: { BUN_BE_BUN: "0" }, args: ["-p", "1 + 1"], ...result },
+        { env: { BUN_OPTIONS: "--allow-child-process" }, ...result },
+      ],
+    });
+  }
+
   // Test BUN_OPTIONS with user passthrough args
   itBundled("compile/BunOptionsEnvWithPassthroughArgs", {
     compile: true,
@@ -544,4 +596,135 @@ describe("bundler", () => {
       validate: expectFullJSCConfiguration,
     },
   });
+
+  for (const [name, compile] of [
+    ["", true],
+    ["WithExecArgv", { execArgv: ["--smol"] }],
+  ] as const) {
+    itBundled("compile/ArgumentsOfACompiledProgramAreItsOwn" + name, {
+      compile,
+      backend: "cli",
+      files: {
+        "/entry.ts": /* js */ `
+          const source = 'console.log([require("tls").DEFAULT_MIN_VERSION, Object.isFrozen(Array.prototype), typeof preloaded].join())';
+          new Function("require", source)(require);
+          for (const options of [{}, { env: {} }]) new (require("worker_threads").Worker)(source, { eval: true, ...options });`,
+      },
+      runtimeFiles: { "/preload.js": `globalThis.preloaded = 1;` },
+      run: {
+        args: ["--tls-min-v1.3", "--frozen-intrinsics", "--require", "./preload.js"],
+        setCwd: true,
+        stdout: "TLSv1.2,false,undefined\nTLSv1.2,false,undefined\nTLSv1.2,false,undefined",
+      },
+    });
+  }
+
+  itBundled("compile/PermissionCannotRestrictAForkedModule", {
+    compile: true,
+    backend: "cli",
+    files: {
+      "/entry.ts": /* js */ `
+        import { fork } from "node:child_process";
+        if (process.send) console.log("child");
+        else {
+          try {
+            fork(process.argv[1], [], { execArgv: ["--permission"] });
+          } catch (error) {
+            console.log((error as { code: string }).code);
+          }
+          fork(process.argv[1], [], { execArgv: [] });
+        }
+      `,
+    },
+    run: { stdout: "ERR_INVALID_ARG_VALUE\nchild" },
+  });
+
+  const refused = "ERR_INVALID_ARG_VALUE";
+  const grants = ["--permission", "--allow-net", "--allow-child-process"];
+  for (const [name, execArgv, env, forks] of [
+    [
+      "WithGrants",
+      ["--smol", ...grants],
+      {},
+      [
+        [`{}`, "net, fs refused"],
+        [`{ execArgv: ["--no-warnings", ...own] }`, "net, fs refused"],
+        [`{ execArgv: own.slice(1).reverse() }`, "net, fs refused"],
+        [`{ execArgv: ["--permission"] }`, refused],
+        [`{ execArgv: [...own, "--no-allow-net"] }`, refused],
+      ],
+    ],
+    [
+      "InAuditMode",
+      ["--permission-audit"],
+      {},
+      [
+        [`{ execArgv: [...own, "--permission-audit"] }`, "no net, fs read"],
+        [`{ execArgv: ["--permission"] }`, refused],
+        [`{ execArgv: [...own, "--permission"] }`, refused],
+      ],
+    ],
+    [
+      "WithGrantsOfTheEnvironment",
+      [],
+      { BUN_OPTIONS: grants.join(" ") },
+      [
+        [`{}`, "net, fs refused"],
+        [`{ env: { ...process.env, BUN_OPTIONS: "" } }`, refused],
+        [`{ env: { ...process.env, BUN_OPTIONS: process.env.BUN_OPTIONS + " --smol" } }`, "net, fs refused"],
+      ],
+    ],
+    [
+      "InAuditModeOfTheEnvironment",
+      [],
+      { BUN_OPTIONS: "--permission-audit" },
+      [[`{ env: { ...process.env, BUN_OPTIONS: "" } }`, "no net, fs read"]],
+    ],
+    [
+      "WithInheritedNodeOptions",
+      grants,
+      { NODE_OPTIONS: grants.join(" ") },
+      [[`{ env: { ...process.env, NODE_OPTIONS: process.env.NODE_OPTIONS + " --no-warnings" } }`, "net, fs refused"]],
+    ],
+    [
+      "InOtherWays",
+      [],
+      {},
+      [
+        [`{ env: { ...process.env, NODE_OPTIONS: "--permission" } }`, refused],
+        [`(process.execArgv.push("--permission"), {})`, refused],
+      ],
+    ],
+  ] as [string, string[], Record<string, string>, [string, string][]][]) {
+    itBundled("compile/PermissionCannotRestrictAForkedModule" + name, {
+      compile: execArgv.length ? { execArgv } : true,
+      backend: "cli",
+      files: {
+        "/entry.ts": /* js */ `
+          import { fork } from "node:child_process";
+          import { once } from "node:events";
+          import { readdirSync } from "node:fs";
+          if (process.send) {
+            let fs = "read";
+            try {
+              readdirSync(".");
+            } catch {
+              fs = "refused";
+            }
+            console.log((process.permission?.has("net") ? "net" : "no net") + ", fs " + fs);
+          } else {
+            const own = process.execArgv;
+            for (const options of [${forks.map(([options]) => `() => (${options})`).join(", ")}]) {
+              try {
+                await once(fork(process.argv[1], [], options()), "exit");
+              } catch (error) {
+                console.log((error as { code: string }).code);
+              }
+            }
+          }
+        `,
+      },
+      run: { env, stdout: forks.map(([, printed]) => printed).join("\n") },
+    });
+  }
 });

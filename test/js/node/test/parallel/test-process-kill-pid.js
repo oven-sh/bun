@@ -21,7 +21,6 @@
 
 'use strict';
 const common = require('../common');
-if (common.isWindows) return; // TODO: BUN
 const assert = require('assert');
 
 // Test variants of pid
@@ -39,7 +38,7 @@ const assert = require('assert');
 //
 // process.pid, String(process.pid): ourself
 
-[null, undefined, NaN, Infinity, -Infinity, 'SIGTERM'].forEach((val) => {
+['SIGTERM', null, undefined, NaN, Infinity, -Infinity].forEach((val) => {
   assert.throws(() => process.kill(val), {
     code: 'ERR_INVALID_ARG_TYPE',
     name: 'TypeError',
@@ -58,8 +57,8 @@ assert.throws(() => process.kill(0, 'test'), {
 // Test that kill throws an error for invalid signal numbers
 assert.throws(() => process.kill(0, 987), {
   code: 'EINVAL',
-  name: 'SystemError',
-  message: 'kill() failed: EINVAL: Invalid argument'
+  name: 'Error',
+  message: 'kill EINVAL'
 });
 
 // Test kill argument processing in valid cases.

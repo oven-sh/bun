@@ -138,6 +138,9 @@ fn to_js_module_record<'a>(
             RequestedModuleValue::Json => {
                 JSC_JSModuleRecord__addRequestedModuleJSON(module_record, key, phase_defer)
             }
+            RequestedModuleValue::Source => {
+                JSC_JSModuleRecord__addRequestedModuleSource(module_record, key)
+            }
             host => JSC_JSModuleRecord__addRequestedModuleHostDefined(
                 module_record,
                 key,
@@ -380,6 +383,10 @@ unsafe extern "C" {
         module_record: &JSModuleRecord,
         module_name: &Identifier,
         phase_defer: bool,
+    );
+    safe fn JSC_JSModuleRecord__addRequestedModuleSource(
+        module_record: &JSModuleRecord,
+        module_name: &Identifier,
     );
     safe fn JSC_JSModuleRecord__addRequestedModuleHostDefined(
         module_record: &JSModuleRecord,

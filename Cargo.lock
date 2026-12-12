@@ -671,6 +671,7 @@ dependencies = [
  "bun_sha_hmac",
  "bun_sort",
  "bun_sys",
+ "bun_zstd",
  "libc",
  "strum",
  "thiserror",
@@ -1406,6 +1407,7 @@ dependencies = [
  "bun_highway",
  "bun_paths",
  "bun_sys",
+ "thiserror",
 ]
 
 [[package]]

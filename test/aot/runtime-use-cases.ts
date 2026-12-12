@@ -243,6 +243,11 @@ group("parts of Bun that run code the compiler does not see", () => {
       `import { cc } from "bun:ffi";\nconsole.log(cc({ source: "made-up.c", symbols: {} }));`,
       "bun:ffi.cc",
     ],
+    [
+      "DynamicLibrary of node:ffi",
+      `import { DynamicLibrary } from "node:ffi";\nconsole.log(new DynamicLibrary("made-up"));`,
+      "node:ffi.DynamicLibrary",
+    ],
   ])("the report is open with %s, and names that alone", async (_, text, builtin) => {
     const { whyOpen, ...rest } = completeness(await of(text));
     expect({ whyOpen, ...rest }).toEqual(open(machineCode(builtin)));

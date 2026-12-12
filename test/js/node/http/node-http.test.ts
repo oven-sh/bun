@@ -9,6 +9,7 @@ import {
   bunEnv,
   bunExe,
   exampleSite,
+  expectToEndAtThrow,
   isASAN,
   isCI,
   isDebug,
@@ -6131,11 +6132,7 @@ it.each([
   // Node's bytes.
   ["flushHeaders()", (res: ServerResponse) => res.flushHeaders(), "Content-Length: 2\r\n\r\nok"],
   // Node sends Content-Length: 2 in front of these three bytes.
-  [
-    "write()",
-    (res: ServerResponse) => res.write("w"),
-    "Transfer-Encoding: chunked\r\n\r\n1\r\nw\r\n2\r\nok\r\n0\r\n\r\n",
-  ],
+  ["write()", (res: ServerResponse) => res.write("w"), "Transfer-Encoding: chunked\r\n\r\n3\r\nwok\r\n0\r\n\r\n"],
 ])("res.end(data) sends the body when a replaced writeHead() calls %s", async (_, send, expected) => {
   await using server = createServer((req, res) => {
     res.sendDate = false;
@@ -9413,6 +9410,29 @@ describe.each([
     }
   });
 
+  it.each<[string, (res: ServerResponse, write: () => void) => unknown]>([
+    ["end() and destroy()", (res, write) => (write(), res.end(), res.destroy())],
+    ["end() and destroy(error)", (res, write) => (write(), res.end(), res.destroy(new Error("late")))],
+    ["uncork() and destroy()", (res, write) => (res.cork(), write(), res.uncork(), res.destroy())],
+    ["destroy() in an earlier callback", (res, write) => (res.write("a", () => res.destroy()), write())],
+  ])("a write() with a callback before %s is sent and succeeds", async (_, respond) => {
+    const written = Promise.withResolvers<NodeJS.ErrnoException | null | undefined>();
+    const server = createServer((req, res) => respond(res, () => res.write("payload", written.resolve)));
+    const listener = emitted ? createNetServer(socket => server.emit("connection", socket)) : server;
+    await once(listener.listen(0, "127.0.0.1"), "listening");
+    const client = connect((listener.address() as AddressInfo).port, "127.0.0.1");
+    try {
+      let received = "";
+      client.on("error", () => {}).on("data", chunk => (received += chunk));
+      client.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+      const [error] = await Promise.all([written.promise, new Promise(resolve => client.on("close", resolve))]);
+      expect([error ?? null, received]).toEqual([null, expect.stringContaining("payload")]);
+    } finally {
+      client.destroy();
+      listener.close();
+    }
+  });
+
   it("write() fails its callback, end() drops it and emits no 'finish' when the connection was gone before them", async () => {
     const events: string[] = [];
     const { promise: closed, resolve: onClosed } = Promise.withResolvers<void>();
@@ -11116,4 +11136,77 @@ it.skipIf(!isLinux)("a request behind the tail of a res.write() gets its body af
   } finally {
     client.destroy();
   }
+});
+
+it.concurrent.each([
+  [`"request", boom`, "GET", ""],
+  [`"connection", boom`, "GET", ""],
+  [`"request", req => req.on("data", boom)`, "POST", "body"],
+])("an uncaught throw in server.on(%s) ends the process", async (listener, method, body) => {
+  await expectToEndAtThrow(`
+    const http = require("http");
+    const server = http.createServer().on(${listener}).listen(0, "127.0.0.1", () => {
+      http.request({ port: server.address().port, host: "127.0.0.1", method: "${method}" }).on("error", () => {}).end("${body}");
+    });`);
+});
+
+describe("server.listen(handle)", () => {
+  const text = (options: object) =>
+    new Promise<string>((resolve, reject) => {
+      http.get({ agent: false, ...options }, res => res.setEncoding("utf8").on("data", resolve)).on("error", reject);
+    });
+
+  it("adopts a net.BoundSocket", async () => {
+    const bound = new (require("node:net").BoundSocket)({ host: "127.0.0.1" });
+    const { port } = bound.address();
+    await using server = http.createServer((req, res) => res.end("bound")).listen(bound);
+    await once(server, "listening");
+    expect((server.address() as AddressInfo).port).toBe(port);
+    expect(await text({ host: "127.0.0.1", port })).toBe("bound");
+    expect(() => bound.address()).toThrow(expect.objectContaining({ code: "ERR_SOCKET_HANDLE_ADOPTED" }));
+  });
+
+  it.each([
+    ["server", (server: any) => server],
+    ["{ handle }", (server: any) => ({ handle: server._handle })],
+    ["server._handle", (server: any) => server._handle],
+  ])("takes over from a listening net.Server: %s", async (_, pick) => {
+    const first = createNetServer(socket => socket.destroy()).listen(0, "127.0.0.1");
+    await once(first, "listening");
+    const address = first.address() as AddressInfo;
+    const server = http.createServer((req, res) => res.end("second")).listen(pick(first));
+    await once(server, "listening");
+    expect([server.address(), first.address()]).toEqual([address, address]);
+    expect(await text({ host: "127.0.0.1", port: address.port })).toBe("second");
+    first.close();
+    await once(first, "close");
+    const [error] = await once(connect(address.port, "127.0.0.1"), "error");
+    expect([error.code, server.listening]).toEqual(["ECONNREFUSED", true]);
+    expect(await new Promise(resolve => server.close(resolve))).toBeUndefined();
+  });
+
+  it.each([{}, { host: "localhost" }, { path: "" }, { path: 1 }, true])("rejects %j", options => {
+    expect(() => http.createServer().listen(options as any)).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
+    );
+  });
+});
+
+it("a request emits 'drain' once a connecting socket with more room has taken what it held", async () => {
+  await using server = createServer((req, res) => req.pipe(res)).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const req = http.request({ method: "POST", highWaterMark: 16, createConnection: () => connect(port, "127.0.0.1") });
+  expect(req.write(Buffer.alloc(100, "a"))).toBe(false);
+  await once(req, "drain");
+  const [res] = await once(req.end(), "response");
+  expect(Buffer.concat(await res.toArray())).toHaveLength(100);
+});
+
+it("a write() from the callback of a write() is a chunk of its own", async () => {
+  await using server = createServer((req, res) => res.write("a", () => res.write("b", () => res.end("c"))));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = connect((server.address() as AddressInfo).port, "127.0.0.1");
+  client.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  expect((await client.toArray()).join("")).toEndWith("\r\n\r\n1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n");
 });

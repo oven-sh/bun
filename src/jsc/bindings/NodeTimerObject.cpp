@@ -9,6 +9,7 @@
 #include "ZigGlobalObject.h"
 #include "BunClientData.h"
 
+#include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "JavaScriptCore/JSCJSValue.h"
@@ -46,6 +47,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
             return true;
         }
 
+        // Made for every call, which zeroes what an earlier timer left in it. Those words would keep its arguments alive.
         MarkedArgumentBuffer args;
         if (auto* butterfly = dynamicDowncast<JSCellButterfly>(argumentsValue)) {
             //  If it's a JSCellButterfly, there is more than 1 argument.
@@ -81,6 +83,17 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
     }
 
     return hadException;
+}
+
+extern "C" bool Bun__JSTimeout__isCallbackOfProgram(EncodedJSValue callbackValue)
+{
+    JSValue callback = JSValue::decode(callbackValue);
+    if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(callback))
+        callback = wrapper->callback.get();
+    while (auto* bound = dynamicDowncast<JSBoundFunction>(callback))
+        callback = bound->targetFunction();
+    auto* function = dynamicDowncast<JSFunction>(callback);
+    return !function || !function->isHostOrBuiltinFunction();
 }
 
 // Returns true if an exception was thrown.

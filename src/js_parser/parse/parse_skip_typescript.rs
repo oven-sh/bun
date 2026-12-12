@@ -1618,6 +1618,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let snapshot = self.parser_snapshot();
+        let ts_strip = self.ts_strip.take();
         self.lexer.is_log_disabled = true;
         // Metadata looks up type names, which adds unbound symbols to the module scope.
         let emit_decorator_metadata =
@@ -1634,6 +1635,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         })();
 
         self.restore_parser_snapshot(snapshot);
+        self.ts_strip = ts_strip;
         self.options.features.emit_decorator_metadata = emit_decorator_metadata;
         let is_arrow_fn = match result {
             Ok(()) => true,
@@ -1667,7 +1669,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn try_skip_type_script_type_arguments_with_backtracking(
         &mut self,
     ) -> Result<bool, Error> {
-        self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)
+        let lo = self.lexer.start as u32;
+        let did_skip =
+            self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)?;
+        if did_skip {
+            self.ts_strip_blank_from(lo);
+        }
+        Ok(did_skip)
     }
 
     pub(crate) fn try_skip_type_script_arrow_return_type_with_backtracking(

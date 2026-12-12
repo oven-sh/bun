@@ -5,6 +5,7 @@ use crate::lexer::T;
 use crate::p::P;
 use crate::parser::DeferredErrors;
 use crate::scan::scan_side_effects::SideEffects;
+use crate::ts_strip::EntryKind;
 use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
 use bun_ast::{E, Expr, ExprData, OpCode, OptionalChain};
@@ -20,14 +21,20 @@ enum Continuation {
 type CResult = core::result::Result<Continuation, Error>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    fn sfx_handle_typescript_as(p: &mut Self, level: Level) -> CResult {
+    fn sfx_handle_typescript_as(p: &mut Self, level: Level, left: &Expr) -> CResult {
         if Self::IS_TYPESCRIPT_ENABLED
             && level.lt(Level::Compare)
             && !p.lexer.has_newline_before
             && (p.lexer.is_contextual_keyword(b"as") || p.lexer.is_contextual_keyword(b"satisfies"))
         {
+            let as_lo = p.lexer.start as u32;
             p.lexer.next()?;
+            let is_const_assertion = p.lexer.token == T::TConst;
             p.skip_type_script_type(Level::Lowest)?;
+            p.ts_strip_record_to_here(EntryKind::BlankAs { is_const_assertion }, as_lo);
+            if p.ts_strip_active() {
+                p.ts_strip_check_grouping(left);
+            }
 
             // These tokens are not allowed to follow a cast expression. This isn't
             // an outright error because it may be on a new line, in which case it's
@@ -195,7 +202,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Err(crate::Error::SyntaxError);
                 }
 
+                let type_args_lo = p.lexer.start as u32;
                 let _ = p.skip_type_script_type_arguments::<false, false>()?;
+                p.ts_strip_blank_from(type_args_lo);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
                 }
@@ -417,6 +426,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if level.gte(Level::Conditional) {
             return Ok(Continuation::Done);
         }
+        let question_lo = p.lexer.start as u32;
         p.lexer.next()?;
 
         // Stop now if we're parsing one of these:
@@ -434,6 +444,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             };
             errors.invalid_expr_after_question = Some(p.lexer.range());
+            p.ts_strip_blank_from(question_lo);
             return Ok(Continuation::Done);
         }
 
@@ -503,7 +514,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::SyntaxError);
         }
 
-        p.lexer.next()?;
+        p.ts_strip_blank_token()?;
         *optional_chain = old_optional_chain;
 
         Ok(Continuation::Next)
@@ -1604,7 +1615,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     old_optional_chain,
                     left,
                 ),
-                _ => Self::sfx_handle_typescript_as(p, level),
+                _ => Self::sfx_handle_typescript_as(p, level, left),
             };
 
             match continuation? {

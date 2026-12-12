@@ -16,6 +16,8 @@ export const MessagePort = b.class({
   construct: "illegal",
   errorCodeIfCalled: "ERR_CONSTRUCT_CALL_INVALID",
   thisValue: "this_value",
+  // Functions of the context that moveMessagePortToContext() has moved it to.
+  internalFields: { wrap: b.callable, emit: b.callable },
   proto: {
     onmessage: eventHandler,
     onmessageerror: eventHandler,
@@ -38,7 +40,7 @@ export const MessageChannel = b.class({
   rustPath: "crate::webcore::MessageChannel",
   webIDL: true,
   errorCodeIfCalled: "ERR_CONSTRUCT_CALL_REQUIRED",
-  construct: { capability: "heap", passStructure: true, fresh: true },
+  construct: { capability: "heap", throws: true, passStructure: true, fresh: true },
   internalFields: { port1: b.instance(() => MessagePort), port2: b.instance(() => MessagePort) },
   proto: {
     port1: { internalField: "port1" },
@@ -110,10 +112,12 @@ export const BroadcastChannel = b.class({
   rustTarget: "crate::webcore::BroadcastChannel",
   extends: EventTarget,
   webIDL: true,
+  nodeInvalidThis: true,
   thisValue: "this_value",
   construct: {
-    args: { name: b.string.loose.local },
+    args: { name: b.string.loose.local.refusingSymbolAsNode },
     requiredArguments: 1,
+    webIDL: false,
     capability: "heap",
     throws: true,
     passStructure: true,
@@ -127,6 +131,7 @@ export const BroadcastChannel = b.class({
       args: { message: b.any },
       uses: { message: [table.everything, firesEvents] },
       requiredArguments: 1,
+      webIDL: false,
       ...js,
     },
     close: { rustName: "do_close" },
@@ -135,8 +140,6 @@ export const BroadcastChannel = b.class({
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any },
       returns: b.string.local,
-      name: "anonymous",
-      invalidThis: "throwAsNode",
       passThis: true,
       ...js,
     },

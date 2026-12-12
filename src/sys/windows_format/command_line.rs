@@ -1,6 +1,6 @@
 //! Program lookup and command lines for `CreateProcessW`. Strings are not NUL-terminated.
 
-use bun_core::strings::has_prefix_case_insensitive_t;
+use bun_core::strings::{self, has_prefix_case_insensitive_t};
 use bun_core::w;
 use bun_paths::portable::is_sep;
 
@@ -140,6 +140,33 @@ pub(crate) fn build_batch_command(
     }
     out.push(QUOTE);
     Ok(out)
+}
+
+/// For `node --run`, which puts `^` in front of `%` as Node.js does. `None` for a line break.
+pub fn quote_for_cmd(arg: &[u8]) -> Option<Vec<u8>> {
+    if strings::contains_any(arg, b"\r\n") {
+        return None;
+    }
+    let is_unquoted =
+        |&byte: &u8| byte.is_ascii_alphanumeric() || is_one_of(byte.into(), b"+-./:=@_");
+    if !arg.is_empty() && arg.iter().all(is_unquoted) {
+        return Some(arg.to_vec());
+    }
+    let mut quoted = vec![b'"'];
+    let mut backslashes = 0;
+    for &byte in arg.iter().chain(b"\"") {
+        match byte {
+            // The program reads `\"` as a quote.
+            b'"' => quoted.extend(core::iter::repeat_n(b'\\', backslashes).chain(*b"\"")),
+            // See `push_cmd_argument`.
+            b'%' => quoted.extend_from_slice(b"^%%cd:~,"),
+            _ => {}
+        }
+        quoted.push(byte);
+        backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
+    }
+    quoted.pop();
+    Some(quoted)
 }
 
 pub(crate) fn add_verbatim_prefix(full_path: &[u16]) -> Vec<u16> {
@@ -290,6 +317,27 @@ pub(crate) fn find_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_for_cmd() {
+        for (arg, quoted) in [
+            ("", r#""""#),
+            ("a", "a"),
+            ("a b", r#""a b""#),
+            ("a&b", r#""a&b""#),
+            (r#"--help "a b""#, r#""--help ""a b""""#),
+            (r#"a\"b"#, r#""a\\""b""#),
+            (r"a\b\", r#""a\b\\""#),
+            ("a^b", r#""a^b""#),
+            ("--a=b", "--a=b"),
+            ("%H:%M", r#""^%%cd:~,%H:^%%cd:~,%M""#),
+        ] {
+            assert_eq!(quote_for_cmd(arg.as_bytes()).unwrap(), quoted.as_bytes());
+        }
+        for arg in ["a\nb", "a\rb"] {
+            assert_eq!(quote_for_cmd(arg.as_bytes()), None);
+        }
+    }
 
     fn to_wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()

@@ -956,8 +956,14 @@ JSValue createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     return JSSharedEnvMap::create(vm, structure);
 }
 
-bool isProcessEnvClassInfo(const JSC::ClassInfo* classInfo)
+bool isProcessEnv([[maybe_unused]] JSGlobalObject* globalObject, JSObject* object)
 {
+#if OS(WINDOWS)
+    // The Proxy that windowsEnv() makes.
+    if (object == defaultGlobalObject(globalObject)->m_processEnvObject.get())
+        return true;
+#endif
+    const auto* classInfo = object->classInfo();
     return classInfo == JSEnvironmentVariableMap::info() || classInfo == JSSharedEnvMap::info();
 }
 
@@ -1059,22 +1065,13 @@ extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject,
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-#if OS(WINDOWS)
-    JSObject* env = variables.len
-        ? constructEmptyObject(globalObject, globalObject->objectPrototype(), std::min<size_t>(variables.len, JSFinalObject::maxInlineCapacity))
-        : constructEmptyObject(globalObject);
-#else
+    // As in Node, the names of a copy are case-sensitive on Windows too.
     auto* env = JSEnvironmentVariableMap::create(vm, JSEnvironmentVariableMap::createStructure(vm, globalObject, globalObject->objectPrototype()));
-#endif
     for (auto& [characters, value] : variables.span()) {
         auto name = Identifier::fromString(vm, String(characters));
         if (env->getDirect(vm, name))
             continue;
-#if OS(WINDOWS)
-        env->putDirectMayBeIndex(globalObject, name, jsString(vm, String(value)));
-#else
         env->putInitialValue(globalObject, name, jsString(vm, String(value)));
-#endif
         // A name that is an index is defined as an element, which throws only when there is no memory.
         if (scope.exception()) [[unlikely]]
             break;

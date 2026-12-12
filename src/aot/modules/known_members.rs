@@ -467,6 +467,7 @@ impl<'a, 's> KnownObjects<'a, 's> {
             || self.graph.is_replaceable(variable)
     }
 
+    #[optimize(speed)]
     pub(crate) fn find_enum(&self, file: FileId, expression: ExprId) -> Option<Sym> {
         let row = self.find_row(file)?;
         let (hir, bound) = (self.files.hir(file), self.files.bound(file));
@@ -582,6 +583,7 @@ impl<'a, 's> KnownObjects<'a, 's> {
         Some((names[at].declaration, names[at].member))
     }
 
+    #[optimize(speed)]
     fn find_named_member(
         &self,
         file: FileId,

@@ -59,6 +59,12 @@ typedef void (*addon_context_register_func)(
     v8::Local<v8::Context> context,
     void* priv);
 
+// NODE_MODULE_INITIALIZER, which an addon exports as node_register_module_v<ABI version>.
+typedef void (*addon_initializer_func)(
+    v8::Local<v8::Object> exports,
+    v8::Local<v8::Value> module,
+    v8::Local<v8::Context> context);
+
 struct node_module {
     int nm_version;
     unsigned int nm_flags;
@@ -74,6 +80,7 @@ struct node_module {
 extern "C" BUN_EXPORT void node_module_register(void* mod);
 
 // Runs the entry point of a module queued by node_module_register, with moduleObject as `module`. Throws on failure.
-void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, JSC::JSObject* moduleObject);
+// `initializer` runs instead if `mod` is null or is for another ABI version.
+void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, addon_initializer_func initializer, JSC::JSObject* moduleObject);
 
 } // namespace node

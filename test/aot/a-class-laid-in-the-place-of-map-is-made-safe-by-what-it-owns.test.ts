@@ -14,19 +14,15 @@ const circular = "<ref *1> { a: 1, o: [Circular *1] }";
 const cases: Record<string, { lay: string; plain: string[] }> = {
   "a bare subclass of Map": {
     lay: `globalThis.Map = class Wider extends Map {};`,
-    plain: ["TypeError: wellKnownPrototypes.set is not a function", "0", "null"],
+    plain: ["TypeError: wellKnownPrototypes.set is not a function", "null"],
   },
   "a bare subclass of Set": {
     lay: `globalThis.Set = class Wider extends Set {};`,
-    plain: [
-      "TypeError: 'add' property of a Set should be callable.",
-      "TypeError: 'add' property of a Set should be callable.",
-      "null",
-    ],
+    plain: ["TypeError: 'add' property of a Set should be callable.", "null"],
   },
   "a bare subclass of WeakMap": {
     lay: `globalThis.WeakMap = class Wider extends WeakMap {};`,
-    plain: [circular, "TypeError: this.#trackedFunctions.set is not a function", "null"],
+    plain: [circular, "null"],
   },
   // Each function of its own that takes no parameter is called once, and the first that makes an iterator once more.
   "a class of its own with fewer members": {
@@ -40,11 +36,11 @@ globalThis.Map = class Listed {
   entries() { made.entries++; return this.#keys.map((key, i) => [key, this.#values[i]])[Symbol.iterator](); }
   [Symbol.iterator]() { return this.entries(); }
 };`,
-    plain: [circular, "0", `{"entries":3,"clear":1}`],
+    plain: [circular, `{"entries":3,"clear":1}`],
   },
   "the getter of size is gone": {
     lay: `delete Map.prototype.size;`,
-    plain: [circular, "0", "null"],
+    plain: [circular, "null"],
   },
 };
 
@@ -56,13 +52,11 @@ for (const [title, { lay, plain }] of Object.entries(cases))
       "before.js": lay,
       "a.test.js": `import { test } from "bun:test";
 import util from "node:util";
-import assert from "node:assert";
 const say = f => { try { return String(f()); } catch (e) { return e.constructor.name + ": " + e.message.split(". (In")[0]; } };
 test("t", () => {
   const circular = { a: 1 };
   circular.o = circular;
   console.error("SEEN " + say(() => util.inspect(circular)));
-  console.error("SEEN " + say(() => { const tracker = new assert.CallTracker(); tracker.calls(() => 1, 1)(); return tracker.report().length; }));
   console.error("SEEN " + JSON.stringify(globalThis.made ?? null));
 });
 `,

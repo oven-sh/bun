@@ -90,7 +90,7 @@ const constructed: b.FunctionField[] = [
 ];
 
 const uninitialized = {
-  args: { size: b.f64 },
+  args: { size: b.f64, alignment: b.f64.optional },
   returns: newBuffer,
   capability: "heap",
   throws: true,
@@ -277,6 +277,17 @@ export default b.declarations(
   b.constructionOfFunction("Buffer.alloc", allocated),
   b.constructionOfFunction("Buffer.allocUnsafe", uninitialized),
   b.constructionOfFunction("Buffer.allocUnsafeSlow", uninitialized),
+  // new.target is no view, so throwReceiverOfSearchIsNotBuffer() describes it.
+  ["includes", "indexOf", "lastIndexOf"]
+    .flatMap(name =>
+      b.constructionOfFunction(`Buffer.prototype.${name}`, {
+        returns: b.never,
+        capability: "js",
+        throws: true,
+        implementation: b.hostCall,
+      }),
+    )
+    .map(declaration => ({ ...declaration, kind: "Method" }) as typeof declaration),
   b.class("Buffer", {
     extends: "Uint8Array",
     jsType: "Uint8ArrayType",
@@ -293,6 +304,14 @@ export default b.declarations(
       alloc: allocated,
       allocUnsafe: uninitialized,
       allocUnsafeSlow: uninitialized,
+      stringLength: {
+        args: { input: b.union(arrayBufferView, anyArrayBuffer), encoding: b.string.optional },
+        returns: b.f64,
+        capability: "heap",
+        throws: true,
+        uses: { input: [b.readsContents()], encoding: b.inspected },
+        implementation: b.hostCall,
+      },
       byteLength: [
         {
           args: { string: b.string, encoding: b.any.optional },
@@ -466,7 +485,24 @@ export default b.declarations(
         reads: viewHeaps,
         implementation: b.hostCall,
       },
-      slice: sharedRange,
+      // On a plain Uint8Array it calls what it finds as `subarray`.
+      slice: [
+        { ...sharedRange, this: b.instance("Buffer") },
+        {
+          this: uint8Array,
+          args: { start: b.any.optional, end: b.any.optional },
+          returns: uint8Array,
+          capability: "js",
+          throws: true,
+          runsOnlyOperandCode: true,
+          uses: {
+            this: [b.runs(b.calls("subarray")), b.retained, ...writesBytes],
+            start: [b.retained, ...converted],
+            end: [b.retained, ...converted],
+          },
+          implementation: b.hostCall,
+        },
+      ],
       subarray: sharedRange,
       swap16: byteSwap,
       swap32: byteSwap,
@@ -515,7 +551,6 @@ export default b.declarations(
       hexSlice: decodedRange,
       latin1Slice: decodedRange,
       ucs2Slice: decodedRange,
-      utf16leSlice: decodedRange,
       utf8Slice: decodedRange,
       asciiWrite: encodedWrite,
       base64Write: encodedWrite,
@@ -523,22 +558,11 @@ export default b.declarations(
       hexWrite: encodedWrite,
       latin1Write: encodedWrite,
       ucs2Write: encodedWrite,
-      utf16leWrite: encodedWrite,
       utf8Write: encodedWrite,
-      readBigInt64: numberRead(atOptionalOffset, b.bigint),
-      readBigUInt64: numberRead(atOptionalOffset, b.bigint),
-      readDouble: numberRead(atOptionalOffset, b.f64),
-      readFloat: numberRead(atOptionalOffset, b.f64),
-      readInt16: numberRead(atOptionalOffset, b.int(-(2 ** 15), 2 ** 15 - 1)),
-      readInt32: numberRead(atOptionalOffset, b.i32),
       readIntBE: signedWithWidth,
       readIntLE: signedWithWidth,
       readUIntBE: unsignedWithWidth,
       readUIntLE: unsignedWithWidth,
-      writeDouble: numberWrite(8),
-      writeFloat: numberWrite(4),
-      writeUInt16: numberWrite(2),
-      writeUInt32: numberWrite(4),
       writeIntBE: numberWriteWithWidth,
       writeIntLE: numberWriteWithWidth,
       writeUIntBE: numberWriteWithWidth,
@@ -549,14 +573,10 @@ export default b.declarations(
   b.extend("Buffer.concat", { marks: ["IsReportedAsReadOnly"] }),
   b.same("Buffer.prototype.toLocaleString", "Buffer.prototype.toString"),
   b.same("Buffer.prototype.@@@nodejs.util.inspect.custom", "Buffer.prototype.inspect"),
-  // JSBuffer.cpp: the constructor lays itself there.
-  b.method("Buffer.prototype.@@species", b.property(b.builtin("Buffer"))),
   b.same("Buffer.prototype.readUintBE", "Buffer.prototype.readUIntBE"),
   b.same("Buffer.prototype.readUintLE", "Buffer.prototype.readUIntLE"),
   b.same("Buffer.prototype.writeUintBE", "Buffer.prototype.writeUIntBE"),
   b.same("Buffer.prototype.writeUintLE", "Buffer.prototype.writeUIntLE"),
-  b.same("Buffer.prototype.writeUint16", "Buffer.prototype.writeUInt16"),
-  b.same("Buffer.prototype.writeUint32", "Buffer.prototype.writeUInt32"),
   // The module takes the constructors from the realm, not from the names of the global object.
   b.same("node:buffer.Buffer", "Buffer"),
   b.same("node:buffer.Blob", "Blob"),

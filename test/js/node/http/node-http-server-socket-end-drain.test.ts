@@ -254,17 +254,17 @@ describe.skipIf(isWindows).each(["http", "https"] as const)(
       ["socket.destroy()", (req: IncomingMessage) => void req.socket.destroy()],
       ["res.destroy()", (req: IncomingMessage) => void (req.socket as any)._httpMessage.destroy()],
       ["closeAllConnections()", (req: IncomingMessage) => (req.socket as any).server.closeAllConnections()],
-    ])("%s: the response finishes before it closes", async (_name, close) => {
+    ])("%s: the response closes without finishing", async (_name, close) => {
       const order: string[] = [];
-      const { promise: both, resolve } = Promise.withResolvers<void>();
+      const { promise: closed, resolve } = Promise.withResolvers<void>();
       using _exchange = await respond(req => {
-        for (const event of ["finish", "close"]) {
-          (req.socket as any)._httpMessage.on(event, () => order.push(event) === 2 && resolve());
-        }
+        const res = (req.socket as any)._httpMessage;
+        for (const event of ["finish", "close"]) res.on(event, () => order.push(event));
+        res.on("close", () => setImmediate(resolve));
         close(req);
       });
-      await both;
-      expect(order).toEqual(["finish", "close"]);
+      await closed;
+      expect(order).toEqual(["close"]);
     });
 
     test.concurrent("end(): an unread upload that waits behind the response doesn't reset it", async () => {

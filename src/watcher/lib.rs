@@ -25,6 +25,7 @@ pub(crate) mod watcher_trace;
 #[path = "Watcher.rs"]
 pub mod watcher_impl;
 
+pub mod dependencies;
 pub mod error;
 
 // ─── public re-exports ────────────────────────────────────────────────────

@@ -92,7 +92,7 @@ impl Handler {
         }
         if !on_error.is_empty_or_undefined_or_null() {
             // A top-level call of its own: what `error` throws is reported here.
-            global_object.bun_vm().event_loop().run_callback(
+            global_object.bun_vm().event_loop().run_callback_keep_alive(
                 bun_event_loop::ContextId::NONE,
                 on_error,
                 global_object,
@@ -103,7 +103,8 @@ impl Handler {
             return Ok(());
         }
 
-        let _ = VirtualMachine::get().uncaught_exception(global_object, error_value, false);
+        let _ =
+            VirtualMachine::get().uncaught_exception_keep_alive(global_object, error_value, false);
         Ok(())
     }
 
@@ -162,6 +163,7 @@ impl WebSocketServerContext {
             max_backpressure: self.backpressure_limit,
             send_pings_automatically: self.send_pings_automatically,
             close_on_backpressure_limit: self.close_on_backpressure_limit,
+            allow_any_key: bun_jsc::debugger::is_debugger_thread(),
             ..Default::default()
         }
     }

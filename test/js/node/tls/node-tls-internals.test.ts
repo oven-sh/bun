@@ -339,7 +339,7 @@ describe("blocked public keys", () => {
       const listening = await server(true);
       const seen = nextClientOf(listening);
       connectTo(listening, client);
-      expect(await seen).toEqual({ error: "CERT_REVOKED", authorized: false, authorizationError: "CERT_REVOKED" });
+      expect(await seen).toEqual({ error: "ECONNRESET", authorized: false, authorizationError: "CERT_REVOKED" });
     });
   });
 

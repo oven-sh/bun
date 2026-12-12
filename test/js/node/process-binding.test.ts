@@ -1,3 +1,5 @@
+import { bunEnv } from "harness";
+
 describe("process.binding", () => {
   test("process.binding('constants')", () => {
     /* @ts-ignore */
@@ -8,6 +10,28 @@ describe("process.binding", () => {
     expect(constants).toHaveProperty("fs");
     expect(constants).toHaveProperty("trace");
     expect(constants).toHaveProperty("zlib");
+  });
+  test("process.binding('spawn_sync')", () => {
+    /* @ts-ignore */
+    const [{ spawn }, { UV_ENOENT }] = [process.binding("spawn_sync"), process.binding("uv")];
+    const pipe = { type: "pipe", readable: false, writable: true };
+    const { output, pid, ...result } = spawn({
+      file: process.execPath,
+      args: ["name", "-e", "process.stdin.pipe(process.stdout); console.error(process.env.A); process.exitCode = 2"],
+      envPairs: [...Object.entries(bunEnv).map(([key, value]) => `${key}=${value}`), "A=b=c"],
+      stdio: [{ type: "pipe", readable: true, writable: false, input: Buffer.from("input") }, pipe, pipe],
+    });
+    expect(output.map(String)).toEqual(["null", "input", "b=c\n"]);
+    expect(result).toEqual({ status: 2, signal: null });
+    expect(pid).toBeGreaterThan(0);
+
+    expect(spawn({ file: "does-not-exist", args: ["does-not-exist"], stdio: [pipe, pipe, pipe] })).toEqual({
+      error: UV_ENOENT,
+      status: null,
+      signal: null,
+      output: null,
+      pid: 0,
+    });
   });
   test("process.binding('uv')", () => {
     /* @ts-ignore */

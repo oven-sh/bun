@@ -1101,6 +1101,7 @@ impl<'a> Converter<'a, '_> {
                         options: args.get(1).map_or(Ok(missing), |it| self.expr(it))?,
                         import_record_index: u32::MAX,
                         namespace_ref: Ref::NONE,
+                        phase_source: false,
                     },
                     loc,
                 )

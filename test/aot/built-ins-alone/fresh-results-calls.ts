@@ -64,13 +64,10 @@ const told = "data: (socket, data) => resolve(data)";
 const ofServers = (member: string, classes: string, text: string[]) =>
   Object.fromEntries([`%HTTPServer%.prototype.${member} > ${classes}`].map(key => [key, text]));
 
-const stats = (bigint: boolean) => `import { statSync } from "node:fs";\nconst stats = statSync(".", { bigint: ${bigint} });`;
+const stats = (bigint: boolean) =>
+  `import { statSync } from "node:fs";\nconst stats = statSync(".", { bigint: ${bigint} });`;
 const callsOfFileSystem: Record<string, string[]> = {
-  statSync: [
-    'import { statSync } from "node:fs";\nstatSync(".")',
-    `${stats(false)}\nstats`,
-    `${stats(true)}\nstats`,
-  ],
+  statSync: ['import { statSync } from "node:fs";\nstatSync(".")', `${stats(false)}\nstats`, `${stats(true)}\nstats`],
   lstatSync: [
     'import { lstatSync } from "node:fs";\nlstatSync(".")',
     'import { lstatSync } from "node:fs";\nlstatSync(".", { bigint: true })',
@@ -79,7 +76,6 @@ const callsOfFileSystem: Record<string, string[]> = {
     'import { readdirSync } from "node:fs";\nreaddirSync("/")',
     'import { readdirSync } from "node:fs";\nreaddirSync("/", { withFileTypes: true })',
   ],
-  readFileSync: ['import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")'],
   fstatSync: [
     'import { fstatSync } from "node:fs";\nfstatSync(0)',
     'import { fstatSync } from "node:fs";\nfstatSync(0, { bigint: true })',
@@ -94,10 +90,17 @@ const observed = [
 ].join("\n");
 const ofJSC = (name: string, operands = "") => [`import { ${name} } from "bun:jsc";\n${name}(${operands})`];
 
+const histograms =
+  'import { createHistogram } from "node:perf_hooks";\nconst histogram = createHistogram(), other = createHistogram();\nfor (const value of [1, 2, 3, 40]) histogram.record(value), other.record(value + 1);';
+// node:perf_hooks puts another function in its place.
+Object.assign(globalThis, { nativeToJSONOfPerformance: Performance.prototype.toJSON });
+
 export const calls: Record<string, string[]> = {
   // The rows under the names of the classes are the constructors'. What native code makes is judged under the methods of the binding, as node:fs hands it on.
   "%Stats%": [`${stats(false)}\nnew stats.constructor(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)`],
-  "%BigIntStats%": [`${stats(true)}\nnew stats.constructor(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n)`],
+  "%BigIntStats%": [
+    `${stats(true)}\nnew stats.constructor(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n)`,
+  ],
   // Only the node:fs of a compiled program holds the functions. A function and the method of its name make what they answer in the same code (node_fs.rs).
   ...Object.fromEntries(
     Object.entries(callsOfFileSystem).flatMap(([name, texts]) => [
@@ -105,11 +108,23 @@ export const calls: Record<string, string[]> = {
       [`native:Bindgen:node_fs_binding.bind.ts:${name}`, texts],
     ]),
   ),
+  // With an options object the Buffer may lie over the view under `buffer`. Only the function has a row for a call without one.
+  "native:Bindgen:node_fs_binding.bind.ts:readFileSync": [
+    'import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")',
+  ],
   "%NodeJSFS%.prototype.realpathSync": ['import { realpathSync } from "node:fs";\nrealpathSync("/", "buffer")'],
   ...Object.fromEntries(
     ["atime", "birthtime", "ctime", "mtime"].flatMap(name => [
       [`%Stats%.prototype.${name} > Date`, [`${stats(false)}\nconst date = stats.${name};\ndate`]],
       [`%BigIntStats%.prototype.${name} > Date`, [`${stats(true)}\nconst date = stats.${name};\ndate`]],
+      [
+        `%Stats%.prototype.${name}Instant > TemporalInstant`,
+        [`${stats(false)}\nconst instant = stats.${name}Instant;\ninstant`],
+      ],
+      [
+        `%BigIntStats%.prototype.${name}Instant > TemporalInstant`,
+        [`${stats(true)}\nconst instant = stats.${name}Instant;\ninstant`],
+      ],
     ]),
   ),
   "%Dirent%": ['import { Dirent } from "node:fs";\nnew Dirent("name", 1, "/path")'],
@@ -117,13 +132,30 @@ export const calls: Record<string, string[]> = {
   "PerformanceObserverEntryList.prototype.getEntries": [`${observed}\nlist.getEntries()`],
   "PerformanceObserverEntryList.prototype.getEntriesByName": [`${observed}\nlist.getEntriesByName("fresh-results")`],
   "PerformanceObserverEntryList.prototype.getEntriesByType": [`${observed}\nlist.getEntriesByType("mark")`],
-  "PerformanceObserver.prototype.takeRecords": ['const observer = new PerformanceObserver(() => {});\nobserver.observe({ entryTypes: ["mark"] });\nobserver.takeRecords()'],
+  "PerformanceObserver.prototype.takeRecords": [
+    'const observer = new PerformanceObserver(() => {});\nobserver.observe({ entryTypes: ["mark"] });\nobserver.takeRecords()',
+  ],
   // A mark and a measure have a toJSON() of their own.
   "PerformanceEntry.prototype.toJSON": ['PerformanceEntry.prototype.toJSON.call(performance.mark("fresh-results"))'],
-  "%IntlSegmentIterator%.prototype.next > ": ['const step = new Intl.Segmenter("en").segment("ab")[Symbol.iterator]().next();\nconst value = step.value;\nvalue'],
+  "%IntlSegmentIterator%.prototype.next > ": [
+    'const step = new Intl.Segmenter("en").segment("ab")[Symbol.iterator]().next();\nconst value = step.value;\nvalue',
+  ],
   "%Subprocess%.prototype.stdio": ['const child = Bun.spawn(["true"]);\nawait child.exited;\nchild.stdio'],
   "%ResourceUsage%.prototype.messages": ['const usage = Bun.spawnSync(["true"]).resourceUsage;\nusage.messages'],
   "%Histogram%.prototype.toJSON": ['import { createHistogram } from "node:perf_hooks";\ncreateHistogram().toJSON()'],
+  ...Object.fromEntries(
+    Object.entries({
+      logBuckets: "1, 2",
+      mannWhitneyTest: "other",
+      meanCI: "",
+      percentileCI: "50",
+      percentilesAt: "[50, 90]",
+      welchTest: "other",
+    }).map(([name, operands]) => [`%Histogram%.prototype.${name}`, [`${histograms}\nhistogram.${name}(${operands})`]]),
+  ),
+  "Performance.prototype.toJSON": ["nativeToJSONOfPerformance.call(performance)"],
+  "native:NewCppFunction:node/NodeTimers.cpp:functionSetImmediate": ["setImmediate(() => {})"],
+  "native:NewCppFunction:node/NodeTimers.cpp:functionSetTimeout": ["setTimeout(() => {}, 1)"],
   "%AttributeIterator%.prototype.next": [
     'let step;\nnew HTMLRewriter().on("p", { element: element => void (step = element.attributes.next()) }).transform(\'<p a="b"></p>\');\nstep',
   ],
@@ -223,13 +255,17 @@ export const calls: Record<string, string[]> = {
   "FormData.prototype.entries": [`${form}\nform.entries()`],
   "FormData.prototype.keys": [`${form}\nform.keys()`],
   "FormData.prototype.values": [`${form}\nform.values()`],
-  "FormData.prototype.getAll": [`${form}\nform.getAll("text")`, `${form}\nform.getAll("file")`, `${form}\nform.getAll("none")`],
+  "FormData.prototype.getAll": [
+    `${form}\nform.getAll("text")`,
+    `${form}\nform.getAll("file")`,
+    `${form}\nform.getAll("none")`,
+  ],
   "FormData.prototype.toJSON": [`${form}\nform.toJSON()`, "new FormData().toJSON()"],
-  "FormData.prototype.get > Blob": [`${form}\nform.get("file")`],
-  "FormData.prototype.getAll > Blob": [`${form}\nform.getAll("file")[0]`],
-  "FormData.prototype.toJSON > Blob": [`${form}\nform.toJSON().file`],
-  "FormData.prototype.forEach > Blob": [`${form}\nlet handed;\nform.forEach(value => void (handed = value));\nhanded`],
-  "%FormDataIterator%.prototype.next > Blob": [`${form}\nArray.from(form.values())[1]`],
+  "FormData.prototype.get > File": [`${form}\nform.get("file")`],
+  "FormData.prototype.getAll > File": [`${form}\nform.getAll("file")[0]`],
+  "FormData.prototype.toJSON > File": [`${form}\nform.toJSON().file`],
+  "FormData.prototype.forEach > File": [`${form}\nlet handed;\nform.forEach(value => void (handed = value));\nhanded`],
+  "%FormDataIterator%.prototype.next > File": [`${form}\nArray.from(form.values())[1]`],
   "Bun.CookieMap": [
     "new Bun.CookieMap()",
     'new Bun.CookieMap("first=1; second=2")',
@@ -349,6 +385,9 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:InternalSourceMap.bind.ts:find": [
     'import { internalSourceMap } from "bun:internal-for-testing";\ninternalSourceMap.find(internalSourceMap.fromVLQ("AAAA;AACA"), 1, 0)',
   ],
+  "native:Bindgen:InternalSourceMap.bind.ts:parseMappings": [
+    'import { internalSourceMap } from "bun:internal-for-testing";\ninternalSourceMap.parseMappings("AAAA;AACA", 1, [1, 0])',
+  ],
   "native:Bindgen:error_jsc.bind.ts:sigactionLayout": [
     'import { sigactionLayout } from "bun:internal-for-testing";\nsigactionLayout()',
   ],
@@ -380,7 +419,6 @@ export const calls: Record<string, string[]> = {
   ],
   "Intl.RelativeTimeFormat.prototype.formatToParts": ['new Intl.RelativeTimeFormat("en").formatToParts(1, "day")'],
   "native:Bindgen:node_os.bind.ts:loadavg": ['import { loadavg } from "node:os";\nloadavg()'],
-  "native:Bindgen:node_util_binding.bind.ts:parseEnv": ['import { parseEnv } from "node:util";\nparseEnv("FIRST=1\\nSECOND=two")'],
   "native:Bindgen:node_path.bind.ts:parsePosix": ['import { posix } from "node:path";\nposix.parse("/a/b.c")'],
   "native:Bindgen:node_path.bind.ts:parseWin32": ['import { win32 } from "node:path";\nwin32.parse("C:\\\\a\\\\b.c")'],
   "native:Bindgen:socket_body.bind.ts:createSocketPair": [
@@ -594,8 +632,16 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
     why: "only node:net and node:tls hold it, and hand it to nobody",
   },
   {
+    rows: /[:p][Ff]unctionSetNativeImmediate$/,
+    why: "only node:net holds it, and drops what it answers, which is made as what setImmediate() answers is",
+  },
+  {
     rows: /^(native:Bindgen:node_assert_binding\.bind\.ts:|%NativeFunctions%\.Node_assert_bindingBindTs)/,
     why: "only internal/assert/myers_diff holds it, and hands it to nobody",
+  },
+  {
+    rows: /^(native:Bindgen:node_options_binding\.bind\.ts:|%NativeFunctions%\.Node_options_bindingBindTs)/,
+    why: "only internal/options and the modules that start a process hold it, and hand it to nobody",
   },
   {
     rows: /_test\.bind\.ts:|^%NativeFunctions%\.[A-Za-z0-9_]+_testBindTs/,
@@ -610,9 +656,12 @@ export const notCalled: Record<string, string> = {
   "%TypedArray%": alwaysThrows,
   "%LinkTimeConstant:arrayFromFastWithoutMapFn%": ofTheEngine,
   "%LinkTimeConstant:asyncFromSyncIteratorCreate%": ofTheEngine,
-  "%AsyncFromSyncIterator%.prototype.next": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
-  "%AsyncFromSyncIterator%.prototype.return": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
-  "%AsyncFromSyncIterator%.prototype.throw": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
+  "%AsyncFromSyncIterator%.prototype.next":
+    "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
+  "%AsyncFromSyncIterator%.prototype.return":
+    "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
+  "%AsyncFromSyncIterator%.prototype.throw":
+    "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
   "%LinkTimeConstant:iteratorHelperCreate%": ofTheEngine,
   "%LinkTimeConstant:makeTypeError%": ofTheEngine,
   "%LinkTimeConstant:newRejectedPromise%": ofTheEngine,
@@ -629,7 +678,8 @@ export const notCalled: Record<string, string> = {
   "bun:jsc.bytecodeOrderStats": "it answers only where the engine was started to record the order of bytecode",
   "bun:jsc.samplingProfilerStackTraces": "it answers only while the sampling profiler runs",
   "node:module.enableCompileCache": "it lays a folder for a cache into the user's temporary files",
-  "PerformanceServerTiming.prototype.toJSON": "no entry of this process has a server's timing: only a fetched resource has",
+  "PerformanceServerTiming.prototype.toJSON":
+    "no entry of this process has a server's timing: only a fetched resource has",
   "%CompilerHelpers%.arrayOfUndefined": ofTheCompiler,
   "%CompilerHelpers%.filledArray": ofTheCompiler,
   "%CompilerHelpers%.importRejectedByLoader": ofTheCompiler,
@@ -642,6 +692,18 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
   "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
   "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
+  "%DTLSContext%": ofOneModule("node:dtls"),
+  "native:Bindgen:node_cluster_binding.bind.ts:clusterSockName": ofOneModule("internal/net/bound_handle"),
+  "native:Bindgen:node_module_binding.bind.ts:stripTypeScriptTypes": ofOneModule("internal/modules/typescript"),
+  "native:Bindgen:node_timing.bind.ts:loopCounters": ofOneModule("node:perf_hooks"),
+  "native:Bindgen:node_timing.bind.ts:loopTimes": ofOneModule("node:perf_hooks"),
+  "native:Bindgen:node_tls_binding.bind.ts:getCertificateCompressionAlgorithms": ofOneModule("node:tls"),
+  "native:Bindgen:DOMURL.bind.ts:previewURLSearchParamsIterator": ofOneModule("internal/util/inspect"),
+  "native:Bindgen:FetchHeaders.bind.ts:previewHeaders": ofOneModule("internal/util/inspect"),
+  "native:Bindgen:node_util_binding.bind.ts:getDuplicateErrorFrameRanges": ofOneModule("internal/util/inspect"),
+  "native:Bindgen:node_util_binding.bind.ts:parseEnv": ofOneModule("node:util"),
+  "native:NewCppFunction:UtilInspect.cpp:jsFunctionPreviewEntries": ofOneModule("internal/util/inspect"),
+  "native:NewCppFunction:WebLocks.cpp:jsFunctionWebLocksQuery": ofOneModule("internal/locks"),
   "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
@@ -661,7 +723,6 @@ export const notCalled: Record<string, string> = {
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
   "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",
-  "node:module.findSourceMap": "it answers undefined for every file that was tried",
   "Bun.secrets.delete": "it writes to the store of secrets of the operating system",
   "Bun.secrets.get": "the store of secrets of the operating system may ask the person at the machine",
   "Bun.secrets.set": "it writes to the store of secrets of the operating system",

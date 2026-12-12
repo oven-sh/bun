@@ -141,8 +141,7 @@ test('bindStore propagates store to end and error subscribers', async () => {
   // Spawn a fixture that records `als.getStore()` at end/error publish time so
   // we can assert subscribers see the bound store, not undefined.
   const fixturePath = join(__dirname, '../fixtures/test-runner/diagnostics-channel-bindstore-end.js');
-  // BUN: node:test runs under `bun test`.
-  const result = spawnSync(process.execPath, ['test', fixturePath], { encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [fixturePath], { encoding: 'utf8' });
   // The fixture contains an intentionally failing test, so exit is non-zero.
   assert.notStrictEqual(result.status, 0);
   const line = result.stdout.split('\n').find((l) => l.includes('storeAtEnd'));
@@ -161,8 +160,7 @@ test('bindStore propagates store to end and error subscribers', async () => {
 test('error events fire for failing tests in fixture', async () => {
   // Run the fixture test that intentionally fails
   const fixturePath = join(__dirname, '../fixtures/test-runner/diagnostics-channel-error-test.js');
-  // BUN: node:test runs under `bun test`.
-  const result = spawnSync(process.execPath, ['test', fixturePath], { encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [fixturePath], { encoding: 'utf8' });
 
   // The fixture test intentionally fails, so exit code should be non-zero
   assert.notStrictEqual(result.status, 0);

@@ -585,7 +585,7 @@ size_t ParseMappingsImpl(const uint8_t* HWY_RESTRICT bytes, size_t len,
                           s_ol = orig_line, s_oc = orig_col;
             int32_t sort = 0, range = 0;
             const int8_t* dp = deltas;
-            const int32_t nv = has_names ? name_idx : -1;
+            constexpr int32_t nv = -1;
             for (size_t k = 0; k < kSeg5; ++k) {
                 const int32_t d0 = dp[0];
                 gen_col = WrapAdd(gen_col, d0);
@@ -761,7 +761,7 @@ size_t ParseMappingsImpl(const uint8_t* HWY_RESTRICT bytes, size_t len,
                 std::memcpy(oo, borg, sizeof(int32_t) * 2 * m);
                 std::memcpy(os, bcol_si, sizeof(int32_t) * m);
                 if (on) {
-                    const int32_t nv = has_names ? name_idx : -1;
+                    constexpr int32_t nv = -1;
                     for (size_t i = 0; i < m; ++i)
                         on[i] = nv;
                 }
@@ -962,7 +962,7 @@ size_t ParseMappingsImpl(const uint8_t* HWY_RESTRICT bytes, size_t len,
             oo += 2;
             os += 1;
             if (on) {
-                *on = has_names ? name_idx : -1;
+                *on = field_count == 5 ? name_idx : -1;
                 on += 1;
             }
 

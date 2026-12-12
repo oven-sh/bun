@@ -1,5 +1,10 @@
 import { $ } from "bun";
-import { bunExe } from "harness";
+import { serialize } from "bun:jsc";
+import { bunEnv, bunExe, expectToEndAtThrow, isWindows, nodeExe, tempDir } from "harness";
+import { fork } from "node:child_process";
+import { createSecretKey } from "node:crypto";
+import { once } from "node:events";
+import { symlinkSync } from "node:fs";
 
 test("child_process ipc", async () => {
   const output = await $`${bunExe()} ${import.meta.dir}/fixtures/ipc_fixture.js`.text();
@@ -12,4 +17,109 @@ test("child_process ipc", async () => {
     cb ERR_IPC_CHANNEL_CLOSED
     "
   `);
+});
+
+test("an uncaught throw in a 'message' listener ends the parent", async () => {
+  await expectToEndAtThrow(`
+    if (process.argv[2] === "child") {
+      process.send("hi");
+      process.on("disconnect", () => process.exit(0));
+      setInterval(() => {}, 100);
+    } else {
+      require("node:child_process").fork(__filename, ["child"], { stdio: ["ignore", "ignore", "ignore", "ipc"] }).on("message", boom);
+    }`);
+});
+
+test.each([bunExe(), nodeExe()].filter(Boolean))('serialization: "advanced" with %s as the child', async execPath => {
+  using dir = tempDir("ipc-advanced", {
+    "child.js": `process.once("message", message => process.send(message, () => process.disconnect()));`,
+  });
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", execPath, execArgv: [], env: bunEnv });
+  const message = { buffer: Buffer.from("x"), map: new Map([[1, 2n]]), text: "€", floats: new Float64Array([1.5]) };
+  child.send(message);
+  const [[echo], [exitCode]] = await Promise.all([once(child, "message"), once(child, "exit")]);
+  expect(echo).toStrictEqual(message);
+  expect(Buffer.isBuffer(echo.buffer)).toBe(true);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)('serialization: "advanced" with a child that only reads the format of Bun', async () => {
+  using dir = tempDir("ipc-advanced-older", {
+    "child.js": `process.send(new Map([[1, 2n]]), () => process.disconnect());`,
+  });
+  const olderBun = { execPath: "env", execArgv: ["-u", "BUN_CHANNEL_V8", bunExe()] };
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", ...olderBun, env: bunEnv });
+  const messages = [];
+  child.on("message", message => messages.push(message));
+  const [exitCode] = await once(child, "close");
+  expect(messages).toEqual([new Map([[1, 2n]])]);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)('serialization: "advanced" sends a key to a `node` that links to Bun', async () => {
+  using dir = tempDir("ipc-advanced-link", {
+    "child.js": `process.once("message", key => process.send(key.type, () => process.disconnect()));`,
+  });
+  symlinkSync(bunExe(), `${dir}/node`);
+  const options = { serialization: "advanced", execPath: `${dir}/node`, execArgv: [], env: bunEnv };
+  using child = fork(`${dir}/child.js`, options);
+  child.send(createSecretKey(Buffer.alloc(16)));
+  const [[type], [exitCode]] = await Promise.all([once(child, "message"), once(child, "exit")]);
+  expect([type, exitCode]).toEqual(["secret", 0]);
+});
+
+test("a DOMException that leaves the process has the tag that an older Bun reads", () => {
+  const DOMExceptionTag = 51;
+  expect(new Uint8Array(serialize(new DOMException("a", "AbortError")))[4]).toBe(DOMExceptionTag);
+});
+
+test.skipIf(isWindows)('serialization: "advanced" delivers null for an empty frame', async () => {
+  using dir = tempDir("ipc-advanced-empty", {
+    "child.js": `require("fs").writeSync(3, Buffer.alloc(4)); process.send("end", () => process.disconnect());`,
+  });
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", execArgv: [], env: bunEnv });
+  const messages = [];
+  child.on("message", message => messages.push(message));
+  const [exitCode] = await once(child, "close");
+  expect(messages).toEqual([null, "end"]);
+  expect(exitCode).toBe(0);
+});
+
+test('serialization: "advanced" refuses what structuredClone() refuses', async () => {
+  using dir = tempDir("ipc-advanced-refuses", { "child.js": `process.once("message", () => process.disconnect());` });
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", execArgv: [], env: bunEnv });
+  const { port1 } = new MessageChannel();
+  expect(() => child.send({ port1 })).toThrow("Unserializable host object: MessagePort");
+  expect(() => child.send({ url: new URL("http://localhost/") })).toThrow("could not be cloned.");
+  port1.close();
+  child.send("end");
+  expect(await once(child, "close")).toEqual([0, null]);
+});
+
+test('serialization: "advanced" delivers keys, DOMException and shared memory to another bun', async () => {
+  using dir = tempDir("ipc-advanced-classes", {
+    "child.js": `process.once("message", message => process.send(message, () => process.disconnect()));`,
+  });
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", execArgv: [], env: bunEnv });
+  const key = createSecretKey(Buffer.from("ab"));
+  const shared = new SharedArrayBuffer(2);
+  new Uint8Array(shared)[1] = 7;
+  const hidden = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]);
+  expect(() => child.send({ hidden })).toThrow(expect.objectContaining({ name: "DataCloneError" }));
+  child.send({ key, again: key, error: new DOMException("a", "AbortError"), shared });
+  const [[message], [exitCode]] = await Promise.all([once(child, "message"), once(child, "close")]);
+  expect(message.key.equals(key)).toBe(true);
+  expect(message.again).toBe(message.key);
+  expect(message.error).toBeInstanceOf(DOMException);
+  expect([message.error.name, message.error.message]).toEqual(["AbortError", "a"]);
+  expect([...new Uint8Array(message.shared)]).toEqual([0, 7]);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(!nodeExe())('serialization: "advanced" refuses to send a key to node', async () => {
+  using dir = tempDir("ipc-advanced-key", { "child.js": `process.once("message", () => process.disconnect());` });
+  const child = fork(`${dir}/child.js`, { serialization: "advanced", execPath: nodeExe(), execArgv: [], env: bunEnv });
+  expect(() => child.send({ key: createSecretKey(Buffer.from("ab")) })).toThrow("could not be cloned.");
+  child.send("end");
+  expect(await once(child, "close")).toEqual([0, null]);
 });

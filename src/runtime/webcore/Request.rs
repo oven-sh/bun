@@ -767,6 +767,7 @@ impl Request {
     }
 
     /// A Request that script made.
+    #[inline(always)]
     fn from_members(
         url: BunString,
         method: OwnedMethod,

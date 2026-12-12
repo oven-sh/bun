@@ -88,7 +88,9 @@ const dir = String(
           Bun.connect({ hostname: "127.0.0.1", port: control.ports.tcp, socket: { data: hears("data"), close: hears("close"), end: hears("end"), error: hears("error"), connectError: hears("connectError") } })
             .then(socket => { held.socket = socket; }, () => control.hear("connect rejected"));
         } else if (kind === "child") {
-          const child = Bun.spawn({ cmd: [process.execPath, "-e", "setTimeout(() => {}, 30000)"], stdio: ["ignore", "ignore", "ignore"], onExit: () => control.hear("child onExit") });
+          // It ends by itself once the cell's process has. Nothing kills it by its pid: Windows hands a dead child's pid to the next process at once, another cell's too.
+          const code = "setInterval(() => { try { process.kill(" + process.pid + ", 0); } catch { process.exit(); } }, 100); setTimeout(() => process.exit(), 30000);";
+          const child = Bun.spawn({ cmd: [process.execPath, "-e", code], stdio: ["ignore", "ignore", "ignore"], onExit: () => control.hear("child onExit") });
           child.exited.then(() => control.hear("child exited"));
           control.pid(child.pid);
         } else if (kind === "handlers") {
@@ -326,8 +328,6 @@ const dir = String(
             if (load(0, slot) === before) return true;
           }
         };
-        // (Never signal pid 0: that is the whole process group.)
-        const killChild = base => { const pid = load(base, S.PID); if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch {} };
         // The other end of the subject's socket or request saw it close. What a disposed graph's code
         // connects is never dialed; "either": the cell does not say whether it got that far.
         const peerClosed = async either => {
@@ -369,7 +369,7 @@ const dir = String(
           for (const close of closers) close();
           fs.writeSync(1, JSON.stringify(result) + "\n");
         };
-        return { sab, i32, ports, result, load, fds, quiet, siblingTicks, stopped, peerClosed, pidGone, killChild, fdsAbove, disposed, disposeReturned, afterDispose, names, finish, hostServer };
+        return { sab, i32, ports, result, load, fds, quiet, siblingTicks, stopped, peerClosed, pidGone, fdsAbove, disposed, disposeReturned, afterDispose, names, finish, hostServer };
       }
     `,
     "a.mjs": String.raw`
@@ -491,7 +491,7 @@ const dir = String(
         else if (name === "immediate") await turn();
         else if (name === "timer") await new Promise(resolve => setTimeout(resolve, 1));
         else if (name === "settled") await terminated;
-        else if (name === "exit-main") { main.killChild(0); main.killChild(BYSTANDER); fs.writeSync(1, JSON.stringify({ exited: "main" }) + "\n"); process.exit(0); }
+        else if (name === "exit-main") { fs.writeSync(1, JSON.stringify({ exited: "main" }) + "\n"); process.exit(0); }
         else throw new Error("unknown step " + name);
       }
       await terminated;
@@ -522,7 +522,7 @@ const dir = String(
       result.leafStopped = await main.stopped(S.LEAF_TICKS);
       result.graphStopped = await main.stopped(S.TICKS);
       result.peerStopped = await main.stopped(S.RECV);
-      if (kinds.includes('"child"')) { result.childGone = !main.disposeReturned() || (await main.pidGone(false)); main.killChild(0); }
+      if (kinds.includes('"child"')) result.childGone = !main.disposeReturned() || (await main.pidGone(false));
       if (/"(fetch|socket|connecting)"/.test(kinds)) result.peerClosed = await main.peerClosed(cell.racy);
       await main.quiet();
       result.afterDispose = main.afterDispose();
@@ -530,7 +530,6 @@ const dir = String(
       result.bystander = await bystander.answers();
       result.hostServer = await fetch("http://127.0.0.1:" + main.hostServer.port + "/").then(response => response.text());
       await bystander.worker.terminate();
-      main.killChild(BYSTANDER);
       main.finish();
     `,
   }),

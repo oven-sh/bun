@@ -33,6 +33,39 @@ export const diffNumbers = b.fn({
   returns: b.array(b.i32),
 });
 
+/** For each run of lines that repeats the lines above it: where it starts, how many lines repeat, and how often. */
+export const getDuplicateErrorFrameRanges = b.fn({ args: { stack: b.string.utf8 }, returns: b.array(b.u32) });
+
+export const sizeOfBlobToShow = b.fn({
+  args: { blob: b.any },
+  returns: b.f64,
+  rustPath: "crate::webcore::blob::size_to_show",
+});
+
+/** Both take a serialized `data:` URL. */
+export const mimeTypeOfDataURL = b.fn({ args: { url: b.string.utf8 }, returns: b.string.utf8.optional });
+export const bodyOfDataURL = b.fn({
+  args: { url: b.string.utf8 },
+  returns: b.bufferSource.optional,
+  capability: "heap",
+  throws: true,
+});
+
+/** For `--experimental-web-worker`: a `file:`, `data:` or `blob:` URL. The default `base` is the working directory. */
+export const resolveWorkerURL = b.fn({
+  args: { text: b.string.usv, base: b.string.optional },
+  returns: b.string,
+  capability: "js",
+  throws: true,
+});
+
+/** The text of a `data:` or `blob:` URL that holds JavaScript. */
+export const scriptOfURL = b.fn({
+  args: { url: b.string.utf8, allowsBlobWithoutType: b.bool },
+  returns: b.string.optional,
+  capability: "js",
+});
+
 export const normalizeEncoding = b.fn({
   args: { encoding: b.string.loose },
   returns: b.any,

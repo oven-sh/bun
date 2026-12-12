@@ -7,24 +7,36 @@ import { test } from "./supported";
 
 const program = `
 import { isDeepStrictEqual } from "node:util";
-function measure(n, losesAKey) {
+function time(a, b) {
+  const start = performance.now();
+  if (!isDeepStrictEqual(a, b)) throw new Error("not equal");
+  return performance.now() - start;
+}
+function compare(losesAKey) {
+  const n = 40000;
   const a = { v: 1 };
   for (let i = 0; i < n; i++) a["k" + i] = 1;
-  const b = JSON.parse(JSON.stringify(a));
+  const inAnotherOrder = JSON.parse(JSON.stringify(a));
   delete a.k0;
   a.k0 = 1;
-  if (losesAKey) { b.x = 1; delete b.x; }
-  let best = Infinity;
-  for (let turn = 0; turn < 3; turn++) {
-    const start = performance.now();
-    if (!isDeepStrictEqual(a, b)) throw new Error("not equal");
-    best = Math.min(best, performance.now() - start);
+  const inTheSameOrder = JSON.parse(JSON.stringify(a));
+  if (losesAKey) {
+    for (const b of [inAnotherOrder, inTheSameOrder]) {
+      b.x = 1;
+      delete b.x;
+    }
   }
-  b["k" + (n >> 1)] = 2;
-  if (isDeepStrictEqual(a, b)) throw new Error("equal");
-  return best;
+  let same = Infinity;
+  let another = Infinity;
+  for (let turn = 0; turn < 5; turn++) {
+    same = Math.min(same, time(a, inTheSameOrder));
+    another = Math.min(another, time(a, inAnotherOrder));
+  }
+  inAnotherOrder["k" + (n >> 1)] = 2;
+  if (isDeepStrictEqual(a, inAnotherOrder)) throw new Error("equal");
+  return another / same;
 }
-console.log(JSON.stringify([false, true].map(losesAKey => measure(160000, losesAKey) / measure(10000, losesAKey))));
+console.log(JSON.stringify([false, true].map(compare)));
 `;
 
 test("deep equality of objects with keys in another order takes linear time", async () => {
@@ -35,6 +47,7 @@ test("deep equality of objects with keys in another order takes linear time", as
   expect({ stderr: built.stderr, exitCode: built.exitCode }).toMatchObject({ exitCode: 0 });
   const { stdout, exitCode } = await run([executable], cwd);
   expect(exitCode).toBe(0);
-  // 16 times as many keys. Quadratic time would be 256 times as long.
-  for (const ratio of JSON.parse(stdout)) expect(ratio).toBeLessThan(100);
+  // Beside as many keys in the same order, so that the speed of the machine does not matter. Quadratic time is more than
+  // 100 times as long, and linear time twice.
+  for (const ratio of JSON.parse(stdout)) expect(ratio).toBeLessThan(20);
 }, 60_000);

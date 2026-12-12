@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 async function run(cmd: string[], env = {}) {
@@ -50,6 +51,12 @@ describe.concurrent("owners", () => {
 
 test.each([
   "poppedElementStaysGone",
+  "refillAfterPop",
+  "refillAfterStoreOfLength",
+  "refillIsReadInLoop",
+  "refillIsReadByInterpreter",
+  "refillIsReadByStub",
+  "refillIsReadByRuntime",
   "loopsFindNoHoleBelowLength",
   "elementsAreOfOneKindOrTheOther",
   "copiesHaveValueOfEachKey",
@@ -59,4 +66,15 @@ test.each([
   "storesToRowsSurviveTheirGrowth",
 ])("%s", async name => {
   expect(await run([executable, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+});
+
+test("elementsInFrontOfSpliceStay", async () => {
+  const name = "elementsInFrontOfSpliceStay";
+  const cmd = [executable, name];
+  // A reader has to be preempted in the middle of a read, which is likely only if the threads share a core.
+  if (isLinux && Bun.which("taskset")) {
+    const [, core] = /Cpus_allowed_list:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))!;
+    cmd.unshift("taskset", "-c", core);
+  }
+  expect(await run(cmd, { BUN_JSC_jsThreadCarriers: "8" })).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
 });

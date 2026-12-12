@@ -47,6 +47,35 @@ class Published {
   }
 }
 
+// A read loads the length, the list is cut and refilled, and the read finds the new element before the new length is stored.
+// If it returns that element, the next read finds it gone. A locker would end the owner's sections, so the readers rarely lock.
+function refill(cut, get) {
+  const idle = { word: 0 };
+  const read = () => {
+    const list = box.latest;
+    for (let i = 0, last = -1, wasGone = false; list && i < 200; i++) {
+      const element = get(list, 22);
+      check(element === undefined || (wasGone ? element > last : element >= last), element);
+      if (!(wasGone = element === undefined)) last = element;
+    }
+  };
+  const write = () => {
+    const list = [];
+    for (let i = 0; i < 26; i++) list.push(0);
+    box.latest = list;
+    for (let next = 1; next < 200; next++) {
+      cut(list);
+      list.push(next, next, next, next);
+      for (let i = 0; i < 200; i++) Atomics.load(idle, "word");
+    }
+  };
+  race(write, read, read);
+}
+
+const popFour = list => (list.pop(), list.pop(), list.pop(), list.pop());
+const getBelowLength = (list, index) => (index < list.length ? list[index] : undefined);
+const interpreted = source => new Function("list", "index", hide(`return ${source};`));
+
 const cases = {
   ownArray: () =>
     alone(
@@ -93,6 +122,38 @@ const cases = {
       for (let next = 1; next < 200; next++) list.push(list.pop() + 1);
     };
     race(write, read, read);
+  },
+
+  refillAfterPop: () => refill(popFour, (list, index) => list[index]),
+  refillAfterStoreOfLength: () => refill(list => (list.length = 22), getBelowLength),
+  refillIsReadInLoop: () =>
+    refill(popFour, (list, index) => {
+      for (let i = 20; i < list.length; i++) {
+        const element = list[i];
+        if (i === index) return element;
+      }
+    }),
+  refillIsReadByInterpreter: () => refill(popFour, interpreted("index < list.length ? list[index] : undefined")),
+  refillIsReadByStub: () => refill(popFour, interpreted("index < list.length ? Reflect.get(list, index) : undefined")),
+  // The interpreter leaves an index that is a double to C++.
+  refillIsReadByRuntime: () => refill(popFour, interpreted("index < list.length ? list[22.0] : undefined")),
+
+  // With 100,000 elements behind the gap, splice() moves those in front of it, and then the start of the list.
+  elementsInFrontOfSpliceStay() {
+    const numbers = Array.from({ length: 100_100 }, (_, i) => i);
+    const sumOfTwenty = interpreted(Array(20).fill("list[index]").join(" + "));
+    const idle = { word: 0 };
+    box.latest = numbers;
+    const read = () => {
+      const sum = sumOfTwenty(box.latest, 5);
+      check(sum === 100, sum);
+    };
+    const write = () => {
+      const list = (box.latest = numbers.slice());
+      Atomics.wait(idle, "word", 0, 0.2);
+      list.splice(10, 1);
+    };
+    race(write, read, read, read);
   },
 
   loopsFindNoHoleBelowLength() {

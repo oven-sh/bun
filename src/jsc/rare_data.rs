@@ -14,7 +14,7 @@ use bun_boringssl::c as boring;
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
-use bun_http::ssl_config::DefaultCa;
+use bun_http::ssl_config::CertificateList;
 use bun_ptr::RefPtr;
 use bun_sys::{self as syscall, Fd, Mode, Stdio};
 use bun_uws::{self as uws, InitializedGroup, SocketGroup};
@@ -244,7 +244,7 @@ pub struct RareData {
     pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
 
     /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively.
-    pub(crate) tls_default_ca: JsCell<Option<Arc<DefaultCa>>>,
+    pub(crate) tls_default_ca: JsCell<Option<CertificateList>>,
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
@@ -738,12 +738,12 @@ impl RareData {
         self.drop_client_tls_defaults();
     }
 
-    pub(crate) fn tls_default_ca(&self) -> Option<&Arc<DefaultCa>> {
+    pub(crate) fn tls_default_ca(&self) -> Option<&CertificateList> {
         self.tls_default_ca.get().as_ref()
     }
 
     /// An empty list trusts nothing, as in Node.
-    pub(crate) fn set_tls_default_ca(&self, certs: Arc<DefaultCa>) {
+    pub(crate) fn set_tls_default_ca(&self, certs: CertificateList) {
         self.tls_default_ca.set(Some(certs));
         self.drop_client_tls_defaults();
     }
@@ -950,7 +950,7 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn default_ca_of_worker(uses_system: bool) -> Arc<DefaultCa> {
+pub(crate) fn default_ca_of_worker(uses_system: bool) -> CertificateList {
     bun_removable_features::removable_definition!(Tls, default_ca_of_worker);
     bun_removable_features::removable_definition!(HttpClient, default_ca_of_worker);
     unsafe extern "C" {
@@ -967,16 +967,17 @@ pub(crate) fn default_ca_of_worker(uses_system: bool) -> Arc<DefaultCa> {
     let mut list: Vec<Box<[u8]>> = Vec::new();
     // SAFETY: `list` is only handed back to `add`.
     unsafe { Bun__forEachDefaultCA(uses_system, (&raw mut list).cast(), add) };
-    DefaultCa::new(list)
+    CertificateList::new(list.iter().map(|cert| &**cert))
 }
 
 pub fn get_default_ca() -> Option<impl Iterator<Item = &'static [u8]>> {
-    (VirtualMachine::get().tls_default_ca()).map(|list| list.certs())
+    (VirtualMachine::get().tls_default_ca()).map(CertificateList::iter)
 }
 
+#[allow(clippy::needless_pass_by_value)]
 pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
     let rare_data = VirtualMachine::get().rare_data();
-    rare_data.set_tls_default_ca(DefaultCa::new(certs));
+    rare_data.set_tls_default_ca(CertificateList::new(certs.iter().map(|cert| cert.slice())));
 }
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use bun_sema::atom::Atom;
 use bun_sema::check::Checker;
-use bun_sema::check::aot::RowsCarriedOver;
 use bun_sema::program::FileId;
 use bun_threading::Guarded;
 use rustc_hash::FxHashMap;
@@ -260,7 +259,7 @@ impl TaskState {
         self.memo.forget_types_from(lengths.types);
     }
 
-    fn hand_on(self, carried: Option<&RowsCarriedOver<'_>>) -> Option<TaskState> {
+    fn hand_on(self) -> Option<TaskState> {
         let (committed_lengths, _) = (*self.tables.commits.lock())?;
         let mut next = TaskState {
             tables: self.tables,
@@ -268,10 +267,10 @@ impl TaskState {
             marks: self.marks,
             layout_places: self.layout_places,
             function_places: self.function_places,
-            memo: self.memo.hand_on(carried),
+            memo: self.memo.hand_on(),
             orders: self.orders.hand_on(),
             scratch: self.scratch,
-            is_of_program: carried.and(self.is_of_program),
+            is_of_program: None,
             atoms: self.atoms,
             atom_keys: self.atom_keys,
             visit: self.visit,
@@ -294,11 +293,8 @@ pub(in crate::lower) fn take_task_state(checker: &mut Checker<'_, '_>) -> Box<Ta
     state.unwrap_or_else(|| Box::new(TaskState::new()))
 }
 
-fn hand_on_at_end_of_task(
-    kept: Box<dyn Any + Send>,
-    carried: Option<&RowsCarriedOver<'_>>,
-) -> Option<Box<dyn Any + Send>> {
-    let next = kept.downcast::<TaskState>().ok()?.hand_on(carried)?;
+fn hand_on_at_end_of_task(kept: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+    let next = kept.downcast::<TaskState>().ok()?.hand_on()?;
     Some(Box::new(next))
 }
 
@@ -401,7 +397,7 @@ mod tests {
         state.atoms.insert(Atom(2), late_string);
         let visit = state.visit;
 
-        let mut next = state.hand_on(None).expect("a visit was committed");
+        let mut next = state.hand_on().expect("a visit was committed");
         assert!(Arc::ptr_eq(&next.tables, &committed.tables));
         assert!(Arc::ptr_eq(&next.tables, &lost.tables));
         assert_eq!(next.atoms, FxHashMap::from_iter([(Atom(1), string)]));
@@ -424,7 +420,7 @@ mod tests {
         let string = committed.strings.intern(b"committed");
         let committed = committed.finish(ModuleFragment::default(), &mut state);
         committed.tables.note_commit(committed.lengths);
-        let next = state.hand_on(None).expect("a visit was committed");
+        let next = state.hand_on().expect("a visit was committed");
         let tables = next.tables.take();
         assert_eq!(tables.lengths(), committed.lengths);
         assert_eq!(tables.strings.find(b"committed"), Some(string));
@@ -435,7 +431,7 @@ mod tests {
         let mut state = TaskState::new();
         let lost = FragmentBuilder::new(FileId(0), &mut state);
         drop(lost.finish(ModuleFragment::default(), &mut state));
-        assert!(state.hand_on(None).is_none());
+        assert!(state.hand_on().is_none());
     }
 
     #[test]

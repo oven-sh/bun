@@ -71,6 +71,8 @@ pub(super) struct ExportsSummary {
     pub object_escapes: bool,
     pub module_object_escapes: bool,
     pub replaced_by: Option<ExprId>,
+    /// `module.exports = value` takes the place of the object that `exports` names, which nothing reads.
+    pub first_exports_are_unread: bool,
     pub names_read_by_own_text: Vec<Atom>,
     pub names_exports_of_file: bool,
 }
@@ -83,6 +85,7 @@ impl ExportsSummary {
             object_escapes: false,
             module_object_escapes: false,
             replaced_by: None,
+            first_exports_are_unread: false,
             names_read_by_own_text: Vec::new(),
             names_exports_of_file: false,
         }
@@ -1391,6 +1394,12 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
 
     fn finish(mut self) -> ExportsSummary {
         self.finish_replacement();
+        self.summary.first_exports_are_unread = self.summary.replaced_by.is_some()
+            && !self.summary.object_escapes
+            && !self.summary.module_object_escapes
+            && !self.renames_exports
+            && !self.is_half
+            && self.summary.names_read_by_own_text.is_empty();
         self.check_names_that_calls_define();
         self.check_names_visible_mid_evaluation();
         self.sort_names();

@@ -1,0 +1,48 @@
+# -- source: main.mjs
+# function Node(data) { this.data = data; this.depth = 0; this.parent = null; }
+# Node.prototype.leaf = function () { return true; };
+# function grow(node, kids) { if (kids) node.children = kids; return node; }
+# const read = node => node.children;
+# const states = ["", "value", "x0", "y0", "x1"];
+# function make(i) {
+#   const node = grow(new Node(i), i % 7 ? undefined : [i]);
+#   for (let k = 1; k <= i % states.length; k++) node[states[k]] = i;
+#   return node;
+# }
+# const nodes = Array.from({ length: 400 }, (_, i) => make(i));
+# function count(what) {
+#   let none = 0, lists = 0, others = 0;
+#   for (let turn = 0; turn < 20; turn++)
+#     for (const node of nodes) { const kids = read(node); if (kids === undefined) none++; else if (Array.isArray(kids)) lists++; else others++; }
+#   print(what, none, lists, others);
+# }
+# count("as made");
+# Node.prototype.children = "above";
+# count("above");
+# delete Node.prototype.children;
+# count("gone again");
+# for (let i = 0; i < 400; i += 2) nodes[i].children = undefined;
+# count("half undefined");
+# for (let i = 1; i < 400; i += 2) Object.defineProperty(nodes[i], "children", { get() { return "asked"; }, configurable: true });
+# count("getters");
+# for (let i = 1; i < 400; i += 2) delete nodes[i].children;
+# for (let i = 1; i < 400; i += 4) Object.setPrototypeOf(nodes[i], { children: "other" });
+# count("other prototypes");
+# -- end of source
+# A read that finds the place of a field empty is answered at its site by the object's structure, for several of them. What comes to stand above the object, and what the object gets itself, is seen.
+# RUN(ANSWER): run-in-shell
+# ANSWER: as made 6840 1160 0
+# ANSWER-NEXT: above 0 1160 6840
+# ANSWER-NEXT: gone again 6840 1160 0
+# ANSWER-NEXT: half undefined 7420 580 0
+# ANSWER-NEXT: getters 4000 0 4000
+# ANSWER-NEXT: other prototypes 6000 0 2000
+# ANSWER-NEXT: exited with 0
+# RUN(CHECKED): run-in-shell testing=CheckProofsAtRunTime,CheckWalkAtRunTime
+# CHECKED: as made 6840 1160 0
+# CHECKED-NEXT: above 0 1160 6840
+# CHECKED-NEXT: gone again 6840 1160 0
+# CHECKED-NEXT: half undefined 7420 580 0
+# CHECKED-NEXT: getters 4000 0 4000
+# CHECKED-NEXT: other prototypes 6000 0 2000
+# CHECKED-NEXT: exited with 0

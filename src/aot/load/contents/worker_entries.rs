@@ -15,7 +15,7 @@ use bun_sema::hir::{
 };
 use bun_sema::import_sites::{
     ENCODERS, Encoder, ImportSiteKind, ImportSpecifier, ResolvedForm, find_heritage_constructed,
-    find_heritage_of_super_call, is_exported,
+    find_heritage_of_super_call, find_values_of_parameter, is_exported,
 };
 use bun_sema::program::HostModuleId;
 use bun_sema::resolve::{
@@ -278,6 +278,16 @@ impl ContentsScan<'_, '_> {
         }
     }
 
+    pub(super) fn may_have_module_that_forks(&self) -> bool {
+        let builtins = worker_builtins();
+        let modules = [builtins.child_processes, builtins.cluster];
+        let mut sites = 0..self.request.resolutions.len();
+        sites.any(|site| {
+            let mut modules = modules.into_iter().flatten();
+            modules.any(|module| self.loads_module(Some(site), module))
+        })
+    }
+
     pub(super) fn look_at_fork(&mut self, expression: ExprId, call: CallId) {
         let &FinishedFile {
             hir, bound, atoms, ..
@@ -342,10 +352,44 @@ impl ContentsScan<'_, '_> {
     }
 
     fn add_file_forked(&mut self, fork: ExprId, argument: ExprId, directory: Option<ExprId>) {
+        let &FinishedFile {
+            hir,
+            bound,
+            analysis,
+            ..
+        } = self.request;
+        let mut files = vec![self.find_file_forked(argument, directory)];
+        if matches!(files[0].1, ImportSpecifier::Unknown) && files[0].2 == WorkerNameForm::AsWritten
+        {
+            let argument = hir.skip_type_assertions(argument);
+            let passed = find_values_of_parameter(hir, bound, &analysis.decisions, argument);
+            let passed = passed.into_iter().flatten();
+            files.extend(passed.map(|value| self.find_file_forked(value, directory)));
+        }
+        for (name_node, name, form) in files {
+            self.found.worker_starts.push(WorkerStart {
+                at: fork,
+                name_node,
+                name,
+                form,
+                place: PlaceOfName::ForkedProcess,
+                is_on_trust: false,
+            });
+        }
+    }
+
+    fn find_file_forked(
+        &self,
+        argument: ExprId,
+        directory: Option<ExprId>,
+    ) -> (ExprId, ImportSpecifier, WorkerNameForm) {
         let hir = self.request.hir;
+        let is_unknown = |found: &(ImportSpecifier, WorkerNameForm)| {
+            *found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+        };
         let mut name_node = argument;
         let mut found = self.find_name_given_to_worker(argument);
-        if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+        if is_unknown(&found)
             && let ExprKind::Call(call) = hir[self.find_value_under_name(argument)].kind
             && self.spells_same_file(call)
             && let Some(url) = hir.ids(hir[call].args).next()
@@ -353,7 +397,7 @@ impl ContentsScan<'_, '_> {
             name_node = url;
             found = self.find_name_given_to_worker(self.find_value_under_name(url));
         }
-        if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+        if is_unknown(&found)
             && let Some((path, form)) =
                 self.find_file_named_by_value(self.find_value_under_name(argument))
         {
@@ -364,15 +408,7 @@ impl ContentsScan<'_, '_> {
         {
             found = (ImportSpecifier::Constant(path), form);
         }
-        let (name, form) = found;
-        self.found.worker_starts.push(WorkerStart {
-            at: fork,
-            name_node,
-            name,
-            form,
-            place: PlaceOfName::ForkedProcess,
-            is_on_trust: false,
-        });
+        (name_node, found.0, found.1)
     }
 
     fn add_name_written_elsewhere(

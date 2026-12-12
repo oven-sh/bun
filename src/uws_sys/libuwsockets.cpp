@@ -311,6 +311,10 @@ extern "C"
     withRes(res, [&](auto *uwsRes) { uwsRes->writeStatus(stringViewFromC(status)); });
   }
 
+  uint32_t *uws_res_telemetry_tag(uws_http1_res_r res) {
+    return withRes(res, [](auto *uwsRes) { return &uwsRes->getHttpResponseData()->telemetryTag; });
+  }
+
   void uws_res_mark_fixed_length_file_body(uws_http1_res_r res) {
     withRes(res, []<bool SSL>(uWS::HttpResponse<SSL> *uwsRes) { uwsRes->getHttpResponseData()->state |= uWS::HttpResponseData<SSL>::HTTP_FIXED_LENGTH_FILE_BODY; });
   }

@@ -51,6 +51,7 @@ use super::tls::{TlsHandshake, TlsPeer};
 use super::{Owner, WebSocket};
 
 use bun_http::ssl_config::SSLConfig;
+use bun_telemetry_jsc::{Failed, Instrument, SpanCell, http_client as traced};
 
 bun_core::define_scoped_log!(log, WebSocketUpgradeClient, visible);
 bun_core::declare_scope!(alloc, hidden);
@@ -207,6 +208,12 @@ pub(crate) struct HTTPClient<const SSL: bool> {
     /// a `Sec-WebSocket-Extensions` header anyway, the handshake fails per
     /// RFC 6455 §9.1.
     offered_deflate: bool,
+
+    span: SpanCell,
+}
+
+fn failure(code: ErrorCode) -> Failed<'static> {
+    Failed(<&'static str>::from(code).as_bytes(), b"")
 }
 
 impl<const SSL: bool> HTTPClient<SSL>
@@ -218,11 +225,31 @@ where
     pub(super) fn connect(
         websocket: &WebSocket,
         context: bun_jsc::ContextId,
-        request: Request,
+        mut request: Request,
     ) -> Result<RefPtr<Self>, BunString> {
         let vm = VirtualMachineRef::get();
 
         debug_assert!(vm.event_loop_handle.get().is_some());
+
+        let mut span = traced::begin(vm.global(), Instrument::WebSocket, &mut request.headers);
+        span.describe(|r| {
+            let authority = HostFormatter {
+                host: &request.host,
+                port: Some(request.port),
+                is_https: request.is_secure,
+            };
+            let scheme = if request.is_secure { "wss" } else { "ws" };
+            let url = format!(
+                "{scheme}://{authority}{}",
+                bstr::BStr::new(&request.resource)
+            );
+            r.set_name(b"websocket.connect");
+            r.url(url.as_bytes());
+            match &request.unix_socket_path {
+                Some(path) => r.attr("network.transport", "unix").server(path, 0),
+                None => r.server(&request.host, request.port),
+            };
+        });
 
         let server_name_of = |config: Option<&SSLConfig>| -> Option<Box<[u8]>> {
             config
@@ -325,6 +352,7 @@ where
                 // connection succeed against a host the user didn't
                 // trust. The caller emits an `error` event.
                 log!("createSSLContext failed for WebSocket: {:?}", err);
+                span.settle(failure(ErrorCode::FailedToConnect));
                 return Err(BunString::EMPTY);
             }
         }
@@ -354,6 +382,7 @@ where
             expected_accept: request_result.expected_accept,
             offered_deflate: request.extensions.is_some(),
             subprotocols: JsCell::new(subprotocols),
+            span: span.into(),
         });
         bun_core::scoped_log!(alloc, "new({}) = {:p}", Self::TYPE_NAME, this.as_ptr());
 
@@ -364,7 +393,8 @@ where
         };
         group
             .connect(ssl_ctx.as_deref(), target, 0, this.clone())
-            .map_err(|_| last_connect_error_code())?;
+            .map_err(|_| last_connect_error_code())
+            .inspect_err(|_| this.fail_span(ErrorCode::FailedToConnect))?;
         bun_analytics::features::web_socket.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
         if SSL {
@@ -430,6 +460,7 @@ where
 
     /// The caller holds a ref.
     pub(crate) fn cancel(&self) {
+        self.span.take().end();
         self.clear_data();
         self.owner.clear();
         self.tcp.get().close(uws::CloseCode::Normal);
@@ -450,9 +481,14 @@ where
         tcp.close(uws::CloseCode::Normal);
     }
 
+    fn fail_span(&self, code: ErrorCode) {
+        self.span.take().settle(failure(code));
+    }
+
     /// Notifies the owner at most once. If we're reading a non-upgrade response's body, that response was
     /// already reported as the outcome, so this only ends the body instead of reporting a failure.
     fn report_failure(&self, code: ErrorCode, system_code: BunString, detail: BunString) {
+        self.fail_span(code);
         if let Some(ws) = self.owner.take() {
             match self.response_body.take() {
                 Some(body) => ws.did_end_response_body(
@@ -727,6 +763,16 @@ where
         };
         let vm = bun_jsc::virtual_machine::VirtualMachine::get();
         let is_101 = response.status_code == 101;
+        self.span.describe(|r| {
+            r.attr("http.response.status_code", i64::from(response.status_code));
+        });
+        // `ws` may follow a redirect.
+        if !matches!(response.status_code, 101 | 300..400) {
+            self.span.take().end_with(|r| {
+                let mut digits = bun_core::fmt::ItoaBuf::new();
+                r.error(bun_core::fmt::itoa(&mut digits, response.status_code), b"");
+            });
+        }
         let should_read_body = self.ws_mode && !is_upgrade(response);
         if should_read_body {
             self.response_body
@@ -1152,6 +1198,7 @@ where
         deflate_params: Option<WebSocketDeflate::Params>,
         remain_buf: &[u8],
     ) {
+        self.span.take().end();
         // Check if we're using a proxy tunnel (wss:// through HTTP proxy)
         if let Some(tunnel) = self.tunnel() {
             // wss:// through HTTP proxy: use tunnel mode

@@ -6,6 +6,7 @@ use core::cell::{Cell, OnceCell};
 use core::ffi::{c_int, c_void};
 use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
+use std::borrow::Cow;
 
 use crate::quic::Header;
 use crate::response::{
@@ -18,6 +19,7 @@ use crate::socket_context::BunSocketContextOptions;
 use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
 use bun_core::CStrRef;
 use bun_core::ffi::FfiSlice;
+use bun_core::strings;
 use bun_http_types::Method::Method;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -66,6 +68,17 @@ impl Request {
         let length = c::uws_h3_req_get_content_length(self);
         (length != u64::MAX).then_some(length)
     }
+
+    pub(crate) fn header_joined(&self, name: &[u8]) -> Option<Cow<'_, [u8]>> {
+        let mut joined = None;
+        for (field, value) in self.fields() {
+            if strings::eql_case_insensitive_ascii_check_length(field, name) {
+                crate::request::join_header_value(&mut joined, value);
+            }
+        }
+        joined
+    }
+
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
         let mut value = UsIoVec::new(b"");
         c::uws_h3_req_get_header(self, &UsIoVec::new(name), &mut value);

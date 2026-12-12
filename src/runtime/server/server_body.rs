@@ -1295,7 +1295,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if sec_websocket_version.slice() != b"13" {
             resp.write_status(b"426 Upgrade Required");
             resp.write_header(b"Sec-WebSocket-Version", b"13");
-            upgrader.flags.set_has_written_status(true);
+            upgrader.did_write_status(426);
             upgrader.end_without_body(true);
             return Ok(false);
         }
@@ -1362,6 +1362,8 @@ impl<const SSL: bool> NewServer<SSL> {
             // on_abort nor an end path can reclaim a parked handler promise's
             // claim later. Reclaim it here.
             upgrader.reclaim_promise_cell();
+            upgrader.span.set_status(101);
+            upgrader.span.end(false);
             drop(detached);
 
             // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
@@ -1949,11 +1951,17 @@ impl<const SSL: bool> NewServer<SSL> {
         self.on_request::<false>(req.into(), resp, Some(upgrade_ctx));
     }
 
-    pub(super) fn on_mux_404<R>(_this: &Self, _req: &uws::H3::Request, resp: &R)
+    pub(super) fn on_mux_404<R>(this: &Self, req: &uws::H3::Request, resp: &R)
     where
         for<'a> uws::AnyResponse<'a>: From<&'a R>,
     {
         let resp = uws::AnyResponse::from(resp);
+        let mut span = super::AnyServer::from(std::ptr::from_ref(this)).begin_span(
+            &req.into(),
+            resp,
+            core::ptr::null(),
+        );
+        span.set_status(404);
         resp.write_status(b"404 Not Found");
         resp.end_without_body(false);
     }
@@ -2035,8 +2043,13 @@ impl<const SSL: bool> NewServer<SSL> {
         let global = self.global_this();
         let list =
             Self::js_route_list_get_cached(server_js).expect("routeList cached value missing");
+        let active = ctx.span.enter_route(global, || {
+            (self.user_routes.get().get(index as usize))
+                .map_or(b"", |user_route| user_route.route.path.as_bytes())
+        });
         let (request, response_value) =
-            DispatchedRequest::call_route(request, global, server_js, list, index, req);
+            DispatchedRequest::call_route(request, global, server_js, list, index, req, &active);
+        drop(active);
 
         self.handle_request(&request, ctx, req, response_value);
     }
@@ -2066,11 +2079,8 @@ impl<const SSL: bool> NewServer<SSL> {
         debug_assert!(!on_request.is_empty());
         let global = self.global_this();
         let request = DispatchedRequest(request.wrap(global));
-        let response_value = match on_request.call(global, server_js, &[request.to_js(), server_js])
-        {
-            Ok(v) => v,
-            Err(err) => global.take_exception(err),
-        };
+        let response_value =
+            ctx.call_handler(global, on_request, server_js, &[request.to_js(), server_js]);
 
         self.handle_request(&request, ctx, req, response_value);
     }

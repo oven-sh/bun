@@ -280,6 +280,17 @@ impl<const SSL: bool> Response<SSL> {
         }
     }
 
+    /// The number of the connection, which `assign` gives it at the first call.
+    #[inline]
+    fn telemetry_tag(&self, assign: impl FnOnce() -> u32) -> u32 {
+        // SAFETY: a field of the connection's data, which is alive while `self` is.
+        let tag = unsafe { &mut *c::uws_res_telemetry_tag(&self.as_http1()) };
+        if *tag == 0 {
+            *tag = assign();
+        }
+        *tag
+    }
+
     pub fn get_remote_socket_info(&self) -> Option<SocketAddress> {
         self.socket().remote_endpoint().map(Into::into)
     }
@@ -560,6 +571,16 @@ impl<'a> AnyResponse<'a> {
 
     pub fn get_remote_socket_info(self) -> Option<SocketAddress> {
         any_dispatch!(self, |r| r.get_remote_socket_info())
+    }
+
+    /// `None` for HTTP/2 and HTTP/3, where a response is not a connection.
+    #[inline]
+    pub fn telemetry_tag(self, assign: impl FnOnce() -> u32) -> Option<u32> {
+        match self {
+            AnyResponse::SSL(r) => Some(r.telemetry_tag(assign)),
+            AnyResponse::TCP(r) => Some(r.telemetry_tag(assign)),
+            AnyResponse::H3(_) | AnyResponse::H2(_) => None,
+        }
     }
 
     pub fn flush_headers(self, flush_immediately: bool) {
@@ -912,6 +933,7 @@ bitflags::bitflags! {
         const HTTP_CONNECTION_CLOSE         = 16;
         const HTTP_REQUEST_BODY_TOO_LARGE   = 128;
         const HTTP_BODY_MASK                = 3 << 9;
+        const HTTP_NODE_PARSER_DETACHED     = 1 << 11;
         const HTTP_NODE_RECEIVED_FIN        = 1 << 15;
         const HTTP_NODE_CLOSE_AFTER_MESSAGE = 1 << 20;
         const HTTP_WROTE_CONNECTION_HEADER  = 1 << 27;
@@ -984,6 +1006,7 @@ mod c {
         pub(super) safe fn uws_res_mark_fixed_length_file_body(res: &Http1Response);
         pub(super) safe fn uws_res_state(res: &Http1Response) -> State;
         pub(super) safe fn uws_res_get_parser(res: &Http1Response) -> *mut c_void;
+        pub(super) safe fn uws_res_telemetry_tag(res: &Http1Response) -> *mut u32;
         pub(super) safe fn uws_res_is_connect_request(res: &Http1Response) -> bool;
         pub(super) safe fn uws_res_uncork(res: &Http1Response);
         pub(super) safe fn uws_res_send_corked(res: &Http1Response);

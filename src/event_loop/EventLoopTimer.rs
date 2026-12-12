@@ -139,6 +139,7 @@ pub enum Tag {
     EventLoopDelayMonitor,
     CronJob,
     GcRepeating,
+    TelemetryFlush,
     FakeTimersTick,
     ViWait,
     /// An N-API addon's `uv_timer_t`.
@@ -165,7 +166,8 @@ impl Tag {
             | Tag::DateHeaderTimer
             | Tag::BunTest
             | Tag::EventLoopDelayMonitor
-            | Tag::GcRepeating => true,
+            | Tag::GcRepeating
+            | Tag::TelemetryFlush => true,
             Tag::TimeoutObject
             | Tag::ImmediateObject
             | Tag::StatWatcherScheduler

@@ -12,6 +12,7 @@ use bun_http1::request::{Field, parse_trailers};
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, JsWrapper, StringOrJsBytes};
 use bun_ptr::{AsCtxPtr, OptionCellExt as _, RefPtr};
+use bun_telemetry_jsc::http_server::{HandledRequest, set_switched_socket};
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 
@@ -91,6 +92,7 @@ pub(crate) struct NodeHTTPResponse {
     pub(crate) request_trailers: JsCell<Vec<u8>>,
     /// The JS wrapper. The server socket roots it for as long as `get_this_value()` returns it.
     this_value: Cell<JSValue>,
+    pub(crate) span: HandledRequest,
     /// node:http: this request's header section captured at dispatch as
     /// [u32 nameLen][u32 valueLen][name][value]... so req.rawHeaders /
     /// req.headers materialize lazily instead of paying 2N JSStrings + a
@@ -158,6 +160,8 @@ bitflags! {
         const PARKED                              = 1 << 7;
         /// The dispatch of a queued response threw. It's sent if it has ended by its turn.
         const DISPATCH_THREW                      = 1 << 8;
+        /// CONNECT, or a request with an `Upgrade` header.
+        const ASKS_TO_LEAVE_HTTP                  = 1 << 9;
     }
 }
 
@@ -571,6 +575,7 @@ impl NodeHTTPResponse {
 
     fn mark_socket_closed(&self) {
         self.update_flags(|f| f.insert(Flags::SOCKET_CLOSED));
+        self.end_span();
         self.leave_pending(BodyReadState::Aborted);
     }
 
@@ -593,6 +598,7 @@ impl NodeHTTPResponse {
             if raw_response.state().is_http_status_called() {
                 raw_response.end_without_body(true);
             } else if raw_response.has_fully_drained() {
+                self.span.set_status(200);
                 raw_response.end_stream(true);
             } else {
                 raw_response.abandon();
@@ -820,6 +826,7 @@ impl NodeHTTPResponse {
             );
         }
 
+        self.span.set_status(status_code);
         'do_it: {
             if status_message_bytes.is_empty() {
                 if let Some(status_message) = HTTPStatusText::get(status_code) {
@@ -1325,6 +1332,7 @@ impl NodeHTTPResponse {
             return None;
         }
 
+        self.span.set_status(status_code);
         self.bytes_written.set(bytes_written);
         Some((is_ssl, response))
     }
@@ -1740,12 +1748,26 @@ impl NodeHTTPResponse {
             f.remove(Flags::CURRENT);
             f.insert(Flags::SOCKET_CLOSED);
         });
+        if !flags.contains(Flags::ASKS_TO_LEAVE_HTTP) || flags.contains(Flags::ENDED) {
+            self.end_span();
+        } else if flags.contains(Flags::IN_LISTENER) {
+            // 'connect' or 'upgrade' is emitted next, and the span ends behind it.
+            set_switched_socket(core::ptr::null());
+        } else {
+            self.span.end(false);
+        }
         self.leave_pending(BodyReadState::Aborted);
         if flags.contains(Flags::ENDED) {
             self.on_request_complete();
         } else {
             self.mark_request_as_done_if_necessary();
         }
+    }
+
+    /// `ws` takes the connection next.
+    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_switchesProtocols", no_catch)]
+    pub(crate) fn switches_protocols(&self) {
+        self.span.set_status(101);
     }
 
     /// A raw write or a FIN on the socket has to go out behind the zero-copy tail of an earlier `write()`.
@@ -1790,6 +1812,7 @@ impl NodeHTTPResponse {
         }
         scoped_log!(NodeHTTPResponse, "onRequestComplete");
         self.update_flags(|f| f.insert(Flags::REQUEST_HAS_COMPLETED));
+        self.end_span();
         self.poll_ref.unref(VirtualMachine::get());
 
         self.update_parked();
@@ -1836,6 +1859,7 @@ pub(crate) fn on_reject(
     let global_object = cx.global();
     let _dispatch_ref = this.take_dispatch_ref();
     this.maybe_stop_reading_body(wrapper.to_js());
+    this.span.fail(global_object, err.to_js());
 
     let flags = this.flags.get();
     if !flags.contains(Flags::REQUEST_HAS_COMPLETED) && !this.is_socket_closed_or_closing() {
@@ -1851,6 +1875,7 @@ pub(crate) fn on_reject(
             raw_response.clear_on_writable();
             raw_response.clear_timeout();
             if !raw_response.state().is_http_status_called() {
+                this.span.set_status(500);
                 raw_response.write_status(b"500 Internal Server Error");
             }
             raw_response.end_stream(raw_response.state().is_http_connection_close());
@@ -2798,6 +2823,17 @@ impl NodeHTTPResponse {
         self.this_value.set(JSValue::ZERO);
     }
 
+    #[inline]
+    pub(crate) fn end_span(&self) {
+        let flags = self.flags.get();
+        if flags.contains(Flags::HOLDS) {
+            // Nothing of it was sent.
+            self.span.set_status(0);
+        }
+        let was_sent = flags.intersection(Flags::ENDED | Flags::HOLDS) == Flags::ENDED;
+        (self.span).end(flags.contains(Flags::SOCKET_CLOSED) && !was_sent);
+    }
+
     /// Hold a ref on `self` for the guard's lifetime (across re-entrant JS).
     #[inline]
     fn ref_guard(&self) -> RefPtr<Self> {
@@ -2887,8 +2923,15 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeader
     (captured, bits)
 }
 
+/// C++ knows it as a pointer to `response`.
+#[repr(C)]
+pub(crate) struct Creation {
+    pub(crate) response: Option<RefPtr<NodeHTTPResponse>>,
+    pub(crate) span: HandledRequest,
+}
+
 /// # Safety
-/// The pointers are valid for the call, and `*node_response_ptr` is null.
+/// The pointers are valid for the call, and `creation.response` is null.
 /// `response_ptr` is an `HttpResponse<is_ssl>`. The caller registers the result with that response's server socket.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
@@ -2901,7 +2944,7 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     is_ssl: i32,
     response_ptr: *mut c_void,
     is_current: bool,
-    node_response_ptr: &mut Option<RefPtr<NodeHTTPResponse>>,
+    creation: &mut Creation,
 ) -> JSValue {
     let vm = VirtualMachine::get();
     let method = HttpMethod::which(request_ref.method()).unwrap_or(HttpMethod::OPTIONS);
@@ -2916,6 +2959,16 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     // To 'connect', or to 'upgrade' for a request with no body.
     *hands_off_head = method == HttpMethod::CONNECT
         || !*has_body && bits.contains(Dispatch::CONNECTION_UPGRADE | Dispatch::HAS_UPGRADE);
+
+    let mut flags = if is_current {
+        Flags::IN_LISTENER | Flags::CURRENT
+    } else {
+        Flags::IN_LISTENER | Flags::HOLDS
+    };
+    flags.set(
+        Flags::ASKS_TO_LEAVE_HTTP,
+        method == HttpMethod::CONNECT || bits.contains(Dispatch::HAS_UPGRADE),
+    );
 
     // SAFETY: fn contract. The server socket sets `SOCKET_CLOSED` when it closes, and calls `take_back_connection`
     // when the connection leaves HTTP. Unchecked invariant of this type: the response must not be used after the
@@ -2937,17 +2990,14 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         } else {
             BodyReadState::None
         }),
-        flags: Cell::new(if is_current {
-            Flags::IN_LISTENER | Flags::CURRENT
-        } else {
-            Flags::IN_LISTENER | Flags::HOLDS
-        }),
+        flags: Cell::new(flags),
         poll_ref: jsc::Ref::default(),
         body_read_ref: jsc::Ref::default(),
         pending_ref: Cell::new(None),
         promise: Cell::new(None),
         request_trailers: JsCell::new(Vec::new()),
         this_value: Cell::new(JSValue::ZERO),
+        span: creation.span.take(),
         raw_request_headers: JsCell::new(raw_request_headers),
         bytes_written: Cell::new(0),
         pending_pinned_write: Cell::new(PendingPinnedWrite::default()),
@@ -2965,6 +3015,6 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     response.poll_ref.r#ref(vm);
     let js_this = js::to_js(response.clone(), global_object);
     response.this_value.set(js_this);
-    *node_response_ptr = Some(response);
+    creation.response = Some(response);
     js_this
 }

@@ -73,7 +73,7 @@ describe.concurrent("one reason to keep more", () => {
       148,
       "dynamic-import runtime-code",
     ],
-    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, 220, everyBlocker],
+    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, 221, everyBlocker],
     ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, 144, "native-code"],
   ]);
 });
@@ -141,19 +141,19 @@ describe.concurrent("an alias of the global object that a closure captures", () 
 
 describe.concurrent("a key that may be a string keeps what the object leads to", () => {
   eachRow([
-    ["a string from outside", "main.mjs", `console.log(typeof globalThis[${fromOutside}]);`, 223, everyBlocker],
+    ["a string from outside", "main.mjs", `console.log(typeof globalThis[${fromOutside}]);`, 224, everyBlocker],
     [
       "a symbol or a string",
       "main.mjs",
       `const key = process.argv.length > 9 ? Symbol.for("made.up") : ${fromOutside};\nconsole.log(typeof globalThis[key]);`,
-      223,
+      224,
       everyBlocker,
     ],
     [
       "a variable that is assigned again",
       "main.mjs",
       `let key = Symbol.for("made.up");\nfunction change() {\n  key = ${fromOutside};\n}\nchange();\nconsole.log(typeof globalThis[key]);`,
-      223,
+      224,
       everyBlocker,
     ],
     [

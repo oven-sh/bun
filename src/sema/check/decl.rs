@@ -6146,11 +6146,6 @@ impl<'p, 's> Checker<'p, 's> {
                     return as_before;
                 }
                 let returns: Vec<TypeId> = of.iter().map(|&member| c.sig_return(member)).collect();
-                let combined = if is_union {
-                    c.union_reduced(&returns)
-                } else {
-                    c.intersection(&returns)
-                };
                 // `sig.mapper`, the `paramMapper` of `combineUnionOrIntersectionMemberSignatures`:
                 // the type parameters of each later signature become those of the first. Applied
                 // after the union is reduced, so `Promise<A> | PromiseLike<B>` stays two types.
@@ -6161,12 +6156,19 @@ impl<'p, 's> Checker<'p, 's> {
                         pairs.extend(own.iter().copied().zip(type_params.iter().copied()));
                     }
                 }
-                if pairs.is_empty() {
-                    combined
-                } else {
-                    let mapper = c.types().mapper(pairs);
-                    c.instantiate(combined, mapper)
+                let mapper = (!pairs.is_empty()).then(|| c.types().mapper(pairs));
+                if is_union
+                    && let Some(mapper) = mapper
+                    && let Some(union) = c.union_of_mapped_return_types(&returns, mapper)
+                {
+                    return union;
                 }
+                let combined = if is_union {
+                    c.union_reduced(&returns)
+                } else {
+                    c.intersection(&returns)
+                };
+                mapper.map_or(combined, |mapper| c.instantiate(combined, mapper))
             }),
             // `getOptionalCallSignature`: the clone has no `resolvedReturnType`.
             SigData::WithReturn {
@@ -6192,6 +6194,36 @@ impl<'p, 's> Checker<'p, 's> {
                 self.instantiate(declared, mapper)
             }
         }
+    }
+
+    /// FOR SPEED: the instantiation of `union_reduced(returns)` without that union, if its reduction makes no difference.
+    /// For `.map()` on a union of arrays it has a `U[]` for each clone of `U`, and to order those the task has to wait for
+    /// every earlier file (`compare_clones_of_type_parameter`).
+    fn union_of_mapped_return_types(
+        &mut self,
+        returns: &[TypeId],
+        mapper: MapperId,
+    ) -> Option<TypeId> {
+        const MOST_COMPARED_IN_PAIRS: usize = 16;
+        if (returns.iter()).any(|&it| self.flags(it) & (tf::OBJECT | tf::TYPE_PARAMETER) == 0) {
+            return None;
+        }
+        let mapped: Vec<TypeId> = returns
+            .iter()
+            .map(|&it| self.instantiate(it, mapper))
+            .collect();
+        if mapped.iter().all(|&it| it == mapped[0]) {
+            return Some(mapped[0]);
+        }
+        // `removeSubtypes` can compare a type parameter with the union of all the others.
+        let may_be_reduced = returns.len() > MOST_COMPARED_IN_PAIRS
+            || (returns.iter()).any(|&it| self.flags(it) & tf::TYPE_PARAMETER != 0)
+            || (returns.iter()).any(|&a| {
+                returns
+                    .iter()
+                    .any(|&b| a != b && self.is_strict_subtype(a, b))
+            });
+        (!may_be_reduced).then(|| self.union(&mapped))
     }
 
     /// The return type of a signature that combines one signature more than another (`grown_signatures`), none with type

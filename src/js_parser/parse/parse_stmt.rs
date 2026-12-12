@@ -1394,12 +1394,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 p.lexer.expect_or_insert_semicolon()?;
 
-                // Of `export {type Foo}`, a file that is written out keeps `export {}` to stay a module.
-                if export_clause.clauses.is_empty()
-                    && export_clause.had_type_only_exports
-                    && (!p.options.transform_only || opts.is_typescript_declare)
-                {
-                    return Ok(p.s(S::TypeScript {}, loc));
+                if Self::IS_TYPESCRIPT_ENABLED {
+                    // export {type Foo};
+                    // ->
+                    // nothing
+                    // https://www.typescriptlang.org/play?useDefineForClassFields=true&esModuleInterop=false&declaration=false&target=99&isolatedModules=false&ts=4.5.4#code/KYDwDg9gTgLgBDAnmYcDeAxCEC+cBmUEAtnAOQBGAhlGQNwBQQA
+                    if export_clause.clauses.is_empty() && export_clause.had_type_only_exports {
+                        return Ok(p.s(S::TypeScript {}, loc));
+                    }
                 }
                 p.has_es_module_syntax = true;
                 Ok(p.s(

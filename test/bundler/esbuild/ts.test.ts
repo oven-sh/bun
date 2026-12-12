@@ -721,13 +721,13 @@ describe("bundler", () => {
       stdout: '[null,0,null,5,{"prop":2},123]',
     },
   });
-  itBundled("ts/TypeOnlyExportClauseStaysAModule", {
+  itBundled("ts/TypeOnlyExportClauseInCommonJS", {
     files: {
-      "/entry.ts": `type Bar = 1; export { type Bar }`,
+      "/entry.ts": `type Bar = 1; export { type Bar }; export = 1`,
     },
     bundling: false,
     onAfterBundle(api) {
-      api.expectFile("/out.js").toBe("export {};\n");
+      api.expectFile("/out.js").toBe("module.exports = 1;\n");
     },
   });
   itBundled("ts/ImportEqualsEliminationTest", {

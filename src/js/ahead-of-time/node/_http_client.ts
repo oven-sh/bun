@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5964c83b6a199f50c7d2c3db34123225b1908081d977cd4cabba9e397f7f6bf1.
+// Written against that file with the SHA-256 06d3fd0b3c842bdd48b7459b39a1d0590254b78148819ca210a12ea6e2a2af48.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -374,7 +374,9 @@ function ClientRequest(
     protocol === "https:" &&
     !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;

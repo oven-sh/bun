@@ -31,6 +31,8 @@ use crate::known_helpers::{
     resolve_reference,
 };
 use crate::load::sources::parsed_source;
+use crate::lower::expression::UpdateStep;
+use crate::lower::expression::UpdateValue;
 use crate::modules::parent_of_pattern;
 
 #[derive(Copy, Clone)]
@@ -180,8 +182,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn try_lower_update_of_private_state(
         &mut self,
         stepped: ExprId,
-        is_increment: bool,
-        is_old_kept: bool,
+        step: UpdateStep,
+        yielded: UpdateValue,
     ) -> Option<ValueId> {
         let hir = self.file.hir;
         let (call, MemberKey::Name(name)) = hir.member_key(self.file.skip_type_syntax(stepped))?
@@ -213,9 +215,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let done = self.create_block();
         let read = self.emit_state_get(access);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let (old, updated) = self.emit_step(read, step, yielded);
         self.emit_state_set(access, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = match yielded {
+            UpdateValue::Old => old,
+            UpdateValue::New => updated,
+        };
         self.builder.write_variable(result, answer);
         self.jump(done);
         self.file.known_helpers_lowered.calls += 1;
@@ -230,9 +235,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let (old, updated) = self.emit_step(read, step, yielded);
         self.emit_set(wrapper, name, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = match yielded {
+            UpdateValue::Old => old,
+            UpdateValue::New => updated,
+        };
         self.builder.write_variable(result, answer);
         self.jump(done);
 
@@ -243,16 +251,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn emit_step(
         &mut self,
         read: ValueId,
-        is_increment: bool,
-        is_old_kept: bool,
+        step: UpdateStep,
+        yielded: UpdateValue,
     ) -> (ValueId, ValueId) {
-        let old = match is_old_kept {
-            true => self.builder.to_numeric(read),
-            false => read,
+        let old = match yielded {
+            UpdateValue::Old => self.builder.to_numeric(read),
+            UpdateValue::New => read,
         };
-        let updated = match is_increment {
-            true => self.builder.increment(old),
-            false => self.builder.decrement(old),
+        let updated = match step {
+            UpdateStep::Increment => self.builder.increment(old),
+            UpdateStep::Decrement => self.builder.decrement(old),
         };
         (old, updated)
     }

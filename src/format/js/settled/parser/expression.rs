@@ -1,5 +1,6 @@
 use super::super::emit::operand_needs_parentheses;
 use super::*;
+use crate::js::settled::tree::Side;
 
 const COMPARE: u8 = 8;
 
@@ -288,15 +289,15 @@ impl Parser<'_> {
             self.enter()?;
             let right = self.binary(level)?;
             self.leave();
-            let gets_parentheses = |node: &Node, is_right: bool| match node.kind {
-                K::Binary | K::Logical => operand_needs_parentheses(op, node.op, is_right),
+            let gets_parentheses = |node: &Node, side: Side| match node.kind {
+                K::Binary | K::Logical => operand_needs_parentheses(op, node.op, side),
                 K::As | K::Satisfies | K::Await => true,
-                K::Unary => !is_right && matches!(op, T::In | T::Instanceof),
+                K::Unary => side == Side::Left && matches!(op, T::In | T::Instanceof),
                 _ => false,
             };
             self.odd_if(
-                gets_parentheses(self.node(left), false)
-                    || gets_parentheses(self.node(right), true)
+                gets_parentheses(self.node(left), Side::Left)
+                    || gets_parentheses(self.node(right), Side::Right)
                     || op == T::StarStar,
             );
             let kind = if level <= 3 { K::Logical } else { K::Binary };

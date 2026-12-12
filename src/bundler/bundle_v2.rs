@@ -384,6 +384,7 @@ pub mod bv2_impl {
     use crate::Index;
     use crate::JSAst;
     use crate::bun_fs as Fs;
+    use crate::bundle_v2::bv2_impl::api::JSBundler::PluginHook;
     use crate::options_impl::TargetExt;
     use crate::transpiler::Transpiler;
 
@@ -852,6 +853,13 @@ pub mod bv2_impl {
                     should_continue_running: *mut i32,
                 ) -> i32;
             }
+            /// Whose filters to ask.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            pub(crate) enum PluginHook {
+                OnResolve,
+                OnLoad,
+            }
+
             impl Plugin {
                 /// `Plugin.drainDeferred` — resolve every onLoad
                 /// `.defer()` promise. The
@@ -899,7 +907,7 @@ pub mod bv2_impl {
                 pub(crate) fn has_any_matches(
                     &self,
                     path: &crate::bun_fs::Path,
-                    is_on_load: bool,
+                    hook: PluginHook,
                 ) -> bool {
                     let mut namespace_string = if path.is_file() {
                         BunString::EMPTY
@@ -911,7 +919,7 @@ pub mod bv2_impl {
                         self,
                         &mut namespace_string,
                         &mut path_string,
-                        is_on_load,
+                        hook == PluginHook::OnLoad,
                     )
                 }
 
@@ -5270,7 +5278,7 @@ pub mod bv2_impl {
                     import_record.path.text,
                     import_record.path.namespace,
                 );
-                if plugins.has_any_matches(&match_path, false) {
+                if plugins.has_any_matches(&match_path, PluginHook::OnResolve) {
                     // This is where onResolve plugins are enqueued
                     bun_core::scoped_log!(
                         Bundle,
@@ -5323,7 +5331,7 @@ pub mod bv2_impl {
             if let Some(plugins) = self.plugins_ref() {
                 let mut temp_path = Fs::Path::init(entry_point);
                 temp_path.namespace = b"file";
-                if plugins.has_any_matches(&temp_path, false) {
+                if plugins.has_any_matches(&temp_path, PluginHook::OnResolve) {
                     bun_core::scoped_log!(
                         Bundle,
                         "Entry point '{}' plugin match",
@@ -5358,7 +5366,7 @@ pub mod bv2_impl {
             !matches!(plugin_answer, PluginAnswer::NotAsked)
                 && self
                     .plugins_ref()
-                    .is_some_and(|plugins| plugins.has_any_matches(path, true))
+                    .is_some_and(|plugins| plugins.has_any_matches(path, PluginHook::OnLoad))
         }
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
@@ -5373,7 +5381,7 @@ pub mod bv2_impl {
             mut parse: Box<ParseTask<'a>>,
         ) -> Option<Box<ParseTask<'a>>> {
             if let Some(plugins) = self.plugins_ref()
-                && plugins.has_any_matches(&parse.path, true)
+                && plugins.has_any_matches(&parse.path, PluginHook::OnLoad)
             {
                 // This is where onLoad plugins are enqueued
                 bun_core::scoped_log!(

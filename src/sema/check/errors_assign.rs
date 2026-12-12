@@ -12,6 +12,8 @@ use super::relate::Relation;
 use super::related::FileSpan;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent};
+use crate::check::services::SignatureKind;
+use crate::check::symbols::IterationProtocol;
 
 /// `getImpliedConstraint`: reduces `[X] extends [Y]` to `X extends Y`, repeatedly. In tsgo's AST an element with a
 /// name, a `?` or a `...` isn't a tuple type node, and neither is a `ParenthesizedType`, so unwrapping stops there. A
@@ -933,7 +935,7 @@ impl Checker<'_, '_> {
         let constructor = self.base_constructor_type_of_class(sym);
         let apparent = self.apparent_type(constructor);
         // `getConstructorsForTypeArguments`
-        for sig in self.signatures(apparent, true) {
+        for sig in self.signatures(apparent, SignatureKind::Construct) {
             let type_parameters = self.sig_type_params(sig);
             if nodes.len() < self.min_type_argument_count(&type_parameters)
                 || nodes.len() > type_parameters.len()
@@ -1330,7 +1332,14 @@ impl Checker<'_, '_> {
                 return TypeId::ERROR;
             }
         }
-        match self.iteration_types(declared, is_async) {
+        match self.iteration_types(
+            declared,
+            if is_async {
+                IterationProtocol::Async
+            } else {
+                IterationProtocol::Sync
+            },
+        ) {
             // If awaiting it is an error, the declared type is used.
             Some(t) if is_async => {
                 let returned = self.map_type(t.returned, |c, m| c.awaited_argument(m).unwrap_or(m));
@@ -1592,7 +1601,14 @@ impl Checker<'_, '_> {
     ) -> bool {
         for construct in [true, false] {
             let mut would_do = false;
-            for sig in self.signatures(source, construct) {
+            for sig in self.signatures(
+                source,
+                if construct {
+                    SignatureKind::Construct
+                } else {
+                    SignatureKind::Call
+                },
+            ) {
                 let returned = self.sig_return(sig);
                 if !self.is_any(returned)
                     && !returned.is_never()
@@ -1911,11 +1927,28 @@ impl Checker<'_, '_> {
         }
         // `findBestTypeForInvokable`
         for construct in [false, true] {
-            if !self.signatures(source, construct).is_empty()
-                && let Some(callable) = parts
-                    .iter()
-                    .copied()
-                    .find(|&t| !self.signatures(t, construct).is_empty())
+            if !self
+                .signatures(
+                    source,
+                    if construct {
+                        SignatureKind::Construct
+                    } else {
+                        SignatureKind::Call
+                    },
+                )
+                .is_empty()
+                && let Some(callable) = parts.iter().copied().find(|&t| {
+                    !self
+                        .signatures(
+                            t,
+                            if construct {
+                                SignatureKind::Construct
+                            } else {
+                                SignatureKind::Call
+                            },
+                        )
+                        .is_empty()
+                })
             {
                 return Some(callable);
             }
@@ -1977,7 +2010,7 @@ impl Checker<'_, '_> {
         let Some(sig) = self.single_call_signature(source) else {
             return false;
         };
-        let expected = self.signatures(target, false);
+        let expected = self.signatures(target, SignatureKind::Call);
         if expected.is_empty() {
             return false;
         }

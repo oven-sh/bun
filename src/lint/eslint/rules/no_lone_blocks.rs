@@ -74,7 +74,7 @@ fn check_as_oxlint<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a
 /// `block` has the statements `body`.
 #[inline(never)]
 fn check<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a, NoLoneBlocks>) {
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         return check_as_oxlint(block, body, cx);
     }
     // Whether it's in a block, which includes a function body, and whether it's the only statement there.
@@ -111,7 +111,7 @@ impl Rule for NoLoneBlocks {
         // Fast path: most blocks are the body of an `if`, a loop or a `try` statement.
         if let Node::Stmt(parent) = block.parent()
             && parent.tag() != StmtTag::Block
-            && !(cx.language().is_oxlint && body.is_empty())
+            && !(cx.language().is_oxlint() && body.is_empty())
         {
             return;
         }

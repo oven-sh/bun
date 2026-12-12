@@ -6,7 +6,7 @@ use crate::import_type::ImportTypes;
 use crate::module_visitor::{self, Systems};
 use crate::oxlint;
 use bun_lint::modules::{
-    Declaration, Flavor, ModuleId, Modules, Request, RequestKind, ResolveBy, requests_of, set_lines,
+    Declaration, Flavor, ModuleId, ModuleSystem, Modules, Request, RequestKind, ResolveBy, requests_of, set_lines,
 };
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -40,7 +40,7 @@ struct Check<'a> {
     specifier: &'a [u8],
     /// The span to report.
     importer: Span,
-    is_require: bool,
+    module_system: ModuleSystem,
     /// `import()`. The only other call that's an importer is `require()`. For AMD the importer is the string.
     is_dynamic: bool,
 }
@@ -85,8 +85,8 @@ impl Rule for NoCycle {
             let settings = Arc::new(file.settings().clone());
             let same = Arc::clone(&settings);
             ResolveBy {
-                resolve: Box::new(move |modules, from, specifier, is_require| {
-                    let found = Resolvers::of(&settings)?.resolve_from(modules, from, specifier, is_require);
+                resolve: Box::new(move |modules, from, specifier, module_system| {
+                    let found = Resolvers::of(&settings)?.resolve_from(modules, from, specifier, module_system);
                     found.file().map(<[u8]>::to_vec)
                 }),
                 is_known: Box::new(move |path, text| has_export_map(&Settings::new(&same), path, text)),
@@ -100,7 +100,7 @@ impl Rule for NoCycle {
         modules.follow_packages();
         let checks = if self.commonjs || self.amd || !has_export_map { self.checks(file) } else { Vec::new() };
         let known = requests.len();
-        requests.extend(checks.iter().filter(|it| it.is_require).map(|it| Request {
+        requests.extend(checks.iter().filter(|it| it.module_system == ModuleSystem::Require).map(|it| Request {
             specifier: it.specifier,
             span: it.importer,
             line: it.importer.start,
@@ -142,9 +142,9 @@ struct Search<'s, 'a> {
 
 impl Search<'_, '_> {
     /// `ignoreModule`. Like upstream, it resolves the name from the linted file even if another file imports it.
-    fn ignores(&self, name: &[u8], is_require: bool) -> bool {
+    fn ignores(&self, name: &[u8], module_system: ModuleSystem) -> bool {
         self.rule.ignore_external
-            && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name, is_require))
+            && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name, module_system))
     }
 
     fn is_in_my_component(&self, module: ModuleId, uses_components: bool) -> bool {
@@ -167,7 +167,7 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let is_traversed = |it: &&Declaration| {
-                    !self.ignores(&it.specifier, false) && !(self.rule.ignore_types && it.is_only_importing_types)
+                    !self.ignores(&it.specifier, ModuleSystem::Import) && !(self.rule.ignore_types && it.is_only_importing_types)
                 };
                 let mut to_traverse = import.declarations.iter().filter(is_traversed).peekable();
                 if self.rule.allow_unsafe_dynamic_cyclic_dependency && to_traverse.clone().any(|it| it.is_dynamic) {
@@ -278,7 +278,7 @@ impl NoCycle {
             if !seen.insert(request.specifier) || self.ignore_types && request.is_only_importing_types {
                 continue;
             }
-            let Some(imported) = modules.resolve(file.path(), request.specifier, false).map(|it| it.module) else {
+            let Some(imported) = modules.resolve(file.path(), request.specifier, ModuleSystem::Import).map(|it| it.module) else {
                 continue;
             };
             let is_cyclic = if is_in_node_modules(modules.path(imported)) {
@@ -334,7 +334,7 @@ impl NoCycle {
         let checks = visited.filter(|it| !self.ignore.iter().any(|ignored| ignored.test(it.specifier))).map(|it| Check {
             specifier: it.specifier,
             importer: it.importer.span(),
-            is_require: it.is_require,
+            module_system: it.module_system,
             is_dynamic: matches!(it.importer, Node::Expr(e) if e.tag() == ExprTag::ImportCall),
         });
         checks.collect()
@@ -355,19 +355,19 @@ impl NoCycle {
         // `scc` covers the modules that value imports lead to from here. Without any it's empty, and all modules
         // compare equal in it.
         let imports_value = |it: &Request| {
-            !it.is_only_importing_types && modules.resolve(file.path(), it.specifier, false).is_some()
+            !it.is_only_importing_types && modules.resolve(file.path(), it.specifier, ModuleSystem::Import).is_some()
         };
         let has_components = has_export_map(&search.settings, file.path(), file.text())
             && requests_of(file, Flavor::EslintPluginImport).iter().any(imports_value);
         let uses_components = !self.disable_scc && self.ignore_types && has_components;
         let mut traversed = FxHashSet::default();
         for check in self.checks(file) {
-            if search.ignores(check.specifier, check.is_require)
+            if search.ignores(check.specifier, check.module_system)
                 || self.allow_unsafe_dynamic_cyclic_dependency && check.is_dynamic
             {
                 continue;
             }
-            let Some(imported) = modules.resolve(file.path(), check.specifier, check.is_require) else {
+            let Some(imported) = modules.resolve(file.path(), check.specifier, check.module_system) else {
                 continue;
             };
             let imported = imported.module;

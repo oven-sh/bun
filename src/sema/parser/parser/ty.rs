@@ -4,11 +4,14 @@ use super::class::declared_key;
 use super::declared::Declares;
 use super::runtime_syntax::Prologue;
 use super::stmt::{ModifiersOf, Start};
-use super::{GrammarError, ListKind, Parser, ctx, oxc, take_span};
+use super::{GrammarError, ListKind, Parser, PartOf, ctx, oxc, take_span};
 use crate::Rejection;
 use crate::lexer::Mark;
+use crate::parser::class::HeritageClause;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
+use bun_sema::check::services::SignatureKind;
+use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 
 /// The flags a type member gets from its name. `name_token`: the name's first token.
@@ -432,13 +435,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return TypeNodeId::NONE;
         }
         let full = self.full_start();
-        let is_constructor = matches!(self.token(), T::New | T::Abstract);
+        let kind = if matches!(self.token(), T::New | T::Abstract) {
+            SignatureKind::Construct
+        } else {
+            SignatureKind::Call
+        };
         let ty = self.function_or_constructor_type();
-        let code = match (is_constructor, operator == T::Bar) {
-            (false, true) => 1385,
-            (true, true) => 1386,
-            (false, false) => 1387,
-            (true, false) => 1388,
+        let code = match (kind, operator == T::Bar) {
+            (SignatureKind::Call, true) => 1385,
+            (SignatureKind::Construct, true) => 1386,
+            (SignatureKind::Call, false) => 1387,
+            (SignatureKind::Construct, false) => 1388,
         };
         self.error(code, (full, self.prev_end()), &[]);
         ty
@@ -580,7 +587,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     let kind = TypeNodeKind::JSDoc {
                         ty,
                         kind: JSDocTypeKind::Nullable,
-                        is_postfix: true,
+                        fixity: Fixity::Postfix,
                     };
                     ty = self.finish_type(kind, start);
                     self.last_nullable_type = (ty, self.prev_end());
@@ -592,7 +599,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     let kind = TypeNodeKind::JSDoc {
                         ty,
                         kind: JSDocTypeKind::NonNullable,
-                        is_postfix: true,
+                        fixity: Fixity::Postfix,
                     };
                     ty = self.finish_type(kind, start);
                 }
@@ -850,7 +857,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let kind = TypeNodeKind::JSDoc {
             ty,
             kind,
-            is_postfix: false,
+            fixity: Fixity::Prefix,
         };
         self.finish_type(kind, start)
     }
@@ -1458,15 +1465,19 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let mut is_first = true;
         while self.is_at_heritage_clause(std::mem::take(&mut is_first)) {
             let keyword = (self.lx.start, self.lx.end);
-            let is_extends = self.token() == T::Extends;
-            let is_first_extends = is_extends && !has_extends;
+            let clause = if self.token() == T::Extends {
+                HeritageClause::Extends
+            } else {
+                HeritageClause::Implements
+            };
+            let is_first_extends = clause == HeritageClause::Extends && !has_extends;
             if !is_first_extends && is_checked {
                 is_checked = false;
-                if is_extends {
+                if clause == HeritageClause::Extends {
                     self.flag_early_error(1172, (keyword.0, 0), &[]);
                 }
             }
-            if is_extends && self.is_for_oxc() {
+            if clause == HeritageClause::Extends && self.is_for_oxc() {
                 let errors = &mut self.f.diagnostics;
                 match (has_extends, implements.first()) {
                     (true, _) => oxc::misplaced_clause(errors, 1172, keyword, keyword),
@@ -1474,15 +1485,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     _ => {}
                 }
             }
-            has_extends |= is_extends;
-            if !is_extends && self.is_for_oxc() {
+            has_extends |= clause == HeritageClause::Extends;
+            if clause == HeritageClause::Implements && self.is_for_oxc() {
                 implements.push(keyword);
             }
             self.next();
             let base = self.s.ids.len();
             let mut element_error = None;
-            self.is_in_interface_extends_for_oxc = is_extends && self.is_for_oxc();
-            self.is_in_implements_for_oxc = !is_extends && self.is_for_oxc();
+            self.is_in_interface_extends_for_oxc =
+                clause == HeritageClause::Extends && self.is_for_oxc();
+            self.is_in_implements_for_oxc =
+                clause == HeritageClause::Implements && self.is_for_oxc();
             let (count, comma) = self.heritage_elements(|p, _| {
                 let first_token = (p.lx.start, p.lx.end);
                 let is_yield = p.is_in_interface_extends_for_oxc && p.is_at_yield_operator();
@@ -1500,7 +1513,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         p.token(),
                         T::Comma | T::OpenBrace | T::Extends | T::Implements | T::Eof
                     );
-                if is_extends
+                if clause == HeritageClause::Extends
                     && p.is_for_oxc()
                     && !is_private_name
                     && !(is_yield && is_one_token && !can_end)
@@ -1518,10 +1531,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             // with a comma, right before the body.
             if (comma.is_some() || count == 0) && self.is_for_oxc() {
                 match comma {
-                    Some(comma) if is_extends && self.token() == T::OpenBrace => {
+                    Some(comma)
+                        if clause == HeritageClause::Extends && self.token() == T::OpenBrace =>
+                    {
                         oxc::trailing_comma(&mut self.f.diagnostics, comma);
                     }
-                    None if is_extends && self.token() == T::OpenBrace => {}
+                    None if clause == HeritageClause::Extends && self.token() == T::OpenBrace => {}
                     _ => self.unexpected_like_oxc(),
                 }
             }
@@ -1748,7 +1763,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 ImportAttributesToken::With
             }
         };
-        let mode = self.import_attributes(true);
+        let mode = self.import_attributes(PartOf::Type);
         self.eat(T::Comma);
         if !self.eat(T::CloseBrace) {
             self.unclosed_import_attributes(open);
@@ -1903,7 +1918,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 TypeNodeKind::JSDoc {
                     ty: operand,
                     kind: JSDocTypeKind::Nullable,
-                    is_postfix: true,
+                    fixity: Fixity::Postfix,
                 },
             ..
         }) = self.f.types.last()

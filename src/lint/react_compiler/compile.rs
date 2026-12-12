@@ -1,7 +1,7 @@
 //! Runs one function through the compiler.
 
-use crate::convert::{ConvertError, Converted, Recorded, Root, WrappedDefault, convert};
-use crate::finding::{Detail, Finding, Suggestion};
+use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
 use bun_core::strings;
@@ -142,11 +142,10 @@ impl<'a> Compiler<'a> {
                 "(BuildHIR::lowerExpression) Handle Import expressions".to_owned(),
                 span,
             ),
-            Recorded::DefaultIsJsx { span, is_fragment } => {
-                let kind = if is_fragment {
-                    "JSXFragment"
-                } else {
-                    "JSXElement"
+            Recorded::DefaultIsJsx { span, jsx_kind } => {
+                let kind = match jsx_kind {
+                    JsxKind::Fragment => "JSXFragment",
+                    JsxKind::Element => "JSXElement",
                 };
                 todo(
                     format!("{CANNOT_BE_REORDERED}{kind}` cannot be safely reordered"),
@@ -196,7 +195,7 @@ fn implicit_arguments(span: Span) -> Finding {
             message: Some("Implicit 'arguments' is not supported".to_owned()),
         }],
         suggestions: Vec::new(),
-        is_error_detail: false,
+        kind: FindingKind::Diagnostic,
         function_span: None,
     }
 }
@@ -241,7 +240,7 @@ fn todo(reason: String, span: Span) -> Finding {
             message: None,
         }],
         suggestions: Vec::new(),
-        is_error_detail: true,
+        kind: FindingKind::ErrorDetail,
         function_span: None,
     }
 }
@@ -259,7 +258,7 @@ fn duplicate_fbt_tags(tag: &str, name: &str, tag_spans: &[Span]) -> Finding {
         )),
         details: tag_spans.iter().map(detail).collect(),
         suggestions: Vec::new(),
-        is_error_detail: false,
+        kind: FindingKind::Diagnostic,
         function_span: None,
     }
 }
@@ -273,7 +272,7 @@ fn too_deep() -> Finding {
         description: Some("The function body is nested too deeply".to_owned()),
         details: Vec::new(),
         suggestions: Vec::new(),
-        is_error_detail: true,
+        kind: FindingKind::ErrorDetail,
         function_span: None,
     }
 }
@@ -329,7 +328,7 @@ fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<It
                 })
                 .collect(),
             suggestions: suggestions(converted, it.suggestions),
-            is_error_detail: false,
+            kind: FindingKind::Diagnostic,
             function_span: None,
         },
         CompilerErrorOrDiagnostic::ErrorDetail(it) => Finding {
@@ -341,7 +340,7 @@ fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<It
                 message: None,
             }],
             suggestions: suggestions(converted, it.suggestions),
-            is_error_detail: true,
+            kind: FindingKind::ErrorDetail,
             function_span: None,
         },
     })

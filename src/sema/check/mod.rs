@@ -94,6 +94,7 @@ mod visit_node;
 
 use crate::atom::{Atom, Atoms, known};
 use crate::bind::{AssignmentKind, AssignmentTarget, Bound, ModuleInstanceState, SymFlags};
+use crate::check::symbols::IterationProtocol;
 use crate::hir::{self, *};
 use crate::local::MaybeLocal;
 use crate::program::{FileId, Files, ModuleCell, ModuleTrees, Sym};
@@ -3898,6 +3899,13 @@ fn still_has<E, T: PartialEq>(
     name: impl Fn(&E) -> T,
 ) -> bool {
     last.is_none_or(|(at, entry)| entries.get(at).is_some_and(|it| name(it) == entry))
+}
+
+/// What `createPromiseReturnType` makes the promise for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromiseSite {
+    AsyncFunction,
+    ImportCall,
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -8690,18 +8698,32 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn create_promise_return_type(
         &mut self,
         error_node: (FileId, u32, u32),
-        is_import_call: bool,
+        site: PromiseSite,
         promised_type: TypeId,
     ) -> TypeId {
         let promise_type = self.promise_of(promised_type);
         if promise_type == TypeId::UNKNOWN {
-            self.error_at(error_node, if is_import_call { 2711 } else { 2697 }, &[]);
+            self.error_at(
+                error_node,
+                match site {
+                    PromiseSite::ImportCall => 2711,
+                    PromiseSite::AsyncFunction => 2697,
+                },
+                &[],
+            );
             return TypeId::ERROR;
         }
         // `getGlobalPromiseConstructorSymbol`
         let constructor = self.get_global_symbol(known::Promise, SymFlags::VALUE, Some(2468));
         if constructor.is_none() {
-            self.error_at(error_node, if is_import_call { 2712 } else { 2705 }, &[]);
+            self.error_at(
+                error_node,
+                match site {
+                    PromiseSite::ImportCall => 2712,
+                    PromiseSite::AsyncFunction => 2705,
+                },
+                &[],
+            );
         }
         promise_type
     }
@@ -8712,21 +8734,19 @@ impl<'p, 's> Checker<'p, 's> {
         yielded: TypeId,
         returned: TypeId,
         next: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> TypeId {
-        let (generator, iterable_iterator) = if is_async {
-            (known::AsyncGenerator, known::AsyncIterableIterator)
-        } else {
-            (known::Generator, known::IterableIterator)
+        let (generator, iterable_iterator) = match protocol {
+            IterationProtocol::Async => (known::AsyncGenerator, known::AsyncIterableIterator),
+            IterationProtocol::Sync => (known::Generator, known::IterableIterator),
         };
         // `resolveIterationType`
-        let (yielded, returned) = if is_async {
-            (
+        let (yielded, returned) = match protocol {
+            IterationProtocol::Async => (
                 self.awaited_or_none(yielded).unwrap_or(TypeId::UNKNOWN),
                 self.awaited_or_none(returned).unwrap_or(TypeId::UNKNOWN),
-            )
-        } else {
-            (yielded, returned)
+            ),
+            IterationProtocol::Sync => (yielded, returned),
         };
         let args = [yielded, returned, next];
         if self.global_type_of_arity(generator, 3).is_some() {

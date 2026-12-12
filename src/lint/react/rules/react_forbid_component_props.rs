@@ -91,7 +91,7 @@ impl Rule for ForbidComponentProps {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint treats an empty list like a missing one.
-        let has_work = if file.language().is_oxlint { is_jsx(file) } else { !self.is_empty_list };
+        let has_work = if file.language().is_oxlint() { is_jsx(file) } else { !self.is_empty_list };
         has_work.then_some(())
     }
 
@@ -99,8 +99,8 @@ impl Rule for ForbidComponentProps {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        if jsx.attrs().is_empty() || !jsx.tag().is_some_and(|name| is_component(name, is_oxlint)) {
+        let tool = cx.language().tool();
+        if jsx.attrs().is_empty() || !jsx.tag().is_some_and(|name| is_component(name, tool)) {
             return;
         }
         let mut tag = None;
@@ -111,21 +111,21 @@ impl Rule for ForbidComponentProps {
             let prop_name = match strings::split_once_char(name, b':') {
                 None => name,
                 // For `a:b` oxlint uses `b`. Upstream gets no name there.
-                Some(it) if is_oxlint => it.1,
+                Some(it) if tool == Tool::Oxlint => it.1,
                 Some(_) => continue,
             };
-            let Some(option) = self.get_prop_options(prop_name, is_oxlint) else {
+            let Some(option) = self.get_prop_options(prop_name, tool) else {
                 continue;
             };
-            if !option.is_forbidden(tag.get_or_insert_with(|| tag_of(jsx, is_oxlint)).as_deref(), is_oxlint) {
+            if !option.is_forbidden(tag.get_or_insert_with(|| tag_of(jsx, tool)).as_deref(), tool) {
                 continue;
             }
             // oxlint reports the name.
-            let span = if is_oxlint { key.span(cx.file()) } else { attribute.span() };
-            match option.message.as_deref().filter(|it| is_oxlint || !it.is_empty()) {
-                Some(message) if is_oxlint => cx.report(span, CUSTOM).data("message", message.to_vec()),
+            let span = if tool == Tool::Oxlint { key.span(cx.file()) } else { attribute.span() };
+            match option.message.as_deref().filter(|it| tool == Tool::Oxlint || !it.is_empty()) {
+                Some(message) if tool == Tool::Oxlint => cx.report(span, CUSTOM).data("message", message.to_vec()),
                 Some(message) => cx.report(span, CUSTOM).data("message", custom_message(message, prop_name)),
-                None if is_oxlint => cx.report(span, FORBID_COMPONENT_PROPS).data("prop", prop_name),
+                None if tool == Tool::Oxlint => cx.report(span, FORBID_COMPONENT_PROPS).data("prop", prop_name),
                 None => cx.report(span, PROP_IS_FORBIDDEN).data("prop", prop_name),
             };
         }
@@ -133,11 +133,11 @@ impl Rule for ForbidComponentProps {
 }
 
 impl ForbidComponentProps {
-    fn get_prop_options(&self, prop: &[u8], is_oxlint: bool) -> Option<&ForbidOption> {
+    fn get_prop_options(&self, prop: &[u8], tool: Tool) -> Option<&ForbidOption> {
         let is_named = |it: &&ForbidOption| *it.key.pattern_text == *prop;
-        let matches = |it: &&ForbidOption| it.is_pattern && it.key.matches(prop, is_oxlint);
+        let matches = |it: &&ForbidOption| it.is_pattern && it.key.matches(prop, tool);
         // For oxlint the first match wins, whether it's a name or a pattern.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             return self.forbid.iter().find(|it| if it.is_pattern { matches(it) } else { is_named(it) });
         }
         let entries = || self.map.iter().filter_map(|at| self.forbid.get(*at));
@@ -150,9 +150,9 @@ impl Glob {
         Glob { pattern_text: pattern_text.into(), minimatch: Minimatch::new(pattern_text) }
     }
 
-    fn matches(&self, name: &[u8], is_oxlint: bool) -> bool {
+    fn matches(&self, name: &[u8], tool: Tool) -> bool {
         // oxlint uses the `fast-glob` crate.
-        if is_oxlint { glob_match(&self.pattern_text, name) } else { self.minimatch.matches(name) }
+        if tool == Tool::Oxlint { glob_match(&self.pattern_text, name) } else { self.minimatch.matches(name) }
     }
 }
 
@@ -170,10 +170,10 @@ impl ForbidOption {
     }
 
     /// `tag` is `None` for a tag that can't equal any string.
-    fn is_forbidden(&self, tag: Option<&[u8]>, is_oxlint: bool) -> bool {
+    fn is_forbidden(&self, tag: Option<&[u8]>, tool: Tool) -> bool {
         let is_in = |names: &Names| tag.is_some_and(|tag| names.iter().any(|it| **it == *tag));
         let matches_any =
-            |patterns: &[Glob]| tag.is_some_and(|tag| patterns.iter().any(|it| it.matches(tag, is_oxlint)));
+            |patterns: &[Glob]| tag.is_some_and(|tag| patterns.iter().any(|it| it.matches(tag, tool)));
         if self.disallowed_for.is_empty() && self.disallowed_for_patterns.is_empty() {
             !is_in(&self.allowed_for) && !matches_any(&self.allowed_for_patterns)
         } else {
@@ -183,9 +183,9 @@ impl ForbidOption {
 }
 
 /// True if the element with that name is a component.
-fn is_component(name: Expr<'_>, is_oxlint: bool) -> bool {
+fn is_component(name: Expr<'_>, tool: Tool) -> bool {
     // oxlint checks for an ASCII capital.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         return get_component_name(name).is_some_and(is_react_component_name);
     }
     // `componentName[0] !== componentName[0].toUpperCase()`. Half of a surrogate pair has no case.
@@ -201,12 +201,12 @@ fn is_component(name: Expr<'_>, is_oxlint: bool) -> bool {
 }
 
 /// Returns the tag name that the options' lists are matched against.
-fn tag_of(jsx: Jsx<'_>, is_oxlint: bool) -> Option<Cow<'_, [u8]>> {
+fn tag_of(jsx: Jsx<'_>, tool: Tool) -> Option<Cow<'_, [u8]>> {
     match jsx.tag()?.kind() {
         // For `<a:b>` upstream has a node instead of a name,
-        ExprKind::String(name) if !is_oxlint && strings::contains_char(name.bytes(), b':') => None,
+        ExprKind::String(name) if tool == Tool::Eslint && strings::contains_char(name.bytes(), b':') => None,
         // and for `<a.b.c>` it reads the `name` of an `object` that has none.
-        ExprKind::Dot { obj, name, .. } if !is_oxlint && obj.tag() == ExprTag::Dot => {
+        ExprKind::Dot { obj, name, .. } if tool == Tool::Eslint && obj.tag() == ExprTag::Dot => {
             Some(Cow::Owned([&b"undefined."[..], name.bytes()].concat()))
         }
         _ => Some(get_jsx_element_name(jsx)),

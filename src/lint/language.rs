@@ -160,6 +160,14 @@ impl GlobalsFromOptions {
     }
 }
 
+/// The linter whose behavior is followed where ESLint and oxlint differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    #[default]
+    Eslint,
+    Oxlint,
+}
+
 #[derive(Clone, Debug)]
 pub struct LanguageOptions {
     /// The year: 2015, 2016, .. For ES3 and ES5, 3 and 5.
@@ -211,7 +219,7 @@ pub struct LanguageOptions {
     pub rejects_what_parser_rejects: bool,
     /// The config is an oxlint config. Where an oxlint rule behaves differently from the ESLint or plugin rule it's a
     /// port of, follow oxlint.
-    pub is_oxlint: bool,
+    pub tool: Tool,
     /// There's no ESLint or oxlint config, so no rule has to match an installed package's behavior.
     pub has_no_foreign_config: bool,
     /// Set with `has_no_foreign_config` when each file's syntax decides whether it's a module. `self` then applies to
@@ -288,6 +296,15 @@ fn source_type_of(value: Option<&Json>) -> Option<SourceType> {
 }
 
 impl LanguageOptions {
+    #[inline]
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    #[inline]
+    pub fn is_oxlint(&self) -> bool {
+        self.tool == Tool::Oxlint
+    }
     /// The variables that oxlint's `addGlobals` defines for a plugin, in its order: for each enabled `env` the
     /// read-only variables and then the writable ones, followed by the entries of `globals`. A name in `globals` only
     /// appears in that last group, and not at all if it's `"off"`. Unlike oxlint's own rules, plugins only get `Array`
@@ -489,7 +506,7 @@ impl LanguageOptions {
                 .iter()
                 .any(|key| is_truthy(parser_options.get(key))),
             rejects_what_parser_rejects: true,
-            is_oxlint: false,
+            tool: Tool::Eslint,
             has_no_foreign_config: false,
             without_module_syntax: None,
             has_oxc_scopes: false,
@@ -511,7 +528,7 @@ impl LanguageOptions {
     /// What `@typescript-eslint/parser` does for a file that has a program: without `parserOptions.lib`, the libraries are
     /// the program's. `libs` has the `N` of each `lib.N.d.ts`. `None` if these options stay as they are.
     pub fn with_libs_of_program(&self, libs: &[Vec<u8>]) -> Option<LanguageOptions> {
-        if self.parser != Parser::TypeScript || self.is_oxlint || self.lib.is_some() {
+        if self.parser != Parser::TypeScript || self.is_oxlint() || self.lib.is_some() {
             return None;
         }
         let name_in_table = |lib: &Vec<u8>| -> Box<[u8]> {
@@ -685,7 +702,7 @@ impl Default for LanguageOptions {
             isolated_declarations: false,
             wants_types: false,
             rejects_what_parser_rejects: true,
-            is_oxlint: false,
+            tool: Tool::Eslint,
             has_no_foreign_config: false,
             without_module_syntax: None,
             has_oxc_scopes: false,

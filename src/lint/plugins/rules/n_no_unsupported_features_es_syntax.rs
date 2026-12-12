@@ -7,6 +7,7 @@ use crate::n::{DEFAULT_NODE_VERSION, configured_node_version_as, version_range};
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::regex::{self, Handler, Mode as RegexMode};
+use bun_lint::regex::ast::LookaroundKind;
 use bun_lint::rule::Plugin;
 use bun_lint::types::IdMap;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -672,8 +673,8 @@ struct Pattern {
 }
 
 impl Handler for Pattern {
-    fn on_lookaround_assertion_enter(&mut self, _: u32, is_lookbehind: bool, _: bool) {
-        self.has_lookbehind |= is_lookbehind;
+    fn on_lookaround_assertion_enter(&mut self, _: u32, kind: LookaroundKind, _: bool) {
+        self.has_lookbehind |= kind == LookaroundKind::Lookbehind;
     }
     fn on_capturing_group_enter(&mut self, _: u32, name: Option<&[u8]>) {
         self.has_named_group |= name.is_some_and(|it| !it.is_empty());

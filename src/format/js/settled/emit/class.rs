@@ -71,7 +71,9 @@ impl Emitter<'_, '_> {
     pub(super) fn member_decorators(&mut self, member: &Node) {
         if member.d != NONE {
             let should_expand = self.is_line_break_after_decorator(member.d);
-            self.group_with(should_expand, None, |e| e.decorators(member.d, e.is_oxfmt));
+            self.group_with(should_expand, None, |e| {
+                e.decorators(member.d, e.flavor == Flavor::Oxfmt)
+            });
         }
     }
 
@@ -243,7 +245,7 @@ impl Emitter<'_, '_> {
                 && (node.kind == K::TypeRef || (node.kind == K::FnType && node.op != T::New))
         };
         let breaks_after_operator = match ty.kind {
-            K::Union => !self.is_oxfmt && !self.should_hug_union(node.c),
+            K::Union => self.flavor == Flavor::Prettier && !self.should_hug_union(node.c),
             K::Conditional => is_generic(ty.a) || is_generic(ty.b),
             _ => false,
         };
@@ -270,7 +272,7 @@ impl Emitter<'_, '_> {
             } else if breaks_left_side {
                 e.space();
                 e.group(|e| e.ty(node.c));
-            } else if e.is_oxfmt && ty.kind == K::Union {
+            } else if e.flavor == Flavor::Oxfmt && ty.kind == K::Union {
                 e.space();
                 e.ty(node.c);
             } else {

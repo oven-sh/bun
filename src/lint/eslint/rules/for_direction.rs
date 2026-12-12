@@ -153,7 +153,7 @@ impl Rule for ForDirection {
         else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(test, update, cx);
         }
         let Some((op, left, right)) = test.as_binary() else {

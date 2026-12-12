@@ -148,6 +148,14 @@ pub enum Goal {
     Type,
 }
 
+/// The language that embedded code is parsed as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScriptLanguage {
+    #[default]
+    JavaScript,
+    TypeScript,
+}
+
 /// Code in a text, whose end only a parser can find. More text can follow it, in any language.
 #[derive(Debug, Copy, Clone)]
 pub struct Part {
@@ -156,7 +164,7 @@ pub struct Part {
     pub from: u32,
     /// The end of the text that the parser sees.
     pub until: u32,
-    pub is_typescript: bool,
+    pub language: ScriptLanguage,
 }
 
 /// The callback that gets the file parsed from a [`Part`], and the part's end in that file, including the parentheses

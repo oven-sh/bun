@@ -156,7 +156,7 @@ struct Override {
     settings: Settings,
     /// Its `plugins`, if set.
     plugins: Option<Plugins>,
-    is_oxfmt: bool,
+    flavor: Flavor,
 }
 
 #[derive(Default)]
@@ -183,7 +183,7 @@ pub(crate) struct Config {
     settings: Settings,
     overrides: Vec<Override>,
     /// True if it's oxfmt's, whose default print width is 100.
-    is_oxfmt: bool,
+    flavor: Flavor,
     /// For files where no override has its own list.
     plugins: Plugins,
     /// oxfmt's `ignorePatterns`.
@@ -216,16 +216,15 @@ pub(crate) fn prettier_glob(pattern: &[u8], how: Picomatch) -> bun_glob::Pattern
     )
 }
 
-fn patterns(json: Option<&Json>, is_oxfmt: bool) -> Vec<Pattern> {
-    patterns_of(strings_of(json).into_iter(), is_oxfmt)
+fn patterns(json: Option<&Json>, flavor: Flavor) -> Vec<Pattern> {
+    patterns_of(strings_of(json).into_iter(), flavor)
 }
 
-fn patterns_of<'t>(all: impl Iterator<Item = &'t [u8]>, is_oxfmt: bool) -> Vec<Pattern> {
+fn patterns_of<'t>(all: impl Iterator<Item = &'t [u8]>, flavor: Flavor) -> Vec<Pattern> {
     let pattern = |text: &[u8]| Pattern {
-        glob: if is_oxfmt {
-            oxc_glob(text)
-        } else {
-            prettier_glob(text, Picomatch::Micromatch)
+        glob: match flavor {
+            Flavor::Oxfmt => oxc_glob(text),
+            Flavor::Prettier => prettier_glob(text, Picomatch::Micromatch),
         },
         text: text.into(),
         has_slash: strings::contains_char(text, b'/'),
@@ -422,14 +421,14 @@ fn text_or_bool(value: &Json) -> Option<Vec<u8>> {
     }
 }
 
-fn settings(json: &Json, is_oxfmt: bool) -> Settings {
+fn settings(json: &Json, flavor: Flavor) -> Settings {
     let mut settings = Vec::new();
     for (name, value) in json.as_object().unwrap_or_default() {
         let is_option = OPTIONS.contains(&&name[..]);
         let text = match value {
             // Kept as JSON, even a string, because the class-sorting plugin rejects a value of the wrong type.
             Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_)
-                if !is_oxfmt && name.starts_with(b"tailwind") =>
+                if flavor == Flavor::Prettier && name.starts_with(b"tailwind") =>
             {
                 let mut text = Vec::new();
                 write_json(&mut text, value);
@@ -440,7 +439,7 @@ fn settings(json: &Json, is_oxfmt: bool) -> Settings {
             }
             Json::String(text) => text.clone(),
             // oxfmt treats it as absent.
-            Json::Null if is_option && !is_oxfmt => b"null".to_vec(),
+            Json::Null if is_option && flavor == Flavor::Prettier => b"null".to_vec(),
             Json::Bool(value) => if *value { &b"true"[..] } else { b"false" }.to_vec(),
             // `Infinity` isn't JSON, but a YAML file can have it. Numbers are capped at 32 bits.
             Json::Number(number) if *number >= f64::from(u32::MAX) => UNLIMITED_WIDTH.to_vec(),
@@ -452,7 +451,7 @@ fn settings(json: &Json, is_oxfmt: bool) -> Settings {
                 if name == b"plugins"
                     || name.starts_with(b"importOrder")
                     || name.ends_with(b"ortImports")
-                    || (is_oxfmt && is_tailwind(name)) =>
+                    || (flavor == Flavor::Oxfmt && is_tailwind(name)) =>
             {
                 let mut text = Vec::new();
                 write_json(&mut text, value);
@@ -475,7 +474,9 @@ fn settings(json: &Json, is_oxfmt: bool) -> Settings {
                 continue;
             }
             // Turn it on, and store each of its properties separately.
-            Json::Object(properties) if name == b"jsdoc" || (is_oxfmt && name == b"svelte") => {
+            Json::Object(properties)
+                if name == b"jsdoc" || (flavor == Flavor::Oxfmt && name == b"svelte") =>
+            {
                 settings.push((name.clone(), b"{}".to_vec()));
                 for (property, value) in properties {
                     if let Some(value) = text_or_bool(value) {
@@ -485,9 +486,11 @@ fn settings(json: &Json, is_oxfmt: bool) -> Settings {
                 continue;
             }
             // An oxfmt feature that's configured is also turned on.
-            Json::Object(_) if is_oxfmt => b"true".to_vec(),
+            Json::Object(_) if flavor == Flavor::Oxfmt => b"true".to_vec(),
             // Kept so it can be shown in a warning.
-            Json::Array(_) | Json::Object(_) if !is_oxfmt && !OTHER_KEYS.contains(&&name[..]) => {
+            Json::Array(_) | Json::Object(_)
+                if flavor == Flavor::Prettier && !OTHER_KEYS.contains(&&name[..]) =>
+            {
                 let mut text = Vec::new();
                 write_json(&mut text, value);
                 text
@@ -502,7 +505,7 @@ fn settings(json: &Json, is_oxfmt: bool) -> Settings {
 /// Prettier's options in `json`, except `plugins`, in the form command-line flags are stored in. `None` if one of its
 /// keys isn't a known option.
 pub(super) fn as_flags(json: &Json) -> Option<Vec<(&'static [u8], Vec<u8>)>> {
-    settings(json, false)
+    settings(json, Flavor::Prettier)
         .into_iter()
         .filter(|it| it.0 != b"plugins")
         .map(|(name, value)| Some((*OPTIONS.iter().find(|it| ***it == name[..])?, value)))
@@ -512,7 +515,7 @@ pub(super) fn as_flags(json: &Json) -> Option<Vec<(&'static [u8], Vec<u8>)>> {
 impl Override {
     /// Prettier's `pathMatchesGlobs`. `relative` is relative to the configuration file's directory.
     fn matches(&self, relative: &[u8]) -> bool {
-        if self.is_oxfmt {
+        if self.flavor == Flavor::Oxfmt {
             let matches = |it: &Pattern| it.glob.matches(relative);
             return self.files.iter().any(matches) && !self.excluded.iter().any(matches);
         }
@@ -534,9 +537,17 @@ impl Override {
     }
 }
 
+/// Where a setting was given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    ConfigFile,
+    /// On the command line, or in `[fmt]`, which is read like flags.
+    Flag,
+}
+
 /// Prettier's error message for a `printWidth` or `tabWidth` that isn't an integer. `is_flag` means it's from the
 /// command line, where `value` is text that Prettier converts to a number.
-fn not_an_integer(name: &[u8], value: &[u8], is_flag: bool) -> Option<Vec<u8>> {
+fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Vec<u8>> {
     let flag: &[u8] = match name {
         b"printWidth" => b"--print-width",
         b"tabWidth" => b"--tab-width",
@@ -548,10 +559,10 @@ fn not_an_integer(name: &[u8], value: &[u8], is_flag: bool) -> Option<Vec<u8>> {
         return None;
     }
     let mut buffer = [0; 124];
-    let (name, received) = match is_flag {
-        true if number.is_nan() => (flag, &b"null"[..]),
-        true => (flag, bun_core::fmt::FormatDouble::dtoa(&mut buffer, number)),
-        false => (name, value),
+    let (name, received) = match origin {
+        Origin::Flag if number.is_nan() => (flag, &b"null"[..]),
+        Origin::Flag => (flag, bun_core::fmt::FormatDouble::dtoa(&mut buffer, number)),
+        Origin::ConfigFile => (name, value),
     };
     Some(
         [
@@ -889,7 +900,7 @@ impl Config {
         found.find(matches_file).map(|it| it.1)
     }
 
-    fn new(path: &[u8], json: &Json, is_oxfmt: bool) -> Config {
+    fn new(path: &[u8], json: &Json, flavor: Flavor) -> Config {
         let overrides = json
             .get(b"overrides")
             .and_then(Json::as_array)
@@ -903,19 +914,19 @@ impl Config {
         .collect();
         Config {
             path: path.to_vec(),
-            settings: settings(json, is_oxfmt),
+            settings: settings(json, flavor),
             overrides: (overrides.iter())
                 .map(|it| Override {
-                    files: patterns(it.get(b"files"), is_oxfmt),
-                    excluded: patterns(it.get(b"excludeFiles"), is_oxfmt),
+                    files: patterns(it.get(b"files"), flavor),
+                    excluded: patterns(it.get(b"excludeFiles"), flavor),
                     settings: (it.get(b"options"))
-                        .map(|it| settings(it, is_oxfmt))
+                        .map(|it| settings(it, flavor))
                         .unwrap_or_default(),
                     plugins: it.get(b"options").and_then(Plugins::from_options),
-                    is_oxfmt,
+                    flavor,
                 })
                 .collect(),
-            is_oxfmt,
+            flavor,
             plugins: Plugins::from_options(json).unwrap_or_default(),
             ignores: gitignore::with_lines(None, paths::dirname(path), ignored.iter().copied()),
         }
@@ -1106,7 +1117,7 @@ impl<'c> Configs<'c> {
                     .map(|it| (it.0.to_vec(), it.1.clone()))
                     .collect(),
                 plugins: None,
-                is_oxfmt: true,
+                flavor: Flavor::Oxfmt,
             })
             .collect();
         let mut configs = Configs {
@@ -1135,12 +1146,16 @@ impl<'c> Configs<'c> {
         // With `--config`, the project's config files aren't loaded.
         let project_is_oxfmt = match &named {
             Some(_) => Ok(is_like_oxfmt.or_else(|| is_nearest_config_oxfmt(&environment.cwd))),
-            None => (configs.for_directory(&environment.cwd))
-                .map(|scope| scope.config.as_ref().map(|config| config.is_oxfmt)),
+            None => (configs.for_directory(&environment.cwd)).map(|scope| {
+                scope
+                    .config
+                    .as_ref()
+                    .map(|config| config.flavor == Flavor::Oxfmt)
+            }),
         };
-        let mut is_oxfmt = match project_is_oxfmt {
-            Ok(Some(is_oxfmt)) => is_oxfmt,
-            Ok(None) => is_like_oxfmt.unwrap_or_else(|| {
+        let mut chosen = match project_is_oxfmt {
+            Ok(Some(is_oxfmt)) => if is_oxfmt { Flavor::Oxfmt } else { Flavor::Prettier },
+            Ok(None) => if is_like_oxfmt.unwrap_or_else(|| {
                 formatters = Formatters::depended_on(&environment.cwd);
                 let has_oxfmt = formatters.oxfmt || formatters.vite_plus;
                 let has_prettier = formatters.prettier;
@@ -1151,17 +1166,24 @@ impl<'c> Configs<'c> {
                     });
                 }
                 has_oxfmt
-            }),
+            }) { Flavor::Oxfmt } else { Flavor::Prettier },
             // The config failed to load, so go by its file name.
-            Err(_) => is_nearest_config_oxfmt(&environment.cwd).unwrap_or(false),
+            Err(_) => if is_nearest_config_oxfmt(&environment.cwd).unwrap_or(false) { Flavor::Oxfmt } else { Flavor::Prettier },
         };
         if let Some(path) = &named {
             let path = paths::resolve(&environment.cwd, &paths::from_native(path));
             // If the name doesn't say which tool it's for, assume the tool the project uses.
             let name = paths::basename(&path);
-            is_oxfmt = is_oxfmt_config_name(name)
-                || (is_oxfmt && !strings::contains(name, b"prettier") && name != b"package.json");
-            configs.named = Some(match configs.load(&path, is_oxfmt) {
+            chosen = if is_oxfmt_config_name(name)
+                || (chosen == Flavor::Oxfmt
+                    && !strings::contains(name, b"prettier")
+                    && name != b"package.json")
+            {
+                Flavor::Oxfmt
+            } else {
+                Flavor::Prettier
+            };
+            configs.named = Some(match configs.load(&path, chosen) {
                 Ok(Some(config)) => Ok(config),
                 Ok(None) if VITE_CONFIG_NAMES.contains(&name) => Err(Fatal(
                     [
@@ -1170,10 +1192,10 @@ impl<'c> Configs<'c> {
                     ]
                     .concat(),
                 )),
-                Ok(None) => Ok(Arc::new(Config::new(&path, &Json::Null, is_oxfmt))),
+                Ok(None) => Ok(Arc::new(Config::new(&path, &Json::Null, chosen))),
                 Err(error) => Err(error),
             });
-        } else if is_oxfmt && formatters.vite_plus {
+        } else if chosen == Flavor::Oxfmt && formatters.vite_plus {
             // One config for the whole project: the nearest one, walking up from the working directory, that has `fmt`.
             configs.named = paths::ancestors(&environment.cwd)
                 .filter_map(|directory| {
@@ -1181,9 +1203,9 @@ impl<'c> Configs<'c> {
                         .map(|name| paths::join(directory, name))
                         .find(|path| fs::is_file(path))
                 })
-                .find_map(|path| configs.load(&path, true).transpose());
+                .find_map(|path| configs.load(&path, Flavor::Oxfmt).transpose());
         }
-        if is_oxfmt {
+        if chosen == Flavor::Oxfmt {
             configs.flavor = Flavor::Oxfmt;
             // Everything cached so far was looked up the way Prettier does it.
             configs.by_directory.get_mut().clear();
@@ -1246,14 +1268,14 @@ impl<'c> Configs<'c> {
     }
 
     /// Prettier's `loadConfig`. `None` if the file has no configuration, like most `package.json` files.
-    fn load(&self, path: &[u8], is_oxfmt: bool) -> Result<Option<Arc<Config>>, Fatal> {
-        self.load_in_turn(path, is_oxfmt, &|| true)
+    fn load(&self, path: &[u8], flavor: Flavor) -> Result<Option<Arc<Config>>, Fatal> {
+        self.load_in_turn(path, flavor, &|| true)
     }
 
     fn load_in_turn(
         &self,
         path: &[u8],
-        is_oxfmt: bool,
+        flavor: Flavor,
         await_turn: AwaitTurn<'_>,
     ) -> Result<Option<Arc<Config>>, Fatal> {
         let name = paths::basename(path);
@@ -1370,7 +1392,7 @@ impl<'c> Configs<'c> {
                 b"\"overrides\" must be an array of objects, each with \"files\" set to a pattern or an array of patterns",
             ));
         }
-        if is_oxfmt
+        if flavor == Flavor::Oxfmt
             && let Some(pattern_error) = (json.get(b"overrides").and_then(Json::as_array))
                 .unwrap_or_default()
                 .iter()
@@ -1386,7 +1408,7 @@ impl<'c> Configs<'c> {
             .get(b"ignorePatterns")
             .and_then(Json::as_array)
             .unwrap_or_default();
-        if is_oxfmt
+        if flavor == Flavor::Oxfmt
             && let Some(pattern) = (ignored.iter().filter_map(Json::as_str))
                 .find(|it| strings::split(it, b"/").any(|part| part == b".."))
         {
@@ -1399,7 +1421,7 @@ impl<'c> Configs<'c> {
                 .concat(),
             ));
         }
-        if is_oxfmt
+        if flavor == Flavor::Oxfmt
             && let Some(line) = gitignore::rejected_line(ignored.iter().filter_map(Json::as_str))
         {
             return Err(Fatal(
@@ -1411,7 +1433,7 @@ impl<'c> Configs<'c> {
                 .concat(),
             ));
         }
-        let config = Config::new(path, &json, is_oxfmt);
+        let config = Config::new(path, &json, flavor);
         let override_plugins = config.overrides.iter().filter_map(|it| it.plugins.as_ref());
         let mut missing: Vec<&[u8]> = Vec::new();
         for name in [&config.plugins]
@@ -1513,7 +1535,15 @@ impl<'c> Configs<'c> {
             let mut candidates = candidates.into_iter();
             for at in candidates.by_ref() {
                 let path = paths::join(directory, NAMES[at]);
-                if let Some(found) = self.load_in_turn(&path, at < OXFMT_NAME_COUNT, await_turn)? {
+                if let Some(found) = self.load_in_turn(
+                    &path,
+                    if at < OXFMT_NAME_COUNT {
+                        Flavor::Oxfmt
+                    } else {
+                        Flavor::Prettier
+                    },
+                    await_turn,
+                )? {
                     if at < OXFMT_NAME_COUNT
                         && let Some(other) =
                             candidates.find_map(|it| prettier_config_name(directory, it))
@@ -1717,7 +1747,8 @@ impl<'c> Configs<'c> {
     /// file is oxfmt's, in a subdirectory of where the run started.
     pub(crate) fn is_oxfmt_for(&self, scope: &Scope) -> bool {
         self.flavor == Flavor::Oxfmt
-            || (self.config_of(scope).ok().flatten()).is_some_and(|config| config.is_oxfmt)
+            || (self.config_of(scope).ok().flatten())
+                .is_some_and(|config| config.flavor == Flavor::Oxfmt)
     }
 
     /// The plugins the configuration lists for the file at `path` in `scope`. The last list that applies replaces the
@@ -1904,7 +1935,8 @@ impl<'c> Configs<'c> {
     /// The value that `svelte` in oxfmt's configuration sets for the file at `path` in `scope`. An override can turn it
     /// on or off. Text without a file name isn't formatted.
     fn svelte_from_oxfmt(&self, scope: &Scope, path: Option<&[u8]>) -> Option<bool> {
-        let config = (self.config_of(scope).ok().flatten()).filter(|it| it.is_oxfmt)?;
+        let config =
+            (self.config_of(scope).ok().flatten()).filter(|it| it.flavor == Flavor::Oxfmt)?;
         let Some(path) = path else {
             return Some(false);
         };
@@ -1977,7 +2009,7 @@ impl<'c> Configs<'c> {
                 from_config.extend(it.settings.iter().map(|it| (&it.0[..], &it.1[..])));
             }
             // oxfmt has no such option.
-            if config.is_oxfmt {
+            if config.flavor == Flavor::Oxfmt {
                 from_config.retain(|it| it.0 != b"parser");
             }
         }
@@ -2028,7 +2060,8 @@ impl<'c> Configs<'c> {
         // Prettier validates the flags first, even one that a file overrides.
         let mut flags = self.options.format.iter();
         if !is_oxfmt
-            && let Some(width_error) = flags.find_map(|it| not_an_integer(it.0, &it.1, true))
+            && let Some(width_error) =
+                flags.find_map(|it| not_an_integer(it.0, &it.1, Origin::Flag))
         {
             return Err(Fatal(width_error));
         }
@@ -2055,7 +2088,7 @@ impl<'c> Configs<'c> {
         // True if the last value read came from a flag or `[fmt]`.
         let mut is_tailwindcss_from_bun = false;
         let tailwindcss_set_by = |is_from_bun: bool| match config {
-            Some(config) if config.is_oxfmt && !is_from_bun => {
+            Some(config) if config.flavor == Flavor::Oxfmt && !is_from_bun => {
                 SetBy::Oxfmt(paths::dirname(&config.path))
             }
             _ => SetBy::Bun(&self.bunfig_base_directory),
@@ -2166,10 +2199,12 @@ impl<'c> Configs<'c> {
                     }
                 }
                 name if OPTIONS.contains(&name) && resolved.options.set(name, value).is_err() => {
-                    return Err(Fatal(match not_an_integer(name, value, false) {
-                        Some(width_error) if !is_oxfmt => width_error,
-                        _ => [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                    }));
+                    return Err(Fatal(
+                        match not_an_integer(name, value, Origin::ConfigFile) {
+                            Some(width_error) if !is_oxfmt => width_error,
+                            _ => [b"Invalid ", name, b" value: ", value, b"."].concat(),
+                        },
+                    ));
                 }
                 name if knows_all_options
                     && !OPTIONS.contains(&name)

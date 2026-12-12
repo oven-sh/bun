@@ -12,6 +12,7 @@ use super::runtime_syntax::{CodeDialect, class_in_comment};
 use super::stmt::{ModifiersOf, Start};
 use super::{Checkpoint, ListKind, Parser, ctx, take_span};
 use crate::lexer::Mark;
+use crate::parser::module::ImportOrExport;
 use crate::token::T;
 use crate::{Options, Rejection};
 use bun_core::strings;
@@ -20,6 +21,7 @@ use bun_sema::check::jsdoc::syntax::{
     self, JsDoc, Syntax, TagKind, TypeArguments, TypeExpr, TypeShape,
 };
 use bun_sema::check::jsdoc::{JSDocScannerState, JSDocToken};
+use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;
@@ -704,7 +706,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             }
         }
         let attributes_base = self.f.import_attributes.len();
-        let mode = self.import_attributes_of_declaration(false);
+        let mode = self.import_attributes_of_declaration(ImportOrExport::Import);
         let attributes = self.attributes_since(attributes_base);
         self.lx.skips_jsdoc_asterisks = false;
         // The specifiers store the index the declaration was expected to get.
@@ -925,7 +927,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             let kind = TypeNodeKind::JSDoc {
                 ty,
                 kind: JSDocTypeKind::Variadic,
-                is_postfix: false,
+                fixity: Fixity::Prefix,
             };
             ty = self.add_type(kind, expr.pos, end);
         }
@@ -933,7 +935,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             let kind = TypeNodeKind::JSDoc {
                 ty,
                 kind: JSDocTypeKind::Optional,
-                is_postfix: true,
+                fixity: Fixity::Postfix,
             };
             ty = self.add_type(kind, expr.pos, end);
         }

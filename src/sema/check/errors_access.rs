@@ -14,6 +14,7 @@ use super::sink::{Reported, held};
 use super::*;
 use crate::atom::written_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
+use crate::hir::ClassSide;
 use bun_core::strings;
 use smallvec::SmallVec;
 
@@ -1236,13 +1237,16 @@ impl<'p> Checker<'p, '_> {
         if hir[class].members.len() > FEW_MEMBERS {
             return Some((class, self.private_member(file, class, name)?));
         }
-        let declared = |is_static: bool| {
+        let declared = |side: ClassSide| {
             hir[class].members.iter().find(|&m| {
                 hir[m].key == PropKey::Private(name)
-                    && hir[m].flags.contains(Flags::STATIC) == is_static
+                    && hir[m].flags.contains(Flags::STATIC) == (side == ClassSide::Static)
             })
         };
-        Some((class, declared(false).or_else(|| declared(true))?))
+        Some((
+            class,
+            declared(ClassSide::Instance).or_else(|| declared(ClassSide::Static))?,
+        ))
     }
 
     /// The member of `class` that `this.#name` refers to.

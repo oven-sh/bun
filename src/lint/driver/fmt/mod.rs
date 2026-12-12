@@ -22,7 +22,7 @@ use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
 use bun_core::env_var::feature_flag;
 use bun_core::strings;
-use bun_format::options::{Code, Goal, ParsePart, PartError, Then};
+use bun_format::options::{Code, Goal, ParsePart, PartError, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
 use bun_format::settled::Verdict;
 use bun_format::syntax_error::SyntaxError;
@@ -561,9 +561,9 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
         [&b"dummy.js"[..], b"dummy.ts"].map(|path| (path, how(path).language_and_dialect()));
     let mut parts = bun_sema_parser::Parts::of(text);
     then(&mut |part, then| {
-        let (path, (language, dialect, _)) = match part.is_typescript {
-            true => &typescript,
-            false => &javascript,
+        let (path, (language, dialect, _)) = match part.language {
+            ScriptLanguage::TypeScript => &typescript,
+            ScriptLanguage::JavaScript => &javascript,
         };
         let part = bun_sema_parser::Part {
             goal: match part.goal {
@@ -2572,8 +2572,12 @@ impl Run<'_> {
             return self.fail(&only.stdin_conflict_error("--parser without files"));
         }
         // Prettier and oxfmt both report this before they look at files, patterns or config.
-        let is_oxfmt = configs.flavor == Flavor::Oxfmt;
-        if let Some(conflict) = options.mode_conflict_error(is_oxfmt) {
+        let flavor = if configs.flavor == Flavor::Oxfmt {
+            Flavor::Oxfmt
+        } else {
+            Flavor::Prettier
+        };
+        if let Some(conflict) = options.mode_conflict_error(flavor) {
             let mut out = self.fail(&conflict);
             out.exit_code = 1;
             return out;
@@ -2619,7 +2623,7 @@ impl Run<'_> {
                 Some((fs::LinkKind::Directory, _))
             )
         };
-        if (self.is_native || is_oxfmt)
+        if (self.is_native || flavor == Flavor::Oxfmt)
             && !options.doctor
             && !options.list_files
             && let Some((_, parser)) = from_flag

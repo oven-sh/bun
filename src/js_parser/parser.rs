@@ -11,6 +11,13 @@ use bun_wyhash::Wyhash;
 
 pub use bun_paths::fs;
 
+/// How a function or class is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Declaration,
+    Expression,
+}
+
 /// `bun_options_types` is missing several items P.rs/Parser.rs reference
 /// (`JSX`, `ServerComponents`, `ModuleType`, etc.); provide a local
 /// `options` mod that re-exports the real crate plus stand-ins.

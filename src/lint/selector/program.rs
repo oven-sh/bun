@@ -78,6 +78,13 @@ impl TypeSet {
     }
 }
 
+/// How far below a node `:has()` looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    Descendants,
+    Children,
+}
+
 #[derive(Copy, Clone)]
 pub(super) enum Op {
     /// `*`
@@ -113,7 +120,7 @@ pub(super) enum Op {
     Has {
         selectors: Run,
         /// True if each one starts with `>`.
-        is_about_children: bool,
+        reach: Reach,
     },
     /// `left > right`
     Child(Id, Id),
@@ -291,12 +298,19 @@ pub(super) enum Test {
     },
 }
 
+/// How the value of an attribute selector is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiteralType {
+    String,
+    Number,
+}
+
 /// `"a"`, `'a'`, `1`, `a`
 pub(super) struct Literal {
     /// `String(value)`
     pub(super) text: Box<[u8]>,
     /// True if it's written as a number.
-    pub(super) is_number: bool,
+    pub(super) written_as: LiteralType,
     /// `Number(value)`
     pub(super) number: f64,
     /// The non-string value whose `String(value)` is `text`.
@@ -317,7 +331,7 @@ pub(super) enum Names {
 }
 
 impl Literal {
-    pub(super) fn new(text: Box<[u8]>, is_number: bool) -> Literal {
+    pub(super) fn new(text: Box<[u8]>, written_as: LiteralType) -> Literal {
         let number = bun_core::fmt::js_string_to_number(&text);
         let names = match &*text {
             b"undefined" => Names::Undefined,
@@ -330,7 +344,7 @@ impl Literal {
         };
         Literal {
             text,
-            is_number,
+            written_as,
             number,
             names,
         }

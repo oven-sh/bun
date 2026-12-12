@@ -168,7 +168,7 @@ impl NoDuplicateImports {
     fn collect<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         let (module, ty, is_type_only, is_export) = match statement.kind() {
             // `import source a from "a"` can't be merged with another import.
-            StmtKind::Import(import) if import.is_source_phase() && !cx.language().is_oxlint => {
+            StmtKind::Import(import) if import.is_source_phase() && !cx.language().is_oxlint() => {
                 return;
             }
             StmtKind::Import(import) => {
@@ -239,7 +239,7 @@ impl Rule for NoDuplicateImports {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         match self.include_exports {
             true => On::new().stmts(&[StmtTag::Import, StmtTag::ExportNamed, StmtTag::ExportStar]).finish(),
-            false if file.language().is_oxlint => On::new().finish(),
+            false if file.language().is_oxlint() => On::new().finish(),
             false => On::new().stmts(&[StmtTag::Import]).finish(),
         }
     }
@@ -256,7 +256,7 @@ impl Rule for NoDuplicateImports {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let mut entries = std::mem::take(&mut cx.state);
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if is_oxlint && !self.include_exports {
             let has_module_name = |it: Stmt| {
                 it.as_import().is_some_and(|import| !strings::trim_js_whitespace(import.spec().bytes()).is_empty())

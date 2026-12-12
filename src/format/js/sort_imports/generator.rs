@@ -5,6 +5,7 @@
 //! `compact`, `concise`, source maps, ..) is omitted.
 
 use super::babel::{CommentId, Model, Node, SpecifierKind, Which, attribute_key_span};
+use crate::text::CommentKind;
 use bun_core::strings;
 
 /// `_buf._last` after a string has been appended.
@@ -324,7 +325,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                 .model
                 .list(self.model.comments_of(node, Which::Trailing));
             self.has_failed |= trailing.iter().any(|it| {
-                !self.model.comments[*it as usize].is_block
+                self.model.comments[*it as usize].kind == CommentKind::Line
                     || strings::contains_js_line_break(self.model.comment_value(*it))
             });
             self.no_line_terminator = true;
@@ -436,8 +437,9 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn print_comment(&mut self, id: CommentId, skip_new_lines: SkipNewLines) {
         let comment = self.model.comments[id as usize];
         let no_line_terminator = self.no_line_terminator;
-        let prints_new_lines =
-            comment.is_block && skip_new_lines != SkipNewLines::All && !no_line_terminator;
+        let prints_new_lines = comment.kind == CommentKind::Block
+            && skip_new_lines != SkipNewLines::All
+            && !no_line_terminator;
         if prints_new_lines && self.has_content() && skip_new_lines != SkipNewLines::Leading {
             self.newline(1);
         }
@@ -452,7 +454,9 @@ impl<'m, 'a> Printer<'m, 'a> {
             self.current,
             Some(Node::Interpreter | Node::Directive(_) | Node::Import(_) | Node::Empty)
         );
-        let adjusted = match comment.is_block && strings::contains_js_line_break(source_text) {
+        let adjusted = match comment.kind == CommentKind::Block
+            && strings::contains_js_line_break(source_text)
+        {
             true => {
                 let mut indent_size = self.get_current_column();
                 if self.should_indent() > 0 {
@@ -468,7 +472,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                     indent_size,
                 ))
             }
-            false if !comment.is_block && no_line_terminator => {
+            false if comment.kind == CommentKind::Line && no_line_terminator => {
                 Some([b"/*", self.model.comment_value(id), b"*/"].concat())
             }
             false => None,
@@ -485,7 +489,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             end: self.out.len() as u32,
         });
 
-        if !comment.is_block && !no_line_terminator {
+        if comment.kind == CommentKind::Line && !no_line_terminator {
             self.newline_char();
         }
         if prints_new_lines && skip_new_lines != SkipNewLines::Trailing {
@@ -523,7 +527,8 @@ impl<'m, 'a> Printer<'m, 'a> {
                     0 if index > 0 => comment.start_line - last_line,
                     0 => {
                         if self.has_content()
-                            && (!comment.is_block || comment.start_line != comment.end_line)
+                            && (comment.kind == CommentKind::Line
+                                || comment.start_line != comment.end_line)
                         {
                             leading_comment_newline = 1;
                         }

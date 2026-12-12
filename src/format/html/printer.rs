@@ -9,7 +9,7 @@ use super::utilities::{
 };
 use super::writer::Writer;
 use super::{Options, Parser};
-use crate::ir::element::CursorMark;
+use crate::ir::element::{CursorMark, PrintMode};
 use crate::options::{AttributePosition, EmbeddedLanguageFormatting};
 use crate::text;
 use bun_core::strings;
@@ -479,7 +479,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             match leading_line {
                 Some(true) => self.write_between_line(prev_line),
                 Some(false) => {
-                    self.out.start_if(false, prev_group_id);
+                    self.out.start_if(PrintMode::Flat, prev_group_id);
                     self.out.softline();
                     self.out.end_if();
                 }

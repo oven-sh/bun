@@ -31,7 +31,7 @@ impl Rule for JsxPropsNoSpreadMulti {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint decides by the file name.
-        (!file.language().is_oxlint || is_jsx(file)).then_some(())
+        (!file.language().is_oxlint() || is_jsx(file)).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -56,7 +56,7 @@ fn check<'a>(_: &JsxPropsNoSpreadMulti, e: Expr<'a>, cx: &mut Cx<'a, JsxPropsNoS
     let mut identifiers: FxHashMap<Name<'a>, Vec<Span>> = FxHashMap::default();
     // Keyed by hash, so equal member expressions are in the same list.
     let mut member_expressions: FxHashMap<u64, Vec<(Expr<'a>, Span)>> = FxHashMap::default();
-    let is_oxlint = cx.language().is_oxlint;
+    let is_oxlint = cx.language().is_oxlint();
     for &(argument, span) in &spread_attrs {
         // oxlint looks through `a!`, `a as T` and the like, and also compares member expressions.
         let seen = if is_oxlint {

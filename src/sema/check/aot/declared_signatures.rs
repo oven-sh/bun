@@ -2,6 +2,7 @@ use super::answers::QueryLimit;
 use super::queries::Queries;
 use crate::atom::known;
 use crate::bind::{PatParent, SymFlags};
+use crate::check::services::SignatureKind;
 use crate::hir::{FnId, PatId, ResolutionMode};
 use crate::program::{FileId, Sym};
 use crate::types::{PropFlags, SigId, TypeId};
@@ -116,10 +117,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return;
         }
         for is_construct in [false, true] {
-            let &[written] = &self.c.signatures(written, is_construct)[..] else {
+            let &[written] = &self.c.signatures(
+                written,
+                if is_construct {
+                    SignatureKind::Construct
+                } else {
+                    SignatureKind::Call
+                },
+            )[..] else {
                 continue;
             };
-            let declared = self.c.signatures(declared, is_construct);
+            let declared = self.c.signatures(
+                declared,
+                if is_construct {
+                    SignatureKind::Construct
+                } else {
+                    SignatureKind::Call
+                },
+            );
             if declared.is_empty() {
                 continue;
             }

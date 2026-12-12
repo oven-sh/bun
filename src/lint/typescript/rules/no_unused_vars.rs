@@ -46,7 +46,7 @@ const USED_ONLY_AS_TYPE: &Message = &Message::new(
 
 /// oxlint doesn't report the names in `/* global a */`.
 fn oxlint_ignores_globals_in_comments(file: &File) -> bool {
-    file.language().is_oxlint
+    file.language().is_oxlint()
 }
 
 /// With `vars: "local"`, oxlint ignores a `var` at the top level of the file, even in a module.
@@ -59,7 +59,7 @@ fn oxlint_treats_as_global(variable: Variable, def: Declaration) -> bool {
 
 /// oxlint reports a variable that's assigned but never read at its declaration, not at the last assignment.
 fn oxlint_reports_at_declaration(file: &File) -> bool {
-    file.language().is_oxlint
+    file.language().is_oxlint()
 }
 
 /// True if oxlint 1.87 counts `variable` as used although typescript-eslint doesn't. This is its rule's `has_usages`,
@@ -1105,14 +1105,14 @@ fn is_named_by_identifier(def: Declaration) -> bool {
 
 /// Returns the function if `isFunction(def.name.parent)`, that is, if the name is a whole parameter. For oxlint the
 /// parameter can have a default value.
-fn function_of_plain_parameter(def: Declaration<'_>, is_oxlint: bool) -> Option<Func<'_>> {
+fn function_of_plain_parameter(def: Declaration<'_>, tool: Tool) -> Option<Func<'_>> {
     let Declaration::Param(pat) = def else {
         return None;
     };
     let Node::Param(param) = pat.parent() else {
         return None;
     };
-    if param.is_rest() || param.default().is_some() && !is_oxlint || param.is_parameter_property() {
+    if param.is_rest() || param.default().is_some() && tool == Tool::Eslint || param.is_parameter_property() {
         return None;
     }
     param.func().filter(|function| function.has_body())
@@ -1462,7 +1462,7 @@ fn oxlint_remove_declarator<'a>(fixer: Fixer<'a>, declarator: VarDecl<'a>) -> Op
 impl NoUnusedVars {
     /// Unless its options are an object, oxlint defaults `varsIgnorePattern` and `argsIgnorePattern` to `^_`.
     fn oxlint_ignores_underscore_by_default(&self, file: &File) -> bool {
-        file.language().is_oxlint && !self.has_options_object
+        file.language().is_oxlint() && !self.has_options_object
     }
 
     fn def_to_variable_type(&self, def: Declaration) -> VariableType {
@@ -1729,7 +1729,7 @@ impl NoUnusedVars {
         (action, additional): (&'static str, String),
     ) {
         // oxlint's fixes use it as the set of unused variables.
-        if message.id != USED_IGNORED_VAR.id || !cx.language().is_oxlint {
+        if message.id != USED_IGNORED_VAR.id || !cx.language().is_oxlint() {
             reported.insert(unused_var.symbol());
         }
         let reported = &*reported;
@@ -1752,7 +1752,7 @@ impl NoUnusedVars {
             return;
         };
         let name = unused_var.name();
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let mut report = cx.report(
             id,
             if is_oxlint {
@@ -1874,10 +1874,10 @@ impl NoUnusedVars {
         let Some(def) = variable.defs().next() else {
             return false;
         };
-        let is_oxlint = cx.file().language().is_oxlint;
-        let is_global = match is_oxlint {
-            true => oxlint_treats_as_global(variable, def),
-            false => variable.scope().kind() == ScopeKind::Global,
+        let tool = cx.file().language().tool();
+        let is_global = match tool {
+            Tool::Oxlint => oxlint_treats_as_global(variable, def),
+            Tool::Eslint => variable.scope().kind() == ScopeKind::Global,
         };
         if self.base.vars == Vars::Local && is_global {
             return false;
@@ -1939,14 +1939,14 @@ impl NoUnusedVars {
                 }
                 // Upstream's `isAfterLastUsedArg`.
                 if self.base.args == Args::AfterUsed
-                    && let Some(function) = function_of_plain_parameter(def, is_oxlint)
+                    && let Some(function) = function_of_plain_parameter(def, tool)
                     && let Declaration::Param(pat) = def
                     && pat.span().start
                         < *last_used_args.get_or_insert_with(function, || {
                             // Upstream counts every reference as a use, even the default value. oxlint doesn't.
-                            last_used_arg(function, |it| match (is_oxlint, Variable::new(it)) {
-                                (true, it) if unused_for_oxlint.contains(it.symbol()) => false,
-                                (true, it) => {
+                            last_used_arg(function, |it| match (tool, Variable::new(it)) {
+                                (Tool::Oxlint, it) if unused_for_oxlint.contains(it.symbol()) => false,
+                                (Tool::Oxlint, it) => {
                                     !analysis.is_unused(it.symbol())
                                         || oxlint_counts_as_used(
                                             it,
@@ -1954,7 +1954,7 @@ impl NoUnusedVars {
                                             walks,
                                         )
                                 }
-                                (false, it) => {
+                                (Tool::Eslint, it) => {
                                     it.references().next().is_some() || analysis.is_eslint_used(it)
                                 }
                             })
@@ -1986,7 +1986,7 @@ impl NoUnusedVars {
 
         !used
             && !self.has_rest_spread_sibling(variable)
-            && !(is_oxlint
+            && !(tool == Tool::Oxlint
                 && self.base.ignore_rest_siblings
                 && variable.defs().any(oxlint_has_rest_sibling))
             && !analysis.is_eslint_used(variable)
@@ -1997,7 +1997,7 @@ impl NoUnusedVars {
             return;
         };
         // oxlint skips declaration files.
-        let as_oxlint = cx.language().is_oxlint && !cx.state.is_definition_file;
+        let as_oxlint = cx.language().is_oxlint() && !cx.state.is_definition_file;
         let counts = |it: Node<'a>| match it {
             Node::Stmt(it) if as_oxlint => matches!(it.kind(), StmtKind::Module(module)
                 if is_declared_module(it.into()) && !has_overriding_export_statement(module.innermost().body(), true)),
@@ -2056,9 +2056,9 @@ impl NoUnusedVars {
         let mut reported = SymbolSet::default();
         let used_variables = analysis.used_variables();
         // Variables that are unused only for oxlint.
-        let candidates = match file.language().is_oxlint {
-            true => oxlint_unused_candidates(file, &cx.state.commas, &cx.state.updates),
-            false => Vec::new(),
+        let candidates = match file.language().tool() {
+            Tool::Oxlint => oxlint_unused_candidates(file, &cx.state.commas, &cx.state.updates),
+            Tool::Eslint => Vec::new(),
         };
         let walks = RefCell::default();
         let is_added = |it: &Variable<'a>| {
@@ -2097,7 +2097,7 @@ impl NoUnusedVars {
         let mut uses_hidden_by_type_parameters = None;
         let mut found = Vec::new();
         for unused_var in unused_vars {
-            if file.language().is_oxlint
+            if file.language().is_oxlint()
                 && (oxlint_never_reports(unused_var)
                     || oxlint_counts_as_used(
                         unused_var,
@@ -2128,7 +2128,7 @@ impl NoUnusedVars {
             found.push((unused_var, used_only_as_type));
         }
         // oxlint's fix for an import depends on which of the other imports are unused.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             for (unused_var, _) in &found {
                 reported.insert(unused_var.symbol());
             }
@@ -2184,7 +2184,7 @@ impl Rule for NoUnusedVars {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().stmts(&[StmtTag::Module]).finish();
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             on = on.binaries(&[BinOp::Comma]).unaries(&UPDATES);
         }
         on

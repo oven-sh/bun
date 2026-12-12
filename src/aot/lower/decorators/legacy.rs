@@ -8,8 +8,8 @@ use crate::builtins::id::BuiltinId;
 use crate::ir::{TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::class::{
-    ClassElement, ClassEvaluation, ClassPlan, FieldValue, decorators_of, find_member_value,
-    has_decorators,
+    ClassElement, ClassEvaluation, ClassPlan, FieldValue, MemberSide, decorators_of,
+    find_member_value, has_decorators,
 };
 
 type DecoratorList = SmallVec<[ValueId; 8]>;
@@ -149,8 +149,12 @@ fn decorate_member(
     }
 
     let decorators = lowering.builder.new_array(TypeTable::ANYTHING, &[], &list);
-    let is_static = node.flags.contains(Flags::STATIC);
-    let target = lowering.emit_holder(evaluation.class_object, is_static);
+    let side = if node.flags.contains(Flags::STATIC) {
+        MemberSide::Static
+    } else {
+        MemberSide::Instance
+    };
+    let target = lowering.emit_holder(evaluation.class_object, side);
     let key = emit_key_as_written(lowering, evaluation, member);
     let helper = if is_method_or_accessor {
         BuiltinId::CompilerHelpersDecorateMethod

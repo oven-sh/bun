@@ -27,6 +27,7 @@ use crate::js::context::JsFormatContext;
 use crate::js::sort_imports::{PrintedImport, SortImports, UnchangedImports};
 use crate::options::*;
 use crate::tailwind::Oxc;
+use crate::text::CommentKind;
 use bun_core::strings;
 
 /// Allocations that are reused for the next file.
@@ -617,7 +618,10 @@ impl<'a> List<'a> {
             self.comment(comment)?;
             self.next_line(true)?;
             // It may be a type cast, or name the language of a template.
-            require(comment.is_line || !matches!(self.src.get(start as usize), Some(b'(' | b'`')))?;
+            require(
+                comment.kind == CommentKind::Line
+                    || !matches!(self.src.get(start as usize), Some(b'(' | b'`')),
+            )?;
         }
         Some(())
     }
@@ -639,7 +643,11 @@ impl<'a> List<'a> {
         }
         if self.src.get(end as usize) == Some(&b' ') {
             self.at += 1;
-            self.comment(comments.get(self.next_comment).filter(|it| it.is_line)?)?;
+            self.comment(
+                comments
+                    .get(self.next_comment)
+                    .filter(|it| it.kind == CommentKind::Line)?,
+            )?;
         }
         if !is_last {
             return self.next_line(true);

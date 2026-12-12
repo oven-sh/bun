@@ -18,9 +18,9 @@
 //! one exception: `--no-eslintrc`, `--env` and `--rulesdir` only exist in ESLint 8, so without a config file they mean
 //! an ESLint 8 run.
 
-use crate::cli::{Options, Override, Tool, Wildcard, merge};
+use crate::cli::{Options, Override, Wildcard, merge};
 use crate::embedded::Framework;
-use crate::gitignore::{self, Files, GitIgnores};
+use crate::gitignore::{self, Files, GitIgnores, IgnoreSyntax, Like};
 use crate::print_config::object;
 use crate::run::{Environment, Fatal};
 use crate::walk::AwaitTurn;
@@ -29,6 +29,7 @@ use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{Configuration, Host, Route};
 use bun_lint::language::InferGlobals;
+use bun_lint::language::Tool;
 use bun_lint::linter::config::json_for_oxlint;
 use bun_lint::linter::{
     Config, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry, ResolvedConfig,
@@ -37,6 +38,7 @@ use bun_lint::linter::{
     parse_rule_id,
 };
 use bun_lint::options::Json;
+use bun_lint::paths::PathKind;
 use bun_lint::rule::{Frameworks, Plugin, minor_of};
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_threading::Guarded;
@@ -581,7 +583,7 @@ fn rules_of(options: &Options, cwd: &[u8]) -> Vec<(Vec<u8>, Json)> {
     }
     merge(
         &mut rules,
-        options.rebase_rule_paths(&options.rule, &options.bunfig_rules, false, cwd),
+        options.rebase_rule_paths(&options.rule, &options.bunfig_rules, Tool::Eslint, cwd),
     );
     rules
 }
@@ -805,6 +807,13 @@ fn apply_filters(
             }
         }
     }
+}
+
+/// Whose flat config [`Loader::flat`] is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatSource {
+    BuiltIn,
+    Eslint,
 }
 
 impl<'l> Loader<'l> {
@@ -1084,11 +1093,15 @@ impl<'l> Loader<'l> {
                 Shape::Legacy => {}
             }
             if !it.rules.is_empty() {
-                let is_oxlint = shape == Shape::Oxlint;
+                let tool = if shape == Shape::Oxlint {
+                    Tool::Oxlint
+                } else {
+                    Tool::Eslint
+                };
                 let rules = (self.options).rebase_rule_paths(
                     &it.rules,
                     &it.rule_locations,
-                    is_oxlint,
+                    tool,
                     self.cwd(),
                 );
                 entries.push((b"rules", Json::Object(rules)));
@@ -1293,12 +1306,12 @@ impl<'l> Loader<'l> {
         &self,
         base_path: &[u8],
         file_config: Json,
-        is_eslint_config: bool,
+        source: FlatSource,
         named: Vec<NamedPlugin>,
     ) -> Result<Config, Fatal> {
         let mut all = vec![file_config];
         // `built_in` has already added these.
-        if is_eslint_config {
+        if source == FlatSource::Eslint {
             all.extend(Self::named_plugins_object(&named));
             all.extend(self.added(base_path, Shape::Flat));
         }
@@ -1309,15 +1322,15 @@ impl<'l> Loader<'l> {
         let mut load_plugin =
             |location: &Json, prefix: &[u8]| self.js_plugins.load_located(location, prefix);
         let registry = self.linter.registry();
-        let mut config = match is_eslint_config {
-            true => Config::from_flat_json_with_plugins(
+        let mut config = match source {
+            FlatSource::Eslint => Config::from_flat_json_with_plugins(
                 registry,
                 base_path,
                 &all,
                 &mut load_plugin,
                 named,
             ),
-            false => Config::without_config_file(registry, base_path, &all, named),
+            FlatSource::BuiltIn => Config::without_config_file(registry, base_path, &all, named),
         }
         .map_err(|error| Fatal(error.message))?;
         let installed = installed_version(base_path, b"eslint");
@@ -1369,7 +1382,8 @@ impl<'l> Loader<'l> {
             )];
             if !options.rule.is_empty() {
                 let locations = &options.bunfig_rules;
-                let rules = options.rebase_rule_paths(&options.rule, locations, true, self.cwd());
+                let rules =
+                    options.rebase_rule_paths(&options.rule, locations, Tool::Oxlint, self.cwd());
                 last.push((b"rules", Json::Object(rules)));
             }
             if let Some(globals) = globals_of(options) {
@@ -1838,7 +1852,7 @@ impl<'l> Loader<'l> {
             &plugins,
             user_objects,
         ));
-        let mut config = self.flat(b"/", Json::Array(objects), false, plugins)?;
+        let mut config = self.flat(b"/", Json::Array(objects), FlatSource::BuiltIn, plugins)?;
         // On by default when the run has types anyway, since then it costs nothing extra.
         config.infer_globals(match self.options.infer_globals {
             Some(true) => InferGlobals::Instead,
@@ -1985,7 +1999,7 @@ impl<'l> Loader<'l> {
                     } else {
                         json
                     },
-                    true,
+                    FlatSource::Eslint,
                     named.clone(),
                 )
                 .map_err(|Fatal(why)| Fatal(self.prefix_with_source(Some(path), &why)))?
@@ -2082,7 +2096,12 @@ impl<'l> Loader<'l> {
                 self.check_flags(Flavor::Eslint, None)?;
                 let named = self.named_plugins(Flavor::Eslint)?;
                 Ok(Arc::new(Loaded {
-                    config: self.flat(base_path, Json::Array(Vec::new()), true, named.clone())?,
+                    config: self.flat(
+                        base_path,
+                        Json::Array(Vec::new()),
+                        FlatSource::Eslint,
+                        named.clone(),
+                    )?,
                     flavor: Flavor::Eslint,
                     file: None,
                     wants_types: None,
@@ -2979,7 +2998,7 @@ impl<'l> Loader<'l> {
     pub(crate) fn is_ignored_by_flags(&self, path: &[u8], loaded: &Loaded) -> bool {
         loaded.flavor == Flavor::Oxlint
             && self.options.ignore
-            && gitignore::is_ignored(&self.flag_ignore_patterns(), path, false)
+            && gitignore::is_ignored(&self.flag_ignore_patterns(), path, PathKind::File)
     }
 
     /// For oxlint, `--ignore-pattern` applies to the whole run, whichever configuration file is nearest.
@@ -3002,13 +3021,16 @@ impl<'l> Loader<'l> {
         if !self.reads_ignore_files(loaded) {
             return Some(Files::default());
         }
-        let is_for_oxc = loaded.flavor == Flavor::Oxlint;
-        let git_ignores =
-            match GitIgnores::for_search(directory, is_for_oxc, are_all_in_repositories) {
-                Some(git_ignores) => git_ignores,
-                None if is_for_oxc => return None,
-                None => GitIgnores::above_and_in(directory, true, is_for_oxc),
-            };
+        let like = if loaded.flavor == Flavor::Oxlint {
+            Like::Oxc
+        } else {
+            Like::Git
+        };
+        let git_ignores = match GitIgnores::for_search(directory, like, are_all_in_repositories) {
+            Some(git_ignores) => git_ignores,
+            None if like == Like::Oxc => return None,
+            None => GitIgnores::above_and_in(directory, true, like),
+        };
         let name = self.ignore_file_name(loaded).map(paths::from_native);
         let pipes = &self.options.pipes;
         let mut files = Files::above_and_in(directory, name.as_deref(), git_ignores, pipes);
@@ -3025,7 +3047,7 @@ impl<'l> Loader<'l> {
             let path = paths::resolve(self.cwd(), &paths::from_native(path));
             let start = self.ignore_file_base_directory(Some(&path));
             if let Ok(text) = pipes.read(&path) {
-                files.named = gitignore::with_text(files.named, &start, &text, true);
+                files.named = gitignore::with_text(files.named, &start, &text, IgnoreSyntax::Oxc);
             }
         }
         Some(files)

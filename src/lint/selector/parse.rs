@@ -7,6 +7,8 @@ use super::Error;
 use super::program::{Bound, Id, JsType, Key, Literal, Op, Program, Relation, Run, Test, TypeSet};
 use crate::estree::NodeType;
 use crate::regex::Regex;
+use crate::selector::program::LiteralType;
+use crate::selector::program::Reach;
 use crate::utils::text;
 use bun_core::strings;
 use smallvec::SmallVec;
@@ -633,7 +635,7 @@ impl<'s> Parser<'s> {
             self.at = start;
             return None;
         }
-        Some(Literal::new(value.into(), false))
+        Some(Literal::new(value.into(), LiteralType::String))
     }
 
     /// `([0-9]* ".")? [0-9]+`
@@ -651,12 +653,15 @@ impl<'s> Parser<'s> {
         }
         // `parseFloat` of digits with at most one dot.
         let value: f64 = std::str::from_utf8(self.since(start)).ok()?.parse().ok()?;
-        Some(Literal::new(text::number_to_string(value).into(), true))
+        Some(Literal::new(
+            text::number_to_string(value).into(),
+            LiteralType::Number,
+        ))
     }
 
     fn path(&mut self) -> Option<Literal> {
         self.identifier_name()
-            .map(|it| Literal::new(it.into(), false))
+            .map(|it| Literal::new(it.into(), LiteralType::String))
     }
 
     /// `type`
@@ -763,7 +768,7 @@ impl<'s> Parser<'s> {
             Expected::Not => Op::NotAny(list),
             Expected::Has => Op::Has {
                 selectors: list,
-                is_about_children: false,
+                reach: Reach::Descendants,
             },
             _ => Op::Any(list),
         }))

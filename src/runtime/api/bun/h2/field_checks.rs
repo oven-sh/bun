@@ -1,6 +1,7 @@
 //! The checks nghttp2 makes on the fields of one inbound header block (RFC 9113 §8.2 and §8.3).
 
 use super::stream::RequestMethod;
+use crate::api::h2::connection::Role;
 use bun_http_types::h2::fields::{self, has_control_byte, has_edge_whitespace};
 use bun_http_types::{is_token_char, parse_content_length_strict, parse_status_pseudo_header};
 
@@ -32,7 +33,7 @@ fn is_valid_pseudo_value(bit: u8, value: &[u8]) -> bool {
 /// What the frame and the session say about a block before its first field.
 #[derive(Clone, Copy)]
 pub(crate) struct BlockKind {
-    pub is_server: bool,
+    pub role: Role,
     /// The block arrived in a PUSH_PROMISE, so it's a request although a client receives it.
     pub is_push: bool,
     /// The block opens a stream: a request on a server, or a PUSH_PROMISE.
@@ -93,7 +94,7 @@ impl FieldChecks {
     }
 
     fn is_request_like(&self) -> bool {
-        self.kind.is_server || self.kind.is_push
+        self.kind.role == Role::Server || self.kind.is_push
     }
 
     /// Returns true if the field is to be delivered.
@@ -138,8 +139,9 @@ impl FieldChecks {
         // §8.3: `:status` is the only pseudo-header of a response, and a request doesn't have it.
         let wrong_direction = (bit == STATUS) == self.is_request_like();
         // RFC 8441 §4
-        let protocol_disabled =
-            self.kind.is_server && bit == PROTOCOL && !self.kind.connect_protocol_enabled;
+        let protocol_disabled = self.kind.role == Role::Server
+            && bit == PROTOCOL
+            && !self.kind.connect_protocol_enabled;
         // JS drops such a field, so it doesn't count as present. Without strict validation nghttp2 takes a `:protocol` that isn't all whitespace.
         let edge_whitespace = has_edge_whitespace(value)
             && (self.kind.strict_whitespace
@@ -235,7 +237,7 @@ impl FieldChecks {
                         && !(self.asterisk_form && self.saw_options))
             };
         }
-        if !self.kind.is_server && !self.kind.is_request && !self.kind.is_trailer {
+        if self.kind.role == Role::Client && !self.kind.is_request && !self.kind.is_trailer {
             self.malformed |= !has(STATUS);
         }
     }

@@ -16,6 +16,7 @@ mod xml;
 use crate::results::{Counts, FileResult};
 use crate::run::Pool;
 use bun_core::fmt::TerminalHyperlink;
+use bun_lint::language::Tool;
 use bun_lint::linter::{LintMessage, RuleId};
 use std::borrow::Cow;
 
@@ -62,15 +63,15 @@ impl Format {
     }
 
     /// With `is_oxlint`, the config is oxlint's, so the names mean oxlint's formats.
-    pub(crate) fn by_name(name: &[u8], is_oxlint: bool) -> Option<Format> {
+    pub(crate) fn by_name(name: &[u8], tool: Tool) -> Option<Format> {
         Some(match name {
             b"json-with-metadata" => Format::JsonWithMetadata,
-            b"default" | b"pretty" if is_oxlint => Format::OxlintDefault,
-            b"stylish" if is_oxlint => Format::OxlintStylish,
-            b"json" if is_oxlint => Format::OxlintJson,
-            b"unix" if is_oxlint => Format::OxlintUnix,
-            b"agent" if is_oxlint => Format::OxlintAgent,
-            b"github" if is_oxlint => Format::OxlintGithub,
+            b"default" | b"pretty" if tool == Tool::Oxlint => Format::OxlintDefault,
+            b"stylish" if tool == Tool::Oxlint => Format::OxlintStylish,
+            b"json" if tool == Tool::Oxlint => Format::OxlintJson,
+            b"unix" if tool == Tool::Oxlint => Format::OxlintUnix,
+            b"agent" if tool == Tool::Oxlint => Format::OxlintAgent,
+            b"github" if tool == Tool::Oxlint => Format::OxlintGithub,
             b"default" | b"pretty" => Format::Pretty,
             b"stylish" => Format::Stylish,
             b"json" => Format::Json,
@@ -188,7 +189,7 @@ pub(crate) struct Meta<'m> {
     pub(crate) github_annotations: bool,
     pub(crate) run: oxlint::Run,
     /// The config is oxlint's, so the output names oxlint as the tool.
-    pub(crate) is_oxlint: bool,
+    pub(crate) tool: Tool,
     /// No ESLint or oxlint config applies.
     pub(crate) is_native: bool,
     pub(crate) pool: &'m Pool,
@@ -198,10 +199,10 @@ pub(crate) struct Meta<'m> {
 
 /// The line and column of `message` for a format that ESLint doesn't have. `is_oxlint` is [`Meta::is_oxlint`]. With it,
 /// a report at line 0 has no location.
-fn display_position(message: &LintMessage, is_oxlint: bool) -> (u32, u32) {
-    match is_oxlint {
-        true => (message.line, message.column),
-        false => message.line_and_column(),
+fn display_position(message: &LintMessage, tool: Tool) -> (u32, u32) {
+    match tool {
+        Tool::Oxlint => (message.line, message.column),
+        Tool::Eslint => message.line_and_column(),
     }
 }
 

@@ -57,7 +57,7 @@ pub(super) struct Emitter<'a, 't> {
     flat: sink::Flat,
     follow: &'t mut Follow,
     is_ascii: bool,
-    is_oxfmt: bool,
+    flavor: Flavor,
     is_javascript: bool,
     quote: u8,
     has_semicolons: bool,
@@ -80,7 +80,11 @@ impl<'a, 't> Emitter<'a, 't> {
     ) -> Self {
         Emitter {
             src: f.source_text().as_bytes(),
-            is_oxfmt: f.options().flavor.is_oxfmt(),
+            flavor: if f.options().flavor.is_oxfmt() {
+                Flavor::Oxfmt
+            } else {
+                Flavor::Prettier
+            },
             quote: f.options().quote_style.as_byte(),
             has_semicolons: f.options().semicolons.is_always(),
             f,

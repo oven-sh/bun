@@ -69,7 +69,7 @@ impl Config {
         }
         let name = decl.pat().as_ident()?;
         // For oxlint only a `const` has to be initialized.
-        let is_oxlint = decl.file().language().is_oxlint;
+        let is_oxlint = decl.file().language().is_oxlint();
         let has_to_be_initialized = match decl.var_kind() {
             VarKind::Var | VarKind::Let => false,
             VarKind::Const => true,

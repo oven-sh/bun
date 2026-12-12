@@ -19,7 +19,7 @@ use crate::tokens::{skip_trivia, token_len};
 use crate::utils::oxlint::is_strict_mode;
 use bun_sema::bind::{FnOwner, Parent};
 use bun_sema::hir::{
-    self, Diagnostic, DiagnosticKind, ExprKind, Flags, FnKind, JSDocTypeKind, ModifierKind,
+    self, Diagnostic, DiagnosticKind, ExprKind, Fixity, Flags, FnKind, JSDocTypeKind, ModifierKind,
     ModuleName, PatKind, StmtKind, TypeNodeKind, VarKind, rare,
 };
 use std::borrow::Cow;
@@ -339,7 +339,7 @@ fn jsdoc_types<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     for (i, raw) in file.hir.types.iter().enumerate() {
         let TypeNodeKind::JSDoc {
             kind: kind @ (JSDocTypeKind::Nullable | JSDocTypeKind::NonNullable),
-            is_postfix,
+            fixity,
             ..
         } = raw.kind
         else {
@@ -362,17 +362,17 @@ fn jsdoc_types<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
             continue;
         }
         let span = Span::new(raw.pos, raw.end);
-        let inner = match is_postfix {
-            true => Span::new(raw.pos, raw.end - 1),
-            false => Span::new(raw.pos + 1, raw.end),
+        let inner = match fixity {
+            Fixity::Postfix => Span::new(raw.pos, raw.end - 1),
+            Fixity::Prefix => Span::new(raw.pos + 1, raw.end),
         };
         let (sign, more) = match kind {
             JSDocTypeKind::Nullable => ('?', " | null | undefined"),
             _ => ('!', ""),
         };
-        let (code, side) = match is_postfix {
-            true => (17019, "end"),
-            false => (17020, "start"),
+        let (code, side) = match fixity {
+            Fixity::Postfix => (17019, "end"),
+            Fixity::Prefix => (17020, "start"),
         };
         let message = format!("'{sign}' at the {side} of a type is not valid TypeScript syntax.");
         let inner = bstr::BStr::new(file.slice(inner));

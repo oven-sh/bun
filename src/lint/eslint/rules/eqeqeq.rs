@@ -55,16 +55,16 @@ impl Eqeqeq {
         let Some((op, left, right)) = e.as_binary() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint doesn't look inside parentheses.
-        let is_seen = |it: Expr<'a>| !(is_oxlint && it.is_parenthesized());
+        let is_seen = |it: Expr<'a>| !(tool == Tool::Oxlint && it.is_parenthesized());
         let is_null = [left, right]
             .into_iter()
             .any(|it| it.tag() == ExprTag::Null && is_seen(it));
         let is_typeof = [left, right]
             .into_iter()
             .any(|it| is_typeof(it) && is_seen(it));
-        let literal_type: fn(Expr<'a>) -> Option<&'static str> = if is_oxlint {
+        let literal_type: fn(Expr<'a>) -> Option<&'static str> = if tool == Tool::Oxlint {
             oxlint_literal_type
         } else {
             literal_type
@@ -84,7 +84,7 @@ impl Eqeqeq {
                 if op == BinOp::EqEqEq { "==" } else { "!=" }
             }
             // oxlint reports this for every operator, and expects the operator minus its last character.
-            _ if is_oxlint && is_null && self.null == Null::Never => {
+            _ if tool == Tool::Oxlint && is_null && self.null == Null::Never => {
                 let text = bin_op_text(op);
                 text.get(..text.len().saturating_sub(1)).unwrap_or_default()
             }
@@ -95,7 +95,7 @@ impl Eqeqeq {
         };
         let actual = bin_op_text(op);
         // oxlint reports all of `a === null`, and offers no fix there.
-        let is_whole = is_oxlint && !matches!(op, BinOp::EqEq | BinOp::NotEq);
+        let is_whole = tool == Tool::Oxlint && !matches!(op, BinOp::EqEq | BinOp::NotEq);
         let report = cx
             .report(if is_whole { e.span() } else { operator }, UNEXPECTED)
             .called_with(e)
@@ -105,12 +105,12 @@ impl Eqeqeq {
             return;
         }
         // oxlint replaces everything between the operands.
-        let change = |fixer: Fixer<'a>| match is_oxlint {
-            true => fixer.replace(
+        let change = |fixer: Fixer<'a>| match tool {
+            Tool::Oxlint => fixer.replace(
                 left.outer_span().between(right.outer_span()),
                 [" ", expected, " "].concat(),
             ),
-            false => fixer.replace(operator, expected),
+            Tool::Eslint => fixer.replace(operator, expected),
         };
         // The change is safe if both sides are known to have the same type.
         if is_typeof || are_literals_of_same_type {
@@ -176,7 +176,7 @@ impl Rule for Eqeqeq {
         if self.null == Null::Never {
             on = on.binaries(&[BinOp::EqEqEq, BinOp::NotEqEq]);
         }
-        if self.null == Null::Never && file.language().is_oxlint {
+        if self.null == Null::Never && file.language().is_oxlint() {
             on = on.binaries(&OTHERS);
         }
         on

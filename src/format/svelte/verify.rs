@@ -31,6 +31,7 @@ use crate::html::js::Parse;
 use crate::html::verify::{Reader, Signature};
 use crate::js::utils::number::format_trimmed_number;
 use crate::options::HtmlWhitespaceSensitivity;
+use crate::svelte::ast::ScriptContext;
 use crate::verify::{is_in_another_language, is_table, without_unicode_escapes};
 use bun_core::strings;
 use bun_lint::ast::{Expr, ExprKind, ExprTag, File, KeyKind};
@@ -119,7 +120,7 @@ impl Check<'_, '_> {
         let program = [prefix, span.of(self.text), suffix].concat();
         let (reader, comments) = (&mut self.reader, &mut self.comments);
         let mut is_read = false;
-        let path = path_of(self.tree.uses_typescript);
+        let path = path_of(self.tree.language);
         self.parse.call(path, &program, false, &mut |file| {
             let is_jsx =
                 |it: Token<'_>| matches!(it.kind(), TokenKind::JsxText | TokenKind::JsxIdentifier);
@@ -152,7 +153,7 @@ impl Check<'_, '_> {
             // `{ a: a }` is the same as `{ a }`.
             let pattern_text = pattern.span.of(self.text);
             let mut keys = match strings::contains_char(pattern_text, b':') {
-                true => repeated_keys(self.parse, pattern_text, self.tree.uses_typescript),
+                true => repeated_keys(self.parse, pattern_text, self.tree.language),
                 false => Vec::new(),
             };
             crate::sort::sort_by_key(&mut keys, |it| it.0);
@@ -459,11 +460,12 @@ impl Check<'_, '_> {
                 };
             }
             Kind::Script {
-                is_module,
+                script_context,
                 attributes,
                 content,
             } => {
-                self.reader.mark(40 + u8::from(*is_module));
+                self.reader
+                    .mark(40 + u8::from(*script_context == ScriptContext::Module));
                 self.attributes(attributes);
                 self.span(*content);
             }

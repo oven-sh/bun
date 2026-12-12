@@ -32,7 +32,7 @@ impl Rule for NoConstAssign {
             }
             for reference in get_modifying_references(symbol.references()) {
                 // oxlint reports at the declaration.
-                let report_span = if cx.language().is_oxlint { pat.span() } else { reference.span() };
+                let report_span = if cx.language().is_oxlint() { pat.span() } else { reference.span() };
                 let report = cx.report(report_span, CONST).data("name", reference.name()).hint_with(|| {
                     let line = cx.line_of(pat.span().start);
                     Some(match decl.var_kind() {

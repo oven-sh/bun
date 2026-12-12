@@ -644,7 +644,7 @@ fn mark_identifiers_in_parameters<'a>(file: &'a File<'a>, marks: &mut Marker<'a>
             for param in func.this_param().into_iter().chain(func.params()) {
                 // oxlint never reports these parameters, but it doesn't mark variables that merely share a name with a
                 // key or a label in the parameters' types.
-                if file.language().is_oxlint {
+                if file.language().is_oxlint() {
                     param.pat().for_each_binding(&mut |pat| {
                         if let Some(name) = pat.as_ident() {
                             mark_identifier(name, Node::Pat(pat), marks);
@@ -934,7 +934,7 @@ fn is_used_variable_with<'a>(variable: Variable<'a>, facts: Facts, walks: &mut W
         return false;
     }
     // oxc has no reference to `React` for a JSX element.
-    let is_oxlint = variable.symbol.file().language().is_oxlint;
+    let is_oxlint = variable.symbol.file().language().is_oxlint();
     let is_split = facts.has(Facts::CLASS);
     let references = variable
         .symbol
@@ -986,7 +986,7 @@ fn is_plainly_used(symbol: Symbol, properties: &SymbolSet) -> bool {
     {
         return false;
     }
-    let is_oxlint = symbol.file().language().is_oxlint;
+    let is_oxlint = symbol.file().language().is_oxlint();
     let is_use = |it: &Reference| it.is_read() && !(is_oxlint && it.is_jsx_pragma());
     let Some(read) = symbol.references().find(is_use) else {
         return false;

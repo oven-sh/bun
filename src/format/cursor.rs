@@ -138,10 +138,17 @@ const fn unmarked_leaf<'a>(span: Span) -> Item<'a> {
     }
 }
 
+/// Whose tree Prettier would walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ast {
+    TypeScriptEstree,
+    Babel,
+}
+
 struct Walk<'a> {
     file: &'a File<'a>,
     /// True for Babel's tree, false for typescript-estree's.
-    is_babel: bool,
+    ast: Ast,
 }
 
 impl<'a> Walk<'a> {
@@ -230,7 +237,7 @@ impl<'a> Walk<'a> {
     /// are the ones in Babel's tree that follow a type cast comment.
     fn kept_parentheses(&self, e: Expr<'a>) -> SmallVec<[Span; 2]> {
         let mut kept = SmallVec::new();
-        if !self.is_babel || !e.is_parenthesized() {
+        if self.ast == Ast::TypeScriptEstree || !e.is_parenthesized() {
             return kept;
         }
         let (text, outer, mut inner) = (self.text(), e.outer_span(), e.span());
@@ -419,12 +426,12 @@ impl<'a> Walk<'a> {
 
     /// Babel has an `Identifier` in a `PrivateName`.
     fn private_name(&self, span: Span) -> Item<'a> {
-        match self.is_babel {
-            true => Item {
+        match self.ast {
+            Ast::Babel => Item {
                 span,
                 kind: Kind::LeafIn(Span::new(span.start + 1, span.end)),
             },
-            false => leaf(span),
+            Ast::TypeScriptEstree => leaf(span),
         }
     }
 
@@ -519,9 +526,9 @@ impl<'a> Walk<'a> {
 
     /// A method's function. In Babel's tree its parts are children of the method itself.
     fn method_value(&self, func: Func<'a>, out: &mut Vec<Item<'a>>) {
-        match self.is_babel {
-            true => self.function_parts(func, false, out),
-            false => out.push(Item {
+        match self.ast {
+            Ast::Babel => self.function_parts(func, false, out),
+            Ast::TypeScriptEstree => out.push(Item {
                 span: func.span_from_params(),
                 kind: Kind::Func(func, false),
             }),
@@ -946,7 +953,7 @@ impl<'a> Walk<'a> {
             // In Babel's tree, `* as a` is an `ExportNamespaceSpecifier`.
             StmtKind::ExportStar {
                 alias: Some(alias), ..
-            } if self.is_babel => {
+            } if self.ast == Ast::Babel => {
                 let star = skip_trivia(self.text(), statement.span().start + "export".len() as u32);
                 out.push(Item {
                     span: Span::new(star, alias.span().end),
@@ -1105,10 +1112,12 @@ impl<'a> Walk<'a> {
             }
             Kind::Leaves(first, second) => out.extend([leaf(first), leaf(second)]),
             Kind::Program => out.extend(self.file.body().iter().map(|it| self.statement(it))),
-            Kind::Expr(e) if !self.is_babel && e.is_chain_root() => out.push(Item {
-                span: item.span,
-                kind: Kind::ChainElement(e),
-            }),
+            Kind::Expr(e) if self.ast == Ast::TypeScriptEstree && e.is_chain_root() => {
+                out.push(Item {
+                    span: item.span,
+                    kind: Kind::ChainElement(e),
+                })
+            }
             Kind::Expr(e) | Kind::ChainElement(e) | Kind::FlattenedOperand(e) => {
                 self.expression_parts(e, out)
             }
@@ -1330,7 +1339,11 @@ pub fn locate<'a>(file: &'a File<'a>, offset: u32) -> Region {
 fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Option<Item<'a>>, bool) {
     let walk = Walk {
         file,
-        is_babel: file.is_javascript(),
+        ast: if file.is_javascript() {
+            Ast::Babel
+        } else {
+            Ast::TypeScriptEstree
+        },
     };
     let contains = |item: &Item<'a>| item.span.start <= offset && offset <= item.span.end;
 

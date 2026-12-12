@@ -221,7 +221,7 @@ impl Checker<'_, '_> {
         let (options, module) = (self.module_options(file), files.module(file));
         !options.no_emit
             && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            && source_file_may_be_emitted(files.options, module, files.is_case_sensitive)
+            && source_file_may_be_emitted(files.options, module, files.case_sensitivity)
             && (files.js_file_path(file)).is_some_and(|output| !files.is_emit_blocked(&output))
     }
 
@@ -1334,19 +1334,19 @@ impl Checker<'_, '_> {
                 Some(path) => self.atoms().bytes(path),
                 None => target.file_name(),
             };
-            let is_case_sensitive = files.is_case_sensitive;
+            let case_sensitivity = files.case_sensitivity;
             // What the specifier is rewritten to is decided by the file that its spelling names, and what the file it
             // resolves to is built into by that file.
             let rewrites = options.content_mapper_rewrites_for_import(importing.file_name(), text);
-            let mapped_specifier = rewrite_extension(text, rewrites, is_case_sensitive);
+            let mapped_specifier = rewrite_extension(text, rewrites, case_sensitivity);
             let resolved_rewrites = filter_extension_rewrites(
                 &options.content_mapper_extension_rewrites,
                 (options.content_mapper_file_matcher).extension_for_file_name(target.file_name()),
-                is_case_sensitive,
+                case_sensitivity,
             );
             let mapped_source = (target.content_mapped)
                 .and_then(|_| {
-                    extension_rewrite(target.file_name(), resolved_rewrites, is_case_sensitive)
+                    extension_rewrite(target.file_name(), resolved_rewrites, case_sensitivity)
                 })
                 .filter(|it| it.source != it.target);
             // `checkDeclarationRewrite`: the declaration file gets the rewritten specifier, even of a type-only import.
@@ -1396,16 +1396,16 @@ impl Checker<'_, '_> {
                 && (kind != SpecifierKind::ImportType && !site.is_type_only
                     || checks_declaration_rewrite)
             {
-                let should_rewrite = should_rewrite_extension(text, rewrites, is_case_sensitive);
+                let should_rewrite = should_rewrite_extension(text, rewrites, case_sensitivity);
                 let resolved_specifier =
-                    rewrite_extension(text, resolved_rewrites, is_case_sensitive);
+                    rewrite_extension(text, resolved_rewrites, case_sensitivity);
                 let using_extra_extension = importing.extra_extension_imports.contains(&key);
                 // `resolvedUsingRewritableExtension`
                 let using_ts_extension =
                     using_ts_extension || mapped_source.is_some() && using_extra_extension;
                 let canonical = |specifier: &Option<Vec<u8>>| {
                     let specifier = specifier.as_deref().unwrap_or(text);
-                    to_path(specifier, is_case_sensitive).into_owned()
+                    to_path(specifier, case_sensitivity).into_owned()
                 };
                 // The two rewrites differ: the mapper that reads the file isn't the one that the specifier names.
                 let depends_on_resolution = path_is_relative(text)
@@ -1435,13 +1435,13 @@ impl Checker<'_, '_> {
                     let path = relative_from_file(
                         importing.file_name(),
                         resolved_file_name,
-                        files.is_case_sensitive,
+                        files.case_sensitivity,
                     );
                     self.error_at(at, 2876, &[Arg::Bytes(&path)]);
                 } else if using_ts_extension
                     && !should_rewrite
                     && (mapped_source.is_some()
-                        || source_file_may_be_emitted(options, target, files.is_case_sensitive))
+                        || source_file_may_be_emitted(options, target, files.case_sensitivity))
                 {
                     // `GetAnyExtensionFromPath`
                     let base =
@@ -1465,7 +1465,7 @@ impl Checker<'_, '_> {
                         out_dir => out_dir,
                     };
                     let relative = |from: &[u8], to: &[u8]| {
-                        get_relative_path_from_directory(from, to, files.is_case_sensitive)
+                        get_relative_path_from_directory(from, to, files.case_sensitivity)
                     };
                     let root_dir_path = relative(own_root_dir, other_root_dir);
                     let out_dir_path = relative(own_out_dir, other_out_dir);

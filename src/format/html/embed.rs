@@ -10,8 +10,9 @@ use super::utilities::{
 };
 use super::writer::Attempt;
 use super::{Parser, data};
+use crate::ir::element::PrintMode;
 use crate::markdown::infer_parser;
-use crate::options::{HtmlRoot, InHtml, LineEnding, LineWidth};
+use crate::options::{HtmlRoot, InHtml, LineEnding, LineWidth, ScriptLanguage};
 use crate::{FormatError, FormatOptions};
 use bun_core::strings;
 
@@ -511,10 +512,15 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let is_written = match self.options.parser {
             Parser::Angular => self.write_angular_expression(value, in_html, Hug::Bare),
             _ => {
-                let is_typescript =
-                    self.options.parser == Parser::Vue && self.is_vue_sfc_with_typescript_script();
+                let language = if self.options.parser == Parser::Vue
+                    && self.is_vue_sfc_with_typescript_script()
+                {
+                    ScriptLanguage::TypeScript
+                } else {
+                    ScriptLanguage::JavaScript
+                };
                 self.out
-                    .foreign(|f| js::write_expression(f, value, is_typescript, in_html, Hug::Bare))
+                    .foreign(|f| js::write_expression(f, value, language, in_html, Hug::Bare))
             }
         };
         self.out.end_indent();
@@ -713,10 +719,10 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                     + 1
                     + max_descriptor_left_len
                     - left_len(descriptor);
-                printer.out.start_if(true, None);
+                printer.out.start_if(PrintMode::Expanded, None);
                 printer.out.text(&b" ".repeat(alignment));
                 printer.out.end_if();
-                printer.out.start_if(false, None);
+                printer.out.start_if(PrintMode::Flat, None);
                 printer.out.token(" ");
                 printer.out.end_if();
                 printer.out.text(descriptor);

@@ -7,6 +7,7 @@ use super::*;
 use crate::bind::{
     Decl, Parent, PatParent, ScopeKind, SymbolId, is_module_exports_inside_parentheses,
 };
+use crate::check::services::SignatureKind;
 
 /// The result of `getSymbolAtLocation`.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -374,7 +375,7 @@ impl<'p> Checker<'p, '_> {
             .thenable_value(ty)
             .and_then(|promised| self.awaited_or_none(promised))
             .is_some();
-        if self.signatures(ty, false).is_empty() && !is_promise {
+        if self.signatures(ty, SignatureKind::Call).is_empty() && !is_promise {
             return;
         }
         let (cond_expr, location_node) = (hir.node(test), hir.node(location));

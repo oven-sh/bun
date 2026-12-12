@@ -19,11 +19,11 @@ use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead, CodeRequest,
-    ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp, FinishedFile,
-    FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest, ModuleDetection,
-    ParsedCode, ScriptKind, TransformRequest, TreeChange, is_declaration_file_name, join,
-    parent_directory, to_path, to_path_in,
+    CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
+    CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp,
+    FinishedFile, FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest,
+    ModuleDetection, ParsedCode, ScriptKind, TransformRequest, TreeChange,
+    is_declaration_file_name, join, parent_directory, to_path, to_path_in,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -241,12 +241,12 @@ fn collect_entry_point_paths(
     options: &Options<'_>,
     entry_points: &[Vec<u8>],
 ) -> Vec<Vec<u8>> {
-    let is_case_sensitive = disk.is_case_sensitive();
+    let case_sensitivity = disk.case_sensitivity();
     let mut paths = Vec::with_capacity(2 * entry_points.len());
     for entry_point in entry_points {
         let path = from_argument(&options.code.working_directory, entry_point);
-        paths.push(to_path(&disk.realpath(&path), is_case_sensitive).into_owned());
-        paths.push(to_path(&path, is_case_sensitive).into_owned());
+        paths.push(to_path(&disk.realpath(&path), case_sensitivity).into_owned());
+        paths.push(to_path(&path, case_sensitivity).into_owned());
     }
     paths.shared_sort_unstable();
     paths.dedup();
@@ -563,9 +563,9 @@ impl<'a> LoadHost<'a> {
     }
 
     fn is_same_path(&self, a: &[u8], b: &[u8]) -> bool {
-        match self.disk.is_case_sensitive() {
-            true => a == b,
-            false => a.eq_ignore_ascii_case(b),
+        match self.disk.case_sensitivity() {
+            CaseSensitivity::Sensitive => a == b,
+            CaseSensitivity::Insensitive => a.eq_ignore_ascii_case(b),
         }
     }
 
@@ -768,11 +768,11 @@ impl<'a> LoadHost<'a> {
     }
 
     fn is_among(&self, sorted_paths: &[Vec<u8>], path: &[u8]) -> bool {
-        if sorted_paths.is_empty() || self.disk.is_case_sensitive() {
+        if sorted_paths.is_empty() || self.disk.case_sensitivity() == CaseSensitivity::Sensitive {
             return contains(sorted_paths, path);
         }
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(path, self.disk.is_case_sensitive(), &mut buffer[..]);
+        let path = to_path_in(path, self.disk.case_sensitivity(), &mut buffer[..]);
         contains(sorted_paths, &path)
     }
 

@@ -1446,8 +1446,17 @@ pub(crate) mod padding_around_blocks {
     const PADDING_AROUND_JEST_BLOCK: &Message =
         &Message::new("", "Missing padding before {{name}} block");
 
+    /// The calls that need a blank line before them.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PaddedBlock {
+        /// `afterAll`
+        AfterAll,
+        /// `it`, `test`
+        Test,
+    }
+
     /// `is_for_tests` checks `it` and `test`. Otherwise `afterAll` is checked.
-    pub(crate) fn run<'a>(ctx: &Ctx<'a, '_>, is_for_tests: bool) {
+    pub(crate) fn run<'a>(ctx: &Ctx<'a, '_>, padded: PaddedBlock) {
         for (possible_jest_node, scope) in
             iter_possible_jest_call_node_with_scope(ctx.file, ctx.runner)
         {
@@ -1456,9 +1465,9 @@ pub(crate) mod padding_around_blocks {
             else {
                 continue;
             };
-            let is_wanted = match is_for_tests {
-                true => kind == JestFnKind::General(JestGeneralFnKind::Test),
-                false => {
+            let is_wanted = match padded {
+                PaddedBlock::Test => kind == JestFnKind::General(JestGeneralFnKind::Test),
+                PaddedBlock::AfterAll => {
                     kind == JestFnKind::General(JestGeneralFnKind::Hook) && name == b"afterAll"
                 }
             };

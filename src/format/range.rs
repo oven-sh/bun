@@ -236,7 +236,7 @@ fn write_aligned<'a>(file: &'a File<'a>, alignment: usize, f: &mut Formatter<'a>
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Edge {
+pub(crate) enum Edge {
     Start,
     End,
 }

@@ -623,9 +623,9 @@ fn emit_file(
     let mut found = DeclarationFile::new(source, declarations, origin);
     if emitted.is_some() {
         let files = checker.p.files;
-        let (options, is_case_sensitive) = (files.options, files.is_case_sensitive);
+        let (options, case_sensitivity) = (files.options, files.case_sensitivity);
         let source = checker.file_path(file);
-        let beside_source = change_to_declaration_extension(options, source, is_case_sensitive);
+        let beside_source = change_to_declaration_extension(options, source, case_sensitivity);
         found.beside_source = bundler_path(&beside_source);
     }
     let is_written_for_it = emitted.is_none() && found.declarations.is_module;

@@ -56,7 +56,7 @@ pub mod prelude {
     pub use crate::code_path::{CodePath, CurrentSegments, Segment, Traversal};
     pub use crate::context::{Cx, Details, IntoText, Report};
     pub use crate::fix::{Fix, Fixer};
-    pub use crate::language::{Global, LanguageOptions, SourceType};
+    pub use crate::language::{Global, LanguageOptions, SourceType, Tool};
     pub use crate::literal::Literal;
     pub use crate::no_state;
     pub use crate::options::{Json, Object, Options};

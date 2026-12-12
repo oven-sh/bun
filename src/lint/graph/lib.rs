@@ -23,10 +23,10 @@
 use bun_core::strings;
 use bun_glob::{BunGlobWalker, Pattern};
 use bun_lint::ast::File;
-use bun_lint::language::{LanguageOptions, Parser};
+use bun_lint::language::{LanguageOptions, Parser, Tool};
 use bun_lint::modules::{
-    Declaration, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId, Modules, Reader,
-    Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
+    Declaration, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId, ModuleSystem,
+    Modules, Reader, Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
 };
 use bun_lint::paths::{is_absolute, relative};
 use bun_sema::atom::Interner;
@@ -37,7 +37,9 @@ use bun_sema::config::{
 };
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
-use bun_sema::resolve::{AsRequire, Host, Resolver, ScriptKind, ancestors, join, typescript_path};
+use bun_sema::resolve::{
+    AsRequire, CaseSensitivity, Host, Resolver, ScriptKind, ancestors, join, typescript_path,
+};
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
 use bun_sema_driver::host::{AlreadyRead, Disk, from_argument, from_native};
@@ -735,17 +737,17 @@ impl<'h> Graph<'h> {
         &self,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Option<(Cow<'h, [u8]>, bool)> {
         // No system allows a path that long, and the lookup walks up directory by directory.
         if specifier.len() > 4096 {
             return None;
         }
         if let (Flavor::EslintPluginImport, Some(by)) = (self.flavor(), self.resolver.get()) {
-            let found = (by.resolve)(self, typescript_path(from), specifier, is_require)?;
+            let found = (by.resolve)(self, typescript_path(from), specifier, module_system)?;
             return Some((Cow::Owned(join(&self.store.cwd, &found)), false));
         }
-        self.resolve_any_path(self.config_of(from), from, specifier, is_require)
+        self.resolve_any_path(self.config_of(from), from, specifier, module_system)
             .filter(|it| !self.flavor().resolves_as_node() || is_read_by_oxlint(&it.0))
     }
 
@@ -754,7 +756,7 @@ impl<'h> Graph<'h> {
         config: &[u8],
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Option<(Cow<'h, [u8]>, bool)> {
         let is_relative = specifier.starts_with(b"./")
             || specifier.starts_with(b"../")
@@ -765,7 +767,7 @@ impl<'h> Graph<'h> {
             {
                 return found.map(|it| (Cow::Owned(it), false));
             }
-            return self.resolve_with_project(config, from, specifier, is_require);
+            return self.resolve_with_project(config, from, specifier, module_system);
         }
         // A non-relative specifier resolves the same way in every file of a directory with the same `tsconfig.json`,
         // and it's slow to resolve.
@@ -773,7 +775,11 @@ impl<'h> Graph<'h> {
             config,
             b"\0",
             directory_of(from),
-            if is_require { b"\0r\0" } else { b"\0i\0" },
+            if module_system == ModuleSystem::Require {
+                b"\0r\0"
+            } else {
+                b"\0i\0"
+            },
             specifier,
         ]
         .concat();
@@ -781,7 +787,7 @@ impl<'h> Graph<'h> {
             Some(found) => found,
             None => {
                 let found = self
-                    .resolve_with_project(config, from, specifier, is_require)
+                    .resolve_with_project(config, from, specifier, module_system)
                     .map(|it| (it.0.into_owned(), it.1));
                 self.caches().non_relative.insert_ref(key, found)
             }
@@ -844,12 +850,11 @@ impl<'h> Graph<'h> {
         config: &[u8],
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Option<(Cow<'h, [u8]>, bool)> {
-        let mode = if is_require {
-            ResolutionMode::Require
-        } else {
-            ResolutionMode::Import
+        let mode = match module_system {
+            ModuleSystem::Require => ResolutionMode::Require,
+            ModuleSystem::Import => ResolutionMode::Import,
         };
         let ProjectResolver {
             resolver, base_url, ..
@@ -906,7 +911,15 @@ impl<'h> Graph<'h> {
                 is_only_importing_types: it.is_only_importing_types,
             };
             let resolved = self
-                .resolve_path(&path, it.specifier, it.kind == RequestKind::Other)?
+                .resolve_path(
+                    &path,
+                    it.specifier,
+                    if it.kind == RequestKind::Other {
+                        ModuleSystem::Require
+                    } else {
+                        ModuleSystem::Import
+                    },
+                )?
                 .0;
             (!(it.may_reexport_itself && *resolved == *path)).then_some((
                 resolved,
@@ -917,7 +930,15 @@ impl<'h> Graph<'h> {
         let link = linted_as.as_deref().map(from_native);
         let found_from = |link: Vec<u8>| {
             let found = requests.iter().filter_map(|it| {
-                self.resolve_path(&link, it.specifier, it.kind == RequestKind::Other)
+                self.resolve_path(
+                    &link,
+                    it.specifier,
+                    if it.kind == RequestKind::Other {
+                        ModuleSystem::Require
+                    } else {
+                        ModuleSystem::Import
+                    },
+                )
             });
             found.map(|it| it.0.into_owned()).collect()
         };
@@ -941,12 +962,16 @@ impl<'h> Graph<'h> {
             return Some(self.make_record(path.to_vec(), &[], false, None));
         }
         // Accept anything that can be parsed.
-        let is_oxlint = self.flavor() == Flavor::Oxlint;
+        let tool = if self.flavor() == Flavor::Oxlint {
+            Tool::Oxlint
+        } else {
+            Tool::Eslint
+        };
         let language = LanguageOptions {
             parser: Parser::TypeScript,
             experimental_decorators: true,
-            is_oxlint,
-            rejects_what_parser_rejects: !is_oxlint,
+            tool,
+            rejects_what_parser_rejects: tool == Tool::Eslint,
             ..LanguageOptions::default()
         };
         with_file(path, &text, &language, None, |file| {
@@ -1345,10 +1370,15 @@ impl Modules for Graph<'_> {
             .copied()
     }
 
-    fn resolve(&self, from: &[u8], specifier: &[u8], is_require: bool) -> Option<Resolved> {
+    fn resolve(
+        &self,
+        from: &[u8],
+        specifier: &[u8],
+        module_system: ModuleSystem,
+    ) -> Option<Resolved> {
         // Resolve from the file's own name, even if that's a link.
         let from = from_native(from);
-        let (path, is_external) = self.resolve_path(&from, specifier, is_require)?;
+        let (path, is_external) = self.resolve_path(&from, specifier, module_system)?;
         Some(Resolved {
             module: *self.complete.get()?.ids.get_ref(&path[..])?,
             is_external,
@@ -1359,7 +1389,7 @@ impl Modules for Graph<'_> {
         &self,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
         lookup: &Lookup,
     ) -> Option<Vec<u8>> {
         let from = from_native(from);
@@ -1399,7 +1429,7 @@ impl Modules for Graph<'_> {
                     if let Some(exact_file) = exact_file.filter(is_exact_name) {
                         return Some((Cow::Owned(exact_file), false));
                     }
-                    let found = self.resolve_any_path(config, &real, specifier, is_require);
+                    let found = self.resolve_any_path(config, &real, specifier, module_system);
                     let added: &[&[u8]] = match is_script {
                         true => &[b".json", b".node"],
                         false => &[
@@ -1554,8 +1584,8 @@ impl Host for WithoutListings<'_> {
     fn entries(&self, _: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         (Vec::new(), Vec::new())
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.0.is_case_sensitive()
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.0.case_sensitivity()
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         self.0.script_kind(path)

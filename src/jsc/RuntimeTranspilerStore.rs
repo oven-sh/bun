@@ -29,7 +29,7 @@ use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
 use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
-use crate::resolved_source::PrintedAst;
+use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use crate::saved_source_map::SavedSourceMap;
@@ -780,10 +780,10 @@ impl TranspilerJob {
         }
 
         let printed_ast = PrintedAst::new(&parse_result.ast);
-        let is_commonjs_module = printed_ast.is_commonjs_module;
+        let system = printed_ast.system;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =
             if use_isolation_source_provider_cache
-                && !is_commonjs_module
+                && system == ModuleSystem::Esm
                 && loader.is_java_script_like()
             {
                 Some(analyze_transpiled_module::ModuleInfo::create(

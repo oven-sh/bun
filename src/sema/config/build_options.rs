@@ -115,7 +115,7 @@ fn load_referenced_projects(
     project: &Project,
     load: impl Fn(&[u8]) -> Option<Project>,
 ) -> Vec<Project> {
-    let is_case_sensitive = host.is_case_sensitive();
+    let case_sensitivity = host.case_sensitivity();
     let paths_of = |project: &Project| -> Vec<Vec<u8>> {
         let references = project.references.iter().rev();
         references
@@ -128,7 +128,7 @@ fn load_referenced_projects(
     while let Some(path) = pending.pop() {
         if seen
             .iter()
-            .any(|it| is_same_path(it, &path, is_case_sensitive))
+            .any(|it| is_same_path(it, &path, case_sensitivity))
         {
             continue;
         }

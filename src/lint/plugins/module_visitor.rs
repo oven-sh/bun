@@ -1,6 +1,7 @@
 //! `moduleVisitor` from eslint-module-utils, which visits every module specifier in a file, and `isStaticRequire` from
 //! eslint-plugin-import.
 
+use bun_lint::modules::ModuleSystem;
 use bun_lint::prelude::*;
 use std::cmp::Reverse;
 
@@ -19,7 +20,7 @@ pub(crate) struct Visited<'a> {
     pub(crate) source: Span,
     pub(crate) importer: Node<'a>,
     /// `moduleSystem`
-    pub(crate) is_require: bool,
+    pub(crate) module_system: ModuleSystem,
 }
 
 /// The values of `moduleSystem`, encoded like [`Visited::is_require`].
@@ -145,7 +146,7 @@ impl<'a> Checks<'a, '_> {
         at: Span,
         source: Option<Source<'a>>,
         importer: Node<'a>,
-        is_require: bool,
+        module_system: ModuleSystem,
     ) {
         let Some((specifier, source)) = source else {
             return;
@@ -157,7 +158,7 @@ impl<'a> Checks<'a, '_> {
             specifier,
             source,
             importer,
-            is_require,
+            module_system,
         };
         self.visited.push((at, visited));
     }
@@ -170,7 +171,16 @@ impl<'a> Checks<'a, '_> {
             _ => None,
         };
         let source = specifier.and_then(|it| Some((it.bytes(), node.module_specifier_span()?)));
-        self.check_source_value(node.span(), source, node.into(), IMPORT);
+        self.check_source_value(
+            node.span(),
+            source,
+            node.into(),
+            if IMPORT {
+                ModuleSystem::Require
+            } else {
+                ModuleSystem::Import
+            },
+        );
     }
 
     fn check_import_call(&mut self, node: Expr<'a>) {
@@ -180,14 +190,32 @@ impl<'a> Checks<'a, '_> {
         let Some(module_path) = args.first().and_then(string_literal) else {
             return;
         };
-        self.check_source_value(node.span(), Some(module_path), node.into(), IMPORT);
+        self.check_source_value(
+            node.span(),
+            Some(module_path),
+            node.into(),
+            if IMPORT {
+                ModuleSystem::Require
+            } else {
+                ModuleSystem::Import
+            },
+        );
     }
 
     fn check_common(&mut self, node: Expr<'a>, call: Call<'a>) {
         let Some(module_path) = static_require(call).and_then(string_literal) else {
             return;
         };
-        self.check_source_value(node.span(), Some(module_path), node.into(), REQUIRE);
+        self.check_source_value(
+            node.span(),
+            Some(module_path),
+            node.into(),
+            if REQUIRE {
+                ModuleSystem::Require
+            } else {
+                ModuleSystem::Import
+            },
+        );
     }
 
     fn check_amd(&mut self, node: Expr<'a>, call: Call<'a>) {
@@ -206,7 +234,16 @@ impl<'a> Checks<'a, '_> {
             if matches!(source.0, b"require" | b"exports") {
                 continue;
             }
-            self.check_source_value(node.span(), Some(source), element.into(), REQUIRE);
+            self.check_source_value(
+                node.span(),
+                Some(source),
+                element.into(),
+                if REQUIRE {
+                    ModuleSystem::Require
+                } else {
+                    ModuleSystem::Import
+                },
+            );
         }
     }
 }

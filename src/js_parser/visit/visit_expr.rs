@@ -11,8 +11,8 @@ use crate::lower::hoist_test_mocks::drop_namespace_of_lowered_callee;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    FnOrArrowDataVisit, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature, ThenCatchChain,
-    TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
+    FnOrArrowDataVisit, Form, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
+    ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -2702,7 +2702,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // For function *expressions* the .function_args scope is pushed at the
         // `function` keyword loc, not at open_parens_loc. (s_function correctly
         // uses open_parens_loc.)
-        e_.func = p.visit_func(core::mem::take(&mut e_.func), expr.loc, true);
+        e_.func = p.visit_func(core::mem::take(&mut e_.func), expr.loc, Form::Expression);
 
         // Restore now so the stack-local pointer never escapes this frame.
         p.react_refresh.hook_ctx_storage = prev_hook_ctx;
@@ -2761,7 +2761,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let decorator_name_from_context = p.decorator_class_name;
         p.decorator_class_name = None;
 
-        let _ = p.visit_class(expr.loc, &mut e_, Ref::NONE, true);
+        let _ = p.visit_class(expr.loc, &mut e_, Ref::NONE, Form::Expression);
 
         // Lower standard decorators for class expressions
         if e_.should_lower_standard_decorators {

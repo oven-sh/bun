@@ -14,6 +14,7 @@ use super::relate::Relation;
 use super::sink::{held, number_text};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
+use crate::check::services::SignatureKind;
 
 /// The argument counts that a call's candidates accept.
 pub(super) struct ArgumentCounts {
@@ -74,8 +75,8 @@ impl Checker<'_, '_> {
             return;
         }
         match hir.exprs[i].kind {
-            ExprKind::Call(c) => self.check_call(file, e, c, false),
-            ExprKind::New(c) => self.check_call(file, e, c, true),
+            ExprKind::Call(c) => self.check_call(file, e, c, SignatureKind::Call),
+            ExprKind::New(c) => self.check_call(file, e, c, SignatureKind::Construct),
             ExprKind::TaggedTemplate(c) => self.check_tagged_template(file, e, c),
             _ => {}
         }
@@ -88,13 +89,13 @@ impl Checker<'_, '_> {
         file: FileId,
         callee: ExprId,
         called: TypeId,
-        is_new: bool,
+        kind: SignatureKind,
     ) -> TypeId {
         let from = self.reported.len();
         let called = self.check_non_null_type(file, callee, called);
         for i in from..self.reported.len() {
             let code = match self.reported[i].code {
-                other if is_new => other,
+                other if kind == SignatureKind::Construct => other,
                 18047 | 2531 => 2721,
                 18048 | 2532 => 2722,
                 18049 | 2533 => 2723,
@@ -111,11 +112,11 @@ impl Checker<'_, '_> {
         called
     }
 
-    fn check_call(&mut self, file: FileId, e: ExprId, c: CallId, is_new: bool) {
+    fn check_call(&mut self, file: FileId, e: ExprId, c: CallId, kind: SignatureKind) {
         let hir = self.hir(file);
         let data = hir[c];
         // The `super` of `new super()` is the same as in `super.x`: an instance of the base.
-        if !is_new && matches!(hir[data.callee].kind, ExprKind::Super) {
+        if kind == SignatureKind::Call && matches!(hir[data.callee].kind, ExprKind::Super) {
             self.check_super_call(file, e, c);
             return;
         }
@@ -134,12 +135,12 @@ impl Checker<'_, '_> {
                 .is_some();
         let called = if was_any {
             TypeId::ANY
-        } else if is_new {
+        } else if kind == SignatureKind::Construct {
             self.type_of_expr(file, data.callee)
         } else {
             self.chain_receiver(file, data.callee, data.chain).0
         };
-        let called = self.check_non_null_callee(file, data.callee, called, is_new);
+        let called = self.check_non_null_callee(file, data.callee, called, kind);
         // `silentNeverSignature`
         if resolved.sig.is_none() && resolved.ret == TypeId::SILENT_NEVER {
             return;
@@ -164,15 +165,16 @@ impl Checker<'_, '_> {
         let call_sigs = if found_none {
             List::default()
         } else {
-            self.signatures(reduced, false)
+            self.signatures(reduced, SignatureKind::Call)
         };
         // These are ignored if the callee can be called.
-        let construct_sigs = if !found_none && (is_new || call_sigs.is_empty()) {
-            self.signatures(reduced, true)
-        } else {
-            List::default()
-        };
-        if !is_new {
+        let construct_sigs =
+            if !found_none && (kind == SignatureKind::Construct || call_sigs.is_empty()) {
+                self.signatures(reduced, SignatureKind::Construct)
+            } else {
+                List::default()
+            };
+        if kind == SignatureKind::Call {
             if self.is_untyped_function_call(
                 called,
                 apparent,
@@ -353,10 +355,26 @@ impl Checker<'_, '_> {
         head: Option<u32>,
     ) {
         let mut diagnostic = Reported::bare(at, code);
-        let lines = self.invocation_error_lines(apparent, construct);
+        let lines = self.invocation_error_lines(
+            apparent,
+            if construct {
+                SignatureKind::Construct
+            } else {
+                SignatureKind::Call
+            },
+        );
         super::explain::add_lines(&mut diagnostic.message_chain, lines);
-        diagnostic.related_information =
-            self.related_to_invocation_error(at.0, target, apparent, construct, has_one_argument);
+        diagnostic.related_information = self.related_to_invocation_error(
+            at.0,
+            target,
+            apparent,
+            if construct {
+                SignatureKind::Construct
+            } else {
+                SignatureKind::Call
+            },
+            has_one_argument,
+        );
         if let Some(head) = head {
             diagnostic = self.new_diagnostic_chain(Some(diagnostic), at, head, &[]);
         }
@@ -371,7 +389,7 @@ impl Checker<'_, '_> {
         file: FileId,
         target: ExprId,
         apparent: TypeId,
-        construct: bool,
+        kind: SignatureKind,
         has_one_argument: bool,
     ) -> Vec<Reported> {
         let hir = self.hir(file);
@@ -382,7 +400,7 @@ impl Checker<'_, '_> {
         if let Some(awaited) = self.awaited_or_none(apparent) {
             let awaited = self.reduced_apparent_type(awaited);
             // `apparent` had none when the call was resolved.
-            if awaited != apparent && !self.signatures(awaited, construct).is_empty() {
+            if awaited != apparent && !self.signatures(awaited, kind).is_empty() {
                 related.push(here(2773));
             }
         }
@@ -394,7 +412,7 @@ impl Checker<'_, '_> {
         // `invocationErrorRecovery`
         if let Some((module, import)) = self.originating_import(apparent) {
             let imported = self.type_of_symbol(module);
-            if !self.signatures(imported, construct).is_empty() {
+            if !self.signatures(imported, kind).is_empty() {
                 related.push(import);
             }
         }
@@ -444,17 +462,16 @@ impl Checker<'_, '_> {
     pub(super) fn invocation_error_lines(
         &mut self,
         apparent: TypeId,
-        construct: bool,
+        kind: SignatureKind,
     ) -> Vec<Line> {
         let line = |code: u32, name: Vec<u8>, level: u32| Line {
             code,
             args: held(vec![name]),
             level,
         };
-        let (none_of_type, not_all, no_constituent, incompatible) = if construct {
-            (2761, 2760, 2759, 2762)
-        } else {
-            (2757, 2756, 2755, 2758)
+        let (none_of_type, not_all, no_constituent, incompatible) = match kind {
+            SignatureKind::Construct => (2761, 2760, 2759, 2762),
+            SignatureKind::Call => (2757, 2756, 2755, 2758),
         };
         // `apparent_type` returns some intersections unchanged.
         let printed = self.apparent_type_of_intersection(apparent);
@@ -467,7 +484,7 @@ impl Checker<'_, '_> {
         let mut without = None;
         for &part in self.parts(apparent) {
             let reduced = self.reduced_apparent_type(part);
-            if !self.signatures(reduced, construct).is_empty() {
+            if !self.signatures(reduced, kind).is_empty() {
                 has_signatures = true;
                 if without.is_some() {
                     break;
@@ -544,7 +561,7 @@ impl Checker<'_, '_> {
         // in the `extends` clause, instantiated with them.
         let actual = self.types_from_nodes(file, hir[class].extends_args);
         let mut sigs = Vec::new();
-        for sig in self.signatures(called, true) {
+        for sig in self.signatures(called, SignatureKind::Construct) {
             let type_params = self.sig_type_params(sig);
             if actual.len() < self.min_type_argument_count(&type_params)
                 || actual.len() > type_params.len()
@@ -576,8 +593,8 @@ impl Checker<'_, '_> {
             return;
         }
         let reduced = self.reduced(apparent);
-        let call_sigs = self.signatures(reduced, false);
-        let constructs = self.signatures(reduced, true).len();
+        let call_sigs = self.signatures(reduced, SignatureKind::Call);
+        let constructs = self.signatures(reduced, SignatureKind::Construct).len();
         if self.is_untyped_function_call(tag, apparent, call_sigs.len(), constructs) {
             return;
         }

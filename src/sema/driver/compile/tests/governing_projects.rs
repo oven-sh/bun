@@ -8,7 +8,7 @@ use bun_sema::config::{self, ConfigError, Project};
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    CodeOptions, Host, JsxEmit, ModuleKind, Options, ParseOptions, ScriptKind,
+    CaseSensitivity, CodeOptions, Host, JsxEmit, ModuleKind, Options, ParseOptions, ScriptKind,
 };
 use bun_sema::session::{Arena, Session};
 use std::borrow::Cow;
@@ -503,8 +503,8 @@ impl Host for ListingCounter {
         self.listings.fetch_add(1, Ordering::Relaxed);
         self.disk.entries(path)
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.disk.is_case_sensitive()
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.disk.case_sensitivity()
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         self.disk.script_kind(path)

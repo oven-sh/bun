@@ -516,14 +516,10 @@ impl Moves for TypeNodeKind {
             K::Keyof(ty) => K::Keyof(ty.moved(by)),
             K::Readonly(ty) => K::Readonly(ty.moved(by)),
             K::Unique(ty) => K::Unique(ty.moved(by)),
-            K::JSDoc {
-                ty,
-                kind,
-                is_postfix,
-            } => K::JSDoc {
+            K::JSDoc { ty, kind, fixity } => K::JSDoc {
                 ty: ty.moved(by),
                 kind,
-                is_postfix,
+                fixity,
             },
             K::Typeof {
                 name,

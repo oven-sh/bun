@@ -41,6 +41,15 @@ pub struct PatchFile<'a> {
     pub skipped: Vec<SkippedSection<'a>>,
 }
 
+/// Why `apply` ignores a section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The section produces no part, like a file copy or text that is not a diff.
+    NoApplicableChanges,
+    /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new content.
+    BinaryContent,
+}
+
 /// A section of the patch file that `apply` ignores. It is not an error, because older versions of
 /// Bun wrote such sections and applied the rest of the patch.
 pub struct SkippedSection<'a> {
@@ -49,7 +58,7 @@ pub struct SkippedSection<'a> {
     pub path: Option<&'a [u8]>,
     /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new
     /// content.
-    pub is_binary: bool,
+    pub reason: SkipReason,
 }
 
 impl<'a> PatchFile<'a> {
@@ -935,7 +944,11 @@ fn patch_file_second_pass<'a>(
             result.skipped.push(SkippedSection {
                 offset: file.offset,
                 path: file.to_path.or(file.diff_line_to_path),
-                is_binary,
+                reason: if is_binary {
+                    SkipReason::BinaryContent
+                } else {
+                    SkipReason::NoApplicableChanges
+                },
             });
         }
     }

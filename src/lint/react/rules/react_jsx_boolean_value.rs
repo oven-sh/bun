@@ -45,7 +45,7 @@ impl Rule for JsxBooleanValue {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         for attribute in jsx.attrs().iter().filter(|it| it.kind() != PropKind::Spread) {
             // A `true` or `false` after the `=` is always in braces.
             let boolean = match attribute.value().map(Expr::tag) {
@@ -63,22 +63,22 @@ impl Rule for JsxBooleanValue {
             // True if this attribute has to spell out its value.
             let is_always = self.is_always != is_exception;
             // oxlint skips `a:b`.
-            if is_always != boolean.is_none() || (is_oxlint && is_namespaced) {
+            if is_always != boolean.is_none() || (tool == Tool::Oxlint && is_namespaced) {
                 continue;
             }
             let (ident, whole) = (key.span(cx.file()), attribute.span());
             let after_name = Span::after(ident, whole.end);
             // oxlint has its own messages, and reports the `={true}` that should be omitted.
-            let (message, at, removed) = match (boolean, is_oxlint) {
-                (None, false) => (SET_BOOLEAN, ident, None),
-                (None, true) => (BOOLEAN_VALUE_ALWAYS, ident, None),
-                (Some(true), false) => (OMIT_BOOLEAN, whole, Some(after_name)),
-                (Some(true), true) => (BOOLEAN_VALUE, after_name, Some(after_name)),
-                (Some(false), false) => (OMIT_PROP_AND_BOOLEAN, whole, Some(whole)),
-                (Some(false), true) => (BOOLEAN_VALUE_UNDEFINED_FALSE, whole, Some(whole)),
+            let (message, at, removed) = match (boolean, tool) {
+                (None, Tool::Eslint) => (SET_BOOLEAN, ident, None),
+                (None, Tool::Oxlint) => (BOOLEAN_VALUE_ALWAYS, ident, None),
+                (Some(true), Tool::Eslint) => (OMIT_BOOLEAN, whole, Some(after_name)),
+                (Some(true), Tool::Oxlint) => (BOOLEAN_VALUE, after_name, Some(after_name)),
+                (Some(false), Tool::Eslint) => (OMIT_PROP_AND_BOOLEAN, whole, Some(whole)),
+                (Some(false), Tool::Oxlint) => (BOOLEAN_VALUE_UNDEFINED_FALSE, whole, Some(whole)),
             };
             let display_name = if is_namespaced { &b"[object Object]"[..] } else { name };
-            cx.report(at, message).data(if is_oxlint { "attr" } else { "propName" }, display_name).fix(|fixer| match removed {
+            cx.report(at, message).data(if tool == Tool::Oxlint { "attr" } else { "propName" }, display_name).fix(|fixer| match removed {
                 Some(removed) => fixer.remove(removed),
                 None => fixer.insert_after(ident, "={true}"),
             });

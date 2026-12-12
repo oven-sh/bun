@@ -604,7 +604,7 @@ fn find_project_of_first_entry_point(
     else {
         return nearest;
     };
-    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.is_case_sensitive());
+    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.case_sensitivity());
     let referenced = config::load_referenced_projects_for_build(host, &nearest);
     let mut referenced = referenced.into_iter();
     referenced

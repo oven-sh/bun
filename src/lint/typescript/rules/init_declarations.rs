@@ -31,7 +31,7 @@ impl Rule for InitDeclarations {
         let language = file.language();
         if !self.has_mode
             && language.eslint_major >= 10
-            && !language.is_oxlint
+            && !language.is_oxlint()
             && !language.has_no_foreign_config
         {
             return None;
@@ -65,7 +65,7 @@ impl InitDeclarations {
             return;
         }
         // oxlint's span includes the type annotation.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let report = cx.report(decl.binding_span(), found.message);
             report
                 .called_with(found.declaration)

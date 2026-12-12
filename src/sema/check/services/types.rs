@@ -3,6 +3,7 @@
 use super::super::enclosing_declaration::Enclosing;
 use super::super::print;
 use super::*;
+use crate::check::services::SignatureKind;
 
 impl<'c, 'p, 's> Services<'c, 'p, 's> {
     #[inline]
@@ -412,7 +413,14 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         if let Some(&known) = self.many_signatures.get(&(ty, kind)) {
             return known;
         }
-        let signatures = self.c.signatures(ty, kind == SignatureKind::Construct);
+        let signatures = self.c.signatures(
+            ty,
+            if kind == SignatureKind::Construct {
+                SignatureKind::Construct
+            } else {
+                SignatureKind::Call
+            },
+        );
         let signatures = self.list(&signatures);
         if signatures.len() > MANY {
             self.many_signatures.insert((ty, kind), signatures);

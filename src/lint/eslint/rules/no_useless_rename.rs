@@ -35,11 +35,11 @@ impl NoUselessRename {
     fn report<'a>(cx: &Cx<'a, Self>, renamed: Renamed<'a>) {
         let Renamed { node, replacement, name, kind, is_fixable, is_type_only } = renamed;
         // For an import or an export, oxlint points at the local name.
-        let location = if cx.language().is_oxlint && kind != "Destructuring assignment" { replacement } else { node };
+        let location = if cx.language().is_oxlint() && kind != "Destructuring assignment" { replacement } else { node };
         cx.report(location, UNNECESSARILY_RENAMED).data("name", name).data("type", kind).fix(|fixer| {
             let file = fixer.file();
             // oxlint doesn't check for comments, and keeps the `type`.
-            if file.language().is_oxlint && is_fixable {
+            if file.language().is_oxlint() && is_fixable {
                 let modifier: &[u8] = if is_type_only { b"type " } else { b"" };
                 return Some(fixer.replace(node, [modifier, file.slice(replacement)].concat()));
             }

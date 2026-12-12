@@ -340,15 +340,15 @@ impl ModuleGraph {
             .binary_search_by_key(&member, |&(member, _)| member)
             .ok()?;
         let accessed = row.accessed[index].1;
-        let is_namespace =
-            accessed.is_imported || self.interop(accessed.module).kind != ModuleKind::CommonJs;
+        let is_namespace = accessed.request_kind == ModuleRequestKind::Import
+            || self.interop(accessed.module).kind != ModuleKind::CommonJs;
         is_namespace.then_some(members[index].1)
     }
 
     pub fn is_member_of_import(&self, file: FileId, member: ExprId) -> bool {
         let accessed = &self.row(file).accessed;
         let index = accessed.binary_search_by_key(&member, |&(member, _)| member);
-        index.is_ok_and(|index| accessed[index].1.is_imported)
+        index.is_ok_and(|index| accessed[index].1.request_kind == ModuleRequestKind::Import)
     }
 
     pub fn find_module_accessed(&self, file: FileId, member: ExprId) -> Option<ModuleRef> {

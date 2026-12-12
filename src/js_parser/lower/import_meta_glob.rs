@@ -217,11 +217,17 @@ fn path_below<'p>(ancestor: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
 /// Vite leaves these unescaped in `query` keys and values, plus `=` in values.
 const QUERY_PUNCTUATION: &[u8] = b";,?:@$-_.!~*'()|`^";
 
-fn append_query_component(out: &mut Vec<u8>, text: &[u8], is_key: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryPart {
+    Value,
+    Key,
+}
+
+fn append_query_component(out: &mut Vec<u8>, text: &[u8], part: QueryPart) {
     for &byte in text {
         if byte.is_ascii_alphanumeric()
             || strings::contains_char(QUERY_PUNCTUATION, byte)
-            || (byte == b'=' && !is_key)
+            || (byte == b'=' && part == QueryPart::Value)
         {
             out.push(byte);
         } else if byte == b' ' {
@@ -878,11 +884,11 @@ impl<'a> Arguments<'a, '_> {
             if !out.is_empty() {
                 out.push(b'&');
             }
-            append_query_component(&mut out, name, true);
+            append_query_component(&mut out, name, QueryPart::Key);
             let text = text.slice(self.arena);
             if !text.is_empty() {
                 out.push(b'=');
-                append_query_component(&mut out, text, false);
+                append_query_component(&mut out, text, QueryPart::Value);
             }
         }
         Ok(self.arena.alloc_slice_copy(&out))

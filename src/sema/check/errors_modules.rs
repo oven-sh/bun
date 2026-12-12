@@ -84,6 +84,20 @@ impl Cx<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExportAssignmentKind {
+    /// `export default e`
+    Default,
+    /// `export = e`
+    Equals,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportOrExport {
+    Import,
+    Export,
+}
+
 impl Checker<'_, '_> {
     pub(super) fn check_module_statements(&mut self, file: FileId) {
         let hir = self.hir(file);
@@ -252,9 +266,11 @@ impl Checker<'_, '_> {
             StmtKind::ExportNamed(x) => self.modules_export_named(cx, s, x, container),
             StmtKind::ExportStar { .. } => self.modules_export_star(cx, s, container),
             StmtKind::ExportDefault(e) => {
-                self.modules_export_assignment(cx, s, e, false, container)
+                self.modules_export_assignment(cx, s, e, ExportAssignmentKind::Default, container)
             }
-            StmtKind::ExportAssign(e) => self.modules_export_assignment(cx, s, e, true, container),
+            StmtKind::ExportAssign(e) => {
+                self.modules_export_assignment(cx, s, e, ExportAssignmentKind::Equals, container)
+            }
             StmtKind::ExportAsNamespace(_) => {
                 self.modules_namespace_export_declaration(cx, s, container)
             }
@@ -540,7 +556,7 @@ impl Checker<'_, '_> {
         cx: &Cx<'_>,
         s: StmtId,
         spec: Atom,
-        is_export: bool,
+        direction: ImportOrExport,
         container: StatementParent,
     ) -> bool {
         // The specifier is missing or isn't a string literal. The parser has reported 1141.
@@ -554,7 +570,10 @@ impl Checker<'_, '_> {
                 if let Some(specifier_use) = specifier_use {
                     self.error_at(
                         (cx.file, specifier_use.pos, 0),
-                        if is_export { 1194 } else { 1147 },
+                        match direction {
+                            ImportOrExport::Export => 1194,
+                            ImportOrExport::Import => 1147,
+                        },
                         &[],
                     );
                 }
@@ -1034,7 +1053,7 @@ impl Checker<'_, '_> {
             self.modules_resolve_aliases_of_import_if_used(cx, i);
             return;
         }
-        if self.modules_is_in_valid_position(cx, s, import.spec, false, container)
+        if self.modules_is_in_valid_position(cx, s, import.spec, ImportOrExport::Import, container)
             && !self.check_grammar_import_clause(cx, i)
         {
             let is_ambient = self.modules_is_ambient(cx, s, container);
@@ -1215,7 +1234,8 @@ impl Checker<'_, '_> {
         let is_ambient = container.is_ambient || import.flags.contains(Flags::AMBIENT);
         let names = match import.target {
             ImportEqualsTarget::Require(spec) => {
-                if self.modules_is_in_valid_position(cx, s, spec, false, container) {
+                if self.modules_is_in_valid_position(cx, s, spec, ImportOrExport::Import, container)
+                {
                     self.check_import_binding(cx, decl, import.name, is_ambient);
                     self.modules_module_is_missing(cx, s, spec, container);
                     if (ModuleKind::Es2015..=ModuleKind::EsNext)
@@ -1431,7 +1451,13 @@ impl Checker<'_, '_> {
             return;
         }
         if !export.has_module_specifier
-            || self.modules_is_in_valid_position(cx, s, export.spec, true, container)
+            || self.modules_is_in_valid_position(
+                cx,
+                s,
+                export.spec,
+                ImportOrExport::Export,
+                container,
+            )
         {
             let is_ambient = self.modules_is_ambient(cx, s, container);
             let is_missing = if !export.has_module_specifier {
@@ -1568,7 +1594,7 @@ impl Checker<'_, '_> {
             self.modules_resolve_alias_if_used(cx, Decl::ExportStarAs(s));
             return;
         }
-        if self.modules_is_in_valid_position(cx, s, spec, true, container) {
+        if self.modules_is_in_valid_position(cx, s, spec, ImportOrExport::Export, container) {
             if !self.modules_module_is_missing(cx, s, spec, container)
                 && let Some(module) = files.module_of_export(cx.file, s)
             {
@@ -1619,21 +1645,23 @@ impl Checker<'_, '_> {
         cx: &Cx<'_>,
         s: StmtId,
         e: ExprId,
-        is_export_equals: bool,
+        kind: ExportAssignmentKind,
         container: StatementParent,
     ) {
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let start = hir[s].start;
-        let (context_error, class) = if is_export_equals {
-            (1231, DiagnosticClass::TypeScriptGrammar)
-        } else {
-            (1258, DiagnosticClass::EarlyError)
+        let (context_error, class) = match kind {
+            ExportAssignmentKind::Equals => (1231, DiagnosticClass::TypeScriptGrammar),
+            ExportAssignmentKind::Default => (1258, DiagnosticClass::EarlyError),
         };
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             return;
         }
         if container.module.is_some() && !container.is_ambient_module {
-            let code = if is_export_equals { 1063 } else { 1319 };
+            let code = match kind {
+                ExportAssignmentKind::Equals => 1063,
+                ExportAssignmentKind::Default => 1319,
+            };
             self.error_at((cx.file, start, self.end_of_stmt(cx.file, s)), code, &[]);
             return;
         }
@@ -1646,7 +1674,7 @@ impl Checker<'_, '_> {
             return;
         }
         // `isIllegalExportDefaultInCJS`: nothing else is reported then.
-        if !is_export_equals && cx.verbatim_commonjs {
+        if kind == ExportAssignmentKind::Default && cx.verbatim_commonjs {
             self.error_at(
                 (cx.file, start, self.end_of_stmt(cx.file, s)),
                 cx.esm_syntax_code,
@@ -1673,7 +1701,10 @@ impl Checker<'_, '_> {
         };
         let sym = files.export_symbol_of_value_symbol_if_exported(sym);
         let report = |c: &mut Self, equals: u32, default: u32| {
-            let code = if is_export_equals { equals } else { default };
+            let code = match kind {
+                ExportAssignmentKind::Equals => equals,
+                ExportAssignmentKind::Default => default,
+            };
             c.error_at(
                 (cx.file, hir[e].pos, 0),
                 code,

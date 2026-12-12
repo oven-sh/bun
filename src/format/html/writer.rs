@@ -429,11 +429,10 @@ impl<'w, 'f> Writer<'w, 'f> {
 
     /// Starts content that's only printed if the group `group_id` is broken (`is_broken`), or only if it isn't. `None`
     /// means the enclosing group.
-    pub(crate) fn start_if(&mut self, is_broken: bool, group_id: Option<GroupId>) {
-        let mode = if is_broken {
-            PrintMode::Expanded
-        } else {
-            PrintMode::Flat
+    pub(crate) fn start_if(&mut self, group_mode: PrintMode, group_id: Option<GroupId>) {
+        let mode = match group_mode {
+            PrintMode::Expanded => PrintMode::Expanded,
+            PrintMode::Flat => PrintMode::Flat,
         };
         self.tag(Tag::StartConditionalContent(
             Condition::new(mode).with_group_id(group_id),
@@ -446,14 +445,14 @@ impl<'w, 'f> Writer<'w, 'f> {
 
     /// `ifBreak(softline, "", { groupId })`
     pub(crate) fn softline_if_break(&mut self, group_id: GroupId) {
-        self.start_if(true, Some(group_id));
+        self.start_if(PrintMode::Expanded, Some(group_id));
         self.softline();
         self.end_if();
     }
 
     /// `ifBreak(text)`
     pub(crate) fn token_if_break(&mut self, text: &'static str) {
-        self.start_if(true, None);
+        self.start_if(PrintMode::Expanded, None);
         self.token(text);
         self.end_if();
     }

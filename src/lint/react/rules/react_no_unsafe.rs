@@ -58,18 +58,18 @@ impl Rule for NoUnsafe {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
-        if (is_oxlint && !is_jsx(file))
+        let tool = file.language().tool();
+        if (tool == Tool::Oxlint && !is_jsx(file))
             || !(file.mentions_any(&UNSAFE_METHODS) || self.check_aliases && file.mentions_any(&ALIASES))
         {
             return None;
         }
         // oxlint doesn't accept `"detect"` and has no default version. It checks the aliases regardless of the version.
-        let check_unsafe_prefix = match is_oxlint {
-            true => supports_unsafe_lifecycle_prefix(file),
-            false => get_react_version_from_context(file) >= (16, 3, 0),
+        let check_unsafe_prefix = match tool {
+            Tool::Oxlint => supports_unsafe_lifecycle_prefix(file),
+            Tool::Eslint => get_react_version_from_context(file) >= (16, 3, 0),
         };
-        (is_oxlint || check_unsafe_prefix).then(|| State {
+        (tool == Tool::Oxlint || check_unsafe_prefix).then(|| State {
             check_unsafe_prefix,
             parent_component: AncestorMemo::default(),
             in_es5_component: AncestorMemo::default(),
@@ -80,7 +80,7 @@ impl Rule for NoUnsafe {
 
     fn member<'a>(&self, member: Member<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint only checks methods.
-        if !cx.language().is_oxlint || as_method_definition(Node::Member(member)).is_some() {
+        if !cx.language().is_oxlint() || as_method_definition(Node::Member(member)).is_some() {
             self.check(Node::Member(member), member.key(), cx);
         }
     }
@@ -95,7 +95,7 @@ impl Rule for NoUnsafe {
 impl NoUnsafe {
     /// `property` is a class member or an object literal property.
     fn check<'a>(&self, property: Node<'a>, key: Option<Key<'a>>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // Upstream reads `key.name`, so `[a]` and `#a` are both `a`, and `"a"` has no name.
         let name = if is_oxlint { key.and_then(static_name).map(Name::bytes) } else { get_property_name(property) };
         let Some((method, new_method)) = name.and_then(|it| Some((it, self.new_method(it, cx)?))) else {

@@ -152,7 +152,7 @@ pub fn is_strict_mode<'a>(scope: Scope<'a>, file: &'a File<'a>) -> bool {
 /// port does that, and so did the rule before ESLint 10. ESLint 8 configurations only have `Promise` if `env` enables
 /// it.
 pub fn checks_name_only(language: &LanguageOptions) -> bool {
-    language.is_oxlint || language.eslint_major < 10
+    language.is_oxlint() || language.eslint_major < 10
 }
 
 /// [`is_global_reference`] for such a rule. Where it [`checks_name_only`], any `e` counts, because the caller has

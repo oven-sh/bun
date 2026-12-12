@@ -20,7 +20,7 @@ mod value_parser;
 use self::doc::Doc;
 use self::memo::Memo;
 use self::sink::Sink;
-use crate::options::{EmbeddedLanguageFormatting, QuoteStyle, TrailingCommas};
+use crate::options::{EmbeddedLanguageFormatting, Flavor, QuoteStyle, TrailingCommas};
 use crate::pragma::BeforeParsing;
 use crate::range::Offsets;
 use crate::stack::Stack;
@@ -338,14 +338,22 @@ fn parse_and_print<'o>(
             is_original_text: matches!(blanked, Cow::Borrowed(_)),
             extra: &tree.extra,
             syntax: parser,
-            is_oxfmt: options.flavor.is_oxfmt(),
+            flavor: if options.flavor.is_oxfmt() {
+                Flavor::Oxfmt
+            } else {
+                Flavor::Prettier
+            },
             rejection: Default::default(),
             stack: Stack::for_tree(),
             convertible_sets: Default::default(),
         },
         single_quote: matches!(options.quote_style, QuoteStyle::Single),
         trailing_comma: !matches!(options.trailing_commas, TrailingCommas::None),
-        is_oxfmt: options.flavor.is_oxfmt(),
+        flavor: if options.flavor.is_oxfmt() {
+            Flavor::Oxfmt
+        } else {
+            Flavor::Prettier
+        },
         is_html_style_attribute: options.in_html.is_style_attribute,
         tailwind: options.tailwind.clone(),
         value_stack: Vec::new(),

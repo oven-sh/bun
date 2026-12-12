@@ -687,9 +687,16 @@ const LONG_OPERATORS: [&[u8]; 28] = [
     b"**", b"<<", b"?.",
 ];
 
+/// `LanguageVariant`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LanguageVariant {
+    Standard,
+    Jsx,
+}
+
 /// `Scan`: the end of the token that starts at `at`. A template ends at its first `${`, and a `/`
 /// is never a regular expression.
-pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
+pub fn token_end(text: &[u8], at: usize, variant: LanguageVariant) -> usize {
     let Some(&first) = text.get(at) else {
         return at.min(text.len());
     };
@@ -700,7 +707,10 @@ pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
         b'0'..=b'9' => return number_end(text, at),
         b'.' if next_is_digit(at + 1) => return number_end(text, at),
         b'#' => return ident_end(text, at + 1),
-        b'<' if is_jsx && text.get(at + 1) == Some(&b'/') && text.get(at + 2) != Some(&b'*') => {
+        b'<' if variant == LanguageVariant::Jsx
+            && text.get(at + 1) == Some(&b'/')
+            && text.get(at + 2) != Some(&b'*') =>
+        {
             return at + 2;
         }
         b'?' if text.get(at + 1) == Some(&b'.') && next_is_digit(at + 2) => return at + 1,
@@ -1052,7 +1062,15 @@ impl<'a, 's> Spans<'a, 's> {
 
     /// `GetRangeOfTokenAtPosition`
     fn token(self, at: usize) -> usize {
-        token_end(self.text, at, self.is_jsx())
+        token_end(
+            self.text,
+            at,
+            if self.is_jsx() {
+                LanguageVariant::Jsx
+            } else {
+                LanguageVariant::Standard
+            },
+        )
     }
 
     /// `Loc.End()` of a diagnostic stored with `start` and `end` (`hir::Diagnostic::end`).

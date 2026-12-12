@@ -3,6 +3,7 @@
 use super::info::Source;
 use super::oxlint::is_error;
 use super::{Meta, link, linked};
+use crate::format::info::Level;
 use crate::results::{Counts, FileResult};
 use crate::{fs, paths};
 use bun_core::strings;
@@ -115,7 +116,7 @@ fn write_line_with_position(out: &mut Vec<u8>, color: bool, line: &[u8]) {
 struct Row {
     line: Vec<u8>,
     column: Vec<u8>,
-    is_error: bool,
+    level: Level,
     message: Vec<u8>,
     message_len: usize,
     rule: Vec<u8>,
@@ -165,7 +166,11 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
                 Row {
                     line: number(message.line),
                     column: number(message.column),
-                    is_error: message.is_fatal || message.severity == Severity::Error,
+                    level: if message.is_fatal || message.severity == Severity::Error {
+                        Level::Error
+                    } else {
+                        Level::Warning
+                    },
                     message: text.to_vec(),
                     message_len: visible_len(text),
                     link: link(&rule, message, meta),
@@ -174,7 +179,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             })
             .collect();
         let widest = |len: &dyn Fn(&Row) -> usize| rows.iter().map(len).max().unwrap_or(0);
-        let kind_len = |row: &Row| if row.is_error { 5 } else { 7 };
+        let kind_len = |row: &Row| if row.level == Level::Error { 5 } else { 7 };
         let (lines, columns) = (
             widest(&|row| row.line.len()),
             widest(&|row| row.column.len()),
@@ -187,7 +192,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
         let is_padded = padded as u64 <= bun_lint::fix::MAX_STRING_LENGTH;
         let mut text = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            has_errors |= row.is_error;
+            has_errors |= row.level == Level::Error;
             text.clear();
             text.extend_from_slice(b"  ");
             pad(&mut text, lines - row.line.len());
@@ -195,9 +200,9 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             text.extend_from_slice(b"  ");
             text.extend_from_slice(&row.column);
             pad(&mut text, columns - row.column.len() + 2);
-            match row.is_error {
-                true => styled(&mut text, color, &RED, b"error"),
-                false => styled(&mut text, color, &YELLOW, b"warning"),
+            match row.level {
+                Level::Error => styled(&mut text, color, &RED, b"error"),
+                Level::Warning => styled(&mut text, color, &YELLOW, b"warning"),
             }
             pad(&mut text, kinds - kind_len(row) + 2);
             text.extend_from_slice(&row.message);

@@ -9,6 +9,7 @@ use super::order::{PlannedSite, SiteKey, SitePosition};
 use super::plan::{Member, ModuleRef, View};
 use super::wrapped::InnerModuleKind;
 use crate::builtins::table;
+use crate::ir::generated::ModuleRequestKind;
 use crate::known_helpers::{Helper, KnownFunction, KnownReference, Shape as HelperShape};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
@@ -1104,11 +1105,15 @@ impl FileBinder<'_, '_> {
             NamedMember::Binding(binding) => binding,
         };
         self.imports.members.push((member, binding));
-        let is_imported = matches!(stands_for, StandsFor::ImportedNamespace(_));
+        let request_kind = if matches!(stands_for, StandsFor::ImportedNamespace(_)) {
+            ModuleRequestKind::Import
+        } else {
+            ModuleRequestKind::Require
+        };
         let accessed = AccessedModule {
             module,
             name,
-            is_imported,
+            request_kind,
         };
         self.imports.accessed.push((member, accessed));
         if is_callee(hir, bound, member) {
@@ -1117,7 +1122,7 @@ impl FileBinder<'_, '_> {
                     module: owner,
                     name,
                 } if is_exports => self.imports.called_members.push((module, owner, name)),
-                _ if is_imported && self.is_commonjs(module) => {
+                _ if request_kind == ModuleRequestKind::Import && self.is_commonjs(module) => {
                     self.imports.called_namespace_members.push((module, name));
                 }
                 _ => {}

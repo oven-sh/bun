@@ -12,6 +12,8 @@ use crate::bind::{
     Decl, Flow, FlowId, FlowTarget, FnOwner, MAX_FLOW_DEPTH, MemberOwner, Parent, PatParent,
     SymbolId, UNREACHABLE, entered_clauses,
 };
+use crate::check::relate::RelationSide;
+use crate::check::services::SignatureKind;
 use crate::util::{FxHashSet, SharedSort};
 use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
@@ -2927,7 +2929,7 @@ impl<'p, 's> Checker<'p, 's> {
         reference: &Reference,
         len: usize,
         e: ExprId,
-        is_source: bool,
+        side: RelationSide,
     ) -> bool {
         let file = reference.file;
         let hir = self.hir(file);
@@ -2935,16 +2937,17 @@ impl<'p, 's> Checker<'p, 's> {
         loop {
             // At this point the reference is an assignment, which is only looked through in the
             // target.
-            if !is_source && remaining == reference.assigned {
+            if side == RelationSide::Target && remaining == reference.assigned {
                 return false;
             }
             // At this point it's an access, not a `satisfies`, which is only looked through in the
             // source.
-            let is_access = remaining != 0 && !(is_source && remaining == reference.satisfies);
+            let is_access = remaining != 0
+                && !(side == RelationSide::Source && remaining == reference.satisfies);
             match hir.checked_kind(at) {
                 ExprKind::NonNull(x) => at = x,
-                ExprKind::Assign { target, .. } if !is_source => at = target,
-                ExprKind::Satisfies { expr, .. } if is_source => at = expr,
+                ExprKind::Assign { target, .. } if side == RelationSide::Target => at = target,
+                ExprKind::Satisfies { expr, .. } if side == RelationSide::Source => at = expr,
                 ExprKind::Binary {
                     op: BinOp::Comma,
                     right,
@@ -2964,14 +2967,15 @@ impl<'p, 's> Checker<'p, 's> {
                     if !is_access {
                         return false;
                     }
-                    let source = if is_source {
-                        self.literal_key(file, index)
-                    } else {
-                        self.name_of_step(reference, remaining - 1)
+                    let source = match side {
+                        RelationSide::Source => self.literal_key(file, index),
+                        RelationSide::Target => self.name_of_step(reference, remaining - 1),
                     };
                     let target = match source {
                         None => None,
-                        Some(_) if is_source => self.name_of_step(reference, remaining - 1),
+                        Some(_) if side == RelationSide::Source => {
+                            self.name_of_step(reference, remaining - 1)
+                        }
                         Some(_) => self.literal_key(file, index),
                     };
                     let is_same_key = if target.is_some() {
@@ -2990,7 +2994,7 @@ impl<'p, 's> Checker<'p, 's> {
                     at = obj;
                 }
                 _ if remaining != 0 => return false,
-                _ if is_source && reference.satisfies == 0 => return false,
+                _ if side == RelationSide::Source && reference.satisfies == 0 => return false,
                 ExprKind::Ident(name) => {
                     return reference.root == self.root_of_identifier(file, at, name);
                 }
@@ -3005,7 +3009,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isMatchingReference(reference, e)`
     pub(super) fn matches(&mut self, reference: &Reference, e: ExprId) -> bool {
-        self.matches_prefix(reference, reference.path.len(), e, false)
+        self.matches_prefix(reference, reference.path.len(), e, RelationSide::Target)
     }
 
     /// True if an entry of `flow_loops` pushed when `stack` had `depth` frames is on
@@ -3125,7 +3129,7 @@ impl<'p, 's> Checker<'p, 's> {
         let shortest = len - reference.accesses;
         while len > shortest {
             len -= 1;
-            if self.matches_prefix(reference, len, e, false) {
+            if self.matches_prefix(reference, len, e, RelationSide::Target) {
                 return true;
             }
         }
@@ -3140,8 +3144,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `optionalChainContainsReference(source, reference)`, where `source` is `e` without its
     /// parentheses. True if `e` is `reference?.a.b`, so if `e` has a value, so does the reference.
     fn optional_chain_contains(&mut self, reference: &Reference, e: ExprId) -> bool {
-        optional_chain_links(self.hir(reference.file), e)
-            .any(|link| self.matches_prefix(reference, reference.path.len(), link, true))
+        optional_chain_links(self.hir(reference.file), e).any(|link| {
+            self.matches_prefix(reference, reference.path.len(), link, RelationSide::Source)
+        })
     }
 
     /// Returns `e` as an access to a discriminant property of the reference, if it is one.
@@ -4934,9 +4939,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let constructor = self.get_type_of_expression(file, identifier);
         // `isFunctionType`, `isConstructorType`
-        let is_function =
-            self.is_object_type(constructor) && !self.signatures(constructor, false).is_empty();
-        if !is_function && self.signatures(constructor, true).is_empty() {
+        let is_function = self.is_object_type(constructor)
+            && !self.signatures(constructor, SignatureKind::Call).is_empty();
+        if !is_function
+            && self
+                .signatures(constructor, SignatureKind::Construct)
+                .is_empty()
+        {
             return ty;
         }
         let Some(candidate) = self.type_of_property(constructor, known::prototype) else {
@@ -5344,7 +5353,7 @@ impl<'p, 's> Checker<'p, 's> {
             return prototype;
         }
         let returns: Vec<TypeId> = self
-            .signatures(constructor, true)
+            .signatures(constructor, SignatureKind::Construct)
             .into_iter()
             .map(|s| {
                 let s = self.erased_sig(s);
@@ -5621,7 +5630,12 @@ impl<'p, 's> Checker<'p, 's> {
         // (`containsMissingType`).
         if reference.accesses != 0
             && self.contains_missing_type(ty)
-            && self.matches_prefix(reference, reference.path.len() - 1, right, false)
+            && self.matches_prefix(
+                reference,
+                reference.path.len() - 1,
+                right,
+                RelationSide::Target,
+            )
         {
             let key = self.get_type_of_expression(file, left);
             if let Some(key) = self.property_name_of_type(key)
@@ -5709,8 +5723,12 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, hir[c].callee)
         {
             let obj = self.reference_candidate(file, obj);
-            if self.matches_prefix(reference, reference.path.len() - 1, obj, false)
-                && self.atoms().bytes(name) == b"hasOwnProperty"
+            if self.matches_prefix(
+                reference,
+                reference.path.len() - 1,
+                obj,
+                RelationSide::Target,
+            ) && self.atoms().bytes(name) == b"hasOwnProperty"
                 && hir[c].args.len() == 1
                 && let Some(last) = self.name_of_step(reference, reference.path.len() - 1)
                 && let ExprKind::String(text) = hir[hir.id_at(hir[c].args, 0)].kind
@@ -10448,7 +10466,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn says_what_its_argument_is(&mut self, function: TypeId) -> bool {
-        let [only] = self.signatures(function, false)[..] else {
+        let [only] = self.signatures(function, SignatureKind::Call)[..] else {
             return false;
         };
         (self.sig_predicate(only)).is_some_and(|predicate| !predicate.asserts)
@@ -11452,7 +11470,7 @@ impl<'p, 's> Checker<'p, 's> {
         func_type: TypeId,
         required_resolution: &mut bool,
     ) -> Option<SigId> {
-        let sigs = self.signatures(func_type, false);
+        let sigs = self.signatures(func_type, SignatureKind::Call);
         let sig = match sigs[..] {
             [only] if self.sig_type_params(only).is_empty() => only,
             _ => {
@@ -12217,7 +12235,12 @@ impl<'p, 's> Checker<'p, 's> {
             && walk
                 .declared
                 .is_some_and(|declared| self.contains_missing_type(declared))
-            && self.matches_prefix(reference, reference.path.len() - 1, object, false)
+            && self.matches_prefix(
+                reference,
+                reference.path.len() - 1,
+                object,
+                RelationSide::Target,
+            )
     }
 
     /// `narrowType` by the test `e` for the access of `walk`, which nothing has narrowed: true if

@@ -2,6 +2,7 @@
 
 use super::program::{Bound, Id, Op, Program, Run, TypeSet};
 use crate::estree::NodeType;
+use crate::selector::program::Reach;
 
 /// The results of ESLint's `analyzeParsedSelector`.
 #[derive(Default)]
@@ -203,14 +204,15 @@ pub(super) fn optimize(program: &mut Program) {
                 }
             }
             Op::Has { selectors, .. } => {
-                let is_about_children = selectors.of(&program.lists).iter().all(|&it| {
+                let reach = if selectors.of(&program.lists).iter().all(|&it| {
                     matches!(program.ops.get(it as usize), Some(&Op::Child(left, _))
                         if matches!(program.ops.get(left as usize), Some(Op::ExactNode)))
-                });
-                program.ops[id] = Op::Has {
-                    selectors,
-                    is_about_children,
+                }) {
+                    Reach::Children
+                } else {
+                    Reach::Descendants
                 };
+                program.ops[id] = Op::Has { selectors, reach };
             }
             _ => {}
         }

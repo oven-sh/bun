@@ -25,6 +25,8 @@ use crate::bin_real;
 use crate::bun_fs;
 use crate::bun_progress::NodeId;
 use crate::cache_publish::{RenameError, RenameRetry};
+use crate::isolated_install::symlinker::LinkForm;
+use crate::isolated_install::symlinker::Strategy;
 use crate::lockfile::package;
 use crate::lockfile_real::package::PackageColumns as _;
 use crate::package_install::{
@@ -1821,8 +1823,17 @@ impl<'a> Installer<'a> {
     pub(crate) fn link_to_hidden_node_modules(&self, entry_id: StoreEntryId) {
         for name in self.hidden_hoist_names(entry_id) {
             let (store, lockfile) = (self.store, self.lockfile());
-            let _ =
-                Self::link_hidden_name(store, lockfile, entry_id, name, self.is_new_bun_modules);
+            let _ = Self::link_hidden_name(
+                store,
+                lockfile,
+                entry_id,
+                name,
+                if self.is_new_bun_modules {
+                    Strategy::ExpectMissing
+                } else {
+                    Strategy::ExpectExisting
+                },
+            );
         }
     }
 
@@ -1832,7 +1843,7 @@ impl<'a> Installer<'a> {
         lockfile: &Lockfile,
         entry_id: StoreEntryId,
         name: &[u8],
-        is_new_bun_modules: bool,
+        strategy: Strategy,
     ) -> sys::Result<bool> {
         let pkg_id = store.ids(entry_id).pkg_id;
         let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
@@ -1860,23 +1871,21 @@ impl<'a> Installer<'a> {
             dest: &dest,
             target: &target,
             // `install_isolated_packages` already removed planted links up to here.
-            real_len: if is_new_bun_modules {
-                dest.len()
-            } else {
-                HIDDEN_NODE_MODULES.len()
+            real_len: match strategy {
+                Strategy::ExpectMissing => dest.len(),
+                Strategy::ExpectExisting => HIDDEN_NODE_MODULES.len(),
             },
             node_modules_len: 0,
             is_behind_link: false,
-            is_absolute: false,
+            form: LinkForm::Relative,
             #[cfg(windows)]
             fallback_junction_target: &full_target,
         };
 
         // symlinks won't exist if node_modules/.bun is new
-        let link_strategy: symlinker::Strategy = if is_new_bun_modules {
-            symlinker::Strategy::ExpectMissing
-        } else {
-            symlinker::Strategy::ExpectExisting
+        let link_strategy: symlinker::Strategy = match strategy {
+            Strategy::ExpectMissing => symlinker::Strategy::ExpectMissing,
+            Strategy::ExpectExisting => symlinker::Strategy::ExpectExisting,
         };
 
         symlinker.ensure_symlink(link_strategy)
@@ -2012,7 +2021,11 @@ impl<'a> Installer<'a> {
                 real_len: if all_real { dest.len() } else { real_len },
                 node_modules_len,
                 is_behind_link,
-                is_absolute: all_absolute || (cfg!(windows) && is_linked && !stays_behind_link),
+                form: if all_absolute || (cfg!(windows) && is_linked && !stays_behind_link) {
+                    LinkForm::Absolute
+                } else {
+                    LinkForm::Relative
+                },
                 #[cfg(windows)]
                 fallback_junction_target: &to,
             };

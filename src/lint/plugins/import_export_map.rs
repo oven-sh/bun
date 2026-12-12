@@ -5,7 +5,7 @@ use crate::import_export_record::{self, Dependency, Entry, ExportRecord, Reexpor
 use crate::import_resolve::{Resolved, Resolvers};
 use crate::import_settings::{DocStyle, Settings};
 use bun_lint::language::Parser;
-use bun_lint::modules::{Modules, Reader};
+use bun_lint::modules::{ModuleSystem, Modules, Reader};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -345,7 +345,9 @@ impl<'a> ExportMaps<'a> {
 
     /// `ExportMapBuilder.get(source, context)`
     pub(crate) fn get(&self, source: &[u8]) -> Option<ExportMap<'a>> {
-        let path = self.resolvers.resolve(self.file, source, false);
+        let path = self
+            .resolvers
+            .resolve(self.file, source, ModuleSystem::Import);
         self.at(path.file()?)
     }
 
@@ -374,7 +376,7 @@ impl<'a> ExportMaps<'a> {
         let from = map.path();
         match self
             .resolvers
-            .resolve_from(self.modules, from, value, false)
+            .resolve_from(self.modules, from, value, ModuleSystem::Import)
         {
             Resolved::File(path) => Some(path),
             Resolved::Nothing | Resolved::Builtin => None,

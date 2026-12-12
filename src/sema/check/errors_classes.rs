@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The results of `getBaseConstructorTypeOfClass` and `getBaseTypes` for a class with an `extends` clause.
 #[derive(Copy, Clone)]
@@ -60,14 +61,14 @@ impl<'p> Checker<'p, '_> {
             self.check_base_type_accessibility(file, c, static_base_type);
             if self.is_type_variable(constructor) {
                 let static_type = self.type_of_symbol(sym);
-                let own = self.signatures(static_type, true);
+                let own = self.signatures(static_type, SignatureKind::Construct);
                 let (start, end) = self.error_range_of_class(file, c);
                 let at = (file, start, end);
                 if !self.is_mixin_constructor_type(&own) {
                     self.error_at(at, 2545, &[]);
                 } else if !class.flags.contains(Flags::ABSTRACT)
                     && self
-                        .signatures(constructor, true)
+                        .signatures(constructor, SignatureKind::Construct)
                         .iter()
                         .any(|&sig| self.is_abstract_signature(sig))
                 {
@@ -177,7 +178,7 @@ impl<'p> Checker<'p, '_> {
     /// `checkBaseTypeAccessibility`: TS2675. A class with a private constructor can only be extended inside its own
     /// declaration.
     fn check_base_type_accessibility(&mut self, file: FileId, c: ClassId, apparent: TypeId) {
-        let sigs = self.signatures(apparent, true);
+        let sigs = self.signatures(apparent, SignatureKind::Construct);
         let hir = self.hir(file);
         if let Some((_, class)) =
             self.constructor_accessibility_error(file, hir[c].extends, &sigs, Flags::PRIVATE)

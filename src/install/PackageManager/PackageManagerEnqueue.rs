@@ -43,6 +43,7 @@ use bun_install::{
     PackageID, PackageNameHash, PatchTask, Repository, Resolution, TaskCallbackContext,
     invalid_package_id,
 };
+use bun_install_types::resolver_hooks::Requirement;
 
 #[inline]
 fn verbose_install() -> bool {
@@ -308,22 +309,31 @@ fn enqueue_download(
         return Err(ForTarballError::AlreadyFailed);
     }
     if this.options.offline == OfflineMode::Offline {
-        let is_required = !is_asked_by_linker(&task_context)
-            && this.is_package_required(dependency_id, package_id);
-        offline_miss(this, task_id, "", name, is_required);
+        let requirement = if !is_asked_by_linker(&task_context)
+            && this.is_package_required(dependency_id, package_id)
+        {
+            Requirement::Required
+        } else {
+            Requirement::Optional
+        };
+        offline_miss(this, task_id, "", name, requirement);
         return Err(ForTarballError::Offline);
     }
     if !push_task_callback(this, task_id, task_context) {
         return Ok(());
     }
 
-    let is_required = this.is_package_required(dependency_id, package_id);
+    let requirement = if this.is_package_required(dependency_id, package_id) {
+        Requirement::Required
+    } else {
+        Requirement::Optional
+    };
     let package = *this.lockfile.packages.get(package_id as usize);
     if let Some(task) = run_tasks::generate_network_task_for_tarball(
         this,
         task_id,
         github_url.as_deref(),
-        is_required,
+        requirement,
         Task::Subject::Package {
             id: package_id,
             reached_by: dependency_id,
@@ -382,7 +392,11 @@ fn enqueue_git_for_checkout(
     let clone_id = Task::Id::for_git_clone(url);
     let checkout_id = Task::Id::for_git_checkout(url, this.lockfile.str(&repository.resolved));
     let is_cloned = this.git_repositories.contains_key(&clone_id);
-    let is_required = is_cloned || this.is_package_required(dependency_id, package_id);
+    let requirement = if is_cloned || this.is_package_required(dependency_id, package_id) {
+        Requirement::Required
+    } else {
+        Requirement::Optional
+    };
     // --offline: decide before any queue registration, so an optional miss leaves
     // nothing behind and a later required edge still reaches the report
     if !is_cloned
@@ -390,7 +404,11 @@ fn enqueue_git_for_checkout(
             this,
             clone_id,
             alias,
-            is_required && !is_asked_by_linker(&task_context),
+            if requirement == Requirement::Required && !is_asked_by_linker(&task_context) {
+                Requirement::Required
+            } else {
+                Requirement::Optional
+            },
         )
     {
         return Err(ForTarballError::Offline);
@@ -420,7 +438,7 @@ fn enqueue_git_for_checkout(
             package_id,
         });
 
-        if !this.has_created_network_task(clone_id, is_required) {
+        if !this.has_created_network_task(clone_id, requirement) {
             let task = enqueue_git_clone(this, clone_id, alias, &repository);
             this.enqueue_git_task(task);
         }
@@ -469,7 +487,7 @@ fn report_failed_download_as_required(
     {
         return;
     }
-    let _ = this.has_created_network_task(task_id, true);
+    let _ = this.has_created_network_task(task_id, Requirement::Required);
     if this.options.log_level.is_silent() {
         return;
     }
@@ -496,11 +514,11 @@ pub(crate) fn offline_miss(
     task_id: Task::Id,
     what: &str,
     name: SemverString,
-    is_required: bool,
+    requirement: Requirement,
 ) {
-    if is_required && !this.network_task_has_failed(task_id) {
+    if requirement == Requirement::Required && !this.network_task_has_failed(task_id) {
         // reserve + mark failed so later dependents take the already-failed path
-        let _ = this.has_created_network_task(task_id, true);
+        let _ = this.has_created_network_task(task_id, Requirement::Required);
         this.mark_network_task_failed(task_id);
         this.log.add_error_fmt(
             None,
@@ -519,7 +537,7 @@ fn offline_git_miss(
     this: &mut PackageManager,
     clone_id: Task::Id,
     name: SemverString,
-    is_required: bool,
+    requirement: Requirement,
 ) -> bool {
     if this.options.offline != OfflineMode::Offline {
         return false;
@@ -528,11 +546,11 @@ fn offline_git_miss(
     if is_folder_in_cache(this, &folder) {
         return false;
     }
-    if !is_required {
+    if requirement == Requirement::Optional {
         // let a later required edge on the same repository report it
         let _ = this.network_dedupe_map.remove(&clone_id);
     }
-    offline_miss(this, clone_id, "git repository for ", name, is_required);
+    offline_miss(this, clone_id, "git repository for ", name, requirement);
     true
 }
 
@@ -834,7 +852,7 @@ fn enqueue_manifest_download(
     task_id: Task::Id,
     name: &[u8],
     cached: Option<&Npm::PackageManifest>,
-    is_optional: bool,
+    requirement: Requirement,
 ) -> crate::Result<()> {
     // How an earlier request for this manifest failed no longer matters.
     let _ = this.manifest_failures.remove(&task_id);
@@ -847,7 +865,7 @@ fn enqueue_manifest_download(
         name,
         this.scope_for_package_name(name),
         cached,
-        is_optional,
+        requirement,
         this.options.minimum_release_age_ms.is_some(),
     );
     if let Err(err) = built {
@@ -867,7 +885,7 @@ fn enqueue_manifest_download(
 fn refetch_stale_manifest(
     this: &mut PackageManager,
     name: &[u8],
-    is_optional: bool,
+    requirement: Requirement,
 ) -> crate::Result<bool> {
     use crate::network_task::ManifestOrigin;
     if this.options.offline == OfflineMode::Offline {
@@ -886,7 +904,7 @@ fn refetch_stale_manifest(
             bstr::BStr::new(name)
         );
     }
-    enqueue_manifest_download(this, task_id, name, None, is_optional)?;
+    enqueue_manifest_download(this, task_id, name, None, requirement)?;
     Ok(true)
 }
 
@@ -1137,7 +1155,7 @@ fn prefetch_manifest(
 
     let task_id = Task::Id::for_manifest(name);
     // Not required: only a dependency that is being resolved can say that the install needs it.
-    if this.has_created_network_task(task_id, false) {
+    if this.has_created_network_task(task_id, Requirement::Optional) {
         return if this.manifest_failures.contains_key(&task_id) {
             ManifestState::Unavailable
         } else {
@@ -1151,7 +1169,7 @@ fn prefetch_manifest(
         );
     }
     let log_mark = this.log.msgs.len();
-    match enqueue_manifest_download(this, task_id, name, cached.as_ref(), true) {
+    match enqueue_manifest_download(this, task_id, name, cached.as_ref(), Requirement::Optional) {
         Ok(()) => ManifestState::Requested(task_id),
         // The dependency that needs the manifest makes the request again and reports the error.
         Err(_) => {
@@ -1894,7 +1912,11 @@ pub(crate) fn bind_row(
         let name = bun_fmt::for_terminal(bstr::BStr::new(invalid_name));
         add_error_or_warning(
             this.log,
-            dependency.behavior.is_required(),
+            if dependency.behavior.is_required() {
+                Requirement::Required
+            } else {
+                Requirement::Optional
+            },
             format_args!("invalid dependency name \"{name}\""),
         );
         return Ok(Row::Done);
@@ -1975,7 +1997,14 @@ pub(crate) fn bind_row(
 
                     debug_assert!(task_id.get() != 0);
 
-                    if this.has_created_network_task(task_id, dependency.behavior.is_required()) {
+                    if this.has_created_network_task(
+                        task_id,
+                        if dependency.behavior.is_required() {
+                            Requirement::Required
+                        } else {
+                            Requirement::Optional
+                        },
+                    ) {
                         if this.manifest_failures.contains_key(&task_id) {
                             report_manifest_failure(this, task_id, id, dependency, &name_str);
                             return Ok(Row::Done);
@@ -2106,7 +2135,11 @@ pub(crate) fn bind_row(
                         task_id,
                         &name_str,
                         loaded_manifest.as_ref(),
-                        dependency.behavior.is_optional(),
+                        if dependency.behavior.is_optional() {
+                            Requirement::Optional
+                        } else {
+                            Requirement::Required
+                        },
                     )?;
                     return Ok(wait_for(this, task_id));
                 }
@@ -2205,9 +2238,14 @@ fn bind_row_without_manifest(
                             return Ok(());
                         }
 
-                        if this
-                            .has_created_network_task(commit_id, dependency.behavior.is_required())
-                        {
+                        if this.has_created_network_task(
+                            commit_id,
+                            if dependency.behavior.is_required() {
+                                Requirement::Required
+                            } else {
+                                Requirement::Optional
+                            },
+                        ) {
                             return Ok(());
                         }
 
@@ -2236,7 +2274,14 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
 
-                if this.has_created_network_task(checkout_id, dependency.behavior.is_required()) {
+                if this.has_created_network_task(
+                    checkout_id,
+                    if dependency.behavior.is_required() {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    },
+                ) {
                     return Ok(());
                 }
 
@@ -2258,10 +2303,26 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
 
-                if this.has_created_network_task(clone_id, dependency.behavior.is_required()) {
+                if this.has_created_network_task(
+                    clone_id,
+                    if dependency.behavior.is_required() {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    },
+                ) {
                     return Ok(());
                 }
-                if offline_git_miss(this, clone_id, alias, dependency.behavior.is_required()) {
+                if offline_git_miss(
+                    this,
+                    clone_id,
+                    alias,
+                    if dependency.behavior.is_required() {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    },
+                ) {
                     return Ok(());
                 }
 
@@ -2311,14 +2372,18 @@ fn bind_row_without_manifest(
                 return Ok(());
             }
 
-            let is_required = requires_local_target(this, id, dependency);
-            if !is_required && !this.options.log_level.is_verbose() {
+            let requirement = if requires_local_target(this, id, dependency) {
+                Requirement::Required
+            } else {
+                Requirement::Optional
+            };
+            if requirement == Requirement::Optional && !this.options.log_level.is_verbose() {
                 return Ok(());
             }
             if is_link_path {
                 add_error_or_warning(
                     this.log,
-                    is_required,
+                    requirement,
                     format_args!(
                         "directory \"{}\" not found for linked dependency \"{}\"",
                         bun_fmt::escape_control_chars(this.lockfile.str(target)),
@@ -2328,7 +2393,7 @@ fn bind_row_without_manifest(
             } else if dependency_tag == dependency::version::Tag::Workspace {
                 run_tasks::add_error_or_warning_pretty!(
                     this.log,
-                    is_required,
+                    requirement == Requirement::Required,
                     "Workspace dependency \"{}\" not found\n\nSearched in <b>{}<r>\n\nWorkspace documentation: https://bun.com/docs/install/workspaces\n\n",
                     bstr::BStr::new(this.lockfile.str(&name)),
                     PackageWorkspaceSearchPathFormatter {
@@ -2344,7 +2409,7 @@ fn bind_row_without_manifest(
             } else {
                 run_tasks::add_error_or_warning_pretty!(
                     this.log,
-                    is_required,
+                    requirement == Requirement::Required,
                     "Package \"{}\" is not linked\n\nTo install a linked package:\n   <cyan>bun link my-pkg-name-from-package-json<r>\n\nTip: the package name is from package.json, which can differ from the folder name.\n\n",
                     bstr::BStr::new(this.lockfile.str(&name)),
                 );
@@ -2408,7 +2473,14 @@ fn bind_row_without_manifest(
                     this.exit_or_log(&why);
                     return Ok(());
                 }
-                if !this.has_created_network_task(task_id, dependency.behavior.is_required()) {
+                if !this.has_created_network_task(
+                    task_id,
+                    if dependency.behavior.is_required() {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    },
+                ) {
                     let task = enqueue_local_tarball(
                         this,
                         task_id,
@@ -2425,7 +2497,11 @@ fn bind_row_without_manifest(
                 this,
                 task_id,
                 github_url.as_deref(),
-                dependency.behavior.is_required(),
+                if dependency.behavior.is_required() {
+                    Requirement::Required
+                } else {
+                    Requirement::Optional
+                },
                 Task::Subject::Dependency(id),
                 &Package {
                     name: dependency.name,
@@ -3156,7 +3232,11 @@ fn tarball_task(
         this,
         task_id,
         None,
-        behavior.is_required(),
+        if behavior.is_required() {
+            Requirement::Required
+        } else {
+            Requirement::Optional
+        },
         Task::Subject::Package {
             id: package.meta.id,
             reached_by: dependency_id,
@@ -3251,7 +3331,15 @@ fn get_or_put_resolved_package_with_find_result(
 
     // A damaged file in the cache is fetched again.
     if !manifest.is_in_bounds(find_result.package) {
-        if refetch_stale_manifest(this, manifest.name(), behavior.is_optional())? {
+        if refetch_stale_manifest(
+            this,
+            manifest.name(),
+            if behavior.is_optional() {
+                Requirement::Optional
+            } else {
+                Requirement::Required
+            },
+        )? {
             return Ok(None);
         }
         return Err(crate::Error::PackageFailedToParse);
@@ -3610,7 +3698,15 @@ fn get_or_put_resolved_package(
                 None => 'instead_of_latest: {
                     // An unmet peer only warns.
                     if !behavior.is_peer()
-                        && refetch_stale_manifest(this, manifest.name(), behavior.is_optional())?
+                        && refetch_stale_manifest(
+                            this,
+                            manifest.name(),
+                            if behavior.is_optional() {
+                                Requirement::Optional
+                            } else {
+                                Requirement::Required
+                            },
+                        )?
                     {
                         return Ok(None);
                     }

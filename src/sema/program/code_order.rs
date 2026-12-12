@@ -1,5 +1,6 @@
 use super::code_load::{AddFile, CodeEntry, LoadKey, ModuleSlots};
 use super::*;
+use crate::resolve::CaseSensitivity;
 
 impl CodeEntry<'_, '_> {
     fn has_code(&self) -> bool {
@@ -174,7 +175,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
         tables.modules.push(None);
         tables.depths.push(u32::MAX);
         tables.found.files.push(FoundFile {
-            path: file_path(path, self.is_case_sensitive, arena),
+            path: file_path(path, self.case_sensitivity, arena),
             is_lib: false,
             package: None,
             first: id,
@@ -204,7 +205,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
         });
         // Where case counts, a path that is spelled otherwise is another file's, so the list of what is loaded tells.
         let mut registered_paths: FxHashSet<&'s [u8]> = FxHashSet::default();
-        if !self.is_case_sensitive {
+        if self.case_sensitivity == CaseSensitivity::Insensitive {
             registered_paths.extend(
                 code_paths
                     .clone()
@@ -212,11 +213,11 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
             );
         }
         let is_code_path = |path: &[u8]| {
-            if self.is_case_sensitive {
+            if self.case_sensitivity == CaseSensitivity::Sensitive {
                 return false;
             }
             let mut buffer = path_buffer_pool::get();
-            let text = to_path_in(path, false, &mut buffer[..]);
+            let text = to_path_in(path, CaseSensitivity::Insensitive, &mut buffer[..]);
             registered_paths.contains(&text[..])
         };
         ahead.skip_code_files(&is_code_path, code_paths.map(|it| it.1), self.entries.len());

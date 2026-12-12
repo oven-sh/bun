@@ -12,6 +12,7 @@ use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use crate::bindgen::{JsHeap, JsLocal};
 use crate::bun_string_jsc;
@@ -20,6 +21,7 @@ use crate::event_loop::EventLoop;
 use crate::generated_bindgen::dom_context::cpp_DomContext;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
+use crate::resolved_source::ModuleSystem;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
 use crate::webcore::DomContext;
@@ -864,6 +866,13 @@ const _: () = {
     impl<T: ?Sized + Sync> AmbiguousIfImpl<u16> for T {}
     let _ = <VirtualMachine as AmbiguousIfImpl<_>>::some_item;
 };
+
+/// The `origin` that Node passes to an `uncaughtException` listener.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrigin {
+    UncaughtException,
+    UnhandledRejection,
+}
 
 impl VirtualMachine {
     /// The current thread's VM: allocated in [`Self::init`], freed once the thread is done with script.
@@ -1787,7 +1796,7 @@ impl VirtualMachine {
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
-        is_rejection: bool,
+        origin: ErrorOrigin,
     ) -> bool {
         // A VM that has stopped (or is being torn down) has nobody to report to; and what a caller took
         // to be an error may be its termination.
@@ -1798,7 +1807,9 @@ impl VirtualMachine {
         // An exception thrown by a Bun.ModuleGraph's module code is that graph's to
         // handle, ahead of the test runner and the thread-wide path. (A rejection
         // re-entering here under --unhandled-rejections=strict/throw was already judged.)
-        if !is_rejection && Bun__ModuleGraph__handleUncaughtException(global_object, err) {
+        if origin == ErrorOrigin::UncaughtException
+            && Bun__ModuleGraph__handleUncaughtException(global_object, err)
+        {
             return true;
         }
 
@@ -1809,7 +1820,10 @@ impl VirtualMachine {
                 let handled = Bun__handleUncaughtException(
                     global_object,
                     err.to_error().unwrap_or(err),
-                    if is_rejection { 1 } else { 0 },
+                    match origin {
+                        ErrorOrigin::UnhandledRejection => 1,
+                        ErrorOrigin::UncaughtException => 0,
+                    },
                 ) > 0;
                 if handled {
                     return true;
@@ -1841,7 +1855,10 @@ impl VirtualMachine {
         let handled = Bun__handleUncaughtException(
             global_object,
             err.to_error().unwrap_or(err),
-            if is_rejection { 1 } else { 0 },
+            match origin {
+                ErrorOrigin::UnhandledRejection => 1,
+                ErrorOrigin::UncaughtException => 0,
+            },
         ) > 0;
         if !handled {
             // `beforeExit` has already been dispatched, so the run is winding
@@ -3558,10 +3575,16 @@ static SHARED_RESOLUTIONS: bun_threading::RwLock<
 > = bun_threading::RwLock::new(None);
 
 impl SharedResolution {
-    pub fn new(directory: &[u8], specifier: &[u8], is_esm: bool) -> Self {
+    pub fn new(directory: &[u8], specifier: &[u8], system: ModuleSystem) -> Self {
         Self(match bun_paths::is_absolute(specifier) {
-            true => [&[u8::from(is_esm)], specifier].concat(),
-            false => [&[u8::from(is_esm)], directory, b"\0", specifier].concat(),
+            true => [&[u8::from(system == ModuleSystem::Esm)], specifier].concat(),
+            false => [
+                &[u8::from(system == ModuleSystem::Esm)],
+                directory,
+                b"\0",
+                specifier,
+            ]
+            .concat(),
         })
     }
 
@@ -3576,7 +3599,7 @@ impl SharedResolution {
         let mut all = SHARED_RESOLUTIONS.write();
         let all = all.get_or_insert_default();
         // `$Bun_defer` requires what it has resolved.
-        let itself = all.entry(Self::new(b"", path, false).0);
+        let itself = all.entry(Self::new(b"", path, ModuleSystem::CommonJs).0);
         let path = *itself.or_insert_with(|| Box::leak(path.into()));
         all.insert(self.0, path);
     }
@@ -3731,11 +3754,11 @@ impl VirtualMachine {
     pub fn tls_config(
         &self,
         given: bun_http::ssl_config::Builder,
-        is_server: bool,
+        role: TlsRole,
     ) -> bun_http::ssl_config::SSLConfig {
         let reject_unauthorized = given
             .reject_unauthorized
-            .unwrap_or_else(|| is_server || self.get_tls_reject_unauthorized());
+            .unwrap_or_else(|| role == TlsRole::Server || self.get_tls_reject_unauthorized());
         given.build(
             reject_unauthorized,
             self.tls_default_ciphers(),
@@ -3939,7 +3962,7 @@ impl VirtualMachine {
             if let Err(e) = r {
                 let exc = global_object.take_exception(e);
                 // `exc` is already the exception's value; report it directly.
-                let _ = this.uncaught_exception(global_object, exc, false);
+                let _ = this.uncaught_exception(global_object, exc, ErrorOrigin::UncaughtException);
             }
         };
 
@@ -3975,7 +3998,11 @@ impl VirtualMachine {
             }
             Mode::Strict => {
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                let _ = self.uncaught_exception(global_object, wrapped, true);
+                let _ = self.uncaught_exception(
+                    global_object,
+                    wrapped,
+                    ErrorOrigin::UnhandledRejection,
+                );
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
@@ -3989,7 +4016,8 @@ impl VirtualMachine {
                     return;
                 }
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                if self.uncaught_exception(global_object, wrapped, true) {
+                if self.uncaught_exception(global_object, wrapped, ErrorOrigin::UnhandledRejection)
+                {
                     drain(self);
                     return;
                 }
@@ -4413,7 +4441,7 @@ impl VirtualMachine {
         ret: &mut ResolveFunctionResult<'r>,
         specifier: &'r [u8],
         source: &[u8],
-        is_esm: bool,
+        system: ModuleSystem,
         is_a_file_path: bool,
         global_cache: bun_resolver::GlobalCache,
     ) -> crate::CrateResult<()> {
@@ -4484,7 +4512,7 @@ impl VirtualMachine {
             && self.commonjs_custom_extensions.get().len() == 0
             && bun_paths::is_absolute(source_to_use);
         let shared =
-            is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, is_esm));
+            is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, system));
         if let Some(path) = shared.as_ref().and_then(SharedResolution::get) {
             (ret.path, ret.query_string) = (path, query_string);
             return Ok(());
@@ -4497,10 +4525,9 @@ impl VirtualMachine {
         let bust_dir_cache =
             |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
         let result: bun_resolver::Result = loop {
-            let import_kind = if is_esm {
-                bun_ast::ImportKind::Stmt
-            } else {
-                bun_ast::ImportKind::Require
+            let import_kind = match system {
+                ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
+                ModuleSystem::CommonJs => bun_ast::ImportKind::Require,
             };
             match self.transpiler.with_mut(|t| {
                 t.resolver.resolve_and_auto_install(
@@ -4825,7 +4852,11 @@ impl VirtualMachine {
             &mut result,
             specifier_utf8.slice(),
             normalize_source(source_utf8.slice()),
-            mode.is_esm(),
+            if mode.is_esm() {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
             IS_A_FILE_PATH,
             global_cache,
         );

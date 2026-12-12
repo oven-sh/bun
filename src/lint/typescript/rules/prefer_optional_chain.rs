@@ -341,7 +341,7 @@ impl Comparer {
                 }
                 // tsgolint's `isNodePrefixOf`: `(a as T) && (a as T).b`
                 let is_assertion_for_tsgolint = matches!(type_a, EsType::As | EsType::TypeAssertion)
-                    && a.expr().file().language().is_oxlint;
+                    && a.expr().file().language().is_oxlint();
                 if must_be_equal
                     || !(is_assertion_for_tsgolint
                         || matches!(
@@ -505,7 +505,7 @@ impl Comparer {
                     }
             }
             // tsgolint's `areNodesStructurallyEqual` doesn't compare the types.
-            (K::As { expr: a, .. }, K::As { expr: b, .. }) if a.file().language().is_oxlint => {
+            (K::As { expr: a, .. }, K::As { expr: b, .. }) if a.file().language().is_oxlint() => {
                 self.is_equal_in_cast(a, b)
             }
             (K::As { expr: a, ty: type_a }, K::As { expr: b, ty: type_b })
@@ -906,7 +906,7 @@ impl PreferOptionalChain {
             return false;
         }
         // tsgolint checks the options once per chain, in `tsgolint_should_skip_by_type`.
-        let is_oxlint = node.file().language().is_oxlint;
+        let is_oxlint = node.file().language().is_oxlint();
         union_constituents(ty).iter().all(|ty| {
             intersection_constituents(ty).iter().all(|part| {
                 let flags = get_type_flags(part);
@@ -950,7 +950,7 @@ impl PreferOptionalChain {
                 return Operand::Invalid;
             };
             // `typeof window === 'undefined'`, which tsgolint accepts.
-            if !operand.file().language().is_oxlint
+            if !operand.file().language().is_oxlint()
                 && let ExprKind::Ident(name) = argument.kind()
                 && is_reference_to_global_function(name, argument)
             {
@@ -988,7 +988,7 @@ impl PreferOptionalChain {
             (true, false) => (left, right, Yoda::No),
             (false, true) => (right, left, Yoda::Yes),
             // tsgolint 7.0 skips it because the fix would change when the other side is evaluated.
-            (true, true) if operand.file().language().is_oxlint => return Operand::Invalid,
+            (true, true) if operand.file().language().is_oxlint() => return Operand::Invalid,
             (true, true) => (left, right, Yoda::Unknown),
             (false, false) => return Operand::Invalid,
         };
@@ -1003,7 +1003,7 @@ impl PreferOptionalChain {
 
     /// `gatherLogicalOperands` for one operand of `operator`.
     fn get_operand<'a>(&self, operator: BinOp, operand: Expr<'a>, are_more_operands: bool) -> Operand<'a> {
-        let is_oxlint = operand.file().language().is_oxlint;
+        let is_oxlint = operand.file().language().is_oxlint();
         // tsgolint's `parseOperand`: `(a || b).c && (a || b).c.d`
         if is_oxlint
             && matches!(
@@ -1298,18 +1298,18 @@ fn tsgolint_is_or_chain_comparison_safe(comparison_value: Expr, comparison_type:
 
 /// `isValidAndLastChainOperand`, `isValidOrLastChainOperand`
 fn is_valid_last_chain_operand(operator: BinOp, comparison_value: Expr, comparison_type: ComparisonType) -> bool {
-    let is_oxlint = comparison_value.file().language().is_oxlint;
-    if operator == BinOp::Or && is_oxlint {
+    let tool = comparison_value.file().language().tool();
+    if operator == BinOp::Or && tool == Tool::Oxlint {
         return tsgolint_is_or_chain_comparison_safe(comparison_value, comparison_type);
     }
     // tsgolint's `isSafeTrailingComparisonValue` uses the type unchanged and treats `void` as `undefined`.
-    let (ty, maybe_undefined, undefined) = match is_oxlint {
-        true => (
+    let (ty, maybe_undefined, undefined) = match tool {
+        Tool::Oxlint => (
             comparison_value.ty(),
             TypeFlags::ANY | TypeFlags::UNKNOWN | TypeFlags::UNDEFINED | TypeFlags::VOID,
             TypeFlags::UNDEFINED | TypeFlags::VOID,
         ),
-        false => (get_constrained_type_at_location(comparison_value), MAYBE_UNDEFINED_FLAGS, TypeFlags::UNDEFINED),
+        Tool::Eslint => (get_constrained_type_at_location(comparison_value), MAYBE_UNDEFINED_FLAGS, TypeFlags::UNDEFINED),
     };
     let types = union_constituents(ty);
     let some = |flags: TypeFlags| types.iter().any(|ty| is_type_flag_set(ty, flags));
@@ -1332,7 +1332,7 @@ fn analyze_operand(comparer: &Comparer, operator: BinOp, index: usize, chain: &[
     let operand = chain.get(index)?;
     let next_operand = chain.get(index + 1);
     let name = operand.compared_name.expr();
-    let is_oxlint = name.file().language().is_oxlint;
+    let is_oxlint = name.file().language().is_oxlint();
     // `x !== null && x !== undefined`
     let is_followed_by = |comparison_type: T| {
         next_operand.is_some_and(|next| {
@@ -1525,7 +1525,7 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
     }
     // tsgolint 7.0: if only a name is tested, every access after it becomes optional, except a call at the end.
     // `a && a.b.c()` becomes `a?.b?.c()`.
-    let is_filled = file.language().is_oxlint
+    let is_filled = file.language().is_oxlint()
         && known == 1
         && chain.last().is_some_and(|it| it.comparison_type == NullishComparisonType::Boolean)
         // Not after `a == null ||`, because `generateOrChainFixAndReport` doesn't do this.
@@ -1795,15 +1795,15 @@ impl PreferOptionalChain {
             return;
         };
         if self.require_nullish
-            && match cx.language().is_oxlint {
-                true => tsgolint_should_skip_for_require_nullish(operator, chain),
-                false => !maybe_nullish.iter().any(|operand| is_maybe_nullish(operand.node)),
+            && match cx.language().tool() {
+                Tool::Oxlint => tsgolint_should_skip_for_require_nullish(operator, chain),
+                Tool::Eslint => !maybe_nullish.iter().any(|operand| is_maybe_nullish(operand.node)),
             }
         {
             return;
         }
         // tsgolint skips `!a || !a.b` where `b` is a `boolean`.
-        if cx.language().is_oxlint
+        if cx.language().is_oxlint()
             && operator == BinOp::Or
             && !self.allow_potentially_unsafe_fixes_that_modify_the_return_type_i_know_what_im_doing
             && chain.iter().any(|operand| {
@@ -1814,7 +1814,7 @@ impl PreferOptionalChain {
             return;
         }
 
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let first = chain.first().map_or(T::Other, |it| it.comparison_type);
         // tsgolint skips `!a || a.b === null`.
         if is_oxlint
@@ -1971,7 +1971,7 @@ impl PreferOptionalChain {
             return false;
         }
 
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let stops_at_calls =
             is_oxlint && !self.allow_potentially_unsafe_fixes_that_modify_the_return_type_i_know_what_im_doing;
         // tsgolint's `buildOrChains` builds one chain. Its `buildAndChains` stops at `shouldStopAtStrictNullishCheck`.
@@ -2040,7 +2040,7 @@ impl PreferOptionalChain {
                     self.report_chain(cx, node, operator, &sub_chain.operands, false, is_truncated);
                     return true;
                 }
-                if continues_chain && cx.language().is_oxlint && tsgolint_skips_chain_before(operator, first, operand) {
+                if continues_chain && cx.language().is_oxlint() && tsgolint_skips_chain_before(operator, first, operand) {
                     if builds_one_chain {
                         return true;
                     }
@@ -2049,7 +2049,7 @@ impl PreferOptionalChain {
                     && match (operator, operand.comparison_type) {
                         // `a && a.b && typeof a.b.c === "undefined"`: tsgolint ends the chain before it.
                         (BinOp::And, T::StrictEqualUndefined) | (BinOp::Or, T::NotStrictEqualUndefined) => {
-                            !cx.language().is_oxlint
+                            !cx.language().is_oxlint()
                         }
                         // tsgolint accepts `a == null || a.b`. After more tests it leaves `a.b.c` unchanged.
                         (BinOp::Or, T::Boolean) => {

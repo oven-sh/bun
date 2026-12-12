@@ -222,7 +222,7 @@ impl ConfigGlobals {
             for &(_, start, len) in tables::ECMA_VERSIONS.iter().filter(|it| it.0 <= edition) {
                 settings.extend(
                     variables(start, len)
-                        .filter(|it| !language.is_oxlint || is_builtin_global_of_oxlint(it.0))
+                        .filter(|it| !language.is_oxlint() || is_builtin_global_of_oxlint(it.0))
                         .map(|(name, setting)| (Cow::Borrowed(name), setting)),
                 );
             }
@@ -244,7 +244,7 @@ impl ConfigGlobals {
         let mut shadowed_by_off: Vec<(Cow<'static, [u8]>, Global)> = Vec::new();
         settings.dedup_by(|dropped, kept| {
             let is_same = dropped.0 == kept.0;
-            if is_same && language.is_oxlint && kept.1 == Global::Off {
+            if is_same && language.is_oxlint() && kept.1 == Global::Off {
                 shadowed_by_off.push(dropped.clone());
             }
             is_same
@@ -426,11 +426,23 @@ pub struct GlobalVariable<'f> {
     pub is_exported: bool,
 }
 
+/// What a reference asks a name for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Meaning {
+    Value,
+    Type,
+}
+
 impl GlobalVariable<'_> {
     /// True if a reference resolves to it. `is_type` tells whether the reference is in a type.
     #[inline]
-    pub fn accepts(&self, is_type: bool) -> bool {
-        !self.checks_reference_kind || if is_type { self.is_type } else { self.is_value }
+    pub fn accepts(&self, meaning: Meaning) -> bool {
+        !self.checks_reference_kind
+            || if meaning == Meaning::Type {
+                self.is_type
+            } else {
+                self.is_value
+            }
     }
 }
 
@@ -512,7 +524,7 @@ impl<'a> File<'a> {
                 comments: &[],
                 is_type: lib & TYPE != 0,
                 // oxlint has no libraries, so `Temporal` isn't defined.
-                is_value: lib & VALUE != 0 && !self.language().is_oxlint,
+                is_value: lib & VALUE != 0 && !self.language().is_oxlint(),
                 is_in_lib: true,
                 is_only_in_lib: true,
                 // `Promise` and `Symbol` are only types in typescript-eslint's libraries. Before ESLint 10, a reference

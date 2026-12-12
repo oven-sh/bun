@@ -59,6 +59,12 @@ pub(crate) enum ModifiersOf {
     ClassMember,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    Continue,
+    Break,
+}
+
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn start(&self) -> Start {
@@ -1659,7 +1665,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn break_or_continue(&mut self) -> StmtId {
         let start = self.start();
-        let is_break = self.token() == T::Break;
+        let jump = if self.token() == T::Break {
+            Jump::Break
+        } else {
+            Jump::Continue
+        };
         self.next();
         let label = match self.can_parse_semicolon() {
             true => Atom::NONE,
@@ -1680,17 +1690,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 label
             }
         };
-        let targets = match is_break {
-            true => ctx::IN_LOOP | ctx::IN_SWITCH,
-            false => ctx::IN_LOOP,
+        let targets = match jump {
+            Jump::Break => ctx::IN_LOOP | ctx::IN_SWITCH,
+            Jump::Continue => ctx::IN_LOOP,
         };
         if label.is_some() || !self.has_context(targets) {
             self.f.rare_syntax |= rare::ODD_JUMP;
         }
         self.semicolon();
-        let kind = match is_break {
-            true => StmtKind::Break(label),
-            false => StmtKind::Continue(label),
+        let kind = match jump {
+            Jump::Break => StmtKind::Break(label),
+            Jump::Continue => StmtKind::Continue(label),
         };
         self.add_stmt(kind, start, Span::EMPTY)
     }

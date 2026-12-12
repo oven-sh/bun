@@ -2,7 +2,7 @@
 
 use super::declared::Declares;
 use super::stmt::Start;
-use super::{ListKind, Parser, ctx, oxc, take_span};
+use super::{ListKind, Parser, PartOf, ctx, oxc, take_span};
 use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
@@ -67,6 +67,13 @@ fn relate_to_open_brace(diagnostics: &mut [Diagnostic], open: u32) {
     }
 }
 
+/// The declaration that is being parsed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportOrExport {
+    Import,
+    Export,
+}
+
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if the file is parsed the way acorn or Babel parse it. They report as syntax errors
     /// what TypeScript's parser leaves to the checker.
@@ -82,17 +89,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn module_specifier(
         &mut self,
         kind: SpecifierKind,
-        is_export: bool,
+        declaration: ImportOrExport,
         is_type_only: bool,
     ) -> (Atom, ResolutionMode) {
         if self.token() != T::String {
-            self.expression_as_module_specifier(is_export);
+            self.expression_as_module_specifier(declaration);
             return (Atom::NONE, ResolutionMode::None);
         }
         let (spec, pos, end) = (self.lx.atom, self.pos(), self.lx.end);
         self.next();
         self.finish_name(pos, end);
-        let mut mode = self.import_attributes_of_declaration(is_export);
+        let mut mode = self.import_attributes_of_declaration(declaration);
         if !is_type_only {
             mode = ResolutionMode::None;
         }
@@ -109,7 +116,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// "We allow arbitrary expressions here".
     #[cold]
     #[inline(never)]
-    fn expression_as_module_specifier(&mut self, is_export: bool) {
+    fn expression_as_module_specifier(&mut self, declaration: ImportOrExport) {
         if self.parses_like_acorn_or_babel() {
             // oxc's earlier errors still have to be reported, so don't reject the file.
             if self.recovers() && self.options.dialect.oxc {
@@ -121,7 +128,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let declarations = (self.f.imports.len(), self.f.exports.len());
         // `parseExportDeclaration` calls `setAwaitContext(true)`.
         let saved = self.context;
-        if is_export {
+        if declaration == ImportOrExport::Export {
             self.context |= ctx::AWAIT;
         }
         let expression = self.expression();
@@ -132,8 +139,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.string_literal_expected(expression, at);
         self.f.specifier_expressions.push(expression);
         self.check_expressions_of_declaration(at, declarations);
-        self.import_attributes_of_declaration(is_export);
-        if is_export {
+        self.import_attributes_of_declaration(declaration);
+        if declaration == ImportOrExport::Export {
             // The declaration will be the next statement added.
             let statement = StmtId(self.f.stmts.len() as u32);
             self.f
@@ -188,13 +195,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `tryParseImportAttributes`, or `parseExportDeclaration`'s equivalent.
     #[inline]
-    pub(super) fn import_attributes_of_declaration(&mut self, is_export: bool) -> ResolutionMode {
+    pub(super) fn import_attributes_of_declaration(
+        &mut self,
+        declaration: ImportOrExport,
+    ) -> ResolutionMode {
         // After an import, `with` can be on the next line. After an export, TypeScript (and only
         // TypeScript) starts a new statement at a `with` on the next line.
-        let is_statement =
-            is_export && self.newline_before() && !self.is_ecmascript && !self.options.dialect.oxc;
+        let is_statement = declaration == ImportOrExport::Export
+            && self.newline_before()
+            && !self.is_ecmascript
+            && !self.options.dialect.oxc;
         if self.token() == T::With && !is_statement {
-            return self.import_attributes_after_specifier(is_export);
+            return self.import_attributes_after_specifier(declaration);
         }
         if self.token() == T::Assert && !self.newline_before() {
             // A syntax error in the native parser, a grammar error in TypeScript 5. `bun run` accepts it.
@@ -207,19 +219,19 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 ),
                 false => self.error_and_continue(2880, self.range_of_token()),
             }
-            return self.import_attributes_after_specifier(is_export);
+            return self.import_attributes_after_specifier(declaration);
         }
         ResolutionMode::None
     }
 
     /// `parseImportAttributes`, at the keyword after a module specifier.
-    fn import_attributes_after_specifier(&mut self, is_export: bool) -> ResolutionMode {
+    fn import_attributes_after_specifier(&mut self, declaration: ImportOrExport) -> ResolutionMode {
         // `parseExportDeclaration` calls `setAwaitContext(true)`.
         let saved = self.context;
-        if is_export && !self.is_ecmascript {
+        if declaration == ImportOrExport::Export && !self.is_ecmascript {
             self.context |= ctx::AWAIT;
         }
-        let mode = self.import_attributes(false);
+        let mode = self.import_attributes(PartOf::Declaration);
         self.context = saved;
         mode
     }
@@ -227,12 +239,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseImportAttributes`, at `with`. Stores the attributes as an object literal and returns
     /// `getResolutionModeOverride`. `is_in_type`: in `import("a", { with: { .. } })`, where a colon follows the
     /// keyword, and where the caller may have reported another token in the keyword's place.
-    pub(crate) fn import_attributes(&mut self, is_in_type: bool) -> ResolutionMode {
+    pub(crate) fn import_attributes(&mut self, part_of: PartOf) -> ResolutionMode {
         let keyword = self.pos();
-        if !is_in_type || matches!(self.token(), T::With | T::Assert) {
+        if part_of == PartOf::Declaration || matches!(self.token(), T::With | T::Assert) {
             self.next();
         }
-        if is_in_type {
+        if part_of == PartOf::Type {
             self.expect(T::Colon);
         }
         let open = self.pos();
@@ -314,7 +326,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 // The linter reports it with oxc's message.
                 true if self.options.dialect.oxc => {}
                 true => self.reject(Rejection::Reported),
-                false if is_in_type => {}
+                false if part_of == PartOf::Type => {}
                 false => self.check_expressions_of_declaration(open, declarations),
             }
         }
@@ -658,7 +670,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             ImportPhase::Evaluation => SpecifierKind::SideEffect,
         };
         let attributes_base = self.f.import_attributes.len();
-        let (spec, mode) = self.module_specifier(kind, false, type_only);
+        let (spec, mode) = self.module_specifier(kind, ImportOrExport::Import, type_only);
         let attributes = self.attributes_since(attributes_base);
         self.semicolon();
         for index in specs..self.s.import_specs.len() {
@@ -880,7 +892,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             self.expect(T::From);
             let attributes_base = self.f.import_attributes.len();
-            let (spec, mode) = self.module_specifier(SpecifierKind::Import, true, type_only);
+            let (spec, mode) =
+                self.module_specifier(SpecifierKind::Import, ImportOrExport::Export, type_only);
             let attributes = self.attributes_since(attributes_base);
             self.semicolon();
             if alias.is_some() {
@@ -953,7 +966,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let (spec, mode) = match has_module_specifier {
             true => {
                 self.expect(T::From);
-                self.module_specifier(SpecifierKind::Import, true, type_only)
+                self.module_specifier(SpecifierKind::Import, ImportOrExport::Export, type_only)
             }
             false => (Atom::NONE, ResolutionMode::None),
         };

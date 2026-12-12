@@ -34,7 +34,8 @@ use bun_core::String as BunString;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys as sys;
 use bun_uws::vtable::SocketWithExt;
-use bun_uws::{self as uws, SocketOwner, SocketOwnerRef, SocketWithOwner};
+use bun_uws::{self as uws, SocketOwner, SocketOwnerRef, SocketWithOwner, TlsRole};
+use bun_uws_sys::udp::SocketBuffer;
 
 /// The `recv()` failure or `SO_ERROR` that uSockets closed the socket with (`> 2`, see `on_close`).
 fn read_error_from_close_code(code: c_int) -> sys::Error {
@@ -3244,8 +3245,16 @@ impl TCPSocket {
                 "upgradeTLS requires an established socket"
             )));
         }
-        let options = UpgradeOptions::from_js(global, opts, self.is_server())?;
-        let is_server = options.is_server;
+        let options = UpgradeOptions::from_js(
+            global,
+            opts,
+            if self.is_server() {
+                TlsRole::Server
+            } else {
+                TlsRole::Client
+            },
+        )?;
+        let role = options.role;
 
         // An option getter can close this socket, or re-enter upgradeTLS and adopt its fd.
         let Some(raw_socket) = self.own_connected_socket() else {
@@ -3294,7 +3303,7 @@ impl TCPSocket {
             tls.clone(),
             &options.ctx,
             sni,
-            !is_server,
+            role,
             verify.request_cert,
             verify.reject_unauthorized,
         ) else {
@@ -3536,7 +3545,7 @@ impl Flags {
 
 /// What `upgradeTLS()` and node:tls's two forms of it, over a descriptor and over a stream, read from their options.
 struct UpgradeOptions {
-    is_server: bool,
+    role: TlsRole,
     handlers: Rc<Handlers>,
     /// Nothing else holds the handlers' callback cell until the TLS socket's wrapper does.
     _cell_root: jsc::Strong,
@@ -3550,17 +3559,19 @@ struct UpgradeOptions {
 
 impl UpgradeOptions {
     /// An explicit `isServer` wins over how the wrapped socket was created, as in Node.
-    fn from_js(
-        global: &JSGlobalObject,
-        opts: JSValue,
-        is_server_by_default: bool,
-    ) -> JsResult<Self> {
+    fn from_js(global: &JSGlobalObject, opts: JSValue, default_role: TlsRole) -> JsResult<Self> {
         if !opts.is_object() {
             return Err(global.throw(format_args!("Expected options object")));
         }
-        let is_server = match opts.get_truthy(global, "isServer")? {
-            Some(value) => value.to_boolean(),
-            None => is_server_by_default,
+        let role = match opts.get_truthy(global, "isServer")? {
+            Some(value) => {
+                if value.to_boolean() {
+                    TlsRole::Server
+                } else {
+                    TlsRole::Client
+                }
+            }
+            None => default_role,
         };
         let socket_obj = opts
             .get(global, "socket")?
@@ -3586,27 +3597,26 @@ impl UpgradeOptions {
         }
         let (ctx, config) = if let Some(ctx) = given_ctx {
             let config = match tls_js {
-                Some(t) if !t.is_boolean() => {
-                    ParsedTls::from_js(vm, global, t, is_server)?.or_none()
-                }
+                Some(t) if !t.is_boolean() => ParsedTls::from_js(vm, global, t, role)?.or_none(),
                 _ => None,
             };
             (ctx, config)
         } else if let Some(tls_js) = tls_js {
             let config = if tls_js.is_boolean() {
-                vm.tls_config(Default::default(), is_server)
+                vm.tls_config(Default::default(), role)
             } else {
-                let parsed = ParsedTls::from_js(vm, global, tls_js, is_server)?;
-                if is_server {
-                    parsed
+                let parsed = ParsedTls::from_js(vm, global, tls_js, role)?;
+                match role {
+                    TlsRole::Server => parsed
                         .or_none()
-                        .ok_or_else(|| global.throw(format_args!("Expected \"tls\" option")))?
-                } else {
-                    // A client's object that sets no option is `true`, as in `Bun.connect`.
-                    parsed.or_defaults(vm)
+                        .ok_or_else(|| global.throw(format_args!("Expected \"tls\" option")))?,
+                    TlsRole::Client => {
+                        // A client's object that sets no option is `true`, as in `Bun.connect`.
+                        parsed.or_defaults(vm)
+                    }
                 }
             };
-            (Self::cached_ctx(global, &config, is_server)?, Some(config))
+            (Self::cached_ctx(global, &config, role)?, Some(config))
         } else {
             return Err(global.throw(format_args!("Expected \"tls\" option")));
         };
@@ -3615,7 +3625,7 @@ impl UpgradeOptions {
             .fast_get(global, jsc::BuiltinName::Data)?
             .unwrap_or_default();
         Ok(Self {
-            is_server,
+            role,
             handlers,
             _cell_root: cell_root,
             initial_data,
@@ -3629,13 +3639,12 @@ impl UpgradeOptions {
     fn cached_ctx(
         global: &JSGlobalObject,
         config: &SSLConfig,
-        is_server: bool,
+        role: TlsRole,
     ) -> JsResult<boringssl_sys::OwnedSslCtx> {
         let mut create_err = uws::create_bun_socket_error_t::none;
-        let get_or_create = if is_server {
-            SSLContextCache::get_or_create_for_server
-        } else {
-            SSLContextCache::get_or_create_for_client
+        let get_or_create = match role {
+            TlsRole::Server => SSLContextCache::get_or_create_for_server,
+            TlsRole::Client => SSLContextCache::get_or_create_for_client,
         };
         if let Some(ctx) = get_or_create(&config.as_usockets(), &mut create_err) {
             return Ok(ctx);
@@ -3671,11 +3680,11 @@ impl UpgradeOptions {
         let mut flags = Flags::initial(upgrade_reject_policy(
             self.handlers.vm,
             config,
-            self.is_server,
+            self.role,
             Some(&self.ctx),
         ));
         flags.set(Flags::DEFERS_SERVER_IDENTITY, defers_server_identity);
-        flags.set(Flags::TLS_SERVER_ROLE, self.is_server);
+        flags.set(Flags::TLS_SERVER_ROLE, self.role == TlsRole::Server);
         let tls = TLSSocket::new(Some(Rc::clone(&self.handlers)));
         tls.protos
             .set(config.and_then(|c| c.protos_bytes().map(Box::<[u8]>::from)));
@@ -3690,13 +3699,13 @@ impl UpgradeOptions {
 fn upgrade_reject_policy(
     vm: &VirtualMachine,
     cfg: Option<&SSLConfig>,
-    is_server: bool,
+    role: TlsRole,
     ctx: Option<&SSL_CTX>,
 ) -> bool {
-    if cfg.is_none() && is_server {
+    if cfg.is_none() && role == TlsRole::Server {
         server_ctx_rejects_unauthorized(ctx)
     } else {
-        crate::socket::resolve_reject_unauthorized(vm, cfg, is_server)
+        crate::socket::resolve_reject_unauthorized(vm, cfg, role)
     }
 }
 
@@ -3799,7 +3808,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     let global = cx.global();
     // The upgraded socket is the calling script's.
     let context = global.bun_vm().context_of_caller();
-    let options = UpgradeOptions::from_js(global, options.to_js(), false)?;
+    let options = UpgradeOptions::from_js(global, options.to_js(), TlsRole::Client)?;
     // node:tls owns server-identity policy in its JS layer.
     let tls = options.new_socket(true);
     let tls_js_value = tls.get_this_value(global);
@@ -3812,7 +3821,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
         tls,
         tls_js_value,
         options.ctx,
-        !options.is_server,
+        options.role,
         server_verify,
         half_open,
     );
@@ -3894,9 +3903,9 @@ pub(crate) fn set_socket_options(
         return Err(global.throw(format_args!("Expected a connected socket")));
     };
 
-    let is_recv = match option {
-        1 => false,
-        2 => true,
+    let buffer = match option {
+        1 => SocketBuffer::Send,
+        2 => SocketBuffer::Receive,
         _ => {
             return Err(global.throw(format_args!(
                 "Expected 1 (send buffer) or 2 (receive buffer)"
@@ -3906,7 +3915,7 @@ pub(crate) fn set_socket_options(
 
     let mut value: c_int = 0;
     // SAFETY: each arm gave a connected socket, and no script has run since.
-    let res = unsafe { &*socket }.buffer_size(is_recv, size, &mut value);
+    let res = unsafe { &*socket }.buffer_size(buffer, size, &mut value);
     if let Some(err) = get_us_error::<true>(res, sys::Tag::setsockopt) {
         return Err(global.throw_value(err.to_js(global)));
     }

@@ -88,6 +88,14 @@ impl FileStamp {
     };
 }
 
+/// How the file system compares file names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaseSensitivity {
+    #[default]
+    Insensitive,
+    Sensitive,
+}
+
 /// The file system and the parser. The bundler has its own implementation of both.
 pub trait Host: Sync {
     /// Returns the file's contents. As in `bun_ast::Source`, a host that already holds them (the
@@ -139,8 +147,8 @@ pub trait Host: Sync {
         (files, directories)
     }
     /// `UseCaseSensitiveFileNames`
-    fn is_case_sensitive(&self) -> bool {
-        true
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        CaseSensitivity::Sensitive
     }
     /// The language of a file whose name doesn't determine it. Such a file is a source file
     /// whatever it's called. typescript-go's language server gets an open file's language from the
@@ -473,8 +481,7 @@ impl Options {
             // `sourceToProjectReference`, so the entry is looked up through its source.
             let sources = sources.filter_map(|source| {
                 let file = self.last_referenced(files.sources.get(source)?)?;
-                (to_path(&file.output_dts, self.use_case_sensitive_file_names) == path)
-                    .then_some(file)
+                (to_path(&file.output_dts, self.case_sensitivity) == path).then_some(file)
             });
             sources.max_by_key(|file| self.referenced_projects[&file.project])
         })
@@ -491,10 +498,14 @@ impl Options {
 
     /// Calls `find` with the `tspath.Path` of the file called `name`.
     fn with_path<T>(&self, name: &[u8], find: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-        if self.use_case_sensitive_file_names {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return find(name);
         }
-        find(&to_path_in(name, false, &mut path_buffer_pool::get()[..]))
+        find(&to_path_in(
+            name,
+            CaseSensitivity::Insensitive,
+            &mut path_buffer_pool::get()[..],
+        ))
     }
 }
 
@@ -834,7 +845,7 @@ pub struct Options {
     /// index in `referenced_options`.
     pub referenced_projects: FxHashMap<u32, u32>,
     /// `UseCaseSensitiveFileNames` of the host that the project was read from.
-    pub use_case_sensitive_file_names: bool,
+    pub case_sensitivity: CaseSensitivity,
     /// The options of the referenced projects.
     pub referenced_options: Vec<Options>,
     /// A later project of a `tsc -b` run reads this one's declaration files, so they're returned in
@@ -1478,20 +1489,20 @@ pub(crate) fn path_is_relative(path: &[u8]) -> bool {
 
 /// `tspath.ToPath` of an absolute, normalized file name (`GetCanonicalFileName`). It identifies the
 /// file however its name is spelled.
-pub fn to_path(file_name: &[u8], is_case_sensitive: bool) -> Cow<'_, [u8]> {
-    match is_case_sensitive {
-        true => Cow::Borrowed(file_name),
-        false => Cow::Owned(to_file_name_lower_case(file_name)),
+pub fn to_path(file_name: &[u8], case_sensitivity: CaseSensitivity) -> Cow<'_, [u8]> {
+    match case_sensitivity {
+        CaseSensitivity::Sensitive => Cow::Borrowed(file_name),
+        CaseSensitivity::Insensitive => Cow::Owned(to_file_name_lower_case(file_name)),
     }
 }
 
 /// `to_path`, written to `buffer` if it fits.
 pub fn to_path_in<'a>(
     file_name: &'a [u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     buffer: &'a mut [u8],
 ) -> Cow<'a, [u8]> {
-    if is_case_sensitive {
+    if case_sensitivity == CaseSensitivity::Sensitive {
         Cow::Borrowed(file_name)
     } else if file_name.is_ascii() && file_name.len() <= buffer.len() {
         Cow::Borrowed(strings::copy_lowercase_if_needed(file_name, buffer))
@@ -1502,12 +1513,16 @@ pub fn to_path_in<'a>(
 
 /// The `Path` of the file called `file_name`. `text` is its `tspath.Path`, which identifies it and
 /// is the key in file tables. `pretty` is `FileName()`, the name as it's spelled.
-pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Arena) -> Path<'s> {
-    if is_case_sensitive {
+pub fn file_path<'s>(
+    file_name: &'s [u8],
+    case_sensitivity: CaseSensitivity,
+    arena: &'s Arena,
+) -> Path<'s> {
+    if case_sensitivity == CaseSensitivity::Sensitive {
         return Path::init(file_name);
     }
     let mut buffer = path_buffer_pool::get();
-    let text = to_path_in(file_name, false, &mut buffer[..]);
+    let text = to_path_in(file_name, CaseSensitivity::Insensitive, &mut buffer[..]);
     match std::ptr::eq(text.as_ptr(), file_name.as_ptr()) {
         true => Path::init(file_name),
         false => Path::init_with_pretty(arena.alloc_slice_copy(&text), file_name),
@@ -1516,9 +1531,9 @@ pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Ar
 
 /// True if two file names have the same `tspath.Path`.
 #[inline(never)]
-pub fn is_same_path(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
+pub fn is_same_path(a: &[u8], b: &[u8], case_sensitivity: CaseSensitivity) -> bool {
     a == b
-        || !is_case_sensitive
+        || case_sensitivity == CaseSensitivity::Insensitive
             && match a.is_ascii() && b.is_ascii() {
                 true => strings::eql_case_insensitive_ascii_check_length(a, b),
                 false => to_file_name_lower_case(a) == to_file_name_lower_case(b),
@@ -2300,14 +2315,21 @@ struct SmallMemo<K, V> {
     values: AppendVec<V>,
 }
 
+/// Which `Memo` to make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoKind {
+    Sharded,
+    Small,
+}
+
 impl<K: std::hash::Hash + Eq, V> Memo<K, V> {
-    fn new(is_small: bool) -> Memo<K, V> {
-        match is_small {
-            true => Memo::Small(Box::new(SmallMemo {
+    fn new(kind: MemoKind) -> Memo<K, V> {
+        match kind {
+            MemoKind::Small => Memo::Small(Box::new(SmallMemo {
                 index_by_key: Default::default(),
                 values: AppendVec::new(),
             })),
-            false => Memo::Sharded(ShardedMap::default()),
+            MemoKind::Sharded => Memo::Sharded(ShardedMap::default()),
         }
     }
 
@@ -2375,13 +2397,13 @@ struct Caches<'h> {
 }
 
 impl Caches<'_> {
-    fn new(are_small: bool) -> Self {
+    fn new(memo_kind: MemoKind) -> Self {
         Caches {
-            packages: Memo::new(are_small),
-            dirs: Memo::new(are_small),
-            files: Memo::new(are_small),
-            resolved: Memo::new(are_small),
-            linked_packages: Memo::new(are_small),
+            packages: Memo::new(memo_kind),
+            dirs: Memo::new(memo_kind),
+            files: Memo::new(memo_kind),
+            resolved: Memo::new(memo_kind),
+            linked_packages: Memo::new(memo_kind),
             manifest_texts: None,
         }
     }
@@ -2417,21 +2439,21 @@ pub struct Resolver<'h> {
 fn guess_directory_link(
     real: &[u8],
     link: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut a: Vec<&[u8]> = strings::split(real, b"/").collect();
     let mut b: Vec<&[u8]> = strings::split(link, b"/").collect();
     // `isNodeModulesOrScopedPackageDirectory`: the symlink is an entry of such a directory, not the
     // directory itself.
     let is_node_modules_or_scope = |name: &[u8]| {
-        is_same_path(name, b"node_modules", is_case_sensitive) || name.starts_with(b"@")
+        is_same_path(name, b"node_modules", case_sensitivity) || name.starts_with(b"@")
     };
     let mut is_directory = false;
     while a.len() >= 2
         && b.len() >= 2
         && !is_node_modules_or_scope(a[a.len() - 2])
         && !is_node_modules_or_scope(b[b.len() - 2])
-        && is_same_path(a[a.len() - 1], b[b.len() - 1], is_case_sensitive)
+        && is_same_path(a[a.len() - 1], b[b.len() - 1], case_sensitivity)
     {
         a.pop();
         b.pop();
@@ -2446,24 +2468,24 @@ struct KnownSymlinks {
     directories: FxHashSet<Vec<u8>>,
     /// `directoriesByRealpath`: `Real` of each directory, with a symlink to it.
     directories_by_realpath: Vec<(Vec<u8>, Vec<u8>)>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 impl KnownSymlinks {
     /// `HasDirectory`
     fn has_directory(&self, symlink: &[u8]) -> bool {
         self.directories
-            .contains(&*to_path(symlink, self.is_case_sensitive))
+            .contains(&*to_path(symlink, self.case_sensitivity))
     }
 
     /// `ProcessResolution`, `SetDirectory`. Both paths are absolute and normalized.
     fn process_resolution(&mut self, original_path: &[u8], resolved_file_name: &[u8]) {
-        let is_case_sensitive = self.is_case_sensitive;
-        let Some(pair) = guess_directory_link(resolved_file_name, original_path, is_case_sensitive)
+        let case_sensitivity = self.case_sensitivity;
+        let Some(pair) = guess_directory_link(resolved_file_name, original_path, case_sensitivity)
         else {
             return;
         };
-        let symlink_path = to_path(&pair.1, is_case_sensitive).into_owned();
+        let symlink_path = to_path(&pair.1, case_sensitivity).into_owned();
         // `ContainsIgnoredPath`
         let is_ignored = [b"/node_modules/.".as_slice(), b"/.git", b".#"]
             .iter()
@@ -2479,7 +2501,7 @@ impl KnownSymlinks {
 pub fn get_relative_path_from_directory(
     from_directory: &[u8],
     to: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
     let (from_directory, to) = (displayed_path(from_directory), displayed_path(to));
     // `GetPathComponentsRelativeTo`
@@ -2488,7 +2510,8 @@ pub fn get_relative_path_from_directory(
     let start = (from_components.iter().zip(&to_components).enumerate())
         .take_while(|&(at, (from, to))| {
             from == to
-                || (at == 0 || !is_case_sensitive) && equate_string_case_insensitive(from, to)
+                || (at == 0 || case_sensitivity == CaseSensitivity::Insensitive)
+                    && equate_string_case_insensitive(from, to)
         })
         .count();
     if start == 0 {
@@ -2504,7 +2527,7 @@ pub fn get_relative_path_from_directory(
 /// `UseCaseSensitiveFileNames`. `None`: the file is emitted next to the source.
 pub fn output_declaration_file_name(
     source: &[u8],
-    output: Option<(&[u8], &[u8], bool)>,
+    output: Option<(&[u8], &[u8], CaseSensitivity)>,
 ) -> Option<Vec<u8>> {
     if is_declaration_file_name(source) {
         return None;
@@ -2520,9 +2543,9 @@ pub fn output_declaration_file_name(
     match output {
         None => Some([stem, extension].concat()),
         // `getOutputPathWithoutChangingExtension`
-        Some((output_dir, common_source_directory, is_case_sensitive)) => {
+        Some((output_dir, common_source_directory, case_sensitivity)) => {
             let relative =
-                get_relative_path_from_directory(common_source_directory, stem, is_case_sensitive);
+                get_relative_path_from_directory(common_source_directory, stem, case_sensitivity);
             let mut path = join(output_dir, &relative);
             path.extend_from_slice(extension);
             Some(path)
@@ -2765,14 +2788,14 @@ pub fn is_javascript(path: &[u8]) -> bool {
 
 impl<'h> Resolver<'h> {
     pub fn new(session: &'h Session, host: &'h dyn Host, options: &'h Options) -> Self {
-        Self::with_tables(session, host, options, false)
+        Self::with_tables(session, host, options, MemoKind::Sharded)
     }
 
     fn with_tables(
         session: &'h Session,
         host: &'h dyn Host,
         options: &'h Options,
-        are_small: bool,
+        memo_kind: MemoKind,
     ) -> Self {
         let redirected = options
             .referenced_options
@@ -2782,7 +2805,7 @@ impl<'h> Resolver<'h> {
             session,
             host,
             options,
-            caches: std::sync::Arc::new(Caches::new(are_small)),
+            caches: std::sync::Arc::new(Caches::new(memo_kind)),
             ambiguous_roots: bun_threading::Guarded::new(Vec::new_in(session)),
             links: bun_threading::Guarded::new(Vec::new_in(session)),
             // Not in an arena, so a resolver that stores nothing never creates one.
@@ -2837,7 +2860,7 @@ impl<'h> Resolver<'h> {
             // See `is_dir`.
             caches: match self.options.referenced_outputs.is_empty() {
                 true => std::sync::Arc::clone(&self.caches),
-                false => std::sync::Arc::new(Caches::new(false)),
+                false => std::sync::Arc::new(Caches::new(MemoKind::Sharded)),
             },
             ambiguous_roots: bun_threading::Guarded::new(Vec::new_in(self.session)),
             links: bun_threading::Guarded::new(Vec::new_in(self.session)),
@@ -2860,7 +2883,7 @@ impl<'h> Resolver<'h> {
         let real = self.real_path(file_name, look);
         // `ComparePaths`. A real path that differs only in case doesn't count: the name stays as
         // written, which the program reports.
-        let is_real = is_same_path(&real, file_name, self.host.is_case_sensitive());
+        let is_real = is_same_path(&real, file_name, self.host.case_sensitivity());
         (!is_real).then_some(real)
     }
 
@@ -2921,7 +2944,7 @@ impl<'h> Resolver<'h> {
         let mut known_symlinks = KnownSymlinks {
             directories: FxHashSet::default(),
             directories_by_realpath: Vec::new(),
-            is_case_sensitive: self.host.is_case_sensitive(),
+            case_sensitivity: self.host.case_sensitivity(),
         };
         // The imports of a file of a referenced project are resolved by the resolver of that project.
         let mut links: Vec<(&[u8], &[u8])> = self.links.lock().to_vec();
@@ -4062,12 +4085,12 @@ impl<'h> Resolver<'h> {
         // `getRedirectFromOutput(toPath(file))` compares by `tspath.Path`. A real path spells
         // drives and directories the way the system does, while `output_dir` spells them the way
         // the working directory and the configuration files do.
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         for (output_dir, root_dir) in &self.options.referenced_outputs {
-            if !contains_path(output_dir, path, is_case_sensitive) {
+            if !contains_path(output_dir, path, case_sensitivity) {
                 continue;
             }
-            let relative = get_relative_path_from_directory(output_dir, path, is_case_sensitive);
+            let relative = get_relative_path_from_directory(output_dir, path, case_sensitivity);
             let extension = known_extension(&relative);
             let sources: &[&[u8]] = match extension {
                 b".d.ts" => &[b".ts", b".tsx"],
@@ -4090,13 +4113,13 @@ impl<'h> Resolver<'h> {
     /// `directoryExistsIfProjectReferenceDeclDir`: the output directory of a referenced project, an
     /// ancestor of it or a directory inside it.
     fn directory_exists_if_project_reference_decl_dir(&self, path: &[u8]) -> bool {
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         self.options
             .referenced_outputs
             .iter()
             .any(|(output_dir, _)| {
-                contains_path(path, output_dir, is_case_sensitive)
-                    || contains_path(output_dir, path, is_case_sensitive)
+                contains_path(path, output_dir, case_sensitivity)
+                    || contains_path(output_dir, path, case_sensitivity)
             })
     }
 
@@ -4240,8 +4263,11 @@ impl<'h> Resolver<'h> {
                         }
                         let extra =
                             crate::content_mapper::extensions_of(&self.options.content_mappers);
-                        extension =
-                            crate::content_mapper::longest_extension(&extension[1..], extra, true);
+                        extension = crate::content_mapper::longest_extension(
+                            &extension[1..],
+                            extra,
+                            CaseSensitivity::Sensitive,
+                        );
                     }
                     return None;
                 }
@@ -4410,7 +4436,9 @@ impl<'h> Resolver<'h> {
             // if there's no entry. The comparison uses the zero `ComparePathsOptions`, so it
             // ignores case on every file system.
             if let Some(paths) = version_paths
-                && (entry.as_ref()).is_none_or(|entry| contains_path(candidate, entry, false))
+                && (entry.as_ref()).is_none_or(|entry| {
+                    contains_path(candidate, entry, CaseSensitivity::Insensitive)
+                })
             {
                 // `GetRelativePathFromDirectory`
                 let module_name = match &entry {
@@ -4960,12 +4988,12 @@ impl<'h> Resolver<'h> {
         look: Look,
     ) -> Found {
         let options = self.options;
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         if look.as_import
             || options.out_dir.is_empty() && options.declaration_dir.is_empty()
             || strings::contains(path, b"/node_modules/")
             || options.has_config_file
-                && !contains_path(package_dir, &options.base_dir, is_case_sensitive)
+                && !contains_path(package_dir, &options.base_dir, case_sensitivity)
         {
             return Found::No;
         }
@@ -4997,7 +5025,7 @@ impl<'h> Resolver<'h> {
             output_dirs.push(options.out_dir.as_slice());
         }
         for dir in output_dirs {
-            if dir.is_empty() || !contains_path(dir, path, is_case_sensitive) {
+            if dir.is_empty() || !contains_path(dir, path, case_sensitivity) {
                 continue;
             }
             let input = join(root_dir, path.get(dir.len() + 1..).unwrap_or(b""));
@@ -5089,7 +5117,7 @@ pub fn resolve_config(
         resolve_package_json_imports: true,
         ..Default::default()
     };
-    let resolver = Resolver::with_tables(session, host, &options, true);
+    let resolver = Resolver::with_tables(session, host, &options, MemoKind::Small);
     let outcome = Outcome::default();
     let look = Look {
         typescript: false,
@@ -5113,7 +5141,7 @@ pub(crate) fn resolve_package_directory(
     containing_file: &[u8],
 ) -> Option<Vec<u8>> {
     let options = Options::default();
-    let resolver = Resolver::with_tables(session, host, &options, true);
+    let resolver = Resolver::with_tables(session, host, &options, MemoKind::Small);
     let found = resolver.resolve_package_directory(name, parent_directory(containing_file))?;
     Some(found.1)
 }
@@ -5145,21 +5173,21 @@ pub fn equate_string_case_insensitive(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// `CaseSensitivity.ContainsPath`: `child` equals `parent` or is inside it.
-pub fn contains_path(parent: &[u8], child: &[u8], is_case_sensitive: bool) -> bool {
-    if !is_case_sensitive && !(parent.is_ascii() && child.is_ascii()) {
+pub fn contains_path(parent: &[u8], child: &[u8], case_sensitivity: CaseSensitivity) -> bool {
+    if case_sensitivity == CaseSensitivity::Insensitive && !(parent.is_ascii() && child.is_ascii())
+    {
         let (parent, child) = (
             to_file_name_lower_case(parent),
             to_file_name_lower_case(child),
         );
-        return contains_path(&parent, &child, true);
+        return contains_path(&parent, &child, CaseSensitivity::Sensitive);
     }
     let Some(start) = child.get(..parent.len()) else {
         return false;
     };
-    let is_same = if is_case_sensitive {
-        start == parent
-    } else {
-        start.eq_ignore_ascii_case(parent)
+    let is_same = match case_sensitivity {
+        CaseSensitivity::Sensitive => start == parent,
+        CaseSensitivity::Insensitive => start.eq_ignore_ascii_case(parent),
     };
     is_same
         && (child.len() == parent.len() || parent.ends_with(b"/") || child[parent.len()] == b'/')

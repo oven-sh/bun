@@ -15,6 +15,7 @@ use bun_jsc::{
     JSFunction, JSGlobalObject, JSHostFn, JSPromiseStrong, JSValue, JsError, JsResult, Strong,
     StrongCell, StrongOptional,
 };
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_ptr::CellExt as _;
 
 // JSMock C++ bindings (fake timers are only used by bun:test, so these stay local).
@@ -1137,7 +1138,7 @@ impl FakeTimers {
         if kept.is_none() {
             let _ = global
                 .bun_vm()
-                .uncaught_exception(global, thrown, false);
+                .uncaught_exception(global, thrown, ErrorOrigin::UncaughtException);
         }
     }
 
@@ -1356,7 +1357,7 @@ impl FakeTimers {
         if !thrown.is_empty() {
             let _ = global
                 .bun_vm()
-                .uncaught_exception(global, thrown, false);
+                .uncaught_exception(global, thrown, ErrorOrigin::UncaughtException);
         }
         this.post_auto_step();
         Ok(())

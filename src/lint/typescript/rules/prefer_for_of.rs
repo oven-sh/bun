@@ -32,7 +32,7 @@ fn is_less_than_length_expression<'a>(test: Expr<'a>, name: Name<'a>) -> Option<
     let object = match right.kind() {
         ExprKind::Dot { obj, name, .. } if name.name().is("length") => obj,
         // oxlint also accepts `a["length"]`, but not `a[length]`.
-        ExprKind::Index { obj, index, .. } if test.file().language().is_oxlint => {
+        ExprKind::Index { obj, index, .. } if test.file().language().is_oxlint() => {
             match index.kind() {
                 ExprKind::String(key) if key.is("length") => obj,
                 ExprKind::Template(key) if key.as_static().is_some_and(|it| it.is("length")) => obj,
@@ -174,7 +174,7 @@ fn is_index_only_used_with_array<'a>(
     array: Expr<'a>,
 ) -> bool {
     let (body, array_text) = (body.span(), array.text());
-    let is_oxlint = array.file().language().is_oxlint;
+    let tool = array.file().language().tool();
     index_var.references().all(|reference| {
         if !body.contains(reference.span()) {
             return true;
@@ -187,9 +187,9 @@ fn is_index_only_used_with_array<'a>(
         };
         matches!(node.kind(), ExprKind::Index { obj, index, .. }
             if index == id && obj.tag() != ExprTag::This && obj.text() == array_text)
-            && match is_oxlint {
-                true => !id.is_parenthesized() && !oxlint_is_assignee(node),
-                false => !ts_utils::is_assignee(node),
+            && match tool {
+                Tool::Oxlint => !id.is_parenthesized() && !oxlint_is_assignee(node),
+                Tool::Eslint => !ts_utils::is_assignee(node),
             }
     })
 }
@@ -233,7 +233,7 @@ impl Rule for PreferForOf {
         let Some(array) = is_less_than_length_expression(test, index_name) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !is_increment(update, index_name) {
             return;
         }

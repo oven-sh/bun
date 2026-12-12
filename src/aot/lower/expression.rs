@@ -24,6 +24,20 @@ use crate::compile::removable::{is_name_left_out_by_bun_run, is_read_left_out_by
 use crate::ir::generated::MAX_TRACKED_INTEGER;
 use crate::ir::{BlockId, DeclaredType, ValueId};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateStep {
+    /// `--`
+    Decrement,
+    /// `++`
+    Increment,
+}
+/// The value that `++` or `--` yields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateValue {
+    New,
+    Old,
+}
+
 pub(in crate::lower) use self::assignment::AssignmentTarget;
 pub(in crate::lower) use self::chain::{ShortCircuit, is_link_in_brackets};
 

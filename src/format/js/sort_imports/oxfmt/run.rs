@@ -5,6 +5,7 @@ use super::super::sort::stable_sort_by;
 use super::super::{How, SortImports};
 use super::options::{Modifier, Options, Selector};
 use crate::ir::element::{Interned, LineMode};
+use crate::js::sort_imports::oxfmt::options::SortOrder;
 use crate::pragma::{has_ignore_pragma, has_pragma};
 use crate::prelude::*;
 use crate::write;
@@ -240,10 +241,9 @@ fn sort_within_group(indices: &mut [usize], units: &[Unit], options: &Options) {
     let by_source = |indices: &mut [usize]| {
         stable_sort_by(indices, |a, b| {
             let order = natord(units[*a].source, units[*b].source, options.ignore_case);
-            if options.is_descending {
-                order.reverse()
-            } else {
-                order
+            match options.order {
+                SortOrder::Descending => order.reverse(),
+                SortOrder::Ascending => order,
             }
         });
     };

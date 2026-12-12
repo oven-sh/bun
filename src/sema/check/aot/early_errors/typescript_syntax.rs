@@ -3,6 +3,7 @@ use crate::check::errors_declaration_emit::is_reserved_word;
 use crate::check::errors_type_nodes::has_parse_diagnostics;
 use crate::check::spans::{line_end, skip_trivia};
 use crate::check::*;
+use crate::hir::Fixity;
 use smallvec::SmallVec;
 
 impl Checker<'_, '_> {
@@ -141,14 +142,11 @@ impl Checker<'_, '_> {
             return;
         }
         for (index, node) in hir.types.iter().enumerate() {
-            let TypeNodeKind::JSDoc {
-                kind, is_postfix, ..
-            } = node.kind
-            else {
+            let TypeNodeKind::JSDoc { kind, fixity, .. } = node.kind else {
                 continue;
             };
             let ty = TypeNodeId(index as u32);
-            let is_read_over = is_postfix
+            let is_read_over = fixity == Fixity::Postfix
                 && (kind != JSDocTypeKind::Nullable
                     || hir.tuple_elems.iter().any(|element| element.written == ty));
             if !is_read_over {

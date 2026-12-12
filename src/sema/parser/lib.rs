@@ -223,6 +223,15 @@ pub struct Scratch {
     recorded_first_parse: parser::FirstParse,
 }
 
+/// The order in which an error counts as the first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrder {
+    /// As the parser reported them.
+    Reported,
+    /// As they stand in the text.
+    Text,
+}
+
 impl Scratch {
     /// Keeps `file` so the next file can reuse its lists.
     pub fn recycle(&mut self, file: Box<FileBuilder>) {
@@ -233,7 +242,7 @@ impl Scratch {
     /// either the first in the text or the first reported.
     pub fn error_before_rejection(
         &self,
-        is_first_in_text: bool,
+        order: ErrorOrder,
         len: usize,
     ) -> Option<&bun_sema::hir::Diagnostic> {
         let errors = self.recycled.iter().flat_map(|it| &it.diagnostics);
@@ -241,9 +250,9 @@ impl Scratch {
         let mut errors = errors.filter(|it| {
             it.kind == bun_sema::hir::DiagnosticKind::Parse && (it.start as usize) < len
         });
-        match is_first_in_text {
-            true => errors.min_by_key(|it| it.start),
-            false => errors.next(),
+        match order {
+            ErrorOrder::Text => errors.min_by_key(|it| it.start),
+            ErrorOrder::Reported => errors.next(),
         }
     }
 

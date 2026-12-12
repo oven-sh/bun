@@ -269,6 +269,15 @@ fn is_utf8(text: &[u8]) -> bool {
     is_valid
 }
 
+/// What a piece of a template literal starts with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemplatePieceStart {
+    /// The `}` that ends a substitution.
+    CloseBrace,
+    /// The opening `` ` ``.
+    Backtick,
+}
+
 impl<'a> Lexer<'a> {
     /// The file is JavaScript parsed for `bun compile`.
     #[inline]
@@ -740,7 +749,7 @@ impl<'a> Lexer<'a> {
                     b'=' => self.set(T::CaretEquals, pos, pos + 2),
                     _ => self.set(T::Caret, pos, next),
                 },
-                First::Backtick => return self.template(pos, true),
+                First::Backtick => return self.template(pos, TemplatePieceStart::Backtick),
                 First::Hash => return self.hash(pos),
                 First::Backslash => return self.name_slow(pos, pos),
                 First::NotAscii => return self.scan_after_comments(pos),
@@ -1747,23 +1756,23 @@ impl<'a> Lexer<'a> {
 
     /// Scans a template piece that starts at `start` with a `` ` `` (`is_head`) or a `}`.
     #[inline(never)]
-    fn template(&mut self, start: usize, is_head: bool) {
-        self.template_piece(start, is_head, false);
+    fn template(&mut self, start: usize, opener: TemplatePieceStart) {
+        self.template_piece(start, opener, false);
     }
 
     /// `scanTemplateAndSetTokenValue`. `reports` is `shouldEmitInvalidEscapeError`.
     #[inline(always)]
     #[track_caller]
-    fn template_piece(&mut self, start: usize, is_head: bool, reports: bool) {
+    fn template_piece(&mut self, start: usize, opener: TemplatePieceStart, reports: bool) {
         let src = self.src;
         let mut text = std::mem::take(&mut self.buffer);
         text.clear();
         let mut pos = start + 1;
         let mut is_ascii = true;
         self.has_escape = false;
-        let last = match is_head {
-            true => T::NoSubstitutionTemplate,
-            false => T::TemplateTail,
+        let last = match opener {
+            TemplatePieceStart::Backtick => T::NoSubstitutionTemplate,
+            TemplatePieceStart::CloseBrace => T::TemplateTail,
         };
         let (token, end) = loop {
             match src.get(pos) {
@@ -1777,9 +1786,9 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'`') => break (last, pos + 1),
                 Some(b'$') if src.get(pos + 1) == Some(&b'{') => {
-                    break match is_head {
-                        true => (T::TemplateHead, pos + 2),
-                        false => (T::TemplateMiddle, pos + 2),
+                    break match opener {
+                        TemplatePieceStart::Backtick => (T::TemplateHead, pos + 2),
+                        TemplatePieceStart::CloseBrace => (T::TemplateMiddle, pos + 2),
                     };
                 }
                 Some(b'\\') => match self.escape(pos, &mut text) {
@@ -1835,7 +1844,7 @@ impl<'a> Lexer<'a> {
     /// `ReScanTemplateToken`: the token is the `}` that ends a substitution.
     pub(crate) fn rescan_template_continuation(&mut self) {
         debug_assert_eq!(self.token, T::CloseBrace);
-        self.template(self.start as usize, false);
+        self.template(self.start as usize, TemplatePieceStart::CloseBrace);
     }
 
     /// `bun run` decodes the octal escapes of a template that has no tag.
@@ -1853,7 +1862,15 @@ impl<'a> Lexer<'a> {
         // TypeScript only scans the text after a `}` once.
         self.discard_errors_from(self.start.saturating_add(1));
         let start = self.start as usize;
-        self.template_piece(start, self.at(start) == b'`', true);
+        self.template_piece(
+            start,
+            if self.at(start) == b'`' {
+                TemplatePieceStart::Backtick
+            } else {
+                TemplatePieceStart::CloseBrace
+            },
+            true,
+        );
     }
 
     // ───────────────────────────── numbers ─────────────────────────────

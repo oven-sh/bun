@@ -1,4 +1,5 @@
 use bun_lint::prelude::*;
+use bun_lint::linter::globals::Meaning;
 
 /// Disallow assignments to native objects or read-only global variables.
 pub struct NoAssign<const IS_NATIVE_REASSIGN: bool> {
@@ -23,7 +24,7 @@ impl<const IS_NATIVE_REASSIGN: bool> NoAssign<IS_NATIVE_REASSIGN> {
         for reference in ast_utils::get_modifying_references(references) {
             let name = reference.name();
             let is_read_only = (cx.file().global(name.bytes()))
-                .is_some_and(|global| !global.is_writable && global.accepts(reference.is_type()));
+                .is_some_and(|global| !global.is_writable && global.accepts(if reference.is_type() { Meaning::Type } else { Meaning::Value }));
             if is_read_only && !self.exceptions.iter().any(|it| **it == *name.bytes()) {
                 cx.report(reference.ident(), Self::MESSAGE).data("name", name);
             }

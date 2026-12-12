@@ -8,6 +8,7 @@ use crate::{fs, paths};
 use bun_clap as clap;
 use bun_core::strings;
 use bun_lint::context::Severity;
+use bun_lint::language::Tool;
 use bun_lint::linter::{NativePlugins, parse_rule_id};
 use bun_lint::options::Json;
 use bun_lint::rule::Plugin;
@@ -399,13 +400,6 @@ impl ToolSpecificFlag {
         };
         ([&flag[..], space, &self.value].concat(), tool_name)
     }
-}
-
-/// `--flavor`
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum Tool {
-    Eslint,
-    Oxlint,
 }
 
 pub(crate) const INVALID_FIX_TYPE: &[u8] = b"Invalid Options:\n- 'fixTypes' must be an array of any of \"directive\", \"problem\", \"suggestion\", and \"layout\".";
@@ -1074,7 +1068,7 @@ impl Options {
         &self,
         rules: &[(Vec<u8>, Json)],
         rule_locations: &[crate::bunfig::BunfigRule],
-        is_oxlint: bool,
+        tool: Tool,
         cwd: &[u8],
     ) -> Vec<(Vec<u8>, Json)> {
         let mut rules = rules.to_vec();
@@ -1096,7 +1090,7 @@ impl Options {
             let (keys, finds_files): (&[&[u8]], bool) = match name {
                 b"no-restricted-paths" => (&[b"basePath"], false),
                 // oxlint matches them against the import specifier as written.
-                b"no-unassigned-import" if !is_oxlint => (&[b"allow"], false),
+                b"no-unassigned-import" if tool == Tool::Eslint => (&[b"allow"], false),
                 b"no-unused-modules" => (&[b"src", b"ignoreExports"], true),
                 b"no-extraneous-dependencies" => (
                     &[

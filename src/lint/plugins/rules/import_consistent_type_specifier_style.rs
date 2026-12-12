@@ -43,7 +43,7 @@ impl Rule for ConsistentTypeSpecifierStyle {
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         let language = file.language();
         // oxlint decides by the file name. espree's AST has no type nodes.
-        let can_have_types = if language.is_oxlint { !file.is_javascript() } else { language.parser != Parser::Espree };
+        let can_have_types = if language.is_oxlint() { !file.is_javascript() } else { language.parser != Parser::Espree };
         can_have_types.then_some(())
     }
 
@@ -51,7 +51,7 @@ impl Rule for ConsistentTypeSpecifierStyle {
         let StmtKind::Import(import) = stmt.kind() else {
             return;
         };
-        let (mode, named, is_oxlint) = (self.0, import.named(), cx.language().is_oxlint);
+        let (mode, named, is_oxlint) = (self.0, import.named(), cx.language().is_oxlint());
         if named.is_empty() {
             return;
         }

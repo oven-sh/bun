@@ -19,7 +19,7 @@
 
 use super::value::{Emit, Nodes, Object, Sink, Value};
 use super::views::*;
-use super::vnode::{Leaf, Part, VNode};
+use super::vnode::{DottedName, Leaf, Part, VNode};
 use super::{Dialect, Field};
 use crate::ast::{
     ExprKind, ExprTag, Flags, FnBody, FnKind, MappedModifier, MemberKind, ModuleName, Node,
@@ -620,7 +620,7 @@ estree_schema! {
     }
     MemberExpression [ExprTag::Dot, ExprTag::Index, TypeTag::Ref] (v) {
         part Object = match v.part {
-            Part::MemberName(i) => VNode::from_entity_name(v.base, i as usize, true),
+            Part::MemberName(i) => VNode::from_entity_name(v.base, i as usize, DottedName::Member),
             _ => VNode::from_expr(of!(expr v, ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj)),
         };
         part Property = match v.part {
@@ -832,7 +832,7 @@ estree_schema! {
     TSImportEqualsDeclaration [StmtTag::ImportEquals] (v) {
         part Id = v.with(Part::Name);
         part ModuleReference = match v.entity_name() {
-            Some(name) => VNode::from_entity_name(v.base, name.len(), false),
+            Some(name) => VNode::from_entity_name(v.base, name.len(), DottedName::Qualified),
             None => Some(v.with(Part::Reference)),
         };
         data ImportKind = match of!(stmt v, StmtKind::ImportEquals(import) => import).flags().contains(Flags::TYPE_ONLY) {
@@ -895,7 +895,7 @@ estree_schema! {
         };
     }
     TSModuleDeclaration [StmtTag::Module] (v) {
-        part Id = VNode::from_entity_name(v.base, module_depth(of!(stmt v, StmtKind::Module(it) => it)), false);
+        part Id = VNode::from_entity_name(v.base, module_depth(of!(stmt v, StmtKind::Module(it) => it)), DottedName::Qualified);
         part Body = of!(stmt v, StmtKind::Module(it) => it).innermost().body_span().map(|_| v.with(Part::Body))?;
         data Declare = is_declared(v.stmt()?);
         data Global = matches!(of!(stmt v, StmtKind::Module(it) => it).name(), ModuleName::Global);
@@ -1001,7 +1001,7 @@ estree_schema! {
     TSTypeReference [TypeTag::Ref, ExprTag::AsConst] (v) {
         part TypeName = match v.base {
             Node::Expr(_) => Some(v.with(Part::ConstName)),
-            _ => VNode::from_entity_name(v.base, v.entity_name()?.len(), false),
+            _ => VNode::from_entity_name(v.base, v.entity_name()?.len(), DottedName::Qualified),
         };
         part TypeArguments = match v.base {
             Node::Expr(_) => return None,
@@ -1010,7 +1010,7 @@ estree_schema! {
     }
     TSQualifiedName [TypeTag::Ref, TypeTag::Import, StmtTag::Module, StmtTag::ImportEquals, ExprTag::Dot] (v) {
         part Left = match v.part {
-            Part::Qualified(i) => VNode::from_entity_name(v.base, i as usize, false),
+            Part::Qualified(i) => VNode::from_entity_name(v.base, i as usize, DottedName::Qualified),
             _ => VNode::from_expr(of!(expr v, ExprKind::Dot { obj, .. } => obj)),
         };
         part Right = match v.part {
@@ -1121,7 +1121,7 @@ estree_schema! {
     TSImportType [TypeTag::Import] (v) {
         part Source = source(v);
         part Options = v.ty()?.import_attributes().map(|_| v.with(Part::Options));
-        part Qualifier = VNode::from_entity_name(v.base, v.entity_name()?.len(), false);
+        part Qualifier = VNode::from_entity_name(v.base, v.entity_name()?.len(), DottedName::Qualified);
         part TypeArguments = type_arguments(v);
         ts_hidden Argument = source(v).map(|_| v.with(Part::Argument));
     }
@@ -1195,13 +1195,13 @@ estree_schema! {
         data Raw = v.file().slice(v.span());
         data Value = match v.part {
             // oxlint doesn't decode `&amp;` and the like.
-            _ if v.file().language().is_oxlint => v.file().slice(v.span()),
+            _ if v.file().language().is_oxlint() => v.file().slice(v.span()),
             Part::Whitespace(_) => jsx_whitespace_value(v),
             _ => jsx_text_value(v.expr()?)?,
         };
         // acorn parses the text with `parseLiteral`, which treats anything that ends in `n` as a `bigint`.
         es_data Bigint = match v.part {
-            _ if v.file().language().is_oxlint => return None,
+            _ if v.file().language().is_oxlint() => return None,
             _ if !v.file().slice(v.span()).ends_with(b"n") => return None,
             Part::Whitespace(_) => v.file().slice(v.span()),
             _ => jsx_text_value(v.expr()?)?,

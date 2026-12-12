@@ -1,9 +1,15 @@
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ExceptParens,
+    Always,
+}
+
 /// Disallow assignment operators in `return` statements.
 pub struct NoReturnAssign {
-    is_always: bool,
+    mode: Mode,
 }
 
 const RETURN_ASSIGNMENT: &Message =
@@ -19,7 +25,7 @@ impl Rule for NoReturnAssign {
 
     fn new(options: &Options) -> Self {
         NoReturnAssign {
-            is_always: options.str(0).is_some_and(|mode| mode != "except-parens"),
+            mode: if options.str(0).is_some_and(|mode| mode != "except-parens") { Mode::Always } else { Mode::ExceptParens },
         }
     }
 
@@ -52,11 +58,11 @@ impl NoReturnAssign {
             return;
         };
         // ESLint counts the call's parentheses in `f(a = 1)` as parentheses around the assignment. oxlint doesn't.
-        let is_parenthesized = match cx.language().is_oxlint {
-            true => e.is_parenthesized(),
-            false => ast_utils::is_parenthesised(e),
+        let is_parenthesized = match cx.language().tool() {
+            Tool::Oxlint => e.is_parenthesized(),
+            Tool::Eslint => ast_utils::is_parenthesised(e),
         };
-        if !self.is_always && is_parenthesized {
+        if self.mode == Mode::ExceptParens && is_parenthesized {
             return;
         }
         // The default in a destructuring assignment is an `AssignmentPattern`.
@@ -64,10 +70,10 @@ impl NoReturnAssign {
             return;
         }
         let report = cx.report(at, if is_arrow { ARROW_ASSIGNMENT } else { RETURN_ASSIGNMENT });
-        if cx.language().is_oxlint {
-            report.help(match self.is_always {
-                true => "Compute the value in a separate statement before returning it.",
-                false => {
+        if cx.language().is_oxlint() {
+            report.help(match self.mode {
+                Mode::Always => "Compute the value in a separate statement before returning it.",
+                Mode::ExceptParens => {
                     "Compute the value before returning it, or wrap the assignment in parentheses to make the intent \
                      explicit."
                 }

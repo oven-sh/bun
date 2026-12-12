@@ -276,7 +276,7 @@ fn is_same_file(host: &dyn Host, found: &[u8], target: &CodeTarget<'_>) -> bool 
         || is_same_path(
             &host.realpath(found),
             &host.realpath(code_file),
-            host.is_case_sensitive(),
+            host.case_sensitivity(),
         )
 }
 

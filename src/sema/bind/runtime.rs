@@ -29,6 +29,7 @@ use super::decorator_metadata::MetadataReference;
 use super::{BoundBuilder, Decl, ScopeId, SymbolId};
 use crate::atom::{Atom, Intern, known};
 use crate::fold::PathInPlace;
+use crate::hir::ClassSide;
 use crate::hir::*;
 use crate::util::FxHashMap;
 use smallvec::SmallVec;
@@ -268,7 +269,7 @@ pub struct PrivateName {
     pub name: Atom,
     pub first_member: MemberId,
     pub members: PrivateMembers,
-    pub is_static: bool,
+    pub side: ClassSide,
 }
 
 #[derive(Copy, Clone, Debug)]

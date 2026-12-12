@@ -15,6 +15,7 @@ use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
     Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
 };
+use crate::bundle_v2::bv2_impl::api::JSBundler::PluginHook;
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
 
@@ -267,7 +268,7 @@ impl PluginRequests {
             return is_matched;
         }
         let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, false);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnResolve);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -288,12 +289,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, true);
+            return self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, true);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)

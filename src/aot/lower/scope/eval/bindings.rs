@@ -3,7 +3,7 @@ use bun_sema::bind::{
     Binding, BindingKind, Bound, CodeUnit, Decl, EvalScope, PrivateMembers, ScopeId, ScopeKind,
     SymbolId, is_among_parameters,
 };
-use bun_sema::hir::{self, ClassId, ExprId, MemberId};
+use bun_sema::hir::{self, ClassId, ClassSide, ExprId, MemberId};
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -446,8 +446,8 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let allows_super_call = context.class == Some(class)
             && context.flags.contains(EvalScopeFlags::ALLOWS_SUPER_CALL);
         let names = || bound.private_names_of_class(class);
-        let has_static_name = names().any(|(_, name)| name.is_static);
-        let has_instance_name = names().any(|(_, name)| !name.is_static);
+        let has_static_name = names().any(|(_, name)| name.side == ClassSide::Static);
+        let has_instance_name = names().any(|(_, name)| name.side == ClassSide::Instance);
         if allows_super_call || has_static_name {
             let binding = create_binding(EvalBindingKind::ClassObject, None, depth);
             self.add_stored(binding, stored_class_object);

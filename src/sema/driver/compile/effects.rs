@@ -366,7 +366,7 @@ impl ProgramOrigins<'_, '_> {
         file.is_some_and(|file| {
             let module = files.module(file);
             let is_named_by_configuration = (files.options.file_specs.iter())
-                .any(|(_, named)| is_same_path(named, module.file_name(), files.is_case_sensitive));
+                .any(|(_, named)| is_same_path(named, module.file_name(), files.case_sensitivity));
             !is_named_by_configuration
                 && !module.is_lib
                 && !module.is_from_external_library

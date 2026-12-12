@@ -103,7 +103,9 @@ impl Emitter<'_, '_> {
             if node.a != NONE {
                 e.source_of(node.a);
             }
-            e.group_if(e.is_oxfmt, |e| e.type_parameters(node.b, None));
+            e.group_if(e.flavor == Flavor::Oxfmt, |e| {
+                e.type_parameters(node.b, None)
+            });
         });
         match caches {
             _ if options.is_grouped => self.group(|e| {
@@ -127,7 +129,7 @@ impl Emitter<'_, '_> {
     /// After `removeLines` the printer still chooses how to lay out a call.
     fn stays_on_one_line(&self, function: &Node) -> bool {
         let params = self.text_of(function.params());
-        (self.is_oxfmt && function.kind == K::Arrow)
+        (self.flavor == Flavor::Oxfmt && function.kind == K::Arrow)
             || !self.is_on_long_line(self.flat.cursor)
             || (function.c == NONE
                 && !strings::contains_char(params.get(1..).unwrap_or_default(), b'('))
@@ -342,8 +344,8 @@ impl Emitter<'_, '_> {
         if node.d == NONE {
             return self.undecorated_parameter(node, is_hugged);
         }
-        self.group_if(!self.is_oxfmt, |e| {
-            e.group_if(e.is_oxfmt, |e| {
+        self.group_if(self.flavor == Flavor::Prettier, |e| {
+            e.group_if(e.flavor == Flavor::Oxfmt, |e| {
                 if e.is_line_break_after_decorator(node.d) {
                     e.expand_parent();
                 }
@@ -360,7 +362,7 @@ impl Emitter<'_, '_> {
             self.pattern(node.a);
             return self.type_annotation(node.b);
         }
-        let is_group = pattern != K::Ident || self.is_oxfmt;
+        let is_group = pattern != K::Ident || self.flavor == Flavor::Oxfmt;
         let ty = self.node(node.b);
         let cannot_break = node.c == NONE
             && pattern == K::Ident
@@ -451,12 +453,18 @@ impl Emitter<'_, '_> {
             return self.give_up();
         }
         let is_body_on_same_line = match self.kind(body) {
-            _ if has_own_line_comment => adds_parens && expand_last_arg && self.is_oxfmt,
+            _ if has_own_line_comment => {
+                adds_parens && expand_last_arg && self.flavor == Flavor::Oxfmt
+            }
             K::Body | K::Seq | K::Array | K::Object | K::Jsx | K::Arrow => true,
             K::Template | K::Tagged => self.is_multiline_template_starting_on_same_line(body),
-            _ => adds_parens && (!should_break_chain || (expand_last_arg && self.is_oxfmt)),
+            _ => {
+                adds_parens
+                    && (!should_break_chain || (expand_last_arg && self.flavor == Flavor::Oxfmt))
+            }
         };
-        let breaks_with_chain = is_chain && is_body_on_same_line && adds_parens && self.is_oxfmt;
+        let breaks_with_chain =
+            is_chain && is_body_on_same_line && adds_parens && self.flavor == Flavor::Oxfmt;
         let format_body = |e: &mut Self| {
             let body = |e: &mut Self| e.arrow_body(tail, options);
             if is_body_on_same_line && !adds_parens {
@@ -498,7 +506,7 @@ impl Emitter<'_, '_> {
         if !is_chain {
             // The soft line breaks of these type parameters aren't removed.
             self.flat.matches &= !self.flat.is_following
-                || self.is_oxfmt
+                || self.flavor == Flavor::Oxfmt
                 || node.b == NONE
                 || self.kind(node.parent) != K::Args
                 || !self.params(id).is_empty();
@@ -520,7 +528,7 @@ impl Emitter<'_, '_> {
         let should_print_soft_line = should_indent_signatures
             && options.assignment_layout != Some(Layout::BreakAfterOperator);
         let should_break_signatures = is_callee && (!is_body_on_same_line || breaks_with_chain);
-        let is_first_indented = !self.is_oxfmt
+        let is_first_indented = self.flavor == Flavor::Prettier
             && !matches!(
                 self.parent_kind(id),
                 K::Call | K::New | K::ImportCall | K::Binary | K::Logical
@@ -592,7 +600,8 @@ impl Emitter<'_, '_> {
                 };
                 // After `removeLines` the printer still chooses how to lay out a call.
                 let inside = e.slice(e.node(node.params()).start + 1, e.node(last).end);
-                match caches && !e.is_oxfmt && strings::contains_char(inside, b'(') {
+                match caches && e.flavor == Flavor::Prettier && strings::contains_char(inside, b'(')
+                {
                     true => e.exactly(write),
                     false => e.shortcut_in_group(first, last, write),
                 }

@@ -2,6 +2,7 @@
 
 use super::field_checks::{BlockKind, FieldChecks};
 use super::stream::{PaddingStrategy, RequestMethod, ResetBy, Stream, StreamTable, update};
+use crate::api::h2::stream::OpenedBy;
 use bun_hpack::{Decoder, Encoder};
 use bun_http_types::h2::flow_control::{DEFAULT_WINDOW_SIZE, RecvWindow, SendWindow};
 use bun_http_types::h2::frame::{
@@ -216,8 +217,15 @@ pub(crate) trait Sink {
     fn on_stream_rejected(&self);
 }
 
+/// The end of the connection that this session is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Client,
+    Server,
+}
+
 pub(crate) struct Connection {
-    pub is_server: Cell<bool>,
+    pub role: Cell<Role>,
     /// Frames accepted from the peer, for the perf_hooks session entry.
     pub frames_received: Cell<u64>,
 
@@ -292,7 +300,7 @@ impl Default for Connection {
     fn default() -> Self {
         let reset_limit = RateLimit::new(DEFAULT_STREAM_RESET_BURST, DEFAULT_STREAM_RESET_RATE);
         Connection {
-            is_server: Cell::new(false),
+            role: Cell::new(Role::Client),
             local_settings: Cell::new(Settings::default()),
             remote_settings: Cell::new(Settings::default()),
             max_header_list_pairs: Cell::new(128),
@@ -337,7 +345,11 @@ impl Connection {
     pub(crate) fn insert_stream(&self, stream_id: u32, state: State) -> Rc<Stream> {
         let stream = Stream::new(
             stream_id,
-            stream_id.is_multiple_of(2) == self.is_server.get(),
+            if stream_id.is_multiple_of(2) == (self.role.get() == Role::Server) {
+                OpenedBy::Us
+            } else {
+                OpenedBy::Peer
+            },
             state,
             self.remote_settings.get().initial_window_size,
             self.acked_local_initial_window.get(),
@@ -475,7 +487,7 @@ impl Connection {
 
         // §3.4: server validates the 24-octet client preface before any frame.
         let preface_received = self.preface_received.get();
-        if self.is_server.get() && preface_received < CONNECTION_PREFACE.len() {
+        if self.role.get() == Role::Server && preface_received < CONNECTION_PREFACE.len() {
             let need = CONNECTION_PREFACE.len() - preface_received;
             let avail = need.min(bytes.len());
             let expect = &CONNECTION_PREFACE[preface_received..preface_received + avail];
@@ -834,7 +846,7 @@ impl Connection {
 
     /// Servers only. The callers charge a reset only when it cancels a live stream.
     fn note_reset(&self, by: ResetBy) {
-        if !self.is_server.get() || self.reset_flood.get() {
+        if self.role.get() == Role::Client || self.reset_flood.get() {
             return;
         }
         let limit = match by {
@@ -925,7 +937,7 @@ impl Connection {
         // nghttp2 (nghttp2_session_on_goaway_received): the Last-Stream-ID must refer to a stream
         // the *receiver* initiated (or 0) — for a server that means an even id, for a client an
         // odd id. Anything else is a connection PROTOCOL_ERROR.
-        let initiated_locally = if self.is_server.get() {
+        let initiated_locally = if self.role.get() == Role::Server {
             last_stream_id.is_multiple_of(2)
         } else {
             !last_stream_id.is_multiple_of(2)
@@ -978,11 +990,11 @@ impl Connection {
         end_stream: bool,
         end_headers: bool,
     ) -> bool {
-        let is_server = self.is_server.get();
+        let role = self.role.get();
         let existing = self.streams.inbound(hdr.stream_id);
         let is_new = existing.is_none();
         // §5.1.1: a client opens odd ids, and it never sends HEADERS on a stream we pushed.
-        if is_server && hdr.stream_id.is_multiple_of(2) {
+        if role == Role::Server && hdr.stream_id.is_multiple_of(2) {
             self.send_go_away(
                 sink,
                 ErrorCode::PROTOCOL_ERROR,
@@ -991,7 +1003,8 @@ impl Connection {
             return true;
         }
         // An id with no entry is a new request if it's above the peer's last one. Otherwise it's closed or idle.
-        let opens_stream = is_new && is_server && hdr.stream_id > self.last_peer_id.get();
+        let opens_stream =
+            is_new && role == Role::Server && hdr.stream_id > self.last_peer_id.get();
         let closed = is_new && !opens_stream;
         if closed && !self.has_existed(hdr.stream_id) {
             self.send_go_away(sink, ErrorCode::PROTOCOL_ERROR, b"HEADERS on idle stream");
@@ -1140,7 +1153,7 @@ impl Connection {
         {
             sink.on_push_promise(parent.get(), target);
         }
-        let is_server = self.is_server.get();
+        let role = self.role.get();
         let stream = self.streams.inbound(target);
         // §8.1: a trailer section ends the stream and has no pseudo-header fields.
         let is_trailer = push_parent.is_none()
@@ -1148,7 +1161,7 @@ impl Connection {
             && stream.as_ref().is_some_and(|s| s.recv_final_headers.get());
         let mut checks = FieldChecks::new(
             BlockKind {
-                is_server,
+                role,
                 is_push: push_parent.is_some(),
                 is_request,
                 is_trailer,
@@ -1205,7 +1218,7 @@ impl Connection {
             && !checks.rejected
             && let Some(s) = stream.as_ref()
         {
-            if is_server {
+            if role == Role::Server {
                 s.recv_host.set(checks.saw_host);
                 if !checks.saw_connect && s.content_length.get().is_none() {
                     s.content_length.set(checks.content_length);
@@ -1300,7 +1313,7 @@ impl Connection {
             None if self.note_glitch(sink) => return DataAdmission::Fatal,
             None => Verdict::Reset(ErrorCode::STREAM_CLOSED),
             Some(s) => {
-                if let Some(code) = s.data_refusal(self.is_server.get()) {
+                if let Some(code) = s.data_refusal(self.role.get()) {
                     Verdict::Reset(code)
                 } else {
                     update(&s.recv_window, |w| w.on_data(frame_len));
@@ -1453,7 +1466,7 @@ impl Connection {
         end_headers: bool,
     ) -> bool {
         // 8.4: a server must never receive PUSH_PROMISE.
-        if self.is_server.get() {
+        if self.role.get() == Role::Server {
             self.send_go_away(
                 sink,
                 ErrorCode::PROTOCOL_ERROR,
@@ -1510,7 +1523,7 @@ impl Connection {
 
     /// RFC 7838 §4 ALTSVC: optional 2-byte origin-length + origin, then the Alt-Svc field value.
     fn handle_altsvc(&self, sink: &impl Sink, hdr: &FrameHeader, payload: &[u8]) -> bool {
-        if self.is_server.get() {
+        if self.role.get() == Role::Server {
             return self.note_glitch(sink);
         }
         if payload.len() < 2 {
@@ -1535,7 +1548,7 @@ impl Connection {
         // §2.1: ORIGIN on a non-zero stream is ignored, and like ALTSVC it is server-to-client
         // only - a server receiving it must ignore it. The whole payload is delivered once; the
         // embedder iterates the (2-byte length, origin) entries and surfaces a single event.
-        if hdr.stream_id != 0 || self.is_server.get() || hdr.flags & 0xf0 != 0 {
+        if hdr.stream_id != 0 || self.role.get() == Role::Server || hdr.flags & 0xf0 != 0 {
             return self.note_glitch(sink);
         }
         sink.on_origin(payload);

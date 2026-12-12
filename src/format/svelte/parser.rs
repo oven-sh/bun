@@ -7,7 +7,10 @@ use super::ast::{
     Comment, DirectiveKind, Element, ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind,
     Pattern, Span, Tree, Value,
 };
+use crate::options::ScriptLanguage;
+use crate::svelte::ast::ScriptContext;
 use crate::syntax_error::{Message, SyntaxError};
+use crate::text::CommentKind;
 use bun_core::strings;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
@@ -50,7 +53,7 @@ pub(crate) enum Statement {
 /// is where parsing starts. `Err` is the offset of the first error.
 pub(crate) trait Js {
     /// Sets whether the code that follows is TypeScript.
-    fn start(&mut self, is_typescript: bool);
+    fn start(&mut self, language: ScriptLanguage);
     /// Parses one expression, which can be a comma sequence.
     fn expression_at(
         &mut self,
@@ -356,7 +359,7 @@ struct Parser<'a, 'j> {
     /// `tag` and `depth`.
     last_auto_closed_tag: Option<(&'a [u8], usize)>,
     /// `ts`
-    is_typescript: bool,
+    language: ScriptLanguage,
     js: &'j mut dyn Js,
 }
 
@@ -658,7 +661,7 @@ impl<'a> Parser<'a, '_> {
             self.index = start;
             return Ok(None);
         }
-        if !self.is_typescript {
+        if self.language == ScriptLanguage::JavaScript {
             return fail(Message::TypeScriptInJavaScript, self.index - 1);
         }
         let (template, index) = (self.template(), self.index);
@@ -920,13 +923,15 @@ impl<'a> Parser<'a, '_> {
         }
         if matches!(name, b"script" | b"style") {
             // `/\slang=["']?ts["']?/`
-            self.tree.uses_typescript |= attributes.iter().any(|&it| match &self.tree[it].kind {
+            if attributes.iter().any(|&it| match &self.tree[it].kind {
                 Kind::Attribute {
                     name: b"lang",
                     value,
                 } => (self.attribute_text(value)).is_some_and(|it| it.starts_with(b"ts")),
                 _ => false,
-            });
+            }) {
+                self.tree.language = ScriptLanguage::TypeScript;
+            }
         }
         if is_top_level_script_or_style {
             self.expect(b">")?;
@@ -1061,19 +1066,19 @@ impl<'a> Parser<'a, '_> {
     /// `read_comment`
     fn read_comment(&mut self) -> Result<bool> {
         let start = self.index;
-        let is_block = if self.eat(b"//") {
+        let kind = if self.eat(b"//") {
             self.read_until(b"\n")?;
-            false
+            CommentKind::Line
         } else if self.eat(b"/*") {
             self.read_until(b"*/")?;
             self.eat(b"*/");
-            true
+            CommentKind::Block
         } else {
             return Ok(false);
         };
         self.tree.comments.push(Comment {
             span: Span::new(start, self.index),
-            is_block,
+            kind,
         });
         Ok(true)
     }
@@ -1311,7 +1316,7 @@ impl<'a> Parser<'a, '_> {
     /// `read_script`. The content isn't parsed.
     fn read_script(&mut self, start: usize, attributes: Vec<Id>) -> Result<()> {
         let content = self.read_raw_content(b"</script", start, self.index)?;
-        let mut is_module = false;
+        let mut script_context = ScriptContext::Instance;
         for &attribute in &attributes {
             let at = self.tree[attribute].start as usize;
             let Kind::Attribute { name, value } = &self.tree[attribute].kind else {
@@ -1325,26 +1330,26 @@ impl<'a> Parser<'a, '_> {
                     if *value != Value::True {
                         return fail(Message::ValueOfModuleAttribute, at);
                     }
-                    is_module = true;
+                    script_context = ScriptContext::Module;
                 }
                 b"context" => {
                     if self.attribute_text(value) != Some(&b"module"[..]) {
                         return fail(Message::InvalidScriptContext, at);
                     }
-                    is_module = true;
+                    script_context = ScriptContext::Module;
                 }
                 _ => {}
             }
         }
         let kind = Kind::Script {
-            is_module,
+            script_context,
             attributes,
             content,
         };
         let script = self.tree.add(kind, start, self.index);
-        let slot = match is_module {
-            true => &mut self.tree.module,
-            false => &mut self.tree.instance,
+        let slot = match script_context {
+            ScriptContext::Module => &mut self.tree.module,
+            ScriptContext::Instance => &mut self.tree.instance,
         };
         if slot.replace(script).is_some() {
             return fail(Message::RepeatedElement, start);
@@ -1748,7 +1753,7 @@ impl<'a> Parser<'a, '_> {
             self.allow_whitespace();
             let parameters_start = self.index;
             // `{#snippet foo<T>(..)}`
-            if self.is_typescript && self.matches(b"<") {
+            if self.language == ScriptLanguage::TypeScript && self.matches(b"<") {
                 self.index = self.match_bracket(self.index, true)?;
             }
             self.allow_whitespace();
@@ -2355,7 +2360,11 @@ fn skip_trivia(text: &[u8], mut at: usize) -> usize {
 /// `parse(text, { modern: true })`
 pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
     let text = strings::trim_js_whitespace_end(text);
-    js.start(is_typescript(text));
+    js.start(if is_typescript(text) {
+        ScriptLanguage::TypeScript
+    } else {
+        ScriptLanguage::JavaScript
+    });
     let mut tree = Tree::default();
     // It gets id 0, which is `tree.fragment`'s default.
     let fragment = tree.add_fragment();
@@ -2363,7 +2372,11 @@ pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
         text,
         len: text.len(),
         index: 0,
-        is_typescript: is_typescript(text),
+        language: if is_typescript(text) {
+            ScriptLanguage::TypeScript
+        } else {
+            ScriptLanguage::JavaScript
+        },
         tree,
         stack: Vec::new(),
         ancestor_flags: Vec::new(),
@@ -2376,6 +2389,8 @@ pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
     parser.run()?;
     // Code that was parsed as TypeScript is printed as TypeScript. Svelte also accepts `data-lang="ts"`, but the
     // plugin doesn't, and it turns `f<T>(a)` into `f < T > a`.
-    parser.tree.uses_typescript |= parser.is_typescript;
+    if parser.language == ScriptLanguage::TypeScript {
+        parser.tree.language = ScriptLanguage::TypeScript;
+    }
     Ok(parser.tree)
 }

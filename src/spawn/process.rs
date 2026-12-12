@@ -1346,7 +1346,11 @@ mod spawn_process_body {
                 (Stdio::Ignore, _) if options.pseudoconsole.is_some() => None,
                 // ipc option inside stdin, stderr or stdout is not supported.
                 (Stdio::Ignore | Stdio::Ipc, _) if is_stdio => {
-                    let null_device = match Descriptor::open_null_device(index == 0) {
+                    let null_device = match Descriptor::open_null_device(if index == 0 {
+                        bun_sys::windows::process::StreamDirection::Input
+                    } else {
+                        bun_sys::windows::process::StreamDirection::Output
+                    }) {
                         // Opening `NUL` can fail in an AppContainer. A pipe without a writer also reads as EOF.
                         Err(_) if index == 0 => {
                             Descriptor::from_pipe(create_pipe(PipeMode::Synchronous)?.theirs)

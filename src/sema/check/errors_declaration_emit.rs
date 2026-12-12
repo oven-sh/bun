@@ -21,7 +21,7 @@ use crate::config::{change_extension, compare_strings_case_insensitive};
 use crate::json::Json;
 use crate::program::{ReadingTask, get_output_extension, source_file_may_be_emitted};
 use crate::resolve::{
-    JsxEmit, ObjectKind, Paths, ancestors, best_pattern, contains_path,
+    CaseSensitivity, JsxEmit, ObjectKind, Paths, ancestors, best_pattern, contains_path,
     ensure_path_is_non_module_name, equate_string_case_insensitive, get_base_file_name,
     get_declaration_file_extension, get_relative_path_from_directory, get_root_length,
     has_ts_implementation_extension, inside, is_declaration_file_name, is_relative,
@@ -853,7 +853,7 @@ impl<'p, 's> Checker<'p, 's> {
         get_relative_path_from_directory(
             parent_directory(&output_file_path),
             &decl_file_name,
-            files.is_case_sensitive,
+            files.case_sensitivity,
         )
     }
 
@@ -862,7 +862,7 @@ impl<'p, 's> Checker<'p, 's> {
         let module = files.module(file);
         // `getDeclarationDiagnostics`: `getSourceFilesToEmit`, `isSourceFileNotJson`.
         if module.facts.kind == FileKind::Json
-            || !source_file_may_be_emitted(files.options, module, files.is_case_sensitive)
+            || !source_file_may_be_emitted(files.options, module, files.case_sensitivity)
         {
             return None;
         }
@@ -3256,7 +3256,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let mut text = Vec::new();
         for supplemental in names.iter().filter_map(|name| files.by_path.get(name)) {
             let module = files.module(supplemental);
-            if !source_file_may_be_emitted(files.options, module, files.is_case_sensitive)
+            if !source_file_may_be_emitted(files.options, module, files.case_sensitivity)
                 || module.facts.kind == FileKind::Json
             {
                 continue;
@@ -3264,7 +3264,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             let name = relative_from_file(
                 &output_file_path,
                 &files.declaration_file_path(supplemental),
-                files.is_case_sensitive,
+                files.case_sensitivity,
             );
             text.extend_from_slice(&[b"/// <reference path=\"", &name[..], b"\" />\n"].concat());
         }
@@ -6221,12 +6221,12 @@ fn path_is_bare_specifier(path: &[u8]) -> bool {
 }
 
 /// `ComparePaths` for two normalized file names, so neither has a relative path segment.
-fn compare_paths(a: &[u8], b: &[u8], is_case_sensitive: bool) -> std::cmp::Ordering {
+fn compare_paths(a: &[u8], b: &[u8], case_sensitivity: CaseSensitivity) -> std::cmp::Ordering {
     let (a_root, a_rest) = a.split_at(get_root_length(a));
     let (b_root, b_rest) = b.split_at(get_root_length(b));
-    compare_strings_case_insensitive(a_root, b_root).then_with(|| match is_case_sensitive {
-        true => a_rest.cmp(b_rest),
-        false => compare_strings_case_insensitive(a_rest, b_rest),
+    compare_strings_case_insensitive(a_root, b_root).then_with(|| match case_sensitivity {
+        CaseSensitivity::Sensitive => a_rest.cmp(b_rest),
+        CaseSensitivity::Insensitive => compare_strings_case_insensitive(a_rest, b_rest),
     })
 }
 
@@ -6294,15 +6294,15 @@ fn has_prefix_and_suffix_without_overlap(
     text: &[u8],
     prefix: &[u8],
     suffix: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> bool {
     if prefix.len() + suffix.len() > text.len() {
         return false;
     }
     let (start, end) = (&text[..prefix.len()], &text[text.len() - suffix.len()..]);
-    match is_case_sensitive {
-        true => start == prefix && end == suffix,
-        false => {
+    match case_sensitivity {
+        CaseSensitivity::Sensitive => start == prefix && end == suffix,
+        CaseSensitivity::Insensitive => {
             equate_string_case_insensitive(start, prefix)
                 && equate_string_case_insensitive(end, suffix)
         }
@@ -6333,7 +6333,7 @@ struct TargetFile<'a> {
     /// `options.Jsx == JsxEmitPreserve`
     preserves_jsx: bool,
     /// `UseCaseSensitiveFileNames`
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 /// `tryGetModuleNameFromExportsOrImports`: the specifier under which an importer reaches `target` through `exports`, a
@@ -6349,12 +6349,12 @@ fn try_get_module_name_from_exports_or_imports(
     match exports {
         Json::String(value) => {
             let path_or_pattern = join(package_directory, value);
-            let is_case_sensitive = target.is_case_sensitive;
+            let case_sensitivity = target.case_sensitivity;
             match matching {
                 Matching::Exact => {
                     let is_at_path = |candidate: &[u8]| {
                         !candidate.is_empty()
-                            && compare_paths(candidate, &path_or_pattern, is_case_sensitive).is_eq()
+                            && compare_paths(candidate, &path_or_pattern, case_sensitivity).is_eq()
                     };
                     if is_at_path(&target.extension_swapped)
                         || is_at_path(target.path)
@@ -6367,13 +6367,13 @@ fn try_get_module_name_from_exports_or_imports(
                 Matching::Directory => {
                     let is_inside = |candidate: &[u8]| {
                         !candidate.is_empty()
-                            && contains_path(&path_or_pattern, candidate, is_case_sensitive)
+                            && contains_path(&path_or_pattern, candidate, case_sensitivity)
                     };
                     let fragment = |candidate: &[u8]| {
                         get_relative_path_from_directory(
                             &path_or_pattern,
                             candidate,
-                            is_case_sensitive,
+                            case_sensitivity,
                         )
                     };
                     let after_value = |candidate: &[u8]| {
@@ -6383,7 +6383,7 @@ fn try_get_module_name_from_exports_or_imports(
                     };
                     // tsgo passes the arguments in this order.
                     if target.can_try_ts_extension
-                        && contains_path(target.path, &path_or_pattern, is_case_sensitive)
+                        && contains_path(target.path, &path_or_pattern, case_sensitivity)
                     {
                         return after_value(target.path);
                     }
@@ -6413,7 +6413,7 @@ fn try_get_module_name_from_exports_or_imports(
                                 candidate,
                                 leading,
                                 trailing,
-                                is_case_sensitive,
+                                case_sensitivity,
                             );
                         is_match.then(|| {
                             let star = &candidate[leading.len()..candidate.len() - trailing.len()];
@@ -6775,7 +6775,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let relative = get_relative_path_from_directory(
                     common,
                     input_file_name,
-                    files.is_case_sensitive,
+                    files.case_sensitivity,
                 );
                 join(output_directory, &relative)
             }
@@ -6802,7 +6802,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && has_ts_implementation_extension(path)
                 && !is_declaration_file_name(path),
             preserves_jsx,
-            is_case_sensitive: files.is_case_sensitive,
+            case_sensitivity: files.case_sensitivity,
         };
         // `HasTSFileExtension`
         if matches!(
@@ -6829,7 +6829,7 @@ impl<'p, 's> Checker<'p, 's> {
                 options,
                 &moved,
                 path,
-                files.is_case_sensitive,
+                files.case_sensitivity,
             );
         }
         target
@@ -6968,8 +6968,7 @@ impl<'p, 's> Checker<'p, 's> {
             return ControlFlow::Continue((false, module_file_to_try));
         }
         // `isPackageMainFile`
-        let is_same_path =
-            |a: &[u8], b: &[u8]| compare_paths(a, b, files.is_case_sensitive).is_eq();
+        let is_same_path = |a: &[u8], b: &[u8]| compare_paths(a, b, files.case_sensitivity).is_eq();
         let main_export = join(directory, main);
         let is_main = !main.ends_with(b"/")
             && is_same_path(
@@ -7005,7 +7004,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !contains_path(
             &path[..top_level_node_modules.max(get_root_length(path))],
             parent_directory(files.module(importing).file_name()),
-            files.is_case_sensitive,
+            files.case_sensitivity,
         ) {
             return Vec::new();
         }
@@ -7118,13 +7117,13 @@ impl<'p, 's> Checker<'p, 's> {
             up
         };
         // `comparePathsByRedirect`. In tsgo, names that differ only in case are in no particular order.
-        let is_case_sensitive = self.files().is_case_sensitive;
+        let case_sensitivity = self.files().case_sensitivity;
         paths.shared_sort_by_as_go(|a, b| {
             distance(&a.0)
                 .cmp(&distance(&b.0))
                 .then(b.1.cmp(&a.1))
                 .then(strings::count_char(&a.0, b'/').cmp(&strings::count_char(&b.0, b'/')))
-                .then_with(|| compare_paths(&a.0, &b.0, is_case_sensitive))
+                .then_with(|| compare_paths(&a.0, &b.0, case_sensitivity))
                 .then_with(|| a.0.cmp(&b.0))
         });
         paths.dedup();
@@ -7252,7 +7251,7 @@ impl<'p, 's> Checker<'p, 's> {
             let relative = get_relative_path_from_directory(
                 source_directory,
                 module_file_name,
-                files.is_case_sensitive,
+                files.case_sensitivity,
             );
             relative_path = self.process_ending(
                 &ensure_path_is_non_module_name(relative),
@@ -7272,7 +7271,7 @@ impl<'p, 's> Checker<'p, 's> {
         let relative_to_base_url = get_relative_path_from_directory(
             base_directory,
             module_file_name,
-            files.is_case_sensitive,
+            files.case_sensitivity,
         );
         if is_rooted_disk_path(&relative_to_base_url) {
             return if paths_only {
@@ -7311,7 +7310,7 @@ impl<'p, 's> Checker<'p, 's> {
                 config_path => parent_directory(config_path),
             };
             let is_internal =
-                |path: &[u8]| contains_path(project_directory, path, files.is_case_sensitive);
+                |path: &[u8]| contains_path(project_directory, path, files.case_sensitivity);
             // The import crosses the configuration file's directory, or goes from one package to another.
             return if is_internal(source_directory) != is_internal(module_file_name)
                 || self.package_json_directory(importing)
@@ -7376,7 +7375,9 @@ impl<'p, 's> Checker<'p, 's> {
         allowed_endings: &[Ending],
     ) -> Vec<u8> {
         let root_dirs = &self.files().options.root_dirs;
-        let relative = |from: &[u8], to: &[u8]| get_relative_path_from_directory(from, to, true);
+        let relative = |from: &[u8], to: &[u8]| {
+            get_relative_path_from_directory(from, to, CaseSensitivity::Sensitive)
+        };
         // `getPathsRelativeToRootDirs`
         let relative_to_root_dirs = |path: &[u8]| -> Vec<Vec<u8>> {
             root_dirs
@@ -7418,7 +7419,11 @@ impl<'p, 's> Checker<'p, 's> {
         for (key, values) in paths {
             for pattern_text in values {
                 let normalized = join(base_directory, pattern_text);
-                let pattern = get_relative_path_from_directory(base_directory, &normalized, true);
+                let pattern = get_relative_path_from_directory(
+                    base_directory,
+                    &normalized,
+                    CaseSensitivity::Sensitive,
+                );
                 let mut candidates: Vec<Vec<u8>> = allowed_endings
                     .iter()
                     .map(|&ending| self.process_ending(relative_to_base_url, file_name, &[ending]))

@@ -5,6 +5,7 @@
 //! immutable from then on. Positions are byte offsets into the source.
 
 use crate::atom::Atom;
+use crate::check::services::SignatureKind;
 pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
@@ -988,6 +989,15 @@ pub(crate) fn few_to_arena<'s, T>(list: Vec<T>, arena: &'s Arena) -> ArenaFew<'s
         true => ArenaFew::default(),
         false => ArenaFew::from_iter_in(list.into_iter(), arena),
     }
+}
+
+/// Selects the instance or static members of a declaration. Only a class has a static side
+/// (`declareClassMember`).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum ClassSide {
+    Instance,
+    Static,
 }
 
 bitflags::bitflags! {
@@ -2623,6 +2633,13 @@ pub enum JSDocTypeKind {
     Variadic,
 }
 
+/// The side of the type that the mark of a JSDoc type is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixity {
+    Prefix,
+    Postfix,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum TypeNodeKind {
     /// Syntax the type parser failed on.
@@ -2677,7 +2694,7 @@ pub enum TypeNodeKind {
     JSDoc {
         ty: TypeNodeId,
         kind: JSDocTypeKind,
-        is_postfix: bool,
+        fixity: Fixity,
     },
     /// `typeof a.b.c<Args>`. `expr` is `name` as an expression, because its type at that position depends on narrowing
     /// by the preceding tests.
@@ -2962,7 +2979,7 @@ pub struct FunctionWrittenByLoader {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ReplacedEvaluation {
     pub expression: ExprId,
-    pub is_new: bool,
+    pub invocation: SignatureKind,
     pub arguments: IdList<Atom>,
 }
 

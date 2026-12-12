@@ -1,6 +1,7 @@
 use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
+use bun_lint::linter::globals::Meaning;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -117,7 +118,7 @@ impl<'a> Known<'a> {
 
     /// ESLint's `getContainingLoopNode`.
     fn get_containing_loop_node(&mut self, node: Node<'a>) -> Option<Stmt<'a>> {
-        let is_oxlint = node.file().language().is_oxlint;
+        let is_oxlint = node.file().language().is_oxlint();
         let found = self.containing_loops.find(node, |current, parent| match parent {
             Node::Stmt(statement) => match statement.kind() {
                 // For oxlint, code in a loop's head belongs to the body of the enclosing loop.
@@ -229,13 +230,13 @@ fn is_unsafe<'a>(loop_node: Stmt<'a>, reference: Reference<'a>, dialect: Dialect
     if dialect == Dialect::TypeScript && reference.is_type() {
         return false;
     }
-    let is_oxlint = loop_node.file().language().is_oxlint;
+    let is_oxlint = loop_node.file().language().is_oxlint();
     let Some(variable) = reference.symbol() else {
         let (file, name) = (loop_node.file(), reference.name());
         if is_oxlint {
             return false;
         }
-        if !file.global(name.bytes()).is_some_and(|it| it.accepts(reference.is_type())) {
+        if !file.global(name.bytes()).is_some_and(|it| it.accepts(if reference.is_type() { Meaning::Type } else { Meaning::Value })) {
             return false;
         }
         let writes = *(known.writes_to_globals.entry(name))
@@ -309,7 +310,7 @@ fn check_in_loop<'a, R: Rule<State<'a> = Known<'a>>>(func: Func<'a>, dialect: Di
     }
     var_names.push(b'\'');
     let mut report_span = func.estree_span();
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         // oxlint looks at the functions directly in the loop, including everything nested in them. So it reports an
         // immediately invoked function once, and not the functions inside it.
         let (whole, mut at) = (loop_node.span(), func);

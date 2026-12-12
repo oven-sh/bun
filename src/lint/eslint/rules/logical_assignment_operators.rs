@@ -61,12 +61,12 @@ fn is_undefined(e: Expr<'_>) -> bool {
 /// Returns `e`. For oxlint, type-only wrappers are stripped: `a as T`, `a!`.
 #[inline]
 fn strip_type_wrappers_for_oxlint(e: Expr<'_>) -> Expr<'_> {
-    if e.file().language().is_oxlint { get_inner_expression(e) } else { e }
+    if e.file().language().is_oxlint() { get_inner_expression(e) } else { e }
 }
 
 /// ESLint's `isSameReference`, oxlint's `is_same_expression_reference`.
 fn is_same_reference<'a>(a: Expr<'a>, b: Expr<'a>) -> bool {
-    if !a.file().language().is_oxlint {
+    if !a.file().language().is_oxlint() {
         return ast_utils::is_same_reference(a, b, false);
     }
     let is_member = |it: Expr<'a>| matches!(it.tag(), ExprTag::Dot | ExprTag::Index) && !it.is_chain_root();

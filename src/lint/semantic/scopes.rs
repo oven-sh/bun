@@ -148,7 +148,7 @@ pub(crate) fn is_javascript_mode(file: &File) -> bool {
     let language = file.language();
     file.is_javascript()
         && language.parser != Parser::TypeScript
-        && (!language.is_oxlint || file.has_oxc_scopes())
+        && (!language.is_oxlint() || file.has_oxc_scopes())
 }
 
 /// ESLint's `scopeManager.isGlobalReturn()`.

@@ -58,6 +58,7 @@ use self::tables::{put_back_task_state, take_task_state};
 use crate::diagnostics::DiagnosticBuffer;
 use crate::ir::generated::MethodKind;
 use crate::ir::{FunctionId, FunctionKey};
+use crate::lower::class::MemberSide;
 
 pub use self::context::{FileInputs, LoweringInputs, LoweringOptions, SourceKind};
 pub use self::fragment::{AppendedText, Fragment, ModuleFragment, NameOfHeir};
@@ -225,10 +226,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.lower_implicit_constructor(function, class.class);
             }
             FunctionKey::InstanceInitializer(class) => {
-                self.lower_initializer(function, class.class, false);
+                self.lower_initializer(function, class.class, MemberSide::Instance);
             }
             FunctionKey::StaticInitializer(class) => {
-                self.lower_initializer(function, class.class, true);
+                self.lower_initializer(function, class.class, MemberSide::Static);
             }
             FunctionKey::AccessorGetter { member, .. } => {
                 self.lower_accessor_function(function, member, MethodKind::Getter);

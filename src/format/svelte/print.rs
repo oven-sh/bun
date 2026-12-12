@@ -15,9 +15,11 @@ use crate::html::preprocess::slice;
 use crate::options::{
     AttributePosition, FormatOptions, HtmlWhitespaceSensitivity, SvelteOptions, SveltePart as Part,
 };
+use crate::range::Edge;
 use crate::stack::Stack;
 use crate::text::{
-    has_newline, has_newline_backwards, is_previous_line_empty, skip_newline, skip_spaces,
+    CommentKind, has_newline, has_newline_backwards, is_previous_line_empty, skip_newline,
+    skip_spaces,
 };
 use bun_core::strings;
 use bun_lint::utils::text::is_identifier_name;
@@ -620,7 +622,7 @@ impl<'a, 'o> Printer<'a, 'o> {
     }
 
     /// `shouldHugStart`, `shouldHugEnd`
-    fn should_hug(&self, id: Id, is_supported_language: bool, is_start: bool) -> bool {
+    fn should_hug(&self, id: Id, is_supported_language: bool, edge: Edge) -> bool {
         let Some(element) = self.element(id) else {
             return false;
         };
@@ -631,9 +633,9 @@ impl<'a, 'o> Printer<'a, 'o> {
             return false;
         }
         let children = self.tree.fragment(element.fragment);
-        let child = match is_start {
-            true => children.first(),
-            false => children.last(),
+        let child = match edge {
+            Edge::Start => children.first(),
+            Edge::End => children.last(),
         };
         let Some(&child) = child else {
             return true;
@@ -641,9 +643,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         if self.options.html_whitespace_sensitivity == HtmlWhitespaceSensitivity::Ignore {
             return false;
         }
-        match is_start {
-            true => !self.text_starts_with_white_space(child),
-            false => !self.text_ends_with_white_space(child),
+        match edge {
+            Edge::Start => !self.text_starts_with_white_space(child),
+            Edge::End => !self.text_ends_with_white_space(child),
         }
     }
 
@@ -945,11 +947,12 @@ impl<'a, 'o> Printer<'a, 'o> {
             };
             let attributes = element.attributes.clone();
             let is_at_end_of_line = match attributes.last() {
-                None => !last_comment.is_block,
+                None => last_comment.kind == CommentKind::Line,
                 // `printTrailingComment` uses a line suffix for these, and for every comment after one.
                 Some(&last) => {
                     (all.iter().filter(|it| it.span.start >= self.tree[last].end)).any(|it| {
-                        !it.is_block || has_newline_backwards(self.text, it.span.start as usize)
+                        it.kind == CommentKind::Line
+                            || has_newline_backwards(self.text, it.span.start as usize)
                     })
                 }
             };
@@ -983,9 +986,9 @@ impl<'a, 'o> Printer<'a, 'o> {
     /// Prints a comment's text. The plugin's `printComment`.
     fn print_js_comment(&self, comment: Comment) -> Doc<'a> {
         let source = comment.span.of(self.text);
-        text(match comment.is_block {
-            true => source,
-            false => source.strip_suffix(b"\r").unwrap_or(source),
+        text(match comment.kind {
+            CommentKind::Block => source,
+            CommentKind::Line => source.strip_suffix(b"\r").unwrap_or(source),
         })
     }
 
@@ -999,11 +1002,13 @@ impl<'a, 'o> Printer<'a, 'o> {
         for comment in leading {
             let (start, end) = (comment.span.start as usize, comment.span.end as usize);
             parts.push(self.print_js_comment(comment));
-            parts.push(match (comment.is_block, has_newline(self.text, end)) {
-                (false, _) => Doc::Hardline,
-                (true, false) => Doc::Token(" "),
-                (true, true) if has_newline_backwards(self.text, start) => Doc::Hardline,
-                (true, true) => Doc::Line,
+            parts.push(match (comment.kind, has_newline(self.text, end)) {
+                (CommentKind::Line, _) => Doc::Hardline,
+                (CommentKind::Block, false) => Doc::Token(" "),
+                (CommentKind::Block, true) if has_newline_backwards(self.text, start) => {
+                    Doc::Hardline
+                }
+                (CommentKind::Block, true) => Doc::Line,
             });
             if has_newline(
                 self.text,
@@ -1029,10 +1034,10 @@ impl<'a, 'o> Printer<'a, 'o> {
                 let suffix = Doc::List(vec![Doc::Hardline, empty_line, contents]);
                 parts.push(Doc::LineSuffix(Box::new(suffix)));
                 true
-            } else if !comment.is_block || previous.is_some_and(|it| it.0) {
+            } else if comment.kind == CommentKind::Line || previous.is_some_and(|it| it.0) {
                 let suffix = Doc::List(vec![Doc::Token(" "), contents]);
                 parts.push(Doc::LineSuffix(Box::new(suffix)));
-                if !comment.is_block {
+                if comment.kind == CommentKind::Line {
                     parts.push(Doc::BreakParent);
                 }
                 true
@@ -1040,7 +1045,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 parts.extend([Doc::Token(" "), contents]);
                 false
             };
-            previous = Some((has_line_suffix, comment.is_block));
+            previous = Some((has_line_suffix, comment.kind == CommentKind::Block));
         }
         Doc::List(parts)
     }
@@ -1060,9 +1065,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         let comments = self.element_comments.remove(&id).unwrap_or_default();
         (comments.into_iter())
             .map(|it| {
-                let end = match it.is_block {
-                    true => EMPTY,
-                    false => Doc::BreakParent,
+                let end = match it.kind {
+                    CommentKind::Block => EMPTY,
+                    CommentKind::Line => Doc::BreakParent,
                 };
                 Doc::List(vec![Doc::Line, self.print_js_comment(it), end])
             })
@@ -1777,8 +1782,8 @@ impl<'a, 'o> Printer<'a, 'o> {
             return group(parts);
         }
         let (first, last) = (children.first().copied(), children.last().copied());
-        let hugs_start = self.should_hug(id, is_supported_language, true);
-        let hugs_end = self.should_hug(id, is_supported_language, false);
+        let hugs_start = self.should_hug(id, is_supported_language, Edge::Start);
+        let hugs_end = self.should_hug(id, is_supported_language, Edge::End);
         let is_inline = self.is_inline_element(id);
         // This has to be computed before the text is trimmed.
         let has_line_in_it =

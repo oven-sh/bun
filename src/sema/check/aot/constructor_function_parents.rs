@@ -12,8 +12,8 @@ use super::type_shape::ShapeKind;
 use crate::atom::{Atom, known};
 use crate::bind::{Decl, SymFlags};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, FileKind, Flags, FnId, FnKind, ModuleName, PropKey, PropKind,
-    StmtKind,
+    self, ClassId, ClassSide, ExprId, ExprKind, FileKind, Flags, FnId, FnKind, ModuleName, PropKey,
+    PropKind, StmtKind,
 };
 use crate::node::NodeData;
 use crate::program::{FileId, Sym};
@@ -201,7 +201,7 @@ fn find_position(hir: &hir::File<'_>, source: ClassMemberSource) -> u32 {
 
 fn find_store_into_this(member: &ClassMember) -> Option<ExprId> {
     match member.source {
-        ClassMemberSource::ThisStore(store) if !member.is_static => Some(store),
+        ClassMemberSource::ThisStore(store) if member.side == ClassSide::Instance => Some(store),
         _ => None,
     }
 }
@@ -628,7 +628,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             Some(own) => own.members,
             None => &[],
         };
-        let instance_members = own_members.iter().filter(|member| !member.is_static);
+        let instance_members = own_members
+            .iter()
+            .filter(|member| member.side == ClassSide::Instance);
         let mut members = MembersByPosition {
             instance_names: instance_members.map(|member| member.name).collect(),
             by_position: Vec::from_iter(
@@ -777,7 +779,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 source: ClassMemberSource::PrototypeStore(property.value),
                 is_made_at_birth: false,
                 types: PositionTypes::unwritten(checked),
-                is_static: false,
+                side: ClassSide::Instance,
                 is_optional: true,
                 may_be_defined_above: false,
                 form: MemberForm::default(),

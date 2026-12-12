@@ -1139,6 +1139,15 @@ impl<'s> Program<'s> {
     }
 }
 
+/// Where a task is when it commits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitPoint {
+    /// Between two statements of the file that is being checked.
+    WithinFile,
+    /// No file is being checked.
+    BetweenFiles,
+}
+
 impl<'s> Checker<'_, 's> {
     /// Call right after `begin_task`. Makes the task commit while it runs and see other tasks' commits. `is_alone`
     /// means no other task runs, as in the last round.
@@ -1292,8 +1301,8 @@ impl<'s> Checker<'_, 's> {
             && !self.task.commits_only_between_files()
         {
             cold_path();
-            let is_between_files = false;
-            self.commit(is_between_files);
+            let point = CommitPoint::WithinFile;
+            self.commit(point);
         } else if let Some(view) = self.task.view() {
             view.forget();
         }
@@ -1579,7 +1588,7 @@ impl<'s> Checker<'_, 's> {
         }
         // The last round's task commits once, when it ends. See `is_commit_due`. It's never discarded.
         let commits_later = self.task.is_trusted() && !is_last && !self.task.was_discarded();
-        let is_kept = commits_later || self.commit(true);
+        let is_kept = commits_later || self.commit(CommitPoint::BetweenFiles);
         // Before the file counts as checked: the task that is first after it reads it.
         if is_kept && !commits_later {
             self.publish_exporting_modules();
@@ -1597,13 +1606,12 @@ impl<'s> Checker<'_, 's> {
     /// See the top of this file. Nothing may be in progress in the task.
     /// `is_between_files` means no file is being checked.
     /// Returns true if the task continues, that is, if it isn't discarded.
-    fn commit(&mut self, is_between_files: bool) -> bool {
+    fn commit(&mut self, point: CommitPoint) -> bool {
         let p = self.p;
         if let Some(view) = self.task.view() {
             p.commits.note_entries_found(view);
         }
-        let Some([immediate_diagnostics, mut reported]) =
-            self.take_diagnostics_for_commit(is_between_files)
+        let Some([immediate_diagnostics, mut reported]) = self.take_diagnostics_for_commit(point)
         else {
             if let Some(view) = self.task.view() {
                 view.forget();
@@ -1642,7 +1650,7 @@ impl<'s> Checker<'_, 's> {
                 members: self.task.take_cycle_members(),
             }
         });
-        self.withhold_until_the_file_ends(&mut log, is_between_files);
+        self.withhold_until_the_file_ends(&mut log, point);
         if self.hides_from_earlier_files {
             // A library file refers to no module.
             let modules = &p.files.modules;
@@ -1728,9 +1736,9 @@ impl<'s> Checker<'_, 's> {
     /// file. If the task is discarded before that, another task rechecks the file and has to evaluate the same things
     /// again. Evaluating an expression also leaves notes for the later passes over the file, like
     /// `unresolved_identifiers`, and a task that hits a cached entry doesn't leave them.
-    fn withhold_until_the_file_ends(&mut self, log: &mut Log, is_between_files: bool) {
+    fn withhold_until_the_file_ends(&mut self, log: &mut Log, point: CommitPoint) {
         let withheld = &mut self.withheld_until_the_file_ends;
-        if is_between_files {
+        if point == CommitPoint::BetweenFiles {
             log.node_keys.append(withheld);
             self.task.uncommitted_files.clear();
             return;

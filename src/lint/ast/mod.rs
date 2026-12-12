@@ -760,7 +760,7 @@ impl<'a> File<'a> {
     /// instead, because its tree has no parentheses and TypeScript 6 attaches the cast to the parentheses.
     #[inline]
     pub(crate) fn types_follow_jsdoc_casts(&self) -> bool {
-        self.hides_casts && (self.language.is_oxlint || self.language.has_no_foreign_config)
+        self.hides_casts && (self.language.is_oxlint() || self.language.has_no_foreign_config)
     }
 
     /// `id`, or its operand if it's a cast synthesized from a JSDoc comment.

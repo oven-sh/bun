@@ -41,6 +41,13 @@ fn literal_braces(pattern: &[u8]) -> Vec<bool> {
     is_literal
 }
 
+/// The glob library that a pattern is written for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Library {
+    Picomatch,
+    Minimatch,
+}
+
 /// Rewrites what minimatch and picomatch agree on:
 /// - `{a}` keeps its braces.
 /// - `\n` is the letter `n`. Bun reads `\n`, `\t`, `\r` and `\b` as control characters.
@@ -48,7 +55,7 @@ fn literal_braces(pattern: &[u8]) -> Vec<bool> {
 /// With `is_minimatch`:
 /// - A `*` that is a whole path segment needs at least one character, so `a/*` doesn't match `a/`.
 /// - `a//b` is `a/b`.
-fn common(pattern: &[u8], is_minimatch: bool, out: &mut Vec<u8>) {
+fn common(pattern: &[u8], library: Library, out: &mut Vec<u8>) {
     let is_literal = literal_braces(pattern);
     let mut at = 0;
     while let Some(&byte) = pattern.get(at) {
@@ -72,8 +79,8 @@ fn common(pattern: &[u8], is_minimatch: bool, out: &mut Vec<u8>) {
                 out.push(byte);
             }
             b'{' | b'}' if is_literal[at] => out.extend_from_slice(&[b'\\', byte]),
-            b'/' if is_minimatch && before == Some(b'/') => {}
-            b'*' if is_minimatch
+            b'/' if library == Library::Minimatch && before == Some(b'/') => {}
+            b'*' if library == Library::Minimatch
                 && matches!(before, None | Some(b'/'))
                 && matches!(pattern.get(at + 1), None | Some(b'/')) =>
             {
@@ -88,7 +95,7 @@ fn common(pattern: &[u8], is_minimatch: bool, out: &mut Vec<u8>) {
 /// Converts a minimatch pattern. [`Minimatch`] handles a leading `!` or `#` and the options.
 pub fn from_minimatch(pattern: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pattern.len() + 4);
-    common(pattern, true, &mut out);
+    common(pattern, Library::Minimatch, &mut out);
     out
 }
 
@@ -342,7 +349,7 @@ pub fn from_picomatch(pattern: &[u8], how: Picomatch) -> Vec<u8> {
         at += len;
     }
     let mut out = Vec::with_capacity(grouped.len() + 8);
-    common(&grouped, false, &mut out);
+    common(&grouped, Library::Picomatch, &mut out);
     if is_deep {
         out.extend_from_slice(b"{,/**}");
     }

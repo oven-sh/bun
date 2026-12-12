@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::{
     AllocatedFields, Birth, ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics,
-    FieldValue, InitializerCall, InjectionPoint, ObjectAtBirth, StoreAtBirth, fields,
+    FieldValue, InitializerCall, InjectionPoint, MemberSide, ObjectAtBirth, StoreAtBirth, fields,
     is_derived_class,
 };
 use crate::ir::generated::{
@@ -216,7 +216,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_initialized_at_binding = plan.initializer_call == InitializerCall::AtThisBinding
             && !plan.instance_elements.is_empty();
         let initializer = is_initialized_at_binding.then(|| {
-            let initializer = fields::declare_initializer(self.file, class, false);
+            let initializer = fields::declare_initializer(self.file, class, MemberSide::Instance);
             self.emit_closure(initializer, None)
         });
         Some((callee, initializer))
@@ -630,7 +630,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if plan.instance_elements.is_empty() {
             return;
         }
-        let initializer = fields::declare_initializer(self.file, class, false);
+        let initializer = fields::declare_initializer(self.file, class, MemberSide::Instance);
         self.emit_call_on(initializer, this);
     }
 }

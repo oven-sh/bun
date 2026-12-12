@@ -12,6 +12,7 @@ use crate::bun_fs::FileSystem;
 use crate::extract_tarball;
 use crate::network_task::Callback as NetworkTaskCallback;
 use crate::npm;
+use crate::npm::ManifestFormat;
 use crate::patch_install::Callback as PatchTaskCallback;
 use crate::retry_timer;
 use crate::tarball_stream::TarballStream;
@@ -32,6 +33,7 @@ use crate::package_manifest_map::Value as ManifestEntry;
 use bun_core::fmt::PathSep;
 use bun_install::lockfile::Package;
 use bun_install::package_manager_task as Task;
+use bun_install_types::resolver_hooks::Requirement;
 // Import the *module* under the `Options` name so `Options::LogLevel` resolves as a path
 // (matches the `Task` module-alias pattern above and `CommandLineArguments.rs`).
 use super::package_manager_options as Options;
@@ -353,11 +355,11 @@ pub(crate) fn run_tasks(
             NetworkTaskCallback::PackageManifest {
                 loaded_manifest,
                 name: stored_name,
-                is_extended_manifest,
+                format,
                 registry,
             } => {
                 let name = stored_name.slice();
-                let is_extended_manifest = *is_extended_manifest;
+                let format = *format;
                 name_progress(manager, name, DOWNLOAD);
 
                 // Headers can arrive and the connection still die before the
@@ -404,10 +406,16 @@ pub(crate) fn run_tasks(
                     }
 
                     // Try once more, because the full document was only requested for `libc`.
-                    if is_extended_manifest && manager.options.minimum_release_age_ms.is_none() {
+                    if format == ManifestFormat::Extended
+                        && manager.options.minimum_release_age_ms.is_none()
+                    {
                         let scope = manager.scope_for_package_name(name);
-                        let is_optional = !manager.is_network_task_required(task.task_id);
-                        task.retry_with_abbreviated_manifest(manager, scope, is_optional)?;
+                        let requirement = if manager.is_network_task_required(task.task_id) {
+                            Requirement::Required
+                        } else {
+                            Requirement::Optional
+                        };
+                        task.retry_with_abbreviated_manifest(manager, scope, requirement)?;
                         enqueue::enqueue_network_task(manager, network_task);
                         continue;
                     }
@@ -417,12 +425,17 @@ pub(crate) fn run_tasks(
                 else {
                     // Handle non-retry-able errors.
                     // The dependency that reports it decides between error and warning.
-                    let is_required = manager.is_network_task_required(task.task_id)
-                        || manager.task_queue.contains_key(&task.task_id);
+                    let requirement = if manager.is_network_task_required(task.task_id)
+                        || manager.task_queue.contains_key(&task.task_id)
+                    {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    };
                     let log_mark = manager.log.msgs.len();
                     add_error_or_warning_pretty!(
                         manager.log,
-                        is_required,
+                        requirement == Requirement::Required,
                         "{} downloading package manifest <b>{}<r>",
                         DownloadFailure(err.name(), &task.response),
                         bstr::BStr::new(name),
@@ -439,7 +452,13 @@ pub(crate) fn run_tasks(
                         log_mark,
                         failure,
                     )? {
-                        fail_update_requests(manager, task.task_id, name, None, is_required);
+                        fail_update_requests(
+                            manager,
+                            task.task_id,
+                            name,
+                            None,
+                            requirement == Requirement::Required,
+                        );
                     }
 
                     return_network_task(manager, network_task);
@@ -534,7 +553,8 @@ pub(crate) fn run_tasks(
                     if let Some(mut manifest) = loaded_manifest.take() {
                         // If we requested extended manifest but we somehow got an abbreviated one, this is a bug
                         debug_assert!(
-                            !is_extended_manifest || manifest.pkg.has_extended_manifest()
+                            format == ManifestFormat::Abbreviated
+                                || manifest.pkg.has_extended_manifest()
                         );
 
                         manifest.pkg.public_max_age = npm::Registry::manifest_expiry(metadata);
@@ -923,7 +943,11 @@ pub(crate) fn run_tasks(
 
                 if task.status == Task::Status::Fail {
                     let err = task.err.unwrap_or(crate::Error::Failed);
-                    let is_required = manager.is_network_task_required(task.id);
+                    let requirement = if manager.is_network_task_required(task.id) {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    };
                     let waiters = forget_failed_git_task(manager, task.id, name);
 
                     if let Caller::IsolatedLinker(installer) = &mut caller {
@@ -946,7 +970,7 @@ pub(crate) fn run_tasks(
                                 manager.lockfile.str(&git.repo),
                                 manager.lockfile.str(&git.resolved),
                             );
-                            if is_required {
+                            if requirement == Requirement::Required {
                                 installer.on_package_download_error(
                                     checkout_id,
                                     name,
@@ -962,10 +986,12 @@ pub(crate) fn run_tasks(
 
                     // If the dependency that requires it joined later, git's own output was only
                     // logged as warnings, so report the error here.
-                    if !is_required || !matches!(caller, Caller::IsolatedLinker(_)) {
+                    if requirement == Requirement::Optional
+                        || !matches!(caller, Caller::IsolatedLinker(_))
+                    {
                         add_error_or_warning_pretty!(
                             manager.log,
-                            is_required,
+                            requirement == Requirement::Required,
                             "{} cloning repository for <b>{}<r>",
                             err.name(),
                             bun_core::fmt::for_terminal(bstr::BStr::new(name)),
@@ -1001,9 +1027,16 @@ pub(crate) fn run_tasks(
                         // reshaped for borrowck — copy the small `String` handles
                         // so the `&manager.lockfile` borrow doesn't extend across
                         // the `&mut manager` calls below.
-                        let (dep_name_handle, is_required) = {
+                        let (dep_name_handle, requirement) = {
                             let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
-                            (dep.name, dep.behavior.is_required())
+                            (
+                                dep.name,
+                                if dep.behavior.is_required() {
+                                    Requirement::Required
+                                } else {
+                                    Requirement::Optional
+                                },
+                            )
                         };
                         let res = manager.lockfile.packages.items_resolution()[package_id as usize];
                         let git = *res.git();
@@ -1012,7 +1045,7 @@ pub(crate) fn run_tasks(
                             manager.lockfile.str(&git.resolved),
                         );
 
-                        if manager.has_created_network_task(checkout_id, is_required) {
+                        if manager.has_created_network_task(checkout_id, requirement) {
                             continue;
                         }
 
@@ -1052,7 +1085,11 @@ pub(crate) fn run_tasks(
                 manager.total_tasks.update(|total| total - 1);
 
                 if task.status == Task::Status::Fail {
-                    let is_required = manager.is_network_task_required(task.id);
+                    let requirement = if manager.is_network_task_required(task.id) {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    };
                     // The repository (with `--offline`, its cached clone) has no such commit.
                     for waiter in forget_failed_git_task(manager, task.id, name).iter() {
                         if let &bun_install::TaskCallbackContext::Dependency(id) = waiter {
@@ -1061,7 +1098,7 @@ pub(crate) fn run_tasks(
                     }
                     add_error_or_warning(
                         manager.log,
-                        is_required,
+                        requirement,
                         format_args!(
                             "no commit matching \"{}\" found for \"{}\" (but repository exists)",
                             bun_core::fmt::escape_control_chars(commit.committish.slice()),
@@ -1501,16 +1538,16 @@ pub fn generate_network_task_for_tarball(
     this: &mut PackageManager,
     task_id: Task::Id,
     github_url: Option<&[u8]>,
-    is_required: bool,
+    requirement: Requirement,
     subject: Task::Subject,
     package: &Package,
 ) -> Result<Option<Unique<NetworkTask>>, ForTarballError> {
     // Only reached when the tarball is not already extracted in the cache.
     if this.options.offline == Options::OfflineMode::Offline {
-        enqueue::offline_miss(this, task_id, "", package.name, is_required);
+        enqueue::offline_miss(this, task_id, "", package.name, requirement);
         return Err(ForTarballError::Offline);
     }
-    if this.has_created_network_task(task_id, is_required) {
+    if this.has_created_network_task(task_id, requirement) {
         return Ok(None);
     }
 
@@ -1634,7 +1671,7 @@ impl PackageManager {
     pub(crate) fn has_created_network_task(
         &mut self,
         task_id: Task::Id,
-        is_required: bool,
+        requirement: Requirement,
     ) -> bool {
         let gpe = self
             .network_dedupe_map
@@ -1642,10 +1679,16 @@ impl PackageManager {
             .expect("unreachable");
 
         // if there's an existing network task that is optional, we want to make it non-optional if this one would be required
-        gpe.value_ptr.is_required = if !gpe.found_existing {
-            is_required
+        gpe.value_ptr.requirement = if !gpe.found_existing {
+            requirement
         } else {
-            gpe.value_ptr.is_required || is_required
+            if gpe.value_ptr.requirement == Requirement::Required
+                || requirement == Requirement::Required
+            {
+                Requirement::Required
+            } else {
+                Requirement::Optional
+            }
         };
 
         gpe.found_existing
@@ -1653,7 +1696,7 @@ impl PackageManager {
 
     pub(crate) fn is_network_task_required(&self, task_id: Task::Id) -> bool {
         match self.network_dedupe_map.get(&task_id) {
-            Some(v) => v.is_required,
+            Some(v) => v.requirement == Requirement::Required,
             None => true,
         }
     }

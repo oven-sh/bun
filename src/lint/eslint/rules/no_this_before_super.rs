@@ -168,9 +168,9 @@ impl NoThisBeforeSuper {
     }
 
     fn on_code_path_start<'a>(&self, code_path: CodePath<'a>, node: Node<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint treats the fields and static blocks of a class nested in the constructor as part of the constructor.
-        if is_oxlint
+        if tool == Tool::Oxlint
             && matches!(node, Node::Expr(_) | Node::Member(_))
             && let Some(code_path) = cx.state.constructor_of_derived_class()
         {
@@ -188,9 +188,9 @@ impl NoThisBeforeSuper {
             _ => None,
         };
         cx.state.func_infos.push(FuncInfo {
-            is_constructor_of_derived_class: super_class.is_some_and(|it| match is_oxlint {
-                true => it.tag() != ExprTag::Null || it.is_parenthesized(),
-                false => !ast_utils::is_null_or_undefined(it),
+            is_constructor_of_derived_class: super_class.is_some_and(|it| match tool {
+                Tool::Oxlint => it.tag() != ExprTag::Null || it.is_parenthesized(),
+                Tool::Eslint => !ast_utils::is_null_or_undefined(it),
             }),
             code_path,
         });
@@ -208,7 +208,7 @@ impl NoThisBeforeSuper {
         let mut reported = FxHashSet::default();
         // oxlint reports a constructor once, and points at it.
         let constructor = match node {
-            Node::Func(func) if cx.language().is_oxlint => Some(func.span()),
+            Node::Func(func) if cx.language().is_oxlint() => Some(func.span()),
             _ => None,
         };
         code_path.traverse_segments(|segment, controller| {
@@ -243,7 +243,7 @@ impl NoThisBeforeSuper {
         let Node::Expr(e) = node else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if e.tag() == ExprTag::Super && ast_utils::is_callee(e) {
             // oxlint counts `super()` as called before its arguments run. If it finds a `this` in them, the call never
             // counts.
@@ -270,7 +270,7 @@ impl NoThisBeforeSuper {
         let Some(call) = e.as_call().filter(|call| call.callee().tag() == ExprTag::Super) else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if oxlint_contains_this_or_super(call.args()) {
                 return;
             }

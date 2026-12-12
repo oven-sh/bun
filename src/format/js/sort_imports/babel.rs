@@ -5,6 +5,7 @@
 //! each comment to, and on which lines the nodes and comments are on. This models only as much of Babel's tree as that
 //! takes: the `#!` line, the directives and the import declarations that aren't in a `declare module`.
 
+use crate::text::CommentKind;
 use bun_lint::ast::{File, Ident, Import, KeyKind, Prop, Stmt, StmtKind, StmtTag};
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
@@ -16,7 +17,7 @@ pub(super) type CommentId = u32;
 pub(super) struct Comment {
     /// Includes the delimiters.
     pub(super) span: Span,
-    pub(super) is_block: bool,
+    pub(super) kind: CommentKind,
     /// True if it has a `loc`, which is the next three fields. The plugins change and delete it.
     pub(super) has_loc: bool,
     pub(super) start_line: i32,
@@ -271,7 +272,11 @@ impl<'a> Model<'a> {
                 TokenKind::Shebang => self.interpreter = Some((span, Attached::default())),
                 kind => self.comments.push(Comment {
                     span,
-                    is_block: kind == TokenKind::Block,
+                    kind: if kind == TokenKind::Block {
+                        CommentKind::Block
+                    } else {
+                        CommentKind::Line
+                    },
                     has_loc: true,
                     start_line: 0,
                     end_line: 0,
@@ -360,8 +365,13 @@ impl<'a> Model<'a> {
     /// Without the delimiters.
     pub(super) fn comment_value(&self, comment: CommentId) -> &'a [u8] {
         let comment = self.comments[comment as usize];
-        self.file
-            .slice(comment.span.shrink(2, if comment.is_block { 2 } else { 0 }))
+        self.file.slice(comment.span.shrink(
+            2,
+            match comment.kind {
+                CommentKind::Block => 2,
+                CommentKind::Line => 0,
+            },
+        ))
     }
 
     /// `declaration.specifiers`

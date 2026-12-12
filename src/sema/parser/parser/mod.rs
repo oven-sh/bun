@@ -32,6 +32,13 @@ pub(crate) use declared::{Declared, DeclaredNames};
 pub(crate) use recover::ListKind;
 pub use recover::keyword_suggestion;
 
+/// What the syntax that is being parsed belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartOf {
+    Declaration,
+    Type,
+}
+
 /// `ParserContext`, as bits.
 pub(crate) mod ctx {
     /// `NodeFlagsYieldContext`

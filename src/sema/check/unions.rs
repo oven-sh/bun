@@ -1,6 +1,7 @@
 //! Construction of union and intersection types.
 
 use super::*;
+use crate::check::services::SignatureKind;
 use crate::util::{FxHashMap, FxHashSet, PositionSet, fx_hash};
 use bun_sort::{SharedSort, SortByNumber};
 
@@ -2984,7 +2985,17 @@ impl<'p, 's> Checker<'p, 's> {
                 continue;
             }
             for construct in [false, true] {
-                for &signature in self.signatures(function_type, construct).iter() {
+                for &signature in self
+                    .signatures(
+                        function_type,
+                        if construct {
+                            SignatureKind::Construct
+                        } else {
+                            SignatureKind::Call
+                        },
+                    )
+                    .iter()
+                {
                     for &type_parameter in self.sig_type_params(signature).iter() {
                         let is_clone = matches!(*self.data(type_parameter), TypeData::TypeParam(_, _, mapper) if mapper != MapperId::IDENTITY);
                         if !is_clone {

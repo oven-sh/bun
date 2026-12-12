@@ -9,6 +9,7 @@ use bun_sema::hir::{
     ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind, StmtId,
     StmtKind,
 };
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::{Dialect, is_relative, join, parent_directory, remove_file_extension};
 use bun_sema::session::Session;
@@ -40,6 +41,14 @@ pub enum Described {
     Untyped,
 }
 
+/// How an [`Import`] is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSyntax {
+    ModuleSpecifier,
+    /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
+    ReferencePath,
+}
+
 /// A module specifier or a `/// <reference path>` of a declaration file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Import {
@@ -56,7 +65,7 @@ pub struct Import {
     /// Nothing but statements like this one makes the file a module.
     pub makes_module: bool,
     /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
-    pub is_reference: bool,
+    pub syntax: ImportSyntax,
     /// The `*` of an `export * from` that's an error, which JavaScript can have. It's written as `{}`.
     pub invalid_star: Option<u32>,
     pub default: ImportedDefault,
@@ -140,7 +149,7 @@ pub fn describe(
 }
 
 impl Import {
-    fn added(start: usize, is_reference: bool, target: Target) -> Import {
+    fn added(start: usize, syntax: ImportSyntax, target: Target) -> Import {
         Import {
             start: start as u32,
             end: start as u32 + 2,
@@ -148,7 +157,7 @@ impl Import {
             loads: false,
             statement: None,
             makes_module: false,
-            is_reference,
+            syntax,
             invalid_star: None,
             default: ImportedDefault::None,
             target,
@@ -185,7 +194,11 @@ impl Declarations {
     /// `before`, a specifier that leads to `source`, and `after`.
     pub fn add_import(&mut self, before: &[u8], source: &[u8], after: &[u8]) -> &mut Import {
         self.add(before);
-        let added = Import::added(self.text.len(), false, Target::Source(source.to_vec()));
+        let added = Import::added(
+            self.text.len(),
+            ImportSyntax::ModuleSpecifier,
+            Target::Source(source.to_vec()),
+        );
         self.text.extend([b"\"\"", after].concat());
         self.imports.push_mut(added)
     }
@@ -197,7 +210,7 @@ impl Declarations {
         let at = at.map_or(0, |it| it + 1);
         self.text.splice(at..at, [&before[..], after].concat());
         let moved = std::mem::take(&mut self.imports).into_iter();
-        let added = Import::added(at + before.len(), true, target);
+        let added = Import::added(at + before.len(), ImportSyntax::ReferencePath, target);
         let moved = moved.map(|it| it.moved_by((before.len() + after.len()) as u32));
         self.imports = std::iter::once(added).chain(moved).collect();
     }
@@ -342,7 +355,7 @@ fn resolve_imports_in(
             loads: loading.is_some(),
             statement: statement.map(range).filter(|_| !has_to_stay),
             makes_module,
-            is_reference: false,
+            syntax: ImportSyntax::ModuleSpecifier,
             invalid_star: star.filter(|_| checker.has_export_assignment(&declared)),
             default,
             target: match target_of(checker, specifier, declared) {
@@ -379,7 +392,11 @@ fn resolve_imports_in(
         let target = target_of(checker, value, DeclaredImport::File(target));
         list.push(Import {
             end: pos + value.len() as u32 + 1,
-            ..Import::added(pos.saturating_sub(1) as usize, true, target)
+            ..Import::added(
+                pos.saturating_sub(1) as usize,
+                ImportSyntax::ReferencePath,
+                target,
+            )
         });
     }
     list.sort_by_number(|import| import.start);
@@ -540,7 +557,7 @@ fn imports_default(parsed: &File<'_>, is_meant: impl Fn(StmtId) -> bool) -> bool
 pub fn write_imports(
     text: &[u8],
     imports: &[Import],
-    is_commonjs: bool,
+    module_format: ModuleFormat,
     write: &dyn Fn(&Import) -> Written,
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
@@ -553,7 +570,7 @@ pub fn write_imports(
         }
         let end_of_attributes = end.max(import.end_of_attributes as usize);
         match write(import) {
-            Written::Keep if is_commonjs && import.loads => {
+            Written::Keep if module_format == ModuleFormat::CommonJs && import.loads => {
                 out.extend_from_slice(&text[copied..end]);
                 copied = end_of_attributes;
             }
@@ -564,13 +581,15 @@ pub fn write_imports(
                     copied = star + 1;
                 }
                 out.extend_from_slice(&text[copied..start]);
-                write_quoted(&specifier, text[start], import.is_reference, &mut out);
+                write_quoted(&specifier, text[start], import.syntax, &mut out);
                 // They say how to load the file, and can lead away from the types that were written for it.
                 let names_the_file = match import.target {
                     Target::Package(_) => !specifier.starts_with(b"untyped:"),
                     _ => import.loads && specifier.ends_with(b".json"),
                 };
-                copied = match names_the_file && !(is_commonjs && import.loads) {
+                copied = match names_the_file
+                    && !(module_format == ModuleFormat::CommonJs && import.loads)
+                {
                     true => end,
                     false => end_of_attributes,
                 };
@@ -599,16 +618,17 @@ pub fn write_imports(
     out
 }
 
-fn write_quoted(specifier: &[u8], quote: u8, is_reference: bool, out: &mut Vec<u8>) {
+fn write_quoted(specifier: &[u8], quote: u8, syntax: ImportSyntax, out: &mut Vec<u8>) {
     // A reference has no escapes.
-    let quote = match is_reference && strings::contains_char(specifier, quote) {
-        true if quote == b'"' => b'\'',
-        true => b'"',
-        false => quote,
-    };
+    let quote =
+        match syntax == ImportSyntax::ReferencePath && strings::contains_char(specifier, quote) {
+            true if quote == b'"' => b'\'',
+            true => b'"',
+            false => quote,
+        };
     out.push(quote);
     for &byte in specifier {
-        if !is_reference && (byte == quote || byte == b'\\') {
+        if syntax == ImportSyntax::ModuleSpecifier && (byte == quote || byte == b'\\') {
             out.push(b'\\');
         }
         out.push(byte);
@@ -640,17 +660,28 @@ fn end_of_string_literal(text: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use bstr::BStr;
+    use bun_sema::module_format::ModuleFormat;
 
     fn import(start: u32, end: u32, statement: Option<(u32, u32)>) -> Import {
         Import {
             end,
             statement,
-            ..Import::added(start as usize, false, Target::Unresolved)
+            ..Import::added(
+                start as usize,
+                ImportSyntax::ModuleSpecifier,
+                Target::Unresolved,
+            )
         }
     }
 
     fn written(text: &str, imports: &[Import], write: impl Fn(&Import) -> Written) -> String {
-        BStr::new(&write_imports(text.as_bytes(), imports, false, &write)).to_string()
+        BStr::new(&write_imports(
+            text.as_bytes(),
+            imports,
+            ModuleFormat::Esm,
+            &write,
+        ))
+        .to_string()
     }
 
     #[test]
@@ -669,7 +700,7 @@ mod tests {
         let write = |_: &Import| Written::Specifier(b"./it's".into());
         assert_eq!(written("'a'", &[import(0, 3, None)], write), r"'./it\'s'");
         let reference = Import {
-            is_reference: true,
+            syntax: ImportSyntax::ReferencePath,
             ..import(0, 3, None)
         };
         assert_eq!(written("'a'", &[reference], write), "\"./it's\"");

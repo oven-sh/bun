@@ -80,7 +80,7 @@ struct Caches<'a> {
 impl<'a> Caches<'a> {
     /// For oxlint, a namespace that contains only types isn't a value.
     fn is_namespace_of_types(&mut self, symbol: Symbol<'a>) -> bool {
-        symbol.file().language().is_oxlint
+        symbol.file().language().is_oxlint()
             && symbol
                 .declaration_kinds()
                 .contains(DeclarationKinds::TS_MODULE_NAME)
@@ -114,7 +114,7 @@ impl<'a> Variable<'a> {
     fn new(symbol: Symbol<'a>, caches: &mut Caches<'a>) -> Option<Self> {
         let mut definition = symbol.declarations().find(|it| it.name_span().is_some())?;
         // A quoted enum member name isn't an identifier. oxlint goes by the symbol, so it counts.
-        let is_oxlint = symbol.file().language().is_oxlint;
+        let is_oxlint = symbol.file().language().is_oxlint();
         let mut with_identifier = symbol.declarations().find(|it| match it {
             Declaration::EnumMember(member) => {
                 is_oxlint
@@ -144,9 +144,9 @@ impl<'a> Variable<'a> {
             scope: symbol.scope(),
             definition,
             identifier,
-            report_span: match symbol.file().language().is_oxlint {
-                true => with_identifier.name_span()?,
-                false => identifier,
+            report_span: match symbol.file().language().tool() {
+                Tool::Oxlint => with_identifier.name_span()?,
+                Tool::Eslint => identifier,
             },
             is_value: class.is_some()
                 || symbol.is_value_variable() && !caches.is_namespace_of_types(symbol),
@@ -219,7 +219,7 @@ fn import_of(definition: Declaration<'_>) -> Option<Import<'_>> {
 /// an abstract function. For oxlint that's true of the function's parameters but not of its name.
 fn is_defined_by_function_without_body(definition: Declaration) -> bool {
     match definition {
-        Declaration::Fn(func) => !func.has_body() && !func.file().language().is_oxlint,
+        Declaration::Fn(func) => !func.has_body() && !func.file().language().is_oxlint(),
         Declaration::Param(pat) => Node::Pat(pat)
             .enclosing_function()
             .is_some_and(|func| !func.has_body()),
@@ -276,7 +276,7 @@ fn is_function_name_initializer_exception<'a>(
     };
     // For oxlint it can be anywhere in a variable's initializer, with no other scope in between:
     // `const A = wrap(function A() {})`, `const { A } = wrap(function A() {})`.
-    if e.file().language().is_oxlint && matches!(shadowed.definition, Declaration::Var(_)) {
+    if e.file().language().is_oxlint() && matches!(shadowed.definition, Declaration::Var(_)) {
         let declarator_init = || {
             Node::Pat(outer).ancestors().find_map(|it| match it {
                 Node::VarDecl(declarator) => Some(declarator.init()),
@@ -483,7 +483,7 @@ impl Checker {
             _ => false,
         };
         if is_definition_file
-            && file.language().is_oxlint
+            && file.language().is_oxlint()
             && let Some(first) = variable
                 .symbol
                 .declarations()
@@ -652,7 +652,7 @@ impl Checker {
                 shadowed.as_ref(),
                 is_global_value,
             )
-            || file.language().is_oxlint
+            || file.language().is_oxlint()
                 && self.ignore_function_type_parameter_name_value_shadow
                 && is_declared_in_function_without_body(
                     &variable,
@@ -678,7 +678,7 @@ impl Checker {
             || (self.ignore_on_initialization && is_init_pattern_node(&variable, &shadowed))
             || self.is_in_tdz(&variable, &shadowed)
             || self.is_external_declaration_merging(&variable, &shadowed)
-            || file.language().is_oxlint
+            || file.language().is_oxlint()
                 && oxlint_is_import_used_only_as_type(&variable, &shadowed, &mut caches.only_types)
         {
             return;

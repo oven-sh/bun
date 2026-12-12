@@ -38,7 +38,7 @@ fn oxlint_name_of(member: Member<'_>) -> Option<MemberName<'_>> {
 }
 
 fn get_member_method(member: Member<'_>) -> Option<Method<'_>> {
-    let is_oxlint = member.file().language().is_oxlint;
+    let is_oxlint = member.file().language().is_oxlint();
     let signature = |name: &'static [u8], is_call_signature| Method {
         name: MemberName {
             name: Cow::Borrowed(name),
@@ -99,7 +99,7 @@ fn check_body_for_overload_methods<'a, T: Handle<'a>, M: Eq + Hash>(
 
 /// oxlint points at the earlier one. For a function that's its name.
 fn report_span(member: Span, before: Span, cx: &Cx<'_, AdjacentOverloadSignatures>) -> Span {
-    if cx.language().is_oxlint { before } else { member }
+    if cx.language().is_oxlint() { before } else { member }
 }
 
 fn check_statements<'a>(statements: List<'a, Stmt<'a>>, cx: &Cx<'a, AdjacentOverloadSignatures>) {

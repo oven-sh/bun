@@ -9,6 +9,7 @@ use super::related::FileSpan;
 use super::spans::line_break_len;
 use super::*;
 use crate::bind::{FnOwner, MemberOwner};
+use crate::check::spans::LanguageVariant;
 use crate::resolve::{ModuleKind, ScriptTarget};
 use crate::util::number_repeated;
 use smallvec::SmallVec;
@@ -1103,7 +1104,7 @@ fn is_invalid_dynamic_name(hir: &File, key: PropKey, name: u32) -> bool {
         // `["a" as T]`, `["a"!]` and `[0 satisfies T]` are stored as the literal, which isn't the
         // whole name.
         PropKey::Name(_) => {
-            let after = skip_trivia(text, token_end(text, literal, false));
+            let after = skip_trivia(text, token_end(text, literal, LanguageVariant::Standard));
             if matches!(text.get(literal), Some(b'"' | b'\'' | b'`')) {
                 return text.get(after) != Some(&b']');
             }
@@ -1159,7 +1160,7 @@ fn asterisk_token(hir: &File, f: &Func) -> Option<u32> {
 fn end_of_name(text: &[u8], start: usize) -> Option<usize> {
     match *text.get(start)? {
         b'[' => end_of_brackets(text, start),
-        _ => Some(token_end(text, start, false)),
+        _ => Some(token_end(text, start, LanguageVariant::Standard)),
     }
 }
 

@@ -29,8 +29,8 @@ use crate::import_sites::{
 };
 use crate::module_format::ModuleFormat;
 use crate::resolve::{
-    CodeHost, CodeRead, DeclaredSideEffects, EnclosingPackage, FinishedFile, HostPayload,
-    ParsedFile, TranspileSettings, basename, is_declaration_file_name,
+    CaseSensitivity, CodeHost, CodeRead, DeclaredSideEffects, EnclosingPackage, FinishedFile,
+    HostPayload, ParsedFile, TranspileSettings, basename, is_declaration_file_name,
 };
 use bun_threading::guarded::GuardedLock;
 use bun_threading::{Condvar, Mutex};
@@ -372,12 +372,12 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         let keys = entries.iter().map(|entry| entry.key);
         let typed_files_with_other_code = keys
             .filter(|&key| self.is_in_place_of_typed_file(key))
-            .map(|key| to_path(key.path, self.is_case_sensitive).into_owned())
+            .map(|key| to_path(key.path, self.case_sensitivity).into_owned())
             .collect();
         CodeFiles {
             session: self.session,
             atoms: self.atoms,
-            is_case_sensitive: self.is_case_sensitive,
+            case_sensitivity: self.case_sensitivity,
             entries,
             entry_points,
             entry_of_file: Vec::new(),
@@ -388,10 +388,10 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     }
 
     fn canonical_key(&self, key: LoadKey<'r>) -> LoadKey<'r> {
-        if self.is_case_sensitive {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return key;
         }
-        let path = to_path(key.path, false);
+        let path = to_path(key.path, CaseSensitivity::Insensitive);
         match *path == *key.path {
             true => key,
             false => LoadKey {
@@ -421,7 +421,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
 impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     fn enqueue(&self, state: &mut WalkState<'s, 'r>, target: CodeTarget<'r>, depth: u32) -> u32 {
         let context = self.context;
-        let path = to_path(target.key.path, context.is_case_sensitive);
+        let path = to_path(target.key.path, context.case_sensitivity);
         let lookup_key = LoadKey {
             path: &path,
             loader: target.key.loader,
@@ -571,7 +571,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             let file = indexes[position as usize];
             for target in 0..state.files[file as usize].targets.len() {
                 let key = state.files[file as usize].code_targets()[target].key;
-                if is_same_path(key.path, &path, context.is_case_sensitive) {
+                if is_same_path(key.path, &path, context.case_sensitivity) {
                     self.follow(state, file, target);
                 }
             }
@@ -1192,7 +1192,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     }
 
     fn is_code_file(&self, path: &[u8]) -> bool {
-        let path = to_path(path, self.context.is_case_sensitive);
+        let path = to_path(path, self.context.case_sensitivity);
         self.paths_without_loader.get_ref(&*path).is_some()
     }
 
@@ -2076,7 +2076,7 @@ fn find_files_required_in_place_of_others<'r>(
     state: &WalkState<'_, 'r>,
 ) -> FxHashMap<&'r [u8], u32> {
     let index_of = |path: &[u8]| {
-        let path = to_path(path, context.is_case_sensitive);
+        let path = to_path(path, context.case_sensitivity);
         let key = LoadKey {
             path: &path,
             loader: HostLoader::default(),

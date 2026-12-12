@@ -382,7 +382,11 @@ fn format_embedded(
             b"markdown" | b"mdx" => {
                 let mode = Mode {
                     is_in_template,
-                    is_mdx: parser == b"mdx",
+                    parser: if parser == b"mdx" {
+                        Parser::Mdx
+                    } else {
+                        Parser::Markdown
+                    },
                 };
                 let scratch = &mut Default::default();
                 format_in(code, &options, scratch, &mut out, mode, format_block).is_ok()
@@ -489,17 +493,25 @@ pub fn format_mdx_with(
     format_block: Option<&mut FormatBlock<'_>>,
 ) -> Result<(), FormatError> {
     let mode = Mode {
-        is_mdx: true,
+        parser: Parser::Mdx,
         ..Mode::default()
     };
     format_in(text, options, scratch, out, mode, format_block)
+}
+
+/// Prettier's `parser`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Parser {
+    #[default]
+    Markdown,
+    Mdx,
 }
 
 #[derive(Copy, Clone, Default)]
 struct Mode {
     /// The document is for a JavaScript template.
     is_in_template: bool,
-    is_mdx: bool,
+    parser: Parser,
 }
 
 fn format_in(
@@ -520,7 +532,7 @@ fn format_in(
     };
     // oxfmt hands MDX to its bundled Prettier and nothing comes back to it: the code inside is also formatted by
     // Prettier, and oxfmt-only features don't apply.
-    if mode.is_mdx && options.flavor.is_oxfmt() {
+    if mode.parser == Parser::Mdx && options.flavor.is_oxfmt() {
         options.flavor = crate::options::Flavor::Prettier;
         (options.sort_imports, options.jsdoc, options.tailwind) = (None, None, None);
     }
@@ -581,7 +593,7 @@ fn with_document<R>(
     let blanked = parse::blank_front_matter(text);
     let original = text;
     let text = blanked.as_deref().unwrap_or(text);
-    let syntax = if mode.is_mdx {
+    let syntax = if mode.parser == Parser::Mdx {
         parse::Syntax::Mdx
     } else if options.flavor.is_oxfmt() {
         parse::Syntax::WithDirectives
@@ -593,7 +605,7 @@ fn with_document<R>(
         text,
         original,
         wraps_lines: options.prose_wrap == crate::options::ProseWrap::Always,
-        is_mdx: mode.is_mdx,
+        is_mdx: mode.parser == Parser::Mdx,
         is_for_oxfmt: options.flavor.is_oxfmt(),
         tree,
         tab_width: options.indent_width.value() as usize,
@@ -627,7 +639,7 @@ fn with_document<R>(
         options,
         embed: &mut embed,
         is_in_template: mode.is_in_template,
-        is_mdx: mode.is_mdx,
+        parser: mode.parser,
         indentation: 0,
         is_in_label: false,
         first_of_run: Vec::new(),

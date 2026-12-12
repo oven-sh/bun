@@ -55,11 +55,11 @@ fn is_symbol_type_based(symbol: Option<TsSymbol>) -> Option<bool> {
     None
 }
 
-fn is_specifier_type_based(specifier: ExportSpec, is_oxlint: bool) -> Option<bool> {
+fn is_specifier_type_based(specifier: ExportSpec, tool: Tool) -> Option<bool> {
     // tsgolint queries the `propertyName` of `a as b`, which gives the specifier's immediate alias.
-    let property_name = match is_oxlint {
-        true => specifier.ts_node().property_name(),
-        false => None,
+    let property_name = match tool {
+        Tool::Oxlint => specifier.ts_node().property_name(),
+        Tool::Eslint => None,
     };
     is_symbol_type_based(match property_name {
         Some(property_name) => property_name.get_symbol_at_location(),
@@ -201,7 +201,7 @@ fn fix_add_type_specifier_to_named_exports<'a>(
 /// The location for "everything exported is a type". oxlint points at the `export`.
 fn whole_export_report_span(node: Stmt, cx: &Cx<'_, ConsistentTypeExports>) -> Span {
     let Span { start, end } = node.span();
-    Span::new(start, if cx.language().is_oxlint { start + "export".len() as u32 } else { end })
+    Span::new(start, if cx.language().is_oxlint() { start + "export".len() as u32 } else { end })
 }
 
 impl ConsistentTypeExports {
@@ -214,7 +214,7 @@ impl ConsistentTypeExports {
         else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let types = cx.file().type_checker();
         // tsgolint queries the module specifier, where a `declare module "name"` with that name wins over a file.
         let ambient_module = if is_oxlint { types.get_ambient_module(source.bytes()) } else { None };
@@ -251,9 +251,9 @@ impl ConsistentTypeExports {
         if export.is_type_only() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let is_type_based = |specifier: ExportSpec<'a>| {
-            !specifier.is_type_only() && is_specifier_type_based(specifier, is_oxlint) == Some(true)
+            !specifier.is_type_only() && is_specifier_type_based(specifier, tool) == Some(true)
         };
         if !export.items().iter().any(is_type_based) {
             return;
@@ -269,18 +269,18 @@ impl ConsistentTypeExports {
         for specifier in export.items() {
             if specifier.is_type_only() {
                 report.inline_type_specifiers.push(specifier);
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     report.type_specifiers.push(specifier);
                 }
                 continue;
             }
-            let is_type_based = is_specifier_type_based(specifier, is_oxlint);
+            let is_type_based = is_specifier_type_based(specifier, tool);
             match is_type_based {
                 Some(true) => report.type_based_specifiers.push(specifier),
                 Some(false) => report.value_specifiers.push(specifier),
                 None => {}
             }
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 match is_type_based {
                     Some(true) => report.type_specifiers.push(specifier),
                     _ => report.value_or_unresolved_specifiers.push(specifier),
@@ -289,9 +289,9 @@ impl ConsistentTypeExports {
         }
 
         if report.value_specifiers.is_empty() {
-            cx.report(whole_export_report_span(node, cx), TYPE_OVER_VALUE).fix(|fixer| match is_oxlint {
-                true => fix_replace_named_exports(fixer, export, &report),
-                false => fix_export_insert_type(fixer, export),
+            cx.report(whole_export_report_span(node, cx), TYPE_OVER_VALUE).fix(|fixer| match tool {
+                Tool::Oxlint => fix_replace_named_exports(fixer, export, &report),
+                Tool::Eslint => fix_export_insert_type(fixer, export),
             });
             return;
         }
@@ -299,15 +299,15 @@ impl ConsistentTypeExports {
         // tsgolint prints them as written, `a as b`, and puts a comma before the `and`.
         let name_of = |specifier: &ExportSpec<'a>| {
             let mut name = Vec::new();
-            match is_oxlint {
-                true => push_specifier_text(&mut name, cx.file(), *specifier),
-                false => name.extend_from_slice(specifier.local().bytes()),
+            match tool {
+                Tool::Oxlint => push_specifier_text(&mut name, cx.file(), *specifier),
+                Tool::Eslint => name.extend_from_slice(specifier.local().bytes()),
             }
             name
         };
         let all_export_names: Vec<Vec<u8>> = report.type_based_specifiers.iter().map(name_of).collect();
         let export_names = match all_export_names.split_last() {
-            Some((last, others)) if is_oxlint && others.len() > 1 => {
+            Some((last, others)) if tool == Tool::Oxlint && others.len() > 1 => {
                 [&others.join(&b", "[..])[..], &b", and "[..], &last[..]].concat()
             }
             _ => format_word_list(&all_export_names),
@@ -317,7 +317,7 @@ impl ConsistentTypeExports {
             _ => MULTIPLE_EXPORTS_ARE_TYPES,
         };
         // oxlint points at the first of them.
-        let report_span = match report.type_based_specifiers.first().filter(|_| cx.language().is_oxlint) {
+        let report_span = match report.type_based_specifiers.first().filter(|_| cx.language().is_oxlint()) {
             Some(specifier) => specifier.span(),
             None => node.span(),
         };
@@ -338,9 +338,9 @@ impl ConsistentTypeExports {
             if self.fix_mixed_exports_with_inline_type_specifier {
                 return Some(fix_add_type_specifier_to_named_exports(fixer, &report));
             }
-            match is_oxlint {
-                true => fix_replace_named_exports(fixer, export, &report),
-                false => fix_separate_named_exports(fixer, export, &report),
+            match tool {
+                Tool::Oxlint => fix_replace_named_exports(fixer, export, &report),
+                Tool::Eslint => fix_separate_named_exports(fixer, export, &report),
             }
         });
     }

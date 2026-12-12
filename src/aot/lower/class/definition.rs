@@ -4,7 +4,9 @@ use bun_sema::hir::{ClassId, MemberId, start_of};
 use smallvec::SmallVec;
 
 use super::members::ClassHead;
-use super::{ClassEvaluation, ClassPlan, ClassTransform, constructor, fields, has_instance_brand};
+use super::{
+    ClassEvaluation, ClassPlan, ClassTransform, MemberSide, constructor, fields, has_instance_brand,
+};
 use crate::ir::generated::MethodKind;
 use crate::ir::{ClassSlot, StringId, ValueId};
 use crate::lower::decorators::StandardDecorationResult;
@@ -149,7 +151,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             scope::initialize_binding(self, inner, node.name, decorated);
         }
         if !plan.static_elements.is_empty() {
-            let initializer = fields::declare_initializer(self.file, class, true);
+            let initializer = fields::declare_initializer(self.file, class, MemberSide::Static);
             self.set_position(node.text_start);
             self.emit_call_on(initializer, class_object);
             self.set_position(node.start);

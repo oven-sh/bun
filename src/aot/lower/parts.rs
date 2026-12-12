@@ -33,6 +33,7 @@ use crate::diagnostics::DiagnosticBuffer;
 use crate::ir::generated::{Function, FunctionFlags, FunctionKind};
 use crate::ir::{FunctionId, FunctionKey, LayoutId, for_each_mut};
 use crate::link::TableIds;
+use crate::lower::class::MemberSide;
 use crate::modules::ModuleKind;
 use crate::statistics::logs_stages;
 
@@ -574,11 +575,11 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
                 return;
             }
             FunctionKey::InstanceInitializer(class) => {
-                class::declare_initializer(self, class.class, false);
+                class::declare_initializer(self, class.class, MemberSide::Instance);
                 return;
             }
             FunctionKey::StaticInitializer(class) => {
-                class::declare_initializer(self, class.class, true);
+                class::declare_initializer(self, class.class, MemberSide::Static);
                 return;
             }
             _ => unreachable!("no other function is lowered in another part"),

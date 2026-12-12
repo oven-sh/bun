@@ -9,7 +9,7 @@ pub use compile::{
 };
 
 use crate::parser::FirstParseStage;
-use crate::{Options, Part, Rejection, Scratch};
+use crate::{ErrorOrder, Options, Part, Rejection, Scratch};
 use bun_alloc::Arena;
 use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{
@@ -464,8 +464,12 @@ fn parse_file_as(
         // Nothing looks at the file any further. Its first error is the only thing reported.
         Err((why, at, _)) => {
             let is_too_deep = why == Rejection::TooDeep;
-            let is_first_in_text = dialect == Dialect::default();
-            let error = match scratch.error_before_rejection(is_first_in_text, text.len()) {
+            let order = if dialect == Dialect::default() {
+                ErrorOrder::Text
+            } else {
+                ErrorOrder::Reported
+            };
+            let error = match scratch.error_before_rejection(order, text.len()) {
                 Some(error) => error.clone(),
                 None => Diagnostic::new(DiagnosticKind::Parse, (at, 0), 1128, &[]),
             };

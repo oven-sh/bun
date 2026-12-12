@@ -19,6 +19,14 @@ use super::{BindingRef, ScopeInput, ScopeSlot};
 use crate::ir::FunctionKey;
 use crate::lower::commonjs::WrapperSlots;
 
+/// What a mention does to its binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    /// Also `a += 1`.
+    Store,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub(in crate::lower) struct WalkedFunctionId(pub(in crate::lower) u32);
 bun_sort::id_key! { WalkedFunctionId, |it| it.0, |number| WalkedFunctionId(number); }

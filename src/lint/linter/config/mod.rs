@@ -74,10 +74,11 @@ use super::resolved::{
 use super::schema;
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::{GlobalsFromOptions, InferGlobals, LanguageOptions};
+use crate::language::{GlobalsFromOptions, InferGlobals, LanguageOptions, Tool};
 use crate::languages::{Dialect, Language, Rejection};
 use crate::options::Json;
 use crate::paths;
+use crate::paths::PathKind;
 use crate::rule::{Frameworks, Meta, Plugin};
 use crate::runner::RuleEntry;
 use bun_glob::Candidate;
@@ -782,16 +783,12 @@ impl Within<'_> {
 
     /// Returns the entry at `path` and the relative path that patterns match against, which ends with a slash for a
     /// directory. For `None`, see [`BeforeName`].
-    fn see<'w>(
-        &'w mut self,
-        path: &'w [u8],
-        is_directory: bool,
-    ) -> Option<(Candidate<'w>, Entry<'w>)> {
+    fn see<'w>(&'w mut self, path: &'w [u8], kind: PathKind) -> Option<(Candidate<'w>, Entry<'w>)> {
         let (name, before_name) = (path.get(self.name_at..)?, self.before_name.as_ref()?);
         self.relative.truncate(before_name.path().len());
         self.relative.extend_from_slice(name);
         debug_assert_eq!(self.relative, self.config.relative(path));
-        if is_directory {
+        if kind == PathKind::Directory {
             self.relative.push(b'/');
         }
         Some((
@@ -833,7 +830,7 @@ impl Within<'_> {
     /// directory isn't ignored.
     pub fn is_directory_ignored(&mut self, path: &[u8], dotfiles: Dotfiles) -> bool {
         let config = self.config;
-        match self.see(path, true) {
+        match self.see(path, PathKind::Directory) {
             Some((parts, _)) if paths::is_external(parts.path()) => true,
             Some((parts, entry)) => config.is_ignored_globally_as(&parts, Some(&entry), dotfiles),
             None => config.is_directory_ignored_in(path, dotfiles),
@@ -853,7 +850,7 @@ impl Within<'_> {
         let must_match = !(is_selected && config.is_legacy);
         let missing = self.missing_frameworks;
         let matching = {
-            let Some((parts, entry)) = self.see(path, false) else {
+            let Some((parts, entry)) = self.see(path, PathKind::File) else {
                 return match config.is_file_ignored_in(path, dotfiles) {
                     _ if config.is_outside(path) => FileConfig::External,
                     true => FileConfig::Ignored,
@@ -1643,7 +1640,11 @@ impl Config {
         config.language = LanguageOptions::from_json_with(&language_options, settings, globals);
         // oxlint has no `parser`.
         config.language.rejects_what_parser_rejects = !self.prefers_typescript_rules;
-        config.language.is_oxlint = self.prefers_typescript_rules;
+        config.language.tool = if self.prefers_typescript_rules {
+            Tool::Oxlint
+        } else {
+            Tool::Eslint
+        };
         config.language.has_no_foreign_config = self.has_every_rule;
         config.language.has_oxc_scopes = self.prefers_typescript_rules;
         config.language.eslint_8 = eslint_8;

@@ -47,9 +47,10 @@
 
 use super::runtime_syntax::Prologue;
 use super::stmt::Start;
-use super::{Parser, ctx, take_span};
+use super::{Parser, PartOf, ctx, take_span};
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
+use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 
 /// The kind of an object type's body, which determines the members it can have.
@@ -367,7 +368,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let kind = TypeNodeKind::JSDoc {
             ty,
             kind: JSDocTypeKind::Nullable,
-            is_postfix: false,
+            fixity: Fixity::Prefix,
         };
         self.finish_type(kind, start)
     }
@@ -442,7 +443,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 return self.finish_type(TypeNodeKind::Keyof(operand), start);
             }
             T::Infer => return self.flow_infer_type(),
-            T::Identifier if self.is_word(b"renders") => return self.flow_renders_type(false),
+            T::Identifier if self.is_word(b"renders") => {
+                return self.flow_renders_type(PartOf::Type);
+            }
             T::Identifier if self.is_word(b"component") => return self.flow_component_type(),
             T::Identifier
                 if self.is_word(b"hook") && matches!(self.peek(), T::OpenParen | T::LessThan) =>
@@ -460,7 +463,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `renders T`, `renders? T`, `renders* T`. `is_of_declaration` is set after the parameters of a component
     /// declaration, where `T` can be a union.
-    fn flow_renders_type(&mut self, is_of_declaration: bool) -> TypeNodeId {
+    fn flow_renders_type(&mut self, part_of: PartOf) -> TypeNodeId {
         let start = self.pos();
         let has_mark = self.is_directly_followed_by(b'?') || self.is_directly_followed_by(b'*');
         self.next();
@@ -470,9 +473,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             self.next();
         }
-        let operand = match is_of_declaration {
-            true => self.flow_type(),
-            false => self.flow_prefix_type(),
+        let operand = match part_of {
+            PartOf::Declaration => self.flow_type(),
+            PartOf::Type => self.flow_prefix_type(),
         };
         self.finish_type(TypeNodeKind::Unique(operand), start)
     }
@@ -1656,7 +1659,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             false => self.flow_component_parameters(),
         };
         let ret = match self.is_word(b"renders") {
-            true => self.flow_renders_type(true),
+            true => self.flow_renders_type(PartOf::Declaration),
             false => TypeNodeId::NONE,
         };
         let context = match flags.contains(Flags::ASYNC) {
@@ -1772,7 +1775,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let anchor = self.pos();
         let params = self.flow_component_type_parameters();
         let ret = match self.is_word(b"renders") {
-            true => self.flow_renders_type(false),
+            true => self.flow_renders_type(PartOf::Type),
             false => TypeNodeId::NONE,
         };
         let func = self.f.add_fn(Func {

@@ -182,6 +182,14 @@ pub(crate) struct DeclaredNames {
     pub(crate) are_of_javascript: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    /// `var` declarations pass through it.
+    Block,
+    /// A function, static block or namespace body: `var` declarations end here.
+    Var,
+}
+
 impl Declared {
     pub(crate) fn begin(&mut self, text_len: usize, names: DeclaredNames) {
         (self.is_on, self.is_javascript, self.unopened) =
@@ -298,7 +306,7 @@ impl Declared {
 
     /// Returns false if the scope is too deep.
     #[inline(always)]
-    fn open_level(&mut self, is_var_scope: bool) -> bool {
+    fn open_level(&mut self, kind: ScopeKind) -> bool {
         let depth = depth_of(self.stamp) + 1;
         let Some(level) = self.levels.get_mut(depth) else {
             return false;
@@ -310,7 +318,7 @@ impl Declared {
             outer_var_scope: self.var_scope,
         };
         self.stamp = stamp_of(self.last, depth);
-        if is_var_scope {
+        if kind == ScopeKind::Var {
             self.var_scope = self.last;
         }
         true
@@ -320,7 +328,7 @@ impl Declared {
     #[inline(never)]
     fn open_levels(&mut self) -> bool {
         while self.unopened != 0 {
-            if !self.open_level(false) {
+            if !self.open_level(ScopeKind::Block) {
                 return false;
             }
             self.unopened -= 1;
@@ -620,7 +628,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     #[inline(never)]
     fn open_level_for_vars(&mut self) {
-        if !(self.declared.open_levels() && self.declared.open_level(true)) {
+        if !(self.declared.open_levels() && self.declared.open_level(ScopeKind::Var)) {
             // The scope will be closed like any other scope without a level.
             self.declared.unopened += 1;
             self.may_redeclare();

@@ -20,6 +20,7 @@ use crate::options::FormatOptions;
 use bun_lint::ast::{Expr as ExprHandle, File, Handle};
 use bun_lint::tokens::skip_trivia;
 use bun_sema::atom::{Atom, FIRST_ATOM_NOT_IN_FILE, Intern};
+use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 
 macro_rules! lists {
@@ -2225,19 +2226,15 @@ impl Walk<'_, '_> {
                 self.ty(index, index2)
             }
             (
-                JSDoc {
-                    ty,
-                    kind,
-                    is_postfix,
-                },
+                JSDoc { ty, kind, fixity },
                 JSDoc {
                     ty: ty2,
                     kind: kind2,
-                    is_postfix: is_postfix2,
+                    fixity: fixity2,
                 },
             ) => {
                 self.check(
-                    (kind, is_postfix) == (kind2, is_postfix2),
+                    (kind, fixity == Fixity::Postfix) == (kind2, fixity2 == Fixity::Postfix),
                     "the kind of a type",
                 )?;
                 self.has_stack_left()?;

@@ -4,7 +4,7 @@ use crate::lexer as js_lexer;
 use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
 use crate::parser::{
-    PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
+    Form, PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
     StrictModeFeature, statement_cares_about_scope,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
@@ -661,8 +661,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .map(|n| n.ref_);
                         }
                         let open_parens_loc = func.func.open_parens_loc;
-                        func.func =
-                            p.visit_func(core::mem::take(&mut func.func), open_parens_loc, false);
+                        func.func = p.visit_func(
+                            core::mem::take(&mut func.func),
+                            open_parens_loc,
+                            Form::Declaration,
+                        );
                         p.react_compiler_candidate_name = None;
 
                         if p.is_control_flow_dead {
@@ -833,8 +836,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     StmtData::SClass(mut class_ref) => {
                         let class: &mut S::Class = &mut *class_ref;
-                        let _ =
-                            p.visit_class(s2_loc, &mut class.class, data.default_name.ref_, false);
+                        let _ = p.visit_class(
+                            s2_loc,
+                            &mut class.class,
+                            data.default_name.ref_,
+                            Form::Declaration,
+                        );
 
                         if p.is_control_flow_dead {
                             restore_dead!();
@@ -971,7 +978,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         let open_parens_loc = data.func.open_parens_loc;
         let this_expr_count_before = p.this_expr_count;
-        data.func = p.visit_func(core::mem::take(&mut data.func), open_parens_loc, false);
+        data.func = p.visit_func(
+            core::mem::take(&mut data.func),
+            open_parens_loc,
+            Form::Declaration,
+        );
         p.in_deleted_export = original_in_deleted;
         p.react_compiler_candidate_name = None;
 
@@ -1126,7 +1137,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.in_deleted_export = true;
         }
 
-        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, false);
+        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, Form::Declaration);
         p.in_deleted_export = original_in_deleted;
 
         // Remove the export flag inside a namespace

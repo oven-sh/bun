@@ -3,6 +3,7 @@
 
 use crate::args::{Argument, Group, Param, error};
 pub use crate::args::{Help, UsageError};
+use crate::fmt::config::Flavor;
 use crate::{fs, paths};
 use bun_clap as clap;
 use bun_core::strings;
@@ -596,12 +597,12 @@ impl Options {
     }
 
     /// The tool's own error message if it rejects this combination of mode flags.
-    pub(crate) fn mode_conflict_error(&self, is_oxfmt: bool) -> Option<Vec<u8>> {
+    pub(crate) fn mode_conflict_error(&self, flavor: Flavor) -> Option<Vec<u8>> {
         let debug_check_conflict = || {
             (self.write && self.debug_check)
                 .then(|| b"Cannot use --write and --debug-check together.".to_vec())
         };
-        if !is_oxfmt {
+        if flavor == Flavor::Prettier {
             return (self.check && self.list_different)
                 .then(|| b"Cannot use --check and --list-different together.".to_vec())
                 .or_else(debug_check_conflict);

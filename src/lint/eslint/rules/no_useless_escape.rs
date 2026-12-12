@@ -56,7 +56,7 @@ fn report<'a>(
         false => REMOVE_ESCAPE,
     };
     // ESLint's suggestion is a fix in oxlint, which also includes the character in the reported span.
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         // Escaped the way Rust escapes a `char`.
         let shown_character: &[u8] = if character == b"'" { b"\\'" } else { character };
         // The fix covers the character too, so with two adjacent escapes one pass only applies the first fix.
@@ -112,7 +112,7 @@ fn validate_string(span: Span, quoted: Quoted, cx: &Cx<'_, NoUselessEscape>) {
             b'"' | b'\'' => quoted != Quoted::Template && raw.first() == Some(&escaped),
             _ => matches!(character, b"\xE2\x80\xA8" | b"\xE2\x80\xA9"),
         };
-        if !is_valid && !(cx.language().is_oxlint && oxlint_skips(raw, index, quoted)) {
+        if !is_valid && !(cx.language().is_oxlint() && oxlint_skips(raw, index, quoted)) {
             report(span.start + index as u32, character, quoted == Quoted::Directive, true, cx);
         }
     }
@@ -323,9 +323,9 @@ impl Rule for NoUselessEscape {
             return on;
         }
         // oxlint skips template literal types with substitutions.
-        let on = match file.language().is_oxlint {
-            true => on.types(&[TypeTag::StringLit]),
-            false => on.types(&[TypeTag::StringLit, TypeTag::Template]),
+        let on = match file.language().tool() {
+            Tool::Oxlint => on.types(&[TypeTag::StringLit]),
+            Tool::Eslint => on.types(&[TypeTag::StringLit, TypeTag::Template]),
         };
         on.props().members().pats(&[PatTag::Object])
     }

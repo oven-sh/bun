@@ -36,6 +36,7 @@
 use super::aot::{DiagnosticClass, DiagnosticSubject};
 use super::explain::NOWHERE;
 use super::*;
+use crate::check::commit::CommitPoint;
 use crate::content_mapper::ExternalDiagnostic;
 use crate::util::SharedSort;
 use crate::verify::Problem;
@@ -1358,7 +1359,7 @@ impl Checker<'_, '_> {
     /// fails or the task is discarded: the recheck hits the cached entry and never reports them.
     pub(super) fn take_diagnostics_for_commit(
         &mut self,
-        is_between_files: bool,
+        point: CommitPoint,
     ) -> Option<[Logged; 2]> {
         let while_writing_immediately = self.task.logged_while_writing_immediately();
         let logged = &mut self.task.diagnostics;
@@ -1371,12 +1372,12 @@ impl Checker<'_, '_> {
         let must_wait = |it: &(Option<Query>, Reported)| {
             it.1.deferred.is_some() || it.0.is_some_and(is_withheld)
         };
-        if !is_between_files && logged.iter().any(must_wait) {
+        if point == CommitPoint::WithinFile && logged.iter().any(must_wait) {
             return None;
         }
         let mut to_publish: Vec<(usize, (Option<Query>, Reported))> = Vec::new();
         for (at, it) in logged.iter_mut().enumerate() {
-            if is_between_files
+            if point == CommitPoint::BetweenFiles
                 || it
                     .0
                     .is_some_and(|q| is_same_in_every_task(q) && !is_withheld(q))
@@ -1384,7 +1385,7 @@ impl Checker<'_, '_> {
                 to_publish.push((at, std::mem::replace(it, (None, Reported::placeholder()))));
             }
         }
-        if is_between_files {
+        if point == CommitPoint::BetweenFiles {
             logged.clear();
         }
         let mut directives = Default::default();

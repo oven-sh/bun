@@ -18,7 +18,7 @@ use bun_options_types::Format;
 use bun_options_types::aot_options::AotOptions;
 use bun_paths::{Path, to_portable};
 use bun_resolver::compiled_program::{
-    PathForFileSystemAlone, encode_files_for_file_system_alone, folders_up_to,
+    PathForFileSystemAlone, PathKind, encode_files_for_file_system_alone, folders_up_to,
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
@@ -258,7 +258,7 @@ fn write_product(
             folder: &alias.folder,
             key: &alias.key,
             target: &alias.target,
-            is_base_url: alias.is_base_url,
+            kind: alias.kind,
         })
         .collect();
     let knows_places = options.loads_code_from_disk && !options.runs_in_place;
@@ -761,7 +761,7 @@ fn emit_not_embedded_warnings(
     log: &bun_ast::Log,
 ) {
     let root = to_portable(trim_trailing_separators(root_directory));
-    let fs_only_paths = fs_only_paths.iter().filter(|it| !it.is_folder);
+    let fs_only_paths = fs_only_paths.iter().filter(|it| it.kind == PathKind::File);
     let fs_only_paths = fs_only_paths.map(|it| &it.path_below_root[..]);
     let is_file = |file: &&OutputFile| file.output_kind.is_file_in_standalone_mode();
     let with_text = output_files.iter().filter(is_file);
@@ -971,7 +971,7 @@ fn add_data_files_under_root(
         fs_only_paths.push(PathForFileSystemAlone {
             path_below_root: under_root.clone(),
             modified_at: modified_at(&spelled).unwrap_or(0),
-            is_folder: false,
+            kind: PathKind::File,
             is_asset: false,
         });
         file.dest_path = under_root.into_boxed_slice();
@@ -992,7 +992,7 @@ fn add_data_files_under_root(
     fs_only_paths.extend(folders.into_iter().map(|folder| PathForFileSystemAlone {
         path_below_root: folder,
         modified_at: 0,
-        is_folder: true,
+        kind: PathKind::Folder,
         is_asset: false,
     }));
     fs_only_paths
@@ -1171,7 +1171,7 @@ fn push_asset_paths(
             .then(|| modified_at(path_on_disk))
             .flatten()
             .unwrap_or(0),
-        is_folder: false,
+        kind: PathKind::File,
         // `Bun.embeddedFiles` lists only explicit assets.
         is_asset: is_explicit,
     });
@@ -1182,7 +1182,7 @@ fn push_asset_paths(
         folders_up_to(path_below_root, 1).map(|folder| PathForFileSystemAlone {
             path_below_root: folder.to_vec(),
             modified_at: 0,
-            is_folder: true,
+            kind: PathKind::Folder,
             is_asset: true,
         }),
     );
@@ -1191,13 +1191,13 @@ fn push_asset_paths(
 /// The time that the disk has for a folder also moves with files that are no part of the program.
 fn set_times_of_folders(paths: &mut [PathForFileSystemAlone]) {
     let mut newest: std::collections::BTreeMap<Vec<u8>, i64> = Default::default();
-    for file in paths.iter().filter(|it| !it.is_folder) {
+    for file in paths.iter().filter(|it| it.kind == PathKind::File) {
         for folder in folders_up_to(&file.path_below_root, 1) {
             let time = newest.entry(folder.to_vec()).or_insert(file.modified_at);
             *time = file.modified_at.max(*time);
         }
     }
-    for folder in paths.iter_mut().filter(|it| it.is_folder) {
+    for folder in paths.iter_mut().filter(|it| it.kind == PathKind::Folder) {
         folder.modified_at = newest.get(&folder.path_below_root).copied().unwrap_or(0);
     }
 }

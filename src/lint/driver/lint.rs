@@ -339,7 +339,7 @@ impl Context<'_, '_> {
         is_fixed: bool,
     ) {
         // oxlint only runs one fix pass, and it does write `const a = 1; const a = 2;` for two `var`s.
-        let is_compared = self.fixes() && !file.language().is_oxlint;
+        let is_compared = self.fixes() && !file.language().is_oxlint();
         if !is_compared || result.messages.iter().any(|it| it.is_fatal) {
             return;
         }
@@ -360,7 +360,7 @@ impl Context<'_, '_> {
         let was_made = result.had_types || Framework::of(&path).is_some();
         let has_extra_help = |it: &LintMessage| matches!(&it.rule_id, Some(RuleId::Known(meta) | RuleId::Named(meta, _)) if meta.plugin == Plugin::BunTest || meta.follows_oxlint || meta.has_hints);
         let has_help =
-            linted.config.language.is_oxlint || result.messages.iter().any(has_extra_help);
+            linted.config.language.is_oxlint() || result.messages.iter().any(has_extra_help);
         if was_made || !has_help || linted.config.dialect.is_some() {
             return Vec::new();
         }
@@ -378,7 +378,7 @@ impl Context<'_, '_> {
             rules: Which::None,
             ..How::default()
         };
-        let result = match Framework::of(path).filter(|_| config.language.is_oxlint) {
+        let result = match Framework::of(path).filter(|_| config.language.is_oxlint()) {
             Some(framework) => {
                 self.verify_scripts_filtered(framework, path, text, config, Some(&no_rule))
             }
@@ -513,7 +513,7 @@ impl Context<'_, '_> {
             again: Some(again),
             ..How::default()
         };
-        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint);
+        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint());
         let mut linted = match framework {
             // Its scripts are linted one by one, so all the rules run again.
             Some(framework) => self.verify_scripts(framework, &path, &text, &config),
@@ -704,7 +704,7 @@ impl Context<'_, '_> {
             ..options
         };
         let mut result = self.linter.lint(file, config, &options);
-        if config.language.is_oxlint {
+        if config.language.is_oxlint() {
             unused_directives_as_oxlint(&mut result, as_what.script.is_some());
         }
         self.promote_suggestions(&mut result);
@@ -783,7 +783,7 @@ impl Context<'_, '_> {
     ) -> FileResult {
         let (result, text, is_fixed, fixes) = match self.fixes_file(path_to_verify) {
             false => (verify(&text, false), text, false, 0),
-            true if config.language.is_oxlint => {
+            true if config.language.is_oxlint() => {
                 let mut result = verify(&text, false);
                 let mut messages = std::mem::take(&mut result.messages);
                 order_fixes_as_oxlint(&mut messages);

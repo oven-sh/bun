@@ -11,8 +11,8 @@ use bun_sema::hir::{ExprId, ExprKind, Flags, StmtKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedForm};
 use bun_sema::program::{CodeAnswer, CodeView, EntryPointsFound, FileId, Files, NamingLoad};
 use bun_sema::resolve::{
-    CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted, may_load_computed,
-    normalize_slashes, to_path,
+    CaseSensitivity, CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted,
+    may_load_computed, normalize_slashes, to_path,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_native, to_native};
@@ -27,6 +27,7 @@ use crate::builtins::ResolvedBuiltins;
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, Origin};
 use crate::compile::EntryPointPaths;
 use crate::ir::filter_each;
+use crate::ir::generated::ModuleRequestKind;
 use crate::load::externals::contains;
 use crate::load::host::{LoadHost, ResolveWhoseFoldersBringNothing};
 use crate::load::loaders::{gives_data, loader_named_by_path, script_kind_of};
@@ -128,7 +129,7 @@ impl Question {
 struct NameAsked {
     file_name: Vec<u8>,
     name: Vec<u8>,
-    is_require: bool,
+    kind: ModuleRequestKind,
     keys_of_answer: Vec<Vec<u8>>,
 }
 
@@ -136,7 +137,7 @@ struct NameAsked {
 pub(crate) struct NameOfLoad {
     pub asked_in: FileId,
     pub name: Vec<u8>,
-    pub is_require: bool,
+    pub kind: ModuleRequestKind,
     pub leads_to: FileId,
 }
 
@@ -550,7 +551,7 @@ pub(crate) struct EntryPointFinder<'a, 'h> {
     input: FinderInput<'a, 'h>,
     code_from_root: CodeOptions,
     real_root: OnceLock<Vec<u8>>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     found: Guarded<FoundSoFar>,
 }
 
@@ -567,14 +568,14 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 ..input.code.clone()
             },
             real_root: OnceLock::new(),
-            is_case_sensitive: input.host.is_case_sensitive(),
+            case_sensitivity: input.host.case_sensitivity(),
             found: Guarded::new(FoundSoFar::default()),
             input,
         }
     }
 
     fn key_of(&self, path: &[u8]) -> Vec<u8> {
-        to_path(path, self.is_case_sensitive).into_owned()
+        to_path(path, self.case_sensitivity).into_owned()
     }
 
     fn note_files_that_worker_may_start(&self, found: &FoundSoFar) {
@@ -1661,7 +1662,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         found.names_asked.push(NameAsked {
                             file_name: asked_in,
                             name: name.to_vec(),
-                            is_require: question.read_as == ReadAs::Require,
+                            kind: if question.read_as == ReadAs::Require {
+                                ModuleRequestKind::Require
+                            } else {
+                                ModuleRequestKind::Import
+                            },
                             keys_of_answer: keys_of_answer.clone(),
                         });
                     }
@@ -1778,7 +1783,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 asked_in: *compiled.get(&asked.file_name)?,
                 leads_to: answers.find_map(|key| compiled.get(key).copied())?,
                 name: asked.name,
-                is_require: asked.is_require,
+                kind: asked.kind,
             })
         });
         asked.collect()

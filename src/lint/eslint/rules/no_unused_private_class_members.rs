@@ -289,7 +289,7 @@ fn remove_member<'a>(fixer: Fixer<'a>, member: Member<'a>) -> Option<Vec<Fix>> {
 
 impl NoUnusedPrivateClassMembers {
     fn collect_members<'a>(&self, class: Class<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             // oxlint doesn't count a method without a body or an `accessor`.
             let is_element = |member: &Member<'a>| {
                 !member.flags().contains(Flags::ACCESSOR)
@@ -399,7 +399,7 @@ impl Rule for NoUnusedPrivateClassMembers {
     }
 
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.finish_as_oxlint(cx);
             return;
         }

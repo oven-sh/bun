@@ -475,10 +475,16 @@ struct Open {
     last_child_line: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnendedKind {
+    FencedCode,
+    Html,
+}
+
 /// Fenced code or HTML that hasn't been closed. Where it ends depends on what follows.
 struct Unended {
     node: NodeId,
-    is_html: bool,
+    kind: UnendedKind,
     first_segment: usize,
 }
 
@@ -866,7 +872,7 @@ impl Builder<'_> {
     fn end_unended(&mut self, line_start: Option<u32>) {
         let Some(Unended {
             node,
-            is_html,
+            kind,
             first_segment,
         }) = self.unended.take()
         else {
@@ -886,7 +892,7 @@ impl Builder<'_> {
             self.set_end(node, end);
         }
         // Without a closing fence, the line break at the end isn't part of the value.
-        if !is_html
+        if kind == UnendedKind::FencedCode
             && self
                 .segments
                 .get(first_segment..)
@@ -1058,7 +1064,7 @@ impl Builder<'_> {
         self.is_extended_to_the_end = self.extends_to_the_end(last_line_end);
         self.unended = Some(Unended {
             node,
-            is_html: false,
+            kind: UnendedKind::FencedCode,
             first_segment,
         });
     }
@@ -1153,7 +1159,7 @@ impl Builder<'_> {
             self.is_extended_to_the_end = self.extends_to_the_end(last.end);
             self.unended = Some(Unended {
                 node,
-                is_html: true,
+                kind: UnendedKind::Html,
                 first_segment,
             });
             return;

@@ -39,7 +39,7 @@ pub(crate) struct Ctx<'a, 'r> {
 /// Call this before reporting from a rule that oxlint runs on Jest calls. See [`File::jest_calls_in_oxlint_order`].
 #[inline]
 pub(crate) fn note_turns<'a>(file: &'a File<'a>, runner: Runner) {
-    if file.language().is_oxlint {
+    if file.language().is_oxlint() {
         file.jest_calls_in_oxlint_order(|| OxlintOrder::turns(file, runner));
     }
 }

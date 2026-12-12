@@ -47,10 +47,10 @@ use crate::content_mapper::{self, DiagnosticDirective, ExternalDiagnostic, SpanM
 use crate::hir::{self, *};
 use crate::json::Json;
 use crate::resolve::{
-    DiagAndArgs, FileStamp, Host, INFERRED_TYPES_CONTAINING_FILE, JsxEmit, ModuleDetection,
-    ModuleKind, Options, PackageId, ParseOptions, ProjectResolvers, ResolvedModule, Resolver,
-    ScriptKind, ScriptTarget, Tracer, ancestors, contains_path, displayed_path,
-    file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
+    CaseSensitivity, DiagAndArgs, FileStamp, Host, INFERRED_TYPES_CONTAINING_FILE, JsxEmit,
+    ModuleDetection, ModuleKind, Options, PackageId, ParseOptions, ProjectResolvers,
+    ResolvedModule, Resolver, ScriptKind, ScriptTarget, Tracer, ancestors, contains_path,
+    displayed_path, file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
     get_declaration_emit_extension_for_path, get_lib_file_name, get_relative_path_from_directory,
     has_trailing_directory_separator, has_ts_implementation_extension, inside, is_javascript,
     is_javascript_file, is_refused_network_path, is_relative, is_same_path, join, known_extension,
@@ -775,7 +775,7 @@ impl<'s> SymbolMap<'s> {
     }
 
     fn from_exports_in_table(exports: Exports<'_, '_>, arena: &'s Arena) -> SymbolMap<'s> {
-        debug_assert!(exports.is_as_in_table);
+        debug_assert!(exports.form == SymbolForm::AsInTable);
         let count = exports.own.len() + exports.merged.len();
         let mut table = SymbolMap {
             entries: ArenaVec::with_capacity_in(count, arena),
@@ -908,17 +908,17 @@ pub trait EntityNameLookup {
 pub struct ByPath<'s> {
     /// By `Path::text`.
     files: ArenaHashMap<'s, &'s [u8], FileId>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 impl ByPath<'_> {
     /// The file with this name, in any spelling that the file system treats as the same.
     pub fn get(&self, file_name: &[u8]) -> Option<FileId> {
-        if self.is_case_sensitive {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return self.files.get(file_name).copied();
         }
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(file_name, false, &mut buffer[..]);
+        let path = to_path_in(file_name, CaseSensitivity::Insensitive, &mut buffer[..]);
         self.files.get(&path[..]).copied()
     }
 
@@ -1079,7 +1079,7 @@ pub struct Files<'s> {
     /// `CodeGraph::EMPTY` unless it is a compile build.
     code_graph: CodeGraph<'s>,
     /// `UseCaseSensitiveFileNames`
-    pub is_case_sensitive: bool,
+    pub case_sensitivity: CaseSensitivity,
     /// `module_links_at_merge` is being filled.
     records_module_links: bool,
     /// Some file contains `export type * from`.
@@ -1240,6 +1240,15 @@ impl<'s> Memo<'s> {
     }
 }
 
+/// How `Exports` yields a symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SymbolForm {
+    /// `getMergedSymbol` of it.
+    Merged,
+    /// As it is in the table.
+    AsInTable,
+}
+
 /// `Files::each_export`. One of the two lists is empty.
 struct Exports<'a, 's> {
     files: &'a Files<'s>,
@@ -1248,7 +1257,7 @@ struct Exports<'a, 's> {
     own: std::slice::Iter<'a, (Atom, SymbolId)>,
     merged: std::slice::Iter<'a, (Atom, Sym)>,
     /// Yields the symbols as they are in the table. Otherwise yields `getMergedSymbol` of each.
-    is_as_in_table: bool,
+    form: SymbolForm,
 }
 
 impl Iterator for Exports<'_, '_> {
@@ -1256,13 +1265,13 @@ impl Iterator for Exports<'_, '_> {
     #[inline]
     fn next(&mut self) -> Option<(Atom, Sym)> {
         match self.own.next() {
-            Some(&(name, id)) if self.is_as_in_table => {
+            Some(&(name, id)) if self.form == SymbolForm::AsInTable => {
                 let file = self.file;
                 Some((name, Sym { file, id }))
             }
             Some(&(name, id)) => Some((name, self.files.sym(self.file, id))),
             None => match self.merged.next() {
-                Some(&(name, symbol)) if !self.is_as_in_table => {
+                Some(&(name, symbol)) if self.form == SymbolForm::Merged => {
                     Some((name, self.files.canonical(symbol)))
                 }
                 merged => merged.copied(),
@@ -1439,7 +1448,7 @@ impl<'u> Run<'u> {
             || crate::resolve::is_declaration_file_name(path) && host.script_kind(path).is_none();
         is_shared
             && (self.provided.is_empty()
-                || !(self.provided).contains(&*to_path(path, host.is_case_sensitive())))
+                || !(self.provided).contains(&*to_path(path, host.case_sensitivity())))
     }
 
     /// True if `parse` may be able to answer for `path` without its text.
@@ -2455,21 +2464,21 @@ impl<'s> FileNumbers<'s> {
         depths: &mut Vec<u32>,
         found: &mut Found<'s>,
     ) -> FileId {
-        let is_case_sensitive = self.by_path.is_case_sensitive;
-        let known = match is_case_sensitive {
-            true => self.by_path.files.get(path),
-            false => self.by_name.get(path),
+        let case_sensitivity = self.by_path.case_sensitivity;
+        let known = match case_sensitivity {
+            CaseSensitivity::Sensitive => self.by_path.files.get(path),
+            CaseSensitivity::Insensitive => self.by_name.get(path),
         };
         if let Some(&id) = known {
             return id;
         }
         let path = slice_in(path, self.arena);
-        let interned_path = file_path(path, is_case_sensitive, self.arena);
+        let interned_path = file_path(path, case_sensitivity, self.arena);
         let id = FileId(modules.len() as u32);
         let first = *self.by_path.files.entry(interned_path.text).or_insert(id);
         modules.push(None);
         depths.push(u32::MAX);
-        if !is_case_sensitive {
+        if case_sensitivity == CaseSensitivity::Insensitive {
             self.by_name.insert(path, id);
         }
         found.files.push(FoundFile {
@@ -2539,7 +2548,7 @@ impl PackageJsonInfoCache {
                 break;
             }
             let package_json = inside(dir, b"package.json");
-            let path = to_path(&package_json, host.is_case_sensitive());
+            let path = to_path(&package_json, host.case_sensitivity());
             self.cached.insert(path.into_owned());
             if host.is_file(&package_json) {
                 break;
@@ -2557,7 +2566,7 @@ impl PackageJsonInfoCache {
             };
             // From the displayed path to the checker's format.
             let package_json = join(b"/", &trace.args[0]);
-            let path = to_path(&package_json, host.is_case_sensitive());
+            let path = to_path(&package_json, host.case_sensitivity());
             if self.cached.insert(path.into_owned()) {
                 trace.code = first;
             }
@@ -3061,7 +3070,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             return None;
         }
         visit.visited_symbols.push(symbol);
-        let own_exports = self.each_export_as(symbol, true);
+        let own_exports = self.each_export_as(symbol, SymbolForm::AsInTable);
         let mut symbols = SymbolMap::from_exports_in_table(own_exports, visit.arena);
         let mut nested_symbols = SymbolMap::new_in(visit.arena);
         // `ExportCollisionTable`: the `export *` that exported the name first.
@@ -4402,7 +4411,7 @@ fn trace_path_for_lib_file(
         return;
     }
     let LibraryName { name, from } = library_name_and_resolve_from(options, lib);
-    let key = to_path(&from, host.is_case_sensitive()).into_owned();
+    let key = to_path(&from, host.case_sensitivity()).into_owned();
     let Err(at) = resolutions.binary_search_by(|known| known.0.cmp(&key)) else {
         return;
     };
@@ -4448,7 +4457,7 @@ fn load_error(host: &dyn Host, options: &Options, path: &[u8]) -> Option<u32> {
     if options.content_mapper_file_matcher.is_unclaimed(path) {
         return Some(18140);
     }
-    unsupported_extension_error(options, path, host.is_case_sensitive())
+    unsupported_extension_error(options, path, host.case_sensitivity())
         .filter(|_| host.script_kind(path).is_none())
 }
 
@@ -4471,16 +4480,16 @@ fn has_extension(path: &[u8]) -> bool {
 fn unsupported_extension_error(
     options: &Options,
     path: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<u32> {
     if !has_extension(path) {
         return None;
     }
-    if is_case_sensitive {
+    if case_sensitivity == CaseSensitivity::Sensitive {
         return unsupported_extension_error_of_canonical_name(options, path);
     }
     let mut buffer = path_buffer_pool::get();
-    let canonical_file_name = to_path_in(path, false, &mut buffer[..]);
+    let canonical_file_name = to_path_in(path, CaseSensitivity::Insensitive, &mut buffer[..]);
     unsupported_extension_error_of_canonical_name(options, &canonical_file_name)
 }
 
@@ -4540,7 +4549,7 @@ fn referenced_file(
         return Err(5116);
     }
     let found = source_file_from_reference(host, options, name)?;
-    match is_same_path(&found, from, host.is_case_sensitive()) {
+    match is_same_path(&found, from, host.case_sensitivity()) {
         true => Err(1006),
         false => Ok(found),
     }
@@ -4554,10 +4563,10 @@ fn source_file_from_reference(
     name: &[u8],
 ) -> Result<Vec<u8>, u32> {
     let allow_non_ts_extensions = || host.script_kind(name).is_some();
-    let is_case_sensitive = host.is_case_sensitive();
+    let case_sensitivity = host.case_sensitivity();
     // With an extension, it's that exact file or nothing.
     if has_extension(name) {
-        if let Some(code) = unsupported_extension_error(options, name, is_case_sensitive)
+        if let Some(code) = unsupported_extension_error(options, name, case_sensitivity)
             && !allow_non_ts_extensions()
         {
             return Err(code);
@@ -4677,7 +4686,7 @@ fn components_of_path(path: &[u8]) -> Vec<&[u8]> {
 fn common_directory_of(
     files: &[&[u8]],
     current_directory: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<Vec<u8>> {
     fn directory(file: &[u8]) -> Vec<&[u8]> {
         let mut parts = components_of_path(file);
@@ -4694,7 +4703,7 @@ fn common_directory_of(
         let shared = common
             .iter()
             .zip(&parts)
-            .take_while(|(a, b)| is_same_path(a, b, is_case_sensitive))
+            .take_while(|(a, b)| is_same_path(a, b, case_sensitivity))
             .count();
         if shared == 0 {
             return None;
@@ -5439,16 +5448,16 @@ impl<'s> Included<'_, 's> {
     /// `getMatchedFileSpec`: the first entry of `files` that refers to the file at `path`, as
     /// written. Its callers treat `""` as no match.
     fn matched_file_spec(&self, path: &[u8]) -> Option<&[u8]> {
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         let by_path = self.file_spec_by_path.get_or_init(|| {
             let mut by_path = FxHashMap::default();
             for (text, path) in &self.options.file_specs {
-                let first = by_path.entry(to_path(path, is_case_sensitive));
+                let first = by_path.entry(to_path(path, case_sensitivity));
                 first.or_insert(&text[..]);
             }
             by_path
         });
-        let spec = by_path.get(&to_path(path, is_case_sensitive)).copied();
+        let spec = by_path.get(&to_path(path, case_sensitivity)).copied();
         spec.filter(|spec| !spec.is_empty())
     }
 
@@ -5520,11 +5529,11 @@ impl<'s> Included<'_, 's> {
     /// Groups `visits`, which are all to one file, by the path they used:
     /// `fileIncludeReasons[path]` for each path. A copy of a package file has its own path.
     fn by_path<'v>(&self, visits: &'v [Visit]) -> Vec<Vec<&'v Visit>> {
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         let mut by_path: Vec<Vec<&Visit>> = Vec::new();
         for visit in visits {
             let has_same_path =
-                |it: &&mut Vec<&Visit>| is_same_path(&it[0].name, &visit.name, is_case_sensitive);
+                |it: &&mut Vec<&Visit>| is_same_path(&it[0].name, &visit.name, case_sensitivity);
             match by_path.iter_mut().find(has_same_path) {
                 Some(visits) => visits.push(visit),
                 None => by_path.push(vec![visit]),
@@ -5535,8 +5544,8 @@ impl<'s> Included<'_, 's> {
 
     /// The `visits` that used the path of the file called `name`.
     fn by_path_of<'v>(&self, visits: &'v [Visit], name: &[u8]) -> Vec<&'v Visit> {
-        let is_case_sensitive = self.host.is_case_sensitive();
-        let is_match = |visit: &&Visit| is_same_path(&visit.name, name, is_case_sensitive);
+        let case_sensitivity = self.host.case_sensitivity();
+        let is_match = |visit: &&Visit| is_same_path(&visit.name, name, case_sensitivity);
         visits.iter().filter(is_match).collect()
     }
 
@@ -5597,9 +5606,9 @@ impl<'s> Included<'_, 's> {
         name: &[u8],
         to_relative_file_name: Option<ToFileName<'_>>,
     ) -> Vec<(u32, Vec<Vec<u8>>)> {
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         let mut explained = self.explained_in_diagnostics.borrow_mut();
-        let is_explained = (explained.iter()).any(|it| is_same_path(it, name, is_case_sensitive));
+        let is_explained = (explained.iter()).any(|it| is_same_path(it, name, case_sensitivity));
         let to_file_name: ToFileName<'_> = match to_relative_file_name {
             Some(to_relative_file_name) if !is_explained => to_relative_file_name,
             _ => &displayed_file_name,
@@ -5609,7 +5618,7 @@ impl<'s> Included<'_, 's> {
         }
         let mut result = Vec::new();
         // `redirectFilesByPath`
-        let is_redirects_file = !is_same_path(name, module.file_name(), is_case_sensitive);
+        let is_redirects_file = !is_same_path(name, module.file_name(), case_sensitivity);
         if !is_redirects_file && module.project_reference_source.is_some() {
             let source = self.atoms.bytes(module.project_reference_source);
             result.push((1428, vec![to_file_name(source)]));
@@ -5653,7 +5662,7 @@ impl<'s> Included<'_, 's> {
         is_wrong: &dyn Fn(&Module, bool) -> bool,
     ) -> Vec<Explanation> {
         let (options, modules) = (self.options, self.modules);
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         let mut is_root = vec![false; modules.len()];
         for root in self.roots {
             if let Some(id) = self.by_path.get(root) {
@@ -5671,7 +5680,7 @@ impl<'s> Included<'_, 's> {
         }
         let mut is_reported: Vec<bool> = (modules.iter().zip(&is_root))
             .map(|(module, &is_root)| {
-                source_file_may_be_emitted(options, module, is_case_sensitive)
+                source_file_may_be_emitted(options, module, case_sensitivity)
                     && is_wrong(module, is_root)
             })
             .collect();
@@ -5775,7 +5784,7 @@ impl<'s> Included<'_, 's> {
         }
         // `seen[data]` of a task that is redirected, which has no reasons and no file.
         let no_file = FileId(self.modules.len() as u32);
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         for &file in respelled.iter().filter(|_| is_forced) {
             let mut seen: Vec<&[u8]> = Vec::new();
             for visit in &visits[file.idx()] {
@@ -5783,7 +5792,7 @@ impl<'s> Included<'_, 's> {
                     continue;
                 };
                 let mut checked = seen.iter().copied();
-                match checked.find(|it| is_same_path(it, name, is_case_sensitive)) {
+                match checked.find(|it| is_same_path(it, name, case_sensitivity)) {
                     Some(checked_name) if without_root(checked_name) != without_root(name) => {
                         let names = (displayed_path(name), displayed_path(checked_name));
                         let (because, args) = (Some(visit), [&*names.0, &*names.1]);
@@ -5843,7 +5852,7 @@ fn root_file_reason(
         &options.include_specs,
         &options.base_dir,
         path,
-        included.host.is_case_sensitive(),
+        included.host.case_sensitivity(),
     ) {
         Some(spec) => (
             1407,
@@ -5896,7 +5905,7 @@ fn implied_format_reason(
 pub(crate) fn source_file_may_be_emitted(
     options: &Options,
     module: &Module,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> bool {
     if module.facts.kind == FileKind::Declaration || module.is_from_external_library {
         return false;
@@ -5918,8 +5927,8 @@ pub(crate) fn source_file_may_be_emitted(
     module.facts.kind != FileKind::Json
         || !options.out_dir.is_empty()
             && (common.is_empty()
-                || contains_path(common, module.file_name(), is_case_sensitive)
-                    && !is_same_path(&options.out_dir, common, is_case_sensitive))
+                || contains_path(common, module.file_name(), case_sensitivity)
+                    && !is_same_path(&options.out_dir, common, case_sensitivity))
 }
 
 /// `GetSourceFilePathInNewDir`: the path under `dir` that mirrors the path of `path` relative to
@@ -5928,10 +5937,10 @@ fn source_file_path_in_new_dir(
     dir: &[u8],
     path: &[u8],
     common: Option<&[u8]>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
     match common {
-        Some(common) if !dir.is_empty() && contains_path(common, path, is_case_sensitive) => join(
+        Some(common) if !dir.is_empty() && contains_path(common, path, case_sensitivity) => join(
             dir,
             path.get(common.len()..)
                 .unwrap_or(b"")
@@ -5946,24 +5955,24 @@ pub fn declaration_emit_output_file_path(
     options: &Options,
     path: &[u8],
     common: Option<&[u8]>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
     let dir = match options.declaration_dir.as_slice() {
         b"" => options.out_dir.as_slice(),
         _ if !options.emits_declarations => options.out_dir.as_slice(),
         declaration_dir => declaration_dir,
     };
-    let moved = source_file_path_in_new_dir(dir, path, common, is_case_sensitive);
-    change_to_declaration_extension_for_source(options, &moved, path, is_case_sensitive)
+    let moved = source_file_path_in_new_dir(dir, path, common, case_sensitivity);
+    change_to_declaration_extension_for_source(options, &moved, path, case_sensitivity)
 }
 
 /// `ChangeToDeclarationExtension`
 pub fn change_to_declaration_extension(
     options: &Options,
     path: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
-    change_to_declaration_extension_for_source(options, path, path, is_case_sensitive)
+    change_to_declaration_extension_for_source(options, path, path, case_sensitivity)
 }
 
 /// `changeToDeclarationExtensionForSource`: returns the name of the declaration file that goes with `output`, which is
@@ -5973,13 +5982,13 @@ pub fn change_to_declaration_extension_for_source(
     options: &Options,
     output: &[u8],
     source: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
     let extension = (options.content_mapper_file_matcher).extension_for_file_name(source);
     if extension.is_empty() {
         return change_to_plain_declaration_extension(output);
     }
-    match rewrite_content_mapper_extension(options, output, extension, is_case_sensitive) {
+    match rewrite_content_mapper_extension(options, output, extension, case_sensitivity) {
         Some(rewritten) => change_to_plain_declaration_extension(&rewritten),
         // `x.html` has the declaration file `x.d.html.ts`.
         None => {
@@ -5995,14 +6004,14 @@ fn rewrite_content_mapper_extension(
     options: &Options,
     path: &[u8],
     extension: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<Vec<u8>> {
     let rewrites = content_mapper::filter_extension_rewrites(
         &options.content_mapper_extension_rewrites,
         extension,
-        is_case_sensitive,
+        case_sensitivity,
     );
-    content_mapper::rewrite_extension(path, rewrites, is_case_sensitive)
+    content_mapper::rewrite_extension(path, rewrites, case_sensitivity)
 }
 
 /// `changeToDeclarationExtension`
@@ -6024,14 +6033,14 @@ fn external_output_file_name(
     options: &Options,
     path: &[u8],
     common: Option<&[u8]>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<Vec<u8>> {
     let extension = (options.content_mapper_file_matcher).extension_for_file_name(path);
     if extension.is_empty() {
         return None;
     }
-    let moved = source_file_path_in_new_dir(&options.out_dir, path, common, is_case_sensitive);
-    rewrite_content_mapper_extension(options, &moved, extension, is_case_sensitive)
+    let moved = source_file_path_in_new_dir(&options.out_dir, path, common, case_sensitivity);
+    rewrite_content_mapper_extension(options, &moved, extension, case_sensitivity)
 }
 
 /// `GetOutputExtension`
@@ -6055,9 +6064,9 @@ pub fn own_emit_output_file_path(
     options: &Options,
     path: &[u8],
     common: Option<&[u8]>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
-    let moved = source_file_path_in_new_dir(&options.out_dir, path, common, is_case_sensitive);
+    let moved = source_file_path_in_new_dir(&options.out_dir, path, common, case_sensitivity);
     let extension = get_output_extension(options, path);
     [remove_file_extension(&moved), extension].concat()
 }
@@ -6084,7 +6093,7 @@ fn output_path_errors(
         ..
     } = included;
     let mut errors = Vec::new();
-    let is_case_sensitive = host.is_case_sensitive();
+    let case_sensitivity = host.case_sensitivity();
     let declaration_dir = if options.emits_declarations {
         options.declaration_dir.as_slice()
     } else {
@@ -6147,10 +6156,10 @@ fn output_path_errors(
             b""
         };
         if specified.is_empty() {
-            common = common_directory_of(&paths, &options.current_directory, is_case_sensitive);
+            common = common_directory_of(&paths, &options.current_directory, case_sensitivity);
         } else {
             explained.extend(explain(6059, specified, &|module, _| {
-                !contains_path(specified, module.file_name(), is_case_sensitive) && is_own(module)
+                !contains_path(specified, module.file_name(), case_sensitivity) && is_own(module)
             }));
             common = Some(specified.to_vec());
         }
@@ -6174,11 +6183,11 @@ fn output_path_errors(
         && !options.config_path.is_empty()
         && (!options.out_dir.is_empty() || !declaration_dir.is_empty())
         && let Some(computed) =
-            common_directory_of(&paths, &options.current_directory, is_case_sensitive)
+            common_directory_of(&paths, &options.current_directory, case_sensitivity)
         && !is_same_path(
             &computed,
             parent_directory(&options.config_path),
-            is_case_sensitive,
+            case_sensitivity,
         )
     {
         let (one, other): (&[u8], &[u8]) = if options.out_dir.is_empty() {
@@ -6189,7 +6198,7 @@ fn output_path_errors(
         let config_name = &options.config_path
             [strings::last_index_of_char(&options.config_path, b'/').map_or(0, |i| i + 1)..];
         let relative =
-            crate::verify::relative_from_file(&options.config_path, &computed, is_case_sensitive);
+            crate::verify::relative_from_file(&options.config_path, &computed, case_sensitivity);
         errors.push(
             Problem::new(
                 5011,
@@ -6204,7 +6213,7 @@ fn output_path_errors(
     }
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut verify = |output: Vec<u8>| {
-        let key = to_path(&output, is_case_sensitive).into_owned();
+        let key = to_path(&output, case_sensitivity).into_owned();
         if by_path.contains(&output) {
             let problem = Problem::new(5055, &[&displayed_path(&output)], ConfigLocation::Nowhere);
             errors.push(if options.has_config_file {
@@ -6228,14 +6237,14 @@ fn output_path_errors(
     let external_output = |module: &Module| {
         let (path, common) = (module.file_name(), common.as_deref());
         (module.content_mapped)
-            .and_then(|_| external_output_file_name(options, path, common, is_case_sensitive))
+            .and_then(|_| external_output_file_name(options, path, common, case_sensitivity))
     };
     for module in sources {
         let path = module.file_name();
         let is_json = module.facts.kind == FileKind::Json;
         if !options.emit_declaration_only && module.content_mapped.is_none() {
             let output =
-                own_emit_output_file_path(options, path, common.as_deref(), is_case_sensitive);
+                own_emit_output_file_path(options, path, common.as_deref(), case_sensitivity);
             // A JSON file whose output path equals its input path isn't emitted.
             if !is_json || output != path {
                 let map = [&output[..], b".map"].concat();
@@ -6250,7 +6259,7 @@ fn output_path_errors(
                 options,
                 path,
                 common.as_deref(),
-                is_case_sensitive,
+                case_sensitivity,
             );
             let map = [&output[..], b".map"].concat();
             verify(output);
@@ -6292,7 +6301,7 @@ fn content_mapper_module_format_errors(
     resolver: &Resolver,
     common: Option<&[u8]>,
 ) -> Vec<(FileId, Problem)> {
-    let is_case_sensitive = included.host.is_case_sensitive();
+    let case_sensitivity = included.host.case_sensitivity();
     let mut errors = Vec::new();
     for (at, module) in included.modules.iter().enumerate() {
         let Some(mapped) = module
@@ -6320,13 +6329,13 @@ fn content_mapper_module_format_errors(
         let path = module.file_name();
         let moved = match common {
             Some(common) if !directory.is_empty() => {
-                let relative = get_relative_path_from_directory(common, path, is_case_sensitive);
+                let relative = get_relative_path_from_directory(common, path, case_sensitivity);
                 join(directory, &relative)
             }
             _ => path.to_vec(),
         };
         let declaration_path =
-            change_to_declaration_extension_for_source(options, &moved, path, is_case_sensitive);
+            change_to_declaration_extension_for_source(options, &moved, path, case_sensitivity);
         let virtual_file_name = &mapped.virtual_file_name;
         // `getContentMappedFileModuleFormat`
         if resolver.is_ecmascript_module(virtual_file_name)
@@ -6566,12 +6575,12 @@ impl<'s> Files<'s> {
         };
         let build =
             compile.map(|compile| CodeLoadContext::new(session, &resolver, options, compile));
-        let is_case_sensitive = host.is_case_sensitive();
+        let case_sensitivity = host.case_sensitivity();
         let mut numbers = FileNumbers {
             arena,
             by_path: ByPath {
                 files: map_in(arena),
-                is_case_sensitive,
+                case_sensitivity,
             },
             by_name: FxHashMap::default(),
         };
@@ -6674,12 +6683,12 @@ impl<'s> Files<'s> {
             // `collectFiles`, `seen[data]`: of the tasks for one path only the first is walked, and the `processingDiagnostics` of the others are dropped.
             let mut walked: FxHashSet<Vec<u8>> = FxHashSet::default();
             without_file
-                .retain(|(visit, _)| walked.insert(to_path(&visit.name, is_case_sensitive).into()));
+                .retain(|(visit, _)| walked.insert(to_path(&visit.name, case_sensitivity).into()));
             let roots_end = starts.len();
             // `addAutomaticTypeDirectiveTasks`: the last of `rootTasks`, for this file name.
             let containing_file = inside(&options.base_dir, INFERRED_TYPES_CONTAINING_FILE);
             let is_containing_file = |found: &FoundFile| {
-                is_same_path(found.path.pretty, &containing_file, is_case_sensitive)
+                is_same_path(found.path.pretty, &containing_file, case_sensitivity)
             };
             let has_automatic_task =
                 has_root_files && !all_found.files.iter().any(is_containing_file);
@@ -7124,7 +7133,7 @@ impl<'s> Files<'s> {
                             let file_name = displayed_path(path);
                             let is_about_it = |message: &Problem| message.args[0] == *file_name;
                             let is_for_its_path =
-                                |task: &Visit| is_same_path(&task.name, path, is_case_sensitive);
+                                |task: &Visit| is_same_path(&task.name, path, case_sensitivity);
                             if !unsupported.iter().any(|it| is_about_it(&it.3))
                                 && !without_file.iter().any(|it| is_for_its_path(&it.0))
                             {
@@ -7672,10 +7681,10 @@ impl<'s> Files<'s> {
             *summaries[at].lock() = Some(ModuleSummary {
                 file_name: module.file_name(),
                 package_json_directory: module.package_json_directory,
-                may_be_emitted: source_file_may_be_emitted(options, module, is_case_sensitive),
-                hash_of_name: match is_case_sensitive {
-                    true => hash_of_name(module.file_name()),
-                    false => 0,
+                may_be_emitted: source_file_may_be_emitted(options, module, case_sensitivity),
+                hash_of_name: match case_sensitivity {
+                    CaseSensitivity::Sensitive => hash_of_name(module.file_name()),
+                    CaseSensitivity::Insensitive => 0,
                 },
                 symbols: bound.symbols.len(),
                 identifiers: module.identifiers,
@@ -7914,13 +7923,13 @@ impl<'s> Files<'s> {
         let mut spelled: FxHashMap<Cow<'_, [u8]>, &[u8]> = FxHashMap::default();
         let mut is_respelled = false;
         for &name in &missing_roots {
-            let first = spelled.entry(to_path(name, is_case_sensitive));
+            let first = spelled.entry(to_path(name, case_sensitivity));
             is_respelled |= *first.or_insert(name) != name;
         }
         if is_respelled {
             respelled.push(no_file);
         }
-        if is_case_sensitive {
+        if case_sensitivity == CaseSensitivity::Sensitive {
             // (name, file, `hash_of_name`)
             let names = || {
                 let program_names = summaries.iter().enumerate();
@@ -8020,7 +8029,7 @@ impl<'s> Files<'s> {
             common_source_directory: common_source_directory
                 .map(|it| &*arena.alloc_slice_copy(&it)),
             emit_blocked: session.keep(emit_blocked),
-            is_case_sensitive: host.is_case_sensitive(),
+            case_sensitivity: host.case_sensitivity(),
             prototype_symbol: no_symbol,
             ambient_modules: map_in(arena),
             ambient_patterns: ArenaVec::new_in(arena),
@@ -10617,8 +10626,8 @@ impl<'s> Files<'s> {
     ) -> Option<FileId> {
         let name = referenced_path(reference_text, self.module(origin).file_name());
         if has_extension(&name) {
-            let is_case_sensitive = self.is_case_sensitive;
-            if unsupported_extension_error(self.options, &name, is_case_sensitive).is_some() {
+            let case_sensitivity = self.case_sensitivity;
+            if unsupported_extension_error(self.options, &name, case_sensitivity).is_some() {
                 return None;
             }
             return self.by_path.get(&name);
@@ -10644,16 +10653,16 @@ impl<'s> Files<'s> {
             return None;
         }
         let path = module.file_name();
-        let (common, is_case_sensitive) = (self.common_source_directory, self.is_case_sensitive);
-        let output = own_emit_output_file_path(self.options, path, common, is_case_sensitive);
+        let (common, case_sensitivity) = (self.common_source_directory, self.case_sensitivity);
+        let output = own_emit_output_file_path(self.options, path, common, case_sensitivity);
         let is_emitted_to_same_location =
-            module.facts.kind == FileKind::Json && is_same_path(&output, path, is_case_sensitive);
+            module.facts.kind == FileKind::Json && is_same_path(&output, path, case_sensitivity);
         (!is_emitted_to_same_location).then_some(output)
     }
 
     /// `IsEmitBlocked`
     pub fn is_emit_blocked(&self, output: &[u8]) -> bool {
-        let key = to_path(output, self.is_case_sensitive);
+        let key = to_path(output, self.case_sensitivity);
         (self.emit_blocked)
             .binary_search_by(|it| it[..].cmp(&key[..]))
             .is_ok()
@@ -10665,7 +10674,7 @@ impl<'s> Files<'s> {
             self.options,
             self.module(file).file_name(),
             self.common_source_directory,
-            self.is_case_sensitive,
+            self.case_sensitivity,
         )
     }
 
@@ -10840,7 +10849,14 @@ impl<'s> Files<'s> {
     /// `exports`, as an iterator.
     pub fn each_export(&self, sym: Sym) -> impl ExactSizeIterator<Item = (Atom, Sym)> + '_ {
         // Like `export`: during the symbol merge, as stored in the table.
-        self.each_export_as(sym, !self.is_merged)
+        self.each_export_as(
+            sym,
+            if self.is_merged {
+                SymbolForm::Merged
+            } else {
+                SymbolForm::AsInTable
+            },
+        )
     }
 
     /// `symbol.Exports`
@@ -10848,10 +10864,10 @@ impl<'s> Files<'s> {
         &self,
         sym: Sym,
     ) -> impl ExactSizeIterator<Item = (Atom, Sym)> + '_ {
-        self.each_export_as(sym, true)
+        self.each_export_as(sym, SymbolForm::AsInTable)
     }
 
-    fn each_export_as(&self, sym: Sym, is_as_in_table: bool) -> Exports<'_, 's> {
+    fn each_export_as(&self, sym: Sym, form: SymbolForm) -> Exports<'_, 's> {
         let sym = self.holder_of_exports(sym);
         let bound = self.bound(sym.file);
         let symbol = bound.symbol(sym.id);
@@ -10870,7 +10886,7 @@ impl<'s> Files<'s> {
             file: sym.file,
             own: own.iter(),
             merged: merged.map_or(&[][..], |table| &table[..]).iter(),
-            is_as_in_table,
+            form,
         }
     }
 

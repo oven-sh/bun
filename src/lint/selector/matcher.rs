@@ -3,6 +3,7 @@
 use super::program::{Bound, Id, Key, Op, Program, Relation, Test};
 use super::value::Val;
 use crate::estree::{Dialect, FieldEntry, NodeType, Nodes, VNode, Value};
+use crate::selector::program::Reach;
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -209,13 +210,7 @@ impl<'s, 'a> Matcher<'s, 'a> {
         })
     }
 
-    fn has(
-        &self,
-        selectors: &[Id],
-        is_about_children: bool,
-        node: VNode<'a>,
-        node_type: NodeType,
-    ) -> bool {
+    fn has(&self, selectors: &[Id], reach: Reach, node: VNode<'a>, node_type: NodeType) -> bool {
         let inside = Matcher {
             limit: Some(node),
             ..*self
@@ -239,7 +234,7 @@ impl<'s, 'a> Matcher<'s, 'a> {
             if matches(child, node_type) {
                 return true;
             }
-            if !is_about_children {
+            if reach == Reach::Descendants {
                 open.push(self.children(child, node_type));
             }
         }
@@ -335,15 +330,9 @@ impl<'s, 'a> Matcher<'s, 'a> {
                 let ancestor = path.iter().try_fold(node, |at, _| self.parent(at));
                 ancestor.is_some_and(|it| self.is_in_path(node, Val::Node(it), path))
             }
-            Op::Has {
-                selectors,
-                is_about_children,
-            } => self.has(
-                selectors.of(&program.lists),
-                is_about_children,
-                node,
-                node_type,
-            ),
+            Op::Has { selectors, reach } => {
+                self.has(selectors.of(&program.lists), reach, node, node_type)
+            }
             Op::Descendant(left, right) => {
                 self.matches(right, node, node_type)
                     && std::iter::successors(self.parent(node), |it| self.parent(*it))

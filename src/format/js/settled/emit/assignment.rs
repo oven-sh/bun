@@ -134,7 +134,7 @@ impl<'t> Emitter<'_, 't> {
         }
         match self.kind(owner.a) {
             K::Ident | K::Num | K::Str => true,
-            _ if self.is_oxfmt => true,
+            _ if self.flavor == Flavor::Oxfmt => true,
             K::Dot | K::Index | K::Call | K::Template | K::Binary => false,
             _ => {
                 self.give_up();
@@ -504,7 +504,7 @@ impl<'t> Emitter<'_, 't> {
         let Some(&first_call) = calls.first() else {
             return is_chain;
         };
-        if self.is_oxfmt && self.node(first_call).has(flag::COMMENT) {
+        if self.flavor == Flavor::Oxfmt && self.node(first_call).has(flag::COMMENT) {
             return false;
         }
         if calls
@@ -513,13 +513,16 @@ impl<'t> Emitter<'_, 't> {
         {
             return false;
         }
-        let checked = if self.is_oxfmt { 1 } else { calls.len() };
+        let checked = match self.flavor {
+            Flavor::Oxfmt => 1,
+            Flavor::Prettier => calls.len(),
+        };
         !calls.iter().take(checked).any(|&call| {
             let callee = self.node(call).a;
             !self.is_chain_root(callee)
                 && match self.kind(callee) {
                     K::Dot | K::Index => true,
-                    K::Call => self.is_oxfmt,
+                    K::Call => self.flavor == Flavor::Oxfmt,
                     _ => false,
                 }
                 && self.is_member_call_chain(call)
@@ -530,9 +533,9 @@ impl<'t> Emitter<'_, 't> {
         while self.kind(id) == K::Unary {
             id = self.node(id).a;
         }
-        let len = |text: &[u8]| match self.is_oxfmt {
-            true => text.len(),
-            false => strings::wtf8_len_utf16(text) as usize,
+        let len = |text: &[u8]| match self.flavor {
+            Flavor::Oxfmt => text.len(),
+            Flavor::Prettier => strings::wtf8_len_utf16(text) as usize,
         };
         let (node, text) = (self.node(id), self.text_of(id));
         match node.kind {
@@ -541,7 +544,9 @@ impl<'t> Emitter<'_, 't> {
                 let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
                 len(text.get(1..end).unwrap_or_default()) <= threshold
             }
-            K::Str if self.is_oxfmt => crate::ir::width::string_width(text) as usize <= threshold,
+            K::Str if self.flavor == Flavor::Oxfmt => {
+                crate::ir::width::string_width(text) as usize <= threshold
+            }
             K::Str => len(text) <= threshold,
             K::Template => {
                 node.len == 1 && len(text) <= threshold + 2 && !node.has(flag::MULTILINE)

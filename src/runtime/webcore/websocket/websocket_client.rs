@@ -7,6 +7,7 @@
 //!
 //! This is only used **after** the websocket handshaking step is completed.
 
+use crate::webcore::websocket::diagnostics::Direction;
 use core::cell::{Cell, RefCell};
 use core::mem::size_of;
 use core::net::SocketAddr;
@@ -55,6 +56,15 @@ fn close_timeout_seconds() -> core::ffi::c_uint {
         .map_or(30, |seconds| u32::try_from(seconds).unwrap_or(u32::MAX))
 }
 
+/// Which end of the connection this WebSocket is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Sends masked frames.
+    Client,
+    /// Expects masked frames and sends unmasked ones.
+    Server,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ConnectedOptions {
     /// Max size of one message in bytes, after reassembly and decompression. 0 = no limit.
@@ -66,7 +76,7 @@ pub(super) struct ConnectedOptions {
     /// Only with `ws_mode`: don't validate UTF-8 in text messages and close reasons.
     pub skip_utf8_validation: bool,
     /// Act as the server side: expect masked frames and send unmasked ones.
-    pub is_server: bool,
+    pub role: Role,
 }
 
 impl Default for ConnectedOptions {
@@ -76,7 +86,7 @@ impl Default for ConnectedOptions {
             auto_pong: true,
             ws_mode: false,
             skip_utf8_validation: false,
-            is_server: false,
+            role: Role::Client,
         }
     }
 }
@@ -372,15 +382,25 @@ impl<const SSL: bool> Client<SSL> {
     /// `socket` closes with `code`. In tunnel mode it is the upgrade client's.
     pub(crate) fn report_close_error<const TLS: bool>(&self, socket: Socket<TLS>, code: i32) {
         let send_error = socket.rejected_send_error();
-        let is_write = send_error != 0;
+        let direction = if send_error != 0 {
+            Direction::Write
+        } else {
+            Direction::Read
+        };
         // A peer that has sent its Close frame does not have to wait for our close_notify.
         let is_over = self.sent_fin.get() && self.close_received.borrow().is_some();
         // Values above the `CloseCode` range are an errno.
         if code > 2
-            && !(is_write && is_over)
+            && !(direction == Direction::Write && is_over)
             && let Some(ws) = self.owner.get()
         {
-            ws.did_close_with_error(if is_write { send_error } else { code }, is_write);
+            ws.did_close_with_error(
+                match direction {
+                    Direction::Write => send_error,
+                    Direction::Read => code,
+                },
+                direction,
+            );
         }
     }
 
@@ -715,7 +735,7 @@ impl<const SSL: bool> Client<SSL> {
             bytes
         };
 
-        let header = match parse_websocket_header(header_bytes, self.options.is_server) {
+        let header = match parse_websocket_header(header_bytes, self.options.role) {
             Ok(header) => header,
             Err(code @ ErrorCode::UnsupportedControlFrame) => {
                 return self.recv_failed_with_value(code, (header_bytes[0] & 0x0F) as usize);
@@ -867,7 +887,7 @@ impl<const SSL: bool> Client<SSL> {
             }
             _ => {}
         }
-        if self.options.is_server {
+        if self.options.role == Role::Server {
             cursor.state = self.expect_mask_key(cursor.state);
         }
         Step::Continue
@@ -969,7 +989,7 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         let mut payload = self.control_payload.get();
-        if self.options.is_server {
+        if self.options.role == Role::Server {
             let key = self.unmask.get().key;
             bun_highway::fill_with_skip_mask_inplace(key, &mut payload[..payload_len], false);
         }
@@ -1230,7 +1250,7 @@ impl<const SSL: bool> Client<SSL> {
             opcode,
             fin: true,
             deflate: Deflate::Never,
-            masked: !self.options.is_server,
+            masked: self.options.role == Role::Client,
         };
         let frame_size = WebsocketHeader::frame_size(payload.len(), kind.masked);
         let mut frame = [0u8; MAX_CONTROL_FRAME_SIZE];
@@ -1378,7 +1398,7 @@ impl<const SSL: bool> Client<SSL> {
         if !self.can_send() {
             return Encoded::Nothing;
         }
-        let kind = FrameKind::new(frame, !self.options.is_server);
+        let kind = FrameKind::new(frame, self.options.role == Role::Client);
         let may_fit = match payload {
             Copy::Latin1(bytes) | Copy::Bytes(bytes) => bytes.len() < STACK_FRAME_SIZE,
             // max length of a utf16 -> utf8 conversion is 4 times the length of the utf16 string
@@ -1481,7 +1501,7 @@ impl<const SSL: bool> Client<SSL> {
             parsing: Cell::new(false),
             options,
             deflate: RefCell::new(
-                deflate_params.map(|params| WebSocketDeflate::init(params, options.is_server)),
+                deflate_params.map(|params| WebSocketDeflate::init(params, options.role)),
             ),
             receiving_compressed: Cell::new(false),
             message_is_compressed: Cell::new(false),
@@ -1839,7 +1859,7 @@ struct ParsedHeader {
     next: ReceiveState,
 }
 
-fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeader, ErrorCode> {
+fn parse_websocket_header(bytes: [u8; 2], role: Role) -> Result<ParsedHeader, ErrorCode> {
     // 0                   1                   2                   3
     // 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
     // +-+-+-+-+-------+-+-------------+-------------------------------+
@@ -1868,11 +1888,10 @@ fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeade
     }
 
     // RFC 6455 §5.1: a client must mask every frame, a server must not mask any.
-    if header.mask() != is_server {
-        return Err(if is_server {
-            ErrorCode::ExpectedMask
-        } else {
-            ErrorCode::UnexpectedMaskFromServer
+    if header.mask() != (role == Role::Server) {
+        return Err(match role {
+            Role::Server => ErrorCode::ExpectedMask,
+            Role::Client => ErrorCode::UnexpectedMaskFromServer,
         });
     }
 

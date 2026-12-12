@@ -37,12 +37,12 @@ fn report_keyword<'a, R: Rule>(
     cx.report(name, USE_BRACKETS).data("key", name).fix(|fixer| {
         let file = fixer.file();
         // tsgolint adds the brackets even where they're a syntax error.
-        if file.language().is_oxlint && !member.is_some_and(can_be_computed) {
+        if file.language().is_oxlint() && !member.is_some_and(can_be_computed) {
             return None;
         }
         let dot = file.token_before(name)?;
         // A statement that starts with `let[` declares variables. tsgolint ignores comments.
-        if (is_after_let && !is_optional) || file.comments_exist_between(dot, name) && !file.language().is_oxlint {
+        if (is_after_let && !is_optional) || file.comments_exist_between(dot, name) && !file.language().is_oxlint() {
             return None;
         }
         let brackets = fixer.replace(name, [&b"[\""[..], name.bytes(), b"\"]"].concat());
@@ -82,7 +82,7 @@ impl DotNotation {
                 let file = fixer.file();
                 let left_bracket = file.tokens_after(obj).find(ast_utils::is_opening_bracket_token)?;
                 let right_bracket = file.last_token(e)?;
-                if file.comments_exist_between(left_bracket, right_bracket) && !file.language().is_oxlint {
+                if file.comments_exist_between(left_bracket, right_bracket) && !file.language().is_oxlint() {
                     return None;
                 }
                 let mut text = Vec::with_capacity(value.len() + 3);
@@ -112,7 +112,7 @@ impl DotNotation {
                     && keywords::is_keyword(name.bytes())
                     // tsgolint listens for every PropertyAccessExpression, including a JSX tag name.
                     && (ast_utils::is_member_expression(e)
-                        || (e.is_jsx_tag_name() && e.file().language().is_oxlint)) =>
+                        || (e.is_jsx_tag_name() && e.file().language().is_oxlint())) =>
             {
                 report_keyword(cx, name, Some(e), chain == Chain::Start, obj.is_ident("let"));
             }

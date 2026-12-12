@@ -11,8 +11,8 @@ use crate::atom::{Atom, known};
 use crate::bind::decorator_metadata::is_legacy_decorated_member;
 use crate::bind::{Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind, ModifierKind,
-    PatKind, PropKey, TypeNodeId, has_body,
+    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind,
+    ModifierKind, PatKind, PropKey, TypeNodeId, has_body,
 };
 use crate::program::{FileId, Sym};
 use crate::types::TypeId;
@@ -318,7 +318,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 source: ClassMemberSource::ParameterProperty(parameter),
                 is_made_at_birth: true,
                 types,
-                is_static: false,
+                side: ClassSide::Instance,
                 is_optional: flags.contains(Flags::OPTIONAL),
                 may_be_defined_above: false,
                 form: MemberForm::default(),
@@ -365,7 +365,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let file = class.file;
         let hir = self.c.hir(file);
         let member = &hir[id];
-        let is_static = member.flags.contains(Flags::STATIC);
+        let side = if member.flags.contains(Flags::STATIC) {
+            ClassSide::Static
+        } else {
+            ClassSide::Instance
+        };
         let (kind, types, is_optional) = match member.kind {
             MemberKind::Property => (
                 if member.flags.contains(Flags::ACCESSOR) {
@@ -374,7 +378,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     ObjectMemberKind::Field
                 },
                 self.declared_position(file, member.ty, |queries| {
-                    queries.checked_member_type(class, name, is_static)
+                    queries.checked_member_type(class, name, side)
                 }),
                 member
                     .flags
@@ -383,7 +387,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             MemberKind::Method if has_body(&hir[member.func]) => (
                 ObjectMemberKind::Method,
                 PositionTypes::unwritten(
-                    self.ask(|queries| queries.checked_member_type(class, name, is_static)),
+                    self.ask(|queries| queries.checked_member_type(class, name, side)),
                 ),
                 false,
             ),
@@ -415,7 +419,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             is_made_at_birth: kind == ObjectMemberKind::Field
                 && !member.flags.intersects(Flags::AMBIENT | Flags::ABSTRACT),
             types,
-            is_static,
+            side,
             is_optional,
             may_be_defined_above: false,
             form: MemberForm::default(),
@@ -438,15 +442,15 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         &mut self,
         class: ClassRef,
         name: Atom,
-        is_static: bool,
+        side: ClassSide,
     ) -> Result<TypeId, GaveUp> {
         if self.c.bound(class.file).class_symbol[class.class.idx()].is_none() {
             return Err(GaveUp::UnreachedNode);
         }
         let symbol = self.c.class_sym(class.file, class.class);
-        let receiver = match is_static {
-            true => self.c.type_of_symbol(symbol),
-            false => self.c.declared_type(symbol),
+        let receiver = match side {
+            ClassSide::Static => self.c.type_of_symbol(symbol),
+            ClassSide::Instance => self.c.declared_type(symbol),
         };
         let receiver = self.resolved(receiver)?;
         let Some((prop, mapper)) = self.c.get_property_of_type(receiver, name) else {
@@ -469,7 +473,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         } = candidates;
         let mut declared: FxHashSet<(MemberName, bool)> = members
             .iter()
-            .map(|member| (member.name, member.is_static))
+            .map(|member| (member.name, member.side == ClassSide::Static))
             .collect();
         let mut added_accessors = FxHashSet::default();
         let in_every_construction = stores.iter().filter(|store| store.is_in_every_construction);
@@ -490,14 +494,21 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 ClassMemberSource::Member(id) => hir[id].flags.contains(Flags::AMBIENT),
                 _ => false,
             };
-            if is_only_declared && !member.is_static && member.kind == ObjectMemberKind::Field {
+            if is_only_declared
+                && member.side == ClassSide::Instance
+                && member.kind == ObjectMemberKind::Field
+            {
                 only_declared.entry(member.name).or_default().push(place);
             }
         }
         let values_stored = OnceCell::new();
         for candidate in &stores {
             let name = self.member_name(candidate.name);
-            let is_static = candidate.place == StorePlace::Class;
+            let side = if candidate.place == StorePlace::Class {
+                ClassSide::Static
+            } else {
+                ClassSide::Instance
+            };
             if candidate.place == StorePlace::Instance && candidate.kind == ObjectMemberKind::Field
             {
                 let place = only_declared.get_mut(&name).and_then(Vec::pop);
@@ -509,13 +520,14 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
             let is_new = if is_getter_or_setter(candidate.kind) {
-                !declared.contains(&(name, is_static))
+                !declared.contains(&(name, side == ClassSide::Static))
                     && added_accessors.insert((name, candidate.kind))
             } else {
-                let is_accessor = !is_static && prototype_accessor_names.contains(&candidate.name);
+                let is_accessor = side == ClassSide::Instance
+                    && prototype_accessor_names.contains(&candidate.name);
                 let hides_method = candidate.place == StorePlace::Instance
                     && methods_of_prototype.contains(&candidate.name);
-                !is_accessor && !hides_method && declared.insert((name, is_static))
+                !is_accessor && !hides_method && declared.insert((name, side == ClassSide::Static))
             };
             if !is_new {
                 continue;
@@ -536,7 +548,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 kind: candidate.kind,
                 source: candidate.source(),
                 types: PositionTypes::unwritten(checked),
-                is_static,
+                side,
                 is_optional: !is_always_stored,
                 is_made_at_birth: candidate.place == StorePlace::Instance
                     && made_at_birth.contains(&candidate.name),

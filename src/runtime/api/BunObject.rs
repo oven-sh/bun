@@ -66,7 +66,7 @@ use bun_jsc::{
 use crate::cli::open::Editor;
 use crate::node::node_zlib_binding::{OutputScratch, QUICK_OUTPUT_LEN, SpareCodecMemory};
 use bun_core::{EncodedSlice, String as BunString, StringView, strings};
-use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
+use bun_jsc::virtual_machine::{ErrorOrigin, ResolveMode, VirtualMachine};
 use bun_paths::MAX_PATH_BYTES;
 use bun_shell_parser::braces as Braces;
 use bun_sys::{self as sys, Fd};
@@ -1533,7 +1533,7 @@ pub(crate) mod environment_variables {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
     let vm = jsc::virtual_machine::VirtualMachine::get();
-    let _ = vm.uncaught_exception(global_object, err, false);
+    let _ = vm.uncaught_exception(global_object, err, ErrorOrigin::UncaughtException);
 }
 
 #[allow(non_snake_case)]

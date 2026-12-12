@@ -25,6 +25,7 @@ use crate::ast::{
     MemberKind, Name, Node, PatKind, PatProp, Prop, PropKind, Stmt, StmtKind, StmtTag, UnOp,
     VarKind,
 };
+use crate::linter::globals::Meaning;
 use crate::semantic::{Reference, Scope, Symbol};
 use crate::span::{Span, Spanned};
 use crate::tokens::{Token, TokenKind, skip_trivia, skip_trivia_back, token_len};
@@ -1194,7 +1195,7 @@ pub fn get_parenthesised_text<'a>(node: impl Into<Node<'a>>) -> &'a [u8] {
 #[inline]
 pub fn is_configured_global<'a>(file: &'a File<'a>, name: &[u8]) -> bool {
     file.global(name)
-        .is_some_and(|global| global.accepts(false))
+        .is_some_and(|global| global.accepts(Meaning::Value))
 }
 
 /// ESLint's `sourceCode.isGlobalReference`: `e` is an identifier that refers to a global variable that the file doesn't

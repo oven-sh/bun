@@ -11,9 +11,9 @@ use bun_core::strings;
 use bun_core::{StringBuilder, StringPointer, bytes_of, read_prefix, slice_as_bytes};
 use bun_paths::{Path, path_buffer_pool, to_portable};
 use bun_resolver::compiled_program::{
-    CompiledEntryPoint, CompiledFurtherPackageName, CompiledPackageName, CompiledPathAlias,
-    CompiledProgram, FoundForFileSystemAlone, ImageFile, NamesReadLater, RefusedData,
-    compare_source_paths, name_in_plain_executable,
+    AliasKind, CompiledEntryPoint, CompiledFurtherPackageName, CompiledPackageName,
+    CompiledPathAlias, CompiledProgram, FoundForFileSystemAlone, ImageFile, NamesReadLater,
+    PathKind, RefusedData, compare_source_paths, name_in_plain_executable,
 };
 use bun_resolver::package_names::FurtherPackageName;
 use bun_sys::{Fd, Stat};
@@ -107,7 +107,7 @@ pub struct CompiledPathAliasInput<'a> {
     pub folder: &'a [u8],
     pub key: &'a [u8],
     pub target: &'a [u8],
-    pub is_base_url: bool,
+    pub kind: AliasKind,
 }
 
 #[derive(Copy, Clone)]
@@ -567,7 +567,7 @@ fn encode_path_aliases(aliases: &[CompiledPathAliasInput<'_>]) -> Option<Vec<u8>
             u32::try_from(alias.folder.len()).ok()?,
             u32::try_from(alias.key.len()).ok()?,
             u32::try_from(alias.target.len()).ok()?,
-            u32::from(alias.is_base_url),
+            u32::from(alias.kind == AliasKind::BaseUrl),
         ];
         bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
     }
@@ -594,7 +594,11 @@ fn read_path_aliases(payload: &Payload, at: &mut usize) -> Option<Box<[CompiledP
             folder: read_string(folder)?,
             key: read_string(key)?,
             target: read_string(target)?,
-            is_base_url: u32::from_le_bytes(*is_base_url) != 0,
+            kind: if u32::from_le_bytes(*is_base_url) != 0 {
+                AliasKind::BaseUrl
+            } else {
+                AliasKind::Paths
+            },
         });
     }
     *at = string_at;
@@ -1761,12 +1765,15 @@ impl StandaloneModuleGraph {
             found.modified_at.div_euclid(1000),
             found.modified_at.rem_euclid(1000) * 1_000_000,
         );
-        if found.is_folder {
+        if found.kind == PathKind::Folder {
             stat.st_size = 4096;
         }
         stat.st_dev = EMBEDDED_FILES_DEVICE as _;
         stat.st_ino = found.number as _;
-        stat.st_nlink = if found.is_folder { 2 } else { 1 };
+        stat.st_nlink = match found.kind {
+            PathKind::Folder => 2,
+            PathKind::File => 1,
+        };
         stat.st_blksize = 4096;
         stat.st_blocks = ((stat.st_size as u64).div_ceil(512)) as _;
         #[cfg(not(windows))]
@@ -2590,6 +2597,9 @@ pub(crate) mod tests {
     use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
     use bun_core::ZBox;
     use bun_options_types::bundle_enums::Format;
+    use bun_resolver::compiled_program::AliasKind;
+    use bun_resolver::compiled_program::LoadKind;
+    use bun_resolver::compiled_program::PathKind;
 
     use super::*;
     use crate::StandaloneModuleGraph::{
@@ -2786,34 +2796,34 @@ pub(crate) mod tests {
             extra_extensions: &[],
             rewritten_extensions: &|_, _| &[],
         };
-        let find = |specifier: &[u8], is_require| {
+        let find = |specifier: &[u8], load_kind| {
             program.resolve_package(
                 b"/$bunfs/root/",
                 b"/$bunfs/root/lib/",
                 specifier,
-                is_require,
+                load_kind,
                 &search,
             )
         };
         use bun_resolver::compiled_program::PackageLookup::{Found, Hidden, Unknown};
-        assert_eq!(find(b"open/inner.js", true), Hidden);
-        assert_eq!(find(b"open/inner.js", false), Unknown);
-        assert_eq!(find(b"open/other.js", true), Unknown);
-        assert_eq!(find(b"open/other.js", false), Hidden);
+        assert_eq!(find(b"open/inner.js", LoadKind::Require), Hidden);
+        assert_eq!(find(b"open/inner.js", LoadKind::Import), Unknown);
+        assert_eq!(find(b"open/other.js", LoadKind::Require), Unknown);
+        assert_eq!(find(b"open/other.js", LoadKind::Import), Hidden);
         assert_eq!(
-            find(b"both", true),
+            find(b"both", LoadKind::Require),
             Found(b"/$bunfs/root/node_modules/both/common.cjs")
         );
         assert_eq!(
-            find(b"both", false),
+            find(b"both", LoadKind::Import),
             Found(b"/$bunfs/root/node_modules/both/es.mjs")
         );
         assert_eq!(
-            find(b"both/feature", false),
+            find(b"both/feature", LoadKind::Import),
             Found(b"/$bunfs/root/node_modules/both/es.mjs")
         );
-        assert_eq!(find(b"both/feature", true), Unknown);
-        assert_eq!(find(b"other", true), Unknown);
+        assert_eq!(find(b"both/feature", LoadKind::Require), Unknown);
+        assert_eq!(find(b"other", LoadKind::Require), Unknown);
 
         let names_at = bytes.len()
             - size_of::<u32>()
@@ -2900,13 +2910,13 @@ pub(crate) mod tests {
                 folder: b"/$bunfs/root",
                 key: b"@lib/*",
                 target: b"./aliased/*",
-                is_base_url: false,
+                kind: AliasKind::Paths,
             },
             CompiledPathAliasInput {
                 folder: b"/$bunfs/root",
                 key: b"*",
                 target: b"./src/*",
-                is_base_url: true,
+                kind: AliasKind::BaseUrl,
             },
         ];
         let mut input = program(&IMAGE, ALIGNMENT, &entry_points, false);
@@ -2925,7 +2935,13 @@ pub(crate) mod tests {
             rewritten_extensions: &|_, _| &[],
         };
         let find = |specifier: &[u8]| {
-            program.resolve_package(b"/$bunfs/root/", b"/$bunfs/root/", specifier, true, &search)
+            program.resolve_package(
+                b"/$bunfs/root/",
+                b"/$bunfs/root/",
+                specifier,
+                LoadKind::Require,
+                &search,
+            )
         };
         use bun_resolver::compiled_program::PackageLookup::Found;
         assert_eq!(find(b"@lib/job.js"), Found(b"/$bunfs/root/aliased/job.js"));
@@ -3017,16 +3033,16 @@ pub(crate) mod tests {
         use bun_resolver::compiled_program::{
             FoundForFileSystemAlone, PathForFileSystemAlone, encode_files_for_file_system_alone,
         };
-        let laid = |path: &[u8], modified_at: i64, is_folder: bool| PathForFileSystemAlone {
+        let laid = |path: &[u8], modified_at: i64, kind: PathKind| PathForFileSystemAlone {
             path_below_root: path.to_vec(),
             modified_at,
-            is_folder,
+            kind,
             is_asset: path.ends_with(b".toml"),
         };
         let files = encode_files_for_file_system_alone(vec![
-            laid(b"data/b.json", 1_700_000_000_123, false),
-            laid(b"data/a.toml", -5, false),
-            laid(b"data", 7, true),
+            laid(b"data/b.json", 1_700_000_000_123, PathKind::File),
+            laid(b"data/a.toml", -5, PathKind::File),
+            laid(b"data", 7, PathKind::Folder),
         ]);
         let entry_points = [entry_point(10, b"/$bunfs/root/main.js")];
         let mut input = program(&IMAGE, ALIGNMENT, &entry_points, false);
@@ -3036,20 +3052,20 @@ pub(crate) mod tests {
         let (program, record_end) = read_back(bytes.clone(), record_at).unwrap();
         assert_eq!(record_end, bytes.len());
         assert_eq!(program.loaders_given_to_build(), b".pic\0text\0");
-        let found = |number: u32, modified_at: i64, is_folder: bool, is_asset: bool| {
+        let found = |number: u32, modified_at: i64, kind: PathKind, is_asset: bool| {
             Some(FoundForFileSystemAlone {
                 number,
                 modified_at,
-                is_folder,
+                kind,
                 is_asset,
             })
         };
         let find = |path: &[u8]| program.find_for_file_system_alone(path);
-        assert_eq!(find(b"data"), found(1, 7, true, false));
-        assert_eq!(find(b"data/a.toml"), found(2, -5, false, true));
+        assert_eq!(find(b"data"), found(1, 7, PathKind::Folder, false));
+        assert_eq!(find(b"data/a.toml"), found(2, -5, PathKind::File, true));
         assert_eq!(
             find(b"data/b.json"),
-            found(3, 1_700_000_000_123, false, false)
+            found(3, 1_700_000_000_123, PathKind::File, false)
         );
         for path in [&b"data/b.jso"[..], b"data/b.json5", b"data/", b""] {
             assert_eq!(find(path), None);

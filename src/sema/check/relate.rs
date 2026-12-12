@@ -14,6 +14,7 @@ use super::related::FileSpan;
 use super::shape::{IgnoreReturnTypes, IgnoreThisTypes, PartialMatch};
 use super::shortcuts::task_fact;
 use super::*;
+use crate::check::services::SignatureKind;
 use crate::util::{FxHashSet, FxHasher, Window, Windowed};
 use smallvec::SmallVec;
 use std::hash::Hasher;
@@ -749,6 +750,13 @@ fn is_normalized_kind(data: &TypeData) -> bool {
 pub(super) enum DerivedSig {
     Erased = 1,
     Base = 2,
+}
+
+/// One operand of a comparison.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelationSide {
+    Target,
+    Source,
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -4057,7 +4065,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let mut is_intended_to_be_called = false;
                     for construct in [false, true] {
                         if !is_intended_to_be_called
-                            && let Some(&first) = self.signatures(source, construct).first()
+                            && let Some(&first) = self
+                                .signatures(
+                                    source,
+                                    if construct {
+                                        SignatureKind::Construct
+                                    } else {
+                                        SignatureKind::Call
+                                    },
+                                )
+                                .first()
                         {
                             let returned = self.sig_return(first);
                             is_intended_to_be_called =
@@ -5242,7 +5259,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && r.source_stack.len() >= 3
                 && self.is_last_deeply_nested(
                     [&r.source_stack, &r.target_stack],
-                    true,
+                    RelationSide::Source,
                     &mut r.source_identities,
                 )
             {
@@ -5262,7 +5279,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && r.target_stack.len() >= 3
                 && self.is_last_deeply_nested(
                     [&r.source_stack, &r.target_stack],
-                    false,
+                    RelationSide::Target,
                     &mut r.target_identities,
                 )
             {
@@ -5648,12 +5665,12 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         t: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
-        is_source: bool,
+        side: RelationSide,
         max_depth: usize,
         by_request: Option<SigId>,
     ) -> bool {
-        stacks[usize::from(!is_source)].len() >= max_depth
-            && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth, by_request)
+        stacks[usize::from(side == RelationSide::Target)].len() >= max_depth
+            && self.is_deeply_nested_among(t, stacks, side, &[], max_depth, by_request)
     }
 
     /// `isDeeplyNestedType(source, sourceStack, sourceDepth, 10)` for a conditional type. On the way into
@@ -5687,12 +5704,12 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         t: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
-        is_source: bool,
+        side: RelationSide,
         known: &[OnStack],
         max_depth: usize,
         by_request: Option<SigId>,
     ) -> bool {
-        let stack = stacks[usize::from(!is_source)];
+        let stack = stacks[usize::from(side == RelationSide::Target)];
         if stack.len() < max_depth {
             return false;
         }
@@ -5700,7 +5717,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let TypeData::Intersection(parts) = data {
             cold_path();
             return parts.iter().any(|&p| {
-                self.is_deeply_nested_among(p, stacks, is_source, known, max_depth, by_request)
+                self.is_deeply_nested_among(p, stacks, side, known, max_depth, by_request)
             });
         }
         let identity = self.recursion_identity_from_target(t, data);
@@ -6166,10 +6183,10 @@ impl<'p, 's> Checker<'p, 's> {
     fn is_last_deeply_nested(
         &mut self,
         stacks: [&[(TypeId, u32)]; 2],
-        is_source: bool,
+        side: RelationSide,
         identities: &mut Vec<OnStack>,
     ) -> bool {
-        let (stack, max_depth) = (stacks[usize::from(!is_source)], 3);
+        let (stack, max_depth) = (stacks[usize::from(side == RelationSide::Target)], 3);
         if stack.len() < max_depth {
             cold_path();
             return false;
@@ -6202,7 +6219,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         if cached_value == NOT_PLAIN {
-            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth, None);
+            return self.is_deeply_nested_among(t, stacks, side, identities, max_depth, None);
         }
         let identity = self.current_recursion_identity(t, cached_value);
         let bit = identity_bit(identity);
@@ -7086,7 +7103,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             TypeData::Cond { file, node, .. } => {
                 let stacks: [&[_]; 2] = [&r.source_stack, &r.target_stack];
-                if self.is_deeply_nested_type(target, stacks, false, 10, None) {
+                if self.is_deeply_nested_type(target, stacks, RelationSide::Target, 10, None) {
                     return Ternary::MAYBE;
                 }
                 // Only without `infer`, when the result doesn't depend on distribution, and when
@@ -7665,17 +7682,31 @@ impl<'p, 's> Checker<'p, 's> {
             _ => both.map(|(_, tm)| tm),
         };
         let lacks_signatures =
-            |construct| target_members.is_some_and(|tm| !tm.has_signatures_of_kind(construct));
+            |kind| target_members.is_some_and(|tm| !tm.has_signatures_of_kind(kind));
         if result.holds() {
-            if !lacks_signatures(false) {
+            if !lacks_signatures(SignatureKind::Call) {
                 result &= self.signatures_related_to_among::<REPORT>(
-                    r, source, sd, target, td, false, state, both,
+                    r,
+                    source,
+                    sd,
+                    target,
+                    td,
+                    SignatureKind::Call,
+                    state,
+                    both,
                 );
             }
             if result.holds() {
-                if !lacks_signatures(true) {
+                if !lacks_signatures(SignatureKind::Construct) {
                     result &= self.signatures_related_to_among::<REPORT>(
-                        r, source, sd, target, td, true, state, both,
+                        r,
+                        source,
+                        sd,
+                        target,
+                        td,
+                        SignatureKind::Construct,
+                        state,
+                        both,
                     );
                 }
                 if result.holds() && !both.is_some_and(|(_, tm)| tm.index_infos().is_empty()) {
@@ -7737,11 +7768,18 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let expected = match tm.mapper {
             MapperId::IDENTITY => expected,
-            _ => *self.signatures(target, false).first()?,
+            _ => *self.signatures(target, SignatureKind::Call).first()?,
         };
         let actual = self.sig_of_declaration(file, func);
         let erase = r.relation == Relation::Comparable;
-        Some(self.signature_related_to::<false>(r, actual, expected, erase, false, state))
+        Some(self.signature_related_to::<false>(
+            r,
+            actual,
+            expected,
+            erase,
+            SignatureKind::Call,
+            state,
+        ))
     }
 
     /// Returns the type that `getPropertiesOfType`, `getPropertyOfType` and `getIndexInfosOfType`
@@ -7989,9 +8027,9 @@ impl<'p, 's> Checker<'p, 's> {
         for t in matching_types {
             result &= self.properties_related_to::<false>(r, source, t, &excluded, false, state);
             if result.holds() {
-                result &= self.signatures_related_to(r, source, t, false);
+                result &= self.signatures_related_to(r, source, t, SignatureKind::Call);
                 if result.holds() {
-                    result &= self.signatures_related_to(r, source, t, true);
+                    result &= self.signatures_related_to(r, source, t, SignatureKind::Construct);
                     if result.holds() && !(self.is_tuple(source) && self.is_tuple(t)) {
                         result &= self.index_signatures_related_to::<false>(r, source, t, state);
                     }
@@ -8333,8 +8371,17 @@ impl<'p, 's> Checker<'p, 's> {
                 true => self.members(source).unwrap_or(sm),
                 false => sm,
             };
-            let both_have =
-                |kind| tm.has_signatures_of_kind(kind) && sm.has_signatures_of_kind(kind);
+            let both_have = |kind| {
+                tm.has_signatures_of_kind(if kind {
+                    SignatureKind::Construct
+                } else {
+                    SignatureKind::Call
+                }) && sm.has_signatures_of_kind(if kind {
+                    SignatureKind::Construct
+                } else {
+                    SignatureKind::Call
+                })
+            };
             if REPORT
                 && (!sm.has_signatures()
                     || !sm.shape().props.is_empty() && self.is_object_type(source)
@@ -8756,12 +8803,10 @@ impl<'p, 's> Checker<'p, 's> {
         r: &mut Relater,
         source: TypeId,
         target: TypeId,
-        construct: bool,
+        kind: SignatureKind,
     ) -> Ternary {
         let (sd, td) = (self.data(source), self.data(target));
-        self.signatures_related_to_among::<false>(
-            r, source, sd, target, td, construct, STATE_NONE, None,
-        )
+        self.signatures_related_to_among::<false>(r, source, sd, target, td, kind, STATE_NONE, None)
     }
 
     /// `signaturesRelatedTo`. `sd` and `td` are the `TypeData` of `source` and `target`. `both` is
@@ -8773,7 +8818,7 @@ impl<'p, 's> Checker<'p, 's> {
         sd: &'p TypeData<'p>,
         target: TypeId,
         td: &'p TypeData<'p>,
-        construct: bool,
+        kind: SignatureKind,
         state: u8,
         both: Option<(Members<'p>, Members<'p>)>,
     ) -> Ternary {
@@ -8806,10 +8851,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         let pick = |m: &Members<'p>| -> &'p [SigId] {
-            if construct {
-                m.construct_signatures()
-            } else {
-                m.call_signatures()
+            match kind {
+                SignatureKind::Construct => m.construct_signatures(),
+                SignatureKind::Call => m.call_signatures(),
             }
         };
         let source_len = sm.as_ref().map_or(0, |sm| pick(sm).len());
@@ -8827,9 +8871,7 @@ impl<'p, 's> Checker<'p, 's> {
                 match sigs {
                     _ if sigs.is_empty() || m.mapper == MapperId::IDENTITY => List::Permanent(sigs),
                     // An object type other than a mapped one is its own reduced apparent type.
-                    _ if is_object_kind(data) && !is_mapped_kind(data) => {
-                        c.signatures(ty, construct)
-                    }
+                    _ if is_object_kind(data) && !is_mapped_kind(data) => c.signatures(ty, kind),
                     [only] => List::One(c.instantiate_sig(*only, m.mapper)),
                     _ => List::from(
                         sigs.iter()
@@ -8862,7 +8904,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return result;
         }
-        if construct && !source_sigs.is_empty() {
+        if kind == SignatureKind::Construct && !source_sigs.is_empty() {
             // Otherwise an abstract class could be instantiated.
             if self.is_abstract_signature(source_sigs[0])
                 && !self.is_abstract_signature(target_sigs[0])
@@ -8916,7 +8958,7 @@ impl<'p, 's> Checker<'p, 's> {
         if same_origin && source_sigs.len() == target_sigs.len() {
             // Instantiations of the same type are compared signature by signature. Their type parameters are the same.
             for (&s, &t) in source_sigs.iter().zip(&target_sigs) {
-                let related = self.signature_related_to::<REPORT>(r, s, t, true, construct, state);
+                let related = self.signature_related_to::<REPORT>(r, s, t, true, kind, state);
                 if !related.holds() {
                     return Ternary::FALSE;
                 }
@@ -8930,7 +8972,7 @@ impl<'p, 's> Checker<'p, 's> {
                 source_sigs[0],
                 target_sigs[0],
                 r.relation == Relation::Comparable,
-                construct,
+                kind,
                 state,
             );
         } else {
@@ -8940,9 +8982,9 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut should_elaborate = REPORT;
                 for &s in &source_sigs {
                     let related = if REPORT && should_elaborate {
-                        self.signature_related_to::<true>(r, s, t, true, construct, state)
+                        self.signature_related_to::<true>(r, s, t, true, kind, state)
                     } else {
-                        self.signature_related_to::<false>(r, s, t, true, construct, state)
+                        self.signature_related_to::<false>(r, s, t, true, kind, state)
                     };
                     if related.holds() {
                         result &= related;
@@ -8970,7 +9012,7 @@ impl<'p, 's> Checker<'p, 's> {
         source: SigId,
         target: SigId,
         erase: bool,
-        construct: bool,
+        kind: SignatureKind,
         state: u8,
     ) -> Ternary {
         let check_mode = match r.relation {
@@ -8978,7 +9020,7 @@ impl<'p, 's> Checker<'p, 's> {
             Relation::StrictSubtype => STRICT_TOP_SIGNATURE | STRICT_ARITY,
             _ => 0,
         };
-        let check_mode = if REPORT && construct {
+        let check_mode = if REPORT && kind == SignatureKind::Construct {
             check_mode | CONSTRUCT_SIGNATURE
         } else {
             check_mode

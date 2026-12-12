@@ -6,7 +6,7 @@ use crate::js::comments::OwnedComments;
 use crate::js::format::{identifier, name_without_comments};
 use crate::js::parentheses::expression::expression_needs_parentheses;
 use crate::js::trivia::comments_stay_between_head_and_body;
-use crate::js::utils::expression::ExpressionLeftSide;
+use crate::js::utils::expression::{ExpressionLeftSide, LeftSideKind};
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::statement_body::{
     FormatStatementBody, TrailingComments, write_comments_before_keyword,
@@ -106,7 +106,7 @@ pub(crate) fn expression_statement_needs_semicolon<'a>(
         {
             return true;
         }
-        if current.is_assignment_target {
+        if current.kind == LeftSideKind::AssignmentTarget {
             return matches!(
                 e.kind(),
                 ExprKind::Array(_)

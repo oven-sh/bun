@@ -5,6 +5,7 @@ use bun_lint::language::Parser;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::sort::merge_sort_indices;
+use bun_lint::modules::ModuleSystem;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -552,6 +553,19 @@ fn root_of(mut statement: Stmt) -> Span {
     statement.span()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    TsModule,
+    Program,
+}
+
+/// Upstream's `order`: where the reported entry should go, seen from the other one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Before,
+    After,
+}
+
 impl Order {
     fn kind_of(cx: &Cx<Self>, is_type: bool) -> ImportKind {
         match (cx.language().parser, is_type) {
@@ -574,7 +588,7 @@ impl Order {
         let import_type = match entry_type {
             EntryType::ImportObject => ImportType::Object,
             _ if is_in_type_group && !self.sorts_types_group => ImportType::Type,
-            _ => types.of_name(value, entry_type == EntryType::Require),
+            _ => types.of_name(value, if entry_type == EntryType::Require { ModuleSystem::Require } else { ModuleSystem::Import }),
         };
         let path_group_rank = || {
             let group = self.path_groups.iter().find(|it| it.glob.matches(value))?;
@@ -601,10 +615,10 @@ impl Order {
         let Some(types) = ImportTypes::of(file) else {
             return;
         };
-        self.check_block(file.body(), true, &types, cx);
+        self.check_block(file.body(), BlockKind::Program, &types, cx);
         for statement in file.stmts_of_kind(StmtTag::Module) {
             if let StmtKind::Module(module) = statement.kind() {
-                self.check_block(module.innermost().body(), false, &types, cx);
+                self.check_block(module.innermost().body(), BlockKind::TsModule, &types, cx);
             }
         }
     }
@@ -613,7 +627,7 @@ impl Order {
     fn check_block<'a>(
         &self,
         body: List<'a, Stmt<'a>>,
-        is_program: bool,
+        block: BlockKind,
         types: &ImportTypes<'a>,
         cx: &Cx<'a, Self>,
     ) {
@@ -690,7 +704,7 @@ impl Order {
                         ImportEqualsTarget::Require(None) => {}
                     }
                 }
-                StmtKind::Var(declarations) if is_program && !statement.is_exported() => {
+                StmtKind::Var(declarations) if block == BlockKind::Program && !statement.is_exported() => {
                     for init in declarations.iter().filter_map(|it| it.init()) {
                         if let Some((call, name)) = static_require_in(init) {
                             // `importNode.parent.parent.type === "VariableDeclaration"`
@@ -928,8 +942,8 @@ impl Order {
         // Pick the direction that produces fewer reports.
         let reversed: Vec<f64> = ranks.iter().rev().map(|it| -it).collect();
         let reversed_out_of_order = find_out_of_order(&reversed);
-        let is_reversed = reversed_out_of_order.len() < out_of_order.len();
-        if is_reversed {
+        let order = if reversed_out_of_order.len() < out_of_order.len() { Placement::After } else { Placement::Before };
+        if order == Placement::After {
             imported.reverse();
             (ranks, out_of_order) = (reversed, reversed_out_of_order);
         }
@@ -965,7 +979,7 @@ impl Order {
             Self::report_pair(
                 &mut imported,
                 (first, second),
-                is_reversed,
+                order,
                 category,
                 &can_reorder,
                 cx,
@@ -977,7 +991,7 @@ impl Order {
     fn report_pair<'a>(
         imported: &mut [Entry<'a>],
         (first, second): (usize, usize),
-        is_after: bool,
+        order: Placement,
         category: Category,
         can_reorder: &dyn Fn(usize, usize) -> bool,
         cx: &Cx<'a, Self>,
@@ -1001,7 +1015,7 @@ impl Order {
             .report(second.node, OUT_OF_ORDER)
             .data("second", second.display_name.clone())
             .data("secondKind", description_of(second))
-            .data("order", if is_after { "after" } else { "before" })
+            .data("order", if order == Placement::After { "after" } else { "before" })
             .data("firstKind", description_of(first))
             .data("first", first.display_name.clone());
         if category == Category::Named {
@@ -1023,8 +1037,8 @@ impl Order {
             let first_trivia = slice(text, first.node.end, first_end);
             let second_code = slice(text, second_start, second.node.end);
             let second_trivia = slice(text, second.node.end, second_end);
-            report.fix(|fixer| match is_after {
-                false => {
+            report.fix(|fixer| match order {
+                Placement::Before => {
                     let trimmed = strings::trim_js_whitespace_end(second_trivia);
                     let gap = slice(text, first_end, second_start.saturating_sub(1));
                     let blanks = second_trivia.get(trimmed.len()..).unwrap_or_default();
@@ -1040,7 +1054,7 @@ impl Order {
                     .concat();
                     fixer.replace(Span::new(first_start, second_end), moved)
                 }
-                true => {
+                Placement::After => {
                     let trimmed = strings::trim_js_whitespace_end(first_trivia);
                     let gap = slice(text, second_end + 1, first_start);
                     let blanks = first_trivia.get(trimmed.len()..).unwrap_or_default();
@@ -1057,15 +1071,15 @@ impl Order {
             // The fix doesn't move the comment lines above a declaration, so a directive or doc comment would end up
             // above other code.
             if fixer.has_directive_or_doc_before(second.root)
-                || !is_after && fixer.has_directive_or_doc_before(first.root)
+                || order == Placement::Before && fixer.has_directive_or_doc_before(first.root)
             {
                 return None;
             }
             // After the move, a different statement precedes the code that follows. Bail out if that code would
             // continue it.
-            let (previous, next) = match is_after {
-                false => (file.token_before(second.root), file.token_after(second.root)),
-                true => (file.last_token(second.root), file.token_after(first.root)),
+            let (previous, next) = match order {
+                Placement::Before => (file.token_before(second.root), file.token_after(second.root)),
+                Placement::After => (file.last_token(second.root), file.token_after(first.root)),
             };
             if previous.zip(next).is_some_and(|it| ast_utils::continues_statement(file, it.0, it.1)) {
                 return None;
@@ -1080,8 +1094,8 @@ impl Order {
                 (lines_of(first), lines_of(second));
             let moved = substring(text, second_start, second_end);
             let line_break: &[u8] = if moved.ends_with(b"\n") { b"" } else { b"\n" };
-            let ((start, end), replacement) = match is_after {
-                false => (
+            let ((start, end), replacement) = match order {
+                Placement::Before => (
                     (first_start, second_end),
                     [
                         moved,
@@ -1089,7 +1103,7 @@ impl Order {
                         substring(text, first_start, second_start),
                     ],
                 ),
-                true => (
+                Placement::After => (
                     (second_start, first_end),
                     [substring(text, second_end, first_end), moved, line_break],
                 ),

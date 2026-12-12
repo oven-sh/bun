@@ -1750,7 +1750,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let modules = self.file.inputs.modules;
                 match modules.find_site_answer(self.file.file, import.site_kind()) {
                     Some(SiteAnswer::Failed(failure)) => {
-                        self.emit_module_failure(failure, true);
+                        self.emit_module_failure(failure, ModuleRequestKind::Require);
                     }
                     _ => {
                         self.emit_require_of_jsx_module(import);
@@ -2985,7 +2985,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             | ImportSpecifier::OneOf(_)
             | ImportSpecifier::Unknown => {}
         }
-        self.emit_module_failure(failure, true)
+        self.emit_module_failure(failure, ModuleRequestKind::Require)
     }
 
     fn emit_name_as_given(&mut self, spelled: Atom, given: Option<ValueId>) -> ValueId {
@@ -2998,10 +2998,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(super) fn emit_module_failure(
         &mut self,
         failure: ModuleFailureId,
-        is_for_require: bool,
+        kind: ModuleRequestKind,
     ) -> ValueId {
         let failure = self.file.fragment.declare_module_failure(failure);
-        self.builder.throw_module_failure(failure, is_for_require);
+        self.builder
+            .throw_module_failure(failure, kind == ModuleRequestKind::Require);
         self.builder.unreachable();
         self.begin_unreachable_block();
         self.builder.undefined()

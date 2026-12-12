@@ -6,6 +6,7 @@ use core::ptr::{self, NonNull};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_core::Fd;
 
+use crate::udp::SocketBuffer;
 use crate::{InitializedGroup, LIBUS_SOCKET_DESCRIPTOR, SocketGroup, SocketKind, SslCtx};
 
 bun_core::declare_scope!(uws, visible);
@@ -437,8 +438,8 @@ impl us_socket_t {
 
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets it. Returns 0
     /// and writes the resulting value to `out`, or the failing setsockopt/getsockopt result.
-    pub fn buffer_size(&self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
-        c::us_socket_buffer_size(self, is_recv as c_int, size, out)
+    pub fn buffer_size(&self, buffer: SocketBuffer, size: i32, out: &mut c_int) -> c_int {
+        c::us_socket_buffer_size(self, (buffer == SocketBuffer::Receive) as c_int, size, out)
     }
 
     pub(crate) fn get_fd(&self) -> Fd {

@@ -16,7 +16,7 @@ use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::resolve::{Host, displayed_path, parent_directory, typescript_path};
+use bun_sema::resolve::{CaseSensitivity, Host, displayed_path, parent_directory, typescript_path};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
 pub(crate) use inputs::Stamps;
@@ -153,7 +153,11 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let built = executable.and_then(|it| Some(bun_sys::stat(it.ok()?).ok()?.st_mtime));
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
-            (request.cwd, request.threads, host.is_case_sensitive()),
+            (
+                request.cwd,
+                request.threads,
+                host.case_sensitivity() == CaseSensitivity::Sensitive,
+            ),
             (
                 options.is_build,
                 options.is_only_checked,

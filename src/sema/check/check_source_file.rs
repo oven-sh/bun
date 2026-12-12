@@ -14,6 +14,8 @@ use super::shape::ThisAssignmentDeclaration;
 use super::sink::MAX_SERIALIZATION_LEVEL;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
+use crate::check::errors_signatures::TypeParameterOwner;
+use crate::hir::Fixity;
 use crate::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -429,7 +431,7 @@ impl<'s> Checker<'_, 's> {
                         file,
                         symbol,
                         hir[class].type_params,
-                        false,
+                        TypeParameterOwner::ClassOrInterface,
                     );
                 }
                 if is_second != Some(false) {
@@ -1069,9 +1071,12 @@ impl<'s> Checker<'_, 's> {
         let symbol = self.bound(file).class_symbol[class.idx()];
         // A class expression is checked while its holder is being resolved.
         match self.bound(file).class_owner[class.idx()] {
-            crate::bind::ClassOwner::Stmt(_) => {
-                self.check_type_parameters_deferred(file, symbol, decl.type_params, false)
-            }
+            crate::bind::ClassOwner::Stmt(_) => self.check_type_parameters_deferred(
+                file,
+                symbol,
+                decl.type_params,
+                TypeParameterOwner::ClassOrInterface,
+            ),
             crate::bind::ClassOwner::Expr(e) => {
                 self.check_type_parameters_node_deferred(file, e, decl.type_params)
             }
@@ -1111,7 +1116,12 @@ impl<'s> Checker<'_, 's> {
         self.check_type_parameters(file, decl.type_params);
         self.check_type_name_is_reserved(file, interface, decl.name, 2427);
         let symbol = self.bound(file).interface_symbol[interface.idx()];
-        self.check_type_parameters_deferred(file, symbol, decl.type_params, false);
+        self.check_type_parameters_deferred(
+            file,
+            symbol,
+            decl.type_params,
+            TypeParameterOwner::ClassOrInterface,
+        );
         if symbol.is_some() {
             self.check_grammar_interface_declaration(file, interface);
             self.check_interface_heritage(file, interface);
@@ -1143,7 +1153,12 @@ impl<'s> Checker<'_, 's> {
         self.check_type_name_is_reserved(file, alias, decl.name, 2457);
         let symbol = self.bound(file).alias_symbol[alias.idx()];
         self.check_type_parameters(file, decl.type_params);
-        self.check_type_parameters_deferred(file, symbol, decl.type_params, true);
+        self.check_type_parameters_deferred(
+            file,
+            symbol,
+            decl.type_params,
+            TypeParameterOwner::TypeAlias,
+        );
         self.check_intrinsic_alias(file, alias);
         self.check_type_node(file, decl.ty);
     }
@@ -1431,12 +1446,7 @@ impl<'s> Checker<'_, 's> {
         class: DiagnosticClass,
     ) {
         let hir = self.hir(file);
-        let TypeNodeKind::JSDoc {
-            ty,
-            kind,
-            is_postfix,
-        } = hir[node].kind
-        else {
+        let TypeNodeKind::JSDoc { ty, kind, fixity } = hir[node].kind else {
             return;
         };
         if has_parse_diagnostics(hir) {
@@ -1446,11 +1456,17 @@ impl<'s> Checker<'_, 's> {
         let mut suggestion = self.type_from_node(file, ty);
         // `getNullableType`
         if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
-            let null: &[TypeId] = if is_postfix { &[] } else { &[TypeId::NULL] };
+            let null: &[TypeId] = match fixity {
+                Fixity::Postfix => &[],
+                Fixity::Prefix => &[TypeId::NULL],
+            };
             suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
         }
         let token = Arg::Text(if is_nullable { "?" } else { "!" });
-        let code = if is_postfix { 17019 } else { 17020 };
+        let code = match fixity {
+            Fixity::Postfix => 17019,
+            Fixity::Prefix => 17020,
+        };
         let arguments = [token, Arg::Type(suggestion)];
         self.error(file, node, code, &arguments).class = class;
     }

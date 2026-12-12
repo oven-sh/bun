@@ -81,6 +81,8 @@ pub use syntax::{
 use crate::ast::File;
 use crate::context::{Diagnostic, Severity};
 use crate::js_plugin;
+use crate::language::Tool;
+use crate::linter::directives::CommentKind;
 use crate::options::{Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
 use crate::rule::{Meta, When};
@@ -412,9 +414,9 @@ impl<S: RuleSet> Linter<S> {
             };
             let number = instance.number();
             on.insert(number);
-            let in_oxlint = match config.language.is_oxlint {
-                true => crate::oxlint_order::of(rule.reported_as()),
-                false => InOxlint::unknown(rule.entry.meta.reports, 0),
+            let in_oxlint = match config.language.tool() {
+                Tool::Oxlint => crate::oxlint_order::of(rule.reported_as()),
+                Tool::Eslint => InOxlint::unknown(rule.entry.meta.reports, 0),
             };
             let at = at as u32;
             let severity = rule.severity;
@@ -482,7 +484,7 @@ impl<S: RuleSet> Linter<S> {
             None => syntax::parse_errors_and_stage(file),
         };
         if !fatal.is_empty() {
-            let is_oxlint = file.language().is_oxlint;
+            let is_oxlint = file.language().is_oxlint();
             if is_oxlint && is_of_parser && syntax::is_flow(file) {
                 return LintResult::default();
             }
@@ -596,7 +598,7 @@ impl<S: RuleSet> Linter<S> {
                 let comment_text = file.slice(comment.span);
                 let message = match &config.language.eslint_8 {
                     Some(eslint_8) => eslint_8
-                        .no_inline_config_message(file.slice(comment.label_span), comment_text.starts_with(b"/*")),
+                        .no_inline_config_message(file.slice(comment.label_span), if comment_text.starts_with(b"/*") { CommentKind::Block } else { CommentKind::Line }),
                     None => quoted(&[
                         b"'",
                         comment_text,
@@ -693,7 +695,7 @@ impl<S: RuleSet> Linter<S> {
         // Used when the comments are applied.
         let mut rules_to_ignore = Vec::new();
         // A comment for a rule that was skipped isn't called unused. oxlint does call it unused.
-        let ignores_skipped_rules = !config.language.is_oxlint;
+        let ignores_skipped_rules = !config.language.is_oxlint();
         if let Some(filter) = options.rule_filter {
             running.retain(|it| {
                 let id = it.ran().id();
@@ -902,7 +904,7 @@ impl<S: RuleSet> Linter<S> {
         // report would lower the severity.
         let pairs = S::PAIRS;
         if file.types.is_some()
-            && file.language().is_oxlint
+            && file.language().is_oxlint()
             && (!is_plain || prepared.on.intersects(&pairs.without_types))
         {
             let mut paired = file.sink.paired.borrow_mut();
@@ -949,8 +951,8 @@ impl<S: RuleSet> Linter<S> {
         let mut diagnostics = crate::runner::run(file, &enabled, wants_fixes);
         if let Some(thrown) = file.sink.thrown.take() {
             // Where the run ends, "error:" is printed in place of a plain `Error:`.
-            let error_text = match (thrown.name, file.language().is_oxlint) {
-                ("Error", false) => thrown.message,
+            let error_text = match (thrown.name, file.language().tool()) {
+                ("Error", Tool::Eslint) => thrown.message,
                 (name, _) => [name.as_bytes(), b": ", &thrown.message].concat(),
             };
             let id = ran(thrown.rule as usize).map_or_else(Vec::new, |it| it.id().to_vec());
@@ -987,7 +989,7 @@ impl<S: RuleSet> Linter<S> {
             file.expect_positions(diagnostics.len());
         }
         // oxlint doesn't sort. It prints its rules' reports in the order it runs them.
-        let follows_run = wants_positions && file.language().is_oxlint && !diagnostics.is_empty();
+        let follows_run = wants_positions && file.language().is_oxlint() && !diagnostics.is_empty();
         // When oxlint runs a rule, and with which kinds of node it calls it.
         let in_oxlint = |rule: usize| match is_plain {
             true => {
@@ -1059,7 +1061,7 @@ impl<S: RuleSet> Linter<S> {
             };
             let claim = diagnostic.details.as_deref().and_then(|it| it.claim);
             let changes_something = diagnostic.fix.is_some() || !diagnostic.suggestions.is_empty();
-            let follows_oxlint = changes_something && file.language().is_oxlint;
+            let follows_oxlint = changes_something && file.language().is_oxlint();
             let key = Some((diagnostic.rule, diagnostic.message_id));
             if follows_oxlint && changes.0 != key {
                 changes = (
@@ -1156,7 +1158,7 @@ impl<S: RuleSet> Linter<S> {
             }
         }
         // oxlint runs its own rules first. Comments are applied to reports at the same position in that order.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             problems[before_js..].rotate_left(js_report_count);
             // When a JavaScript plugin's rule throws, oxlint drops all such rules' reports for the file and keeps its
             // own rules' reports.
@@ -1234,7 +1236,7 @@ impl<S: RuleSet> Linter<S> {
             );
         }
 
-        if file.language().is_oxlint && !problems.is_sorted_by_key(|it| it.reported) {
+        if file.language().is_oxlint() && !problems.is_sorted_by_key(|it| it.reported) {
             crate::utils::sort::sort_by_key(&mut problems, |it| it.reported);
         }
         result.run_keys = run_keys;

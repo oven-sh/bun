@@ -51,6 +51,7 @@ mod lexer {
 use bun_ast::ImportRecordFlags;
 
 use bun_sourcemap as SourceMap;
+use bun_sourcemap::chunk::MappingsFormat;
 
 // ──────────────────────────────────────────────────────────────────────────
 // renamer — defined in `renamer.rs`. The five former leak sites
@@ -7498,8 +7499,13 @@ pub(crate) fn get_source_map_builder<'a>(
     let mut builder = SourceMap::chunk::Builder {
         source_map: SourceMap::chunk::SourceMapFormat::init(
             // opts.source_map_allocator orelse opts.allocator — allocator dropped
-            (is_bun_platform || opts.internal_source_map)
-                && generate_source_map == GenerateSourceMap::Lazy,
+            if (is_bun_platform || opts.internal_source_map)
+                && generate_source_map == GenerateSourceMap::Lazy
+            {
+                MappingsFormat::Internal
+            } else {
+                MappingsFormat::Vlq
+            },
         ),
         cover_lines_without_mappings: true,
         line_offset_tables: match opts.line_offset_tables.take() {

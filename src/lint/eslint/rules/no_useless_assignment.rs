@@ -150,7 +150,7 @@ fn oxlint_declarator(variable: Symbol<'_>) -> Option<VarDecl<'_>> {
 /// `catch` too), a function, a class, a function's `arguments`, a `const`. It doesn't report a variable initialized
 /// with a function either.
 fn oxlint_skips(variable: Symbol) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && oxlint_declarator(variable).is_none_or(|it| {
             it.var_kind() == VarKind::Const
                 || it
@@ -164,7 +164,7 @@ fn oxlint_treats_as_exported<'a>(
     variable: Symbol<'a>,
     exported: &mut Option<FxHashMap<Name<'a>, Span>>,
 ) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && (exported.get_or_insert_with(|| ModuleRecord::new(variable.file()).exported_bindings))
             .contains_key(&variable.name())
 }
@@ -173,7 +173,7 @@ fn oxlint_treats_as_exported<'a>(
 /// declarator with an initializer.
 #[inline(never)]
 fn oxlint_ignores_declarator(variable: Symbol, at: u32) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && oxlint_declarator(variable).is_none_or(|it| !it.span().contains_offset(at))
 }
 
@@ -237,7 +237,7 @@ impl<'a> Binding<'a> {
     fn has(self, reference: Reference<'a>) -> bool {
         let symbol = self.symbol;
         (reference.is_write()
-            || !symbol.file().language().is_oxlint
+            || !symbol.file().language().is_oxlint()
             || !is_type_only_reference(symbol, reference))
             && (!(symbol.declaration_kinds()).contains(DeclarationKinds::CLASS_NAME)
                 || Binding::of(symbol, reference) == self)
@@ -1565,7 +1565,7 @@ impl NoUselessAssignment {
 
     fn check_code_path<'a>(&self, root: Node<'a>, cx: &mut Cx<'a, Self>) {
         let mut statements = NodeTags::from(StmtTag::Try) | StmtTag::ImportEquals.into();
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             statements = statements | StmtTag::While.into() | StmtTag::For.into();
         }
         let enter = statements | NodeTags::EXPORT_SPEC | ExprTag::Ident.into();
@@ -1694,11 +1694,11 @@ impl NoUselessAssignment {
                     }
                     // oxlint reports a declared name without its type annotation.
                     let name = variable.symbol.name();
-                    let end = match cx.language().is_oxlint {
-                        true => identifier
+                    let end = match cx.language().tool() {
+                        Tool::Oxlint => identifier
                             .end
                             .min(identifier.start + name.bytes().len() as u32),
-                        false => identifier.end,
+                        Tool::Eslint => identifier.end,
                     };
                     cx.report(Span::new(identifier.start, end), UNNECESSARY_ASSIGNMENT)
                         .data("name", name)
@@ -1789,7 +1789,7 @@ impl NoUselessAssignment {
             StmtKind::Try {
                 block, finalizer, ..
             } => {
-                let is_finalized = finalizer.is_some() && cx.language().is_oxlint;
+                let is_finalized = finalizer.is_some() && cx.language().is_oxlint();
                 if let Some(top) = cx.state.stack.last_mut() {
                     top.try_statement_blocks.push(block.span());
                     if is_finalized {
@@ -1905,7 +1905,7 @@ impl Rule for NoUselessAssignment {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         // A function's `arguments` isn't among the file's symbols.
-        if !cx.language().is_oxlint && cx.file().mentions("arguments") {
+        if !cx.language().is_oxlint() && cx.file().mentions("arguments") {
             for scope in cx.file().funcs().filter_map(Func::scope) {
                 if let Some(arguments) = scope
                     .symbols()

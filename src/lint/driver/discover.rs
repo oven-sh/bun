@@ -17,6 +17,7 @@ use bun_lint::js_plugin::{Host, Route};
 use bun_lint::linter::config::{Dotfiles, Seen};
 use bun_lint::linter::{FileConfig, ResolvedConfig};
 use bun_lint::modules::Listed;
+use bun_lint::paths::PathKind;
 use bun_lint::rule::Frameworks;
 use bun_threading::Guarded;
 use std::borrow::Cow;
@@ -110,6 +111,12 @@ impl Matcher {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WantedKind {
+    Directory,
+    Glob,
+}
+
 /// An argument that is a directory or a pattern.
 struct Wanted {
     /// Absolute.
@@ -118,7 +125,7 @@ struct Wanted {
     raw: Vec<u8>,
     /// True if it's a pattern. ESLint 8 lints everything a pattern matches, but in a directory only what it has `files`
     /// for.
-    is_glob: bool,
+    kind: WantedKind,
 }
 
 /// ESLint's `GlobSearch`, plus the directory.
@@ -397,7 +404,16 @@ fn search(
                     }
                 }
             }
-            if reads_ignore_files && ignores.is_ignored(&path, entry.is_directory) {
+            if reads_ignore_files
+                && ignores.is_ignored(
+                    &path,
+                    if entry.is_directory {
+                        PathKind::Directory
+                    } else {
+                        PathKind::File
+                    },
+                )
+            {
                 continue;
             }
             if exclusions.matches(&loader.environment().cwd, &path) {
@@ -447,7 +463,7 @@ fn search(
             let (mut config, mut selected) = (None, None);
             let wanted = matchers.iter().zip(&search.patterns).zip(&is_matched);
             for ((matcher, wanted), is_matched) in wanted {
-                let selects = wanted.is_glob && own.flavor == Flavor::EslintRc;
+                let selects = wanted.kind == WantedKind::Glob && own.flavor == Flavor::EslintRc;
                 let config = if selects { &mut selected } else { &mut config };
                 // The rest only matters until the pattern is known to match something.
                 if (config.is_some() && is_matched.load(Ordering::Relaxed))
@@ -642,7 +658,7 @@ pub(crate) fn find_files(
                     Wanted {
                         pattern: everything,
                         raw: pattern,
-                        is_glob: false,
+                        kind: WantedKind::Directory,
                     },
                 )
             }
@@ -651,7 +667,7 @@ pub(crate) fn find_files(
                 Wanted {
                     pattern: path,
                     raw: pattern,
-                    is_glob: true,
+                    kind: WantedKind::Glob,
                 },
             ),
             None => {
@@ -750,8 +766,9 @@ pub(crate) fn find_files_not_on_disk<'f>(
             return Err(config_file_missing(file));
         }
         let is_ignored = (loader.ignore_files_at(directory, &loaded, &|| true)).is_none_or(|it| {
-            it.is_ignored(file, false)
-                || paths::ancestors(directory).any(|above| it.is_ignored(above, true))
+            it.is_ignored(file, PathKind::File)
+                || paths::ancestors(directory)
+                    .any(|above| it.is_ignored(above, PathKind::Directory))
         });
         if !is_ignored && let FileConfig::Matched(config) = loader.config_of(&loaded, file) {
             found.push(Target {

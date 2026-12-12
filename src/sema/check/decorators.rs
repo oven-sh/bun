@@ -8,6 +8,7 @@ use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The source span of a decorator.
 #[derive(Copy, Clone)]
@@ -94,7 +95,7 @@ impl<'p, 's> Checker<'p, 's> {
         ret: TypeId,
     ) -> TypeId {
         let signature = self.synthetic_signature(this, params, ret);
-        self.type_of_signature(signature, false)
+        self.type_of_signature(signature, SignatureKind::Call)
     }
 
     /// `tryCreateTypeReference` for the global type `name`, whose resolver has `reportErrors`.
@@ -770,8 +771,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(apparent) {
             return any_signature;
         }
-        let sigs = self.signatures(apparent, false);
-        let constructs = self.signatures(apparent, true).len();
+        let sigs = self.signatures(apparent, SignatureKind::Call);
+        let constructs = self.signatures(apparent, SignatureKind::Construct).len();
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
             return any_signature;
         }

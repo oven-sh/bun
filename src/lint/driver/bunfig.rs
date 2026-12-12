@@ -17,6 +17,7 @@ use bun_ast::{Expr, Loc};
 use bun_clap::Values;
 use bun_core::strings;
 use bun_lint::context::Severity;
+use bun_lint::language::Tool;
 use bun_lint::linter::Step;
 use bun_lint::linter::config::glob_error;
 use bun_lint::linter::write_json;
@@ -1106,7 +1107,7 @@ pub fn lint(file: &Expr) -> Result<Option<crate::cli::Options>, BunfigError> {
             b"format" => {
                 LINT.set(&key, value, set)?;
                 let name = options.format.as_deref().unwrap_or_default();
-                if [false, true]
+                if [Tool::Eslint, Tool::Oxlint]
                     .iter()
                     .all(|it| Format::by_name(name, *it).is_none())
                 {

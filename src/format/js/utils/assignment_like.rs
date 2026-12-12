@@ -1126,10 +1126,14 @@ pub(crate) fn is_short_argument<'a>(
         }
     }
     // Prettier uses a JavaScript string's `length`, oxfmt a Rust string's.
-    let is_oxfmt = f.options().flavor.is_oxfmt();
-    let len = |text: &[u8]| match is_oxfmt {
-        true => text.len(),
-        false => bun_core::strings::wtf8_len_utf16(text) as usize,
+    let flavor = if f.options().flavor.is_oxfmt() {
+        Flavor::Oxfmt
+    } else {
+        Flavor::Prettier
+    };
+    let len = |text: &[u8]| match flavor {
+        Flavor::Oxfmt => text.len(),
+        Flavor::Prettier => bun_core::strings::wtf8_len_utf16(text) as usize,
     };
     match node {
         AstNodes::IdentifierReference(_) => len(argument.text()) <= threshold,
@@ -1143,9 +1147,9 @@ pub(crate) fn is_short_argument<'a>(
                 StringLiteralParentKind::Expression,
             )
             .clean_text(f);
-            match is_oxfmt {
-                true => text.width() <= threshold,
-                false => len(&text) <= threshold,
+            match flavor {
+                Flavor::Oxfmt => text.width() <= threshold,
+                Flavor::Prettier => len(&text) <= threshold,
             }
         }
         AstNodes::TemplateLiteral(_) => matches!(argument.kind(), ExprKind::Template(template) if {

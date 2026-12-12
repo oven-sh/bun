@@ -8,6 +8,7 @@ use super::{
 use crate::atom::{Atom, known};
 use crate::bind::decorator_metadata::MetadataReference;
 use crate::bind::{Decl, ScopeId, SymbolId};
+use crate::hir::ClassSide;
 use crate::hir::*;
 use crate::session::Arena;
 
@@ -23,7 +24,7 @@ fn private_field(class: u32, member: u32) -> PrivateName {
         name: known::value,
         first_member: MemberId(member),
         members: PrivateMembers::Field(MemberId(member)),
-        is_static: false,
+        side: ClassSide::Instance,
     }
 }
 

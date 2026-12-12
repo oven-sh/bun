@@ -17,10 +17,11 @@ use bun_sema::hir;
 pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
-    CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
-    basename, case_insensitive_hash, inside, is_declaration_file_name, is_javascript,
-    is_plainly_normalized, is_same_path, join, output_declaration_file_name, parent_directory,
-    remove_file_extension, root_length, to_file_name_lower_case, to_path, typescript_path,
+    CachedConfig, CaseSensitivity, FileStamp, Host, ModuleDetection, ParseOptions, Paths,
+    ScriptKind, ancestors, basename, case_insensitive_hash, inside, is_declaration_file_name,
+    is_javascript, is_plainly_normalized, is_same_path, join, output_declaration_file_name,
+    parent_directory, remove_file_extension, root_length, to_file_name_lower_case, to_path,
+    typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -410,7 +411,8 @@ impl Listing {
         if let Some(exact) = with_hash().find(|it| self.name(it) == name) {
             return Found::Exact(exact);
         }
-        let different_case = with_hash().find(|it| is_same_path(self.name(it), name, false));
+        let different_case =
+            with_hash().find(|it| is_same_path(self.name(it), name, CaseSensitivity::Insensitive));
         different_case.map_or(Found::Nothing, Found::DifferentCase)
     }
 
@@ -449,7 +451,7 @@ pub struct Disk {
     /// True if a pool thread created this `Disk`. All the other pool threads may be blocked on the work it was created
     /// for, so nothing may wait for them, not even the threads that a request starts to coordinate its projects.
     created_on_pool_thread: bool,
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     /// Threads that request the same directory at the same time wait for the first one to read it.
     directories: ShardedMap<Vec<u8>, OnceLock<Directory>>,
     /// See `started_in`.
@@ -544,12 +546,12 @@ struct InMemory {
 impl InMemory {
     fn by_directory(
         already_read: &AlreadyRead,
-        is_case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
     ) -> FxHashMap<Vec<u8>, InMemory> {
         let mut by_directory: FxHashMap<Vec<u8>, InMemory> = FxHashMap::default();
         for path in already_read.keys() {
             let Split { mut parent, name } = split(path);
-            let key = to_path(parent, is_case_sensitive).into_owned();
+            let key = to_path(parent, case_sensitivity).into_owned();
             let mut is_new = !by_directory.contains_key(&key);
             let names = by_directory.entry(key).or_default();
             names.files.push(name.to_vec());
@@ -559,7 +561,7 @@ impl InMemory {
                 if directory.name.is_empty() {
                     break;
                 }
-                let key = to_path(directory.parent, is_case_sensitive).into_owned();
+                let key = to_path(directory.parent, case_sensitivity).into_owned();
                 is_new = !by_directory.contains_key(&key);
                 let names = by_directory.entry(key).or_default();
                 names.directories.push(directory.name.to_vec());
@@ -756,15 +758,15 @@ impl Disk {
 
     /// `project`: a path in the project, in the checker's path format.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
-        let case_sensitive = is_file_system_case_sensitive(project);
+        let case_sensitivity = file_system_case_sensitivity(project);
         Disk {
             threads,
             fitted: None,
             shares: bun_threading::Guarded::new(None),
-            in_memory: InMemory::by_directory(&already_read, case_sensitive),
-            already_read: match case_sensitive {
-                true => already_read,
-                false => (already_read.into_iter())
+            in_memory: InMemory::by_directory(&already_read, case_sensitivity),
+            already_read: match case_sensitivity {
+                CaseSensitivity::Sensitive => already_read,
+                CaseSensitivity::Insensitive => (already_read.into_iter())
                     .map(|(path, text)| (to_file_name_lower_case(&path), text))
                     .collect(),
             },
@@ -776,7 +778,7 @@ impl Disk {
             paths: Default::default(),
             caches: Default::default(),
             created_on_pool_thread: !bun_threading::thread_pool::Thread::current().is_null(),
-            case_sensitive,
+            case_sensitivity,
             directories: ShardedMap::default(),
             working_directory: Vec::new(),
             real_directories: ShardedMap::default(),
@@ -919,7 +921,7 @@ impl Disk {
     fn in_memory_entries_of(&self, path: &[u8]) -> Option<&InMemory> {
         match self.in_memory.is_empty() {
             true => None,
-            false => self.in_memory.get(&*to_path(path, self.case_sensitive)),
+            false => self.in_memory.get(&*to_path(path, self.case_sensitivity)),
         }
     }
 
@@ -932,7 +934,7 @@ impl Disk {
         }
         let has = |names: &[Vec<u8>]| {
             let mut names = names.iter();
-            names.any(|it| is_same_path(it, name, self.case_sensitive))
+            names.any(|it| is_same_path(it, name, self.case_sensitivity))
         };
         if has(&names.files) {
             return Some(false);
@@ -966,7 +968,7 @@ impl Disk {
     /// case-sensitive or not. Or it may be a short name.
     fn find_in<'a>(&self, listing: &'a Listing, name: &[u8]) -> Option<Option<(&'a [u8], bool)>> {
         match listing.look_up(name) {
-            Found::DifferentCase(_) if self.case_sensitive => None,
+            Found::DifferentCase(_) if self.case_sensitivity == CaseSensitivity::Sensitive => None,
             Found::Exact(entry) | Found::DifferentCase(entry) => {
                 Some(Some((listing.name(entry), entry.is_directory)))
             }
@@ -987,7 +989,7 @@ impl Disk {
 
     /// Returns `path` with every name in it spelled the way its directory lists it. Links aren't followed.
     pub fn with_on_disk_casing(&self, path: &[u8]) -> Vec<u8> {
-        if self.case_sensitive {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return path.to_vec();
         }
         // The names that can appear in a listing, last one first, and the prefix above them.
@@ -1128,9 +1130,9 @@ fn list(path: &[u8]) -> Directory {
 
 /// `isFileSystemCaseSensitive`, for the file system that holds `path`. True if an entry on it can no longer be found
 /// after swapping the case of its name. TypeScript tests its own file, which is in the project.
-fn is_file_system_case_sensitive(path: &[u8]) -> bool {
+fn file_system_case_sensitivity(path: &[u8]) -> CaseSensitivity {
     if cfg!(windows) {
-        return false;
+        return CaseSensitivity::Insensitive;
     }
     let swapped = |name: &[u8]| {
         let mut swapped = name.to_vec();
@@ -1142,14 +1144,18 @@ fn is_file_system_case_sensitive(path: &[u8]) -> bool {
     // `[eval]` only exists in memory, so no spelling of its name is found.
     let exists_on_disk = |it: &&[u8]| to_syscall_path(it).is_some_and(bun_sys::exists);
     let Some(path) = ancestors(path).find(exists_on_disk) else {
-        return true;
+        return CaseSensitivity::Sensitive;
     };
     // A directory's entries are on its file system. Its own name isn't if it's that file system's mount point, like
     // `/app` in a container.
     if let Directory::Listed(listing) = list(path) {
         let mut names = listing.entries.iter().map(|it| listing.name(it));
         if let Some(other) = names.find_map(swapped) {
-            return !bun_sys::exists(to_native(&inside(path, &other)));
+            return if bun_sys::exists(to_native(&inside(path, &other))) {
+                CaseSensitivity::Insensitive
+            } else {
+                CaseSensitivity::Sensitive
+            };
         }
     }
     // Swaps only the last name, because the directories above it can be on another file system, like `/mnt` for
@@ -1157,10 +1163,14 @@ fn is_file_system_case_sensitive(path: &[u8]) -> bool {
     for path in ancestors(path) {
         let Split { parent, name } = split(path);
         if let Some(other) = swapped(name) {
-            return !bun_sys::exists(to_native(&inside(parent, &other)));
+            return if bun_sys::exists(to_native(&inside(parent, &other))) {
+                CaseSensitivity::Insensitive
+            } else {
+                CaseSensitivity::Sensitive
+            };
         }
     }
-    true
+    CaseSensitivity::Sensitive
 }
 
 /// `jsonwire.ConsumeWhitespace`: returns the offset after the whitespace at `n` in `b`.
@@ -1377,9 +1387,23 @@ struct Expected {
     value: Option<Json>,
 }
 
+/// `T` of `packagejson.Expected[T]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedType {
+    /// `string`
+    String,
+    /// `map[string]string`
+    Map,
+}
+
 impl Expected {
     /// `Expected.UnmarshalJSON`. `T` is `map[string]string` or `string`.
-    fn unmarshal_json(&mut self, data: &JsonValue, is_map: bool, has_duplicates: bool) {
+    fn unmarshal_json(
+        &mut self,
+        data: &JsonValue,
+        expected_type: ExpectedType,
+        has_duplicates: bool,
+    ) {
         let rejected = match data {
             JsonValue::Null => {
                 *self = Expected {
@@ -1389,11 +1413,11 @@ impl Expected {
                 };
                 return;
             }
-            JsonValue::String(text) if !is_map => {
+            JsonValue::String(text) if expected_type == ExpectedType::String => {
                 self.value = Some(Json::String(text.slice().to_vec()));
                 None
             }
-            JsonValue::Object(object) if is_map => {
+            JsonValue::Object(object) if expected_type == ExpectedType::Map => {
                 let value = self.value.take().and_then(Json::into_object);
                 let mut value = value.unwrap_or_default();
                 let rejected = unmarshal_map(object.get(), has_duplicates, &mut value);
@@ -1454,14 +1478,16 @@ fn unmarshal_fields(object: &ObjectJSON, has_duplicates: bool) -> Option<Json> {
     let mut fields: Vec<(Vec<u8>, Json)> = Vec::new();
     for property in object.properties() {
         let (name, data) = (property.key.slice(), &property.value);
-        let is_map = match name {
-            b"name" | b"version" | b"type" | b"tsconfig" | b"main" | b"types" | b"typings" => false,
+        let expected_type = match name {
+            b"name" | b"version" | b"type" | b"tsconfig" | b"main" | b"types" | b"typings" => {
+                ExpectedType::String
+            }
             // Not in `Fields`: for `Resolver::resolve_as_require`.
-            b"module" | b"jsnext:main" => false,
+            b"module" | b"jsnext:main" => ExpectedType::String,
             b"dependencies"
             | b"devDependencies"
             | b"peerDependencies"
-            | b"optionalDependencies" => true,
+            | b"optionalDependencies" => ExpectedType::Map,
             b"typesVersions" | b"imports" | b"exports" => {
                 let value = unmarshal_json_value(data, has_duplicates)?;
                 let known = has_duplicates.then(|| fields.iter_mut().find(|it| it.0 == name));
@@ -1489,7 +1515,9 @@ fn unmarshal_fields(object: &ObjectJSON, has_duplicates: bool) -> Option<Json> {
             expected.push((name, Expected::default()));
             expected.len() - 1
         });
-        expected[at].1.unmarshal_json(data, is_map, has_duplicates);
+        expected[at]
+            .1
+            .unmarshal_json(data, expected_type, has_duplicates);
     }
     for (name, field) in expected {
         let (first_value, value) = match field.valid {
@@ -1596,7 +1624,7 @@ pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
 pub(crate) struct UncachedDisk<'k> {
     /// `Host::extended_config`
     pub(crate) extended: Option<&'k bun_threading::Guarded<FxHashMap<Vec<u8>, CachedConfig>>>,
-    pub(crate) is_case_sensitive: bool,
+    pub(crate) case_sensitivity: CaseSensitivity,
     /// If false, every directory looks empty, so a configuration file's `include` finds nothing.
     pub(crate) lists: bool,
 }
@@ -1606,7 +1634,7 @@ impl UncachedDisk<'_> {
     pub(crate) fn new(project: &[u8]) -> UncachedDisk<'static> {
         UncachedDisk {
             extended: None,
-            is_case_sensitive: is_file_system_case_sensitive(project),
+            case_sensitivity: file_system_case_sensitivity(project),
             lists: false,
         }
     }
@@ -1647,8 +1675,8 @@ impl Host for UncachedDisk<'_> {
             _ => Vec::new(),
         }
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.is_case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
     fn script_kind(&self, _: &[u8]) -> Option<ScriptKind> {
         None
@@ -1713,7 +1741,7 @@ impl Host for Disk {
     }
     fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
         if !self.already_read.is_empty()
-            && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitive))
+            && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitivity))
         {
             self.did_read(text.len());
             return Some(Cow::Owned(text.clone()));
@@ -1774,7 +1802,7 @@ impl Host for Disk {
     }
     fn file_stamp(&self, path: &[u8]) -> Option<FileStamp> {
         let is_in_memory = !self.already_read.is_empty()
-            && (self.already_read).contains_key(&*to_path(path, self.case_sensitive));
+            && (self.already_read).contains_key(&*to_path(path, self.case_sensitivity));
         if is_in_memory || is_bundled(path) {
             return Some(FileStamp::IMMUTABLE);
         }
@@ -1819,8 +1847,8 @@ impl Host for Disk {
             _ => (Vec::new(), Vec::new()),
         }
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
     fn scripts_of_page(&self, page: &[u8]) -> Vec<Vec<u8>> {
         let scripts = self.scripts_of_page.as_ref().map(|of| of(page));
@@ -1833,7 +1861,7 @@ impl Host for Disk {
         if self.script_kinds.is_empty() && self.script_kinds_by_extension.is_empty() {
             return None;
         }
-        let key = to_path(path, self.case_sensitive);
+        let key = to_path(path, self.case_sensitivity);
         if let Some(found) = self.script_kinds.iter().find(|it| it.0 == *key) {
             return Some(found.1);
         }

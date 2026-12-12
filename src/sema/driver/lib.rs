@@ -45,11 +45,11 @@ use bun_sema::program::{
 };
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
-    AOT_CONDITION, Host, ModuleDetection, Options, ParseOptions, ProjectFile, ProjectFiles,
-    ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
-    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
-    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
-    typescript_path,
+    AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
+    ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
+    inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
+    join, output_declaration_file_name, parent_directory, run_with_current_helpers, to_path,
+    to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -132,18 +132,24 @@ impl ThreadCaches {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolKind {
+    Io,
+    Region,
+}
+
 /// The allocator retains a thread's free pages for that thread, and only that thread can release them. Each thread of
 /// `pool` does so when it's next idle, like the bundler's `ThreadPool::drop`.
-fn release_free_pages_of(pool: &bun_threading::ThreadPool, is_region_pool: bool) {
+fn release_free_pages_of(pool: &bun_threading::ThreadPool, kind: PoolKind) {
     use bun_threading::work_pool::{Batch, OwnedTask, Task};
     struct Release {
         task: Task,
-        is_region_pool: bool,
+        kind: PoolKind,
     }
     bun_threading::intrusive_work_task!(Release, task);
     impl OwnedTask for Release {
         fn run(self: Box<Self>) {
-            let is_needed = !self.is_region_pool || HAS_FREE_PAGES.replace(false);
+            let is_needed = self.kind == PoolKind::Io || HAS_FREE_PAGES.replace(false);
             drop(self);
             if is_needed {
                 bun_core::Global::mimalloc_cleanup(true);
@@ -153,7 +159,7 @@ fn release_free_pages_of(pool: &bun_threading::ThreadPool, is_region_pool: bool)
     pool.push_idle_task_to_each_thread(|| {
         Batch::from_owned(Box::new(Release {
             task: Task::default(),
-            is_region_pool,
+            kind,
         }))
     });
 }
@@ -753,10 +759,17 @@ pub fn did_read_source(bytes: usize) {
     }
 }
 
+/// Whose threads the checks run on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolOwner {
+    Checks,
+    Builds,
+}
+
 pub(crate) struct PoolOfChecks {
     pool: &'static bun_threading::ThreadPool,
     allowed: Guarded<usize>,
-    is_of_builds: bool,
+    owner: PoolOwner,
 }
 
 impl PoolOfChecks {
@@ -764,20 +777,20 @@ impl PoolOfChecks {
         PoolOfChecks {
             pool,
             allowed: Guarded::new(0),
-            is_of_builds: false,
+            owner: PoolOwner::Checks,
         }
     }
 
     pub(crate) fn of_builds(pool: &'static bun_threading::ThreadPool) -> PoolOfChecks {
         PoolOfChecks {
-            is_of_builds: true,
+            owner: PoolOwner::Builds,
             ..PoolOfChecks::new(pool)
         }
     }
 
     /// While a build runs, its own limit stands, and a check only allows more.
     fn may_limit(&self) -> bool {
-        !self.is_of_builds || BUILDS_NOW.load(Ordering::Acquire) == 0
+        self.owner == PoolOwner::Checks || BUILDS_NOW.load(Ordering::Acquire) == 0
     }
 
     /// Of the pool that `region_pool` returns now, which is another one after the first build.
@@ -1803,7 +1816,7 @@ pub enum Libs<'a> {
 /// `Request::listed_projects`
 pub trait ListedProjects: Sync {
     /// Returns the configuration files for the file at `path`, as absolute paths in the checker's format.
-    fn of(&self, path: &[u8], is_case_sensitive: bool) -> &[Vec<u8>];
+    fn of(&self, path: &[u8], case_sensitivity: CaseSensitivity) -> &[Vec<u8>];
 }
 
 #[derive(Clone, Copy)]
@@ -2022,7 +2035,7 @@ pub struct Report {
     /// The scripts of pages that checked files import, which aren't in those files' program.
     scripts_elsewhere: Vec<Vec<u8>>,
     /// `UseCaseSensitiveFileNames`
-    pub is_case_sensitive: bool,
+    pub case_sensitivity: CaseSensitivity,
     /// `--quiet`, which only a command line can set. No diagnostic is printed.
     pub is_quiet: bool,
     /// `listFiles`: the lines. Under `explainFiles` they're what `ExplainFiles` prints. Otherwise, under `listFiles` or
@@ -2537,7 +2550,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     }
     let script_kinds = request.script_kinds.iter().map(|(path, kind)| {
         let path = disk.with_on_disk_casing(&host::from_argument(&cwd, path));
-        (to_path(&path, disk.is_case_sensitive()).into_owned(), *kind)
+        (to_path(&path, disk.case_sensitivity()).into_owned(), *kind)
     });
     disk.script_kinds = script_kinds.collect();
     disk.script_kinds_by_extension = request.script_kinds_by_extension.to_vec();
@@ -2550,7 +2563,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         processes.close();
     }
     let mut then = |mut report: Report| {
-        report.is_case_sensitive = disk.is_case_sensitive();
+        report.case_sensitivity = disk.case_sensitivity();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
         report.not_installed =
             dependencies_not_installed(&disk, &cwd, &project, &report.diagnostics);
@@ -2582,9 +2595,9 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.caches.idle.lock().clear();
     // The process continues, so the free pages are returned to the system.
     if let Some(uses_io_pool) = runs_now.end() {
-        release_free_pages_of(region_pool(), true);
+        release_free_pages_of(region_pool(), PoolKind::Region);
         if uses_io_pool {
-            release_free_pages_of(bun_threading::io_thread_pool::get(), false);
+            release_free_pages_of(bun_threading::io_thread_pool::get(), PoolKind::Io);
         }
     }
     bun_core::Global::mimalloc_cleanup(true);
@@ -2755,14 +2768,14 @@ impl Projects {
         file: &[u8],
         follows_references: bool,
     ) -> Option<Vec<u8>> {
-        let is_case_sensitive = disk.is_case_sensitive();
+        let case_sensitivity = disk.case_sensitivity();
         let mut seen: Vec<Vec<u8>> = Vec::new();
         // The configuration files still to visit, next one last. It's a loop because a chain of references can be
         // arbitrarily long.
         let mut pending = vec![config.to_vec()];
         let mut owner = None;
         while let Some(config) = pending.pop() {
-            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, is_case_sensitive);
+            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, case_sensitivity);
             if seen.iter().any(is_seen) || !disk.is_file(&config) {
                 continue;
             }
@@ -2791,11 +2804,11 @@ impl Projects {
                             .unwrap_or_default()
                     }
                 };
-                let paths = files.iter().map(|it| to_path(it, is_case_sensitive));
+                let paths = files.iter().map(|it| to_path(it, case_sensitivity));
                 let paths = paths.map(Cow::into_owned).collect();
                 (self.files).insert(config.clone(), paths);
             }
-            if self.files[&config].contains(&*to_path(file, is_case_sensitive)) {
+            if self.files[&config].contains(&*to_path(file, case_sensitivity)) {
                 pending.clear();
                 owner = Some(config);
             }
@@ -2817,7 +2830,7 @@ impl Projects {
         // The configuration files still to add, next one last.
         let mut pending = vec![config.to_vec()];
         while let Some(config) = pending.pop() {
-            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, disk.is_case_sensitive());
+            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, disk.case_sensitivity());
             if seen.iter().any(is_seen) || !disk.is_file(&config) {
                 continue;
             }
@@ -2931,8 +2944,9 @@ fn nested_configs(disk: &host::Disk, top: &[u8]) -> Vec<Vec<u8>> {
 /// The error for a directory that has no configuration file at or above it, but has the ones in `below` under it.
 fn no_project_here(cwd: &[u8], below: &[Vec<u8>]) -> Diagnostic {
     const MAX_LISTED: usize = 8;
-    let relative =
-        |config: &'_ [u8]| -> Vec<u8> { get_relative_path_from_directory(cwd, config, true) };
+    let relative = |config: &'_ [u8]| -> Vec<u8> {
+        get_relative_path_from_directory(cwd, config, CaseSensitivity::Sensitive)
+    };
     let mut text = [
         b"No tsconfig.json in '",
         &*displayed_path(cwd),
@@ -3009,8 +3023,8 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     }
 
     // Report missing paths (TS6053) before loading the config file or any source file.
-    let is_case_sensitive = disk.is_case_sensitive();
-    let is_same = |a: &[u8], b: &[u8]| is_same_path(a, b, is_case_sensitive);
+    let case_sensitivity = disk.case_sensitivity();
+    let is_same = |a: &[u8], b: &[u8]| is_same_path(a, b, case_sensitivity);
     let (mut paths, missing): (Vec<_>, Vec<_>) = (request.paths.iter())
         .map(|path| disk.with_on_disk_casing(&host::file_from_argument(disk, &cwd, path)))
         .partition(|path| disk.is_dir(path) || disk.is_file(path));
@@ -3148,7 +3162,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     for path in &paths {
         if !disk.is_dir(path) {
             let listed = (request.listed_projects.filter(|_| explicit.is_none()))
-                .map_or(&[][..], |it| it.of(path, is_case_sensitive));
+                .map_or(&[][..], |it| it.of(path, case_sensitivity));
             let first = (listed.iter())
                 .find_map(|it| projects.find_project_with(disk, request, it, path, false));
             if first.is_some() {
@@ -3176,14 +3190,14 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
         // A directory means the part of the project that's inside it. The project is the one that would be checked from
         // there without an argument, so that `bun check .` equals `bun check`. The projects list their own files. A
         // configuration file in the directory is checked too.
-        let is_in_directory = |file: &Vec<u8>| contains_path(path, file, is_case_sensitive);
+        let is_in_directory = |file: &Vec<u8>| contains_path(path, file, case_sensitivity);
         if let Some(config) = project_in(path) {
             let (mut configs, mut files) = (Vec::new(), Vec::new());
             projects.files_of_graph(disk, request, &config, &mut configs, &mut files);
             files.retain(is_in_directory);
             if !files.is_empty() {
                 files.extend(configs.into_iter().filter(is_in_directory));
-                files.shared_sort_by_cached_key(|it| to_path(it, is_case_sensitive).into_owned());
+                files.shared_sort_by_cached_key(|it| to_path(it, case_sensitivity).into_owned());
                 files.dedup_by(|a, b| is_same(a, b));
                 (files.into_iter()).for_each(|file| add(Some(config.clone()), Extent::Graph, file));
                 continue;
@@ -3197,7 +3211,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
         };
         for config in std::iter::once(config_in(path)).chain(below.into_iter().map(Some)) {
             let is_below =
-                |dir: &&[u8]| !is_same(dir, path) && contains_path(path, dir, is_case_sensitive);
+                |dir: &&[u8]| !is_same(dir, path) && contains_path(path, dir, case_sensitivity);
             let top = (config.as_deref().map(parent_directory))
                 .filter(is_below)
                 .unwrap_or(path);
@@ -3230,11 +3244,11 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     let in_directories: FxHashSet<Vec<u8>> = (by_project.iter())
         .filter(|it| it.1 == Extent::Graph)
         .flat_map(|it| it.2.iter())
-        .map(|file| to_path(file, is_case_sensitive).into_owned())
+        .map(|file| to_path(file, case_sensitivity).into_owned())
         .collect();
     for (_, extent, files) in &mut by_project {
         if *extent == Extent::Project {
-            files.retain(|it| !in_directories.contains(&*to_path(it, is_case_sensitive)));
+            files.retain(|it| !in_directories.contains(&*to_path(it, case_sensitivity)));
         }
     }
     let runs_concurrently = request.plan_options.memory != 0 && disk.threads() > 1;
@@ -3258,7 +3272,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     }
     let is_single_project = by_project.len() == 1;
     let paths_of = |files: &'_ [Vec<u8>]| -> Vec<Vec<u8>> {
-        let paths = files.iter().map(|it| to_path(it, is_case_sensitive));
+        let paths = files.iter().map(|it| to_path(it, case_sensitivity));
         paths.map(Cow::into_owned).collect()
     };
     let paths_by_project: Vec<Vec<Vec<u8>>> = by_project.iter().map(|it| paths_of(&it.2)).collect();
@@ -3576,7 +3590,7 @@ fn check_project_of(
             // `tscCompilation`: "these are unrecoverable errors--exit to report them as diagnostics". For a build it's
             // `upToDateStatusTypeConfigFileNotFound`.
             Err(errors) => {
-                let is_case_sensitive = disk.is_case_sensitive();
+                let case_sensitivity = disk.case_sensitivity();
                 let files = target.named.map(|it| it.1).unwrap_or_default().iter();
                 let mut last = None;
                 let diagnostics: Vec<Diagnostic> = (errors.iter())
@@ -3595,7 +3609,7 @@ fn check_project_of(
                     config_path: config.to_vec(),
                     diagnostics,
                     files: files
-                        .map(|it| to_path(it, is_case_sensitive).into_owned())
+                        .map(|it| to_path(it, case_sensitivity).into_owned())
                         .collect(),
                 });
                 return report;
@@ -3607,7 +3621,7 @@ fn check_project_of(
             project_without_config(disk, request, &cwd, files)
         }
     };
-    let is_case_sensitive = disk.is_case_sensitive();
+    let case_sensitivity = disk.case_sensitivity();
     project.options.build_files.clone_from(&disk.build_files);
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
@@ -3619,9 +3633,9 @@ fn check_project_of(
             // without path arguments.
             let files = project.files.iter();
             let mut seen: FxHashSet<Cow<[u8]>> =
-                files.map(|it| to_path(it, is_case_sensitive)).collect();
+                files.map(|it| to_path(it, case_sensitivity)).collect();
             let more: Vec<Vec<u8>> = (named.iter())
-                .filter(|root| seen.insert(to_path(root, is_case_sensitive)))
+                .filter(|root| seen.insert(to_path(root, case_sensitivity)))
                 .cloned()
                 .collect();
             if !more.is_empty() {
@@ -3635,7 +3649,7 @@ fn check_project_of(
                 .retain(|e| e.code != 18003 && e.code != 18002);
         }
         // From here on they're only used for lookups.
-        let named = named.iter().map(|it| to_path(it, is_case_sensitive));
+        let named = named.iter().map(|it| to_path(it, case_sensitivity));
         let mut named: Vec<Vec<u8>> = named.map(Cow::into_owned).collect();
         named.shared_sort_unstable();
         (extent, named)
@@ -3663,7 +3677,7 @@ fn check_project_of(
     } else {
         // All target its files were passed, so the whole project is checked, including files that nothing imports.
         let is_whole = |(extent, named): &(Extent, &[Vec<u8>])| {
-            let is_named = |it: &Vec<u8>| is_among(named, &to_path(it, is_case_sensitive));
+            let is_named = |it: &Vec<u8>| is_among(named, &to_path(it, case_sensitivity));
             *extent == Extent::Graph && project.files.iter().all(is_named)
         };
         let named = named.filter(|it| !is_whole(it)).map(|it| it.1);
@@ -3735,7 +3749,7 @@ impl Graph<'_> {
     /// `createBuildTasks`: a configuration file is loaded once, under the name used by the task that runs first. The
     /// tasks of a `singleThreadedWorkGroup` run last in, first out.
     fn create_build_tasks(&mut self, root: config::Project) {
-        let key = |name: &[u8]| to_path(name, self.host.is_case_sensitive()).into_owned();
+        let key = |name: &[u8]| to_path(name, self.host.case_sensitivity()).into_owned();
         let referenced = |project: &config::Project| -> Vec<Vec<u8>> {
             let references = project.references.iter();
             let name = |it: &config::ProjectReference| {
@@ -3811,7 +3825,7 @@ impl Graph<'_> {
         config_name: &[u8],
         in_circular_context: bool,
     ) -> Result<OpenTask, Option<usize>> {
-        let path = to_path(config_name, self.host.is_case_sensitive()).into_owned();
+        let path = to_path(config_name, self.host.case_sensitivity()).into_owned();
         if let Some(&index) = self.index_of.get(&path) {
             // `analyzing`
             if index.is_none() && !in_circular_context {
@@ -4028,7 +4042,7 @@ impl WithOutputs<'_> {
     /// Returns the file with the project that emitted it. If several did, the last in the build order wrote last.
     fn file(&self, name: &[u8]) -> Option<(usize, Arc<Vec<u8>>)> {
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(name, self.disk.is_case_sensitive(), &mut buffer[..]);
+        let path = to_path_in(name, self.disk.case_sensitivity(), &mut buffer[..]);
         self.wait_for(self.expected.files.get(&*path));
         let per_project = self.emitted.files.get_ref(&*path)?.lock();
         let seen = per_project.iter().filter(|it| self.sees(it.0));
@@ -4037,7 +4051,7 @@ impl WithOutputs<'_> {
 
     fn has_directory(&self, name: &[u8]) -> bool {
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(name, self.disk.is_case_sensitive(), &mut buffer[..]);
+        let path = to_path_in(name, self.disk.case_sensitivity(), &mut buffer[..]);
         self.wait_for(self.expected.directories.get(&*path));
         let per_project = self.emitted.directories.get_ref(&*path);
         per_project.is_some_and(|per_project| per_project.lock().iter().any(|&it| self.sees(it)))
@@ -4088,8 +4102,8 @@ impl Host for WithOutputs<'_> {
     fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         self.disk.entries(path)
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.disk.is_case_sensitive()
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.disk.case_sensitivity()
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         self.disk.script_kind(path)
@@ -4235,7 +4249,7 @@ fn check_with_references(
     };
     // True if the process exits after this build, unless a program finds scripts that belong to another tsconfig.
     let ends_the_process = host.ends_the_process(run.is_some()) && room_slot.is_none();
-    let is_case_sensitive = host.is_case_sensitive();
+    let case_sensitivity = host.case_sensitivity();
     let root_config_path = root.config_path.clone();
     let follows_references = !request.build && root.files.is_empty();
     let reports_references =
@@ -4275,11 +4289,11 @@ fn check_with_references(
         return report;
     }
     let resolved = |path: &[u8]| {
-        let path = to_path(path, is_case_sensitive);
+        let path = to_path(path, case_sensitivity);
         Some(&projects[(*index_of.get(&*path)?)?].project)
     };
     let root_index =
-        (index_of.get(&*to_path(&root_config_path, is_case_sensitive))).and_then(|it| *it);
+        (index_of.get(&*to_path(&root_config_path, case_sensitivity))).and_then(|it| *it);
     let about_references: Vec<Vec<ConfigError>> = (projects.iter())
         .map(|p| {
             (verify_project_references(&p.project, request.build, &resolved))
@@ -4295,7 +4309,7 @@ fn check_with_references(
     // A file that belongs to a referenced project is checked there, with that project's options.
     let roots: Vec<Vec<Vec<u8>>> = projects.iter().map(|p| p.project.files.clone()).collect();
     let root_paths: Vec<Vec<Vec<u8>>> = (roots.iter())
-        .map(|roots| roots.iter().map(|it| to_path(it, is_case_sensitive)))
+        .map(|roots| roots.iter().map(|it| to_path(it, case_sensitivity)))
         .map(|paths| paths.map(Cow::into_owned).collect())
         .collect();
     // The output directory of each project's declaration files, and the source directory it mirrors. `None`: next to
@@ -4332,7 +4346,7 @@ fn check_with_references(
             let names = (p.project.references.iter())
                 .map(|it| config::resolve_config_file_name_of_project_reference(&it.path));
             names
-                .filter_map(|name| *index_of.get(&*to_path(&name, is_case_sensitive))?)
+                .filter_map(|name| *index_of.get(&*to_path(&name, case_sensitivity))?)
                 .collect()
         })
         .collect();
@@ -4348,7 +4362,7 @@ fn check_with_references(
         .map(|it| std::iter::once(&it.project.config_path).chain(&it.project.files))
         .map(|mut files| match named {
             Some((Extent::Graph, named)) => {
-                files.any(|file| is_among(named, &to_path(file, is_case_sensitive)))
+                files.any(|file| is_among(named, &to_path(file, case_sensitivity)))
             }
             _ => true,
         })
@@ -4391,13 +4405,13 @@ fn check_with_references(
     };
     let output_of = |index: usize| {
         let output = outputs[index].as_ref();
-        output.map(|it| (it.0.as_slice(), it.1.as_slice(), is_case_sensitive))
+        output.map(|it| (it.0.as_slice(), it.1.as_slice(), case_sensitivity))
     };
     // Not `OutputDts`, for a source outside the common source directory.
     let declaration_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
-        declaration_emit_output_file_path(options, source, common, is_case_sensitive)
+        declaration_emit_output_file_path(options, source, common, case_sensitivity)
     };
     // `GetOutputPathsFor`: `jsFilePath`. `None`: nothing is written for the file, or the output would overwrite the
     // file itself.
@@ -4407,12 +4421,12 @@ fn check_with_references(
             return None;
         }
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
-        let output = own_emit_output_file_path(options, source, common, is_case_sensitive);
-        (!is_same_path(&output, source, is_case_sensitive)).then_some(output)
+        let output = own_emit_output_file_path(options, source, common, case_sensitivity);
+        (!is_same_path(&output, source, case_sensitivity)).then_some(output)
     };
-    let path_of = |name: Vec<u8>| match is_case_sensitive {
-        true => name,
-        false => to_path(&name, false).into_owned(),
+    let path_of = |name: Vec<u8>| match case_sensitivity {
+        CaseSensitivity::Sensitive => name,
+        CaseSensitivity::Insensitive => to_path(&name, CaseSensitivity::Insensitive).into_owned(),
     };
     let mut expected = Expected::default();
     for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
@@ -4447,7 +4461,7 @@ fn check_with_references(
                 false => output_declaration_file_name(source, output_of(index)),
             };
             if let Some(output_dts) = &output_dts {
-                let output_path = to_path(output_dts, is_case_sensitive).into_owned();
+                let output_path = to_path(output_dts, case_sensitivity).into_owned();
                 let sources = project_files.outputs.entry(output_path).or_default();
                 sources.push(path.clone());
             }
@@ -4546,7 +4560,7 @@ fn check_with_references(
                     || checked_elsewhere
                         .is_some_and(|checked_elsewhere| checked_elsewhere.contains(path)))
         };
-        let is_root = is_same_path(&project.config_path, &root_config_path, is_case_sensitive);
+        let is_root = is_same_path(&project.config_path, &root_config_path, case_sensitivity);
         project.options.is_build = reports_references || !is_root;
         project.options.build_info_file_name = project.get_build_info_file_name();
         project.options.writes_declaration_files = writes_declaration_files(index);
@@ -5408,7 +5422,7 @@ fn check_named_files(
     let is_fallback_project = request.plan_options.project_is_fallback
         && request.project.is_some_and(|it| {
             let it = host::from_argument(&host::from_native(request.cwd), it);
-            is_same_path(&it, &config_path, host.is_case_sensitive())
+            is_same_path(&it, &config_path, host.case_sensitivity())
         });
     let rejects_broken = request.plan_options.rejects_broken_configurations && !is_fallback_project;
     let rejected_program = |diagnostics: Vec<Diagnostic>| RejectedProgram {
@@ -5510,10 +5524,10 @@ fn check_named_files(
         && let Some(named) = named
     {
         let options = project.options.for_parsing();
-        let is_case_sensitive = host.is_case_sensitive();
+        let case_sensitivity = host.case_sensitivity();
         project.options.roots_read_when_named =
             find_files_others_cannot_see(host, &project.files, options, &|file| {
-                is_among(named, &to_path(file, is_case_sensitive))
+                is_among(named, &to_path(file, case_sensitivity))
             });
     }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
@@ -5599,7 +5613,7 @@ fn check_named_files(
     let explain_files = |has_made_diagnostics: bool| {
         let cwd = host::from_native(request.cwd);
         let to_relative_file_name = |file_name: &[u8]| {
-            get_relative_path_from_directory(&cwd, file_name, host.is_case_sensitive())
+            get_relative_path_from_directory(&cwd, file_name, host.case_sensitivity())
         };
         program
             .files
@@ -5698,7 +5712,7 @@ fn check_named_files(
     {
         let cwd = host::from_native(request.cwd);
         let is_missing = |path: &[u8]| {
-            is_among(named, &to_path(path, host.is_case_sensitive()))
+            is_among(named, &to_path(path, host.case_sensitivity()))
                 && !program.files.by_path.contains(path)
         };
         let paths = request.paths.iter();

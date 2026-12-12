@@ -19,8 +19,8 @@ use crate::ir::width::string_width;
 use crate::js::utils::number::format_trimmed_number;
 use crate::options::QuoteStyle;
 use crate::text::{
-    has_newline, has_newline_backwards, is_followed_by_empty_line, is_previous_line_empty,
-    make_string,
+    CommentKind, has_newline, has_newline_backwards, is_followed_by_empty_line,
+    is_previous_line_empty, make_string,
 };
 use std::num::NonZeroU32;
 
@@ -205,7 +205,7 @@ impl Builder<'_> {
             .unwrap_or(Comment {
                 start: 0,
                 end: 0,
-                is_block: true,
+                kind: CommentKind::Block,
                 enclosing: Owner::NONE,
                 preceding: Owner::NONE,
                 following: Owner::NONE,
@@ -215,7 +215,7 @@ impl Builder<'_> {
     /// True if every line of a multi-line block comment starts with a `*`. Its lines are then indented like the code.
     fn is_indentable(&self, comment: Comment) -> bool {
         let source = self.slice(comment.start, comment.end);
-        comment.is_block
+        comment.kind == CommentKind::Block
             && bun_core::strings::contains_char(source, b'\n')
             && bun_core::strings::split(source, b"\n")
                 .skip(1)
@@ -225,7 +225,7 @@ impl Builder<'_> {
     /// Prettier's `printComment`
     fn write_comment(&mut self, comment: Comment) {
         let Comment { start, end, .. } = comment;
-        if !comment.is_block {
+        if comment.kind == CommentKind::Line {
             let len = self.slice(start, end).trim_ascii_end().len() as u32;
             return self.source(start, start + len);
         }
@@ -285,10 +285,9 @@ impl Builder<'_> {
     /// Prettier's `hasNodeIgnoreComment`
     fn is_ignored(&self, owner: Owner) -> bool {
         self.has_comment(owner, |this, _, comment| {
-            let end = if comment.is_block {
-                comment.end.saturating_sub(2)
-            } else {
-                comment.end
+            let end = match comment.kind {
+                CommentKind::Block => comment.end.saturating_sub(2),
+                CommentKind::Line => comment.end,
             };
             let text = bun_core::strings::trim_js_whitespace(this.slice(comment.start + 2, end));
             this.config.flavor.is_ignore_comment(text)
@@ -311,7 +310,7 @@ impl Builder<'_> {
             let (start, end) = (comment.start as usize, comment.end as usize);
             if is_followed_by_empty_line(self.text, end) {
                 self.line(LineMode::Empty);
-            } else if !comment.is_block {
+            } else if comment.kind == CommentKind::Line {
                 self.line(LineMode::Hard);
             } else if !has_newline(self.text, end) {
                 self.push(FormatElement::Space);
@@ -341,7 +340,7 @@ impl Builder<'_> {
 
             if is_after_line_comment || has_newline_backwards(self.text, start) {
                 // On its own line, after the node it belongs to.
-                previous = Some((true, comment.is_block));
+                previous = Some((true, comment.kind == CommentKind::Block));
                 if !is_printed {
                     self.tag(Tag::StartLineSuffix);
                     self.line(if is_previous_line_empty(self.text, start) {
@@ -352,8 +351,8 @@ impl Builder<'_> {
                     self.write_comment(comment);
                     self.tag(Tag::EndLineSuffix);
                 }
-            } else if !comment.is_block || is_after_line_suffix {
-                previous = Some((true, comment.is_block));
+            } else if comment.kind == CommentKind::Line || is_after_line_suffix {
+                previous = Some((true, comment.kind == CommentKind::Block));
                 if !is_printed {
                     self.tag(Tag::StartLineSuffix);
                     self.push(FormatElement::Space);
@@ -405,7 +404,7 @@ impl Builder<'_> {
 
     fn has_dangling_line_comment(&self, owner: Owner) -> bool {
         self.has_comment(owner, |_, placement, comment| {
-            placement == Placement::Dangling && !comment.is_block
+            placement == Placement::Dangling && comment.kind == CommentKind::Line
         })
     }
 
@@ -505,7 +504,7 @@ impl Builder<'_> {
             let has_line_comment_after =
                 self.has_comment(Owner::node(index), |this, placement, comment| {
                     placement == Placement::Trailing
-                        && !comment.is_block
+                        && comment.kind == CommentKind::Line
                         && !has_newline_backwards(this.text, comment.start as usize)
                 });
             if has_comment_on_operand || has_line_comment_after {
@@ -535,9 +534,9 @@ impl Builder<'_> {
             }
             self.tag(Tag::EndEntry);
             if !is_last {
-                let has_leading_line_comment = self
-                    .has_comment(Owner::node(element.next), |_, placement, comment| {
-                        placement == Placement::Leading && !comment.is_block
+                let has_leading_line_comment =
+                    self.has_comment(Owner::node(element.next), |_, placement, comment| {
+                        placement == Placement::Leading && comment.kind == CommentKind::Line
                     });
                 self.tag(Tag::StartEntry);
                 self.line(match (element.has(BLANK_AFTER), has_leading_line_comment) {

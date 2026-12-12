@@ -13,6 +13,7 @@ use bun_sort::SortByNumber;
 use bun_wyhash::Wyhash;
 
 use crate::parse::parse_entry::{ParsedOnly, parse_only_text};
+use crate::parser::Form;
 
 /// Which of the functions that may start at one place: JavaScriptCore's `OrderFunctionKind`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -189,7 +190,7 @@ struct Pending<'p, 'a> {
 
 #[derive(Clone, Copy)]
 enum PendingFunction<'p> {
-    Function(&'p G::Fn, /* is_expression */ bool),
+    Function(&'p G::Fn, /* is_expression */ Form),
     Arrow(&'p ast::E::Arrow, ast::Loc),
     StaticBlock(&'p G::ClassStaticBlock),
 }
@@ -393,7 +394,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             None => self.byte(tag::NONE),
         }
         match pending.function {
-            PendingFunction::Function(func, is_expression) => self.func(func, is_expression),
+            PendingFunction::Function(func, form) => self.func(func, form),
             PendingFunction::Arrow(arrow, loc) => self.arrow(arrow, loc),
             PendingFunction::StaticBlock(block) => {
                 // To JavaScriptCore a function, which the function that initializes the static fields calls.
@@ -748,7 +749,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         self.number(identity);
     }
 
-    fn func(&mut self, func: &'p G::Fn, is_expression: bool) {
+    fn func(&mut self, func: &'p G::Fn, form: Form) {
         let is_async = func.flags.contains(ast::flags::Function::IsAsync);
         let is_generator = func.flags.contains(ast::flags::Function::IsGenerator);
         self.open_function(
@@ -764,7 +765,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         );
         self.byte(u8::from(is_async) | u8::from(is_generator) << 1);
         // A function expression's name is its own; a declaration's is the function's around it.
-        if let (true, Some(name)) = (is_expression, &func.name) {
+        if let (Form::Expression, Some(name)) = (form, &func.name) {
             self.declare(name.ref_);
         }
         self.declare_args(func.args.slice());
@@ -821,10 +822,10 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
     }
 
-    fn class(&mut self, class: &'p G::Class, is_expression: bool) {
+    fn class(&mut self, class: &'p G::Class, form: Form) {
         self.byte(tag::CLASS);
         // A class expression's name is its own; a declaration's is already the function's around it.
-        if let (true, Some(name)) = (is_expression, &class.class_name) {
+        if let (Form::Expression, Some(name)) = (form, &class.class_name) {
             self.declare(name.ref_);
         }
         self.byte(u8::from(class.class_name.is_some()));
@@ -1142,11 +1143,11 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             StmtData::SFunction(s) => {
                 self.byte(t | 15);
-                self.defer(PendingFunction::Function(&s.func, false));
+                self.defer(PendingFunction::Function(&s.func, Form::Declaration));
             }
             StmtData::SClass(s) => {
                 self.byte(t | 16);
-                self.class(&s.class, false);
+                self.class(&s.class, Form::Declaration);
             }
             StmtData::SExportDefault(s) => {
                 self.byte(t | 17);
@@ -1285,8 +1286,8 @@ impl<'p, 'a> Walker<'p, 'a> {
                 self.expr(&e.value);
             }
             Data::EArrow(e) => self.defer(PendingFunction::Arrow(e, expr.loc)),
-            Data::EFunction(e) => self.defer(PendingFunction::Function(&e.func, true)),
-            Data::EClass(e) => self.class(e, true),
+            Data::EFunction(e) => self.defer(PendingFunction::Function(&e.func, Form::Expression)),
+            Data::EClass(e) => self.class(e, Form::Expression),
             Data::EArray(e) => {
                 self.byte(t | 3);
                 self.number(e.items.len() as u64);

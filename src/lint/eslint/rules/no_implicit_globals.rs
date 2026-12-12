@@ -135,7 +135,7 @@ impl<'a> HoistedFunction<'a> {
 }
 
 /// Returns a declaration's kind for the message, whether it's lexical, and its whole span. `None` if it isn't checked.
-fn kind_of(declaration: Declaration<'_>, is_oxlint: bool) -> Option<(&'static str, bool, Span)> {
+fn kind_of(declaration: Declaration<'_>, tool: Tool) -> Option<(&'static str, bool, Span)> {
     Some(match declaration {
         Declaration::Fn(func) => ("function", false, func.estree_span()),
         Declaration::Class(class) => ("class", true, class.estree_span()),
@@ -147,7 +147,7 @@ fn kind_of(declaration: Declaration<'_>, is_oxlint: bool) -> Option<(&'static st
                 VarKind::Var => ("'var'", false),
                 VarKind::Let => ("'let'", true),
                 VarKind::Const => ("'const'", true),
-                VarKind::Using | VarKind::AwaitUsing if is_oxlint => ("'const'", true),
+                VarKind::Using | VarKind::AwaitUsing if tool == Tool::Oxlint => ("'const'", true),
                 VarKind::Using | VarKind::AwaitUsing => return None,
             };
             (kind, is_lexical, declarator.span())
@@ -161,8 +161,8 @@ impl NoImplicitGlobals {
     #[inline(never)]
     fn check_symbol<'a>(&self, symbol: Symbol<'a>, cx: &Cx<'a, Self>) {
         let (file, name) = (cx.file(), symbol.name());
-        let is_oxlint = file.language().is_oxlint;
-        let is_readonly = if is_oxlint {
+        let tool = file.language().tool();
+        let is_readonly = if tool == Tool::Oxlint {
             match oxlint_global(file, name) {
                 Some(Global::Writable) => return,
                 global => global == Some(Global::Readonly),
@@ -175,10 +175,10 @@ impl NoImplicitGlobals {
             global.is_some()
         };
         for declaration in symbol.declarations() {
-            let Some((kind, is_lexical, whole)) = kind_of(declaration, is_oxlint) else {
+            let Some((kind, is_lexical, whole)) = kind_of(declaration, tool) else {
                 continue;
             };
-            let report_span = if is_oxlint { declaration.name_span() } else { Some(whole) };
+            let report_span = if tool == Tool::Oxlint { declaration.name_span() } else { Some(whole) };
             let Some(report_span) = report_span.filter(|_| !is_lexical || self.lexical_bindings) else {
                 continue;
             };
@@ -195,7 +195,7 @@ impl NoImplicitGlobals {
     /// corresponds to oxc's single file scope. A leak also counts in CommonJS.
     fn check<'a>(&self, cx: &Cx<'a, Self>) {
         let file = cx.file();
-        let for_oxlint = file.language().is_oxlint.then(|| utils::oxlint::source_type(file));
+        let for_oxlint = file.language().is_oxlint().then(|| utils::oxlint::source_type(file));
         let strict = StrictScopes { file, scopes: OnceCell::new() };
         let hoisted = match for_oxlint {
             Some(SourceType::Script | SourceType::CommonJs) if file.is_javascript() => HoistedFunction::all_in(file, &strict),

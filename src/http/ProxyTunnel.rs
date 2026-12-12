@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::Error;
 use bun_core::scoped_log;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use crate::http_cert_error::HTTPCertError;
 use crate::http_context::{HTTPSocket, PeerVerification};
@@ -382,7 +383,7 @@ impl ProxyTunnel {
     fn create(this: &mut HTTPClient) -> Result<SSLWrapper, Error> {
         // The context a direct connection with these options uses.
         let ssl_ctx = crate::http_thread().ssl_ctx_for(this.tls_props.as_ref())?;
-        let wrapper = SSLWrapper::init_with_ctx(ssl_ctx, true);
+        let wrapper = SSLWrapper::init_with_ctx(ssl_ctx, TlsRole::Client);
         wrapper.enable_server_identity_check();
         // The inner connection's form of the `set_inline_reject` call in `HTTPClient::configure_tls`.
         if this.flags.reject_unauthorized {

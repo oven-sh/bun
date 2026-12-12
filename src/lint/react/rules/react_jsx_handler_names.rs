@@ -113,7 +113,7 @@ impl Rule for JsxHandlerNames {
         // If the prop prefixes are empty, so are the handler prefixes.
         let has_prefixes = !self.event_handler_prop_prefixes.is_empty();
         let has_regexes = self.upstream_options.as_ref()?.regexes.is_some();
-        (has_prefixes || (!file.language().is_oxlint && has_regexes)).then(TextSearchCache::default)
+        (has_prefixes || (!file.language().is_oxlint() && has_regexes)).then(TextSearchCache::default)
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -198,17 +198,17 @@ impl JsxHandlerNames {
         let Some(upstream_options) = &self.upstream_options else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let regexes = upstream_options.regexes.as_ref().filter(|_| !is_oxlint);
+        let tool = cx.language().tool();
+        let regexes = upstream_options.regexes.as_ref().filter(|_| tool == Tool::Eslint);
         let mut is_ignored = None;
         for attribute in jsx.attrs() {
             let Some(AttributeValue::ExpressionContainer(value_expr)) = get_prop_value(attribute) else {
                 continue;
             };
-            let handler = match is_oxlint {
-                true => self.handler(value_expr),
+            let handler = match tool {
+                Tool::Oxlint => self.handler(value_expr),
                 // For upstream the name is a node's source text, whatever the node is.
-                false => upstream_options.handler(value_expr).map(|span| (HandlerName::Text(span), span, false)),
+                Tool::Eslint => upstream_options.handler(value_expr).map(|span| (HandlerName::Text(span), span, false)),
             };
             let Some((handler_name, handler_span, is_props_handler)) = handler else {
                 continue;
@@ -219,7 +219,7 @@ impl JsxHandlerNames {
             let name = key.name().map(Name::bytes).unwrap_or_default();
             let prop_key = match strings::split_once_char(name, b':') {
                 // For `a:b` oxlint uses `b`.
-                Some((_, local)) if is_oxlint => local,
+                Some((_, local)) if tool == Tool::Oxlint => local,
                 // upstream has the node for `b` there, and converts it to a string.
                 Some(_) => &b"[object Object]"[..],
                 None => name,
@@ -239,7 +239,7 @@ impl JsxHandlerNames {
                 HandlerName::Name(name) => self.match_event_handler_name(name),
                 HandlerName::Text(span) => match regexes {
                     Some(regexes) => {
-                        let test = || regexes.event_handler.test(&normalize_handler_name(cx.slice(span), is_oxlint));
+                        let test = || regexes.event_handler.test(&normalize_handler_name(cx.slice(span), tool));
                         // Every arrow function whose body isn't a call gets the file's text as its name, so that result
                         // is cached.
                         let is_file = span == cx.file().span();
@@ -253,12 +253,12 @@ impl JsxHandlerNames {
                 },
             };
             if is_handler_name_correct != Some(!prop_is_event_handler)
-                || *is_ignored.get_or_insert_with(|| self.is_ignored_component(jsx, is_oxlint))
+                || *is_ignored.get_or_insert_with(|| self.is_ignored_component(jsx, tool))
             {
                 continue;
             }
             // upstream reports the attribute, and its message is what oxlint shows as the help text.
-            if !is_oxlint {
+            if tool == Tool::Eslint {
                 match prop_is_event_handler {
                     true => cx
                         .report(attribute.span(), BAD_HANDLER_NAME)
@@ -266,7 +266,7 @@ impl JsxHandlerNames {
                         .data("handlerPrefix", upstream_options.event_handler_prefix.clone()),
                     false => cx
                         .report(attribute.span(), BAD_PROP_KEY)
-                        .data("propValue", normalize_handler_name(cx.slice(handler_span), is_oxlint))
+                        .data("propValue", normalize_handler_name(cx.slice(handler_span), tool))
                         .data("handlerPropPrefix", upstream_options.event_handler_prop_prefix.clone()),
                 };
                 continue;
@@ -277,7 +277,7 @@ impl JsxHandlerNames {
                 }
                 (true, HandlerName::Text(span)) => cx
                     .report(handler_span, OXLINT_INVALID_HANDLER_NAME)
-                    .data("handler_name", normalize_handler_name(cx.slice(span), is_oxlint)),
+                    .data("handler_name", normalize_handler_name(cx.slice(span), tool)),
                 (true, HandlerName::None) => cx.report(handler_span, OXLINT_BAD_HANDLER_NAME),
                 (false, _) => {
                     cx.report(key.span(cx.file()), OXLINT_INVALID_HANDLER_PROP_NAME).data("prop_key", prop_key)
@@ -297,7 +297,7 @@ impl JsxHandlerNames {
                     HandlerName::None => String::new(),
                     HandlerName::Name(name) => format!(" for {}", text(name)),
                     HandlerName::Text(span) => {
-                        format!(" for {}", text(&normalize_handler_name(cx.slice(span), is_oxlint)))
+                        format!(" for {}", text(&normalize_handler_name(cx.slice(span), tool)))
                     }
                 };
                 format!("Prop key{prop_value} must begin with '{}'", prefixes(&self.event_handler_prop_prefixes))
@@ -401,26 +401,26 @@ impl JsxHandlerNames {
         if self.event_handler_prefixes.is_empty() {
             return None;
         }
-        let (text, is_oxlint) = (cx.file().text(), cx.language().is_oxlint);
-        let start = match is_oxlint {
-            true => span.start + if cx.slice(span).starts_with(b"this.") { 5 } else { 0 },
+        let (text, tool) = (cx.file().text(), cx.language().tool());
+        let start = match tool {
+            Tool::Oxlint => span.start + if cx.slice(span).starts_with(b"this.") { 5 } else { 0 },
             // upstream strips whitespace first, and if there's no `this.` it removes everything up to the last `::`.
-            false => end_of_literal(text, span.start, b"this.", is_oxlint)
+            Tool::Eslint => end_of_literal(text, span.start, b"this.", tool)
                 .filter(|end| *end <= span.end)
                 .or_else(|| self.last_match_end(b':', span, cx))
                 .unwrap_or(span.start),
         };
         let is_name_at = |prefixes: &[Box<[u8]>], at: u32| {
-            end_of_handler_name_start(prefixes, text, at, is_oxlint).is_some_and(|end| end <= span.end)
+            end_of_handler_name_start(prefixes, text, at, tool).is_some_and(|end| end <= span.end)
         };
         // For upstream `props.onChange` is a valid name, whatever follows it.
         let is_props_handler_name = || {
-            end_of_literal(text, start, b"props.", is_oxlint)
+            end_of_literal(text, start, b"props.", tool)
                 .is_some_and(|at| is_name_at(&self.event_handler_prop_prefixes, at))
         };
         Some(
             is_name_at(&self.event_handler_prefixes, start)
-                || (!is_oxlint && is_props_handler_name())
+                || (tool == Tool::Eslint && is_props_handler_name())
                 || self.last_match_end(b'.', Span::new(start, span.end), cx).is_some(),
         )
     }
@@ -450,13 +450,13 @@ impl JsxHandlerNames {
     /// Calls `visit` with the offset of each `.` in `within` that's followed by a handler name, or each `:` followed by
     /// a `:`, and with the end of that match.
     fn for_each_match(&self, byte: u8, within: Span, file: &File, visit: &mut dyn FnMut(u32, u32)) {
-        let (text, is_oxlint) = (file.text(), file.language().is_oxlint);
+        let (text, tool) = (file.text(), file.language().tool());
         let (mut at, end) = (within.start as usize, within.end as usize);
         while let Some(found) = text.get(at..end).and_then(|rest| strings::index_of_char_usize(rest, byte)) {
             at += found + 1;
             let match_end = match byte {
-                b'.' => end_of_handler_name_start(&self.event_handler_prefixes, text, at as u32, is_oxlint),
-                _ => end_of_literal(text, at as u32, b":", is_oxlint),
+                b'.' => end_of_handler_name_start(&self.event_handler_prefixes, text, at as u32, tool),
+                _ => end_of_literal(text, at as u32, b":", tool),
             };
             if let Some(match_end) = match_end {
                 visit(at as u32 - 1, match_end);
@@ -465,9 +465,9 @@ impl JsxHandlerNames {
     }
 
     /// For `<a.b.c.d>` the name that's compared is `a.c.d`, as in oxlint.
-    fn is_ignored_component(&self, jsx: Jsx, is_oxlint: bool) -> bool {
+    fn is_ignored_component(&self, jsx: Jsx, tool: Tool) -> bool {
         // upstream uses minimatch, which throws on what upstream passes it for `<a.b>` and `<a:b>`.
-        if !is_oxlint {
+        if tool == Tool::Eslint {
             let name = get_jsx_element_name(jsx);
             let mut ignored = self.upstream_options.iter().flat_map(|it| &it.ignore_component_names);
             return strings::index_of_any(&name, b".:").is_none() && ignored.any(|it| it.matches(&name));
@@ -496,16 +496,16 @@ fn starts_with_upper(text: &[u8]) -> bool {
 }
 
 /// Returns the first non-whitespace character of `text` at or after `at`, and its end.
-fn next_character(text: &[u8], at: u32, is_oxlint: bool) -> Option<(&[u8], u32)> {
+fn next_character(text: &[u8], at: u32, tool: Tool) -> Option<(&[u8], u32)> {
     let mut at = at as usize;
     loop {
         let (c, size) = strings::wtf8_codepoint_at(text, at);
         let character = text.get(at..at + size).filter(|it| !it.is_empty())?;
         at += size;
         // oxlint uses Unicode's `White_Space`, upstream uses `\s`.
-        let is_blank = match is_oxlint {
-            true => char::from_u32(c).is_some_and(char::is_whitespace),
-            false => strings::is_js_whitespace(c),
+        let is_blank = match tool {
+            Tool::Oxlint => char::from_u32(c).is_some_and(char::is_whitespace),
+            Tool::Eslint => strings::is_js_whitespace(c),
         };
         if !is_blank {
             return Some((character, at as u32));
@@ -514,10 +514,10 @@ fn next_character(text: &[u8], at: u32, is_oxlint: bool) -> Option<(&[u8], u32)>
 }
 
 /// Returns where `literal` ends in the text starting at `from`, ignoring whitespace.
-fn end_of_literal(text: &[u8], from: u32, literal: &[u8], is_oxlint: bool) -> Option<u32> {
+fn end_of_literal(text: &[u8], from: u32, literal: &[u8], tool: Tool) -> Option<u32> {
     let (mut at, mut rest) = (from, literal);
     while !rest.is_empty() {
-        let (character, end) = next_character(text, at, is_oxlint)?;
+        let (character, end) = next_character(text, at, tool)?;
         rest = rest.strip_prefix(character)?;
         at = end;
     }
@@ -526,11 +526,11 @@ fn end_of_literal(text: &[u8], from: u32, literal: &[u8], is_oxlint: bool) -> Op
 
 /// Returns where the capital letter of `/^(handle)[0-9]*[A-Z]/` ends in the text starting at `from`, ignoring
 /// whitespace.
-fn end_of_handler_name_start(prefixes: &[Box<[u8]>], text: &[u8], from: u32, is_oxlint: bool) -> Option<u32> {
+fn end_of_handler_name_start(prefixes: &[Box<[u8]>], text: &[u8], from: u32, tool: Tool) -> Option<u32> {
     let end_with = |prefix: &[u8]| {
-        let mut at = end_of_literal(text, from, prefix, is_oxlint)?;
+        let mut at = end_of_literal(text, from, prefix, tool)?;
         loop {
-            let (character, end) = next_character(text, at, is_oxlint)?;
+            let (character, end) = next_character(text, at, tool)?;
             if !character.iter().all(u8::is_ascii_digit) {
                 return starts_with_upper(character).then_some(end);
             }
@@ -557,9 +557,9 @@ fn get_event_handler_name_from_static_member_expression(member_expr: Expr<'_>) -
 }
 
 /// Strips a leading `this.` and all whitespace.
-fn normalize_handler_name(s: &[u8], is_oxlint: bool) -> Vec<u8> {
+fn normalize_handler_name(s: &[u8], tool: Tool) -> Vec<u8> {
     // upstream: `.replace(/\s*/g, "").replace(/^this\.|.*::/, "")`
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         let name = strings::without_js_whitespace(s);
         let start = match name.starts_with(b"this.") {
             true => 5,

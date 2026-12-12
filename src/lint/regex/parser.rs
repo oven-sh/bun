@@ -2,6 +2,7 @@
 
 use super::ast::{Ast, Data, EscapeSet, Flags, ModifierFlags, NodeData, NodeId, Reference, Run};
 use super::validator::{self, Handler, Mode, Options, SyntaxError};
+use crate::regex::ast::LookaroundKind;
 use std::cell::OnceCell;
 
 /// `new RegExpParser(options).parseLiteral(source)`, `parseRegExpLiteral(source, options)`
@@ -482,9 +483,9 @@ impl Handler for Builder<'_> {
         self.set_parent(element, id);
     }
 
-    fn on_lookaround_assertion_enter(&mut self, start: u32, behind: bool, negate: bool) {
+    fn on_lookaround_assertion_enter(&mut self, start: u32, kind: LookaroundKind, negate: bool) {
         self.open(start, |alternatives| Data::Lookaround {
-            behind,
+            kind,
             negate,
             alternatives,
         });
@@ -494,7 +495,7 @@ impl Handler for Builder<'_> {
         &mut self,
         _start: u32,
         end: u32,
-        _behind: bool,
+        _kind: LookaroundKind,
         _negate: bool,
     ) {
         self.close(end);

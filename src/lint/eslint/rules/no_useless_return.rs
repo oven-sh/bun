@@ -603,7 +603,7 @@ impl Rule for NoUselessReturn {
         if !matches!(statement.as_return(), Some(None)) {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if Self::oxlint_is_useless(statement, &mut cx.state) {
                 self.report(statement, cx);
             }

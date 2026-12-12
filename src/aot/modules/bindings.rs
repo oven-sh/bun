@@ -57,7 +57,7 @@ pub struct AnswerMember {
 pub struct AccessedModule {
     pub module: ModuleRef,
     pub name: Atom,
-    pub is_imported: bool,
+    pub request_kind: ModuleRequestKind,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

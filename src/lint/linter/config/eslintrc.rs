@@ -19,6 +19,7 @@ use super::{Config, ConfigObject, eslint8, presets};
 use crate::context::Severity;
 use crate::js_plugin;
 use crate::language::Global;
+use crate::linter::directives::CommentKind;
 use crate::linter::message::{RuleId, write_js_string};
 use crate::linter::registry::{Registry, parse_rule_id};
 use crate::linter::resolved::{ConfiguredRule, ResolvedConfig, find_js_rule};
@@ -777,6 +778,13 @@ struct Criterion {
     is_from_bunfig: bool,
 }
 
+/// `type` of a `ConfigArrayElement`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementType {
+    Config,
+    ImplicitProcessor,
+}
+
 /// `ConfigArrayFactoryLoadingContext`
 #[derive(Clone)]
 struct Context<'c> {
@@ -790,7 +798,7 @@ struct Context<'c> {
     /// `pluginBasePath`
     plugins_from: &'c [u8],
     /// `type` is `"implicit-processor"`.
-    is_implicit_processor: bool,
+    kind: ElementType,
     /// The criteria of the enclosing overrides. All of them have to match.
     criteria: Vec<Criterion>,
 }
@@ -880,7 +888,7 @@ struct Element<'c> {
     base_path: &'c [u8],
     criteria: Vec<Criterion>,
     /// `type` is `"config"`.
-    is_config: bool,
+    kind: ElementType,
     root: Option<bool>,
     env: Option<Json>,
     globals: Option<Json>,
@@ -1256,7 +1264,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                     &mut config,
                     &Context {
                         name,
-                        is_implicit_processor: true,
+                        kind: ElementType::ImplicitProcessor,
                         ..context.clone()
                     },
                 )?;
@@ -1292,7 +1300,7 @@ impl<'c> Legacy<'_, '_, 'c> {
             name: context.name.clone(),
             base_path: context.base_path,
             criteria: context.criteria.clone(),
-            is_config: !context.is_implicit_processor,
+            kind: context.kind,
             root,
             env: part(b"env"),
             globals: part(b"globals"),
@@ -1334,7 +1342,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                 entry: &file.path,
                 base_path: &file.base_path,
                 plugins_from: given.unwrap_or_else(|| paths::dirname(&file.path)),
-                is_implicit_processor: false,
+                kind: ElementType::Config,
                 criteria: Vec::new(),
             },
         )
@@ -1688,7 +1696,7 @@ impl<'c> Legacy<'_, '_, 'c> {
             return Ok(());
         }
         // `isAdditionalTargetPath`, which isn't used with `--ext`.
-        let adds_targets = element.is_config
+        let adds_targets = element.kind == ElementType::Config
             && self.options.extensions.is_none()
             && !element.criteria.iter().any(|it| it.ends_with_wildcard);
         let mut read = self.object(object(flat), &element.criteria, element.base_path)?;
@@ -2076,11 +2084,10 @@ impl Eslint8 {
     }
 
     /// ESLint's message about a comment that starts with `label` when `noInlineConfig` is on.
-    pub(crate) fn no_inline_config_message(&self, label: &[u8], is_block: bool) -> Vec<u8> {
-        let (open, close): (&[u8], &[u8]) = if is_block {
-            (b"/*", b"*/")
-        } else {
-            (b"//", b"")
+    pub(crate) fn no_inline_config_message(&self, label: &[u8], kind: CommentKind) -> Vec<u8> {
+        let (open, close): (&[u8], &[u8]) = match kind {
+            CommentKind::Block => (b"/*", b"*/"),
+            CommentKind::Line => (b"//", b""),
         };
         let name = match &self.name_of_no_inline_config[..] {
             b"" => Vec::new(),

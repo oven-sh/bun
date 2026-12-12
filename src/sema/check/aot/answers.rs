@@ -1,5 +1,5 @@
 use crate::atom::Atom;
-use crate::hir::{ClassId, ExprId, FnId, MemberId, ParamId, TypeParamId};
+use crate::hir::{ClassId, ClassSide, ExprId, FnId, MemberId, ParamId, TypeParamId};
 use crate::program::{FileId, Sym};
 use crate::types::{EnumValue, SigId, TypeId};
 
@@ -372,7 +372,7 @@ pub struct ClassMember {
     pub kind: ObjectMemberKind,
     pub source: ClassMemberSource,
     pub types: PositionTypes,
-    pub is_static: bool,
+    pub side: ClassSide,
     pub is_optional: bool,
     pub is_made_at_birth: bool,
     /// The text defines something under the name on the prototype: it may be an accessor.

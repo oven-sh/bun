@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use bun_core::strings::{contains, index_of_any, split};
 use bun_sema::atom::{Atom, Interner, known};
+use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
     ArenaFew, BinOp, CallId, Chain, ExprId, ExprKind, File, FileBuilder, FnBody, FnId, FnKind,
@@ -106,9 +107,9 @@ fn find_evaluating_calls(hir: &File<'_>) -> Vec<EvaluatingCall> {
     let mut found: Vec<(u32, CallId, EvaluatingKind)> = Vec::new();
     let names_of_eval = find_names_of_eval(hir);
     for expression in hir.exprs.iter() {
-        let (call, is_new) = match expression.kind {
-            ExprKind::Call(call) => (call, false),
-            ExprKind::New(call) => (call, true),
+        let (call, invocation) = match expression.kind {
+            ExprKind::Call(call) => (call, SignatureKind::Call),
+            ExprKind::New(call) => (call, SignatureKind::Construct),
             _ => continue,
         };
         if hir[call].chain != Chain::No || hir[call].args.is_empty() {
@@ -116,16 +117,18 @@ fn find_evaluating_calls(hir: &File<'_>) -> Vec<EvaluatingCall> {
         }
         let callee = hir.skip_type_assertions(hir[call].callee);
         match hir[callee].kind {
-            ExprKind::Ident(known::eval) if !is_new => {
+            ExprKind::Ident(known::eval) if invocation == SignatureKind::Call => {
                 found.push((expression.pos, call, EvaluatingKind::DirectEval));
             }
             ExprKind::Ident(known::Function) => {
                 found.push((expression.pos, call, EvaluatingKind::Function));
             }
-            ExprKind::Ident(name) if !is_new && names_of_eval.contains(&name) => {
+            ExprKind::Ident(name)
+                if invocation == SignatureKind::Call && names_of_eval.contains(&name) =>
+            {
                 found.push((expression.pos, call, EvaluatingKind::IndirectEval));
             }
-            _ if !is_new && is_indirect_eval(hir, callee) => {
+            _ if invocation == SignatureKind::Call && is_indirect_eval(hir, callee) => {
                 found.push((expression.pos, call, EvaluatingKind::IndirectEval));
             }
             _ => {}

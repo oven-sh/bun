@@ -20,6 +20,16 @@ use bun_semver::{
     self as semver, ExternalString, String as SemverString, Version as SemverVersion,
 };
 
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is a warning.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
+
 // ─── Identity / sentinel ──────────────────────────────────────────────────
 
 pub type PackageID = u32;

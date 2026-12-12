@@ -13,6 +13,7 @@ use bun_jsc::{
 };
 
 use bun_lsquic_sys::{self as lsquic, PathAddr};
+use bun_uws::TlsRole;
 
 use super::callbacks;
 use super::endpoint::{Engine, MS_PER_SEC, QuicEndpoint, alloc_exposed_array_buffer};
@@ -601,7 +602,9 @@ impl QuicSession {
         Ok(())
     }
     pub(super) fn is_server(&self) -> bool {
-        self.engine.as_ref().is_some_and(|engine| engine.is_server)
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.role == TlsRole::Server)
     }
     /// Returns true if lsquic frames this session's streams as HTTP/3.
     pub(super) fn is_http(&self) -> bool {

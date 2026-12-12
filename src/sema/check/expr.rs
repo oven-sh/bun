@@ -1,15 +1,17 @@
 //! Computes expression types.
 
-use super::call::{AllowMembers, SignatureKind};
+use super::call::AllowMembers;
 use super::errors::{both_are_bigint_like, can_be_equal, can_be_ordered, may_be_added};
 use super::errors_operators::{
     check_instance_of_expression, check_satisfies, is_literal_expression_of_object,
     language_version,
 };
 use super::infer::Inference;
+use super::services::SignatureKind;
 use super::shape::{Access, Found, FoundProperty, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
+use crate::check::errors_jsx::JsxFactory;
 use crate::util::SharedSort;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
@@ -336,7 +338,14 @@ impl<'p, 's> Checker<'p, 's> {
         });
         self.expression_without_query = outer_expression;
         match instantiated {
-            Some(instantiated) => self.type_of_signature(instantiated, construct),
+            Some(instantiated) => self.type_of_signature(
+                instantiated,
+                if construct {
+                    SignatureKind::Construct
+                } else {
+                    SignatureKind::Call
+                },
+            ),
             None => ty,
         }
     }
@@ -2690,7 +2699,7 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     let source = self.global_ref_checked(known::AbstractModuleSource, &[]);
                     let node = self.span_of_expr(file, e);
-                    return self.create_promise_return_type(node, true, source);
+                    return self.create_promise_return_type(node, PromiseSite::ImportCall, source);
                 }
                 self.type_of_import_call(file, e, specifier)
             }
@@ -2769,7 +2778,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // An unresolved module is an error, so the result is compatible with anything.
         let Some(module) = module else {
-            return self.create_promise_return_type(node, true, TypeId::ANY);
+            return self.create_promise_return_type(node, PromiseSite::ImportCall, TypeId::ANY);
         };
         // The value of `export =`, if the module has one.
         let value = self.resolve_external_module_symbol(module);
@@ -2819,7 +2828,7 @@ impl<'p, 's> Checker<'p, 's> {
                 });
             }
         }
-        self.create_promise_return_type(node, true, ty)
+        self.create_promise_return_type(node, PromiseSite::ImportCall, ty)
     }
 
     /// `resolveExternalModule` for the specifier `spec` of an `import()` of `file`, resolved in `mode`. `options` is the
@@ -7112,12 +7121,16 @@ impl<'p, 's> Checker<'p, 's> {
         {
             Some(module) => files.module_export(module, known::JSX),
             None => {
-                let is_opening_fragment = hir.kind(location) == Kind::JsxOpeningFragment;
+                let factory = if hir.kind(location) == Kind::JsxOpeningFragment {
+                    JsxFactory::Fragment
+                } else {
+                    JsxFactory::Element
+                };
                 let name = super::errors_jsx::jsx_namespace(
                     self.module_options(file),
                     self.atoms(),
                     hir,
-                    is_opening_fragment,
+                    factory,
                 );
                 let scope = match hir.data(location.row()) {
                     NodeData::Expr(element) => self.bound(file).expr_scope.get(&element).copied(),

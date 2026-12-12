@@ -1,6 +1,7 @@
 use crate::lockfile::package::PackageColumns as _;
 use bun_collections::HashMap;
 use bun_core::Output;
+use bun_install_types::resolver_hooks::Requirement;
 
 use crate::DependencyID;
 use crate::NetworkTask;
@@ -45,7 +46,7 @@ impl From<StartManifestTaskError> for crate::Error {
 fn start_manifest_task(
     manager: &mut PackageManager,
     pkg_name: &[u8],
-    is_required: bool,
+    requirement: Requirement,
     needs_extended_manifest: bool,
 ) -> Result<(), StartManifestTaskError> {
     // best-effort metadata backfill: nothing to do without the network
@@ -53,7 +54,7 @@ fn start_manifest_task(
         return Ok(());
     }
     let task_id = Task::Id::for_manifest(pkg_name);
-    if manager.has_created_network_task(task_id, is_required) {
+    if manager.has_created_network_task(task_id, requirement) {
         return Ok(());
     }
     if manager.options.log_level.show_progress() {
@@ -66,7 +67,7 @@ fn start_manifest_task(
         pkg_name,
         manager.scope_for_package_name(pkg_name),
         None,
-        !is_required,
+        requirement,
         needs_extended_manifest,
     )?;
 
@@ -181,7 +182,7 @@ pub fn populate_manifest_cache(
                         // slice (`pkg_name_slice`) stays valid.
                         unsafe { &mut *manager_ptr },
                         pkg_name_slice,
-                        false,
+                        Requirement::Optional,
                         needs_extended_manifest,
                     )?;
                 }
@@ -235,7 +236,11 @@ pub fn populate_manifest_cache(
                             // `package_name` stays valid.
                             unsafe { &mut *manager_ptr },
                             package_name,
-                            dep.behavior.is_required(),
+                            if dep.behavior.is_required() {
+                                Requirement::Required
+                            } else {
+                                Requirement::Optional
+                            },
                             needs_extended_manifest,
                         )?;
 
@@ -268,7 +273,7 @@ pub fn populate_manifest_cache(
                         // SAFETY: SRW root; `start_manifest_task` never mutates `lockfile`, so `package_name` stays valid.
                         unsafe { &mut *manager_ptr },
                         package_name,
-                        false,
+                        Requirement::Optional,
                         needs_extended_manifest,
                     )?;
                     // SAFETY: SRW root; network-queue flush does not mutate `lockfile`.

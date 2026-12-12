@@ -11,7 +11,7 @@ use super::runtime_value::{emit_module_value, find_module_value};
 use super::{ModuleRoots, file_scope};
 use crate::ir::generated::{
     ColumnAdjustment, Function, FunctionFlags, FunctionKind, FunctionSyntax, ImportPhase,
-    ModuleInstance, ModuleLink, SourcePositions,
+    ModuleInstance, ModuleLink, ModuleRequestKind, SourcePositions,
 };
 use crate::ir::{FunctionId, FunctionKey, ModuleId, TypeTable, ValueId, VariableKey};
 use crate::lower::fragment::{AppendedText, ModuleFragment};
@@ -214,7 +214,7 @@ impl FileLowering<'_, '_, '_, '_> {
             },
         );
         if let Some(failure) = load_failure {
-            lowering.emit_module_failure(failure, false);
+            lowering.emit_module_failure(failure, ModuleRequestKind::Import);
         }
         lowering.store_namespaces_found_by_loader();
         lowering.initialize_path_variables();

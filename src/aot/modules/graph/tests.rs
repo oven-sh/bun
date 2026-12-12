@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::generated::ModuleRequestKind;
 use crate::modules::order::OrderParts;
 use crate::modules::testing::{file_named, member_named, symbol_named, with_graph};
 use crate::modules::{
@@ -422,7 +423,7 @@ fn member_binding_is_found_by_expression() {
     let imported_from = |file| AccessedModule {
         module: file_module(file),
         name: known::default,
-        is_imported: true,
+        request_kind: ModuleRequestKind::Import,
     };
     let first = FileRow {
         members: vec![
@@ -450,15 +451,18 @@ fn member_binding_is_found_by_expression() {
 
 #[test]
 fn required_member_of_commonjs_file_has_no_member_binding() {
-    let accessed = |is_imported| AccessedModule {
+    let accessed = |request_kind| AccessedModule {
         module: file_module(1),
         name: known::default,
-        is_imported,
+        request_kind,
     };
     let binding = ImportBinding::Synthetic(SyntheticExportId(0));
     let importer = FileRow {
         members: vec![(ExprId(3), binding), (ExprId(7), binding)],
-        accessed: vec![(ExprId(3), accessed(true)), (ExprId(7), accessed(false))],
+        accessed: vec![
+            (ExprId(3), accessed(ModuleRequestKind::Import)),
+            (ExprId(7), accessed(ModuleRequestKind::Require)),
+        ],
         ..source_text_file(FileId(0))
     };
     let exporter = FileRow {

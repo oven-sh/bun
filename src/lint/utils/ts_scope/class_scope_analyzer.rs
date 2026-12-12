@@ -428,6 +428,13 @@ struct Analyzer<'a> {
     scopes: Vec<ThisScope>,
 }
 
+/// What a reference to a member counts as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
 impl<'a> Analyzer<'a> {
     fn scope(&self, scope: u32) -> Option<&ThisScope> {
         self.scopes.get(scope as usize)
@@ -574,11 +581,11 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn count_reference(&mut self, member: usize, is_write: bool) {
+    fn count_reference(&mut self, member: usize, access: Access) {
         if let Some(member) = self.usage.members.get_mut(member) {
-            match is_write {
-                true => member.write_count += 1,
-                false => member.read_count += 1,
+            match access {
+                Access::Write => member.write_count += 1,
+                Access::Read => member.read_count += 1,
             }
         }
     }
@@ -597,7 +604,14 @@ impl<'a> Analyzer<'a> {
                 },
             )
         {
-            self.count_reference(member, is_write_only_usage(node));
+            self.count_reference(
+                member,
+                if is_write_only_usage(node) {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+            );
         }
     }
 
@@ -619,7 +633,14 @@ impl<'a> Analyzer<'a> {
             find(false).or_else(|| find(true))
         });
         if let Some(member) = member {
-            self.count_reference(member, parent.is_some_and(is_write_only_usage));
+            self.count_reference(
+                member,
+                if parent.is_some_and(is_write_only_usage) {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+            );
         }
     }
 
@@ -641,7 +662,7 @@ impl<'a> Analyzer<'a> {
                     },
                 )
             {
-                self.count_reference(member, false);
+                self.count_reference(member, Access::Read);
             }
         }
     }

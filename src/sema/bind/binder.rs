@@ -5,6 +5,14 @@ use bun_sort::SortByNumber;
 
 mod runtime_hooks;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelKind {
+    /// `FlowFlagsBranchLabel`
+    Branch,
+    /// `FlowFlagsLoopLabel`
+    Loop,
+}
+
 /// A label while the file is being bound.
 struct Label {
     /// Its antecedents.
@@ -15,7 +23,7 @@ struct Label {
     indexed_edges: u32,
     /// Its flow node, created once something follows it.
     node: FlowId,
-    is_loop: bool,
+    kind: LabelKind,
 }
 
 /// A scope's names, or a symbol's exports or members, while the file is being bound. Most tables
@@ -383,6 +391,12 @@ struct InstanceStates {
     /// The query reached a module that was `InProgress`.
     reached_in_progress: bool,
     ran_out_of_stack: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    Break,
+    Continue,
 }
 
 impl<'f, 's> Binder<'f, 's> {
@@ -1131,23 +1145,23 @@ impl<'f, 's> Binder<'f, 's> {
         FlowId(self.b.flow.len() as u32 - 1)
     }
 
-    fn new_label(&mut self, is_loop: bool) -> FlowId {
+    fn new_label(&mut self, kind: LabelKind) -> FlowId {
         self.label_edges.push(Label {
             edges: Default::default(),
             highest_edge: FlowId(0),
             indexed_edges: 0,
             node: FlowId::NONE,
-            is_loop,
+            kind,
         });
         FlowId(PENDING | (self.label_edges.len() as u32 - 1))
     }
 
     fn branch_label(&mut self) -> FlowId {
-        self.new_label(false)
+        self.new_label(LabelKind::Branch)
     }
 
     fn loop_label(&mut self) -> FlowId {
-        self.new_label(true)
+        self.new_label(LabelKind::Loop)
     }
 
     /// Index of `label` in `label_edges`.
@@ -1160,11 +1174,12 @@ impl<'f, 's> Binder<'f, 's> {
         let at = self.edges_of(label);
         if self.label_edges[at].node.is_none() {
             let (start, len) = (at as u32, 0);
-            self.label_edges[at].node = self.new_flow(if self.label_edges[at].is_loop {
-                Flow::Loop { start, len }
-            } else {
-                Flow::Label { start, len }
-            });
+            self.label_edges[at].node =
+                self.new_flow(if self.label_edges[at].kind == LabelKind::Loop {
+                    Flow::Loop { start, len }
+                } else {
+                    Flow::Label { start, len }
+                });
         }
         self.label_edges[at].node
     }
@@ -2866,8 +2881,8 @@ impl<'f, 's> Binder<'f, 's> {
                 handler,
                 finalizer,
             } => self.try_stmt(id, block, param, handler, finalizer),
-            StmtKind::Break(label) => self.jump(label, false),
-            StmtKind::Continue(label) => self.jump(label, true),
+            StmtKind::Break(label) => self.jump(label, Jump::Break),
+            StmtKind::Continue(label) => self.jump(label, Jump::Continue),
             StmtKind::Labeled { label, body } => {
                 // `bindChildren`: nothing is reported for an unreachable labeled statement.
                 let is_reached = self.flow != UNREACHABLE;
@@ -3007,7 +3022,7 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `bindBreakOrContinueStatement`
-    fn jump(&mut self, label: Atom, is_continue: bool) {
+    fn jump(&mut self, label: Atom, kind: Jump) {
         // `bindChildren`: an unreachable statement is ignored and doesn't count as a use of the
         // label.
         if self.flow == UNREACHABLE {
@@ -3020,9 +3035,12 @@ impl<'f, 's> Binder<'f, 's> {
                 .find(|l| l.0 == label)
                 .map_or(FlowId::NONE, |l| {
                     l.3 = true;
-                    if is_continue { l.2 } else { l.1 }
+                    match kind {
+                        Jump::Continue => l.2,
+                        Jump::Break => l.1,
+                    }
                 })
-        } else if is_continue {
+        } else if kind == Jump::Continue {
             self.continue_target
         } else {
             self.break_target

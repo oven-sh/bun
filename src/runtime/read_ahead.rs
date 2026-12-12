@@ -17,7 +17,7 @@ use bun_collections::HashMap;
 use bun_core::{MutableString, String, strings};
 use bun_js_parser::lower::defer_requires::{LOADS, has_react_compiler, is_in_known_package};
 use bun_js_printer::{BufferPrinter, BufferWriter};
-use bun_jsc::resolved_source::{Bytecode, PrintedAst, Tag};
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem, PrintedAst, Tag};
 use bun_jsc::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use bun_jsc::virtual_machine::{SharedResolution, VirtualMachine};
 use bun_jsc::{JSGlobalObject, ResolvedSource};
@@ -367,9 +367,9 @@ impl Module {
 
     fn compile(&self, path: &[u8]) {
         let (code, depth) = (self.code.byte_slice(), self.announce_bytecode());
-        let format = match self.printed.is_commonjs_module {
-            true => Format::Cjs,
-            false => Format::Esm,
+        let format = match self.printed.system {
+            ModuleSystem::CommonJs => Format::Cjs,
+            ModuleSystem::Esm => Format::Esm,
         };
         let url = String::clone_utf8(path);
         let bytecode = bun_jsc::cached_bytecode::generate(format, code, &url, depth);
@@ -531,7 +531,17 @@ impl ReadAhead {
         {
             return None;
         }
-        let shared = || SharedResolution::new(directory, specifier, kind == b'i');
+        let shared = || {
+            SharedResolution::new(
+                directory,
+                specifier,
+                if kind == b'i' {
+                    ModuleSystem::Esm
+                } else {
+                    ModuleSystem::CommonJs
+                },
+            )
+        };
         if shared().get().is_none() {
             // The resolver parses into these.
             bun_ast::initialize_store_or_reset();
@@ -656,7 +666,11 @@ fn transpile(
     let (mut code, printed, mappings) = match cache.entry.take() {
         Some(mut entry) => (
             core::mem::take(&mut entry.output_code),
-            PrintedAst::cached(entry.metadata.module_type == CacheModuleType::Cjs),
+            PrintedAst::cached(if entry.metadata.module_type == CacheModuleType::Cjs {
+                ModuleSystem::CommonJs
+            } else {
+                ModuleSystem::Esm
+            }),
             core::mem::take(&mut entry.sourcemap).into_vec(),
         ),
         None => {

@@ -16,7 +16,7 @@ use crate::js::utils::string::{
 };
 use crate::options::{QuoteProperties, QuoteStyle};
 use crate::syntax_error::{Message, SyntaxError as Reason};
-use crate::text::{is_next_line_empty, make_string};
+use crate::text::{CommentKind, is_next_line_empty, make_string};
 use bun_highway::index_of_interesting_character_in_string_literal;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -117,7 +117,7 @@ impl Owner {
 pub(super) struct Comment {
     pub(super) start: u32,
     pub(super) end: u32,
-    pub(super) is_block: bool,
+    pub(super) kind: CommentKind,
     /// The innermost node that contains it.
     pub(super) enclosing: Owner,
     /// That node's children before and after it.
@@ -363,7 +363,7 @@ impl Reader<'_, '_> {
     fn comment(&mut self, enclosing: Owner, preceding: Owner) -> Result<()> {
         let start = self.at;
         let rest = self.text.get(start + 2..).unwrap_or_default();
-        let (len, is_block) = match self.text.get(start + 1) {
+        let (len, kind) = match self.text.get(start + 1) {
             Some(b'/') => {
                 let mut len =
                     bun_core::strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len());
@@ -374,12 +374,12 @@ impl Reader<'_, '_> {
                 {
                     len = separator;
                 }
-                (len, false)
+                (len, CommentKind::Line)
             }
             Some(b'*') => {
                 let len = bun_core::strings::index_of(rest, b"*/").ok_or(SyntaxError)? + 2;
                 self.line_breaks += bun_core::strings::count_char(&rest[..len], b'\n') as u32;
-                (len, true)
+                (len, CommentKind::Block)
             }
             _ => return Err(SyntaxError),
         };
@@ -387,7 +387,7 @@ impl Reader<'_, '_> {
         self.tree.comments.push(Comment {
             start: start as u32,
             end: self.at as u32,
-            is_block,
+            kind,
             enclosing,
             preceding,
             following: Owner::NONE,

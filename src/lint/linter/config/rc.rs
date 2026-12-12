@@ -491,6 +491,14 @@ fn printed_patterns(json: &Json, key: &[u8]) -> Option<Json> {
     Some(Json::Array(printed.map(Json::String).collect()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileRole {
+    /// The file that the config is built from.
+    Root,
+    /// A file that another one extends.
+    Extended,
+}
+
 impl Rc<'_, '_> {
     /// Builds `languageOptions` from `env`, `globals`, `parser` and `parserOptions`.
     fn language_options(&self, json: &Json) -> Json {
@@ -666,7 +674,7 @@ impl Rc<'_, '_> {
         &mut self,
         json: &Json,
         directory: &[u8],
-        is_extended: bool,
+        role: FileRole,
     ) -> Result<Vec<WrittenRule>, ConfigError> {
         if json.as_object().is_none() {
             return Err(ConfigError::new(&[b"Unexpected non-object config."]));
@@ -674,7 +682,7 @@ impl Rc<'_, '_> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
             return Err(ConfigError::new(&[b"Too many levels of \"extends\"."]));
         }
-        if is_extended {
+        if role == FileRole::Extended {
             shape::check(json)?;
         }
         // A plugin that an override lists is available everywhere.
@@ -695,7 +703,7 @@ impl Rc<'_, '_> {
         for extended in extends {
             // An object that an `oxlint.config.ts` imported.
             if extended.as_object().is_some() {
-                extended_rules.push(self.file(extended, directory, true)?);
+                extended_rules.push(self.file(extended, directory, FileRole::Extended)?);
                 continue;
             }
             let Some(name) = extended.as_str() else {
@@ -724,7 +732,7 @@ impl Rc<'_, '_> {
                 ]));
             };
             let file = paths::resolve(directory, &portable);
-            let read = self.file(&extended, paths::dirname(&file), true);
+            let read = self.file(&extended, paths::dirname(&file), FileRole::Extended);
             extended_rules.push(read.map_err(|error| {
                 ConfigError::new(&[
                     b"invalid config file ",
@@ -772,7 +780,7 @@ impl Rc<'_, '_> {
         self.file_plugins.extend_from_slice(&plugins);
         self.plugins.extend_from_slice(&plugins);
         // All patterns are relative to the extending file.
-        let is_root_file = !is_extended;
+        let is_root_file = role == FileRole::Root;
 
         let ignore_patterns = strings_of(json.get(b"ignorePatterns"));
         if !ignore_patterns.is_empty() && is_root_file {
@@ -831,11 +839,11 @@ impl Rc<'_, '_> {
         let rules = extended.fold(written_rules(json), merged);
         // All files' plugins are on, or oxlint's defaults if no file lists any.
         let on = self.named_plugins.clone().unwrap_or(plugins);
-        if !is_extended {
+        if role == FileRole::Root {
             let rule_entries: Vec<_> = (rules.iter().map(|it| (&it.id[..], &it.setting))).collect();
             self.reject_invalid_options(&rule_entries, &on)?;
         }
-        if is_merged && !is_extended {
+        if is_merged && role == FileRole::Root {
             self.apply_later_aliases(&rules)?;
         }
 
@@ -875,7 +883,7 @@ impl Rc<'_, '_> {
             self.overrides.push((object, plugins));
         }
         // One override at a time, starting with those of the extended files.
-        if !is_extended {
+        if role == FileRole::Root {
             for (override_entries, plugins) in &self.override_rules {
                 let rule_entries: Vec<_> = override_entries
                     .iter()
@@ -1271,7 +1279,7 @@ impl Config {
         // A placeholder for the categories' rules, which are only known once all files are read.
         let categories_at = rc.reader.objects.len();
         rc.reader.objects.push(ConfigObject::default());
-        rc.file(json, &base_path, false)?;
+        rc.file(json, &base_path, FileRole::Root)?;
         rc.reader.objects[categories_at].rules =
             rc.category_rules(&rc.categories, &|it| rc.has_plugin(it));
         rc.reader.objects[categories_at].without_rules =

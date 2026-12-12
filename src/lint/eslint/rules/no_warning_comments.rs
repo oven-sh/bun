@@ -212,7 +212,7 @@ impl Rule for NoWarningComments {
             }
             let display = comment_to_display(value);
             // oxlint reports a comment only once.
-            let count = if cx.language().is_oxlint { 1 } else { usize::MAX };
+            let count = if cx.language().is_oxlint() { 1 } else { usize::MAX };
             for term in matches.take(count) {
                 cx.report(comment, UNEXPECTED_COMMENT)
                     .data("matchedTerm", term.text.clone())

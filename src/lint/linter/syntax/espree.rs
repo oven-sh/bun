@@ -154,12 +154,19 @@ fn is_module_syntax(statement: &Stmt) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommonJsExtension {
+    Cjs,
+    /// `import` and `export` are allowed, and compile to `require` and `exports`.
+    Cts,
+}
+
 /// oxlint's parser errors for module-only syntax in a file whose extension makes it CommonJS. The parser continues
 /// after each one. `is_typescript` means `.cts`, where `import` and `export` are allowed and compile to `require` and
 /// `exports`.
 pub(super) fn module_syntax_in_commonjs<'a>(
     file: &'a File<'a>,
-    is_typescript: bool,
+    extension: CommonJsExtension,
 ) -> Vec<SyntaxError> {
     let tops = std::cell::RefCell::new(Tops::default());
     // oxc parses the parameters of a non-async arrow function in the enclosing context.
@@ -188,7 +195,7 @@ pub(super) fn module_syntax_in_commonjs<'a>(
     };
     let mut all = Vec::new();
     let statements = file.body().iter().filter(is_module_syntax);
-    for it in statements.filter(|_| !is_typescript) {
+    for it in statements.filter(|_| extension == CommonJsExtension::Cjs) {
         let start = it.span().start;
         let rest = file.text().get(start as usize..).unwrap_or_default();
         all.push(match rest.starts_with(b"import") {

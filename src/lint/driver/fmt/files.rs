@@ -4,7 +4,7 @@
 use super::Finished;
 use super::cli::Options;
 use super::config::{Configs, Flavor, Scope, oxc_glob, prettier_glob};
-use crate::gitignore::{self, Chain, GitIgnores};
+use crate::gitignore::{self, Chain, GitIgnores, IgnoreSyntax, Like};
 use crate::run::{Fatal, Pool};
 use crate::walk::{AwaitTurn, Worker, walk_and_work};
 use crate::{fs, paths};
@@ -12,6 +12,7 @@ use bun_collections::index_sort;
 use bun_core::strings;
 use bun_lint::glob::Picomatch;
 use bun_lint::linter::config::glob_error;
+use bun_lint::paths::PathKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_threading::Guarded;
 use std::cell::LazyCell;
@@ -540,10 +541,26 @@ impl Ignored {
             match options.pipes.read(&file) {
                 Ok(text) => files.extend(
                     match gitignore::root_of_exclude_file(&file, cwd) {
-                        Some(root) => gitignore::with_excludes(None, &root, &text, is_oxfmt),
-                        None => {
-                            gitignore::with_text(excludes, paths::dirname(&file), &text, is_oxfmt)
-                        }
+                        Some(root) => gitignore::with_excludes(
+                            None,
+                            &root,
+                            &text,
+                            if is_oxfmt {
+                                IgnoreSyntax::Oxc
+                            } else {
+                                IgnoreSyntax::Prettier
+                            },
+                        ),
+                        None => gitignore::with_text(
+                            excludes,
+                            paths::dirname(&file),
+                            &text,
+                            if is_oxfmt {
+                                IgnoreSyntax::Oxc
+                            } else {
+                                IgnoreSyntax::Prettier
+                            },
+                        ),
                     }
                     .map(Some),
                 ),
@@ -562,7 +579,19 @@ impl Ignored {
         ] {
             if !lines.is_empty() {
                 let lines = lines.join(&b"\n"[..]);
-                files.extend(gitignore::with_text(None, start, &lines, is_oxfmt).map(Some));
+                files.extend(
+                    gitignore::with_text(
+                        None,
+                        start,
+                        &lines,
+                        if is_oxfmt {
+                            IgnoreSyntax::Oxc
+                        } else {
+                            IgnoreSyntax::Prettier
+                        },
+                    )
+                    .map(Some),
+                );
             }
         }
         Ok(Ignored {
@@ -593,15 +622,15 @@ impl Ignored {
     }
 
     /// True for entries that `fast-glob` never visits.
-    fn is_never_visited(&self, path: &[u8], name: &[u8], is_directory: bool) -> bool {
-        (is_directory && self.directories.contains(&name)) || self.is_negated(path)
+    fn is_never_visited(&self, path: &[u8], name: &[u8], kind: PathKind) -> bool {
+        (kind == PathKind::Directory && self.directories.contains(&name)) || self.is_negated(path)
     }
 
     /// True if an ignore file matches an entry reached by walking its parent directories, none of which is ignored.
-    fn ignores_entry(&self, path: &[u8], is_directory: bool) -> bool {
+    fn ignores_entry(&self, path: &[u8], kind: PathKind) -> bool {
         self.files
             .iter()
-            .any(|chain| gitignore::is_ignored_in_search(chain, path, is_directory))
+            .any(|chain| gitignore::is_ignored_in_search(chain, path, kind))
     }
 
     /// Returns Git's ignore files that apply in `directory`, or `None` if they aren't read.
@@ -723,13 +752,33 @@ fn search(
         // Links are neither followed nor formatted.
         for entry in entries.iter().filter(|it| !it.is_link) {
             let path = paths::join(&directory.path, &entry.name);
-            if ignored.is_never_visited(&path, &entry.name, entry.is_directory) {
+            if ignored.is_never_visited(
+                &path,
+                &entry.name,
+                if entry.is_directory {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+            ) {
                 continue;
             }
             let relative = paths::relative(&ignored.cwd, &path);
-            if ignored.ignores_entry(&path, entry.is_directory)
-                || git.is_ignored(&path, entry.is_directory)
-            {
+            if ignored.ignores_entry(
+                &path,
+                if entry.is_directory {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+            ) || git.is_ignored(
+                &path,
+                if entry.is_directory {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+            ) {
                 if match entry.is_directory {
                     true => enters(&relative),
                     false => matches(&relative),
@@ -739,7 +788,15 @@ fn search(
                 continue;
             }
             let is_ignored_by_configuration = is_ignored_by_configuration
-                || gitignore::is_ignored(ignore_patterns, &path, entry.is_directory);
+                || gitignore::is_ignored(
+                    ignore_patterns,
+                    &path,
+                    if entry.is_directory {
+                        PathKind::Directory
+                    } else {
+                        PathKind::File
+                    },
+                );
             if entry.is_directory {
                 if enters(&relative) {
                     directories.push(Directory {
@@ -1061,7 +1118,8 @@ pub(crate) fn expand_as_oxfmt(
         if *kind == fs::Kind::Directory {
             let matches =
                 |relative: &[u8]| globs.is_empty() || globs.iter().any(|it| it.matches(relative));
-            let Some(git) = GitIgnores::for_search(path, true, || *are_all_in_repositories) else {
+            let Some(git) = GitIgnores::for_search(path, Like::Oxc, || *are_all_in_repositories)
+            else {
                 continue;
             };
             found.append(&mut search(

@@ -5903,7 +5903,7 @@ pub fn openat_windows_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> 
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub struct WindowsFileAttributes {
-    pub is_directory: bool,
+    pub kind: ExistsAtType,
     pub is_reparse_point: bool,
 }
 
@@ -5915,7 +5915,11 @@ pub fn get_file_attributes(path: &ZStr) -> Option<WindowsFileAttributes> {
     use bun_windows_sys::externs as w;
     let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?).ok()?;
     Some(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
+        kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ExistsAtType::Directory
+        } else {
+            ExistsAtType::File
+        },
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     })
 }
@@ -6012,7 +6016,11 @@ pub fn get_file_attributes_at(dir: Fd, sub: &ZStr) -> Maybe<WindowsFileAttribute
     use bun_windows_sys::externs as w;
     let dword = nt_query_attributes_at(dir, &nt_path(sub, Tag::access)?)?;
     Ok(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
+        kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ExistsAtType::Directory
+        } else {
+            ExistsAtType::File
+        },
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     })
 }

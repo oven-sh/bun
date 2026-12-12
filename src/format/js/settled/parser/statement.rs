@@ -1,5 +1,12 @@
 use super::*;
 
+/// The statement that a `{ a, b as c }` is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecifiersOf {
+    Export,
+    Import,
+}
+
 impl Parser<'_> {
     /// Replaces the tree with that of the next statement of the file.
     pub(in super::super) fn top_level_statement(&mut self, allows_directive: bool) -> P {
@@ -634,7 +641,7 @@ impl Parser<'_> {
                 require(self.eat_infix(T::As))?;
                 namespace = self.binding_name()?;
             } else {
-                specifiers = self.specifiers(true, flags)?;
+                specifiers = self.specifiers(SpecifiersOf::Import, flags)?;
                 self.odd_if(default != NONE && self.node(specifiers).len == 0);
             }
         }
@@ -643,7 +650,7 @@ impl Parser<'_> {
         self.end_with_attributes(K::Import, T::Unknown, flags, start, children)
     }
 
-    fn specifiers(&mut self, is_import: bool, outer_flags: u32) -> P {
+    fn specifiers(&mut self, owner: SpecifiersOf, outer_flags: u32) -> P {
         let (start, base) = (self.start(), self.list_base());
         require(self.token() == T::OpenBrace)?;
         self.pass_open_brace();
@@ -658,12 +665,12 @@ impl Parser<'_> {
             let token = p.token();
             let name = p.word()?;
             let alias = match p.eat_infix(T::As) {
-                true if is_import => p.binding_name()?,
+                true if owner == SpecifiersOf::Import => p.binding_name()?,
                 true => p.word()?,
                 false => NONE,
             };
             let is_binding = token.is_identifier() && token != T::Eval;
-            require(!is_import || alias != NONE || is_binding)?;
+            require(owner == SpecifiersOf::Export || alias != NONE || is_binding)?;
             Some(p.add(K::Specifier, token, flags, start, [name, alias, NONE, NONE]))
         })?;
         self.add_list(K::Specifiers, flags, start, base)
@@ -698,7 +705,7 @@ impl Parser<'_> {
             }
             T::OpenBrace => {
                 require(self.depth == 1)?;
-                let specifiers = self.specifiers(false, flags)?;
+                let specifiers = self.specifiers(SpecifiersOf::Export, flags)?;
                 let source = match self.token() {
                     T::From => self.source()?,
                     _ => NONE,

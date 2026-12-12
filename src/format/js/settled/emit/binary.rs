@@ -1,6 +1,7 @@
 //! Binary, logical, conditional and sequence expressions.
 
 use super::*;
+use crate::js::utils::conditional::Branch;
 
 pub(super) fn precedence(op: T) -> u8 {
     match op {
@@ -124,7 +125,7 @@ impl<'t> Emitter<'_, 't> {
         let node = self.node(parent);
         match node.kind {
             K::Prop if node.op == T::Ident => false,
-            K::Prop => node.op == T::Colon || self.is_oxfmt,
+            K::Prop => node.op == T::Colon || self.flavor == Flavor::Oxfmt,
             K::Assign => !node.has(flag::TARGET),
             K::Declarator | K::Field => true,
             _ => false,
@@ -341,10 +342,10 @@ impl<'t> Emitter<'_, 't> {
             if is_jsx_chain {
                 e.space();
                 e.keyword("?");
-                e.jsx_chain_expression(yes, false);
+                e.jsx_chain_expression(yes, Branch::Consequent);
                 e.space();
                 e.keyword(":");
-                return e.jsx_chain_expression(no, true);
+                return e.jsx_chain_expression(no, Branch::Alternate);
             }
             e.flush_trailing_comments(after_test);
             let tail = |e: &mut Self| e.consequent_and_alternate(node, yes, no);
@@ -408,7 +409,7 @@ impl<'t> Emitter<'_, 't> {
         branch(self, no, &[]);
     }
 
-    fn jsx_chain_expression(&mut self, id: Id, is_alternate: bool) {
+    fn jsx_chain_expression(&mut self, id: Id, branch: Branch) {
         let node = self.node(id);
         let is_conditional = node.kind == K::Cond;
         let write = |e: &mut Self| match is_conditional {
@@ -418,7 +419,7 @@ impl<'t> Emitter<'_, 't> {
         let is_bare = match node.kind {
             K::Ident => node.op == T::Undefined,
             K::Null => true,
-            _ => is_conditional && is_alternate,
+            _ => is_conditional && branch == Branch::Alternate,
         };
         if is_bare {
             return write(self);
@@ -454,7 +455,9 @@ impl<'t> Emitter<'_, 't> {
         match parent {
             K::Arrow => self.group(|e| e.soft_block_indent(inner)),
             K::Return | K::Throw => {
-                self.group(|e| e.soft_block_indent(|e| e.group_if(e.is_oxfmt, inner)));
+                self.group(|e| {
+                    e.soft_block_indent(|e| e.group_if(e.flavor == Flavor::Oxfmt, inner))
+                });
             }
             _ => self.group(inner),
         }

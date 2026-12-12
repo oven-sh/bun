@@ -1,6 +1,7 @@
 use core::ffi::c_ulong;
 
 use crate::Error;
+use crate::test_runner::bun_test::Flavor;
 use bun_collections::{StringArrayHashMap, StringHashMap};
 use bun_core::output as bun_output;
 use bun_core::printer as js_printer;
@@ -154,7 +155,7 @@ pub(crate) struct InlineSnapshotToWrite {
     pub(crate) start_indent: Option<Box<[u8]>>,
     /// owned (was: owned by Snapshots.allocator)
     pub(crate) end_indent: Option<Box<[u8]>>,
-    pub(crate) is_in_vitest_test: bool,
+    pub(crate) flavor: Flavor,
 }
 
 impl InlineSnapshotToWrite {
@@ -1028,7 +1029,7 @@ impl Snapshots {
                             // regular line. indent.
                             re_indented_string.extend_from_slice(start_indent);
                             if needs_more_spaces {
-                                let by_tab = ils.is_in_vitest_test && strings::contains_char(start_indent, b'\t');
+                                let by_tab = ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
                                 re_indented_string.extend_from_slice(if by_tab { b"\t" } else { b"  " });
                             }
                         }

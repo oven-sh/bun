@@ -5,7 +5,9 @@
 //! Apart from that, in an executable built with an order file every VM counts the function bodies it decodes by the
 //! region of the payload they are in (`bytecodeOrderStats()` of `bun:jsc`).
 
-use bun_bundler::bytecode_order::{self, CodeNames, RecordedFunction, RecordedSource, Recording};
+use bun_bundler::bytecode_order::{
+    self, CodeNames, Goal, RecordedFunction, RecordedSource, Recording,
+};
 use bun_core::ffi::FfiSlice;
 use bun_sort::SharedSort;
 
@@ -215,7 +217,7 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
         .zip(&chunks)
         .map(|(text, &(_, is_esm))| bytecode_order::Named::Chunk {
             text: text.slice(),
-            is_esm,
+            goal: if is_esm { Goal::Module } else { Goal::Script },
             chunk_paths: &chunk_paths,
         })
         .collect();
@@ -394,14 +396,14 @@ pub(crate) fn names_for_testing(
         .filter(|path| !path.is_empty())
         .collect();
     chunk_paths.shared_sort();
-    let chunk = |is_esm| bytecode_order::Named::Chunk {
+    let chunk = |goal| bytecode_order::Named::Chunk {
         text,
-        is_esm,
+        goal,
         chunk_paths: &chunk_paths,
     };
     let names = match kind {
-        BytecodeOrderTextKind::Module => chunk(true).names(),
-        BytecodeOrderTextKind::Script => chunk(false).names(),
+        BytecodeOrderTextKind::Module => chunk(Goal::Module).names(),
+        BytecodeOrderTextKind::Script => chunk(Goal::Script).names(),
         BytecodeOrderTextKind::Builtin => bytecode_order::Named::InternalModule(text).names(),
         // `text` is the specifier of one of this executable's internal modules, which are all ASCII.
         BytecodeOrderTextKind::Internal => {

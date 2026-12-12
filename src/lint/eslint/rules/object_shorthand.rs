@@ -94,7 +94,7 @@ fn is_redundant(prop: Prop) -> bool {
         return false;
     };
     // oxlint doesn't look into parentheses.
-    if is_proto_key(key) || value.file().language().is_oxlint && value.is_parenthesized() {
+    if is_proto_key(key) || value.file().language().is_oxlint() && value.is_parenthesized() {
         return false;
     }
     match value.kind() {
@@ -282,7 +282,7 @@ impl ObjectShorthand {
                 let name = name.as_deref();
                 // For oxlint, only an identifier key can name a constructor.
                 let can_be_constructor =
-                    !file.language().is_oxlint || matches!(key.kind(), KeyKind::Ident(_));
+                    !file.language().is_oxlint() || matches!(key.kind(), KeyKind::Ident(_));
                 if (self.ignores_constructors
                     && can_be_constructor
                     && name.is_some_and(is_constructor))
@@ -368,7 +368,7 @@ impl ObjectShorthand {
             }
             Finding::MethodShorthand(func) => {
                 // oxlint points at the function.
-                let location = if cx.language().is_oxlint {
+                let location = if cx.language().is_oxlint() {
                     value.span()
                 } else {
                     prop.span()

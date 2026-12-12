@@ -21,6 +21,7 @@ use bun_collections::index_sort::try_sort_slice_unstable_by;
 use bun_core::{self, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
     JsThread, Strong,
@@ -824,7 +825,7 @@ impl Contents {
                 },
                 permissions: permissions.or_else(|| (is_zip && is_directory).then_some(0o755)),
                 modified: match &blob {
-                    Some(blob) if is_zip && blob.is_jsdom_file.get() => {
+                    Some(blob) if is_zip && blob.interface.get() == BlobInterface::File => {
                         blob.last_modified.get() as i64
                     }
                     _ => now,
@@ -2104,7 +2105,7 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
     let map_ref = JSMap::from_js(&map).expect("a Map was just made");
     for entry in files {
         let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
-        blob.is_jsdom_file.set(true);
+        blob.interface.set(BlobInterface::File);
         blob.name.set(bun_core::String::clone_utf8(&entry.path));
         blob.last_modified.set(match entry.modified {
             Modified::Ms(ms) => ms,

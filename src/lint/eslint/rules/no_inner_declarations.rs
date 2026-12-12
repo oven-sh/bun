@@ -107,7 +107,7 @@ impl Rule for NoInnerDeclarations {
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.check_as_oxlint(statement, cx);
             return;
         }

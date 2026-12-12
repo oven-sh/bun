@@ -117,9 +117,9 @@ impl<'a> PluginModules<'a> {
         messages: &'a LoadMessages,
         in_memory_files: &'a [(Vec<u8>, Vec<u8>)],
     ) -> PluginModules<'a> {
-        let is_case_sensitive = disk.is_case_sensitive();
+        let case_sensitivity = disk.case_sensitivity();
         let in_memory_files = in_memory_files.iter().map(|(path, contents)| {
-            let path = to_path(&from_native(path), is_case_sensitive).into_owned();
+            let path = to_path(&from_native(path), case_sensitivity).into_owned();
             (path, contents.as_slice())
         });
         PluginModules {
@@ -471,7 +471,7 @@ impl<'a> PluginModules<'a> {
         if loader.is_javascript_like() {
             return self.disk.read(path);
         }
-        let in_memory_path = to_path(path, self.disk.is_case_sensitive());
+        let in_memory_path = to_path(path, self.disk.case_sensitivity());
         let bytes = match self.in_memory_files.get(&*in_memory_path) {
             Some(contents) => contents.to_vec(),
             None => read_file_bytes(path)?,

@@ -158,7 +158,7 @@ impl ArrayType {
             b"Array" => (false, false),
             b"ReadonlyArray" => (true, false),
             // oxlint doesn't handle `Readonly`.
-            b"Readonly" if cx.language().is_oxlint => return,
+            b"Readonly" if cx.language().is_oxlint() => return,
             b"Readonly" if args.first().is_some_and(|it| it.tag() == TypeTag::Array) => {
                 (true, true)
             }
@@ -171,7 +171,7 @@ impl ArrayType {
         };
         // oxlint treats `Array` as `Array<any>`.
         if args.is_empty()
-            && cx.language().is_oxlint
+            && cx.language().is_oxlint()
             && style != Style::Generic
             && !cx.file().is_javascript()
             && utils::estree_type_name(Node::Type(ty)) == "TSTypeReference"

@@ -14,6 +14,7 @@ use super::parser::{
     BLANK_AFTER, CONCISE, Kind, MUST_BREAK, Node, QUOTED, REWRITTEN, Tree, UNQUOTED,
 };
 use crate::FormatError;
+use crate::ir::element::PrintMode;
 use crate::ir::width::string_width;
 use crate::js::utils::number::format_trimmed_number;
 use crate::options::{IndentStyle, QuoteStyle};
@@ -25,7 +26,7 @@ struct Frame {
     end: u32,
     is_object: bool,
     /// It's on one line.
-    is_flat: bool,
+    mode: PrintMode,
     is_concise: bool,
     is_first: bool,
     /// An empty line follows the last property or element written.
@@ -92,17 +93,17 @@ pub(super) fn write(
         };
 
         // What comes before the property or element.
-        let mut is_flat = false;
+        let mut mode = PrintMode::Expanded;
         let mut rest = 0;
         let mut node = node;
         if let Some(frame) = frames.last_mut() {
-            is_flat = frame.is_flat;
+            mode = frame.mode;
             let is_first = std::mem::take(&mut frame.is_first);
             let is_after_blank = std::mem::take(&mut frame.is_after_blank);
             if !is_first {
                 writer.put(b",", 1);
             }
-            if is_flat {
+            if mode == PrintMode::Flat {
                 if !is_first || (frame.is_object && config.bracket_spacing) {
                     writer.put(b" ", 1);
                 }
@@ -169,19 +170,24 @@ pub(super) fn write(
             writer.put(if is_object { b"{}" } else { b"[]" }, 2);
             continue;
         }
-        let is_flat = is_flat
+        let mode = if mode == PrintMode::Flat
             || (node.width != MUST_BREAK
                 && writer
                     .column
                     .saturating_add(node.width)
                     .saturating_add(rest)
-                    <= config.print_width);
+                    <= config.print_width)
+        {
+            PrintMode::Flat
+        } else {
+            PrintMode::Expanded
+        };
         writer.put(if is_object { b"{" } else { b"[" }, 1);
-        writer.level += u32::from(!is_flat);
+        writer.level += u32::from(mode == PrintMode::Expanded);
         frames.push(Frame {
             end: node.next,
             is_object,
-            is_flat,
+            mode,
             is_concise: node.has(CONCISE),
             is_first: true,
             is_after_blank: false,
@@ -251,7 +257,7 @@ impl Writer<'_, '_> {
         if frame.is_after_hole && !self.config.is_stringify() {
             self.put(b",", 1);
         }
-        if frame.is_flat {
+        if frame.mode == PrintMode::Flat {
             if frame.is_object && self.config.bracket_spacing {
                 self.put(b" ", 1);
             }

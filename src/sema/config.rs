@@ -7,12 +7,12 @@ use crate::config_options::{Declaration, In, converted, is_enum, is_file_path, i
 use crate::content_mapper::{self, Mapper};
 use crate::json::{Json, TsConfigSourceFile};
 use crate::resolve::{
-    Host, Options, ancestors, basename, combine_paths, contains_path, displayed_path,
-    equate_string_case_insensitive, extra_supported_extensions, file_extension_is_one_of,
-    get_base_file_name, get_path_components, get_relative_path_from_directory,
-    is_refused_network_path, is_rooted_disk_path, is_same_path, join, known_extension,
-    parent_directory, remove_file_extension, root_length, supported_extensions, to_path,
-    typescript_path,
+    CaseSensitivity, Host, Options, ancestors, basename, combine_paths, contains_path,
+    displayed_path, equate_string_case_insensitive, extra_supported_extensions,
+    file_extension_is_one_of, get_base_file_name, get_path_components,
+    get_relative_path_from_directory, is_refused_network_path, is_rooted_disk_path, is_same_path,
+    join, known_extension, parent_directory, remove_file_extension, root_length,
+    supported_extensions, to_path, typescript_path,
 };
 use crate::session::Session;
 use crate::util::{FxHashSet, SharedSort};
@@ -199,12 +199,12 @@ impl Project {
     }
 
     fn roots_less(&self, host: &dyn Host, exclude: &[Vec<u8>]) -> Roots {
-        let case_sensitive = host.is_case_sensitive();
+        let case_sensitivity = host.case_sensitivity();
         let specs = self.options.include_specs.iter();
         let include: Vec<Vec<u8>> = specs.map(|it| it.1.clone()).collect();
         let base = join(b"", &self.base);
         let extra_extensions = extra_supported_extensions(host, &self.options);
-        let patterns = GlobMatcher::new(&include, exclude, &base, case_sensitive, Usage::Files);
+        let patterns = GlobMatcher::new(&include, exclude, &base, case_sensitivity, Usage::Files);
         let base: Vec<Vec<u8>> = (PathParts::split_directory(typescript_path(&base)).iter())
             .map(|it| it.to_vec())
             .collect();
@@ -225,7 +225,7 @@ impl Project {
             extension_groups: supported_extensions(&self.options),
             extra_extensions: extra_extensions.map(<[u8]>::to_vec).collect(),
             mapper_files: self.options.content_mapper_file_matcher.clone(),
-            case_sensitive,
+            case_sensitivity,
         }
     }
 
@@ -247,9 +247,9 @@ impl Project {
         } else if options.root_dir.is_empty() {
             join(&options.out_dir, basename(config))
         } else {
-            let is_case_sensitive = options.use_case_sensitive_file_names;
+            let case_sensitivity = options.case_sensitivity;
             let relative =
-                get_relative_path_from_directory(&options.root_dir, config, is_case_sensitive);
+                get_relative_path_from_directory(&options.root_dir, config, case_sensitivity);
             join(&options.out_dir, &relative)
         };
         name.extend_from_slice(b".tsbuildinfo");
@@ -275,7 +275,7 @@ pub struct Roots {
     extra_extensions: Vec<Vec<u8>>,
     /// `Options::content_mapper_file_matcher`
     mapper_files: content_mapper::FileMatcher,
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 /// A path split into its components. It's split once for all the projects it's tested against.
@@ -300,7 +300,7 @@ impl Roots {
             return false;
         }
         let is_literal = |path: &[u8]| {
-            (self.literal.iter()).any(|it| is_same_path(it, path, self.case_sensitive))
+            (self.literal.iter()).any(|it| is_same_path(it, path, self.case_sensitivity))
         };
         if is_literal(path) {
             return true;
@@ -343,7 +343,9 @@ impl Roots {
             return false;
         }
         let equal = |a: &[u8], b: &[u8]| {
-            a == b || !self.case_sensitive && equate_string_case_insensitive(a, b)
+            a == b
+                || self.case_sensitivity == CaseSensitivity::Insensitive
+                    && equate_string_case_insensitive(a, b)
         };
         let count = self.base.len();
         let is_below_base =
@@ -613,7 +615,7 @@ fn parse_config(
             } else if errors.len() == reported {
                 host.cache_extended_config(&path, &|| std::sync::Arc::new(extended.clone()));
             }
-            innermost.inherit(&path, extended, host.is_case_sensitive());
+            innermost.inherit(&path, extended, host.case_sensitivity());
         }
         while let Some(path) = innermost.extended.as_mut().and_then(Iterator::next) {
             let in_cycle = extends_cycles.cached.iter().find(|it| it.0 == path);
@@ -621,7 +623,7 @@ fn parse_config(
                 extends_cycles.hits += 1;
                 // `getExtendedConfig` adds the errors of a cached entry each time a file extends it.
                 errors.extend_from_slice(its_errors);
-                innermost.inherit(&path, cached_config.clone(), host.is_case_sensitive());
+                innermost.inherit(&path, cached_config.clone(), host.case_sensitivity());
                 continue;
             }
             let cached_config = host.extended_config(&path);
@@ -630,7 +632,7 @@ fn parse_config(
                 .and_then(|it| it.downcast_ref::<Raw>())
             {
                 Some(cached_config) => {
-                    innermost.inherit(&path, cached_config.clone(), host.is_case_sensitive())
+                    innermost.inherit(&path, cached_config.clone(), host.case_sensitivity())
                 }
                 None => {
                     innermost.being_read = Some((path.clone(), errors.len(), extends_cycles.hits));
@@ -726,8 +728,8 @@ fn open_config(
     if !stack.is_empty() && errors.len() > reported {
         return None;
     }
-    let is_case_sensitive = host.is_case_sensitive();
-    let resolved_path = to_path(path, is_case_sensitive).into_owned();
+    let case_sensitivity = host.case_sensitivity();
+    let resolved_path = to_path(path, case_sensitivity).into_owned();
     if stack.contains(&resolved_path) {
         extends_cycles.hits += 1;
         // The cycle: `resolutionStack` from `resolvedPath` on, then `resolvedPath` again. These are path keys, so
@@ -891,7 +893,12 @@ fn open_config(
 
 impl PendingConfig {
     /// `extended`: the file at `extended_path`, which is the next of the files this one extends.
-    fn inherit(&mut self, extended_path: &[u8], mut extended: Raw, is_case_sensitive: bool) {
+    fn inherit(
+        &mut self,
+        extended_path: &[u8],
+        mut extended: Raw,
+        case_sensitivity: CaseSensitivity,
+    ) {
         let (own, inherited) = (&self.own, &mut self.inherited);
         merge_parsed_compiler_options(&mut inherited.compiler, &mut extended);
         // A property that the extending file doesn't specify itself takes its value from the last extended file,
@@ -902,7 +909,7 @@ impl PendingConfig {
             parent_directory(extended_path),
         );
         let relative_difference =
-            get_relative_path_from_directory(base, extended_dir, is_case_sensitive);
+            get_relative_path_from_directory(base, extended_dir, case_sensitivity);
         let rebase = |specs: Vec<Json>| -> Vec<Json> {
             specs
                 .into_iter()
@@ -1202,7 +1209,7 @@ fn project_from_raw(
     if !options.paths.is_empty() {
         options.paths = host.shared_paths(std::mem::take(&mut options.paths));
     }
-    options.use_case_sensitive_file_names = host.is_case_sensitive();
+    options.case_sensitivity = host.case_sensitivity();
     options.verify(&compiler, config_path);
     let about_options = &options.problems;
     errors.extend(ConfigError::from_problems(
@@ -1301,11 +1308,11 @@ fn project_from_raw(
         ..error
     }));
     if !options.content_mappers.is_empty() {
-        let (mappers, is_case_sensitive) = (&options.content_mappers, host.is_case_sensitive());
+        let (mappers, case_sensitivity) = (&options.content_mappers, host.case_sensitivity());
         options.content_mapper_extension_rewrites =
-            content_mapper::extension_rewrites(mappers, is_case_sensitive);
+            content_mapper::extension_rewrites(mappers, case_sensitivity);
         options.content_mapper_file_matcher =
-            content_mapper::FileMatcher::new(mappers, base, is_case_sensitive);
+            content_mapper::FileMatcher::new(mappers, base, case_sensitivity);
         options.compiler_options_for_content_mappers =
             Some(marshal_compiler_options(&compiler, config_path));
     }
@@ -1431,7 +1438,7 @@ fn content_mappers(
     (containing_file, base): (&[u8], &[u8]),
     problems: &mut Vec<Problem>,
 ) -> Vec<Mapper> {
-    let is_case_sensitive = host.is_case_sensitive();
+    let case_sensitivity = host.case_sensitivity();
     // Without permission to run the mappers, no package is looked up.
     let runs_external_code = host.content_mapper_processes().is_some();
     // `rawMapper.Has`
@@ -1486,7 +1493,7 @@ fn content_mappers(
         }
         mappers.push((index, mapper));
     }
-    let canonical = |extension: &[u8]| to_path(extension, is_case_sensitive).into_owned();
+    let canonical = |extension: &[u8]| to_path(extension, case_sensitivity).into_owned();
     // The extensions of the mappers without an `include`. Two of those can't register the same one.
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     for (index, mapper) in &mut mappers {
@@ -1552,9 +1559,11 @@ fn content_mappers(
     mappers.retain(|(_, mapper)| !mapper.name.is_empty());
     for (index, mapper) in &mappers {
         for source in &mapper.extensions {
-            let target = content_mapper::output_extension(mapper, source, is_case_sensitive);
+            let target = content_mapper::output_extension(mapper, source, case_sensitivity);
             let is_identity = |target: &[u8]| {
-                target == &source[..] || !is_case_sensitive && target.eq_ignore_ascii_case(source)
+                target == &source[..]
+                    || case_sensitivity == CaseSensitivity::Insensitive
+                        && target.eq_ignore_ascii_case(source)
             };
             if let Some(target) = target.filter(|target| !is_identity(target))
                 && !options.rewrite_relative_import_extensions
@@ -1576,7 +1585,7 @@ fn content_mappers(
     let mut extension_outputs: Vec<ExtensionOutput> = Vec::new();
     for (at, (_, mapper)) in mappers.iter().enumerate() {
         for extension in &mapper.extensions {
-            let output = content_mapper::output_extension(mapper, extension, is_case_sensitive);
+            let output = content_mapper::output_extension(mapper, extension, case_sensitivity);
             extension_outputs.push(ExtensionOutput {
                 mapper: at,
                 extension: canonical(extension),
@@ -1849,12 +1858,12 @@ pub fn matched_include_spec<'s>(
     specs: &'s [(Vec<u8>, Vec<u8>)],
     base: &[u8],
     path: &[u8],
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<&'s [u8]> {
     specs
         .iter()
         .find(|spec| {
-            GlobPattern::compile(&spec.1, base, Usage::Files, case_sensitive)
+            GlobPattern::compile(&spec.1, base, Usage::Files, case_sensitivity)
                 .is_some_and(|pattern| pattern.matches_path(typescript_path(path)))
         })
         .map(|spec| spec.0.as_slice())
@@ -1886,8 +1895,8 @@ fn file_names_from_specs_noting(
     (literal, include, exclude): (&[Vec<u8>], &[Vec<u8>], &[Vec<u8>]),
     on_match: &mut dyn FnMut(&[u8]),
 ) -> Vec<Vec<u8>> {
-    let case_sensitive = host.is_case_sensitive();
-    let key = |file: &[u8]| to_path(file, case_sensitive).into_owned();
+    let case_sensitivity = host.case_sensitivity();
+    let key = |file: &[u8]| to_path(file, case_sensitivity).into_owned();
     let supported = supported_extensions(options);
     let mut literal_files = OrderedFiles::default();
     // The files in insertion order, with `None` for a removed one, and each file's index by key.
@@ -1918,7 +1927,7 @@ fn file_names_from_specs_noting(
             &extensions,
             exclude,
             include,
-            case_sensitive,
+            case_sensitivity,
             on_match,
         );
         wildcard_indices.reserve(matched.len());
@@ -1934,7 +1943,7 @@ fn file_names_from_specs_noting(
                         .iter()
                         .filter(|spec| spec.ends_with(b".json"))
                         .filter_map(|spec| {
-                            GlobPattern::compile(spec, base, Usage::Files, case_sensitive)
+                            GlobPattern::compile(spec, base, Usage::Files, case_sensitivity)
                         })
                         .collect()
                 });
@@ -2033,7 +2042,7 @@ enum Component {
 struct GlobPattern {
     components: Vec<Component>,
     is_exclude: bool,
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     exclude_min_js: bool,
     /// `matchAllNames`: see `Usage::ContentMapperInclude`.
     match_all_names: bool,
@@ -2050,10 +2059,10 @@ impl SpecMatcher {
     pub(crate) fn of_include(
         specs: &[Vec<u8>],
         base: &[u8],
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
     ) -> Option<SpecMatcher> {
         let compile =
-            |spec| GlobPattern::compile(spec, base, Usage::ContentMapperInclude, case_sensitive);
+            |spec| GlobPattern::compile(spec, base, Usage::ContentMapperInclude, case_sensitivity);
         let patterns: Vec<GlobPattern> = specs.iter().filter_map(|spec| compile(spec)).collect();
         (!patterns.is_empty()).then_some(SpecMatcher { patterns })
     }
@@ -2118,7 +2127,7 @@ impl GlobPattern {
         spec: &[u8],
         base: &[u8],
         usage: Usage,
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
     ) -> Option<GlobPattern> {
         let absolute = join(base, spec);
         let mut parts = get_path_components(typescript_path(&absolute));
@@ -2148,7 +2157,7 @@ impl GlobPattern {
                 })
                 .collect(),
             is_exclude: usage == Usage::Exclude,
-            case_sensitive,
+            case_sensitivity,
             exclude_min_js: usage == Usage::Files,
             match_all_names: usage == Usage::ContentMapperInclude,
         })
@@ -2322,7 +2331,9 @@ impl GlobPattern {
     /// `stringsEqual`
     #[inline]
     fn equal(&self, a: &[u8], b: &[u8]) -> bool {
-        a == b || !self.case_sensitive && equate_string_case_insensitive(a, b)
+        a == b
+            || self.case_sensitivity == CaseSensitivity::Insensitive
+                && equate_string_case_insensitive(a, b)
     }
 
     /// `matchWildcard`
@@ -2395,15 +2406,16 @@ impl GlobPattern {
         if !self.exclude_min_js {
             return true;
         }
-        let is_min_js = if self.case_sensitive {
-            name.ends_with(b".min.js")
-        } else {
-            name.to_ascii_lowercase().ends_with(b".min.js")
+        let is_min_js = match self.case_sensitivity {
+            CaseSensitivity::Sensitive => name.ends_with(b".min.js"),
+            CaseSensitivity::Insensitive => name.to_ascii_lowercase().ends_with(b".min.js"),
         };
         // `patternMentionsMinSuffix`
         !is_min_js
             || segments.iter().any(|segment| match segment {
-                Segment::Literal(literal) if self.case_sensitive => {
+                Segment::Literal(literal)
+                    if self.case_sensitivity == CaseSensitivity::Sensitive =>
+                {
                     strings::contains(literal, b".min.")
                 }
                 Segment::Literal(literal) => {
@@ -2467,18 +2479,20 @@ impl GlobMatcher {
         includes: &[Vec<u8>],
         excludes: &[Vec<u8>],
         base: &[u8],
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
         usage: Usage,
     ) -> GlobMatcher {
         GlobMatcher {
             had_includes: !includes.is_empty(),
             includes: includes
                 .iter()
-                .filter_map(|spec| GlobPattern::compile(spec, base, usage, case_sensitive))
+                .filter_map(|spec| GlobPattern::compile(spec, base, usage, case_sensitivity))
                 .collect(),
             excludes: excludes
                 .iter()
-                .filter_map(|spec| GlobPattern::compile(spec, base, Usage::Exclude, case_sensitive))
+                .filter_map(|spec| {
+                    GlobPattern::compile(spec, base, Usage::Exclude, case_sensitivity)
+                })
                 .collect(),
         }
     }
@@ -2568,19 +2582,26 @@ fn include_base_path(absolute: &[u8]) -> Vec<u8> {
 }
 
 /// `getBasePaths`: the directories to start the search from, none nested in another.
-fn base_paths(path: &[u8], includes: &[Vec<u8>], case_sensitive: bool) -> Vec<Vec<u8>> {
+fn base_paths(
+    path: &[u8],
+    includes: &[Vec<u8>],
+    case_sensitivity: CaseSensitivity,
+) -> Vec<Vec<u8>> {
     let mut out = vec![path.to_vec()];
     let mut include_bases: Vec<Vec<u8>> = includes
         .iter()
         .map(|include| include_base_path(&join(path, include)))
         .collect();
-    if case_sensitive {
-        include_bases.shared_sort();
-    } else {
-        include_bases.shared_sort_by_as_go(|a, b| compare_strings_case_insensitive(a, b));
+    match case_sensitivity {
+        CaseSensitivity::Sensitive => {
+            include_bases.shared_sort();
+        }
+        CaseSensitivity::Insensitive => {
+            include_bases.shared_sort_by_as_go(|a, b| compare_strings_case_insensitive(a, b));
+        }
     }
     for base in include_bases {
-        if (out.iter()).all(|known| !contains_path(known, &base, case_sensitive)) {
+        if (out.iter()).all(|known| !contains_path(known, &base, case_sensitivity)) {
             out.push(base);
         }
     }
@@ -2596,7 +2617,7 @@ fn match_files(
     extensions: &[&[u8]],
     excludes: &[Vec<u8>],
     includes: &[Vec<u8>],
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     on_match: &mut dyn FnMut(&[u8]),
 ) -> Vec<Vec<u8>> {
     /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories, each with
@@ -2645,7 +2666,7 @@ fn match_files(
     }
     struct Visitor<'a> {
         matchers: Matchers<'a>,
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
         visited: FxHashSet<Vec<u8>>,
         /// Listings computed ahead of the traversal.
         listed: crate::util::FxHashMap<Vec<u8>, Listed>,
@@ -2654,7 +2675,7 @@ fn match_files(
     impl Visitor<'_> {
         fn visit(&mut self, path: &[u8], real: &[u8]) {
             // A symlink can form a cycle.
-            let canonical = to_path(real, self.case_sensitive).into_owned();
+            let canonical = to_path(real, self.case_sensitivity).into_owned();
             if !self.visited.insert(canonical) {
                 return;
             }
@@ -2671,12 +2692,12 @@ fn match_files(
         }
     }
     let path = join(b"", path);
-    let files = GlobMatcher::new(includes, excludes, &path, case_sensitive, Usage::Files);
+    let files = GlobMatcher::new(includes, excludes, &path, case_sensitivity, Usage::Files);
     let directories = GlobMatcher::new(
         includes,
         excludes,
         &path,
-        case_sensitive,
+        case_sensitivity,
         Usage::Directories,
     );
     let buckets = files.includes.len().max(1);
@@ -2687,12 +2708,12 @@ fn match_files(
             directories,
             extensions,
         },
-        case_sensitive,
+        case_sensitivity,
         visited: Default::default(),
         listed: Default::default(),
         results: (0..buckets).map(|_| Vec::new()).collect(),
     };
-    let bases = base_paths(&path, includes, case_sensitive);
+    let bases = base_paths(&path, includes, case_sensitivity);
     // The traversal visits the directories sequentially, in the order that determines the file order. Before that, this
     // loop lists each directory and matches its entries, many directories at a time.
     let mut level: Vec<Vec<u8>> = bases.clone();

@@ -28,6 +28,7 @@ use crate::builtins::resolve::{
     ModuleObjectOwner, ModuleObjectUse, redeclares_what_wrapper_hands_in,
 };
 use crate::ir::for_each_mut;
+use crate::ir::generated::ModuleRequestKind;
 use crate::known_helpers::{
     Helper, KnownFunction, KnownHelpers, KnownReference, Quiet, Shape as HelperShape,
 };
@@ -1154,10 +1155,19 @@ fn find_taken_objects(
     taken
 }
 
+/// How a mention gets to the exports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportsSpelling {
+    /// `exports`, or `this` at the top level.
+    FirstExports,
+    /// `module.exports`
+    ModuleExports,
+}
+
 #[derive(Copy, Clone)]
 struct Mention {
     node: ExprId,
-    is_module_exports: bool,
+    spelling: ExportsSpelling,
 }
 
 pub(crate) fn find_literal_exported_under_name(
@@ -2101,19 +2111,20 @@ impl Scan<'_, '_, '_> {
         }
     }
 
-    fn look_at_object(&mut self, object: ExprId, is_module_exports: bool) {
+    fn look_at_object(&mut self, object: ExprId, spelling: ExportsSpelling) {
         let text = self.text;
         let around = self
             .inline_stars
             .iter()
             .find(|star| star.holds(text.hir, object));
         if let Some(&star) = around {
-            self.found.has_names &= !is_module_exports && self.add_inline_star(star);
+            self.found.has_names &=
+                spelling == ExportsSpelling::FirstExports && self.add_inline_star(star);
             return;
         }
         let mention = Mention {
             node: object,
-            is_module_exports,
+            spelling,
         };
         if let Some(access) = text.find_access(object) {
             self.mentions.push(mention);
@@ -2125,7 +2136,7 @@ impl Scan<'_, '_, '_> {
             .get_assignment_target(text.hir, outermost)
             .is_some()
         {
-            if !is_module_exports {
+            if spelling == ExportsSpelling::FirstExports {
                 self.found.has_names = false;
                 return;
             }
@@ -2188,7 +2199,9 @@ impl Scan<'_, '_, '_> {
             && !text.is_deleted(user)
         {
             match text.builtins.builtin_of_expression(user) {
-                Some(BuiltinId::ModuleObjectExports) => return self.look_at_object(user, true),
+                Some(BuiltinId::ModuleObjectExports) => {
+                    return self.look_at_object(user, ExportsSpelling::ModuleExports);
+                }
                 Some(_) => return,
                 None => {}
             }
@@ -2317,8 +2330,9 @@ impl Scan<'_, '_, '_> {
             return false;
         };
         let end = text.hir[replacement.node].end;
-        let names_new_value =
-            |mention: &Mention| mention.is_module_exports && text.hir[mention.node].pos >= end;
+        let names_new_value = |mention: &Mention| {
+            mention.spelling == ExportsSpelling::ModuleExports && text.hir[mention.node].pos >= end
+        };
         let mut creations = self.found.creations.iter();
         let is_seen_alone = replacement.position == SitePosition::InOrder
             && self.mentions.iter().all(names_new_value)
@@ -2794,12 +2808,12 @@ fn scan_texts_of_inner_modules(
         };
         let index = parameters[at].1 as usize;
         if inner_modules[index].exports_parameter == Some(symbol) {
-            scans[index].look_at_object(name, false);
+            scans[index].look_at_object(name, ExportsSpelling::FirstExports);
             continue;
         }
         match text.parent(name) {
             (_, Parent::Expr(member)) if member.is_some() => {
-                scans[index].look_at_object(member, true);
+                scans[index].look_at_object(member, ExportsSpelling::ModuleExports);
             }
             _ => scans[index].found.has_names = false,
         }
@@ -2826,7 +2840,9 @@ fn scan_own_text(
             continue;
         }
         match binding {
-            Binding::CommonJs(CommonJsVariable::Exports) => scan.look_at_object(name, false),
+            Binding::CommonJs(CommonJsVariable::Exports) => {
+                scan.look_at_object(name, ExportsSpelling::FirstExports)
+            }
             Binding::CommonJs(CommonJsVariable::Module) => scan.look_at_module_name(name),
             Binding::CommonJs(
                 CommonJsVariable::Require | CommonJsVariable::Filename | CommonJsVariable::Dirname,
@@ -2843,7 +2859,7 @@ fn scan_own_text(
                 continue;
             }
             match text.climb(expression, None) {
-                Some((_, false)) => scan.look_at_object(expression, false),
+                Some((_, false)) => scan.look_at_object(expression, ExportsSpelling::FirstExports),
                 Some((_, true)) => {}
                 None => scan.found.has_names = false,
             }
@@ -3686,7 +3702,8 @@ impl CommonJsExports {
         let accessed = imports
             .iter()
             .flat_map(|file_imports| &file_imports.accessed);
-        let names = accessed.filter(|(_, accessed)| !accessed.is_imported);
+        let names =
+            accessed.filter(|(_, accessed)| accessed.request_kind == ModuleRequestKind::Require);
         let names = names.map(|&(_, accessed)| (accessed.module, accessed.name));
         let names = names.filter(|&(module, name)| find_getter(self, module, name).is_some());
         let mut pending: Vec<(ModuleRef, Atom)> = names.collect();
@@ -3953,7 +3970,7 @@ impl CommonJsExports {
             }
             let members = file_imports.members.iter().zip(&file_imports.accessed);
             for (&(_, binding), &(_, accessed)) in members {
-                if accessed.is_imported {
+                if accessed.request_kind == ModuleRequestKind::Import {
                     add_imported_name(binding, Some(accessed.module));
                 }
             }

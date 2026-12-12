@@ -16,6 +16,7 @@ use crate::ast::{
     Class, Expr, ExprTag, File, FnBody, Func, Handle, ImportAttributes, KeyKind, Name, Node, Param,
     Pat, PropKind, Stmt, StmtTag,
 };
+use crate::linter::syntax::espree::CommonJsExtension;
 use crate::span::Span;
 use crate::tokens::{next_token, skip_trivia, token_len};
 use crate::utils::oxlint::{can_be_script_or_module, has_module_syntax};
@@ -1930,8 +1931,14 @@ pub(super) fn errors<'a>(
         all.extend(class_without_name(file));
     }
     match file.path() {
-        [.., b'.', b'c', b'j', b's'] => all.extend(espree::module_syntax_in_commonjs(file, false)),
-        [.., b'.', b'c', b't', b's'] => all.extend(espree::module_syntax_in_commonjs(file, true)),
+        [.., b'.', b'c', b'j', b's'] => all.extend(espree::module_syntax_in_commonjs(
+            file,
+            CommonJsExtension::Cjs,
+        )),
+        [.., b'.', b'c', b't', b's'] => all.extend(espree::module_syntax_in_commonjs(
+            file,
+            CommonJsExtension::Cts,
+        )),
         _ => {}
     }
     let recorded = file.hir.diagnostics;

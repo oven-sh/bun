@@ -688,7 +688,7 @@ pub(crate) fn write_path(f: &mut Formatter<'_>, code: &[u8], hug: Hug) -> bool {
 pub(crate) fn write_expression(
     f: &mut Formatter<'_>,
     code: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
     in_html: InHtml,
     hug: Hug,
 ) -> bool {
@@ -696,10 +696,9 @@ pub(crate) fn write_expression(
         return true;
     }
     let wrapped = [b"(", code, b"\n)"].concat();
-    let path = if is_typescript {
-        EXPRESSION_TS
-    } else {
-        EXPRESSION_JSX
+    let path = match language {
+        ScriptLanguage::TypeScript => EXPRESSION_TS,
+        ScriptLanguage::JavaScript => EXPRESSION_JSX,
     };
     with_file(
         f,
@@ -836,7 +835,7 @@ pub(crate) enum Binding {
 pub(crate) fn write_binding(
     f: &mut Formatter<'_>,
     code: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
     in_html: InHtml,
     (binding, flavor): (Binding, Flavor),
 ) -> bool {
@@ -845,10 +844,9 @@ pub(crate) fn write_binding(
         Binding::TypeParameters => (b"type T<", b"> = any"),
     };
     let program = [before, code, after].concat();
-    let syntax = if is_typescript {
-        Syntax::BabelTs
-    } else {
-        Syntax::Babel
+    let syntax = match language {
+        ScriptLanguage::TypeScript => Syntax::BabelTs,
+        ScriptLanguage::JavaScript => Syntax::Babel,
     };
     with_file(
         f,
@@ -872,7 +870,7 @@ pub(crate) fn write_binding(
                 }
                 (Binding::Parameters | Binding::ForLeft, StmtKind::Fn(func)) => {
                     // Only TypeScript has a `this` parameter.
-                    if func.this_param().is_some() && !is_typescript {
+                    if func.this_param().is_some() && language == ScriptLanguage::JavaScript {
                         return false;
                     }
                     let list = format_with(|f| {

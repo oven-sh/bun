@@ -49,8 +49,11 @@ impl Emitter<'_, '_> {
 
     pub(super) fn has_empty_line_before(&self, id: Id, first_comment: Option<Span>) -> bool {
         !self.is_flat()
-            && (self.source_text()).get_lines_before(self.span(id), first_comment, !self.is_oxfmt)
-                > 1
+            && (self.source_text()).get_lines_before(
+                self.span(id),
+                first_comment,
+                self.flavor == Flavor::Prettier,
+            ) > 1
     }
 
     /// An object literal or a type literal.
@@ -331,7 +334,7 @@ impl Emitter<'_, '_> {
             |e, previous, _, _| {
                 let end = e.node(previous).end as usize;
                 match !e.is_flat() && is_line_after_element_empty(e.src, end) {
-                    true if e.is_oxfmt => e.line_of(LineMode::Empty),
+                    true if e.flavor == Flavor::Oxfmt => e.line_of(LineMode::Empty),
                     true => e.line_of(LineMode::SoftOrSpaceEmpty),
                     false => e.line(),
                 }

@@ -252,21 +252,21 @@ fn check_without_statements<'a, R: Rule>(func: Func<'a>, allow: Allow, cx: &Cx<'
     let inside = body.shrink(1, 1);
     // There are no statements, so the body can only contain comments and whitespace, of which TypeScript recognizes
     // more kinds.
-    let is_allowed = || match cx.language().is_oxlint {
-        true => is_allowed_by_oxlint(func, allow),
-        false => is_allowed_empty_function(func, kind, allow),
+    let is_allowed = || match cx.language().tool() {
+        Tool::Oxlint => is_allowed_by_oxlint(func, allow),
+        Tool::Eslint => is_allowed_empty_function(func, kind, allow),
     };
     if cx.slice(inside).iter().any(u8::is_ascii_graphic) || is_allowed() {
         return;
     }
     let name = ast_utils::get_function_name_with_kind(func);
-    let report = match cx.language().is_oxlint {
-        true => {
+    let report = match cx.language().tool() {
+        Tool::Oxlint => {
             let (name, fn_kind) = name_for_oxlint(func);
             let report = cx.report(body, UNEXPECTED).called_with(func);
             report.data("name", name).data("fn_kind", fn_kind)
         }
-        false => cx.report(body, UNEXPECTED).data("name", name.clone()),
+        Tool::Eslint => cx.report(body, UNEXPECTED).data("name", name.clone()),
     };
     report.suggest_with(SUGGEST_COMMENT, &[("name", &name[..])], |fixer| {
         fixer.replace(inside, " /* empty */ ")

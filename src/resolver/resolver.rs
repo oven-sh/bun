@@ -51,7 +51,7 @@ bun_core::declare_linked! {
     ) -> Option<Dependency::Version>;
 }
 use crate::cache::Set as CacheSet;
-use crate::compiled_program::PackageLookup;
+use crate::compiled_program::{LoadKind, PackageLookup};
 use ::bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 
 /// `Dependency` namespace as the body spells it (`Dependency::Version` /
@@ -905,7 +905,11 @@ impl<'a> Resolver<'a> {
         self.standalone_module_graph?.resolve_module(
             source_dir,
             &path_of_specifier(specifier, kind),
-            is_require(kind),
+            if is_require(kind) {
+                LoadKind::Require
+            } else {
+                LoadKind::Import
+            },
             &search,
         )
     }
@@ -929,7 +933,16 @@ impl<'a> Resolver<'a> {
         let Some(graph) = self.standalone_module_graph else {
             return PackageLookup::Unknown;
         };
-        graph.resolve_package(source_dir, specifier, is_require(kind), &search)
+        graph.resolve_package(
+            source_dir,
+            specifier,
+            if is_require(kind) {
+                LoadKind::Require
+            } else {
+                LoadKind::Import
+            },
+            &search,
+        )
     }
 
     /// What the executable holds under `import_path` for whoever looks from `source_dir`.
@@ -956,7 +969,11 @@ impl<'a> Resolver<'a> {
                 public_root,
                 known_to_program.as_deref().unwrap_or(source_dir),
                 import_path,
-                is_require(kind),
+                if is_require(kind) {
+                    LoadKind::Require
+                } else {
+                    LoadKind::Import
+                },
             )
         });
         if let Some(file_name) = followed.filter(|_| self.custom_dir_paths.is_none()) {
@@ -1152,7 +1169,11 @@ impl<'a> Resolver<'a> {
         };
         let how = crate::compiled_program::HowNamed {
             names_directory: Self::import_path_names_directory(specifier),
-            is_require: is_require(kind),
+            load_kind: if is_require(kind) {
+                LoadKind::Require
+            } else {
+                LoadKind::Import
+            },
         };
         program
             .resolve_module_at_source_path(path, how, &search)

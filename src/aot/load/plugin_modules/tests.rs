@@ -7,6 +7,7 @@ use bun_ast::{Loc, Log};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::DataModule;
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema::session::Arena;
 use bun_sema_standalone as _;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -530,7 +531,7 @@ fn in_memory_file_name_case_follows_disk() {
     let plugins = PluginModules::new(&provider, &disk, &messages, &in_memory_files);
 
     let read = plugins.read(b"/project/A.bin", Loader::File);
-    let expected = !disk.is_case_sensitive();
+    let expected = disk.case_sensitivity() == CaseSensitivity::Insensitive;
     assert_eq!(matches!(read, ModuleText::Text(_)), expected);
 }
 

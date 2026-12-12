@@ -4,7 +4,9 @@ use bun_sema::check::aot::{
     ObjectMemberKind, ShapeKind, TypeShape,
 };
 use bun_sema::fold::Constant;
-use bun_sema::hir::{BinOp, Branches, ExprId, ExprKind, Flags, FnBody, FnKind, MemberKey, UnOp};
+use bun_sema::hir::{
+    BinOp, Branches, ClassSide, ExprId, ExprKind, Flags, FnBody, FnKind, MemberKey, UnOp,
+};
 use smallvec::{SmallVec, smallvec};
 
 use crate::ir::generated::IllTypedCause;
@@ -186,8 +188,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let Ok(ShapeKind::Class(class)) = shape.map(|shape| shape.kind) else {
             return false;
         };
-        let is_read =
-            |member: &&ClassMember| !member.is_static && member.name == MemberName::String(name);
+        let is_read = |member: &&ClassMember| {
+            member.side == ClassSide::Instance && member.name == MemberName::String(name)
+        };
         let mut row: SmallVec<[ClassRef; 4]> = smallvec![class];
         loop {
             let class = row[row.len() - 1];

@@ -3,11 +3,13 @@
 //! [`crate::ignore`] does the matching. This module calls it the way each tool does.
 
 use crate::ignore::{IgnoreOptions, IgnoreRules, Verdict};
+use crate::language::Tool;
+use crate::paths::PathKind;
 
 pub(super) struct IgnoreLines {
     rules: IgnoreRules,
     /// They're from an `.oxlintrc.json`.
-    is_oxlint: bool,
+    tool: Tool,
 }
 
 impl IgnoreLines {
@@ -19,7 +21,7 @@ impl IgnoreLines {
         };
         IgnoreLines {
             rules: IgnoreRules::from_lines(lines.iter().copied(), options),
-            is_oxlint: true,
+            tool: Tool::Oxlint,
         }
     }
 
@@ -27,7 +29,7 @@ impl IgnoreLines {
     /// `ignorePatterns` are matched with an oxlint config too.
     pub(super) fn of_bunfig(lines: &[&[u8]]) -> IgnoreLines {
         IgnoreLines {
-            is_oxlint: false,
+            tool: Tool::Eslint,
             ..IgnoreLines::of_oxlint(lines)
         }
     }
@@ -40,7 +42,7 @@ impl IgnoreLines {
         };
         IgnoreLines {
             rules: IgnoreRules::from_lines(lines.iter().copied(), options),
-            is_oxlint: false,
+            tool: Tool::Eslint,
         }
     }
 
@@ -51,18 +53,32 @@ impl IgnoreLines {
             Some(directory) => (directory, true),
             None => (path, false),
         };
-        let verdict = match self.is_oxlint && self.rules.has_exceptions() {
+        let verdict = match self.tool == Tool::Oxlint && self.rules.has_exceptions() {
             // This lets a `!` line un-ignore a file inside an ignored directory, which isn't possible in a
             // `.gitignore`.
-            true => self.rules.verdict_with_parents(path, is_directory),
+            true => self.rules.verdict_with_parents(
+                path,
+                if is_directory {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+            ),
             // The caller has already checked the parent directories, outermost first. Without a `!` line they can't
             // change the verdict.
-            false => self.rules.verdict(path, is_directory),
+            false => self.rules.verdict(
+                path,
+                if is_directory {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+            ),
         };
         match verdict {
             // A directory in which a `!` line could match still has to be read.
             Verdict::Ignored => {
-                !(self.is_oxlint && is_directory && self.rules.may_keep_inside(path))
+                !(self.tool == Tool::Oxlint && is_directory && self.rules.may_keep_inside(path))
             }
             Verdict::Unignored => false,
             Verdict::Unmentioned => is_ignored,

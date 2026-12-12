@@ -169,7 +169,8 @@ pub type ListFiles<'h> =
     Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> + Send + Sync + 'h>;
 
 /// Takes the importing file's path, the specifier, and whether it's in a `require`. Returns the resolved path.
-pub type Resolve = Box<dyn Fn(&dyn Modules, &[u8], &[u8], bool) -> Option<Vec<u8>> + Send + Sync>;
+pub type Resolve =
+    Box<dyn Fn(&dyn Modules, &[u8], &[u8], ModuleSystem) -> Option<Vec<u8>> + Send + Sync>;
 
 /// [`Modules::resolve_by`]
 pub struct ResolveBy {
@@ -185,6 +186,13 @@ pub struct Reader {
     /// Returns true if a file with this text should be parsed at all.
     pub should_parse: fn(&[u8]) -> bool,
     pub read: for<'a> fn(&'a File<'a>) -> Box<dyn Any + Send + Sync>,
+}
+
+/// eslint-plugin-import's `moduleSystem`: how a specifier is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleSystem {
+    Import,
+    Require,
 }
 
 pub trait Modules: Sync {
@@ -219,7 +227,12 @@ pub trait Modules: Sync {
 
     /// Resolves `specifier` from the file at `from` the way TypeScript does, or else the way the [`Flavor`] does.
     /// `None` if there's no such file.
-    fn resolve(&self, from: &[u8], specifier: &[u8], is_require: bool) -> Option<Resolved>;
+    fn resolve(
+        &self,
+        from: &[u8],
+        specifier: &[u8],
+        module_system: ModuleSystem,
+    ) -> Option<Resolved>;
 
     /// The module's absolute path. With [`Flavor::Oxlint`], symbolic links are resolved.
     fn path(&self, module: ModuleId) -> &[u8];
@@ -242,7 +255,7 @@ pub trait Modules: Sync {
         &self,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
         lookup: &Lookup,
     ) -> Option<Vec<u8>>;
 

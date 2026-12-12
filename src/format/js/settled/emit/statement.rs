@@ -180,7 +180,7 @@ impl Emitter<'_, '_> {
         };
         let is_negated_logical = operand_of_not(test)
             .is_some_and(|it| self.kind(operand_of_not(it).unwrap_or(it)) == K::Logical);
-        match is_negated_logical && !self.is_oxfmt {
+        match is_negated_logical && self.flavor == Flavor::Prettier {
             true => self.expr(test),
             false => self.grouped_condition(test),
         }
@@ -319,7 +319,7 @@ impl Emitter<'_, '_> {
                 K::None => return self.give_up(),
                 K::For | K::While | K::DoWhile => true,
                 K::Catch => self.node(parent.parent).c == NONE,
-                K::Body => self.is_oxfmt,
+                K::Body => self.flavor == Flavor::Oxfmt,
                 _ => false,
             };
             if !collapses {
@@ -412,7 +412,7 @@ impl Emitter<'_, '_> {
         let parent = self.node(node.parent);
         let is_in_loop = matches!(parent.kind, K::For | K::ForIn | K::ForOf);
         let is_in_head = is_in_loop && parent.a == id;
-        let is_parent_for_loop = is_in_head || (is_in_loop && self.is_oxfmt);
+        let is_parent_for_loop = is_in_head || (is_in_loop && self.flavor == Flavor::Oxfmt);
         self.keyword_if(node.has(flag::DECLARE), "declare");
         let declarators = self.tree.list_of(node);
         let has_value = |&it: &Id| self.node(it).c != NONE;

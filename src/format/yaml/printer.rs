@@ -54,6 +54,11 @@ fn is_inline_node(node: Option<&Node<'_>>) -> bool {
     })
 }
 
+fn starts_with_document_marker(text: &[u8]) -> bool {
+    matches!(text, [b'-', b'-', b'-', rest @ ..] | [b'.', b'.', b'.', rest @ ..]
+        if rest.first().is_none_or(u8::is_ascii_whitespace))
+}
+
 fn has_comments(node: &Node<'_>) -> bool {
     !node.leading_comments.is_empty()
         || !node.middle_comments.is_empty()
@@ -411,7 +416,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         .is_some_and(|it| it.kind == Kind::Mapping || self.is_oxfmt)
             });
             self.out.start_line_suffix();
-            if !(node.kind == Kind::MappingValue && node.children.is_empty()) {
+            // Between braces or brackets a comma comes before it. Prettier prints `,# c`.
+            let is_after_comma = parent.is_some_and(|it| {
+                it.kind == Kind::FlowMappingItem && (it.next.is_some() || self.trailing_comma)
+            });
+            if !(node.kind == Kind::MappingValue && node.children.is_empty()) || is_after_comma {
                 self.out.token(" ");
             }
             if !(is_key_of_mapping && is_inline_node(Some(node))) {
@@ -427,7 +436,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         if should_print_end_comments(node) {
             let is_aligned = node.kind == Kind::SequenceItem;
             if is_aligned {
-                self.start_align(2);
+                // Behind a block scalar, less than the scalar, or else it's part of it. Prettier prints it there.
+                let width = match self.first_child(node) {
+                    Some(it) if matches!(it.kind, Kind::BlockFolded | Kind::BlockLiteral) => {
+                        it.indent.unwrap_or(self.tab_width).saturating_sub(1).min(2)
+                    }
+                    _ => 2,
+                };
+                self.start_align(width);
             }
             let tree = self.tree;
             for comment in tree.items(node.end_comments) {
@@ -512,8 +528,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         && it.tag.is_none()
                         && it.anchor.is_none()
                         && it.leading_comments.is_empty()
-                        && matches!(self.source(it), [b'-', b'-', b'-', rest @ ..] | [b'.', b'.', b'.', rest @ ..]
-                            if rest.first().is_none_or(u8::is_ascii_whitespace))
+                        && starts_with_document_marker(self.source(it))
                 });
                 // `shouldPrintDocumentHeadEndMarker`
                 if node.directives_end_marker
@@ -751,22 +766,56 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
 
     /// `printFlowScalarContent`
     fn print_flow_scalar_content(&mut self, node: &Node<'a>, content: &[u8]) {
+        if node.kind == Kind::Plain
+            && !(node.leading_comments.is_empty() && node.middle_comments.is_empty())
+            && (self.parent(node)).is_some_and(|parent| parent.kind == Kind::DocumentBody)
+            && starts_with_document_marker(content)
+        {
+            self.out.token("  ");
+        }
         // Fast path: most scalars are a single line that's printed unchanged.
         if self.prose_wrap == ProseWrap::Preserve
             && node.position.start.line == node.position.end.line
         {
             return Words::line(content).write_fill(self.out);
         }
-        for (index, words) in self
-            .flow_scalar_line_contents(node.kind, content)
-            .iter()
-            .enumerate()
-        {
+        let has_marker = self.has_marker_at_start_of_line(node, content);
+        if has_marker {
+            self.start_align(2);
+        }
+        let lines = self.flow_scalar_line_contents(node.kind, content);
+        for (index, words) in lines.iter().enumerate() {
             if index > 0 {
                 self.out.hard_line();
             }
             words.write_fill(self.out);
         }
+        if has_marker {
+            self.out.end_indent();
+        }
+    }
+
+    /// At the start of a line, `---` and `...` would end the document. Prettier doesn't indent the lines of a scalar that
+    /// isn't in a mapping or sequence.
+    fn has_marker_at_start_of_line(&self, node: &Node<'a>, content: &[u8]) -> bool {
+        if (self.parent(node)).is_none_or(|parent| parent.kind != Kind::DocumentBody) {
+            return false;
+        }
+        let mut is_after_empty_line = false;
+        strings::split(content, b"\n")
+            .enumerate()
+            .any(|(index, line)| {
+                let line = strings::trim_js_whitespace(line);
+                let was_after_empty_line =
+                    std::mem::replace(&mut is_after_empty_line, line.is_empty());
+                match self.prose_wrap {
+                    ProseWrap::Preserve => index > 0 && starts_with_document_marker(line),
+                    ProseWrap::Never => was_after_empty_line && starts_with_document_marker(line),
+                    ProseWrap::Always => {
+                        strings::split(line, b" ").any(starts_with_document_marker)
+                    }
+                }
+            })
     }
 
     /// `getFlowScalarLineContents`
@@ -850,8 +899,13 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         } else {
             let mut lines: Vec<Vec<&'a [u8]>> = Vec::new();
             for (index, line) in raw_lines.iter().enumerate() {
-                let words = match self.is_oxfmt && text::starts_with_white_space(line) {
-                    // A more-indented line isn't folded, so oxfmt leaves it unchanged.
+                let is_more_indented = match self.is_oxfmt {
+                    true => text::starts_with_white_space(line),
+                    false => matches!(line.first(), Some(b' ' | b'\t')),
+                };
+                let words = match is_more_indented {
+                    // A more-indented line isn't folded, so a line break in it would be part of the value. Prettier
+                    // wraps it.
                     true => vec![*line],
                     false => split_with_single_space(line),
                 };
@@ -976,6 +1030,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.out.start_line_suffix();
             }
             self.out.token(" ");
+            // An empty line after it is part of the value. Prettier prints it twice.
+            self.suppress_next_empty_line(comment);
             self.print(comment, false);
             if self.is_oxfmt {
                 self.out.end_line_suffix();
@@ -1057,7 +1113,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         });
         self.out.text(if is_mapping { b"{" } else { b"[" });
         self.start_align(self.tab_width);
-        self.out.line(bracket_spacing);
+        // Prettier prints a comma in an empty collection too, where it isn't allowed.
+        let has_invalid_comma = self.trailing_comma && node.children.is_empty();
+        if !has_invalid_comma {
+            self.out.line(bracket_spacing);
+        }
         if let Some((comment, _)) = self
             .comment_in_brackets
             .take_if(|(_, start)| *start == node.position.start.offset)
@@ -1096,7 +1156,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.out.line(Line::Soft);
             }
         }
-        if self.trailing_comma {
+        if self.trailing_comma && !has_invalid_comma {
             self.out.start_if_break(0);
             self.out.token(",");
             self.out.otherwise();
@@ -1107,7 +1167,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             self.print_comments(node.end_comments);
         }
         self.out.end_indent();
-        if !is_last_item_empty_mapping_item {
+        // Prettier prints `# c}`.
+        if !is_last_item_empty_mapping_item || !node.end_comments.is_empty() {
             self.out.line(bracket_spacing);
         }
         self.out.text(if is_mapping { b"}" } else { b"]" });
@@ -1229,9 +1290,20 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             return self.out.end_indent();
         }
 
-        if is_empty_key {
+        let is_block_collection = |it: &Node<'a>| matches!(it.kind, Kind::Mapping | Kind::Sequence);
+        if is_empty_key && value.leading_comments.is_empty() {
             self.out.token(": ");
             self.start_align(2);
+            // Prettier prints `: a: b`, which can't be parsed.
+            if value_content.is_some_and(|it| {
+                is_block_collection(it)
+                    && it.tag.is_none()
+                    && it.anchor.is_none()
+                    && it.leading_comments.is_empty()
+                    && (self.first_child(it)).is_none_or(|item| item.leading_comments.is_empty())
+            }) {
+                self.out.hard_line();
+            }
             self.print(value_id, is_last_descendant);
             return self.out.end_indent();
         }
@@ -1293,7 +1365,6 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         }
 
         // Writes the colon and whatever goes between it and the value. Both are printed as part of the value.
-        let is_block_collection = |it: &Node<'a>| matches!(it.kind, Kind::Mapping | Kind::Sequence);
         let has_end_comments = !value.end_comments.is_empty();
         let is_oxfmt = self.is_oxfmt;
         let write_colon = |out: &mut Elements| {

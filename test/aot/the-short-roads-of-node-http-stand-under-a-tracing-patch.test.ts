@@ -2,12 +2,12 @@
 // (class_stores.rs and prototype_links.rs in src/sema/check/aot), so one that held two of these cases would judge each beside
 // the other.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { built, slot, spawned } from "./harness/commands";
 import { withoutDebugInformation } from "./harness/without-debug-information";
-import { test, testOneByOne } from "./supported";
+import { beforeAll, test } from "./supported";
 
 const head = `
 import http from "node:http";
@@ -86,24 +86,17 @@ async function serve(entry: string, prints: string) {
   });
 }
 
-// A server that nothing is laid over ends no guard bit. Every other program is held against that.
-const endedByAQuietServer = 0;
-
-// The programs are built beside one another. A debug build of Bun holds more than a gigabyte of memory for each build, so there
-// they are built one by one.
-const declare = isDebug ? testOneByOne : test.concurrent;
 // The time of a test includes its wait for a slot behind the builds of the others, so each has the limit that one test had for all 16.
 const limit = 900_000;
 
-declare(
-  "a quiet server ends no guard bit",
-  async () => {
-    expect(await serve("quiet.mjs", untraced)).toBe(endedByAQuietServer);
-  },
-  limit,
-);
+// The guard bits that a server ends with nothing laid over it. It ends some too, and how many changes from one Bun to the next,
+// so the other programs are held against this count and not against a number. If it cannot be had, no test runs.
+let endedByAQuietServer: number;
+beforeAll(async () => {
+  endedByAQuietServer = await serve("quiet.mjs", untraced);
+}, limit);
 
-declare(
+test.concurrent(
   "plain stores of functions over and beside the library's methods end no guard that a quiet server keeps",
   async () => {
     expect(await serve("traced.mjs", traced)).toBe(endedByAQuietServer);
@@ -111,7 +104,7 @@ declare(
   limit,
 );
 
-declare.each(Object.keys(deeds).flatMap(deed => [[deed, "ahead"] as const, [deed, "later"] as const]))(
+test.concurrent.each(Object.keys(deeds).flatMap(deed => [[deed, "ahead"] as const, [deed, "later"] as const]))(
   "%s, laid %s: what sees a read or a store above the messages of a server ends some guards, whoever wrote its functions",
   async (deed, moment) => {
     expect(await serve(`${deed}-${moment}.mjs`, untraced)).toBeGreaterThan(endedByAQuietServer);

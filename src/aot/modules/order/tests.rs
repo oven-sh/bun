@@ -225,6 +225,7 @@ fn a_file_that_runs_its_own_code_alone_is_never_found_half_done() {
         "class A { x = globalThis.run(); get y() { return 1; } static f() {} } module.exports = A;",
         "'use strict'; Object.defineProperty(exports, '__esModule', { value: true }); exports.x = 1;",
         "exports = module.exports = { a: [1, 'b'] }; module.exports.c = () => 2;",
+        "module.exports = exports = { a: 1 }; exports.b = exports.c = 2;",
     ];
     let loud = [
         "exports.x = globalThis.run();",
@@ -237,7 +238,9 @@ fn a_file_that_runs_its_own_code_alone_is_never_found_half_done() {
         "class A { [globalThis.run()]() {} }",
         "class A extends globalThis.Base {}",
         "class A { static set x(y) { globalThis.run(); } } module.exports = A; module.exports.x = 1;",
+        "class A { static set x(y) { globalThis.run(); } } module.exports = A; exports = {}; module.exports.x = 1;",
         "module.exports = { set x(y) { globalThis.run(); } }; module.exports.x = 1;",
+        "exports = module.exports = { set x(y) { globalThis.run(); } }; module.exports.x = 1;",
         "exports.__proto__ = globalThis.above;",
         "Object.defineProperty(exports, 'x', { get: globalThis.run });",
         "if (globalThis.x) exports.x = 1;",

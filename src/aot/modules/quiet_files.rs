@@ -184,7 +184,11 @@ impl Body<'_, '_, '_> {
             return false;
         }
         if self.is_exports(target) {
-            self.exports_take_any_name = match hir[hir.skip_type_assertions(value)].kind {
+            let mut held = hir.skip_type_assertions(value);
+            while let ExprKind::Assign { value, .. } = hir[held].kind {
+                held = hir.skip_type_assertions(value);
+            }
+            self.exports_take_any_name &= match hir[held].kind {
                 ExprKind::Object(members) => members.iter().all(|member| {
                     let kind = hir[member].kind;
                     matches!(

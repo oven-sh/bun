@@ -470,6 +470,7 @@ impl JSValue {
         if i <= i32::MAX as u64 {
             Self::js_number_from_int32(i as i32)
         } else {
+            core::hint::cold_path();
             Self::js_double_number(i as f64)
         }
     }

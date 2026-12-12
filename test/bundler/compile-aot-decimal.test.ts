@@ -274,6 +274,81 @@ describe.concurrent("an executable", () => {
     });
   });
 
+  test.skipIf(!!unsupported)("--aot keeps totals apart in functions that suspend", async () => {
+    const suspends = `
+        const amounts = ["0.25", "0.75", "1.5", "2.5"].map(text => new Decimal(text));
+        const fresh = [];
+        function collect() {
+          Bun.gc(true);
+          for (let i = 0; i < 1000; i++) fresh.push(new Decimal(fresh.length));
+        }
+        const pause = () => new Promise(resolve => setImmediate(resolve)).then(collect);
+        const show = list => console.log(list.join(), new Set(list).size);
+        async function rounds(total) {
+          const seen = [];
+          for (let round = 0; round < 3; round++) {
+            for (const amount of amounts) total = total.add(amount);
+            await pause();
+            seen.push(total);
+          }
+          return seen;
+        }
+        function* everyOther(total) {
+          for (let i = 0; i < amounts.length; i++) {
+            total = total.add(amounts[i]);
+            if (i & 1) yield total;
+          }
+        }
+        async function* afterRejection() {
+          let total = new Decimal(0);
+          try {
+            for (const amount of amounts) total = total.add(amount);
+            await pause().then(() => Promise.reject());
+          } catch {
+            yield total;
+            for (const amount of amounts) total = total.add(amount);
+          }
+          yield total;
+        }
+        async function untilRefused(list, check) {
+          let total = new Decimal(0);
+          try {
+            for (const amount of list) {
+              check(amount);
+              total = total.add(amount);
+            }
+          } catch {
+            await pause();
+          }
+          return total;
+        }
+        const unseen = Reflect.get(globalThis, process.argv[9] ?? "Object");
+        show((await Promise.all([rounds(new Decimal(0)), rounds(new Decimal("0.5"))])).flat());
+        show(Array.from(unseen(everyOther(new Decimal(0))), total => (collect(), total)));
+        show(await Array.fromAsync(unseen(afterRejection())));
+        const broken = amounts.with(2, null);
+        show([await unseen(untilRefused)(broken, Boolean), await unseen(untilRefused)(broken, amount => amount.isNaN())]);
+        console.log(fresh.every((value, index) => value.toString() === String(index)));
+      `;
+    const sources = { "main.js": suspends };
+    using dir = tempDir("decimal-executable", sources);
+    const cmd = [bunExe(), "build", "--compile", "--aot", "--explain=statistics", "main.js", "--outfile", executable];
+    const built = await spawn(cmd, String(dir));
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(Number(built.stderr.match(/^DecimalsReused (\d+)/m)?.[1])).toBeGreaterThan(3);
+    const result = isMacOS
+      ? await runCompiled(sources, env)
+      : await spawn([path.join(String(dir), executable)], String(dir), off);
+    expect(result).toEqual({
+      stdout: ["5,10,15,5.5,10.5,15.5 6", "1,5 2", "5,10 2", "1,1 2", "true", ""].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   const polyfilled = {
     "main.js": `
       const D = globalThis.Decimal ?? class { toString() { return "polyfill"; } };

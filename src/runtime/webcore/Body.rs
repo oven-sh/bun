@@ -574,6 +574,7 @@ impl Value {
     /// Returns a raw pointer; the storage is owned
     /// by the JSC heap cell and outlives the call only as long as `value` is
     /// kept alive by the caller.
+    #[inline(always)]
     pub(crate) fn from_request_or_response(value: JSValue) -> Option<*mut Value> {
         if !value.is_cell() || value.js_type() != jsc::JSType::DOMWrapper {
             return None;

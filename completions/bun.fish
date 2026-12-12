@@ -260,6 +260,8 @@ complete -c bun -n "__fish_seen_subcommand_from check" -s "b" -l "build" -d "Che
 complete -c bun -n "__fish_seen_subcommand_from check" -l "no-pretty" -d "One line per error"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "all" -d "Show every error"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "threads" -r -d "Number of threads"
+complete -c bun -n "__fish_seen_subcommand_from check" -s "i" -l "incremental" -d "Check only what a change affects"
+complete -c bun -n "__fish_seen_subcommand_from check" -s "f" -l "force" -d "Check every file, whatever was saved"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "no-follow-imports" -d "Report only the errors of the files you name"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "timing" -d "Print load and check times, and the slowest files"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "cwd" -r -d "Set the working directory"

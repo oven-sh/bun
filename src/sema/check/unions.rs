@@ -3212,6 +3212,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => 0,
         };
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun && self.differ_only_by_id(a, b) {
+            return self.compare_ids(a, b);
+        }
         let by_structure = match (self.data(a), self.data(b)) {
             (TypeData::Ref { target: s, args: x }, TypeData::Ref { target: t, args: y }) => {
                 s.cmp(t).then_with(|| arguments(x, y))

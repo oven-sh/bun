@@ -14,7 +14,7 @@ src/index.ts(3,25): error TS2322: Type 'string' is not assignable to type 'numbe
 Found 1 error in 1 file, checked 2 files [14.00ms]
 ```
 
-`bun check` exits with code `1` if it finds an error and `0` if it finds none. It never writes files.
+`bun check` exits with code `1` if it finds an error and `0` if it finds none. It writes no files, apart from the saved results of an [incremental check](#incremental-checks).
 
 ```txt
 ✓ No type errors in 2 files [14.00ms]
@@ -170,7 +170,7 @@ typecheck:
 
 - **One line per error.** When the output is not a terminal, `bun check` prints errors in the format of `tsc --pretty false`. Problem matchers and scripts written for `tsc` keep working.
 - **Errors go to stdout.** The summary line goes to stderr.
-- **No cache to save or restore.** `bun check` does not write `.tsbuildinfo` files. Every run checks the whole project.
+- **A cache is optional.** To reuse an [incremental check](#incremental-checks) in the next job, restore `*.bun-check.tsbuildinfo` into a checkout at the same path.
 - **An empty run fails.** If there is nothing to check, `bun check` exits with code `1`. A job that runs in the wrong directory fails instead of passing.
 - **Shared runners.** `bun check` starts one thread per CPU core. Use `--threads 4` to use fewer.
 
@@ -276,6 +276,29 @@ Bun uses the compiler options that [`bun init`](/runtime/templating/init) writes
 }
 ```
 
+## Incremental checks
+
+With `--incremental`, `bun check` saves its results. The next run checks only the files that your changes can affect, and reports the saved errors of the others.
+
+```bash terminal icon="terminal"
+bun check --incremental
+```
+
+As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` or `composite`, or if you pass `-b`.
+
+| What changed                                                             | What Bun checks again                              |
+| ------------------------------------------------------------------------ | -------------------------------------------------- |
+| Nothing                                                                  | Nothing                                            |
+| The body of a function that has a return type or returns JSX elements    | That file                                          |
+| An export, or a declaration that it refers to                            | That file, and the files that depend on the export |
+| A global declaration, a module augmentation, an option, or Bun's version | Every file                                         |
+
+Pass `--timing` to see how many files Bun checked. Pass `--force` to check all of them.
+
+Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
+
+A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, or use `--check` with another command. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
+
 ## Monorepos
 
 `bun check` checks the project that `tsc` checks in the same directory: the one with the nearest `tsconfig.json`.
@@ -288,7 +311,7 @@ Run `bun check` in the package, or name it from anywhere.
 bun check -p packages/web
 ```
 
-If the package has `references`, Bun reads the referenced projects from their source files. You don't have to build them first, and Bun does not write `.d.ts` or `.tsbuildinfo` files. Bun reports the errors of the package only. Compiler options on the command line apply to the package only.
+If the package has `references`, Bun reads the referenced projects from their source files. You don't have to build them first, and Bun does not write `.d.ts` files. Bun reports the errors of the package only. Compiler options on the command line apply to the package only.
 
 ### Every project
 
@@ -746,7 +769,7 @@ bun -p process.versions.typescript
 
 These differences are intentional:
 
-- **`bun check` only checks.** It does not write JavaScript, `.d.ts`, source map, or `.tsbuildinfo` files, even if `declaration` or `incremental` is on. Use [`bun build`](/bundler) to produce JavaScript and `tsc` to produce declaration files. As with `tsc --noEmit`, errors about declaration files, such as TS4025 or the TS90xx errors of `isolatedDeclarations`, are reported once there are no other errors. `bun check -b` reports them next to other errors, like `tsc -b`, unless the project has `noEmit`.
+- **`bun check` only checks.** It does not write JavaScript, `.d.ts`, or source map files, even if `declaration` is on. An [incremental check](#incremental-checks) writes its own `.tsbuildinfo` file, and does not read or write the one of `tsc`. Use [`bun build`](/bundler) to produce JavaScript and `tsc` to produce declaration files. As with `tsc --noEmit`, errors about declaration files, such as TS4025 or the TS90xx errors of `isolatedDeclarations`, are reported once there are no other errors. `bun check -b` reports them next to other errors, like `tsc -b`, unless the project has `noEmit`.
 - **Referenced projects don't have to be built.** `tsc` without `-b` reads the `.d.ts` files that an earlier build wrote, and reports TS6305 if there are none. `bun check` reads the source files.
 - **Compiler options work with `-b`.** `tsc -b --strict` reports TS5094. `bun check -b --strict` applies the option to every project.
 - **A `tsconfig.json` with nothing but `references` is followed.** `tsc` without `-b` [checks nothing](#a-tsconfigjson-with-nothing-but-references) there.
@@ -779,6 +802,8 @@ bun check [flags] [...files or directories]
 | `--all`                  | Show every error. Without it, identical errors are grouped above 50 |
 | `--threads <n>`          | Number of threads. Default: one per CPU core                        |
 | `--runExternalCode`      | Run the programs that `contentMappers` in `tsconfig.json` lists     |
+| `-i`, `--incremental`    | Save the results, and next time check only what a change affects    |
+| `-f`, `--force`          | Check every file, whatever an incremental check has saved           |
 | `--no-follow-imports`    | Report only the errors of the files you name                        |
 | `--timing`               | Print how long loading and checking took, and the slowest files     |
 | `--cwd <path>`           | Set the working directory                                           |

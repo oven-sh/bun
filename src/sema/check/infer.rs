@@ -2808,7 +2808,7 @@ impl<'p, 's> Checker<'p, 's> {
         // lookup isn't an error.
         self.adopting_type_params.push((file, func));
         self.eager.push(self.stack.len());
-        let contextual = self.assigned_contextual_signature(file, func);
+        let contextual = self.adopted_signature(file, func);
         self.eager.pop();
         // The contextual signature can be the function's own signature.
         let contextual = contextual.filter(|&contextual| {

@@ -1373,6 +1373,18 @@ done({ ...built, declarations: fs.readdirSync("out").filter(name => name.endsWit
       });
     });
 
+    test("the mapper runs again for a file that only the type of a global leads to", async () => {
+      const program = `done(await build({ runExternalCode: true }, ${dts}));`;
+      const options = {
+        mapper: `${recordsPid} serve();`,
+        files: {
+          "globals.ts": `export interface Settings { a: 1 }\ndeclare global { var settings: Settings }\n`,
+          "main.ts": `export type { Count } from "./App.vue";\nexport const copy = settings;\n`,
+        },
+      };
+      expect(await run(options, program)).toMatchObject({ success: true, started: 2, running: [] });
+    });
+
     test("the declaration file of App.vue has the name that the others import", async () => {
       const program = `
 const { success } = await build({ runExternalCode: true }, ${dts});

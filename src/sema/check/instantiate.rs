@@ -2270,11 +2270,15 @@ impl<'p, 's> Checker<'p, 's> {
                 file,
                 func,
                 mapper: own,
-            } => SigData::Decl {
-                file: *file,
-                func: *func,
-                mapper: self.sig_mapper(*file, *func, *own, mapper),
-            },
+            } => {
+                let (file, func) = (*file, *func);
+                let mapper = self.sig_mapper(file, func, *own, mapper);
+                #[cfg(feature = "baselines")]
+                if self.is_asked_before_check() {
+                    self.note_parameters_instantiated(file, func, mapper);
+                }
+                SigData::Decl { file, func, mapper }
+            }
             SigData::Construct {
                 class,
                 file,

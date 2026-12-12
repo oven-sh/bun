@@ -88,6 +88,80 @@ test.concurrent.skipIf(!tsc)("matches tsc on calls of one generic signature that
   expect(ours).toEqual(theirs);
 });
 
+// TypeScript ends a comparison or an inference at instantiations of one declaration that are each newer than the one
+// before. `bun check` knows which type is newer if there's one file to check, and estimates it if there are more.
+const effects = `
+  interface Effect<out A, out R = never> { a: () => A; r: () => R }
+  declare function succeed<A>(value: A): Effect<A>;
+  declare function gen<R>(r: R): () => Effect<string, R>;
+  type Make<P> = <R>(m: Effect<() => Effect<string, R>>) => [R];
+  declare const make: Make<unknown>;`;
+const nestedArrays = `
+  type Three<T> = { one: Array<{ two: Array<{ three: Array<T> }> }> };
+  const three: Three<boolean> = null! as Three<number>;`;
+const swapping = `
+  type A<T> = { m0: (x: B<T>) => void; m1: { [K in keyof T]: B<T[K]> } };
+  type B<T> = { m0: A<T> };`;
+const ordersOfCreation: [name: string, fileCounts: number[], text: string][] = [
+  ["the inference creates the inner type", [1], `${effects} const r = make(succeed(gen(1))), c: 0 = r;`],
+  [
+    "`satisfies` has created the inner type",
+    [1, 2],
+    `${effects} const r = make(succeed(gen(1) satisfies () => Effect<string, unknown>)), c: 0 = r;`,
+  ],
+  ["a variance creates the innermost array", [1], nestedArrays],
+  [
+    "another variance has created the innermost array",
+    [1, 2],
+    `type One<T> = { one: Array<T> }; const one: One<unknown> = null! as One<number>; ${nestedArrays}`,
+  ],
+  ["the source is written first", [1, 2], `${swapping} declare let s: A<{ a: string }>, t: A<{ a: "a" }>; t = s;`],
+  ["the target is written first", [1, 2], `${swapping} declare let t: A<{ a: "a" }>, s: A<{ a: string }>; t = s;`],
+  [
+    "the source's parameter is created first",
+    [1, 2],
+    `type A<T> = { m0: (x: A<T>) => void; m1: { [K in keyof T]: A<T[K]> } };
+    type B<T> = { m0: (x: A<T>) => void };
+    declare let t: B<{ a: string }>, s: B<{ a: "a" }>; t = s;`,
+  ],
+  [
+    "a loop has created the inner method",
+    [1, 2],
+    `declare function flatten<T>(lists: Iterable<Iterable<T>>): T[];
+    declare const list: number[], lists: number[][];
+    for (const item of list);
+    const flat: 0 = flatten(lists);`,
+  ],
+  [
+    "`any[]` and `B<0>` exist before a type node names them",
+    [1, 2],
+    `interface A<T> {
+      slice(): B<T>;
+      every<S extends T>(predicate: (value: T) => value is S): this is A<S>;
+      flatMap<U>(callback: (value: T) => U | readonly U[] | A<U>): U[];
+    }
+    interface B<T> extends A<T> {}
+    const a: A<0> = [];
+    const b: B<0> = [];`,
+  ],
+];
+for (const [name, fileCounts, text] of ordersOfCreation) {
+  test.concurrent.skipIf(!tsc).each(fileCounts)(`matches tsc where ${name}, in %d files`, async fileCount => {
+    using dir = tempDir("bun-check-differential", {
+      "tsconfig.json": tsconfig,
+      "a.ts": `${text}\nexport const isChecked: never = 0;\n`,
+      ...(fileCount > 1 && { "b.ts": "export {};\n" }),
+    });
+    const root = String(dir);
+    const [theirs, ours] = await Promise.all([
+      linesOf([tsc!, "-p", ".", "--pretty", "false"], root, root),
+      linesOf([bunExe(), "check"], root, root),
+    ]);
+    expect(theirs.at(-1)).toEndWith("Type '0' is not assignable to type 'never'.");
+    expect(ours).toEqual(theirs);
+  });
+}
+
 // Which files share a task depends on their cost and on which thread is free. A task checks at least 1/128 of a program,
 // so in a small program no two files share one, and nothing shows what a file finds of an earlier file in the task's
 // checker. The runner forces the extremes: one task for all files, the last file first, every file checked twice.

@@ -71,6 +71,8 @@ impl<'s> Checker<'_, 's> {
     pub fn begin_task(&mut self, round: u32, index: u32) {
         self.task.begin(round, index);
         self.task.own.set_sharing(Sharing::Publishes);
+        self.file_with_known_order =
+            (self.p.only_checked_file).filter(|_| !self.p.types.has_numbered_bound_types());
 
         self.order_dependent.clear();
         self.unions_awaited.clear();
@@ -144,6 +146,14 @@ impl<'s> Checker<'_, 's> {
             earlier.extend(found.into_iter().filter(|e| !known.contains(e)));
         }
         earlier.shared_sort_unstable_by_key(|&e| hir[e].pos);
+        #[cfg(feature = "baselines")]
+        earlier.splice(
+            ..0,
+            self.questions
+                .deferred_nodes
+                .remove(&file)
+                .unwrap_or_default(),
+        );
         for e in earlier {
             self.check_node_deferred(file, e);
         }
@@ -268,6 +278,15 @@ impl<'s> Checker<'_, 's> {
     /// no matter which file was being checked at the time. So nodes evaluated on demand before
     /// their file's `checkSourceFile` come first. `Program::deferred_nodes` stores them until then.
     pub(super) fn check_node_deferred(&mut self, file: FileId, e: ExprId) {
+        #[cfg(feature = "baselines")]
+        if self.is_asked_before_check() {
+            return self
+                .questions
+                .deferred_nodes
+                .entry(file)
+                .or_default()
+                .push(e);
+        }
         if self.task.file != Some(file) {
             self.check_node_of_another_file_deferred(file, e);
         } else if !self.is_type_checked && self.is_deferred_node.insert(e) {

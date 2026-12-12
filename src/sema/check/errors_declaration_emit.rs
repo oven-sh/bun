@@ -869,12 +869,14 @@ impl<'p, 's> Checker<'p, 's> {
         // The `declarationLinks` of a new `EmitResolver`: aliases that an earlier run of the transformer made visible
         // (`addVisibleAlias`) aren't visible when this one starts. Its `requestNodeBuilder` is new too.
         self.emit_resolver_links.visibility.clear();
+        #[cfg(feature = "baselines")]
+        (self.emit_resolver_links.visibility).extend(&self.questions.visibility);
         self.emit_resolver_links.serialized_types = Default::default();
         // All these queries run after everything is checked, so a cycle through here isn't reported as an error. With
         // `noCheck` nothing is checked: they are the first to ask, as in TypeScript, and a cycle is one there too.
         let saved = self.relation_too_complex;
         let reported = self.reported.len();
-        let asks_first = files.options.no_check;
+        let asks_first = files.options.no_check || self.is_asked_before_check();
         if !asks_first {
             self.eager.push(self.stack.len());
         }
@@ -995,7 +997,7 @@ struct ContainingModules {
 #[derive(Default)]
 pub(super) struct EmitResolverLinks {
     /// `declarationLinks.isVisible`
-    visibility: FxHashMap<(FileId, Decl), bool>,
+    pub(super) visibility: FxHashMap<(FileId, Decl), bool>,
 
     // `symbolContainerLinks`
     chains: FxHashMap<(Sym, FileId, ScopeId, Meaning), Rc<Vec<Sym>>>,
@@ -2293,6 +2295,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getAlternativeContainingModules`
     fn alternative_containing_modules(&mut self, symbol: Sym, at: Enclosing) -> Rc<Vec<Sym>> {
+        self.note_search_of_program(self.task.file.unwrap_or(at.file));
         let files = self.files();
         // `resolveExternalModuleName(enclosingDeclaration, importRef)`: the module is resolved in the mode of the import
         // or export that contains the location, or else in the file's default mode. An import that was resolved in
@@ -7486,6 +7489,7 @@ impl<'p, 's> Checker<'p, 's> {
         mode: ResolutionMode,
         prefers_js: bool,
     ) -> Vec<u8> {
+        self.note_search_of_program(self.task.file.unwrap_or(importing));
         let files = self.files();
         let from = files.module(importing);
         let target_mode = if mode == ResolutionMode::None {

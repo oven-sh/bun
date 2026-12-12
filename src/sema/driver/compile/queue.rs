@@ -18,6 +18,7 @@ pub(super) fn run_queue<'s>(
     debug_assert!(to_check.is_sorted_by_key(|&file| files.rank_of_file(file)));
     check_loaded_files(LoadedFiles {
         reparser: None,
+        found_by_pass: None,
         host,
         request: &queue_request(request),
         program: loaded.program(),

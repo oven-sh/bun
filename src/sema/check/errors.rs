@@ -109,6 +109,16 @@ impl Program<'_> {
         left
     }
 
+    /// See `Checker::note_search_of_program`.
+    pub fn has_searched_program(&self, file: FileId) -> bool {
+        self.files_that_search_program.lock().contains(&file)
+    }
+
+    /// See `Checker::note_effect_on_errors_of`. In no order.
+    pub fn take_files_that_share_errors(&self) -> Vec<FileId> {
+        self.files_that_share_errors.lock().drain().collect()
+    }
+
     /// Call when a task commits. The first file in program order that got to a name decides.
     pub(super) fn note_errors_met_in_later_files(
         &self,
@@ -509,6 +519,15 @@ impl Checker<'_, '_> {
         // `getBindAndCheckDiagnostics` doesn't report anything for a JSON file.
         let is_json = hir.kind == FileKind::Json;
         let is_checked = match self.expected {
+            #[cfg(feature = "baselines")]
+            _ if matches!(
+                self.files().options.visits,
+                crate::resolve::Visits::WithoutCheck(_)
+            ) =>
+            {
+                self.leave_unchecked();
+                false
+            }
             Requested::All => true,
             // In such a file the types depend on what was checked earlier, and the lint rules don't query in file
             // order.
@@ -524,6 +543,10 @@ impl Checker<'_, '_> {
                 if !self.files().is_earlier_output(file) {
                     // `emitJSFile` comes before `emitDeclarationFile`, also for a file that isn't checked.
                     if self.emits_first() {
+                        // Any other unchecked file is only visited first if no file is checked.
+                        if !is_json {
+                            self.ask_before_check();
+                        }
                         self.run_script_transformers(file);
                         self.reported.clear();
                     }
@@ -548,6 +571,7 @@ impl Checker<'_, '_> {
         self.emit_resolver_links = Default::default();
         self.save_deferred_diagnostics = true;
         let logged = self.task.diagnostics.len();
+        self.ask_before_check();
         if self.emits_first() {
             self.run_script_transformers(file);
         }
@@ -668,6 +692,28 @@ impl Checker<'_, '_> {
                 }
             }
             self.add_diagnostic(Reported::from_hir(file, diagnostic));
+        }
+    }
+
+    /// What is printed for `file` depends on files that its imports don't lead to. An incremental check has to know.
+    #[cold]
+    pub(super) fn note_search_of_program(&self, file: FileId) {
+        self.p.files_that_search_program.lock().insert(file);
+    }
+
+    /// The check in progress adds an error to `file`, or takes one away. If that's a later file, its own check may not, so an
+    /// incremental check has to check the two together.
+    pub(super) fn note_effect_on_errors_of(&self, file: FileId) {
+        if let Some(current) = self.task.file
+            && current != file
+            && file.idx() < self.files().modules.len()
+            && self.is_checked_no_later_than(current, file)
+            && self.reports_semantic_errors(file)
+        {
+            self.p
+                .files_that_share_errors
+                .lock()
+                .extend([current, file]);
         }
     }
 
@@ -995,7 +1041,12 @@ impl Checker<'_, '_> {
 
     /// `resolveExternalModuleName` for `argument`, the argument of `require(spec)`. Returns true if the module is
     /// found.
-    fn resolve_required_module(&mut self, file: FileId, argument: ExprId, spec: Atom) -> bool {
+    pub(super) fn resolve_required_module(
+        &mut self,
+        file: FileId,
+        argument: ExprId,
+        spec: Atom,
+    ) -> bool {
         let specifier_use = SpecifierUse {
             spec,
             pos: self.hir(file)[argument].pos,
@@ -1408,6 +1459,7 @@ impl Checker<'_, '_> {
                 let mut alternates = module.untyped_import_alternates.iter();
                 let alternate = alternates.find(|a| (a.0, a.1) == (spec, mode));
                 let alternate = alternate.map(|a| atoms.bytes(a.2));
+                self.note_search_of_program(at.0);
                 let hint = self.module_not_found_hint(text, atoms.bytes(package), alternate);
                 Reported::new(at, hint.code, hint.args)
             });
@@ -2348,16 +2400,19 @@ impl Checker<'_, '_> {
             .is_some_and(|it| it.1)
     }
 
-    /// Records how the check of an earlier file gets to an error at `pos` in `file`: a misplaced `export =` of a name that
-    /// isn't found, or an error in a JSDoc type that `checkSourceFile` doesn't reach. tsc drops the error if it gets there
-    /// two messages deep, and the check of `file` then doesn't report it.
+    /// Records that the check of an earlier file gets to an error at `pos` in `file`. If the first one to get there
+    /// discards it, the check of `file` doesn't report it either. See `Program::errors_met_by_earlier_files`.
     #[cold]
-    pub(super) fn note_error_met_in_later_file(&mut self, file: FileId, pos: u32) {
+    pub(super) fn note_error_met_in_later_file(
+        &mut self,
+        file: FileId,
+        pos: u32,
+        is_discarded: bool,
+    ) {
         let ranks = |f: FileId| self.p.files.rank_of_file(f);
         let Some(rank) = self.task.file.map(ranks).filter(|&rank| rank < ranks(file)) else {
             return;
         };
-        let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
         if self.errors_met_in_later_files.contains_key(&(file, pos)) {
             return;
         }

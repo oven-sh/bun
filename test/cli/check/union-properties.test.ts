@@ -4415,12 +4415,12 @@ export {};
 `;
     },
     errors: `
-(10,9): error TS2322: Type '2' is not assignable to type 'never'.
+(8,13): error TS2741: Property 'b' is missing in type 'Loop' but required in type 'Pick<Loop & Big, "b">'.
+(10,9): error TS2322: Type 'any' is not assignable to type 'never'.
+(10,25): error TS2339: Property 'b' does not exist on type 'Loop'.
 (11,9): error TS2322: Type '1' is not assignable to type 'never'.
-(12,9): error TS2322: Type '"zzz"' is not assignable to type 'keyof Loop'.
-(13,9): error TS2322: Type 'Loop' is not assignable to type '{ own: 1; b: 3; }'.
-  Types of property 'b' are incompatible.
-    Type '2' is not assignable to type '3'.
+(12,9): error TS2322: Type '"zzz"' is not assignable to type '"own"'.
+(13,9): error TS2741: Property 'b' is missing in type 'Loop' but required in type '{ own: 1; b: 3; }'.
 (14,9): error TS2322: Type '2' is not assignable to type 'never'.
 (18,13): error TS2615: Type of property 'b' circularly references itself in mapped type 'Pick<Big & Loop, "b">'.
 (21,9): error TS2322: Type 'any' is not assignable to type 'never'.
@@ -4455,12 +4455,12 @@ export {};
 (69,9): error TS2322: Type 'any' is not assignable to type 'never'.
 (69,25): error TS2339: Property 'b' does not exist on type 'never'.
   The intersection 'Loop & Big' was reduced to 'never' because property 'b' has conflicting types in some constituents.
-(76,9): error TS2322: Type '2' is not assignable to type 'never'.
+(73,13): error TS2741: Property 'b' is missing in type 'Mid' but required in type 'Pick<Loop & Big, "b">'.
+(76,9): error TS2322: Type 'any' is not assignable to type 'never'.
+(76,25): error TS2339: Property 'b' does not exist on type 'Loop'.
 (77,9): error TS2322: Type '1' is not assignable to type 'never'.
 (78,9): error TS2322: Type '"zzz"' is not assignable to type 'keyof Loop'.
-(79,9): error TS2322: Type 'Loop' is not assignable to type '{ own: 1; b: 3; }'.
-  Types of property 'b' are incompatible.
-    Type '2' is not assignable to type '3'.
+(79,9): error TS2741: Property 'b' is missing in type 'Loop' but required in type '{ own: 1; b: 3; }'.
 (80,9): error TS2322: Type '2' is not assignable to type 'never'.
 (84,9): error TS2322: Type 'any' is not assignable to type 'never'.
 (84,20): error TS2615: Type of property 'b' circularly references itself in mapped type 'Pick<Loop & Big, "b">'.

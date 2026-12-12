@@ -1221,6 +1221,10 @@ impl<'p, 's> Checker<'p, 's> {
         node: TypeNodeId,
     ) -> MapperId {
         let declared = self.identity_mapper_of_declared_for_node(file, scope, node);
+        #[cfg(feature = "baselines")]
+        if self.is_asked_before_check() {
+            self.resolve_contexts_of_type_queries(file, node);
+        }
         self.with_adopted_type_params(declared, file, scope, self.hir(file)[node].pos)
     }
 
@@ -3567,22 +3571,18 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `Types::mark_from_type_node`, except for the declared type of a class or interface, which `T[]` is in `interface Array<T>`.
-    /// Outside a build a published type keeps the flags of its first request, as in `createTypeReferenceEx`: how deep a
+    /// Outside a build a type keeps the flags of its first request, as in `createTypeReferenceEx`: how deep a
     /// comparison goes before it is deeply nested, and so what is printed below an error, follows from the flag.
     fn mark_from_type_node(&self, ty: TypeId, first_new_type_id: NewTypes) {
-        if self.types().is_from_type_node(ty) {
+        if !self.files.is_compile_build() || self.types().is_from_type_node(ty) {
             return;
         }
-        if self.keeps_flags_of_first_request(ty) {
-            if !self.files.is_compile_build() {
-                return;
-            }
-            if let TypeData::Ref { target, .. } = self.data(ty)
-                && let Some((declared, _)) = self.p.declared_types.get(&self.task, target)
-                && declared == ty
-            {
-                return;
-            }
+        if !ty.is_local()
+            && let TypeData::Ref { target, .. } = self.data(ty)
+            && let Some((declared, _)) = self.p.declared_types.get(&self.task, target)
+            && declared == ty
+        {
+            return;
         }
         self.types().mark_from_type_node(ty, first_new_type_id);
     }
@@ -3615,16 +3615,10 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = (self.types()).as_first_request(FirstRequest::FROM_TYPE_NODE, || {
             self.deferred_type_reference(reference, alias)
         });
-        if !self.keeps_flags_of_first_request(ty) || self.files.is_compile_build() {
+        if self.files.is_compile_build() {
             self.types().mark_from_type_node(ty, first_new_type_id);
         }
         ty
-    }
-
-    /// True for a published type, and for one that is only task-local because of `keep_bodies_private`.
-    fn keeps_flags_of_first_request(&self, ty: TypeId) -> bool {
-        !ty.is_local()
-            || (self.task.file).is_some_and(|file| self.task.own.has_private_bodies(file))
     }
 
     /// `core.Map(node.Elements(), c.getTypeFromTypeNode)` for a tuple type node.
@@ -3992,6 +3986,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `NameResolver.Resolve`: for `const` the walk ends without an error at an `as const`.
         let is_const_assertion = |n| matches!(hir.data(n), NodeData::Expr(e) if matches!(hir[e].kind, ExprKind::AsConst(_)));
         let ignore_errors = self.bound(file).is_unchecked_type(node.idx())
+            && !self.is_asked_before_check()
             || hir.texts(name).next() == Some(known::r#const)
                 && (hir.find_ancestor(hir.node(node), is_const_assertion)).is_some();
         let Some(sym) = self.resolve_type_reference_name(file, scope, name, ignore_errors) else {
@@ -6470,7 +6465,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         self.this_parameters_in_progress.push((file, func));
-        let contextual = self.assigned_contextual_signature(file, func);
+        let contextual = self.adopted_signature(file, func);
         let this = contextual.and_then(|contextual| self.sig_this_parameter(contextual));
         self.this_parameters_in_progress.pop();
         let (this, declared_by) = this?;

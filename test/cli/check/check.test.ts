@@ -69,6 +69,9 @@ function project(files: Record<string, string>) {
   });
 }
 
+// With a second file to check, `bun check` has to estimate which of two types TypeScript creates first.
+const secondFile = { "second.ts": "export {};\n" };
+
 // True if the temp directory's file system is case-insensitive.
 const isCaseInsensitive = (() => {
   using dir = tempDir("bun-check", { "probe": "" });
@@ -7747,6 +7750,29 @@ export function generic<U>() {
       expect(exitCode).toBe(1);
     });
 
+    // While the constraint of `T` is resolved, `any` is mapped to an object type. That stays under the key of `M<any>` unless
+    // `M<any>` itself requested the constraint.
+    test("`any` that was mapped while an array constraint was resolved for another alias stays an object type", async () => {
+      using dir = project({
+        "types.d.ts": `type ByAlias<T extends ByAlias<any>[]> = { [K in keyof T]: T[K] };
+type ByItself<T extends ByItself<any>[]> = { [K in keyof T]: T[K] };
+declare function both<T extends any[]>(x: T): [ByAlias<T>, ByItself<T>];
+`,
+        "a.ts": `type Alias = ByAlias<any>;
+export const first: never = null! as [Alias, ByItself<any>];
+`,
+        "b.ts": `export const later: never = both(null! as any);
+`,
+      });
+      for (const { stdout, exitCode } of await Promise.all([1, 8].map(n => check(dir, ["--threads", String(n)])))) {
+        expect(stdout.split("\n")).toEqual([
+          "a.ts(2,14): error TS2322: Type '[any[], any[]]' is not assignable to type 'never'.",
+          "b.ts(1,14): error TS2322: Type '[ByAlias<any>, any[]]' is not assignable to type 'never'.",
+        ]);
+        expect(exitCode).toBe(1);
+      }
+    });
+
     test("prints reverse mapped types in the order of the types they were inferred from", async () => {
       using dir = project({
         "a.ts": `
@@ -8465,6 +8491,7 @@ declare let s1: T1<1, string>, l1: T1<1, "x">;
 s1 = l1;
 export {};
 `,
+          ...secondFile,
         });
         const { stdout, exitCode } = await check(dir, ["--threads", String(threads)]);
         expect(stdout).toBe(
@@ -8503,6 +8530,7 @@ a.ts(5,1): error TS2322: Type 'T1<1, "x">' is not assignable to type 'T1<1, stri
 declare let l: T0<1, string>;
 export function g<Q extends T0<1, string | number>>(q: Q) { l = q; }
 `,
+          ...secondFile,
         });
         const { stdout, exitCode } = await check(dir, ["--threads", String(threads)]);
         expect(stdout).toBe(
@@ -8559,6 +8587,7 @@ s = l;`,
 ${text}
 export {};
 `,
+        ...secondFile,
       });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toBe("");
@@ -19002,7 +19031,9 @@ export const key = [kya.a, kya.b, kyb.a, kyb.b];
         a.ts(26,98): error TS2310: Type 'I' recursively references itself as a base type.
         a.ts(28,32): error TS2339: Property 'i' does not exist on type 'A'.
         a.ts(29,34): error TS2310: Type 'A' recursively references itself as a base type.
+        a.ts(29,34): error TS2741: Property 'b' is missing in type 'A' but required in type 'Pick<B, "b">'.
         a.ts(29,86): error TS2310: Type 'B' recursively references itself as a base type.
+        a.ts(31,32): error TS2339: Property 'b' does not exist on type 'A'.
         a.ts(32,34): error TS2310: Type 'A' recursively references itself as a base type.
         a.ts(32,89): error TS2310: Type 'B' recursively references itself as a base type.
         a.ts(32,89): error TS2430: Interface 'B' incorrectly extends interface 'A'.
@@ -20173,8 +20204,8 @@ export const mutual: never = (null! as FromA<unknown>)._output;
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
         "a.ts(8,70): error TS5115: Instantiations of the following types appear infinitely circular: 'Schema', 'Record'.
-        a.ts(14,14): error TS2322: Type 'Record<string, any>' is not assignable to type 'never'.
-        a.ts(15,14): error TS2322: Type 'Record<string, any>' is not assignable to type 'never'.
+        a.ts(14,14): error TS2322: Type 'Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<...>>>>>>>>>>' is not assignable to type 'never'.
+        a.ts(15,14): error TS2322: Type 'Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<string, string | Record<...>>>>>>>>>>' is not assignable to type 'never'.
         a.ts(19,14): error TS2322: Type 'any[][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]' is not assignable to type 'never'.
         a.ts(19,28): error TS5115: Instantiations of the following types appear infinitely circular: 'Schema', 'Array'.
         a.ts(23,14): error TS2322: Type 'keyof Keys<...>' is not assignable to type 'never'.
@@ -20188,6 +20219,76 @@ export const mutual: never = (null! as FromA<unknown>)._output;
         a.ts(34,30): error TS5114: Instantiations of type 'Schema' appear infinitely circular."
       `);
       expect(exitCode).toBe(1);
+    });
+
+    // `Late` is requested before its base type, `Early` by its base type, which has no members then. `Picked<string>` has
+    // another base type than `Picked<T>`, and so another layout.
+    test("references to an interface with the same base types inherit the members that the first one finds", async () => {
+      using dir = project({
+        "types.d.ts": `type Dollar<T> = { [K in keyof T as \`$\${K & string}\`]: T[K] };
+interface Early extends Dollar<Early> { m(): void }
+interface Late extends Dollar<Late> { m(): void }
+`,
+        "a.ts": `(null! as Dollar<Early>).$m;
+(null! as Late).$m;
+type Flags<T, K extends keyof T> = { [P in K]: boolean };
+interface Picked<T> extends Flags<Picked<T> & { extra: unknown }, "extra"> { own: T }
+`,
+        "b.ts": `export const constrained = <E extends Early, L extends Late>(early: E, late: L) => [early.$m, late.$m];
+export const intersected = (early: Early & { z: 1 }, late: Late & { z: 1 }) => [early.$m, late.$m];
+interface HeirOfEarly extends Early { own: 1 }
+interface HeirOfLate extends Late { own: 1 }
+export const inherited = (early: HeirOfEarly, late: HeirOfLate) => [early.$m, late.$m];
+interface HeirOfPicked extends Picked<string> { more: 1 }
+export const picked = (heir: HeirOfPicked, base: Picked<string>) => [heir.extra, base.extra];
+`,
+      });
+      for (const { stdout, exitCode } of await Promise.all([1, 8].map(n => check(dir, ["--threads", String(n)])))) {
+        expect(stdout.split("\n")).toEqual([
+          `a.ts(4,11): error TS2741: Property 'extra' is missing in type 'Picked<T>' but required in type 'Flags<Picked<T> & { extra: unknown; }, "extra">'.`,
+          "b.ts(1,91): error TS2339: Property '$m' does not exist on type 'E'.",
+          "b.ts(2,87): error TS2339: Property '$m' does not exist on type 'Early & { z: 1; }'.",
+          "b.ts(5,75): error TS2339: Property '$m' does not exist on type 'HeirOfEarly'.",
+        ]);
+        expect(exitCode).toBe(1);
+      }
+    });
+
+    // `produceDeferredDiagnostics` drops the callbacks that are added while it prints a type: microsoft/TypeScript#65483.
+    test("one checker loses an error that an earlier file's message gets to first, unless it's checked again", async () => {
+      using dir = project({
+        "a.ts": `once.missing;
+again.missing;
+`,
+        "b.ts": `declare const o: { a: 1 };
+declare function id<T>(x: T): T;
+const once = {
+  callee: () => o.callee(),
+  argument: () => id(o.argument),
+  returned() { return o.returned; },
+  variable() { const v = [...o]; return v; },
+};
+const again = {
+  body: () => o.body,
+  parens() { return (o.parens); },
+  failed: () => parseInt([o.failed]),
+  member: id(o.member),
+};
+`,
+      });
+      const runs = [check(dir, ["--singleThreaded", "--threads=1"]), check(dir, ["--checkers", "1", "--threads=8"])];
+      for (const { stdout, exitCode } of await Promise.all(runs)) {
+        expect(stdout.split("\n")).toEqual([
+          "a.ts(1,6): error TS2339: Property 'missing' does not exist on type '{ callee: () => any; argument: () => any; returned(): any; variable(): any[]; }'.",
+          "a.ts(2,7): error TS2339: Property 'missing' does not exist on type '{ body: () => any; parens(): any; failed: () => number; member: any; }'.",
+          "b.ts(10,17): error TS2339: Property 'body' does not exist on type '{ a: 1; }'.",
+          "b.ts(11,24): error TS2339: Property 'parens' does not exist on type '{ a: 1; }'.",
+          "b.ts(12,26): error TS2345: Argument of type 'any[]' is not assignable to parameter of type 'string'.",
+          "b.ts(12,29): error TS2339: Property 'failed' does not exist on type '{ a: 1; }'.",
+          "b.ts(13,16): error TS2339: Property 'member' does not exist on type '{ a: 1; }'.",
+        ]);
+        expect(exitCode).toBe(1);
+      }
     });
 
     test("prints `+readonly` and `+?` of a mapped type as written", async () => {
@@ -35307,6 +35408,7 @@ declare const unread: Wrapped<Wrapped<B>>;
 export const withoutAccess: null = unwrap(unread);
 export const afterFirst: null = flatten(untouched);
 `,
+        ...secondFile,
       });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`

@@ -656,7 +656,7 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
         {
             return None;
         }
-        let context = self.c.contextual_signature(file, function)?;
+        let context = self.c.adopted_signature(file, function)?;
         let (file, function, _) = self.c.sig_decl(context)?;
         self.this_parameter(file, function)
     }
@@ -929,7 +929,7 @@ fn is_literal_name_at(hir: &hir::File, pos: u32) -> bool {
 }
 
 impl<'c, 'p, 's> Services<'c, 'p, 's> {
-    fn symbol_of_found(&mut self, found: Found<'p>) -> SymbolRef {
+    pub(super) fn symbol_of_found(&mut self, found: Found<'p>) -> SymbolRef {
         match found {
             Found::Symbol(symbol) => self.symbol(symbol),
             Found::Property(FoundProp::Existing(prop), mapper)

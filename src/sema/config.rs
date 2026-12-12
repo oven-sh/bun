@@ -1912,7 +1912,7 @@ fn file_names_from_specs_noting(
             extensions.push(b".json");
         }
         let mut json_only: Option<Vec<GlobPattern>> = None;
-        for file in match_files(
+        let matched = match_files(
             host,
             base,
             &extensions,
@@ -1920,7 +1920,11 @@ fn file_names_from_specs_noting(
             include,
             case_sensitive,
             on_match,
-        ) {
+        );
+        wildcard_indices.reserve(matched.len());
+        // FOR SPEED: a file is only looked up under the extensions that some file has.
+        let mut unused = extensions.clone();
+        for file in matched {
             if mapper_files.is_unclaimed(&file) {
                 continue;
             }
@@ -1972,6 +1976,9 @@ fn file_names_from_specs_noting(
                 if file.ends_with(extension) {
                     break;
                 }
+                if unused.contains(&extension) {
+                    continue;
+                }
                 let lower = key(&change_extension(&file, extension));
                 let listed = wildcard_indices.remove(&lower);
                 if let Some(listed) = listed.and_then(|at| wildcard_files.get_mut(at)) {
@@ -1980,6 +1987,7 @@ fn file_names_from_specs_noting(
             }
             let key = key(&file);
             if !literal_files.contains_key(&key) && !wildcard_indices.contains_key(&key) {
+                unused.retain(|it| !key.ends_with(it));
                 wildcard_indices.insert(key, wildcard_files.len());
                 wildcard_files.push(Some(file));
             }
@@ -2591,10 +2599,11 @@ fn match_files(
     case_sensitive: bool,
     on_match: &mut dyn FnMut(&[u8]),
 ) -> Vec<Vec<u8>> {
-    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories.
+    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories, each with
+    /// its real path.
     struct Listed {
         files: Vec<(usize, Vec<u8>)>,
-        directories: Vec<Vec<u8>>,
+        directories: Vec<(Vec<u8>, Vec<u8>)>,
     }
     struct Matchers<'a> {
         host: &'a dyn Host,
@@ -2625,7 +2634,11 @@ fn match_files(
                 directories: directories
                     .into_iter()
                     .filter(|name| directories_here.matches_directory(name))
-                    .map(|name| [&prefix[..], &name[..]].concat())
+                    .map(|name| {
+                        let path = [&prefix[..], &name[..]].concat();
+                        let real = self.host.realpath(&path);
+                        (path, real)
+                    })
                     .collect(),
             }
         }
@@ -2639,10 +2652,9 @@ fn match_files(
         results: Vec<Vec<Vec<u8>>>,
     }
     impl Visitor<'_> {
-        fn visit(&mut self, path: &[u8]) {
+        fn visit(&mut self, path: &[u8], real: &[u8]) {
             // A symlink can form a cycle.
-            let real = self.matchers.host.realpath(path);
-            let canonical = to_path(&real, self.case_sensitive).into_owned();
+            let canonical = to_path(real, self.case_sensitive).into_owned();
             if !self.visited.insert(canonical) {
                 return;
             }
@@ -2653,8 +2665,8 @@ fn match_files(
             for (index, file) in listed.files {
                 self.results[index].push(file);
             }
-            for directory in listed.directories {
-                self.visit(&directory);
+            for (directory, real) in listed.directories {
+                self.visit(&directory, &real);
             }
         }
     }
@@ -2689,7 +2701,6 @@ fn match_files(
         let found: Vec<bun_threading::Guarded<Option<Listed>>> =
             level.iter().map(|_| Default::default()).collect();
         host.parallel(level.len(), &|i| {
-            host.realpath(&level[i]);
             *found[i].lock() = Some(visitor.matchers.list(&level[i]));
         });
         let mut next = Vec::new();
@@ -2698,8 +2709,8 @@ fn match_files(
             for (_, file) in &listed.files {
                 on_match(file);
             }
-            for directory in &listed.directories {
-                if requested.insert(host.realpath(directory)) {
+            for (directory, real) in &listed.directories {
+                if requested.insert(real.clone()) {
                     next.push(directory.clone());
                 }
             }
@@ -2708,7 +2719,7 @@ fn match_files(
         level = next;
     }
     for base in bases {
-        visitor.visit(&base);
+        visitor.visit(&base, &host.realpath(&base));
     }
     visitor.results.into_iter().flatten().collect()
 }

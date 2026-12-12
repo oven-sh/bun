@@ -66,7 +66,7 @@ impl Checker<'_, '_> {
             }
             6054 | 6231 => vec![
                 strings::replace_owned(&name, b"\\", b"/"),
-                crate::program::quoted_supported_extensions(&self.p.files.options),
+                crate::program::quoted_supported_extensions(self.p.files.options),
             ],
             _ => vec![strings::replace_owned(&name, b"\\", b"/")],
         };

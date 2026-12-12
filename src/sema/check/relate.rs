@@ -5716,7 +5716,16 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`. Height doesn't order two instantiations with the
+    /// True if `Types::serial` is tsgo's order, which takes a program with one file to check. With more, timing decides
+    /// which task creates a type, and a task that finds a result doesn't create the types that led to it.
+    #[inline]
+    pub(super) fn knows_order_of_creation(&self) -> bool {
+        (self.file_with_known_order).is_some_and(|file| self.task.file == Some(file))
+    }
+
+    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`.
+    ///
+    /// Unless `knows_order_of_creation`, it's an estimate. Height doesn't order two instantiations with the
     /// same height. Counting each as newer than the other would cut off a comparison that only swaps the same two
     /// types between the source stack and the target stack. tsgo creates an instantiation when a comparison first
     /// reaches it, and the target's before the source's, so the type that was pushed first is the older one. Push
@@ -5736,10 +5745,20 @@ impl<'p, 's> Checker<'p, 's> {
         stacks: [&[(TypeId, u32)]; 2],
         by_request: Option<SigId>,
     ) -> bool {
+        if self.types().is_constant(t) || self.types().is_constant(last) {
+            return t.0 >= last.0;
+        }
+        if self.knows_order_of_creation() {
+            return self.types().serial(t) >= self.types().serial(last);
+        }
         let pushed = |t: TypeId| {
             let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
             stacks.into_iter().filter_map(first).min()
         };
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun {
+            return self.compare_ids(t, last).is_ge();
+        }
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
             return t == last;
         }
@@ -5750,7 +5769,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         match self.types().nesting_order(t, last) {
             std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => pushed(t) >= pushed(last),
+            std::cmp::Ordering::Equal => match (pushed(t), pushed(last)) {
+                // The outermost two exist before they're compared.
+                (Some(a @ 0..2), Some(b @ 0..2)) => {
+                    self.is_written_after(t, last).unwrap_or(a >= b)
+                }
+                (a, b) => a >= b,
+            },
             std::cmp::Ordering::Less => {
                 self.is_created_on_demand(t)
                     && self.is_created_on_demand(last)
@@ -5758,6 +5783,26 @@ impl<'p, 's> Checker<'p, 's> {
                     && !self.is_type_built_from(last, t)
             }
         }
+    }
+
+    /// True if `t` is written after `last` in one checked file. `None` unless a type literal among the type arguments of
+    /// each tells where.
+    #[cold]
+    #[inline(never)]
+    fn is_written_after(&self, t: TypeId, last: TypeId) -> Option<bool> {
+        let place_of_literal = |&argument: &TypeId| match *self.data(argument) {
+            TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node),
+                mapper: MapperId::IDENTITY,
+            } if self.alias_symbol_of_type(argument).is_none() => Some((file, node.0)),
+            _ => None,
+        };
+        let place = |t: TypeId| match self.data(t) {
+            TypeData::Ref { args, .. } => args.actual()?.iter().find_map(place_of_literal),
+            _ => self.alias_of_type(t)?.1.iter().find_map(place_of_literal),
+        };
+        let (a, b) = (place(t)?, place(last)?);
+        (a != b && a.0 == b.0 && self.reports_semantic_errors(a.0)).then_some(a.1 > b.1)
     }
 
     /// True for a type that tsgo may create only when something asks for it: a conditional type, which a comparison
@@ -9407,6 +9452,12 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Ternary {
         if source == target {
             return Ternary::TRUE;
+        }
+        // tsgo creates the type of the target's rest parameter, and then the source's parameter types before the target's.
+        if self.knows_order_of_creation()
+            && !matches!(&self.sig_params_with_first(target, 0)[..], [only] if only.rest)
+        {
+            self.sig_params_early(source);
         }
         let strict_top = check_mode & STRICT_TOP_SIGNATURE != 0;
         let (source_is_top, target_is_top) = (

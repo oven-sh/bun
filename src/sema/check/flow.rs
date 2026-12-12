@@ -296,7 +296,7 @@ pub(super) struct FlowMemo {
     checked_with_incomplete_walk: crate::util::FxHashSet<(FileId, ExprId)>,
     /// `c.flowTypeCache` outside of every `checkExpressionCached` and every back edge, which lives as long as the
     /// checker. Only what a second check could compute differently is in it.
-    flow_types_outside_resolutions: FxHashMap<(FileId, ExprId), TypeId>,
+    pub(super) flow_types_outside_resolutions: FxHashMap<(FileId, ExprId), TypeId>,
     /// How many walks have ended with an incomplete type.
     incomplete_walks: u64,
     runs: FlowRuns,
@@ -7725,7 +7725,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let first = self.flow_memo.too_deep_since.entry(body).or_insert(at);
                 *first = at.min(*first);
             }
-            return TypeId::ERROR;
+            return evolved;
         }
         if walk.steps >= MAX_STEPS {
             cold_path();
@@ -9362,7 +9362,12 @@ impl<'p, 's> Checker<'p, 's> {
         walk.deepest = deepest.max(deepest_before);
         if walk.too_deep {
             cold_path();
-            return FlowType::new(TypeId::ERROR, false);
+            if depth != 0 || walk.may_be_too_deep || self.reads_types_alone {
+                return FlowType::new(TypeId::ERROR, false);
+            }
+            // The conditions between the limit and the reference narrow `errorType`.
+            self.disable_flow_analysis(file);
+            (ty, unmade, walk.is_unshareable) = (TypeId::ERROR, None, true);
         }
         // True while what has been found goes in `FlowMemo::evolved_arrays`.
         let mut records = !incomplete
@@ -10636,7 +10641,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // `this: T`.
                 if let FnOwner::Expr(owner) = self.bound(file).fns[func.idx()].owner
                     && self.is_context_sensitive_function_or_method(file, func, owner)
-                    && let Some(sig) = self.assigned_contextual_signature(file, func)
+                    && let Some(sig) = self.adopted_signature(file, func)
                     && let Some(this) = self.sig_this_type(sig)
                 {
                     return Some(this);

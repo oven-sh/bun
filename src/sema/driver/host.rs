@@ -66,10 +66,13 @@ fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
     is_representable.then_some(native)
 }
 
+pub(crate) fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
+    bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()
+}
+
 /// Opening a named pipe waits for a writer, and some devices never end.
 pub fn is_regular_file(path: &[u8]) -> bool {
-    let stat = to_syscall_path(path).and_then(|it| bun_sys::stat(&Path::from(it)).ok());
-    stat.is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
+    stat(path).is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
 }
 
 /// A drive's root is `/C:`. The system treats `C:` as the working directory on that drive, so it needs `/C:/`. The same
@@ -623,7 +626,7 @@ fn read_file(directory: Fd, name: &[u8], buffer: &mut Vec<u8>) -> Option<Vec<u8>
 
 #[cfg(unix)]
 fn stamp_on_disk(path: &[u8]) -> Option<FileStamp> {
-    let stat = bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()?;
+    let stat = stat(path)?;
     Some(FileStamp {
         device: stat.st_dev as u64,
         inode: stat.st_ino as u64,

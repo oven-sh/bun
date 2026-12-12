@@ -7,6 +7,7 @@ mod compile;
 pub mod declaration_imports;
 pub mod format;
 pub mod host;
+mod incremental;
 pub mod outline;
 pub mod typed_files;
 
@@ -20,6 +21,7 @@ pub use compile::{
     log_message, resolve_names_known_in_part, run_on_one_thread_while, run_on_region_thread,
     run_on_threads_while, says_that_name_is_not_found, wake_idle_region_threads,
 };
+pub use incremental::Incremental;
 
 use bstr::ByteSlice;
 use bun_core::file_steps::{self, FileStep};
@@ -1373,6 +1375,8 @@ pub struct PlanOptions {
     /// project reports in it. So every root file is loaded, a page leads nowhere, and a file that the project doesn't have
     /// isn't added to it but is an error, like a directory.
     pub reports_only_requested_paths: bool,
+    /// Only for a request that `stops_like_tsc`, has no `after_file`, and provides no files.
+    pub incremental: Incremental,
     /// `Report::times_of_files`
     pub times_files: bool,
     /// Without a configuration file the defaults are `tsc`'s where `bun init` writes otherwise: the library is the default
@@ -2034,6 +2038,8 @@ pub struct Report {
     /// `files_loaded`, and once here if both parse it the same way.
     pub shared_parses: usize,
     pub files_checked: usize,
+    /// The files among `files_checked` whose results are those of an earlier run. See `PlanOptions::incremental`.
+    pub files_reused: usize,
     /// The files that would have been checked in a program with an error in its syntax, its options or its global
     /// types. As in `tsc`, nothing else is reported for such a program.
     pub files_not_checked: usize,
@@ -2091,6 +2097,7 @@ impl Report {
         self.files_loaded += other.files_loaded;
         self.shared_parses += other.shared_parses;
         self.files_checked += other.files_checked;
+        self.files_reused += other.files_reused;
         self.files_not_checked += other.files_not_checked;
         self.files_with_no_check += other.files_with_no_check;
         self.tasks_run += other.tasks_run;
@@ -2644,6 +2651,7 @@ fn dependencies_not_installed(
     };
     let cwd_manifest = nearest(cwd);
     let mut found: Vec<NotInstalled> = Vec::new();
+    let mut manifests: FxHashMap<Vec<u8>, Option<Json>> = FxHashMap::default();
     for (from, package) in missing {
         let Some(manifest) = nearest(from) else {
             continue;
@@ -2653,8 +2661,8 @@ fn dependencies_not_installed(
         if ancestors(from).any(|dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js")) {
             continue;
         }
-        let text = host.read(&manifest);
-        let Some(json) = text.and_then(|text| host.parse_package_json(&arena, &text)) else {
+        let parse = || host.parse_package_json(&arena, &host.read(&manifest)?);
+        let Some(json) = &*manifests.entry(manifest.clone()).or_insert_with(parse) else {
             continue;
         };
         // The types of `@scope/name` are in `@types/scope__name`.
@@ -3661,18 +3669,32 @@ fn check_project_of(
         let named = named.filter(|it| !is_whole(it)).map(|it| it.1);
         let is_elsewhere = (target.checked_elsewhere)
             .map(|checked_elsewhere| |path: &[u8]| checked_elsewhere.contains(path));
-        check_named_files(
-            disk,
-            project,
+        // A request that has reported something by now has paths, so it isn't incremental and this runs once.
+        let report = Cell::new(report);
+        let context = incremental::Context {
+            host: disk,
             request,
-            report,
+            stamps: &incremental::Stamps::new(),
+            references: &[],
+            is_outdated: &|| false,
             started,
-            named,
-            (is_elsewhere.as_ref()).map(|it| it as &dyn Fn(&[u8]) -> bool),
-            None,
-            target.run,
-            target.room_slot,
-        )
+            check: &|host, project, pass| {
+                check_named_files(
+                    host,
+                    project,
+                    request,
+                    report.take(),
+                    started,
+                    named,
+                    (is_elsewhere.as_ref()).map(|it| it as &dyn Fn(&[u8]) -> bool),
+                    None,
+                    target.run,
+                    target.room_slot,
+                    pass,
+                )
+            },
+        };
+        incremental::check(&context, project)
     }
 }
 
@@ -4441,6 +4463,8 @@ fn check_with_references(
         .zip(about_references)
         .map(|(referenced, about)| (referenced.project, about))
         .collect();
+    let fingerprints = Vec::from_iter(inputs.iter().map(|it| incremental::Fingerprint::of(&it.0)));
+    let stamps = incremental::Stamps::new();
     let emitted = Emitted::new(count);
     // Each program occupies memory for every declaration file it reaches, however few files the project lists. A
     // program that reads the sources of what it references has all of those files too.
@@ -4535,25 +4559,38 @@ fn check_with_references(
             }
             _ => None,
         };
-        let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
-            check_named_files(
-                &host,
-                project,
-                request,
-                Report::default(),
-                Instant::now(),
-                named,
-                Some(&is_owned_elsewhere),
-                Some(&|| !host.awaited.lock().is_empty()),
-                run,
-                room_slot,
-            )
+        let (started, is_outdated) = (Instant::now(), || !host.awaited.lock().is_empty());
+        let context = incremental::Context {
+            host: &host,
+            request,
+            stamps: &stamps,
+            references: &Vec::from_iter(referenced.iter().map(|&i| fingerprints[i])),
+            is_outdated: &is_outdated,
+            started,
+            check: &|host, project, pass| {
+                let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
+                    check_named_files(
+                        host,
+                        project,
+                        request,
+                        Report::default(),
+                        started,
+                        named,
+                        Some(&is_owned_elsewhere),
+                        Some(&is_outdated),
+                        run,
+                        room_slot,
+                        pass,
+                    )
+                };
+                match &build_run {
+                    _ if is_single_program => check(run, room_slot),
+                    Some(run) => check(Some(run), None),
+                    None => check(request_run, None),
+                }
+            },
         };
-        let mut checked = match &build_run {
-            _ if is_single_program => check(run, room_slot),
-            Some(run) => check(Some(run), None),
-            None => check(request_run, None),
-        };
+        let mut checked = incremental::check(&context, project);
         let mut awaited = std::mem::take(&mut *host.awaited.lock());
         if !awaited.is_empty() {
             awaited.shared_sort_unstable();
@@ -4561,7 +4598,8 @@ fn check_with_references(
             return Err(awaited);
         }
         // `HandleNoEmitOptions`
-        if !(no_emit_on_error && !checked.diagnostics.is_empty()) && !reads_sources {
+        let is_before_emit = |it: &Diagnostic| it.code != incremental::COULD_NOT_WRITE_FILE;
+        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit)) && !reads_sources {
             let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
@@ -4943,7 +4981,7 @@ pub fn check_project(
     started: Instant,
 ) -> Report {
     check_named_files(
-        host, project, request, report, started, None, None, None, None, None,
+        host, project, request, report, started, None, None, None, None, None, None,
     )
 }
 
@@ -5331,6 +5369,7 @@ fn check_named_files(
     is_outdated: Option<&dyn Fn() -> bool>,
     run: Option<&Run<'_>>,
     in_room: Option<&RoomSlot<'_>>,
+    mut pass: Option<incremental::Pass<'_>>,
 ) -> Report {
     let _runs_here = in_room.and_then(|it| Some(RunsHere::new(it.room.shares?, it.threads - 1)));
     let threads = match request.threads {
@@ -5613,7 +5652,7 @@ fn check_named_files(
         .map(|i| FileId(i as u32))
         .collect();
     let mut scripts_elsewhere = Vec::new();
-    let is_reached = named.map(|named| {
+    let mut is_reached = named.map(|named| {
         let modules = &program.files.modules;
         let mut is_reached = vec![false; modules.len()];
         let mut to_follow: Vec<usize> = (0..modules.len())
@@ -5675,6 +5714,13 @@ fn check_named_files(
         let path = |f: FileId| program.files.modules[f.idx()].path.text;
         to_check.retain(|&f| !is_owned_elsewhere(path(f)));
     }
+    if let Some(pass) = &mut pass {
+        is_reached = (pass.select)(program.files, &to_check);
+        if is_reached.is_none() {
+            root.release();
+            return report;
+        }
+    }
     let mut with_include_problems = Vec::new();
     if let Some(is_reached) = &is_reached {
         if request.plan_options.reports_only_requested_paths {
@@ -5716,6 +5762,7 @@ fn check_named_files(
         checking,
         file_work: None,
         files_left_to_loader: &[],
+        found_by_pass: pass.map(|it| it.found),
         reparser: spares_trees.then_some(bun_sema::program::Reparser {
             host,
             with_more_stack: |host, work| {
@@ -5727,6 +5774,22 @@ fn check_named_files(
     });
     root.release();
     report
+}
+
+/// `EmitFilesAndReportErrors` calls `Emit` after collecting diagnostics, even if there are errors. `HandleNoEmitOptions`
+/// skips it.
+fn emits_despite_errors(options: &Options) -> bool {
+    options.emits_declarations && !options.no_emit_on_error && !options.no_emit
+}
+
+/// `GetDiagnosticsOfAnyProgram` collects them itself if there are no other errors. The lists also contain suggestions.
+fn reports_declaration_errors(
+    options: &Options,
+    without_file: &[Diagnostic],
+    per_file_lists: &[Vec<Diagnostic>],
+) -> bool {
+    let mut others = without_file.iter().chain(per_file_lists.iter().flatten());
+    emits_despite_errors(options) || !others.any(|it| it.category == Category::Error)
 }
 
 struct LoadedFiles<'a, 's> {
@@ -5751,6 +5814,8 @@ struct LoadedFiles<'a, 's> {
     checking: Instant,
     file_work: Option<&'a compile::FileWork<'a, 's>>,
     files_left_to_loader: &'a [FileId],
+    /// `incremental::Pass::found`
+    found_by_pass: Option<&'a mut Option<incremental::Found>>,
     /// `Some`: a file's function bodies are freed once it's checked.
     reparser: Option<bun_sema::program::Reparser<'s>>,
 }
@@ -5776,6 +5841,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         checking,
         file_work,
         files_left_to_loader,
+        found_by_pass,
         reparser,
     } = loaded;
     let session = program.session;
@@ -7190,13 +7256,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         finish_files();
     };
-    // `EmitFilesAndReportErrors` calls `Emit` after collecting diagnostics, even if there are errors.
-    // `HandleNoEmitOptions` skips it.
     let options = &program.files.options;
-    let emits_despite_errors =
-        options.emits_declarations && !options.no_emit_on_error && !options.no_emit;
     let emit_on_early_exit = || -> Vec<Diagnostic> {
-        if emits_despite_errors {
+        if emits_despite_errors(options) {
             check_files(Requested::Declaration, true);
             check_files(Requested::Declaration, false);
             found.lock().clear();
@@ -7332,15 +7394,19 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             finish_files();
             per_file_lists.append(&mut found.lock());
         }
-        // `GetDiagnosticsOfAnyProgram` collects them itself if there are no other errors. This list also contains
-        // suggestions.
-        let is_error = |d: &Diagnostic| d.category == Category::Error;
-        if !stops
-            || emits_despite_errors
-            || !(report.diagnostics[always_reported..].iter())
-                .chain(per_file_lists.iter().flatten())
-                .any(is_error)
-        {
+        if let Some(found_by_pass) = found_by_pass {
+            let checked = to_check.iter().chain(&only_emitted).copied();
+            *found_by_pass = Some(incremental::Found {
+                semantic: std::mem::take(&mut per_file_lists),
+                declaration: std::mem::take(&mut emit_diagnostics.lock()),
+                sharing: program.take_files_that_share_errors(),
+                searching: checked
+                    .filter(|&it| program.has_searched_program(it))
+                    .collect(),
+            });
+        }
+        let without_file = &report.diagnostics[always_reported..];
+        if !stops || reports_declaration_errors(options, without_file, &per_file_lists) {
             per_file_lists.append(&mut emit_diagnostics.lock());
         }
         // `iterateBaseline`: a caller that writes output for every file also does so for the files that aren't checked.

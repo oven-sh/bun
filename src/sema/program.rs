@@ -20,6 +20,7 @@ mod explain_files;
 mod late_parse;
 mod projects;
 mod retire;
+pub mod surface;
 mod trim;
 
 use self::ambient_patterns::{AmbientPattern, PatternAugmentation};
@@ -5951,30 +5952,30 @@ pub fn declaration_emit_output_file_path(
 /// `ChangeToDeclarationExtension`
 pub fn change_to_declaration_extension(
     options: &Options,
-    path: Vec<u8>,
+    path: &[u8],
     is_case_sensitive: bool,
 ) -> Vec<u8> {
-    change_to_declaration_extension_for_source(options, &path, &path, is_case_sensitive)
+    change_to_declaration_extension_for_source(options, path, path, is_case_sensitive)
 }
 
-/// `changeToDeclarationExtensionForSource`: returns the name of the declaration file that goes with `path`, which is
+/// `changeToDeclarationExtensionForSource`: returns the name of the declaration file that goes with `output`, which is
 /// where the file at `source` is emitted. If a content mapper reads `source`, the name follows from the extension that
 /// the mapper registers, and not from a longer one of a mapper that doesn't read the file.
 pub fn change_to_declaration_extension_for_source(
     options: &Options,
-    path: &[u8],
+    output: &[u8],
     source: &[u8],
     is_case_sensitive: bool,
 ) -> Vec<u8> {
     let extension = (options.content_mapper_file_matcher).extension_for_file_name(source);
     if extension.is_empty() {
-        return change_to_plain_declaration_extension(path);
+        return change_to_plain_declaration_extension(output);
     }
-    match rewrite_content_mapper_extension(options, path, extension, is_case_sensitive) {
+    match rewrite_content_mapper_extension(options, output, extension, is_case_sensitive) {
         Some(rewritten) => change_to_plain_declaration_extension(&rewritten),
         // `x.html` has the declaration file `x.d.html.ts`.
         None => {
-            let stem = &path[..path.len().saturating_sub(extension.len())];
+            let stem = &output[..output.len().saturating_sub(extension.len())];
             [stem, b".d", extension, b".ts"].concat()
         }
     }
@@ -7775,6 +7776,12 @@ impl<'s> Files<'s> {
         // the first file is never a leaf. No file is one if a task reads them all before they are checked
         // (`Checker::transform_before_check`).
         let may_have_leaves = !options.emits_first;
+        #[cfg(feature = "baselines")]
+        let may_have_leaves = may_have_leaves
+            && !matches!(
+                options.visits,
+                crate::resolve::Visits::AfterQuestions(_) | crate::resolve::Visits::WithoutCheck(_)
+            );
         for (i, summary) in summaries.iter().enumerate().skip(1) {
             if summary.may_be_leaf && may_have_leaves && !is_referred_to[i].load(Ordering::Relaxed)
             {
@@ -8208,7 +8215,15 @@ impl<'s> Files<'s> {
     #[cfg(feature = "baselines")]
     fn set_visit_order(&mut self, arena: &'s Arena) {
         let visited: Vec<FileId> = match &self.options.visits {
-            crate::resolve::Visits::EveryFile => return,
+            crate::resolve::Visits::EveryFile | crate::resolve::Visits::AfterQuestions(_) => return,
+            crate::resolve::Visits::WithoutCheck(names) => {
+                let mut order = self.order.to_vec();
+                order.shared_sort_by_key(|&file| {
+                    let name = self.module(file).file_name();
+                    names.iter().take_while(|it| *it != name).count()
+                });
+                order
+            }
             crate::resolve::Visits::LastFileFirst => self.order.iter().rev().copied().collect(),
             crate::resolve::Visits::Only(name) => {
                 let is_named = |file: &FileId| self.module(*file).file_name() == &name[..];
@@ -9371,11 +9386,11 @@ impl<'s> Files<'s> {
         self.ranks[file.idx()]
     }
 
-    /// False if `Options::visits` asks for another order than that of the program, or for one file alone.
+    /// False if `Options::visits` asks for anything but a check of every file in the order of the program.
     #[inline]
     pub fn is_checked_in_program_order(&self) -> bool {
         #[cfg(feature = "baselines")]
-        return self.options.visits == crate::resolve::Visits::EveryFile;
+        return matches!(self.options.visits, crate::resolve::Visits::EveryFile);
         #[cfg(not(feature = "baselines"))]
         true
     }

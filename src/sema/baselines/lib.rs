@@ -8,6 +8,7 @@ mod content_mappers;
 
 use bun_core::strings;
 use bun_sema::check::compute_ecma_line_starts;
+use bun_sema::check::services::questions::{ask_for_types, ask_like_an_editor};
 use bun_sema::config::{self, Project};
 use bun_sema::json::Json;
 use bun_sema::messages::text;
@@ -529,6 +530,37 @@ fn option_in(line: &[u8]) -> Option<(String, &[u8])> {
 /// `lineDelimiter.Split`
 fn lines_of(text: &[u8]) -> Vec<&[u8]> {
     bun_core::strings::split(text, b"\n").collect()
+}
+
+/// `baseline.DiffText` for two declaration files that differ in one run of lines.
+fn diff_to_no_check_emit(original: &[u8], without_checking: &[u8]) -> Vec<u8> {
+    const CONTEXT: usize = 3;
+    let [old, new] = [original, without_checking].map(|text| {
+        let text = text.strip_suffix(b"\r\n").unwrap_or(text);
+        strings::split(text, b"\r\n").collect::<Vec<_>>()
+    });
+    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let backwards = old[start..].iter().rev().zip(new[start..].iter().rev());
+    let rest = backwards.take_while(|(a, b)| a == b).count();
+    let (old_end, new_end) = (old.len() - rest, new.len() - rest);
+    let (first, after) = (start.saturating_sub(CONTEXT), rest.min(CONTEXT));
+    let range = |end: usize| format!("{},{}", first + 1, end + after - first);
+    let (removed, added) = (range(old_end), range(new_end));
+    let mut diff =
+        b"--- Expected\tThe full check baseline\n+++ Actual\twith noCheck set\n".to_vec();
+    diff.extend(format!("@@ -{removed} +{added} @@").bytes());
+    for (mark, lines) in [
+        (b' ', &old[first..start]),
+        (b'-', &old[start..old_end]),
+        (b'+', &new[start..new_end]),
+        (b' ', &old[old_end..old_end + after]),
+    ] {
+        for line in lines {
+            diff.extend([b'\n', mark]);
+            diff.extend_from_slice(line);
+        }
+    }
+    diff
 }
 
 struct Unit {
@@ -1931,7 +1963,7 @@ fn run_one(
             Some(_) => {
                 let declaration_path = bun_sema::program::change_to_declaration_extension(
                     files.options,
-                    path.to_vec(),
+                    path,
                     files.is_case_sensitive,
                 );
                 let name = strings::after_last_char(&declaration_path, b'/');
@@ -1967,7 +1999,7 @@ fn run_one(
     type AfterFile<'a> =
         &'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, bun_sema::program::FileId) + Sync);
     // The baselines of these orders are those of one schedule, so none of the others is tried.
-    let has_own_schedule = matches!(order, CheckOrder::Reverse | CheckOrder::Isolated);
+    let has_own_schedule = order != CheckOrder::Default;
     let check = |project: Project, after_file: Option<AfterFile>| {
         let request = Request {
             compiler_options: &[],
@@ -2087,7 +2119,9 @@ fn run_one(
     // emits them in that order too, as `Emit` does in every order.
     let visits = match order {
         CheckOrder::Reverse => bun_sema::resolve::Visits::LastFileFirst,
-        _ => bun_sema::resolve::Visits::EveryFile,
+        CheckOrder::TypesFirst => bun_sema::resolve::Visits::AfterQuestions(ask_for_types),
+        CheckOrder::EditorFirst => bun_sema::resolve::Visits::AfterQuestions(ask_like_an_editor),
+        CheckOrder::Default | CheckOrder::Isolated => bun_sema::resolve::Visits::EveryFile,
     };
     // `compileFilesWithHost`: `preProgram` is only checked. `postProgram` emits first, and the
     // types and symbols are read from it.
@@ -2108,9 +2142,15 @@ fn run_one(
             project.options.visits = visits;
             check(project, Some(&write_dts))
         }
-        // typescript-go neither emits nor checks the `postProgram` of an isolated test. Here it's checked without
-        // being emitted, because the types and symbols are read from it.
+        // The `postProgram` of an isolated test isn't emitted. It's only checked by `Emit` under `noEmitOnError` and by
+        // `GetSuggestionDiagnostics`.
         Also::Nothing | Also::TypesAndSymbols if order == CheckOrder::Isolated => {
+            let mut project = project;
+            if !no_emit_on_error && !project.options.captures_suggestions {
+                let units = roots.iter().chain(&others);
+                let names = units.map(|unit| absolute(&unit.name, &cwd).into_bytes());
+                project.options.visits = bun_sema::resolve::Visits::WithoutCheck(names.collect());
+            }
             let traces_resolution = project.options.trace_resolution;
             let after_file = match also {
                 Also::TypesAndSymbols => &write_types as AfterFile,
@@ -2223,7 +2263,7 @@ fn run_one(
             let name = match mapped.iter().any(|it| it.name == name) {
                 true => bun_sema::program::change_to_declaration_extension(
                     &options_of_mappers,
-                    moved,
+                    &moved,
                     is_case_sensitive,
                 ),
                 false => bun_sema::resolve::output_declaration_file_name(&moved, None)?,
@@ -2654,9 +2694,11 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                     {
                                         for doc in &without_checking.declarations {
                                             let mut originals = ran.declarations.iter();
+                                            let mut doc = doc.clone();
                                             let what: &[u8] = match originals.find(|it| it.0 == doc.0) {
                                                 None => b" missing from original emit, but present in noCheck emit\r\n",
                                                 Some(original) if original.1 != doc.1 => {
+                                                    doc.1 = diff_to_no_check_emit(&original.1, &doc.1);
                                                     b" differs from original emit in noCheck emit\r\n"
                                                 }
                                                 Some(_) => continue,
@@ -2666,7 +2708,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                             ours.extend_from_slice(
                                                 &[b"\r\n\r\n!!!! File ", &name[..], what].concat(),
                                             );
-                                            ours.extend(file_output(doc));
+                                            ours.extend(file_output(&doc));
                                         }
                                     }
                                     others.push(match baseline(Kind::Declarations) {

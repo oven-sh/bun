@@ -42,6 +42,7 @@ pub(super) const WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME: u32 = 1 << 15;
 pub(super) const WRITE_ARRAY_AS_GENERIC_TYPE: u32 = 1 << 16;
 /// TypeScript has no such flag: `NO_TRUNCATION` truncates after a million characters.
 pub(super) const ANY_LENGTH: u32 = 1 << 17;
+pub(super) const IN_TYPE_ALIAS: u32 = 1 << 18;
 /// The flags that `typeToString` passes to `typeToStringEx`.
 pub(super) const TYPE_TO_STRING: u32 =
     ALLOW_UNIQUE_ES_SYMBOL_TYPE | USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE;
@@ -349,6 +350,16 @@ impl Checker<'_, '_> {
 
     /// `signatureToString`. It's truncated regardless of `noErrorTruncation`.
     pub(super) fn write_signature(&mut self, out: &mut Vec<u8>, signature: SigId) {
+        out.append(&mut self.signature_to_string_with(signature, None, 0));
+    }
+
+    /// `signatureToStringEx`
+    pub(super) fn signature_to_string_with(
+        &mut self,
+        signature: SigId,
+        enclosing_declaration: Option<Enclosing>,
+        flags: u32,
+    ) -> Vec<u8> {
         let kind = match *self.types().sig(self.types().sig_origin(signature)) {
             SigData::Construct { .. } | SigData::DefaultConstruct { .. } => {
                 SignatureKind::Construct
@@ -363,15 +374,15 @@ impl Checker<'_, '_> {
             }
             _ => SignatureKind::Call,
         };
-        let flags = IGNORE_ERRORS | WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME;
+        let flags = flags | IGNORE_ERRORS | WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME;
         self.printing_closes_cycles = true;
         self.printing_floors.push(self.stack.len());
-        let mut text = with_printer(self, None, None, flags, |printer| {
+        let text = with_printer(self, enclosing_declaration, None, flags, |printer| {
             printer.never_ascii_escape = true;
             printer.signature_to_text(signature, kind, b"", false, None)
         });
         self.printing_floors.pop();
-        out.append(&mut text);
+        text
     }
 
     /// `c.varianceTypeParameter = parameter`: the type parameter that `sub-T` and `super-T` are
@@ -1716,6 +1727,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     }
 
     fn type_to_node_worker(&mut self, ty: TypeId) -> Node {
+        let is_in_type_alias = self.flags & IN_TYPE_ALIAS != 0;
+        self.flags &= !IN_TYPE_ALIAS;
         let ty = if self.flags & NO_TYPE_REDUCTION == 0 {
             self.c.reduced(ty)
         } else {
@@ -1827,7 +1840,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
             _ => {}
         }
-        if let Some((alias, arguments)) = self.c.alias_of_type(ty)
+        if !is_in_type_alias
+            && let Some((alias, arguments)) = self.c.alias_of_type(ty)
             && (self.flags & USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE != 0
                 || self.is_type_symbol_accessible(alias))
         {
@@ -2765,6 +2779,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     ) -> Vec<u8> {
         let (files, hir) = (self.c.files(), self.c.hir(file));
         let class = hir.class_of(hir.get_containing_class(hir.node(declaration)));
+        (self.c).note_search_of_program(self.c.task.file.unwrap_or(file));
         let in_files_bound_before: usize = (files.order.iter())
             .skip(files.index_in_program(file) as usize + 1)
             .map(|&later| files.module(later).facts.private_name_class_count as usize)
@@ -3546,9 +3561,17 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         let symbol = self.c.files().sym(file, bound.pat_symbol[pat.idx()]);
                         // `instantiateSymbol` returns the symbol itself if its type can't contain
                         // type variables.
+                        #[cfg(feature = "baselines")]
+                        let was_resolved = !self.c.questions.has_instantiated_unresolved(
+                            file,
+                            declaration,
+                            mapper,
+                        );
+                        #[cfg(not(feature = "baselines"))]
+                        let was_resolved = true;
                         let is_declared_symbol = !is_instantiated
                             || maps_this_only && self.c.is_thisless_parameter(file, declaration)
-                            || {
+                            || was_resolved && {
                                 let declared = self.c.type_of_pat(file, pat);
                                 !self.c.types().object_flags(declared).intersects(
                                     ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES

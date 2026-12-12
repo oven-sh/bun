@@ -117,9 +117,8 @@ impl<'p> UnionMembers<'p> {
 /// Result of `add_member`.
 #[derive(Copy, Clone)]
 struct MemberLookup<'p> {
-    holder: PropertyHolder<'p>,
-    /// True if `non_cacheable_mark` didn't change while `holder` was computed, so `holder` is safe to cache.
-    is_holder_final: bool,
+    /// `None` unless it's safe to cache: `non_cacheable_mark` didn't change while it was computed.
+    holder: Option<PropertyHolder<'p>>,
     /// `Some` if the member doesn't have the property. The pair is the member's contribution and a flag that is true if
     /// the contribution is safe to cache too.
     missing: Option<(Missing, bool)>,
@@ -638,7 +637,7 @@ impl<'p, 's> Checker<'p, 's> {
         current: TypeId,
         lookup: MemberLookup<'p>,
     ) -> Option<MemberFacts<'p>> {
-        let PropertyHolder::Members(apparent, members) = lookup.holder else {
+        let Some(PropertyHolder::Members(apparent, members)) = lookup.holder else {
             return None;
         };
         // The kinds that `known_apparent_type` and `known_reduced_type` support. Any other kind's apparent type is
@@ -647,7 +646,7 @@ impl<'p, 's> Checker<'p, 's> {
             let data = self.data(ty);
             self.is_plain_object_type(ty) || matches!(data, TypeData::Intersection(_))
         };
-        if !lookup.is_holder_final || !is_covered(current) || self.is_deferred(current) {
+        if !is_covered(current) || self.is_deferred(current) {
             return None;
         }
         let t = self.known_apparent_type(current)?;
@@ -738,8 +737,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.add_member_property(builder, t, (std::ptr::from_ref(prop), prop), mapper);
             return Some(MemberLookup {
-                holder: PropertyHolder::Nothing,
-                is_holder_final: false,
+                holder: None,
                 missing: None,
             });
         }
@@ -760,8 +758,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         Some(MemberLookup {
-            holder,
-            is_holder_final,
+            holder: is_holder_final.then_some(holder),
             missing,
         })
     }

@@ -684,7 +684,7 @@ pub struct ParseOptions {
 
 /// The files that the check of a program visits. TypeScript's tests with `@checkOrder` have another baseline for each.
 #[cfg(feature = "baselines")]
-#[derive(Default, Clone, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Debug)]
 pub enum Visits {
     /// Every file, in the order of the program.
     #[default]
@@ -693,6 +693,11 @@ pub enum Visits {
     LastFileFirst,
     /// `isolated`: only the file with this name.
     Only(Vec<u8>),
+    /// `typesfirst`, `editorfirst`: every file, after the questions that this function asks. It's a pointer so that only a
+    /// build with the runner links them.
+    AfterQuestions(fn(&mut crate::check::Checker<'_, '_>)),
+    /// `isolated`, for the types and the symbols: no file is checked. Those with these names are visited first, in this order.
+    WithoutCheck(Vec<Vec<u8>>),
 }
 
 #[derive(Default, Clone, Debug)]
@@ -956,6 +961,8 @@ pub struct Options {
     pub build_info_file_name: Vec<u8>,
     /// `noErrorTruncation`
     pub no_error_truncation: bool,
+    /// `singleThreaded` or `checkers: 1`. tsc loses some errors then that it reports if another checker has their file.
+    pub has_one_checker: bool,
     /// `emitDecoratorMetadata`
     pub emit_decorator_metadata: bool,
     /// `stripInternal`
@@ -1185,6 +1192,8 @@ impl Options {
         options.is_incremental = flag(b"incremental") || options.composite;
         options.isolated_declarations = flag(b"isolatedDeclarations") && options.emits_declarations;
         options.no_error_truncation = flag(b"noErrorTruncation");
+        options.has_one_checker =
+            flag(b"singleThreaded") || matches!(compiler.get(b"checkers"), Some(Json::Number(1.0)));
         options.emit_decorator_metadata = flag(b"emitDecoratorMetadata");
         options.import_helpers = flag(b"importHelpers");
         options.no_emit = flag(b"noEmit");

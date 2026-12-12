@@ -31,23 +31,26 @@ A test can list the orders in which TypeScript's runner asks the checker, with `
 order is a configuration with baselines of its own, `<test>(checkorder=reverse).errors.txt`, because what TypeScript
 answers can depend on what it was asked before:
 
-| Order         | TypeScript's runner                                                                          | The runner here       |
-| ------------- | -------------------------------------------------------------------------------------------- | --------------------- |
-| `default`     | checks the files in the order of the program                                                 | the same              |
-| `reverse`     | checks one file at a time, the last one first                                                | the same              |
-| `isolated`    | checks each file in a program of its own, which has checked no other file                    | see below             |
-| `typesfirst`  | first asks for the type, symbol, contextual type and signature of every expression and name  | as `default`, for now |
-| `editorfirst` | first asks what an editor asks: signature help at every argument, inlay hints, hover         | as `default`, for now |
+| Order         | TypeScript's runner, and the one here                                                       |
+| ------------- | ------------------------------------------------------------------------------------------- |
+| `default`     | checks the files in the order of the program                                                |
+| `reverse`     | checks one file at a time, the last one first                                               |
+| `isolated`    | checks each file in a program of its own, which has checked no other file                   |
+| `typesfirst`  | first asks for the type, symbol, contextual type and signature of every expression and name |
+| `editorfirst` | first asks what an editor asks: signature help at every argument, inlay hints, hover        |
 
 For `reverse`, one task checks all the files, the last one of the program first, and a file's diagnostics are what is
 reported in it by the end of its own check. For `isolated`, each file is checked by a program of its own, which visits
 no other file and emits nothing, and each declaration file is written by a program that emits only that file. The
-diagnostics of the declaration files, the types and the symbols of `isolated` are those of one check of all the files,
-in the order of the program, with nothing emitted before: TypeScript asks a program that has checked nothing for them.
+diagnostics of the declaration files, the types and the symbols of `isolated` come from a program that checks nothing.
 
-The baselines of `reverse` and `isolated` are those of one schedule, so `--last-file-first` and `--discard-first-visits`
-don't apply to them. The configurations of `typesfirst` and `editorfirst` are run in the order of `default`, for now,
-and pass where TypeScript's answers don't depend on those questions.
+For `typesfirst` and `editorfirst`, one task asks the questions (`src/sema/standalone/questions.rs`) and then checks all
+the files. No baseline has the answers. There's no language service here, so `editorfirst` makes the calls to the checker
+that TypeScript's makes for those requests. Where TypeScript compares the ids of two types, that task goes by the order in
+which it created them, and so does the one for the types of `isolated`. `bun check` can't, because it runs many tasks.
+
+The baselines of every order but `default` are those of one schedule, so `--last-file-first` and
+`--discard-first-visits` don't apply to them.
 
 A test has one configuration for each combination of the values that its options list, named after them:
 `deleteExpressionMustBeOptional(checkorder=default,strict=true)`. TypeScript's runner neither writes nor reads a

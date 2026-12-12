@@ -69,9 +69,11 @@ struct Inbox {
     event_loop: Option<LoopToWake>,
     /// `Command::Stop` was sent, and nothing may follow it.
     is_closed: bool,
+    /// `KillSwitch::stop` was called, so it stays closed for the next `Programs` too.
+    is_stopped: bool,
 }
 
-/// Stops the programs of one `Programs`, from any thread and at any time. Before the `Programs` exists: it never starts
+/// Stops the programs of one `Programs` after another, from any thread and at any time. One that doesn't exist yet never starts
 /// a program. While threads wait for responses: the programs are killed, and each call fails. Later: nothing happens.
 #[derive(Clone, Default)]
 pub(crate) struct KillSwitch(Arc<Guarded<Inbox>>);
@@ -79,6 +81,7 @@ pub(crate) struct KillSwitch(Arc<Guarded<Inbox>>);
 impl KillSwitch {
     /// Doesn't wait for the programs to exit. `Programs::close` does.
     pub(crate) fn stop(&self) {
+        self.0.lock().is_stopped = true;
         self.send(Command::Stop);
     }
 
@@ -106,7 +109,13 @@ pub(crate) struct Programs {
 }
 
 impl Programs {
+    /// The last `Programs` of `switch` has to be dropped by now.
     pub(crate) fn stopped_by(switch: KillSwitch) -> Programs {
+        {
+            let mut inbox = switch.0.lock();
+            inbox.commands.clear();
+            inbox.is_closed = inbox.is_stopped;
+        }
         Programs {
             inbox: switch,
             programs: Guarded::default(),

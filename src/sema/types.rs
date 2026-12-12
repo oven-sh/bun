@@ -9,7 +9,7 @@ use crate::hir::{ExprId, FnBody, FnId, FnKind, ParamId, StmtKind, TypeNodeId, Ty
 use crate::local::{HashIndex, LOCAL, MaybeLocal};
 use crate::program::{FileId, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaVec, Session};
-use crate::table::{ById, Frozen};
+use crate::table::{ById, Frozen, RawWord};
 use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented, out_of_bounds};
 use crate::util::{
     FxHashMap, FxHashSet, FxHasher, LocalVec, SharedSort, Window, Windowed, WindowedSlots, fx_hash,
@@ -2888,6 +2888,9 @@ pub struct OwnStore<'s> {
     may_bind: bool,
     /// Files the task has visited, indexed by `FileId`.
     visited_files: Bits,
+    /// If it's set, numbers the types as the task creates them. Ids come from several ranges.
+    #[cfg(feature = "baselines")]
+    pub(crate) creation_order: Option<std::cell::RefCell<crate::util::FxHashMap<TypeId, usize>>>,
     /// Arena of the thread that runs the task. Records and their lists are allocated from it, and
     /// the lists may be published.
     arena: &'s Arena,
@@ -2898,6 +2901,8 @@ pub struct OwnStore<'s> {
     summaries: TaskRecords<'s, Summary>,
     /// See `Summary::rank`.
     ranks: LocalVec<Rank, &'s Arena>,
+    /// `Types::serial` of each of `types`. Empty without `TypeStore::number_types`.
+    serials: LocalVec<u32, &'s Arena>,
     /// Ids the task has reserved but not used yet, by pool (`ID_POOLS`). Only used with
     /// `Sharing::Publishes`.
     ids: [Cell<Placeholders<'s>>; ID_POOLS],
@@ -2923,6 +2928,8 @@ impl<'s> OwnStore<'s> {
         summaries.layer_over(published.summaries.elements());
         OwnStore {
             arena,
+            #[cfg(feature = "baselines")]
+            creation_order: None,
             atoms: Own::new_in(arena, None),
             components: Own::new_in(arena, Some(published.components.items)),
             mappers: Own::new_in(arena, Some(published.mappers.items)),
@@ -2930,6 +2937,7 @@ impl<'s> OwnStore<'s> {
             types: Own::new_in(arena, Some(published.types.items)),
             summaries,
             ranks: LocalVec::new_in(arena),
+            serials: LocalVec::new_in(arena),
             unimported_files: Bits(Vec::new()),
             may_bind: false,
             private_bodies: FxHashMap::default(),
@@ -2967,6 +2975,8 @@ impl<'s> OwnStore<'s> {
         // Destructures every field, so adding a field without handling it here is a compile error.
         let OwnStore {
             arena: _,
+            #[cfg(feature = "baselines")]
+            creation_order,
             atoms,
             components,
             mappers,
@@ -2984,6 +2994,7 @@ impl<'s> OwnStore<'s> {
             of_visited_files,
             summaries,
             ranks,
+            serials,
         } = self;
         atoms.clear();
         components.clear();
@@ -2992,6 +3003,7 @@ impl<'s> OwnStore<'s> {
         types.clear();
         summaries.clear();
         ranks.clear();
+        serials.clear();
         unimported_files.0.clear();
         *may_bind = false;
         private_bodies.clear();
@@ -3001,6 +3013,8 @@ impl<'s> OwnStore<'s> {
         *ids = Default::default();
         *published = Default::default();
         visited_files.0.clear();
+        #[cfg(feature = "baselines")]
+        creation_order.take();
         for records in of_visited_files {
             records.clear();
         }
@@ -3011,6 +3025,8 @@ impl<'s> OwnStore<'s> {
     pub(crate) fn is_like_new(&self) -> bool {
         let OwnStore {
             arena: _,
+            #[cfg(feature = "baselines")]
+            creation_order,
             atoms,
             components,
             mappers,
@@ -3028,6 +3044,7 @@ impl<'s> OwnStore<'s> {
             of_visited_files,
             summaries,
             ranks,
+            serials,
         } = self;
         let has_no_ids = |ids: &Cell<Placeholders<'s>>| {
             let taken = ids.take();
@@ -3035,6 +3052,10 @@ impl<'s> OwnStore<'s> {
             ids.set(taken);
             is_empty
         };
+        #[cfg(feature = "baselines")]
+        if creation_order.is_some() {
+            return false;
+        }
         atoms.is_like_new()
             && components.is_like_new()
             && mappers.is_like_new()
@@ -3042,6 +3063,7 @@ impl<'s> OwnStore<'s> {
             && types.is_like_new()
             && summaries.len() == 0
             && ranks.len() == 0
+            && serials.len() == 0
             && unimported_files.0.is_empty()
             && !may_bind
             && private_bodies.is_empty()
@@ -3073,10 +3095,6 @@ impl<'s> OwnStore<'s> {
             self.private_bodies.insert(file, bodies);
             self.may_bind = true;
         }
-    }
-
-    pub(crate) fn has_private_bodies(&self, file: FileId) -> bool {
-        self.private_bodies.contains_key(&file)
     }
 
     #[inline(never)]
@@ -3424,6 +3442,15 @@ pub struct TypeStore<'s> {
     /// Id ranges that tasks have returned, by pool, for `reserve_ids` to hand out again. The lock
     /// is also held while new ids are reserved.
     spare_ids: Guarded<[Vec<Placeholders<'s>>; ID_POOLS]>,
+    /// See `number_types`.
+    serials: Option<&'s Serials<'s>>,
+}
+
+/// See `Types::serial`.
+struct Serials<'s> {
+    next: AtomicU32,
+    of_published: ById<TypeId, RawWord, Frozen, &'s Session>,
+    has_bound_types: AtomicBool,
 }
 
 /// Number of types a task had created at some point, task-local and published. See
@@ -3595,6 +3622,7 @@ impl<'s> TypeStore<'s> {
             has_unresolved_names: AtomicBool::new(false),
             texts,
             spare_ids: Guarded::default(),
+            serials: None,
         };
         // The identity mapper comes first, because a type's flags include its mapper's.
         let no_pairs = MapperRecord::new(Mapping::empty(), ObjectFlags::empty());
@@ -3667,6 +3695,20 @@ impl<'s> TypeStore<'s> {
         self.mappers.start_publishing();
         self.sigs.start_publishing();
         self.types.start_publishing();
+    }
+
+    /// Gives every type that a task creates a `Types::serial`. Call it before the first task.
+    pub fn number_types(&mut self) {
+        self.serials = Some(self.session.arena().alloc(Serials {
+            next: AtomicU32::new(1),
+            of_published: ById::new_in(self.session),
+            has_bound_types: AtomicBool::new(false),
+        }));
+    }
+
+    /// True once a bound type has a `Types::serial`. The next task creates it again, after published types that were newer.
+    pub fn has_numbered_bound_types(&self) -> bool {
+        (self.serials).is_some_and(|serials| serials.has_bound_types.load(Ordering::Relaxed))
     }
 
     fn shares_records(&self) -> bool {
@@ -4029,6 +4071,12 @@ impl<'p, 's> Types<'p, 's> {
         let class = class_of_type(&created.0);
         let home = self.destination_of(Kind::Type, class, &created, is_bound);
         let (record, object_flags) = self.new_record(created, home.id(own_id));
+        #[cfg(feature = "baselines")]
+        if let Some(order) = &self.own.creation_order {
+            cold_path();
+            let count = order.borrow().len();
+            order.borrow_mut().insert(record.id, count);
+        }
         let summary = record.summary(object_flags, |member| self.member_flags_and_more(member));
         let is_unresolved_name = matches!(record.created.0, TypeData::UnresolvedName { .. });
         match &home {
@@ -4048,7 +4096,41 @@ impl<'p, 's> Types<'p, 's> {
                 }
             }
         }
+        if let Some(serials) = self.published.serials {
+            self.assign_serial(serials, record.id, is_bound);
+        }
         (record, home)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn assign_serial(&self, serials: &Serials<'s>, id: TypeId, is_bound: bool) {
+        if is_bound {
+            serials.has_bound_types.store(true, Ordering::Relaxed);
+        }
+        let serial = serials.next.fetch_add(1, Ordering::Relaxed);
+        if id.is_local() {
+            let index = self.own.serials.push(serial);
+            debug_assert_eq!(index | LOCAL, id.0);
+        } else {
+            serials.of_published.insert(id, RawWord(serial));
+        }
+    }
+
+    /// `Type.id`, which unlike a `TypeId` follows the order of creation. `None` for a constant, and without
+    /// `TypeStore::number_types`.
+    pub fn serial(&self, id: TypeId) -> Option<u32> {
+        let serials = self.published.serials?;
+        match id.is_local() {
+            true => Some(*self.own.serials.get(id.0 & !LOCAL)),
+            false => Some(serials.of_published.get(&id)?.0),
+        }
+    }
+
+    /// True for a type of `TypeStore::publish_constant`, which is older than every type that a task creates.
+    #[inline]
+    pub fn is_constant(&self, id: TypeId) -> bool {
+        id.0 < self.published.types.first_published_id
     }
 
     /// `Type.flags`

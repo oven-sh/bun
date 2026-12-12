@@ -1154,6 +1154,22 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
         V::unpack(self.put(task, key.file().0, key.index(), value.pack(), false))
     }
 
+    /// Sets or removes an entry that isn't published. Returns the old one.
+    #[cfg(feature = "baselines")]
+    pub(crate) fn replace(&self, task: &Task, key: K, value: Option<V>) -> Option<V> {
+        let old = self.get(task, &key);
+        if old.is_some() || value.is_some() {
+            self.put(
+                task,
+                key.file().0,
+                key.index(),
+                value.map_or(0, V::pack),
+                true,
+            );
+        }
+        old
+    }
+
     #[inline]
     pub fn rewrite(&self, task: &Task, key: K, value: V, _: Stored) -> V {
         let (file, index, slot, buffer) =
@@ -1371,6 +1387,12 @@ impl<'s, K: NodeKey, T: Follow + Send + 's, W: Location, A: Alloc>
     pub fn get_ref(&self, task: &Task<'s>, key: &K) -> Option<&T> {
         let handle = self.handles.get(task, key)?;
         Some(indirect_at(&self.values, &self.in_task, task, handle))
+    }
+
+    /// See `ByNode::replace`.
+    #[cfg(feature = "baselines")]
+    pub(crate) fn replace(&self, task: &Task<'s>, key: K, value: Option<Handle>) -> Option<Handle> {
+        self.handles.replace(task, key, value)
     }
 
     /// See `ByNode::commit_of`.

@@ -5084,9 +5084,21 @@ impl<'p, 's> Checker<'p, 's> {
         self.contextually_check_function_expression_or_object_literal_method(
             file, e, func, check_mode,
         );
+        self.type_of_function_expression_symbol(file, func)
+    }
+
+    /// `getTypeOfSymbol` for a function expression, an arrow function or a method of an object literal.
+    #[inline]
+    pub(super) fn type_of_function_expression_symbol(
+        &mut self,
+        file: FileId,
+        func: FnId,
+    ) -> TypeId {
         let scope = self.bound(file).fns[func.idx()].scope;
         let parent = self.bound(file).scopes[scope.idx()].parent;
         let mapper = self.identity_mapper_with_adopted(file, parent);
+        #[cfg(feature = "baselines")]
+        let mapper = self.mapper_for_signature_help(file, func, mapper);
         self.intern_key(TypeKey::Fns {
             decls: &[(file, func)],
             mapper,
@@ -5108,6 +5120,10 @@ impl<'p, 's> Checker<'p, 's> {
         // Computing the contextual type can re-enter this function during overload resolution of
         // the enclosing call.
         if self.is_context_checked(file, e, func) {
+            return;
+        }
+        #[cfg(feature = "baselines")]
+        if self.questions.is_checked_without_signature(file, func) {
             return;
         }
         // `links.flags |= NodeCheckFlagsContextChecked`, before anything else is read. The entry has
@@ -5164,6 +5180,8 @@ impl<'p, 's> Checker<'p, 's> {
                         )
                     })
                 });
+                #[cfg(feature = "baselines")]
+                let instantiated = instantiated.map(|it| self.cloned_for_signature_help(it, e));
                 assigned = (
                     Some(instantiated.unwrap_or(contextual)),
                     instantiated.is_some(),
@@ -5751,7 +5769,10 @@ impl<'p, 's> Checker<'p, 's> {
             let outer = std::mem::replace(&mut self.is_prechecking, true);
             check(self);
             self.is_prechecking = outer;
-            self.reported.truncate(reported);
+            // The walk may find other types than a question before the check did.
+            if !self.is_asked_before_check() {
+                self.reported.truncate(reported);
+            }
             self.settle_iteration_requests(requests, true);
         }
     }

@@ -557,7 +557,7 @@ fn emit_file(
     if emitted.is_some() {
         let files = checker.p.files;
         let (options, is_case_sensitive) = (files.options, files.is_case_sensitive);
-        let source = checker.file_path(file).to_vec();
+        let source = checker.file_path(file);
         let beside_source = change_to_declaration_extension(options, source, is_case_sensitive);
         found.beside_source = bundler_path(&beside_source);
     }

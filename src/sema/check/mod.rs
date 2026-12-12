@@ -116,6 +116,7 @@ use errors_type_nodes::start_of_type;
 pub use regexp_scanner::get_spelling_suggestion;
 use regexp_scanner::spelling_suggestion;
 use shape::members_among;
+pub use sink::is_circularity_error;
 use sink::{Arg, Deferred, NonexistentProperty, Reported, TypeNotIterable};
 use spans::end_of_brackets;
 use spans::is_identifier_part;
@@ -218,6 +219,7 @@ macro_rules! buffered_fields {
             resolved_type_arguments instantiations alias_instantiations key_properties composed outer_type_params
             declared_type_params
             identity_mappers identity_mappers_with_adopted base_types context_checked relations variances
+            member_layouts targets_of_member_layouts any_mapped_in_cycles
             awaited_types mapped_prop_types reverse_mapped_cache reverse_mapped_prop_types optional_properties
             intersected_props
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
@@ -386,12 +388,16 @@ pub struct Program<'s> {
     /// The type nodes for which `resolves_names_at_first_instantiation`, once the check of their file or an earlier one
     /// has instantiated their type. Tasks write to this set directly.
     instantiated_below_import_type_arguments: Guarded<crate::util::FxHashSet<(FileId, TypeNodeId)>>,
-    /// Each misplaced `export =` of a name that isn't found, and each error in a JSDoc type that `checkSourceFile` doesn't
-    /// reach, that the check of an earlier file than theirs got to first, by file and position: that file's rank, and true
-    /// if the error was discarded.
+    /// Each `addDeferredDiagnostic` callback, and each error in a JSDoc type that `checkSourceFile` doesn't reach, that the
+    /// check of an earlier file than theirs got to first, by file and position: that file's rank, and true if the error
+    /// was discarded.
     errors_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
     /// The files whose `GetDeclarationDiagnostics` wait until every file is checked. See `Checker::leave_declaration`.
     declarations_left: Guarded<Vec<FileId>>,
+    /// See `Checker::note_search_of_program`.
+    files_that_search_program: Guarded<crate::util::FxHashSet<FileId>>,
+    /// See `Checker::note_effect_on_errors_of`.
+    files_that_share_errors: Guarded<crate::util::FxHashSet<FileId>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -404,6 +410,8 @@ pub struct Program<'s> {
     /// generator's type with its return type annotation: the first such generator, by the rank of its file and then by
     /// its position, after that place. Tasks write to this map directly. See `Checker::note_generator_compared`.
     generators_compared: Guarded<FxHashMap<relate::Key, ((u32, u32), FileId, FnId)>>,
+    /// See `only_checked_file`.
+    only_checked_file: Option<FileId>,
     /// The nodes that the checks of later files than theirs have deferred, with the number of the first commit that did. See
     /// `Checker::nodes_of_later_visits_found_earlier`.
     nodes_deferred_by_later_files: Guarded<FxHashMap<FileId, FxHashMap<ExprId, u32>>>,
@@ -618,6 +626,15 @@ pub struct Program<'s> {
         &'s Session,
     >,
     base_types: ByNodeIndirect<Sym, ArenaBox<'s, [TypeId]>, buffered!(base_types), &'s Session>,
+    /// `memberLayoutCache`, for the keys that were requested while a base type had only some of its members. The value
+    /// has a property for each one of a base type that isn't a reference, whose type is that base type.
+    member_layouts: ByKey<shape::MemberLayoutKey, TypeId, buffered!(member_layouts), &'s Session>,
+    /// The declared types that have `member_layouts`.
+    targets_of_member_layouts: ById<TypeId, (), buffered!(targets_of_member_layouts), &'s Session>,
+    /// The keys under which `getMappedTypeConstituentInstantiation` has left an object type for `any`, because the
+    /// constraint that would have made it an array was being resolved.
+    any_mapped_in_cycles:
+        ByKey<(FileId, TypeNodeId, MapperId), (), buffered!(any_mapped_in_cycles), &'s Session>,
     /// `links.resolvedSignature`. `Checker::cached_resolved_signature` reads it together with
     /// `call_return_types`, and `cache_call` writes both.
     calls: ByNode<(FileId, ExprId), Option<SigId>, buffered!(calls, of expressions), &'s Session>,
@@ -806,6 +823,17 @@ impl ProgramInputs {
     }
 }
 
+/// The file of a program in which no other file is type checked. `None` in a build, where several tasks ask about a file.
+pub(crate) fn only_checked_file(files: &Files<'_>) -> Option<FileId> {
+    if files.is_compile_build() {
+        return None;
+    }
+    let mut checked = (0..files.modules.len() as u32).map(FileId).filter(|&file| {
+        files.module(file).facts.kind != FileKind::Json && !files.skips_type_checking(file)
+    });
+    checked.next().filter(|_| checked.next().is_none())
+}
+
 impl<'s> Program<'s> {
     pub fn new(session: &'s Session, files: &'s Files<'s>) -> Program<'s> {
         Program::with_inputs(session, files, &ProgramInputs::read(files))
@@ -858,7 +886,18 @@ impl<'s> Program<'s> {
                     arena,
                 ),
             });
+        // `anyArrayType` and `anyReadonlyArrayType`. No type node creates them, so they lack `ObjectFlagsFromTypeNode`.
+        for name in [known::Array, known::ReadonlyArray] {
+            if let Some(target) = files.global_type_of_arity(name, 1) {
+                let args = TypeArguments::given_in(&[TypeId::ANY], arena);
+                types.publish_constant(TypeData::Ref { target, args });
+            }
+        }
         types.share_records();
+        let only_checked_file = only_checked_file(files);
+        if only_checked_file.is_some() {
+            types.number_types();
+        }
         let mut program = Program {
             session,
             no_trees: session.arena().alloc(ModuleTrees::empty_in(session)),
@@ -874,10 +913,13 @@ impl<'s> Program<'s> {
             circular_constraint_origins_of_transforms: Default::default(),
             errors_met_by_earlier_files: Default::default(),
             declarations_left: Default::default(),
+            files_that_search_program: Default::default(),
+            files_that_share_errors: Default::default(),
             unions_awaited: Default::default(),
             clones_created: Default::default(),
             orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
+            only_checked_file,
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
@@ -943,6 +985,9 @@ impl<'s> Program<'s> {
             identity_mappers: ByNode::new_in(&scopes, session),
             identity_mappers_with_adopted: ByNode::new_in(&scopes, session),
             base_types: ByNodeIndirect::new_in(&symbols, session),
+            member_layouts: ByKey::new_in(session),
+            targets_of_member_layouts: ById::new_in(session),
+            any_mapped_in_cycles: ByKey::new_in(session),
             calls: ByNode::new_in(&exprs, session),
             call_return_types: ByNode::new_in(&exprs, session),
             deferred_nodes: ByNode::new_in(&exprs, session),
@@ -985,7 +1030,7 @@ impl<'s> Program<'s> {
     }
 
     /// Frees what the program owns on the regular heap: the diagnostics, the keys or values of
-    /// two tables with few entries, and the alias type arguments in the keys of `alias_instantiations`.
+    /// some tables with few entries, and the alias type arguments in the keys of `alias_instantiations`.
     /// Everything else is in the session's arenas and is freed with them, so a program that's itself
     /// allocated in an arena doesn't need `Drop`.
     pub fn release(&mut self) {
@@ -1002,6 +1047,8 @@ impl<'s> Program<'s> {
         *self.imports_referenced_before.get_mut() = Default::default();
         *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
         self.declarations_left.get_mut().clear();
+        *self.files_that_search_program.get_mut() = Default::default();
+        *self.files_that_share_errors.get_mut() = Default::default();
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.clones_created.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
@@ -1016,6 +1063,7 @@ impl<'s> Program<'s> {
         self.key_properties = ByIdIndirect::new_in(session);
         self.distributed_intersections = ByKey::new_in(session);
         self.alias_instantiations = ByKey::new_in(session);
+        self.member_layouts = ByKey::new_in(session);
         self.release_prototype_links();
     }
 
@@ -1220,6 +1268,7 @@ impl<'s> Program<'s> {
             instantiations_computed: 0,
             skipped_instantiations: Default::default(),
             keeps_bodies_private: false,
+            file_with_known_order: None,
             awaits_evaluations: false,
             evaluations: Vec::new(),
             waited_for_evaluations: std::time::Duration::ZERO,
@@ -1310,6 +1359,8 @@ impl<'s> Program<'s> {
             relation_too_complex: false,
             current_source_element: None,
             is_type_checked: false,
+            #[cfg(feature = "baselines")]
+            questions: Default::default(),
             reported: Vec::new(),
             is_checking_in_flow_loop: false,
             check_in_flow_loop: None,
@@ -1486,6 +1537,7 @@ impl<'s> Program<'s> {
             deferred_diagnostics: Vec::new(),
             save_deferred_diagnostics: false,
             is_producing_deferred_diagnostics: false,
+            lost_callbacks: Vec::new(),
             node_check_flags: Default::default(),
             within_unreachable_code: false,
             reported_unreachable_nodes: Default::default(),
@@ -2928,6 +2980,8 @@ pub struct Checker<'p, 's> {
     skipped_instantiations: instantiate::SkippedInstantiations,
     /// See `keep_bodies_private`.
     keeps_bodies_private: bool,
+    /// See `knows_order_of_creation`.
+    file_with_known_order: Option<FileId>,
     /// See `wait_for_evaluations`.
     awaits_evaluations: bool,
     /// What the task has entered in `commit::Evaluations`.
@@ -3621,6 +3675,8 @@ pub struct Checker<'p, 's> {
     pub(super) relation_too_complex: bool,
     /// `NodeCheckFlagsTypeChecked` of `task.file`: `check_file` has finished it.
     is_type_checked: bool,
+    #[cfg(feature = "baselines")]
+    questions: services::questions::Questions,
     /// True while `check_expression` runs for `check_expression_in_flow_loop`, possibly in a file
     /// other than the task's. It then records nothing for the end of `checkSourceFile`, which is
     /// the file walk's job, and it checks the calls that it visits.
@@ -3637,6 +3693,9 @@ pub struct Checker<'p, 's> {
     /// True while `produceDeferredDiagnostics` runs. `checkSourceFile` calls it outside of every source element, so
     /// `c.currentNode` is nil until a callback enters a `checkExpression`. See `is_current_node_nil`.
     is_producing_deferred_diagnostics: bool,
+    /// The positions of the callbacks that were added meanwhile, which it drops, for expressions that are checked once.
+    /// Only with `Options::has_one_checker`.
+    lost_callbacks: Vec<(FileId, u32, sink::CheckedOnce)>,
     /// `withinUnreachableCode`
     within_unreachable_code: bool,
     /// True if the call that `resolve_signature` is resolving was already being resolved.
@@ -6766,11 +6825,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if `c.currentNode` is nil where tsgo evaluates what's in progress: in `produceDeferredDiagnostics`, outside of
-    /// every `checkExpression`. A type node that's resolved on demand there has no `checkSourceElement` around it, and a
-    /// comparison doesn't set `currentNode` to its error node.
+    /// True if `c.currentNode` is nil where tsgo evaluates what's in progress: in `produceDeferredDiagnostics` or before
+    /// the check, outside of every `checkExpression`. A type node that's resolved on demand there has no
+    /// `checkSourceElement` around it, and a comparison doesn't set `currentNode` to its error node.
     fn is_current_node_nil(&self) -> bool {
-        self.is_producing_deferred_diagnostics
+        (self.is_producing_deferred_diagnostics || self.is_asked_before_check())
             && self.eager.len() <= self.loop_values.len()
             && self.current_source_element.is_none()
             && self.expression_without_query.is_none()
@@ -7046,6 +7105,9 @@ impl<'p, 's> Checker<'p, 's> {
         // Under `eager`, tsgo evaluates this later or never, with another `currentNode`. It does evaluate `loop_values` there.
         if self.eager.len() > self.loop_values.len() {
             return None;
+        }
+        if self.is_asked_before_check() && self.is_current_node_nil() {
+            return Some(explain::NOWHERE);
         }
         // Outside of an expression, `c.currentNode` is the statement or declaration that `checkSourceElement`
         // is at. The checks after `check_source_file` don't know it. The `errorNode` of their comparison

@@ -172,6 +172,8 @@ impl Outline {
 pub(super) struct Link<'a> {
     /// `a.b`. A missing name is empty.
     pub(super) name: Vec<Cow<'a, [u8]>>,
+    #[cfg_attr(not(feature = "baselines"), expect(dead_code))]
+    pub(super) start_of_name: usize,
     /// The position of the tag whose comment contains it, if that tag is nested in another tag and
     /// so isn't in `jsdoc.Tags`.
     pub(super) nested_tag: Option<usize>,
@@ -2148,10 +2150,15 @@ impl<'a, 's> Reader<'a, 's> {
         }
         self.next_token_jsdoc();
         self.skip_whitespace();
+        let start_of_name = self.scanner.start;
         let name = self.parse_jsdoc_link_name();
         if self.collects_links && !name.is_empty() {
             let nested_tag = self.nested_tag;
-            self.links.push(Link { name, nested_tag });
+            self.links.push(Link {
+                name,
+                start_of_name,
+                nested_tag,
+            });
         }
         while !matches!(
             self.scanner.token,

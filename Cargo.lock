@@ -1840,6 +1840,7 @@ dependencies = [
  "bun_sort",
  "bun_sys",
  "bun_threading",
+ "libc",
 ]
 
 [[package]]

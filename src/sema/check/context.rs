@@ -2882,6 +2882,15 @@ impl<'p, 's> Checker<'p, 's> {
         self.context_checked(file, func).unwrap_or(pulled)
     }
 
+    /// The signature from which that of `func` has its type parameters and its `this` parameter. The check of a file reaches
+    /// a function before anything in it. A question can come earlier, and finds neither.
+    pub(super) fn adopted_signature(&mut self, file: FileId, func: FnId) -> Option<SigId> {
+        match self.is_asked_before_check() {
+            true => self.context_checked(file, func)?,
+            false => self.assigned_contextual_signature(file, func),
+        }
+    }
+
     /// `getContextuallyTypedParameterType` for parameter `index` of `func`. Once `func` is checked,
     /// that's what `assignContextualParameterTypes` read from the signature it was passed.
     pub fn contextual_param_type(

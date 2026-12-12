@@ -482,23 +482,19 @@ fn with_declares_in_its_function() {
     });
 }
 
+const MODULE_IN_WITH: &str = "with (o) declare module \"m\" { import x = require(\"n\"); }";
+const GLOBAL_IN_WITH: &str = "export {}; with (o) declare global { var q: number; }";
+const IMPORT_IN_WITH: &str = "with (o) import y = require(\"m\");";
+
 const WITH_BODY_DECLARATIONS: [(&str, &str, &str); 4] = [
     (
         "a.cjs",
         "{ const f = function () {}; with (o) f.a = 1; }",
         "expando_declarations",
     ),
-    (
-        "a.ts",
-        "with (o) declare module \"m\" { import x = require(\"n\"); }",
-        "ambient_specifiers",
-    ),
-    (
-        "a.ts",
-        "export {}; with (o) declare global { var q: number; }",
-        "global_augmentations",
-    ),
-    ("a.ts", "with (o) import y = require(\"m\");", "specifiers"),
+    ("a.ts", MODULE_IN_WITH, "ambient_modules"),
+    ("a.ts", GLOBAL_IN_WITH, "entries"),
+    ("a.ts", IMPORT_IN_WITH, "entries"),
 ];
 
 #[test]
@@ -508,6 +504,21 @@ fn with_body_declares_in_enclosing_scope() {
             assert_same_tables(workspace, path, text.as_bytes());
             let (plain, _) = bind_both(workspace, &Source::new(path, text));
             assert_ne!(field_text(&plain, field), "[]", "{path}: {text}");
+        }
+    });
+}
+
+/// `collectModuleReferences` only visits the statements of the file and of its ambient modules.
+#[test]
+fn with_body_imports_and_augments_nothing() {
+    with_workspace(|workspace| {
+        for (text, field) in [
+            (MODULE_IN_WITH, "ambient_specifiers"),
+            (GLOBAL_IN_WITH, "global_augmentations"),
+            (IMPORT_IN_WITH, "specifiers"),
+        ] {
+            let (plain, _) = bind_both(workspace, &Source::new("a.ts", text));
+            assert_eq!(field_text(&plain, field), "[]", "{text}");
         }
     });
 }

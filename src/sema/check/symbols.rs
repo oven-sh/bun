@@ -2465,6 +2465,11 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return;
         }
+        // `getTypeOfVariableOrParameterOrPropertyWorker` leaves this to `assignParameterType`.
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun && self.is_unassigned_parameter_request(file, pat) {
+            return;
+        }
         let start = hir[pat].pos;
         // `reparseJSDocSignature` names the parameter of a tag without a name `_0`, at the empty
         // range of the missing name.
@@ -3067,7 +3072,14 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return ty;
         }
-        if !self.enter(query) {
+        // `assignParameterType` pushes no resolution, so it doesn't find one that a reference to the parameter has begun.
+        let resolution_start = self.resolution_start;
+        if self.assigned_parameters.last() == Some(&self.stack.len()) {
+            self.resolution_start = self.stack.len();
+        }
+        let is_entered = self.enter(query);
+        self.resolution_start = resolution_start;
+        if !is_entered {
             if !self.found_cycle {
                 return TypeId::UNRESOLVED;
             }
@@ -6882,7 +6894,14 @@ impl<'p, 's> Checker<'p, 's> {
         for &part in self.parts(ty) {
             if self.is_object_type(part) {
                 let asked_before = self.requests_noted();
-                (self.iterations_asked.entry(part)).or_insert(asked_before);
+                let first = *(self.iterations_asked.entry(part)).or_insert(asked_before);
+                // The types that it asks for get their `Types::serial` now.
+                if self.knows_order_of_creation()
+                    && first == asked_before
+                    && self.is_iterable_by_default_library(part)
+                {
+                    self.iterable_types_slow(part, false, None, &mut Vec::new());
+                }
             }
         }
     }
@@ -7123,8 +7142,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `task.diagnostics`. `logged` is the length of `task.diagnostics` when
     /// `save_deferred_diagnostics` was set.
     ///
-    /// Printing a type can be the first to check an expression in another file, which can add a callback. The entry of
-    /// that expression is stored, so the check of its file doesn't add the callback again. It's called here too.
+    /// Printing a type can be the first to check an expression in another file, which can add a callback. tsc drops it,
+    /// and adds it again if the check of that file checks the expression again. Here the entry of the expression is
+    /// stored, so the callback is called now, and `finish_file` drops the errors of `lost_callbacks`.
     pub(super) fn call_deferred_diagnostics(&mut self, logged: usize) {
         let (mut of_task, mut of_queries) = (0, logged);
         self.is_producing_deferred_diagnostics = true;
@@ -7144,6 +7164,13 @@ impl<'p, 's> Checker<'p, 's> {
                 break;
             }
         }
+        for (file, start, once) in std::mem::take(&mut self.lost_callbacks) {
+            if !matches!(once, sink::CheckedOnce::UnlessCallFails(call)
+                if self.p.call_diagnostics.get_ref(&self.task, &(file, call)).is_some())
+            {
+                self.note_error_met_in_later_file(file, start, true);
+            }
+        }
         self.is_producing_deferred_diagnostics = false;
         self.save_deferred_diagnostics = false;
         self.reported.retain(|it| !it.is_placeholder());
@@ -7159,7 +7186,10 @@ impl<'p, 's> Checker<'p, 's> {
             Some(Deferred::NonexistentProperty(deferred)) => {
                 let at = (callback.file, callback.start);
                 let diagnostic = self.nonexistent_property_error(at, deferred);
-                return diagnostic.unwrap_or_else(Reported::placeholder);
+                return Reported {
+                    is_dropped_by_first: true,
+                    ..diagnostic.unwrap_or_else(Reported::placeholder)
+                };
             }
             None => return callback,
         };
@@ -7169,6 +7199,7 @@ impl<'p, 's> Checker<'p, 's> {
             deferred.allows_async,
             deferred.is_for_of_expression,
         );
+        callback.is_dropped_by_first = true;
         callback.args = diagnostic.args;
         let diags = std::mem::replace(
             &mut callback.related_information,

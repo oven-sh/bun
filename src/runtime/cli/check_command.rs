@@ -56,6 +56,7 @@ struct Options {
     /// `--all`: never group identical errors.
     all: bool,
     timing: bool,
+    force: bool,
     /// `--runExternalCode`. See `is_allowed_to_run_code`.
     runs_external_code: bool,
     /// `--no-follow-imports`
@@ -82,6 +83,9 @@ const LIKE_TSC: &[clap::Param<clap::Help>] = &[
         "--pretty <bool>?   Show source code around each error <d>(default in a terminal)<r>"
     ),
     clap::param!(
+        "-i, --incremental  Save the results, and next time check only what a change affects"
+    ),
+    clap::param!(
         "--runExternalCode  Run the programs from <b>node_modules<r> that <b>contentMappers<r> in tsconfig.json lists"
     ),
 ];
@@ -89,6 +93,7 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     clap::param!(
         "-b, --build        Check the projects in <b>references<r> too, like <b>tsc -b<r>"
     ),
+    clap::param!("-f, --force        Check every file, whatever an incremental check has saved"),
     clap::param!(
         "--no-pretty        One line per error, like <b>tsc --pretty false<r> <d>(default when piped)<r>"
     ),
@@ -181,6 +186,7 @@ fn parse(args: &[&ZStr]) -> Options {
     let mut options = Options {
         all: parsed.flag(b"--all"),
         timing: parsed.flag(b"--timing"),
+        force: parsed.flag(b"--force"),
         only_named_files: parsed.flag(b"--no-follow-imports"),
         aot: parsed.flag(b"--aot"),
         explain: parsed.options(b"--explain").to_vec(),
@@ -483,6 +489,10 @@ fn request<'a>(
             let plan_options = PlanOptions {
                 reports_only_requested_paths: options.only_named_files,
                 times_files: options.timing,
+                incremental: match options.force {
+                    true => bun_sema_driver::Incremental::Afresh,
+                    false => bun_sema_driver::Incremental::AsConfigured,
+                },
                 ..Default::default()
             };
             (paths, Some(command_line), plan_options)
@@ -664,11 +674,18 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
             "  {} files loaded in {:.1}ms, {} checked in {:.1}ms, {} queries, {} KB of stack at the most",
             report.files_loaded,
             report.load_time.as_secs_f64() * 1000.0,
-            report.files_checked,
+            report.files_checked - report.files_reused,
             report.check_time.as_secs_f64() * 1000.0,
             report.queries,
             report.deepest_stack / 1024,
         );
+        if report.files_reused > 0 {
+            let _ = writeln!(
+                summary,
+                "  {} up to date since the last check",
+                report.files_reused
+            );
+        }
         if report.shared_parses > 0 {
             let _ = writeln!(
                 summary,

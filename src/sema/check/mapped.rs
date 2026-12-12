@@ -2768,6 +2768,8 @@ impl<'p, 's> Checker<'p, 's> {
     fn has_array_or_tuple_type_constraint(&mut self, type_variable: TypeId) -> Option<bool> {
         if self.is_resolving(Query::Constraint(type_variable)) {
             self.task.closed_a_cycle = true;
+            // The instantiation that requests the constraint first decides about `any_mapped_in_cycles`.
+            self.close_cycle(0);
             return None;
         }
         self.array_or_tuple_constraint_requests
@@ -2799,6 +2801,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mapped = self.mapped_decl(file, node);
         let one = self.prepend_type_mapping(source, t, mapper);
+        let is_key_of_caller = one == mapper && given.is_none();
         // `getMappedTypeConstituentInstantiation`. `is_any_in_cycle`: `t` is `any`, and the constraint of `source`,
         // which tells if `any` is mapped as an array, is being resolved.
         let anonymous = |c: &mut Self, is_any_in_cycle: bool| {
@@ -2807,7 +2810,6 @@ impl<'p, 's> Checker<'p, 's> {
                 mapper: one,
             };
             let nesting = c.nesting_of_mapped_instantiation();
-            let is_key_of_caller = one == mapper && given.is_none();
             // `mapper.Map(typeVariable) == s`. The type is cached under its own key then, `one` and the alias of the
             // node, so it's the same type for every caller. Otherwise `t` is a type parameter that `mapper` maps, `one`
             // maps `source` to what that is mapped to, and only `getObjectTypeInstantiation` stores the type, under
@@ -2876,6 +2878,26 @@ impl<'p, 's> Checker<'p, 's> {
             true => self.has_array_or_tuple_type_constraint(source),
             false => Some(false),
         };
+        let own_key = (file, node, one);
+        match any_as_array {
+            None => {
+                let calls =
+                    self.mapped_instantiations_in_progress_under(file, node, one, NewAlias::OfNode);
+                // An outer call with that key replaces the entry.
+                if calls <= u8::from(is_key_of_caller) {
+                    (self.p.any_mapped_in_cycles).insert(&self.task, own_key, (), Stored::new());
+                }
+            }
+            Some(true)
+                if is_key_of_caller
+                    && (self.p.any_mapped_in_cycles)
+                        .get_and_hold_back_if(&self.task, &own_key, |()| true)
+                        .is_some() =>
+            {
+                return anonymous(self, false);
+            }
+            Some(_) => {}
+        }
         // `instantiateMappedArrayType`
         if any_as_array == Some(true) || self.array_element(t).is_some() {
             let element = template(self, one, TypeId::NUMBER, true);

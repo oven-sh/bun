@@ -886,6 +886,7 @@ impl Checker<'_, '_> {
             if !self.task.file.is_some_and(is_in_time) {
                 return false;
             }
+            self.note_effect_on_errors_of(symbol.file);
             if self.reference_kinds_of(symbol) == 0 {
                 self.p.properties_referenced_before.lock().insert(symbol);
             }

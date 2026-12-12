@@ -839,7 +839,7 @@ impl Log {
 }
 
 /// A `Buffer` has room for this many tables.
-pub(crate) const MAX_TABLES: usize = 80;
+pub(crate) const MAX_TABLES: usize = 96;
 
 /// The task-local parts of all `Buffered` tables, indexed by slot. A field of the `Task`. They're stored inline in the
 /// task, not behind a pointer, so a table whose slot is a compile-time constant finds its part at a fixed offset from

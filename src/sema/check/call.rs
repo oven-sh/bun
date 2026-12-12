@@ -1872,6 +1872,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.recursive_call_resolutions -= u32::from(s.is_recursive_resolution);
         self.call_resolution_stack.pop();
+        // `candidatesOutArray != nil`
+        #[cfg(feature = "baselines")]
+        if self.questions.apparent_argument_count.is_some() && self.stack.len() == 1 {
+            result = Some(self.signature_for_signature_help(&s, result));
+        }
         let is_chosen = result.is_some();
         let sig = match result {
             Some(sig) => sig,
@@ -1995,6 +2000,10 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         resolved: ResolvedCall,
     ) -> ResolvedCall {
+        #[cfg(feature = "baselines")]
+        if self.questions.skips_return_type_at == Some(self.stack.len()) {
+            return resolved;
+        }
         if !self.calls_with_own_instantiation.is_empty()
             && self.calls_with_own_instantiation.contains(&(file, call))
             && resolved.ret == TypeId::UNRESOLVED
@@ -2652,9 +2661,12 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `pickLongestCandidateSignature`
-    fn pick_longest_candidate_signature(&mut self, s: &CallState<'_>) -> SigId {
+    pub(super) fn pick_longest_candidate_signature(&mut self, s: &CallState<'_>) -> SigId {
         let (sigs, type_args, args) = (&s.candidates[..], s.type_args, s.args);
-        let candidate = sigs[self.longest_candidate_index(sigs, args.len())];
+        let count = args.len();
+        #[cfg(feature = "baselines")]
+        let count = self.questions.apparent_argument_count.unwrap_or(count);
+        let candidate = sigs[self.longest_candidate_index(sigs, count)];
         let type_params = self.sig_type_params(candidate);
         if type_params.is_empty() {
             return candidate;
@@ -4074,7 +4086,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.note_state_was_read();
             return Some(TypeId::ANY);
         }
-        let resolved = self.resolved_signature(file, call);
+        let resolved = match self.is_asked_before_check() {
+            #[cfg(feature = "baselines")]
+            true => self.resolved_signature_without_return_type(file, call),
+            _ => self.resolved_signature(file, call),
+        };
         // `resolveUntypedCall`, `resolveErrorCall`: a signature that yields `any` has no
         // parameters. `super(..)` yields `void` whatever its signature yields.
         let Some(sig) = resolved.sig else {

@@ -436,8 +436,17 @@ impl Checker<'_, '_> {
             self.error_at((file, start, end), 2704, &[]);
             return;
         }
-        // `checkDeleteExpressionMustBeOptional`
         let ty = self.type_of_prop(prop, mapper);
+        self.check_delete_expression_must_be_optional((file, start, end), ty, prop.flags);
+    }
+
+    /// `checkDeleteExpressionMustBeOptional`
+    pub(super) fn check_delete_expression_must_be_optional(
+        &mut self,
+        (file, start, end): (FileId, u32, u32),
+        ty: TypeId,
+        flags: PropFlags,
+    ) {
         if !self.reports_null_checks(file)
             || self.is_any(ty)
             || ty == TypeId::UNKNOWN
@@ -446,7 +455,7 @@ impl Checker<'_, '_> {
             return;
         }
         let is_optional = if self.module_options(file).exact_optional_property_types {
-            prop.flags.contains(PropFlags::OPTIONAL)
+            flags.contains(PropFlags::OPTIONAL)
         } else {
             self.is_possibly_undefined(ty)
         };

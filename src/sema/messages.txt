@@ -1053,6 +1053,7 @@
 5023	E	Unknown compiler option '{0}'.
 5024	E	Compiler option '{0}' requires a value of type {1}.
 5025	E	Unknown compiler option '{0}'. Did you mean '{1}'?
+5033	E	Could not write file '{0}': {1}.
 5051	E	Option '{0} can only be used when either option '--inlineSourceMap' or option '--sourceMap' is provided.
 5052	E	Option '{0}' cannot be specified without specifying option '{1}'.
 5053	E	Option '{0}' cannot be specified with option '{1}'.

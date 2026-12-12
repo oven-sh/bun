@@ -271,6 +271,11 @@ impl Checker<'_, '_> {
     /// True if `transform_before_check` asks anything about `file`: `Emit` comes before the check, and transforms the
     /// files that are not checked like the others.
     pub fn is_transformed_before_check(&self, file: FileId) -> bool {
+        // The questions come first, and `ask_and_emit` transforms the files.
+        #[cfg(feature = "baselines")]
+        if let crate::resolve::Visits::AfterQuestions(_) = self.files().options.visits {
+            return false;
+        }
         let is_asked_about = || {
             self.elides_imports(file)
                 || self.resolves_referenced_imports(file)

@@ -288,6 +288,9 @@ impl Checker<'_, '_> {
         let is_type_declaration = match decl {
             // `getTypeOfSymbol` of a function expression or a class expression is the type of the expression.
             Decl::Fn(f) => match bound.fns[f.idx()].owner {
+                FnOwner::Expr(_) if self.is_asked_before_check() => {
+                    return self.type_of_function_expression_symbol(file, f);
+                }
                 FnOwner::Expr(e) => return self.type_of_expr(file, e),
                 _ => false,
             },
@@ -318,6 +321,30 @@ impl Checker<'_, '_> {
     fn type_of_member_name(&mut self, file: FileId, m: MemberId) -> TypeId {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let member = hir[m];
+        let own = PropSource::Symbol(self.symbol_of_member(file, m));
+        let arena = self.arena;
+        let own_symbol = |name: Atom, mapper: MapperId| {
+            let mut flags = PropFlags::empty();
+            if member.flags.contains(Flags::OPTIONAL) {
+                flags |= PropFlags::OPTIONAL;
+            }
+            if member.kind == MemberKind::Method {
+                flags |= PropFlags::METHOD;
+            }
+            Prop {
+                name,
+                flags,
+                source: own.clone_in(arena),
+                mapper,
+                name_type: TypeId::UNRESOLVED,
+            }
+        };
+        // tsgo doesn't resolve the members of the container for this. The check has, if it came first.
+        if self.is_asked_before_check()
+            && let PropKey::Name(name) = member.key
+        {
+            return self.type_of_prop(&own_symbol(name, MapperId::IDENTITY), MapperId::IDENTITY);
+        }
         let container = match bound.member_owner[m.idx()] {
             MemberOwner::Class(c) => {
                 let class = self.files().sym(file, bound.class_symbol[c.idx()]);
@@ -341,23 +368,6 @@ impl Checker<'_, '_> {
             .declared_member_name(file, member.key)
             .and_then(|name| self.prop_ref(container, name))
             .map(|(prop, mapper)| (prop.clone_in(self.arena), mapper));
-        let own = PropSource::Symbol(self.symbol_of_member(file, m));
-        let own_symbol = |name: Atom, mapper: MapperId| {
-            let mut flags = PropFlags::empty();
-            if member.flags.contains(Flags::OPTIONAL) {
-                flags |= PropFlags::OPTIONAL;
-            }
-            if member.kind == MemberKind::Method {
-                flags |= PropFlags::METHOD;
-            }
-            Prop {
-                name,
-                flags,
-                source: own.clone_in(self.arena),
-                mapper,
-                name_type: TypeId::UNRESOLVED,
-            }
-        };
         let Some((prop, _)) = prop else {
             let prop = own_symbol(Atom::NONE, MapperId::IDENTITY);
             return self.type_of_prop(&prop, MapperId::IDENTITY);
@@ -417,6 +427,10 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         e: ExprId,
     ) -> TypeId {
+        #[cfg(feature = "baselines")]
+        if let Some(asked) = self.asked_type_of_expression(file, e) {
+            return asked;
+        }
         // `getTypeOfExpression` tries the quick type first, which doesn't look at the call's arguments. The first check
         // of the callee resolves the calls enclosing `e`.
         let mut called = e;
@@ -458,15 +472,20 @@ impl<'p, 's> Checker<'p, 's> {
             },
             _ => None,
         };
+        let check = |c: &mut Self| match name {
+            Some(name) => c.type_of_literal_prop_checking(file, p, name),
+            None => c.check_literal_member(file, p),
+        };
+        #[cfg(feature = "baselines")]
+        if let Some(asked) = self.asked_type_of_literal_member(file, p, check) {
+            return asked;
+        }
         if name.is_none() {
             self.type_of_literal_prop(file, p);
         }
         let mode_outside = std::mem::replace(&mut self.mode_of_recheck, CheckMode::empty());
         let outer = self.begin_recheck();
-        let ty = match name {
-            Some(name) => self.type_of_literal_prop_checking(file, p, name),
-            None => self.check_literal_member(file, p),
-        };
+        let ty = check(self);
         self.end_recheck(outer);
         self.mode_of_recheck = mode_outside;
         ty
@@ -503,7 +522,7 @@ impl Services<'_, '_, '_> {
         ty
     }
 
-    fn type_at_location_uncached(&mut self, node: NodeRef) -> TypeId {
+    pub(super) fn type_at_location_uncached(&mut self, node: NodeRef) -> TypeId {
         let Some((hir, at)) = self.valid(node) else {
             return TypeId::ERROR;
         };
@@ -519,7 +538,7 @@ impl Services<'_, '_, '_> {
         let start = hir.start(at);
         // Semantic queries aren't answered inside a `with` block, or for nodes reparsed from a
         // JSDoc comment.
-        if hir.is_in_with(start) || hir.is_in_jsdoc(start) {
+        if hir.is_in_with(start) || hir.is_in_jsdoc(start) && !self.c.is_asked_before_check() {
             return TypeId::ERROR;
         }
         let kind = hir.kind(at);

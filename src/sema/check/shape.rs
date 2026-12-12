@@ -546,6 +546,36 @@ pub(super) struct ResolvingObjectType<'p> {
     found: SmallVec<[&'p Prop<'p>; 2]>,
 }
 
+/// `getMemberLayoutKey`
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(super) struct MemberLayoutKey {
+    target: TypeId,
+    /// The instantiated base types, with `None` for a type reference.
+    bases: Box<[Option<TypeId>]>,
+    /// How many properties `target` declares and those references have. It stands for their layouts, which only grow.
+    properties: u32,
+}
+
+crate::types::follow_struct!(MemberLayoutKey {
+    target,
+    bases,
+    properties
+});
+
+impl crate::local::MaybeLocal for MemberLayoutKey {
+    #[inline]
+    fn is_local(&self) -> bool {
+        self.target.is_local() || self.bases.is_local()
+    }
+}
+
+impl crate::util::Windowed for MemberLayoutKey {
+    #[inline]
+    fn window(&self) -> crate::util::Window {
+        crate::util::Window::of_hash(self)
+    }
+}
+
 /// `declaredMembers` of the target of a `ResolvingObjectType`: its named members, uninstantiated.
 #[derive(Copy, Clone)]
 enum DeclaredMembers<'p> {
@@ -1830,7 +1860,8 @@ impl<'p, 's> Checker<'p, 's> {
                     && (inherits_from_type_arguments
                         || has_circular_base_types
                         || is_other_inheriting
-                        || is_at_base_types)
+                        || is_at_base_types
+                        || self.has_member_layouts(declared))
                 {
                     (ty, mapper)
                 } else if binding == MemberBinding::Early
@@ -1902,6 +1933,11 @@ impl<'p, 's> Checker<'p, 's> {
                         c.build_declared_shape(target, under, binding, bases, None, Some(resolving))
                     },
                 );
+                // The layout of the shared shape, stored since, isn't that of other instantiated base types.
+                if key == declared && declared != ty && self.has_member_layouts(declared) {
+                    self.references_in_resolution.pop_if(|_| this == ty);
+                    return self.members_uncached(ty);
+                }
                 // `mapper` is built from the provisional arguments.
                 if are_provisional {
                     resolved.store_handle = None;
@@ -3368,6 +3404,16 @@ impl<'p, 's> Checker<'p, 's> {
         base: TypeId,
         this: Option<TypeId>,
     ) -> Option<(TypeId, Members<'p>)> {
+        let inherited = self.members_of_base_type(base, this)?;
+        self.add_inherited_properties(b, inherited.1, |_| true);
+        Some(inherited)
+    }
+
+    fn members_of_base_type(
+        &mut self,
+        base: TypeId,
+        this: Option<TypeId>,
+    ) -> Option<(TypeId, Members<'p>)> {
         if base == TypeId::ANY {
             return None;
         }
@@ -3384,17 +3430,129 @@ impl<'p, 's> Checker<'p, 's> {
         if self.rejects_every_query() {
             return None;
         }
+        Some((base, members))
+    }
+
+    fn add_inherited_properties(
+        &mut self,
+        b: &mut Builder<'s>,
+        members: Members<'p>,
+        is_in_layout: impl Fn(Atom) -> bool,
+    ) {
         let mapper = members.mapper;
         b.reserve(members.shape().props.len());
         let mut composed = Composed::new(mapper);
         for prop in &members.shape().props {
-            if b.has(prop.name) {
+            if b.has(prop.name) || !is_in_layout(prop.name) {
                 continue;
             }
             let prop = self.copy_for_heir(prop, mapper, &mut composed);
             b.add_new(prop);
         }
-        Some((base, members))
+    }
+
+    /// `getMemberLayout`: `inherit_properties` for each of `bases`, the base types of a reference to `target`.
+    ///
+    /// A base type that isn't a reference is in the key as itself. So if the first reference with that key is resolved
+    /// while a mapped type has no members yet, no reference with that key inherits any.
+    fn inherit_by_member_layout(
+        &mut self,
+        b: &mut Builder<'s>,
+        target: Sym,
+        bases: &[TypeId],
+        this: Option<TypeId>,
+    ) -> SmallVec<[Option<(TypeId, Members<'p>)>; 4]> {
+        let mut inherited: SmallVec<[Option<(TypeId, Members<'p>)>; 4]> = SmallVec::new();
+        let mut others: SmallVec<[Option<TypeId>; 4]> = SmallVec::new();
+        let mut properties = b.shape.props.len();
+        // `getMemberLayoutKey` resolves the references first.
+        for &base in bases {
+            let is_reference = match *self.data(base) {
+                TypeData::Ref { target, .. } => self.has_this_type(target),
+                TypeData::Tuple { .. } => true,
+                _ => false,
+            };
+            let members = (is_reference.then(|| self.members_of_base_type(base, this))).flatten();
+            properties += members.map_or(0, |it| it.1.shape().props.len());
+            inherited.push(members);
+            others.push((!is_reference).then_some(base));
+        }
+        let target = self.declared_type(target);
+        let key = || MemberLayoutKey {
+            target,
+            bases: others.as_slice().into(),
+            properties: properties as u32,
+        };
+        let cached = |c: &Self| match c.has_member_layouts(target) {
+            true => c.p.member_layouts.get(&c.task, &key()),
+            false => None,
+        };
+        let is_first = cached(self).is_none();
+        let in_place = self.members_in_place_hits;
+        for (members, &base) in inherited.iter_mut().zip(&others) {
+            if let Some(base) = base {
+                *members = self.members_of_base_type(base, this);
+            }
+        }
+        if is_first
+            && self.members_in_place_hits != in_place
+            && !self.rejects_every_query()
+            && !self.is_under_eager_request_without_result()
+        {
+            let read = || (others.iter().zip(&inherited)).filter_map(|(&base, &it)| base.zip(it));
+            // This layout replaces the one that a request in the meantime has made.
+            if cached(self).is_some()
+                || read().any(|(_, (ty, _))| self.p.members.get(&self.task, &ty).is_none())
+            {
+                let layout = self.create_member_layout(read().map(|(base, it)| (base, it.1)));
+                (self.p.member_layouts).rewrite(&self.task, key(), layout, Stored::new());
+                (self.p.targets_of_member_layouts).insert(&self.task, target, (), Stored::new());
+            }
+        }
+        let layout = cached(self).and_then(|layout| self.members(layout));
+        for (&members, &base) in inherited.iter().zip(&others) {
+            let Some((_, members)) = members else {
+                continue;
+            };
+            self.add_inherited_properties(b, members, |name| {
+                layout.zip(base).is_none_or(|(layout, base)| {
+                    (layout.resolved.prop(name))
+                        .is_some_and(|it| it.source == PropSource::Type(base))
+                })
+            });
+        }
+        inherited
+    }
+
+    /// `createMemberLayout`, as a value of `Program::member_layouts`.
+    fn create_member_layout(
+        &mut self,
+        bases: impl Iterator<Item = (TypeId, Members<'p>)>,
+    ) -> TypeId {
+        let mut layout = Builder::new_in(self.arena);
+        for (base, members) in bases {
+            for prop in &members.shape().props {
+                if !layout.has(prop.name) {
+                    layout.add_new(Prop {
+                        name: prop.name,
+                        flags: PropFlags::empty(),
+                        source: PropSource::Type(base),
+                        mapper: MapperId::IDENTITY,
+                        name_type: TypeId::UNRESOLVED,
+                    });
+                }
+            }
+        }
+        self.synth(layout.shape)
+    }
+
+    fn has_member_layouts(&self, declared: TypeId) -> bool {
+        let has_layouts = (self.p.targets_of_member_layouts.get(&self.task, &declared)).is_some();
+        // They may not be committed yet, and what follows from them is published after them.
+        if has_layouts {
+            self.task.hold_back();
+        }
+        has_layouts
     }
 
     /// The signatures and the index signatures that `resolveObjectTypeMembers` inherits from `base`, one of
@@ -3647,7 +3805,14 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let in_progress = self.mapped_types_in_progress.clone();
+        let declared = self.declared_type(sym);
+        // With a layout, each reference has its own instantiated base types.
         self.has_base_type_among(sym, &in_progress)
+            || self.has_member_layouts(declared)
+                && (self.resolving_object_types.iter())
+                    .filter(|it| it.target == sym)
+                    .flat_map(|it| it.base_types.iter().flatten())
+                    .any(|base| in_progress.contains(base))
     }
 
     /// The members of `part`, a constituent of the intersection `whole`, for deciding whether `whole` is `never`.
@@ -3858,10 +4023,16 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(at) = on_stack {
             self.resolving_object_types[at].base_types = Some(instantiated.clone());
         }
-        let mut inherited: SmallVec<[Option<(TypeId, Members<'p>)>; 4]> = SmallVec::new();
-        for &base in &instantiated {
-            inherited.push(self.inherit_properties(&mut b, base, this));
-        }
+        // Only references share a layout, and that of an heir of classes and interfaces follows from theirs.
+        let shares_layout = this.is_some()
+            && resolving.is_some()
+            && (instantiated.iter()).any(|&base| !matches!(self.data(base), TypeData::Ref { .. }));
+        let inherited = match shares_layout {
+            true => self.inherit_by_member_layout(&mut b, sym, &instantiated, this),
+            false => (instantiated.iter())
+                .map(|&base| self.inherit_properties(&mut b, base, this))
+                .collect(),
+        };
         for (&base, inherited) in instantiated.iter().zip(inherited) {
             self.inherit_signatures(&mut b, base, inherited);
         }
@@ -4031,6 +4202,10 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn base_constructor_type_of_class(&mut self, class: Sym) -> TypeId {
         if let Some(known) = self.p.base_constructor_types.get(&self.task, &class) {
             return known;
+        }
+        #[cfg(feature = "baselines")]
+        if self.is_asked_before_check() {
+            self.create_signatures_around(class);
         }
         // This scope encloses the resolution frame, because `isConstructorType` is evaluated after
         // `popTypeResolution` and the result depends on it too.
@@ -6834,7 +7009,10 @@ impl<'p, 's> Checker<'p, 's> {
             [only] => only,
             _ => self.intersection(&types),
         };
-        if let Ok(stored) = self.end_scope_by_counters(scope) {
+        // An outer `resolveObjectTypeMembers` replaces members that `parts` may be from, and the property is made again.
+        if let Ok(stored) = self.end_scope_by_counters(scope)
+            && (self.inheriting.iter()).all(|it| it.set_in_the_meantime.is_none())
+        {
             self.p
                 .intersected_props
                 .insert(&self.task, key, all, stored);

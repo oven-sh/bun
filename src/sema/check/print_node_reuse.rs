@@ -1689,9 +1689,13 @@ impl<'p> Printer<'_, 'p, '_> {
     /// `trackExistingEntityName(node.Name())` for the `TypeParameterDeclaration` `tp`. A missing
     /// name doesn't resolve, so its clone is emitted, which has no text.
     fn visit_type_parameter_name(&mut self, file: FileId, tp: TypeParamId) -> Vec<u8> {
-        if self.c.hir(file)[tp].name == known::empty {
+        let name = self.c.hir(file)[tp].name;
+        if name == known::empty {
             return Vec::new();
         }
+        let scope = self.c.bound(file).type_param_scope[tp.idx()];
+        self.c
+            .note_use_of_tracked_name(file, scope, name, SymFlags::TYPE);
         let parameter = self.c.declared_type_of_type_parameter(file, tp);
         self.type_parameter_to_name(parameter)
     }
@@ -2057,13 +2061,17 @@ impl<'p> Printer<'_, 'p, '_> {
             return Some(Node::simple(b"any"));
         }
         let scope = self.c.bound(file).type_scope[node.idx()];
-        let declared = self.c.type_from_node(file, node);
         let is_type_parameter = files
             .resolve_entity(file, scope, &names, SymFlags::TYPE)
             .is_some_and(|symbol| files.flags(symbol).contains(SymFlags::TYPE_PARAMETER));
+        // `transformTypeReference` doesn't resolve the type.
+        let declared = (!self.is_transformer || is_type_parameter || hir.is_js)
+            .then(|| self.c.type_from_node(file, node));
         // A class's type parameter isn't in scope in a static member. It's an unresolved name there.
-        let variable = self.c.actual_type_variable(declared);
-        if is_type_parameter && matches!(self.c.data(variable), TypeData::TypeParam(..)) {
+        if is_type_parameter
+            && let Some(variable) = declared.map(|it| self.c.actual_type_variable(it))
+            && matches!(self.c.data(variable), TypeData::TypeParam(..))
+        {
             // A type parameter that's mapped by the mapper of the signature being printed represents another type.
             if self.c.instantiate(variable, self.mapper) != variable {
                 return None;
@@ -2077,7 +2085,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 in_extends: None,
             });
         }
-        if !self.c.can_reuse_existing_js_type_node(file, node, declared) {
+        if declared.is_some_and(|it| !self.c.can_reuse_existing_js_type_node(file, node, it)) {
             return None;
         }
         let meaning = if names.len() == 1 {
@@ -2275,7 +2283,7 @@ impl<'p> Printer<'_, 'p, '_> {
 impl Checker<'_, '_> {
     /// `isUse` of a `resolveName` of the node builder, which starts in `scope` of `file`. Nothing
     /// reads `symbolReferenceLinks` once `checkSourceFile` has returned.
-    pub(super) fn note_use_of_tracked_name(
+    pub(in crate::check) fn note_use_of_tracked_name(
         &mut self,
         file: FileId,
         scope: ScopeId,

@@ -78,7 +78,7 @@ pub(super) fn number_text(number: usize) -> Vec<u8> {
 pub(super) const MAX_SERIALIZATION_LEVEL: u32 = 2;
 
 /// True if only a resolution cycle reports `code`.
-fn is_circularity_error(code: u32) -> bool {
+pub fn is_circularity_error(code: u32) -> bool {
     matches!(
         code,
         2303 | 2310 | 2313 | 2456 | 2502 | 2506 | 2577 | 2615 | 4109 | 4110 | 7022 | 7023 | 7024
@@ -149,6 +149,15 @@ pub(super) struct TypeNotIterable {
     pub(super) allows_async: bool,
     /// The error node is the iterated expression of a `for..of`.
     pub(super) is_for_of_expression: bool,
+}
+
+/// Why `checkSourceFile` doesn't check an expression that something else has checked.
+#[derive(Copy, Clone)]
+pub(super) enum CheckedOnce {
+    /// `checkExpressionCached` stores the type of an expression around it, or it's in the callee of a resolved call.
+    Always,
+    /// It's in an argument of this call. `checkDeferredNode` checks the arguments again if no overload fits.
+    UnlessCallFails(ExprId),
 }
 
 pub(super) const NO_DIRECTIVE: u32 = u32::MAX;
@@ -696,7 +705,8 @@ impl Checker<'_, '_> {
         self.note_error_in(diagnostic.file);
         if self.keep_unreached_jsdoc_until_checked(diagnostic.file, diagnostic.start) {
             diagnostic.is_dropped_by_first = true;
-            self.note_error_met_in_later_file(diagnostic.file, diagnostic.start);
+            let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
+            self.note_error_met_in_later_file(diagnostic.file, diagnostic.start, is_discarded);
         }
         // "Discard diagnostics created while at the maximum number of recursive TypeToString invocations."
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
@@ -720,10 +730,25 @@ impl Checker<'_, '_> {
         }
         if self.serialization_level != 0 {
             self.discard_task_unless_first();
+            self.keep_errors_of_visit_for_own_message();
         }
         self.note_reported();
         self.reported.push(diagnostic);
         self.reported.last_mut().unwrap()
+    }
+
+    /// Printing the message of an expression's error can check that expression again. tsc reports what both visits find,
+    /// and an evaluation after the cycle only stands for the outer one.
+    #[cold]
+    fn keep_errors_of_visit_for_own_message(&mut self) {
+        if let Some(&floor) = self.printing_floors.last()
+            && let Some(([.., outer], [.., inner])) = self.stack.split_at_checked(floor)
+            && outer == inner
+            && self.eager.is_empty()
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.keeps_reported = true;
+        }
     }
 
     /// Call when `serialization_level` decides whether an error is reported. The check of an earlier file may get there in
@@ -910,9 +935,69 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// For the expression that's being checked. `None` if `checkSourceFile` may check it again.
+    fn checked_once(&self) -> Option<CheckedOnce> {
+        use crate::bind::Parent;
+        let &Query::Expr(file, mut e) = self.stack.last()? else {
+            return None;
+        };
+        if self.is_in_flow_loop() || !self.eager.is_empty() {
+            return None;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        for &q in self.stack.iter().rev().skip(1) {
+            let part = Query::Expr(file, e);
+            match q {
+                Query::Expr(of, whole) | Query::Call(of, whole)
+                    if self.is_part_of(part, Query::Expr(of, whole)) =>
+                {
+                    if let ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) =
+                        hir[whole].kind
+                    {
+                        return Some(match hir[c].callee == e {
+                            true => CheckedOnce::Always,
+                            false => CheckedOnce::UnlessCallFails(whole),
+                        });
+                    }
+                    e = whole;
+                }
+                Query::LiteralProp(..) if self.is_part_of(part, q) => {}
+                _ => {
+                    let is_cached = match (bound.parent_of_expr(e), q) {
+                        (
+                            Parent::VarInit(_) | Parent::MemberInit(_),
+                            Query::Pat(..) | Query::Symbol(_),
+                        ) => true,
+                        (Parent::Stmt(s), _) => match hir[s].kind {
+                            StmtKind::Return(_) => self.expressions_checked_again().is_none(),
+                            StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_) => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    return is_cached.then_some(CheckedOnce::Always);
+                }
+            }
+        }
+        None
+    }
+
+    fn note_callback_of_only_checker(&mut self, file: FileId, start: u32) {
+        if !self.is_producing_deferred_diagnostics {
+            self.note_error_met_in_later_file(file, start, false);
+        } else if (self.task.file).is_some_and(|visited| self.reports_semantic_errors(visited))
+            && let Some(once) = self.checked_once()
+        {
+            self.lost_callbacks.push((file, start, once));
+        }
+    }
+
     /// `c.addDeferredDiagnostic`. For `callback`, see `Reported::deferred`.
     pub(super) fn add_deferred_diagnostic(&mut self, callback: Reported) {
         if self.save_deferred_diagnostics {
+            if self.files().options.has_one_checker {
+                self.note_callback_of_only_checker(callback.file, callback.start);
+            }
             self.reported.push(callback);
         } else if self.is_type_checked
             && self.task.file != Some(callback.file)
@@ -1140,6 +1225,7 @@ impl Checker<'_, '_> {
             // Not every error goes through `add_diagnostic`.
             return self.note_error_in(diagnostic.file);
         }
+        self.note_effect_on_errors_of(diagnostic.file);
         if self.task.is_planned() {
             self.task.diagnostics.push((owner, diagnostic));
         } else if let Some(diagnostic) = self.settled(diagnostic, &mut Default::default()) {

@@ -1,0 +1,285 @@
+import { describe, expect, test } from "bun:test";
+import { bunExe, isWindows, tempDir } from "harness";
+import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { longLimit, spawn } from "../children";
+import { env, linesOf, tsc } from "./differential";
+
+type Files = Record<string, string>;
+/** The new text, a replacement in the old one, or `null` to delete the file. */
+type Edit = Record<string, string | [string, string] | null>;
+
+const state = "tsconfig.bun-check.tsbuildinfo";
+const config = (options: object = {}, rest: object = {}) =>
+  JSON.stringify({
+    compilerOptions: { incremental: true, lib: ["es5"], types: [], skipDefaultLibCheck: true, ...options },
+    ...rest,
+  });
+
+function project(files: Files) {
+  const dir = tempDir("check-incremental", { "tsconfig.json": config(), ...files });
+  const cwd = String(dir);
+  return {
+    cwd,
+    [Symbol.dispose]: () => dir[Symbol.dispose](),
+    written: () => [...new Bun.Glob("**/*tsbuildinfo*").scanSync(cwd)].map(it => it.replaceAll("\\", "/")).sort(),
+    edit(edit: Edit) {
+      for (const [name, change] of Object.entries(edit)) {
+        const path = join(cwd, name);
+        mkdirSync(dirname(path), { recursive: true });
+        if (change === null) rmSync(path);
+        else if (typeof change === "string") writeFileSync(path, change);
+        else {
+          expect(readFileSync(path, "utf8")).toContain(change[0]);
+          writeFileSync(path, readFileSync(path, "utf8").replace(...change));
+        }
+      }
+    },
+    async check(...args: string[]) {
+      const cmd = [bunExe(), "check", "--timing", ...args];
+      await using proc = spawn({ timeout: longLimit, cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const timing = /(\d+) files loaded in \S+ (\d+) checked/.exec(stderr);
+      if (!timing) throw new Error(stderr);
+      const summary = stderr.slice(0, timing.index).replace(/ \[[\d.]+m?s\]/, "");
+      const codes = stdout.match(/\bTS\d+/g) ?? [];
+      return { output: { stdout, summary, exitCode }, codes, loaded: +timing[1], checked: +timing[2] };
+    },
+  };
+}
+
+/** A file whose error spells out the type of `expression`. */
+const prints = (expression = "x", from = "./a") =>
+  `import { x } from "${from}";\nexport const shown: never = ${expression};\n`;
+/** With a file in between, because one that has errors is checked again whenever a file that it imports has other exports. */
+const watched = (a: string, expression?: string): Files => ({
+  "a.ts": a,
+  "between.ts": `export { x } from "./a";\n`,
+  "user.ts": prints(expression, "./between"),
+});
+const jsx = {
+  "tsconfig.json": config({ jsx: "preserve" }),
+  "jsx.d.ts": `declare namespace JSX { interface Element { e: 1 } interface IntrinsicElements { p: { id?: string } } }`,
+};
+const dependency = {
+  "node_modules/dep/package.json": `{ "types": "one.d.ts" }`,
+  "node_modules/dep/one.d.ts": `export const x: 1;`,
+  "node_modules/dep/two.d.ts": `export const x: 2;`,
+  "user.ts": prints("x", "dep"),
+};
+
+describe.concurrent("an edit that changes the errors of other files", () => {
+  // prettier-ignore
+  const edits: [string, Files, Edit][] = [
+    ["an annotation", watched(`export declare const x: string;`), { "a.ts": ["string", "number"] }],
+    ["an inferred return type", watched(`export function x() { return 1; }`), { "a.ts": ["1", `""`] }],
+    ["the first `return`", watched(`export function x() { 1; }`), { "a.ts": ["1", "return null"] }],
+    ["an arrow function that throws", watched(`export const x = () => { 1; };`), { "a.ts": ["1", "throw 1"] }],
+    ["a declaration that isn't exported", watched(`const y = 1;\nconst z = [...[y]];\nexport const x = { ...{ z } };`), { "a.ts": ["1", `""`] }],
+    ["a name with an escape", watched(`const y = 1;\nexport const x = \\u0079;`), { "a.ts": ["1", "2"] }],
+    ["a name that isn't ASCII", watched(`const é = 1;\nexport const x = é;`), { "a.ts": ["1", "2"] }],
+    ["a name that no longer hides a global", watched(`const NaN = "";\nexport const x = NaN;`), { "a.ts": [`const NaN = "";`, ""] }],
+    ["a merged interface", watched(`interface I { a: 1 }\nexport declare const x: I;\ninterface I { b: 1 }`, "x.b"), { "a.ts": ["b: 1", "b: 2"] }],
+    ["a property that the constructor assigns", watched(`export class x { p; constructor() { this.p = 1; } }`, "new x().p"), { "a.ts": ["1", `""`] }],
+    ["a property assigned to a function", watched(`export function x(): void {}\nx.p = 1;`, "x.p"), { "a.ts": ["1", `""`] }],
+    ["a narrowing at the top level", watched(`declare const y: 1 | 2;\nif (y === 1) throw 0;\nexport const x = y;`), { "a.ts": ["===", "!=="] }],
+    ["an assignment in an annotated function", watched(`let y: 1 | 2 = 1;\nexport const x = () => y;\nfunction f(): void { y; }`), { "a.ts": ["{ y; }", "{ y = 2; }"] }],
+    ["the order of overloads", watched(`export declare function x(): 1;\nexport declare function x(): 2;\n`, "x()"), { "a.ts": `export declare function x(): 2;\nexport declare function x(): 1;\n` }],
+    ["a statement before an implementation", watched(`export function x(): 1;\nexport function x(): any {}`), { "a.ts": ["\n", "\ntype T = 1;\n"] }],
+    ["an export that is removed", watched(`export const x = 1, y = 1;`), { "a.ts": ["x = 1, ", ""] }],
+    ["`export *`", { ...watched(`export * from "./b";`), "b.ts": `export const x = 1;` }, { "b.ts": ["1", "2"] }],
+    ["`export type *`", { ...watched(`export * from "./b";`), "b.ts": `export const x = 1;` }, { "a.ts": ["*", "type *"] }],
+    ["a member of a namespace import", { ...watched(`import * as b from "./b";\nexport const x = b.y;`), "b.ts": `export const y = 1;` }, { "b.ts": ["1", "2"] }],
+    ["a module that is passed as `this`", { ...watched(`import * as b from "./b";\nexport const x = b.f().y;`), "b.ts": `export declare function f<T>(this: T): T;\nexport const y = 1;` }, { "b.ts": ["1", "2"] }],
+    ["an import type", { ...watched(`export declare const x: import("./b").T;`), "b.ts": `export type T = 1;` }, { "b.ts": ["1", "2"] }],
+    ["an import cycle", { ...watched(`import { z } from "./b";\nexport const y = 1;\nexport const x = z;`), "b.ts": `import { y } from "./a";\nexport const z = y;` }, { "a.ts": ["1", "2"] }],
+    ["another import", { ...watched(`export { x } from "./b";`), "b.ts": `export const x = 1;`, "c.ts": `export const x = 2;` }, { "a.ts": ["./b", "./c"] }],
+    ["a script", { ...watched(`export const x = y;`), "script.ts": `const y = 1;` }, { "script.ts": ["1", "2"] }],
+    ["a script that declares a name again", { "a.ts": `const y = 1;`, "b.ts": `;` }, { "b.ts": `let y = 1;` }],
+    ["a deleted script", { ...watched(`export const x = y;`), "script.ts": `const y = 1;` }, { "script.ts": null }],
+    ["a type that `declare global` imports", { ...watched(`export const x = y;`), "g.ts": `import type { T } from "./t";\ndeclare global { const y: T }`, "t.ts": `export type T = 1;` }, { "t.ts": ["1", "2"] }],
+    ["a module augmentation", { ...watched(`export interface I {}\nexport declare const x: I;`, "x.p"), "more.ts": `export {};\ndeclare module "./a" { interface I { p: 1 } }` }, { "more.ts": ["1", "2"] }],
+    ["a JSON file", { ...watched(`import b from "./b.json";\nexport const x = b.p;`), "b.json": `{ "p": 1 }` }, { "b.json": ["1", "true"] }],
+    ["a JSDoc comment", { "tsconfig.json": config({ allowJs: true }), "a.js": `/** @type {1} */\nexport let x;`, "user.ts": prints() }, { "a.js": ["1", "2"] }],
+    ["a component that can return null", { ...jsx, "a.tsx": `export function x(a: 1) { return <p />; }`, "user.ts": prints() }, { "a.tsx": ["return", "if (a) return null; return"] }],
+    ["a file that was missing", watched(`export { x } from "./b";`), { "b.ts": `export const x = 1;` }],
+    ["a deleted file", { ...watched(`export { x } from "./b";`), "b.ts": `export const x = 1;` }, { "b.ts": null }],
+    ["a file that hides a directory", { "tsconfig.json": config({}, { files: ["user.ts"] }), "a/index.ts": `export const x = 1;`, "user.ts": prints() }, { "a.ts": `export const x = 2;` }],
+    ["an installed package", { "user.ts": prints("x", "dep") }, dependency],
+    ["a file of a package", dependency, { "node_modules/dep/one.d.ts": ["1", "3"] }],
+    ["the package.json of a package", dependency, { "node_modules/dep/package.json": ["one", "two"] }],
+    ["the type of the project's package", { ...watched(`export const x = 1;`), "tsconfig.json": config({ module: "nodenext" }), "package.json": "{}" }, { "package.json": `{ "type": "module" }` }],
+    ["an extended configuration", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": "{}", "a.ts": `export function f(a) {}` }, { "base.json": `{ "compilerOptions": { "strict": false } }` }],
+    ["the place of related information", watched(`export function x(a: 1): void {}`, "x()"), { "a.ts": ["export", "\n\nexport"] }],
+    ["a name to suggest", { "a.ts": `export const other = 1;`, "b.ts": `export { value } from "./a";` }, { "a.ts": ["other", "valeu"] }],
+    ["an error that an earlier file reports", { "a.ts": `class B { f = () => {}; }\nclass D extends B {}`, "b.ts": `interface D { f(): void }` }, { "b.ts": ["interface", "\ninterface"] }],
+    ["an error that is reported once", { "a.ts": `type A = { [K in "a"]: B[K & keyof B] };\ndeclare const a: A;\na.a;`, "b.ts": `type B = { [K in "a"]: A[K & keyof A] };\ndeclare const b: B;\nb.a;` }, { "a.ts": ["a.a;", ""] }],
+    ["the last error before those of declarations", { "tsconfig.json": config({ declaration: true }), "a.ts": `export const a: 1 = 2;`, "b.ts": `export const C = class { private p = 1 };` }, { "a.ts": ["2", "1"] }],
+  ];
+  test.each(edits)("%s", async (_, files, edit) => {
+    using it = project(files);
+    const before = await it.check("--pretty");
+    expect(it.written()).toEqual([state]);
+    it.edit(edit);
+    const [after, full] = await Promise.all([it.check("--pretty"), it.check("--pretty", "--incremental", "false")]);
+    expect(full.output.stdout).not.toBe(before.output.stdout);
+    expect(after.output).toEqual(full.output);
+  });
+});
+
+describe.concurrent("an edit that no other file is checked for", () => {
+  // prettier-ignore
+  const edits: [string, string, [string, string]][] = [
+    ["an annotated function", `export function x(): number { return 1; }`, ["1", "missing"]],
+    ["a method that returns nothing", `export class x { m() { 1; } }`, ["1", "missing"]],
+    ["a constructor", `export class x { p: number; constructor() { this.p = 1; } }`, ["1", "missing"]],
+    ["a component", `export const x = () => { return <p id="" />; };`, [`""`, "{missing}"]],
+    ["another export", `export const x = 0;\nexport const y = 1;`, ["1", "missing"]],
+    ["a new export", `export const x = 0;`, [";", ";\nexport const y = missing;"]],
+    ["a declaration beside `declare global`", `declare global { var g: 0 }\nexport const x = 0;\nconst y = 1;`, ["1", "missing"]],
+  ];
+  test.each(edits)("%s", async (_, text, edit) => {
+    using it = project({ ...jsx, "a.tsx": text, "b.ts": `import { x } from "./a";\nexport const b = x;` });
+    const before = await it.check();
+    expect(before).toMatchObject({ codes: [], checked: 3 });
+    it.edit({ "a.tsx": edit });
+    expect(await it.check()).toMatchObject({ codes: ["TS2304"], checked: 1, loaded: before.loaded - 1 });
+  });
+});
+
+describe.concurrent("the saved state", () => {
+  const files = watched(`export const x = 1;`);
+
+  test("without a change nothing is loaded, and the errors and the exit code are the same", async () => {
+    using it = project(watched(`export function x(a: { b: { c: 1 } }): void {}`, "x({ b: {} as { c: 2 } })"));
+    const first = await it.check("--pretty");
+    expect(first).toMatchObject({ checked: 3, output: { exitCode: 1 } });
+    utimesSync(join(it.cwd, "a.ts"), 1, 1);
+    expect(await it.check("--pretty")).toEqual({ ...first, loaded: 0, checked: 0 });
+    expect(await it.check("--pretty", "--force")).toEqual(first);
+  });
+
+  test(
+    "an edit that keeps the size and the modification time is noticed",
+    async () => {
+      using it = project(files);
+      const path = join(it.cwd, "a.ts");
+      utimesSync(path, 1, 1);
+      // The times of a file only count once they're more than two whole seconds old.
+      const settled = (Math.floor(statSync(path).ctimeMs / 1000) + 3) * 1000;
+      while (Date.now() < settled) await Bun.sleep(20);
+      await it.check();
+      it.edit({ "a.ts": ["1", "2"] });
+      utimesSync(path, 1, 1);
+      expect((await it.check()).output.stdout).toContain("Type '2'");
+    },
+    longLimit,
+  );
+
+  test("it outlasts a syntax error", async () => {
+    using it = project(files);
+    const first = await it.check();
+    it.edit({ "a.ts": ["1", ""] });
+    const [broken, full] = await Promise.all([it.check(), it.check("--incremental", "false")]);
+    expect(broken).toMatchObject({ codes: ["TS1109"], output: full.output });
+    it.edit(files);
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+  });
+
+  test.each<[string, (bytes: Buffer) => Uint8Array | string]>([
+    ["empty", () => ""],
+    ["cut off", bytes => bytes.subarray(0, -20)],
+    ["altered", bytes => bytes.fill("X", bytes.indexOf("not assignable"), bytes.indexOf("assignable"))],
+  ])("it's replaced if it's %s", async (_, damage) => {
+    using it = project(files);
+    const first = await it.check();
+    writeFileSync(join(it.cwd, state), damage(readFileSync(join(it.cwd, state))));
+    expect(await it.check()).toEqual(first);
+    expect((await it.check()).checked).toBe(0);
+  });
+
+  test("an edit is appended, and is checked again if that was cut off", async () => {
+    using it = project(files);
+    const saved = () => readFileSync(join(it.cwd, state));
+    await it.check();
+    const first = saved();
+    it.edit({ "a.ts": ["1", "2"] });
+    const edited = await it.check();
+    expect(saved().subarray(0, first.length)).toEqual(first);
+    expect(await it.check()).toEqual({ ...edited, loaded: 0, checked: 0 });
+    writeFileSync(join(it.cwd, state), saved().subarray(0, -1));
+    expect(await it.check()).toEqual(edited);
+    expect(await it.check()).toEqual({ ...edited, loaded: 0, checked: 0 });
+  });
+
+  const off = { incremental: undefined };
+  test.each<[object, string[], string[]]>([
+    [off, [], []],
+    [off, ["-i"], [state]],
+    [off, ["-b"], [state]],
+    [{ ...off, composite: true }, [], [state]],
+    [{ ...off, tsBuildInfoFile: "info" }, [], []],
+    [{}, ["--incremental", "false"], []],
+    [{}, ["a.ts"], []],
+    [{ outDir: "out/deep" }, [], [`out/deep/${state}`]],
+    [{ tsBuildInfoFile: "cache/app.tsbuildinfo" }, [], ["cache/app.bun-check.tsbuildinfo"]],
+    [{ tsBuildInfoFile: "a.ts" }, [], ["a.ts.bun-check.tsbuildinfo"]],
+  ])("%j with %j writes %j", async (options, args, written) => {
+    using it = project({ "a.ts": `export {};`, "tsconfig.json": config(options) });
+    expect((await it.check(...args)).codes).toEqual([]);
+    expect(it.written()).toEqual(written);
+  });
+
+  test("TS5033 if it can't be written", async () => {
+    using it = project({ ...files, "out": "", "tsconfig.json": config({ outDir: "out" }) });
+    expect((await it.check()).codes).toEqual(["TS5033", "TS2322"]);
+  });
+
+  // Creating a link takes a privilege on Windows.
+  test.skipIf(isWindows)("a link in its place isn't written through", async () => {
+    using it = project({ ...files, "precious.txt": "kept" });
+    symlinkSync("precious.txt", join(it.cwd, state));
+    await it.check();
+    expect(readFileSync(join(it.cwd, "precious.txt"), "utf8")).toBe("kept");
+    expect((await it.check()).checked).toBe(0);
+  });
+
+  test("--listFiles lists the files that aren't checked again", async () => {
+    using it = project(files);
+    const first = await it.check("--listFiles");
+    expect(await it.check("--listFiles")).toEqual({ ...first, checked: 0 });
+  });
+
+  test.skipIf(!tsc)("tsc reports the same in the same directory, and neither discards the other's", async () => {
+    using it = project(files);
+    for (const [edit, checked] of [
+      [{}, 3],
+      [{}, 0],
+      [{ "a.ts": ["1", "2"] }, 3],
+    ] as [Edit, number][]) {
+      it.edit(edit);
+      const expected = await linesOf([tsc!, "--noEmit", "--pretty", "false"], it.cwd, it.cwd);
+      const theirs = readFileSync(join(it.cwd, "tsconfig.tsbuildinfo"), "utf8");
+      expect(await it.check()).toMatchObject({ checked, output: { stdout: expected.join("\n") + "\n" } });
+      expect(readFileSync(join(it.cwd, "tsconfig.tsbuildinfo"), "utf8")).toBe(theirs);
+    }
+  });
+});
+
+test.concurrent("a project is checked again only if the declarations of its reference change", async () => {
+  using it = project({
+    "tsconfig.json": `{ "files": [], "references": [{ "path": "app" }] }`,
+    "lib/tsconfig.json": config({ composite: true }),
+    "lib/a.ts": `export function x() { return 1; }`,
+    "lib/b.ts": `export const y = 1;`,
+    "app/tsconfig.json": config({}, { references: [{ path: "../lib" }] }),
+    "app/user.ts": prints("x()", "../lib/a"),
+    "app/other.ts": `export { y } from "../lib/b";`,
+  });
+  const { output } = await it.check("-b");
+  expect(it.written()).toEqual([`app/${state}`, `lib/${state}`]);
+  it.edit({ "lib/a.ts": ["1", "2"] });
+  expect(await it.check("-b")).toMatchObject({ output, checked: 1 });
+  it.edit({ "lib/a.ts": ["2", `""`] });
+  expect((await it.check("-b")).output).toEqual({ ...output, stdout: output.stdout.replace("number", "string") });
+});

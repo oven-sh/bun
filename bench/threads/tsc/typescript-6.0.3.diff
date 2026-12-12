@@ -1,0 +1,1426 @@
+diff --git a/src/compiler/_namespaces/ts.ts b/src/compiler/_namespaces/ts.ts
+index bd9684e..8a96024 100644
+--- a/src/compiler/_namespaces/ts.ts
++++ b/src/compiler/_namespaces/ts.ts
+@@ -2,6 +2,7 @@
+ 
+ export * from "../corePublic.js";
+ export * from "../core.js";
++export * from "../threads.js";
+ export * from "../debug.js";
+ export * from "../semver.js";
+ export * from "../performanceCore.js";
+diff --git a/src/compiler/binder.ts b/src/compiler/binder.ts
+index 5980b11..ac3371f 100644
+--- a/src/compiler/binder.ts
++++ b/src/compiler/binder.ts
+@@ -262,6 +262,7 @@ import {
+     ParenthesizedExpression,
+     Pattern,
+     PatternAmbientModule,
++    perThread,
+     PostfixUnaryExpression,
+     PrefixUnaryExpression,
+     PrivateIdentifier,
+@@ -496,12 +497,12 @@ export function createFlowNode(flags: FlowFlags, node: unknown, antecedent: Flow
+     return Debug.attachFlowNodeDebugInfo({ flags, id: 0, node, antecedent } as FlowNode);
+ }
+ 
+-const binder = /* @__PURE__ */ createBinder();
++const getBinder = /* @__PURE__ */ perThread(createBinder);
+ 
+ /** @internal */
+ export function bindSourceFile(file: SourceFile, options: CompilerOptions): void {
+     performance.mark("beforeBind");
+-    binder(file, options);
++    getBinder()(file, options);
+     performance.mark("afterBind");
+     performance.measure("Bind", "beforeBind", "afterBind");
+ }
+diff --git a/src/compiler/checker.ts b/src/compiler/checker.ts
+index 0567712..41b8296 100644
+--- a/src/compiler/checker.ts
++++ b/src/compiler/checker.ts
+@@ -74,6 +74,7 @@ import {
+     chainDiagnosticMessages,
+     CharacterCodes,
+     CheckFlags,
++    claimId,
+     ClassDeclaration,
+     ClassElement,
+     classElementOrClassElementParameterIsDecorated,
+@@ -118,6 +119,7 @@ import {
+     createFileDiagnostic,
+     createFlowNode,
+     createGetSymbolWalker,
++    createIdAllocator,
+     createModeAwareCacheKey,
+     createModeMismatchDetails,
+     createModuleNotFoundChain,
+@@ -430,6 +432,7 @@ import {
+     identifierToKeywordKind,
+     IdentifierTypePredicate,
+     identity,
++    IdPage,
+     idText,
+     IfStatement,
+     ImportAttribute,
+@@ -1144,6 +1147,7 @@ import {
+     walkUpParenthesizedTypesAndGetParentAndChild,
+     WhileStatement,
+     WideningContext,
++    withLazyStateLock,
+     WithStatement,
+     WriterContextOut,
+     YieldExpression,
+@@ -1166,10 +1170,10 @@ const enum ReferenceHint {
+     Decorator,
+ }
+ 
+-let nextSymbolId = 1;
+-let nextNodeId = 1;
++const nextSymbolId = createIdAllocator();
++const nextNodeId = createIdAllocator();
++const nextFlowId = createIdAllocator();
+ let nextMergeId = 1;
+-let nextFlowId = 1;
+ 
+ const enum IterationUse {
+     AllowsSyncIterablesFlag = 1 << 0,
+@@ -1458,21 +1462,12 @@ function NodeLinks(this: NodeLinks) {
+ 
+ /** @internal */
+ export function getNodeId(node: Node): number {
+-    if (!node.id) {
+-        node.id = nextNodeId;
+-        nextNodeId++;
+-    }
+-    return node.id;
++    return node.id || claimId(node, nextNodeId());
+ }
+ 
+ /** @internal */
+ export function getSymbolId(symbol: Symbol): SymbolId {
+-    if (!symbol.id) {
+-        symbol.id = nextSymbolId;
+-        nextSymbolId++;
+-    }
+-
+-    return symbol.id;
++    return symbol.id || claimId(symbol, nextSymbolId());
+ }
+ 
+ /** @internal */
+@@ -1586,6 +1581,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         getRequiresScopeChangeCache,
+         setRequiresScopeChangeCache,
+         lookup: getSymbol,
++        markReferenced,
+         onPropertyWithInvalidInitializer: checkAndReportErrorForInvalidInitializer,
+         onFailedToResolveSymbol,
+         onSuccessfullyResolvedSymbol,
+@@ -1601,6 +1597,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         getRequiresScopeChangeCache,
+         setRequiresScopeChangeCache,
+         lookup: getSuggestionForSymbolNameLookup,
++        markReferenced,
+     });
+     // for public members that accept a Node or one of its subtypes, we must guard against
+     // synthetic nodes created during transformations by calling `getParseTreeNode`.
+@@ -1626,6 +1623,8 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         symbolIsValue,
+         getDiagnostics,
+         getGlobalDiagnostics,
++        getFilesWithMergedDeclarations: () => new Set(flatMap(mergedSymbols, s => s && needsOneChecker(s) ? map(s.declarations, d => getSourceFileOfNode(d)) : undefined)),
++        hasFoundAliasCycle: () => foundAliasCycle,
+         getRecursionIdentity,
+         getUnmatchedProperties,
+         getTypeOfSymbolAtLocation: (symbol, locationIn) => {
+@@ -2353,17 +2352,19 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+ 
+     var suggestionCount = 0;
+     var maximumSuggestionCount = 10;
++    var foundAliasCycle = false;
+     var mergedSymbols: Symbol[] = [];
+-    var symbolLinks: SymbolLinks[] = [];
+-    var nodeLinks: NodeLinks[] = [];
+-    var flowLoopCaches: Map<string, Type>[] = [];
++    var symbolLinks: SymbolLinks[][] = [];
++    var nodeLinks: NodeLinks[][] = [];
++    var activeReduceLabels: FlowReduceLabel[] = [];
++    var flowLoopCaches: Map<string, Type>[][] = [];
+     var flowLoopNodes: FlowNode[] = [];
+     var flowLoopKeys: string[] = [];
+     var flowLoopTypes: Type[][] = [];
+     var sharedFlowNodes: FlowNode[] = [];
+     var sharedFlowTypes: FlowType[] = [];
+-    var flowNodeReachable: (boolean | undefined)[] = [];
+-    var flowNodePostSuper: (boolean | undefined)[] = [];
++    var flowNodeReachable: (boolean | undefined)[][] = [];
++    var flowNodePostSuper: (boolean | undefined)[][] = [];
+     var potentialThisCollisions: Node[] = [];
+     var potentialNewTargetCollisions: Node[] = [];
+     var potentialWeakMapSetCollisions: Node[] = [];
+@@ -2444,8 +2445,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                     const jsxFragmentPragma = file.pragmas.get("jsxfrag");
+                     if (jsxFragmentPragma) {
+                         const chosenPragma = isArray(jsxFragmentPragma) ? jsxFragmentPragma[0] : jsxFragmentPragma;
+-                        file.localJsxFragmentFactory = parseIsolatedEntityName(chosenPragma.arguments.factory, languageVersion);
+-                        visitNode(file.localJsxFragmentFactory, markAsSynthetic, isEntityName);
++                        file.localJsxFragmentFactory = visitNode(parseIsolatedEntityName(chosenPragma.arguments.factory, languageVersion), markAsSynthetic, isEntityName);
+                         if (file.localJsxFragmentFactory) {
+                             return file.localJsxFragmentNamespace = getFirstIdentifier(file.localJsxFragmentFactory).escapedText;
+                         }
+@@ -2490,8 +2490,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         const jsxPragma = file.pragmas.get("jsx");
+         if (jsxPragma) {
+             const chosenPragma = isArray(jsxPragma) ? jsxPragma[0] : jsxPragma;
+-            file.localJsxFactory = parseIsolatedEntityName(chosenPragma.arguments.factory, languageVersion);
+-            visitNode(file.localJsxFactory, markAsSynthetic, isEntityName);
++            file.localJsxFactory = visitNode(parseIsolatedEntityName(chosenPragma.arguments.factory, languageVersion), markAsSynthetic, isEntityName);
+             if (file.localJsxFactory) {
+                 return file.localJsxNamespace = getFirstIdentifier(file.localJsxFactory).escapedText;
+             }
+@@ -2671,10 +2670,14 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         return result;
+     }
+ 
++    function needsOneChecker(merged: Symbol) {
++        // An augmentation can name what only checking the exports of its module makes visible to declaration emit.
++        return !!(merged.flags & ~(SymbolFlags.Module | SymbolFlags.Transient)) || getEmitDeclarations(compilerOptions) && some(merged.declarations, isAmbientModule);
++    }
++
+     function recordMergedSymbol(target: Symbol, source: Symbol) {
+         if (!source.mergeId) {
+-            source.mergeId = nextMergeId;
+-            nextMergeId++;
++            withLazyStateLock(() => source.mergeId ||= nextMergeId++);
+         }
+         mergedSymbols[source.mergeId] = target;
+     }
+@@ -2932,12 +2935,17 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+     function getSymbolLinks(symbol: Symbol): SymbolLinks {
+         if (symbol.flags & SymbolFlags.Transient) return (symbol as TransientSymbol).links;
+         const id = getSymbolId(symbol);
+-        return symbolLinks[id] ??= new SymbolLinks();
++        return (symbolLinks[id >> IdPage.Shift] ??= new Array(IdPage.Size))[id & IdPage.Mask] ??= new SymbolLinks();
++    }
++
++    function markReferenced(symbol: Symbol, meaning: SymbolFlags) {
++        const links = getSymbolLinks(symbol);
++        links.isReferenced = (links.isReferenced ?? SymbolFlags.None) | meaning;
+     }
+ 
+     function getNodeLinks(node: Node): NodeLinks {
+         const nodeId = getNodeId(node);
+-        return nodeLinks[nodeId] || (nodeLinks[nodeId] = new (NodeLinks as any)());
++        return (nodeLinks[nodeId >> IdPage.Shift] ??= new Array(IdPage.Size))[nodeId & IdPage.Mask] ??= new (NodeLinks as any)();
+     }
+ 
+     function getSymbol(symbols: SymbolTable, name: __String, meaning: SymbolFlags): Symbol | undefined {
+@@ -4310,6 +4318,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                 links.aliasTarget = target || unknownSymbol;
+             }
+             else {
++                foundAliasCycle = true;
+                 error(node, Diagnostics.Circular_definition_of_import_alias_0, symbolToString(symbol));
+             }
+         }
+@@ -4446,11 +4455,19 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         if (target && (aliasDeclarationLinks.typeOnlyDeclaration === undefined || overwriteEmpty && aliasDeclarationLinks.typeOnlyDeclaration === false)) {
+             const exportSymbol = target.exports?.get(InternalSymbolName.ExportEquals) ?? target;
+             const typeOnly = exportSymbol.declarations && find(exportSymbol.declarations, isTypeOnlyImportOrExportDeclaration);
++            if (exportSymbol.flags & SymbolFlags.Alias && !isNonLocalAlias(exportSymbol)) resolveAliasOfEarlierFile(exportSymbol);
+             aliasDeclarationLinks.typeOnlyDeclaration = typeOnly ?? getSymbolLinks(exportSymbol).typeOnlyDeclaration ?? false;
+         }
+         return !!aliasDeclarationLinks.typeOnlyDeclaration;
+     }
+ 
++    /** Checking a file resolves its aliases, but another checker may have checked that file. */
++    function resolveAliasOfEarlierFile(symbol: Symbol) {
++        const file = !getSymbolLinks(symbol).aliasTarget && getSourceFileOfNode(getDeclarationOfAliasSymbol(symbol));
++        const files = host.getSourceFiles();
++        if (compilerOptions.checkers && file && !skipTypeChecking(file, compilerOptions, host) && files.indexOf(file) < files.indexOf(getSourceFileOfNode(currentNode)!)) resolveAlias(symbol);
++    }
++
+     /** Indicates that a symbol directly or indirectly resolves to a type-only import or export. */
+     function getTypeOnlyAliasDeclaration(symbol: Symbol, include?: SymbolFlags): TypeOnlyAliasDeclaration | undefined {
+         if (!(symbol.flags & SymbolFlags.Alias)) {
+@@ -12896,6 +12913,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         else if (symbol.flags & SymbolFlags.Alias) {
+             const node = getDeclarationOfAliasSymbol(symbol);
+             if (node) {
++                foundAliasCycle = true;
+                 error(node, Diagnostics.Circular_definition_of_import_alias_0, symbolToString(symbol));
+             }
+         }
+@@ -28092,12 +28110,16 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         return false;
+     }
+ 
+-    function getFlowNodeId(flow: FlowNode): number {
+-        if (flow.id <= 0) {
+-            flow.id = nextFlowId;
+-            nextFlowId++;
++    function getAntecedents(label: FlowLabel): FlowNode[] | undefined {
++        for (let i = activeReduceLabels.length - 1; i >= 0; i--) {
++            const { target, antecedents } = activeReduceLabels[i].node;
++            if (target === label) return antecedents;
+         }
+-        return flow.id;
++        return label.antecedent;
++    }
++
++    function getFlowNodeId(flow: FlowNode): number {
++        return flow.id || claimId(flow, nextFlowId());
+     }
+ 
+     function typeMaybeAssignableTo(source: Type, target: Type) {
+@@ -28869,8 +28891,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             if (flags & FlowFlags.Shared) {
+                 if (!noCacheCheck) {
+                     const id = getFlowNodeId(flow);
+-                    const reachable = flowNodeReachable[id];
+-                    return reachable !== undefined ? reachable : (flowNodeReachable[id] = isReachableFlowNodeWorker(flow, /*noCacheCheck*/ true));
++                    return (flowNodeReachable[id >> IdPage.Shift] ??= new Array(IdPage.Size))[id & IdPage.Mask] ??= isReachableFlowNodeWorker(flow, /*noCacheCheck*/ true);
+                 }
+                 noCacheCheck = false;
+             }
+@@ -28895,7 +28916,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             }
+             else if (flags & FlowFlags.BranchLabel) {
+                 // A branching point is reachable if any branch is reachable.
+-                return some((flow as FlowLabel).antecedent, f => isReachableFlowNodeWorker(f, /*noCacheCheck*/ false));
++                return some(getAntecedents(flow as FlowLabel), f => isReachableFlowNodeWorker(f, /*noCacheCheck*/ false));
+             }
+             else if (flags & FlowFlags.LoopLabel) {
+                 const antecedents = (flow as FlowLabel).antecedent;
+@@ -28917,11 +28938,9 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             else if (flags & FlowFlags.ReduceLabel) {
+                 // Cache is unreliable once we start adjusting labels
+                 lastFlowNode = undefined;
+-                const target = (flow as FlowReduceLabel).node.target;
+-                const saveAntecedents = target.antecedent;
+-                target.antecedent = (flow as FlowReduceLabel).node.antecedents;
++                activeReduceLabels.push(flow as FlowReduceLabel);
+                 const result = isReachableFlowNodeWorker((flow as FlowReduceLabel).antecedent, /*noCacheCheck*/ false);
+-                target.antecedent = saveAntecedents;
++                activeReduceLabels.pop();
+                 return result;
+             }
+             else {
+@@ -28938,8 +28957,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             if (flags & FlowFlags.Shared) {
+                 if (!noCacheCheck) {
+                     const id = getFlowNodeId(flow);
+-                    const postSuper = flowNodePostSuper[id];
+-                    return postSuper !== undefined ? postSuper : (flowNodePostSuper[id] = isPostSuperFlowNode(flow, /*noCacheCheck*/ true));
++                    return (flowNodePostSuper[id >> IdPage.Shift] ??= new Array(IdPage.Size))[id & IdPage.Mask] ??= isPostSuperFlowNode(flow, /*noCacheCheck*/ true);
+                 }
+                 noCacheCheck = false;
+             }
+@@ -28954,18 +28972,16 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             }
+             else if (flags & FlowFlags.BranchLabel) {
+                 // A branching point is post-super if every branch is post-super.
+-                return every((flow as FlowLabel).antecedent, f => isPostSuperFlowNode(f, /*noCacheCheck*/ false));
++                return every(getAntecedents(flow as FlowLabel), f => isPostSuperFlowNode(f, /*noCacheCheck*/ false));
+             }
+             else if (flags & FlowFlags.LoopLabel) {
+                 // A loop is post-super if the control flow path that leads to the top is post-super.
+                 flow = (flow as FlowLabel).antecedent![0];
+             }
+             else if (flags & FlowFlags.ReduceLabel) {
+-                const target = (flow as FlowReduceLabel).node.target;
+-                const saveAntecedents = target.antecedent;
+-                target.antecedent = (flow as FlowReduceLabel).node.antecedents;
++                activeReduceLabels.push(flow as FlowReduceLabel);
+                 const result = isPostSuperFlowNode((flow as FlowReduceLabel).antecedent, /*noCacheCheck*/ false);
+-                target.antecedent = saveAntecedents;
++                activeReduceLabels.pop();
+                 return result;
+             }
+             else {
+@@ -29080,8 +29096,9 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                     type = getTypeAtSwitchClause(flow as FlowSwitchClause);
+                 }
+                 else if (flags & FlowFlags.Label) {
+-                    if ((flow as FlowLabel).antecedent!.length === 1) {
+-                        flow = (flow as FlowLabel).antecedent![0];
++                    const antecedents = getAntecedents(flow as FlowLabel)!;
++                    if (antecedents.length === 1) {
++                        flow = antecedents[0];
+                         continue;
+                     }
+                     type = flags & FlowFlags.BranchLabel ?
+@@ -29096,11 +29113,9 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                     }
+                 }
+                 else if (flags & FlowFlags.ReduceLabel) {
+-                    const target = (flow as FlowReduceLabel).node.target;
+-                    const saveAntecedents = target.antecedent;
+-                    target.antecedent = (flow as FlowReduceLabel).node.antecedents;
++                    activeReduceLabels.push(flow as FlowReduceLabel);
+                     type = getTypeAtFlowNode((flow as FlowReduceLabel).antecedent);
+-                    target.antecedent = saveAntecedents;
++                    activeReduceLabels.pop();
+                 }
+                 else if (flags & FlowFlags.Start) {
+                     // Check if we should continue with the control flow of the containing function.
+@@ -29321,7 +29336,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             let subtypeReduction = false;
+             let seenIncomplete = false;
+             let bypassFlow: FlowSwitchClause | undefined;
+-            for (const antecedent of flow.antecedent!) {
++            for (const antecedent of getAntecedents(flow)!) {
+                 if (!bypassFlow && antecedent.flags & FlowFlags.SwitchClause && (antecedent as FlowSwitchClause).node.clauseStart === (antecedent as FlowSwitchClause).node.clauseEnd) {
+                     // The antecedent is the bypass branch of a potentially exhaustive switch statement.
+                     bypassFlow = antecedent as FlowSwitchClause;
+@@ -29373,7 +29388,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             // If we have previously computed the control flow type for the reference at
+             // this flow loop junction, return the cached type.
+             const id = getFlowNodeId(flow);
+-            const cache = flowLoopCaches[id] || (flowLoopCaches[id] = new Map<string, Type>());
++            const cache = (flowLoopCaches[id >> IdPage.Shift] ??= new Array(IdPage.Size))[id & IdPage.Mask] ??= new Map<string, Type>();
+             const key = getOrSetCacheKey();
+             if (!key) {
+                 // No cache key is generated when binding patterns are in unnarrowable situations
+@@ -30263,10 +30278,11 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+ 
+     // Check if a parameter, catch variable, or mutable local variable is assigned anywhere definitely
+     function isSymbolAssignedDefinitely(symbol: Symbol) {
+-        if (symbol.lastAssignmentPos !== undefined) {
+-            return symbol.lastAssignmentPos < 0;
++        const symbolState = getSymbolLinks(symbol);
++        if (symbolState.lastAssignmentPos !== undefined) {
++            return symbolState.lastAssignmentPos < 0;
+         }
+-        return isSymbolAssigned(symbol) && symbol.lastAssignmentPos !== undefined && symbol.lastAssignmentPos < 0;
++        return isSymbolAssigned(symbol) && symbolState.lastAssignmentPos !== undefined && symbolState.lastAssignmentPos < 0;
+     }
+ 
+     // Check if a parameter, catch variable, or mutable local variable is assigned anywhere
+@@ -30288,7 +30304,8 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                 markNodeAssignments(parent);
+             }
+         }
+-        return !symbol.lastAssignmentPos || location && Math.abs(symbol.lastAssignmentPos) < location.pos;
++        const symbolState = getSymbolLinks(symbol);
++        return !symbolState.lastAssignmentPos || location && Math.abs(symbolState.lastAssignmentPos) < location.pos;
+     }
+ 
+     // Check if a parameter or catch variable (or their bindings elements) is assigned anywhere
+@@ -30325,15 +30342,16 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                 const assigmentTarget = getAssignmentTargetKind(node);
+                 if (assigmentTarget !== AssignmentKind.None) {
+                     const symbol = getResolvedSymbol(node as Identifier);
+-                    const hasDefiniteAssignment = assigmentTarget === AssignmentKind.Definite || (symbol.lastAssignmentPos !== undefined && symbol.lastAssignmentPos < 0);
++                    const symbolState = getSymbolLinks(symbol);
++                    const hasDefiniteAssignment = assigmentTarget === AssignmentKind.Definite || (symbolState.lastAssignmentPos !== undefined && symbolState.lastAssignmentPos < 0);
+                     if (isParameterOrMutableLocalVariable(symbol)) {
+-                        if (symbol.lastAssignmentPos === undefined || Math.abs(symbol.lastAssignmentPos) !== Number.MAX_VALUE) {
++                        if (symbolState.lastAssignmentPos === undefined || Math.abs(symbolState.lastAssignmentPos) !== Number.MAX_VALUE) {
+                             const referencingFunction = findAncestor(node, isFunctionOrSourceFile);
+                             const declaringFunction = findAncestor(symbol.valueDeclaration, isFunctionOrSourceFile);
+-                            symbol.lastAssignmentPos = referencingFunction === declaringFunction ? extendAssignmentPosition(node, symbol.valueDeclaration!) : Number.MAX_VALUE;
++                            symbolState.lastAssignmentPos = referencingFunction === declaringFunction ? extendAssignmentPosition(node, symbol.valueDeclaration!) : Number.MAX_VALUE;
+                         }
+-                        if (hasDefiniteAssignment && symbol.lastAssignmentPos > 0) {
+-                            symbol.lastAssignmentPos *= -1;
++                        if (hasDefiniteAssignment && symbolState.lastAssignmentPos > 0) {
++                            symbolState.lastAssignmentPos *= -1;
+                         }
+                     }
+                 }
+@@ -30344,8 +30362,9 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                 if (!(node as ExportSpecifier).isTypeOnly && !exportDeclaration.isTypeOnly && !exportDeclaration.moduleSpecifier && name.kind !== SyntaxKind.StringLiteral) {
+                     const symbol = resolveEntityName(name, SymbolFlags.Value, /*ignoreErrors*/ true, /*dontResolveAlias*/ true);
+                     if (symbol && isParameterOrMutableLocalVariable(symbol)) {
+-                        const sign = symbol.lastAssignmentPos !== undefined && symbol.lastAssignmentPos < 0 ? -1 : 1;
+-                        symbol.lastAssignmentPos = sign * Number.MAX_VALUE;
++                        const symbolState = getSymbolLinks(symbol);
++                        const sign = symbolState.lastAssignmentPos !== undefined && symbolState.lastAssignmentPos < 0 ? -1 : 1;
++                        symbolState.lastAssignmentPos = sign * Number.MAX_VALUE;
+                     }
+                 }
+                 return;
+@@ -30697,7 +30716,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             if (jsxFactorySym) {
+                 // Mark local symbol as referenced here because it might not have been marked
+                 // if jsx emit was not jsxFactory as there wont be error being emitted
+-                jsxFactorySym.isReferenced = SymbolFlags.All;
++                getSymbolLinks(jsxFactorySym).isReferenced = SymbolFlags.All;
+ 
+                 // If react/jsxFactory symbol is alias, mark it as refereced
+                 if (canCollectSymbolAliasAccessabilityData && jsxFactorySym.flags & SymbolFlags.Alias && !getTypeOnlyAliasDeclaration(jsxFactorySym)) {
+@@ -35392,7 +35411,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+             }
+         }
+ 
+-        (getCheckFlags(prop) & CheckFlags.Instantiated ? getSymbolLinks(prop).target : prop)!.isReferenced = SymbolFlags.All;
++        getSymbolLinks(getCheckFlags(prop) & CheckFlags.Instantiated ? getSymbolLinks(prop).target! : prop).isReferenced = SymbolFlags.All;
+     }
+ 
+     function isSelfTypeAccess(name: Expression | QualifiedName, parent: Symbol | undefined) {
+@@ -44506,7 +44525,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                     }
+                     const symbol = getSymbolOfDeclaration(member);
+                     if (
+-                        !symbol.isReferenced
++                        !getSymbolLinks(symbol).isReferenced
+                         && (hasEffectiveModifier(member, ModifierFlags.Private) || isNamedDeclaration(member) && isPrivateIdentifier(member.name))
+                         && !(member.flags & NodeFlags.Ambient)
+                     ) {
+@@ -44515,7 +44534,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+                     break;
+                 case SyntaxKind.Constructor:
+                     for (const parameter of (member as ConstructorDeclaration).parameters) {
+-                        if (!parameter.symbol.isReferenced && hasSyntacticModifier(parameter, ModifierFlags.Private)) {
++                        if (!getSymbolLinks(parameter.symbol).isReferenced && hasSyntacticModifier(parameter, ModifierFlags.Private)) {
+                             addDiagnostic(parameter, UnusedKind.Local, createDiagnosticForNode(parameter.name, Diagnostics.Property_0_is_declared_but_its_value_is_never_read, symbolName(parameter.symbol)));
+                         }
+                     }
+@@ -44575,7 +44594,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         }
+     }
+     function isTypeParameterUnused(typeParameter: TypeParameterDeclaration): boolean {
+-        return !(getMergedSymbol(typeParameter.symbol).isReferenced! & SymbolFlags.TypeParameter) && !isIdentifierThatStartsWithUnderscore(typeParameter.name);
++        return !(getSymbolLinks(getMergedSymbol(typeParameter.symbol)).isReferenced! & SymbolFlags.TypeParameter) && !isIdentifierThatStartsWithUnderscore(typeParameter.name);
+     }
+ 
+     function addToGroup<K, V>(map: Map<string, [K, V[]]>, key: K, value: V, getKey: (key: K) => number | string): void {
+@@ -44616,7 +44635,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+         nodeWithLocals.locals!.forEach(local => {
+             // If it's purely a type parameter, ignore, will be checked in `checkUnusedTypeParameters`.
+             // If it's a type parameter merged with a parameter, check if the parameter-side is used.
+-            if (local.flags & SymbolFlags.TypeParameter ? !(local.flags & SymbolFlags.Variable && !(local.isReferenced! & SymbolFlags.Variable)) : local.isReferenced || local.exportSymbol) {
++            if (local.flags & SymbolFlags.TypeParameter ? !(local.flags & SymbolFlags.Variable && !(getSymbolLinks(local).isReferenced! & SymbolFlags.Variable)) : getSymbolLinks(local).isReferenced || local.exportSymbol) {
+                 return;
+             }
+ 
+@@ -44724,7 +44743,8 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+ 
+     function checkPotentialUncheckedRenamedBindingElementsInTypes() {
+         for (const node of potentialUnusedRenamedBindingElementsInTypes) {
+-            if (!getSymbolOfDeclaration(node)?.isReferenced) {
++            const symbol = getSymbolOfDeclaration(node);
++            if (!symbol || !getSymbolLinks(symbol).isReferenced) {
+                 const wrappingDeclaration = walkUpBindingElementsAndPatterns(node);
+                 Debug.assert(isPartOfParameterDeclaration(wrappingDeclaration), "Only parameter declaration should be checked here");
+                 const diagnostic = createDiagnosticForNode(node.name, Diagnostics._0_is_an_unused_renaming_of_1_Did_you_intend_to_use_it_as_a_type_annotation, declarationNameToString(node.name), declarationNameToString(node.propertyName));
+@@ -50918,8 +50938,7 @@ export function createTypeChecker(host: TypeCheckerHost): TypeChecker {
+ 
+     function getNodeCheckFlags(node: Node): NodeCheckFlags {
+         const nodeId = node.id || 0;
+-        if (nodeId < 0 || nodeId >= nodeLinks.length) return 0;
+-        return nodeLinks[nodeId]?.flags || 0;
++        return nodeLinks[nodeId >> IdPage.Shift]?.[nodeId & IdPage.Mask]?.flags || 0;
+     }
+ 
+     function hasNodeCheckFlag(node: Node, flag: LazyNodeCheckFlags) {
+diff --git a/src/compiler/commandLineParser.ts b/src/compiler/commandLineParser.ts
+index c17cc4e..86305f5 100644
+--- a/src/compiler/commandLineParser.ts
++++ b/src/compiler/commandLineParser.ts
+@@ -975,6 +975,9 @@ const commandOptionsWithoutBuild: CommandLineOption[] = [
+         description: Diagnostics.Built_in_iterators_are_instantiated_with_a_TReturn_type_of_undefined_instead_of_any,
+         defaultValueDescription: Diagnostics.true_unless_strict_is_false,
+     },
++    { name: "checkers", type: "number", isCommandLineOnly: true, showInHelp: false, defaultValueDescription: 1 },
++    { name: "splitBySize", type: "boolean", isCommandLineOnly: true, showInHelp: false, defaultValueDescription: false },
++    { name: "parsers", type: "number", isCommandLineOnly: true, showInHelp: false, defaultValueDescription: undefined },
+     {
+         name: "stableTypeOrdering",
+         type: "boolean",
+diff --git a/src/compiler/core.ts b/src/compiler/core.ts
+index 2085548..1651a2c 100644
+--- a/src/compiler/core.ts
++++ b/src/compiler/core.ts
+@@ -1873,7 +1873,7 @@ const fileNameLowerCaseRegExp = /[^\u0130\u0131\u00DFa-z0-9\\/:\-_. ]+/g;
+  * @internal
+  */
+ export function toFileNameLowerCase(x: string): string {
+-    return fileNameLowerCaseRegExp.test(x) ?
++    return x.search(fileNameLowerCaseRegExp) >= 0 ?
+         x.replace(fileNameLowerCaseRegExp, toLowerCase) :
+         x;
+ }
+@@ -1891,8 +1891,9 @@ export function notImplemented(): never {
+ export function memoize<T>(callback: () => T): () => T {
+     let value: T;
+     return () => {
+-        if (callback) {
+-            value = callback();
++        const compute = callback; // Another thread may clear it.
++        if (compute) {
++            value = compute();
+             callback = undefined!;
+         }
+         return value;
+diff --git a/src/compiler/emitter.ts b/src/compiler/emitter.ts
+index 5a4858b..c182e0a 100644
+--- a/src/compiler/emitter.ts
++++ b/src/compiler/emitter.ts
+@@ -332,6 +332,7 @@ import {
+     ParenthesizedTypeNode,
+     ParsedCommandLine,
+     PartiallyEmittedExpression,
++    perThread,
+     Placeholder,
+     positionIsSynthesized,
+     positionsAreOnSameLine,
+@@ -1197,16 +1198,16 @@ const enum PipelinePhase {
+ }
+ 
+ /** @internal */
+-export const createPrinterWithDefaults: () => Printer = /* @__PURE__ */ memoize(() => createPrinter({}));
++export const createPrinterWithDefaults: () => Printer = /* @__PURE__ */ perThread(() => createPrinter({}));
+ 
+ /** @internal */
+-export const createPrinterWithRemoveComments: () => Printer = /* @__PURE__ */ memoize(() => createPrinter({ removeComments: true }));
++export const createPrinterWithRemoveComments: () => Printer = /* @__PURE__ */ perThread(() => createPrinter({ removeComments: true }));
+ 
+ /** @internal */
+-export const createPrinterWithRemoveCommentsNeverAsciiEscape: () => Printer = /* @__PURE__ */ memoize(() => createPrinter({ removeComments: true, neverAsciiEscape: true }));
++export const createPrinterWithRemoveCommentsNeverAsciiEscape: () => Printer = /* @__PURE__ */ perThread(() => createPrinter({ removeComments: true, neverAsciiEscape: true }));
+ 
+ /** @internal */
+-export const createPrinterWithRemoveCommentsOmitTrailingSemicolon: () => Printer = /* @__PURE__ */ memoize(() => createPrinter({ removeComments: true, omitTrailingSemicolon: true }));
++export const createPrinterWithRemoveCommentsOmitTrailingSemicolon: () => Printer = /* @__PURE__ */ perThread(() => createPrinter({ removeComments: true, omitTrailingSemicolon: true }));
+ 
+ export function createPrinter(printerOptions: PrinterOptions = {}, handlers: PrintHandlers = {}): Printer {
+     // Why var? It avoids TDZ checks in the runtime which can be costly.
+diff --git a/src/compiler/factory/nodeFactory.ts b/src/compiler/factory/nodeFactory.ts
+index 03e0345..d4f2007 100644
+--- a/src/compiler/factory/nodeFactory.ts
++++ b/src/compiler/factory/nodeFactory.ts
+@@ -351,6 +351,7 @@ import {
+     ParenthesizedTypeNode,
+     PartiallyEmittedExpression,
+     Path,
++    perThread,
+     PlusToken,
+     PostfixUnaryExpression,
+     PostfixUnaryOperator,
+@@ -383,7 +384,6 @@ import {
+     returnTrue,
+     sameFlatMap,
+     SatisfiesExpression,
+-    Scanner,
+     ScriptTarget,
+     SemicolonClassElement,
+     SetAccessorDeclaration,
+@@ -7232,13 +7232,11 @@ function getDefaultTagNameForKind(kind: JSDocTag["kind"]): string {
+     }
+ }
+ 
+-let rawTextScanner: Scanner | undefined;
++const getRawTextScanner = perThread(() => createScanner(ScriptTarget.Latest, /*skipTrivia*/ false, LanguageVariant.Standard));
+ const invalidValueSentinel: object = {};
+ 
+ function getCookedText(kind: TemplateLiteralToken["kind"], rawText: string) {
+-    if (!rawTextScanner) {
+-        rawTextScanner = createScanner(ScriptTarget.Latest, /*skipTrivia*/ false, LanguageVariant.Standard);
+-    }
++    const rawTextScanner = getRawTextScanner();
+     switch (kind) {
+         case SyntaxKind.NoSubstitutionTemplateLiteral:
+             rawTextScanner.setText("`" + rawText + "`");
+diff --git a/src/compiler/parser.ts b/src/compiler/parser.ts
+index 68133ac..dca0be0 100644
+--- a/src/compiler/parser.ts
++++ b/src/compiler/parser.ts
+@@ -295,6 +295,7 @@ import {
+     ParenthesizedExpression,
+     ParenthesizedTypeNode,
+     PartiallyEmittedExpression,
++    perThread,
+     PlusToken,
+     PostfixUnaryExpression,
+     PostfixUnaryOperator,
+@@ -1353,14 +1354,14 @@ export function createSourceFile(fileName: string, sourceText: string, languageV
+         jsDocParsingMode,
+     } = typeof languageVersionOrOptions === "object" ? languageVersionOrOptions : ({ languageVersion: languageVersionOrOptions } as CreateSourceFileOptions);
+     if (languageVersion === ScriptTarget.JSON) {
+-        result = Parser.parseSourceFile(fileName, sourceText, languageVersion, /*syntaxCursor*/ undefined, setParentNodes, ScriptKind.JSON, noop, jsDocParsingMode);
++        result = getParser().parseSourceFile(fileName, sourceText, languageVersion, /*syntaxCursor*/ undefined, setParentNodes, ScriptKind.JSON, noop, jsDocParsingMode);
+     }
+     else {
+         const setIndicator = format === undefined ? overrideSetExternalModuleIndicator : (file: SourceFile) => {
+             file.impliedNodeFormat = format;
+             return (overrideSetExternalModuleIndicator || setExternalModuleIndicator)(file);
+         };
+-        result = Parser.parseSourceFile(fileName, sourceText, languageVersion, /*syntaxCursor*/ undefined, setParentNodes, scriptKind, setIndicator, jsDocParsingMode);
++        result = getParser().parseSourceFile(fileName, sourceText, languageVersion, /*syntaxCursor*/ undefined, setParentNodes, scriptKind, setIndicator, jsDocParsingMode);
+     }
+ 
+     performance.mark("afterParse");
+@@ -1370,7 +1371,7 @@ export function createSourceFile(fileName: string, sourceText: string, languageV
+ }
+ 
+ export function parseIsolatedEntityName(text: string, languageVersion: ScriptTarget): EntityName | undefined {
+-    return Parser.parseIsolatedEntityName(text, languageVersion);
++    return getParser().parseIsolatedEntityName(text, languageVersion);
+ }
+ 
+ /**
+@@ -1379,7 +1380,7 @@ export function parseIsolatedEntityName(text: string, languageVersion: ScriptTar
+  * @param sourceText
+  */
+ export function parseJsonText(fileName: string, sourceText: string): JsonSourceFile {
+-    return Parser.parseJsonText(fileName, sourceText);
++    return getParser().parseJsonText(fileName, sourceText);
+ }
+ 
+ // See also `isExternalOrCommonJsModule` in utilities.ts
+@@ -1412,11 +1413,11 @@ export interface JsDocWithDiagnostics {
+ 
+ /** @internal */
+ export function parseIsolatedJSDocComment(content: string, start?: number, length?: number): JsDocWithDiagnostics | undefined {
+-    const result = Parser.JSDocParser.parseIsolatedJSDocComment(content, start, length);
++    const result = getParser().JSDocParser.parseIsolatedJSDocComment(content, start, length);
+     if (result && result.jsDoc) {
+         // because the jsDocComment was parsed out of the source file, it might
+         // not be covered by the fixupParentReferences.
+-        Parser.fixupParentReferences(result.jsDoc);
++        getParser().fixupParentReferences(result.jsDoc);
+     }
+ 
+     return result;
+@@ -1428,13 +1429,15 @@ export function parseJSDocTypeExpressionForTests(content: string, start?: number
+     jsDocTypeExpression: JSDocTypeExpression;
+     diagnostics: Diagnostic[];
+ } | undefined {
+-    return Parser.JSDocParser.parseJSDocTypeExpressionForTests(content, start, length);
++    return getParser().JSDocParser.parseJSDocTypeExpressionForTests(content, start, length);
+ }
+ 
+ // Implement the parser as a singleton module.  We do this for perf reasons because creating
+ // parser instances can actually be expensive enough to impact us on projects with many source
+ // files.
+-namespace Parser {
++const getParser = perThread(createParser);
++
++function createParser() {
+     // Why var? It avoids TDZ checks in the runtime which can be costly.
+     // See: https://github.com/microsoft/TypeScript/issues/52924
+     /* eslint-disable no-var */
+@@ -1600,7 +1603,7 @@ namespace Parser {
+     var parseErrorBeforeNextFinishedNode = false;
+     /* eslint-enable no-var */
+ 
+-    export function parseSourceFile(
++    function parseSourceFile(
+         fileName: string,
+         sourceText: string,
+         languageVersion: ScriptTarget,
+@@ -1632,7 +1635,7 @@ namespace Parser {
+         return result;
+     }
+ 
+-    export function parseIsolatedEntityName(content: string, languageVersion: ScriptTarget): EntityName | undefined {
++    function parseIsolatedEntityName(content: string, languageVersion: ScriptTarget): EntityName | undefined {
+         // Choice of `isDeclarationFile` should be arbitrary
+         initializeState("", content, languageVersion, /*syntaxCursor*/ undefined, ScriptKind.JS, JSDocParsingMode.ParseAll);
+         // Prime the scanner.
+@@ -1643,7 +1646,7 @@ namespace Parser {
+         return isValid ? entityName : undefined;
+     }
+ 
+-    export function parseJsonText(fileName: string, sourceText: string, languageVersion: ScriptTarget = ScriptTarget.ES2015, syntaxCursor?: IncrementalParser.SyntaxCursor, setParentNodes = false): JsonSourceFile {
++    function parseJsonText(fileName: string, sourceText: string, languageVersion: ScriptTarget = ScriptTarget.ES2015, syntaxCursor?: IncrementalParser.SyntaxCursor, setParentNodes = false): JsonSourceFile {
+         initializeState(fileName, sourceText, languageVersion, syntaxCursor, ScriptKind.JSON, JSDocParsingMode.ParseAll);
+         sourceFlags = contextFlags;
+ 
+@@ -1967,7 +1970,7 @@ namespace Parser {
+         }
+     }
+ 
+-    export function fixupParentReferences(rootNode: Node) {
++    function fixupParentReferences(rootNode: Node) {
+         // normally parent references are set during binding. However, for clients that only need
+         // a syntax tree, and no semantic features, then the binding process is an unnecessary
+         // overhead.  This functions allows us to set all the parents, without all the expense of
+@@ -8787,8 +8790,8 @@ namespace Parser {
+         Unknown,
+     }
+ 
+-    export namespace JSDocParser {
+-        export function parseJSDocTypeExpressionForTests(content: string, start: number | undefined, length: number | undefined): { jsDocTypeExpression: JSDocTypeExpression; diagnostics: Diagnostic[]; } | undefined {
++    function createJSDocParser() {
++        function parseJSDocTypeExpressionForTests(content: string, start: number | undefined, length: number | undefined): { jsDocTypeExpression: JSDocTypeExpression; diagnostics: Diagnostic[]; } | undefined {
+             initializeState("file.js", content, ScriptTarget.Latest, /*syntaxCursor*/ undefined, ScriptKind.JS, JSDocParsingMode.ParseAll);
+             scanner.setText(content, start, length);
+             currentToken = scanner.scan();
+@@ -8806,7 +8809,7 @@ namespace Parser {
+         }
+ 
+         // Parses out a JSDoc type expression.
+-        export function parseJSDocTypeExpression(mayOmitBraces?: boolean): JSDocTypeExpression {
++        function parseJSDocTypeExpression(mayOmitBraces?: boolean): JSDocTypeExpression {
+             const pos = getNodePos();
+             const hasBrace = (mayOmitBraces ? parseOptional : parseExpected)(SyntaxKind.OpenBraceToken);
+             const type = doInsideOfContext(NodeFlags.JSDoc, parseJSDocType);
+@@ -8819,7 +8822,7 @@ namespace Parser {
+             return finishNode(result, pos);
+         }
+ 
+-        export function parseJSDocNameReference(): JSDocNameReference {
++        function parseJSDocNameReference(): JSDocNameReference {
+             const pos = getNodePos();
+             const hasBrace = parseOptional(SyntaxKind.OpenBraceToken);
+             const p2 = getNodePos();
+@@ -8838,7 +8841,7 @@ namespace Parser {
+             return finishNode(result, pos);
+         }
+ 
+-        export function parseIsolatedJSDocComment(content: string, start: number | undefined, length: number | undefined): { jsDoc: JSDoc; diagnostics: Diagnostic[]; } | undefined {
++        function parseIsolatedJSDocComment(content: string, start: number | undefined, length: number | undefined): { jsDoc: JSDoc; diagnostics: Diagnostic[]; } | undefined {
+             initializeState("", content, ScriptTarget.Latest, /*syntaxCursor*/ undefined, ScriptKind.JS, JSDocParsingMode.ParseAll);
+             const jsDoc = doInsideOfContext(NodeFlags.JSDoc, () => parseJSDocCommentWorker(start, length));
+ 
+@@ -8849,7 +8852,7 @@ namespace Parser {
+             return jsDoc ? { jsDoc, diagnostics } : undefined;
+         }
+ 
+-        export function parseJSDocComment(parent: HasJSDoc, start: number, length: number): JSDoc | undefined {
++        function parseJSDocComment(parent: HasJSDoc, start: number, length: number): JSDoc | undefined {
+             const saveToken = currentToken;
+             const saveParseDiagnosticsLength = parseDiagnostics.length;
+             const saveParseErrorBeforeNextFinishedNode = parseErrorBeforeNextFinishedNode;
+@@ -9921,7 +9924,12 @@ namespace Parser {
+                 return result;
+             }
+         }
++
++        return { parseJSDocTypeExpressionForTests, parseIsolatedJSDocComment, parseJSDocComment };
+     }
++
++    var JSDocParser = createJSDocParser(); // eslint-disable-line no-var
++    return { parseSourceFile, parseIsolatedEntityName, parseJsonText, fixupParentReferences, JSDocParser };
+ }
+ 
+ const incrementallyParsedFiles = new WeakSet<SourceFile>();
+@@ -9956,7 +9964,7 @@ namespace IncrementalParser {
+         if (sourceFile.statements.length === 0) {
+             // If we don't have any statements in the current source file, then there's no real
+             // way to incrementally parse.  So just do a full parse instead.
+-            return Parser.parseSourceFile(sourceFile.fileName, newText, sourceFile.languageVersion, /*syntaxCursor*/ undefined, /*setParentNodes*/ true, sourceFile.scriptKind, sourceFile.setExternalModuleIndicator, sourceFile.jsDocParsingMode);
++            return getParser().parseSourceFile(sourceFile.fileName, newText, sourceFile.languageVersion, /*syntaxCursor*/ undefined, /*setParentNodes*/ true, sourceFile.scriptKind, sourceFile.setExternalModuleIndicator, sourceFile.jsDocParsingMode);
+         }
+ 
+         // Make sure we're not trying to incrementally update a source file more than once.  Once
+@@ -9966,7 +9974,7 @@ namespace IncrementalParser {
+         // tree and give them new positions and parents.  From that point on, trusting the old
+         // tree at all is not possible as far too much of it may violate invariants.
+         markAsIncrementallyParsed(sourceFile);
+-        Parser.fixupParentReferences(sourceFile);
++        getParser().fixupParentReferences(sourceFile);
+         const oldText = sourceFile.text;
+         const syntaxCursor = createSyntaxCursor(sourceFile);
+ 
+@@ -10017,7 +10025,7 @@ namespace IncrementalParser {
+         // inconsistent tree.  Setting the parents on the new tree should be very fast.  We
+         // will immediately bail out of walking any subtrees when we can see that their parents
+         // are already correct.
+-        const result = Parser.parseSourceFile(sourceFile.fileName, newText, sourceFile.languageVersion, syntaxCursor, /*setParentNodes*/ true, sourceFile.scriptKind, sourceFile.setExternalModuleIndicator, sourceFile.jsDocParsingMode);
++        const result = getParser().parseSourceFile(sourceFile.fileName, newText, sourceFile.languageVersion, syntaxCursor, /*setParentNodes*/ true, sourceFile.scriptKind, sourceFile.setExternalModuleIndicator, sourceFile.jsDocParsingMode);
+         result.commentDirectives = getNewCommentDirectives(
+             sourceFile.commentDirectives,
+             result.commentDirectives,
+diff --git a/src/compiler/performance.ts b/src/compiler/performance.ts
+index e176474..6dd1931 100644
+--- a/src/compiler/performance.ts
++++ b/src/compiler/performance.ts
+@@ -208,3 +208,18 @@ export function disable(): void {
+         enabled = false;
+     }
+ }
++
++/**
++ * Measures the elapsed time of work that runs on several threads. Marks made meanwhile are dropped.
++ *
++ * @internal
++ */
++export function measureParallel(measureName: string, action: () => void): void {
++    const wasEnabled = enabled;
++    mark("beforeParallel");
++    enabled = false;
++    action();
++    enabled = wasEnabled;
++    mark("afterParallel");
++    measure(measureName, "beforeParallel", "afterParallel");
++}
+diff --git a/src/compiler/program.ts b/src/compiler/program.ts
+index b44a155..8ee89e8 100644
+--- a/src/compiler/program.ts
++++ b/src/compiler/program.ts
+@@ -6,6 +6,7 @@ import {
+     append,
+     arrayIsEqualTo,
+     AsExpression,
++    bindSourceFile,
+     BuilderProgram,
+     CancellationToken,
+     canHaveDecorators,
+@@ -96,6 +97,7 @@ import {
+     forEachDynamicImportOrRequireCall,
+     forEachEmittedFile,
+     forEachEntry,
++    forEachInParallel,
+     forEachKey,
+     forEachOptionsSyntaxByName,
+     forEachProjectReference,
+@@ -110,6 +112,7 @@ import {
+     getCommonSourceDirectory as ts_getCommonSourceDirectory,
+     getCommonSourceDirectoryOfConfig,
+     getComputedCommonSourceDirectory,
++    getCoreCount,
+     getDeclarationDiagnostics as ts_getDeclarationDiagnostics,
+     getDefaultLibFileName,
+     getDirectoryPath,
+@@ -126,6 +129,7 @@ import {
+     getLineAndCharacterOfPosition,
+     getLineStarts,
+     getNewLineCharacter,
++    getNodeId,
+     getNormalizedAbsolutePath,
+     getNormalizedAbsolutePathWithoutRoot,
+     getNormalizedPathComponents,
+@@ -158,6 +162,7 @@ import {
+     hasJsonModuleEmitEnabled,
+     hasProperty,
+     hasSyntacticModifier,
++    hasThreads,
+     hasZeroOrOneAsteriskCharacter,
+     HeritageClause,
+     Identifier,
+@@ -280,6 +285,7 @@ import {
+     resolveTypeReferenceDirective,
+     returnFalse,
+     returnUndefined,
++    runOnThreads,
+     SatisfiesExpression,
+     ScriptKind,
+     ScriptTarget,
+@@ -319,6 +325,7 @@ import {
+     Version,
+     versionMajorMinor,
+     walkUpParenthesizedExpressions,
++    withLazyStateLock,
+     WriteFileCallback,
+     WriteFileCallbackData,
+     writeFileEnsuringDirectories,
+@@ -1574,6 +1581,12 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+     tracing?.push(tracing.Phase.Program, "createProgram", { configFilePath: options.configFilePath, rootDir: options.rootDir }, /*separateBeginAndEnd*/ true);
+     performance.mark("beforeProgram");
+ 
++    const checkerCount = options.checkers ?? 1;
++    const parserCount = options.parsers ?? (options.checkers ? Math.min(getCoreCount(), 4 + (rootNames.length >> 5)) : 1);
++    const otherCheckers: TypeChecker[] = [];
++    let checkerOfFile: number[];
++    const preloadedFiles = new Map<string, { file: SourceFile; options: CreateSourceFileOptions; } | undefined>();
++
+     const host = createProgramOptionsHost || createCompilerHost(options);
+     const configParsingHost = parseConfigHostFromCompilerHostLike(host);
+ 
+@@ -1778,6 +1791,10 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+             }
+         }
+ 
++        if (hasThreads && parserCount > 1 && !oldProgram && !projectReferences?.length && !options.traceResolution) {
++            performance.measureParallel("Parse", preloadFiles);
++        }
++
+         tracing?.push(tracing.Phase.Program, "processRootFiles", { count: rootNames.length });
+         forEach(rootNames, (name, index) => processRootFile(name, /*isDefaultLib*/ false, { kind: FileIncludeKind.RootFile, index }));
+         tracing?.pop();
+@@ -1827,6 +1844,7 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         processingDefaultLibFiles = undefined;
+         processingOtherFiles = undefined;
+         filesWithReferencesProcessed = undefined;
++        preloadedFiles.clear();
+     }
+ 
+     // Release any files we have acquired in the old program but are
+@@ -1899,8 +1917,8 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         getNodeCount: () => getTypeChecker().getNodeCount(),
+         getIdentifierCount: () => getTypeChecker().getIdentifierCount(),
+         getSymbolCount: () => getTypeChecker().getSymbolCount(),
+-        getTypeCount: () => getTypeChecker().getTypeCount(),
+-        getInstantiationCount: () => getTypeChecker().getInstantiationCount(),
++        getTypeCount: () => otherCheckers.reduce((n, checker) => n + checker.getTypeCount(), getTypeChecker().getTypeCount()),
++        getInstantiationCount: () => otherCheckers.reduce((n, checker) => n + checker.getInstantiationCount(), getTypeChecker().getInstantiationCount()),
+         getRelationCacheSizes: () => getTypeChecker().getRelationCacheSizes(),
+         getFileProcessingDiagnostics: () => programDiagnostics.getFileProcessingDiagnostics(),
+         getAutomaticTypeDirectiveNames: () => automaticTypeDirectiveNames!,
+@@ -2014,15 +2032,15 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+ 
+     function getPackagesMap() {
+         if (packageMap) return packageMap;
+-        packageMap = new Map();
++        const map = new Map<string, boolean>();
+         // A package name maps to true when we detect it has .d.ts files.
+         // This is useful as an approximation of whether a package bundles its own types.
+         // Note: we only look at files already found by module resolution,
+         // so there may be files we did not consider.
+         forEachResolvedModule(({ resolvedModule }) => {
+-            if (resolvedModule?.packageId) packageMap!.set(resolvedModule.packageId.name, resolvedModule.extension === Extension.Dts || !!packageMap!.get(resolvedModule.packageId.name));
++            if (resolvedModule?.packageId) map.set(resolvedModule.packageId.name, resolvedModule.extension === Extension.Dts || !!map.get(resolvedModule.packageId.name));
+         });
+-        return packageMap;
++        return packageMap = map;
+     }
+ 
+     function typesPackageExists(packageName: string): boolean {
+@@ -2685,6 +2703,37 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         return typeChecker || (typeChecker = createTypeChecker(program));
+     }
+ 
++    /** By default, checker `i` of `n` checks files `i`, `i + n`, and so on. The split is fixed, so the diagnostics do not depend on timing. */
++    function checkFilesInParallel() {
++        const firstChecker = getTypeChecker();
++        const results = cachedBindAndCheckDiagnosticsForFile = new Map<Path, readonly Diagnostic[]>();
++        // Checking one declaration of a symbol can report errors on the others, so one checker gets them all.
++        const merged = firstChecker.getFilesWithMergedDeclarations();
++        checkerOfFile = options.splitBySize ? splitBySize(merged) : files.map((file, i) => merged.has(file) ? 0 : i % checkerCount);
++        forEachFileWithChecker((file, checker) => results.set(file.path, getBindAndCheckDiagnosticsForFileNoCache(file, /*cancellationToken*/ undefined, /*nodesToCheck*/ undefined, checker)));
++        // A cycle of aliases is reported where it is first entered, which only a checker of all files knows.
++        if ([firstChecker, ...otherCheckers].some(checker => checker.hasFoundAliasCycle())) {
++            results.clear();
++            otherCheckers.length = 0;
++            typeChecker = undefined!;
++        }
++    }
++
++    /** Cuts the files into stretches of equal size. Neighbors use the same types, so fewer are made by more than one checker. */
++    function splitBySize(filesOfFirstChecker: Set<SourceFile>) {
++        const sizes = files.map(file => skipTypeChecking(file, options, program) ? 0 : file.nodeCount);
++        const share = sizes.reduce((sum, size) => sum + size, 1) / checkerCount;
++        let end = sizes.reduce((sum, size, i) => filesOfFirstChecker.has(files[i]) ? sum + size : sum, 0);
++        return sizes.map((size, i) => filesOfFirstChecker.has(files[i]) ? 0 : Math.floor(((end += size) - size / 2) / share));
++    }
++
++    function forEachFileWithChecker(action: (file: SourceFile, checker: TypeChecker) => void) {
++        runOnThreads(checkerCount, index => {
++            const checker = index ? otherCheckers[index - 1] ??= createTypeChecker(program) : getTypeChecker();
++            files.forEach((file, i) => checkerOfFile[i] === index && action(file, checker));
++        });
++    }
++
+     function emit(
+         sourceFile?: SourceFile,
+         writeFileCallback?: WriteFileCallback,
+@@ -2796,6 +2845,9 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+     }
+ 
+     function getSemanticDiagnostics(sourceFile?: SourceFile, cancellationToken?: CancellationToken, nodesToCheck?: Node[]): readonly Diagnostic[] {
++        if (hasThreads && checkerCount > 1 && options.noEmit && !sourceFile && !cachedBindAndCheckDiagnosticsForFile) {
++            performance.measureParallel("Check", checkFilesInParallel);
++        }
+         return getDiagnosticsHelper(
+             sourceFile,
+             (sourceFile, cancellationToken) => getSemanticDiagnosticsForFile(sourceFile, cancellationToken, nodesToCheck),
+@@ -2825,6 +2877,10 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+     }
+ 
+     function getDeclarationDiagnostics(sourceFile?: SourceFile, cancellationToken?: CancellationToken): readonly DiagnosticWithLocation[] {
++        if (otherCheckers.length && !sourceFile && !cachedDeclarationDiagnosticsForFile) {
++            const results = cachedDeclarationDiagnosticsForFile = new Map<Path, readonly DiagnosticWithLocation[]>();
++            performance.measureParallel("transformTime", () => forEachFileWithChecker((file, checker) => file.isDeclarationFile || results.set(file.path, getDeclarationDiagnosticsForFileNoCache(file, /*cancellationToken*/ undefined, checker))));
++        }
+         return getDiagnosticsHelper(sourceFile, getDeclarationDiagnosticsForFile, cancellationToken);
+     }
+ 
+@@ -2888,13 +2944,14 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         sourceFile: SourceFile,
+         cancellationToken: CancellationToken | undefined,
+         nodesToCheck?: Node[],
++        checker?: TypeChecker,
+     ): readonly Diagnostic[] {
+         return runWithCancellationToken(() => {
+             if (skipTypeChecking(sourceFile, options, program)) {
+                 return emptyArray;
+             }
+ 
+-            const typeChecker = getTypeChecker();
++            const typeChecker = checker ?? getTypeChecker();
+ 
+             Debug.assert(!!sourceFile.bindDiagnostics);
+ 
+@@ -3252,9 +3309,9 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         return result;
+     }
+ 
+-    function getDeclarationDiagnosticsForFileNoCache(sourceFile: SourceFile, cancellationToken: CancellationToken | undefined): readonly DiagnosticWithLocation[] {
++    function getDeclarationDiagnosticsForFileNoCache(sourceFile: SourceFile, cancellationToken: CancellationToken | undefined, checker = getTypeChecker()): readonly DiagnosticWithLocation[] {
+         return runWithCancellationToken(() => {
+-            const resolver = getTypeChecker().getEmitResolver(sourceFile, cancellationToken);
++            const resolver = checker.getEmitResolver(sourceFile, cancellationToken);
+             // Don't actually write any files since we're just getting diagnostics.
+             return ts_getDeclarationDiagnostics(getEmitHost(noop), resolver, sourceFile) || emptyArray;
+         });
+@@ -3288,6 +3345,50 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         return configFileParsingDiagnostics || emptyArray;
+     }
+ 
++    /**
++     * Reads, parses and binds files and resolves their imports on several threads. `findSourceFile` still decides which files
++     * are in the program and in what order, reports all errors, and loads whatever this did not.
++     * Files go by name and not by path, because the binder puts the name in the symbol of a module.
++     */
++    function preloadFiles() {
++        const resolutionsByFile = resolvedModulesProcessing = new Map<Path, readonly ResolvedModuleWithFailedLookupLocations[]>();
++        const typesContainingFile = combinePaths(options.configFilePath ? getDirectoryPath(options.configFilePath) : currentDirectory, inferredTypesContainingFile);
++        const types = resolveTypeReferenceDirectiveNamesReusingOldState(getAutomaticTypeDirectiveNames(options, host), typesContainingFile);
++        const roots = [
++            ...options.noLib ? emptyArray : options.lib?.map(lib => combinePaths(defaultLibraryPath, lib)) ?? [getDefaultLibraryFileName()],
++            ...mapDefined(types, type => type.resolvedTypeReferenceDirective?.resolvedFileName),
++            ...rootNames.map(normalizePath),
++        ];
++        forEachInParallel(parserCount, roots.filter(claim), (fileName, enqueue) => {
++            const sourceFileOptions = getCreateSourceFileOptions(fileName, moduleResolutionCache, host, options);
++            let failed = false;
++            const file = host.getSourceFile(fileName, sourceFileOptions, () => failed = true);
++            if (!file || failed) return;
++            file.path = file.resolvedPath = toPath(fileName);
++            file.originalFileName = fileName;
++            file.packageJsonScope = sourceFileOptions.packageJsonScope;
++            collectExternalModuleReferences(file);
++            const resolutions = resolveModuleNamesReusingOldState(getModuleNames(file), file);
++            preloadedFiles.set(fileName, { file, options: sourceFileOptions });
++            resolutionsByFile.set(file.path, resolutions);
++
++            const add = (name: string) => claim(name) && enqueue(name);
++            for (const ref of file.referencedFiles) add(resolveTripleslashReference(ref.fileName, fileName));
++            for (const lib of mapDefined(file.libReferenceDirectives, getLibFileNameFromLibReference)) add(combinePaths(defaultLibraryPath, lib));
++            for (const { resolvedTypeReferenceDirective: type } of resolveTypeReferenceDirectiveNamesReusingOldState(file.typeReferenceDirectives, file)) {
++                if (type?.resolvedFileName) add(type.resolvedFileName);
++            }
++            for (const { resolvedModule } of resolutions) {
++                if (resolvedModule && resolutionExtensionIsTSOrJson(resolvedModule.extension)) add(resolvedModule.resolvedFileName);
++            }
++            bindSourceFile(file, options);
++        });
++
++        function claim(fileName: string) {
++            return !preloadedFiles.has(fileName) && withLazyStateLock(() => !preloadedFiles.has(fileName) && !!preloadedFiles.set(fileName, undefined));
++        }
++    }
++
+     function processRootFile(fileName: string, isDefaultLib: boolean, reason: FileIncludeReason) {
+         processSourceFile(normalizePath(fileName), isDefaultLib, /*packageId*/ undefined, reason);
+     }
+@@ -3507,6 +3608,7 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+     }
+ 
+     function createRedirectedSourceFile(redirectTarget: SourceFile, unredirected: SourceFile, fileName: string, path: Path, resolvedPath: Path, originalFileName: string, sourceFileOptions: CreateSourceFileOptions): SourceFile {
++        getNodeId(redirectTarget); // `redirect.id` is an accessor, which `claimId` cannot set.
+         const redirect = parseNodeFactory.createRedirectedSourceFile({ redirectTarget, unredirected });
+         redirect.fileName = fileName;
+         redirect.path = path;
+@@ -3572,7 +3674,7 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+             const addedReason = addFileIncludeReason(file || undefined, reason, /*checkExisting*/ true);
+             // try to check if we've already seen this file but with a different casing in path
+             // NOTE: this only makes sense for case-insensitive file systems, and only on files which are not redirected
+-            if (file && addedReason && !(options.forceConsistentCasingInFileNames === false)) {
++            if (file && addedReason && file.fileName !== fileName && !(options.forceConsistentCasingInFileNames === false)) {
+                 const checkedName = file.fileName;
+                 const isRedirect = toPath(checkedName) !== toPath(fileName);
+                 if (isRedirect) {
+@@ -3631,8 +3733,9 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         }
+ 
+         // We haven't looked for this file, do so now and cache result
+-        const sourceFileOptions = getCreateSourceFileOptions(fileName, moduleResolutionCache, host, options);
+-        const file = host.getSourceFile(
++        const preloaded = preloadedFiles.get(fileName);
++        const sourceFileOptions = preloaded?.options ?? getCreateSourceFileOptions(fileName, moduleResolutionCache, host, options);
++        const file = preloaded?.file ?? host.getSourceFile(
+             fileName,
+             sourceFileOptions,
+             hostErrorMessage => addFilePreprocessingFileExplainingDiagnostic(/*file*/ undefined, reason, Diagnostics.Cannot_read_file_0_Colon_1, [fileName, hostErrorMessage]),
+@@ -4795,6 +4898,10 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+     }
+ 
+     function getSymlinkCache(): SymlinkCache {
++        return withLazyStateLock(getSymlinkCacheWorker);
++    }
++
++    function getSymlinkCacheWorker(): SymlinkCache {
+         if (host.getSymlinkCache) {
+             return host.getSymlinkCache();
+         }
+diff --git a/src/compiler/threads.ts b/src/compiler/threads.ts
+new file mode 100644
+index 0000000..244c347
+--- /dev/null
++++ b/src/compiler/threads.ts
+@@ -0,0 +1,119 @@
++declare const Thread: new (fn: () => void) => { join(): void; };
++declare const ThreadLocal: new <T>() => { value: T | undefined; };
++declare const Lock: new () => { hold<T>(fn: () => T): T; };
++declare const Condition: new () => { wait(lock: unknown): void; notify(): void; notifyAll(): void; };
++declare const navigator: { hardwareConcurrency: number; };
++declare const Atomics: {
++    add<K extends string>(object: Record<K, number>, key: K, value: number): number;
++    compareExchange<K extends string>(object: Partial<Record<K, number>>, key: K, expected: number, value: number): number;
++};
++
++/** @internal */
++export const hasThreads: boolean = typeof Thread !== "undefined";
++
++/** @internal */
++export function getCoreCount(): number {
++    return hasThreads ? navigator.hardwareConcurrency : 1;
++}
++
++/**
++ * Like `memoize`, with one value for each thread.
++ *
++ * @internal
++ */
++export function perThread<T>(create: () => T): () => T {
++    const local: { value: T | undefined; } = hasThreads ? new ThreadLocal<T>() : { value: undefined };
++    return () => local.value ??= create();
++}
++
++const lazyStateLock = hasThreads ? new Lock() : undefined;
++
++/** @internal */
++export function withLazyStateLock<T>(action: () => T): T {
++    return lazyStateLock ? lazyStateLock.hold(action) : action();
++}
++
++/**
++ * A thread takes ids a page at a time, so the tables that a checker indexes by id stay dense.
++ *
++ * @internal
++ */
++export const enum IdPage {
++    Shift = 10,
++    Size = 1 << Shift,
++    Mask = Size - 1,
++}
++
++/** @internal */
++export function createIdAllocator(): () => number {
++    const pages = { next: 1 };
++    const getCursor = perThread(() => ({ id: 0 }));
++    return () => {
++        const cursor = getCursor();
++        if (!(cursor.id & IdPage.Mask)) {
++            cursor.id = (hasThreads ? Atomics.add(pages, "next", 1) : pages.next++) << IdPage.Shift;
++        }
++        return cursor.id++;
++    };
++}
++
++/**
++ * Returns `id`, or the id that another thread gave to `target` first.
++ *
++ * @internal
++ */
++export function claimId(target: { id?: number; }, id: number): number {
++    return hasThreads ? Atomics.compareExchange(target, "id", 0, id) || id : target.id = id;
++}
++
++/**
++ * Calls `action(0)` on this thread and `action(1)` to `action(count - 1)` on new ones.
++ *
++ * @internal
++ */
++export function runOnThreads(count: number, action: (index: number) => void): void {
++    const threads = [];
++    for (let i = 1; i < count; i++) threads.push(new Thread(() => action(i)));
++    action(0);
++    for (const thread of threads) thread.join();
++}
++
++/**
++ * Calls `action` for each of `items`, and for each item that it enqueues.
++ *
++ * @internal
++ */
++export function forEachInParallel<T extends {}>(threadCount: number, items: readonly T[], action: (item: T, enqueue: (item: T) => void) => void): void {
++    const lock = new Lock();
++    const changed = new Condition();
++    const queue = items.slice();
++    let started = 0;
++    let finished = 0;
++    runOnThreads(threadCount, () => {
++        let item: T | undefined;
++        while ((item = lock.hold(take)) !== undefined) {
++            try {
++                action(item, enqueue);
++            }
++            finally {
++                lock.hold(finish);
++            }
++        }
++    });
++
++    function take() {
++        while (started === queue.length && finished < started) changed.wait(lock);
++        return started < queue.length ? queue[started++] : undefined;
++    }
++
++    function finish() {
++        if (++finished === queue.length) changed.notifyAll();
++    }
++
++    function enqueue(item: T) {
++        lock.hold(() => {
++            queue.push(item);
++            changed.notify();
++        });
++    }
++}
+diff --git a/src/compiler/types.ts b/src/compiler/types.ts
+index 4d8d22a..6c6c96d 100644
+--- a/src/compiler/types.ts
++++ b/src/compiler/types.ts
+@@ -5383,6 +5383,8 @@ export interface TypeChecker {
+     // Should not be called directly.  Should only be accessed through the Program instance.
+     /** @internal */ getDiagnostics(sourceFile?: SourceFile, cancellationToken?: CancellationToken, nodesToCheck?: Node[]): Diagnostic[];
+     /** @internal */ getGlobalDiagnostics(): Diagnostic[];
++    /** @internal */ getFilesWithMergedDeclarations(): Set<SourceFile>;
++    /** @internal */ hasFoundAliasCycle(): boolean;
+     /** @internal */ getEmitResolver(sourceFile?: SourceFile, cancellationToken?: CancellationToken, forceDts?: boolean): EmitResolver;
+     /** @internal */ requiresAddingImplicitUndefined(parameter: ParameterDeclaration | JSDocParameterTag, enclosingDeclaration: Node | undefined): boolean;
+ 
+@@ -6047,8 +6049,6 @@ export interface Symbol {
+     /** @internal */ parent?: Symbol;       // Parent symbol
+     /** @internal */ exportSymbol?: Symbol; // Exported symbol associated with this symbol
+     /** @internal */ constEnumOnlyModule: boolean | undefined; // True if module contains only const enums or other modules with only const enums
+-    /** @internal */ isReferenced?: SymbolFlags; // True if the symbol is referenced elsewhere. Keeps track of the meaning of a reference in case a symbol is both a type parameter and parameter.
+-    /** @internal */ lastAssignmentPos?: number; // Source position of last node that assigns value to symbol. Negative if it is assigned anywhere definitely
+     /** @internal */ isReplaceableByMethod?: boolean; // Can this Javascript class property be replaced by a method symbol?
+     /** @internal */ assignmentDeclarationMembers?: Map<number, Declaration>; // detected late-bound assignment declarations associated with the symbol
+ }
+@@ -6057,6 +6057,8 @@ export interface Symbol {
+ /** @internal */
+ export interface SymbolLinks {
+     _symbolLinksBrand: any;
++    isReferenced?: SymbolFlags; // True if the symbol is referenced elsewhere. Keeps track of the meaning of a reference in case a symbol is both a type parameter and parameter.
++    lastAssignmentPos?: number; // Source position of last node that assigns value to symbol. Negative if it is assigned anywhere definitely
+     immediateTarget?: Symbol;                   // Immediate target of an alias. May be another alias. Do not access directly, use `checker.getImmediateAliasedSymbol` instead.
+     aliasTarget?: Symbol,                       // Resolved (non-alias) target of an alias
+     target?: Symbol;                            // Original version of an instantiated symbol
+@@ -7544,6 +7546,9 @@ export interface CompilerOptions {
+     strictBuiltinIteratorReturn?: boolean; // Always combine with strict property
+     /** @internal */
+     stableTypeOrdering?: boolean;
++    /** @internal */ checkers?: number;
++    /** @internal */ splitBySize?: boolean;
++    /** @internal */ parsers?: number;
+     stripInternal?: boolean;
+     /** @deprecated */
+     suppressExcessPropertyErrors?: boolean;
+diff --git a/src/compiler/utilities.ts b/src/compiler/utilities.ts
+index 38425f9..c3e5a41 100644
+--- a/src/compiler/utilities.ts
++++ b/src/compiler/utilities.ts
+@@ -11,6 +11,7 @@ import {
+     AmpersandAmpersandEqualsToken,
+     AnyImportOrBareOrAccessedRequire,
+     AnyImportOrReExport,
++    perThread,
+     type AnyImportOrRequireStatement,
+     AnyImportSyntax,
+     AnyValidImportOrReExport,
+@@ -665,7 +666,7 @@ export function isExternalModuleSymbol(moduleSymbol: Symbol): boolean {
+     return !!(moduleSymbol.flags & SymbolFlags.Module) && (moduleSymbol.escapedName as string).charCodeAt(0) === CharacterCodes.doubleQuote;
+ }
+ 
+-const stringWriter = createSingleLineStringWriter();
++const getStringWriter = perThread(createSingleLineStringWriter);
+ 
+ function createSingleLineStringWriter(): EmitTextWriter {
+     // Why var? It avoids TDZ checks in the runtime which can be costly.
+@@ -783,6 +784,7 @@ export function copyEntries<K, V>(source: ReadonlyMap<K, V>, target: Map<K, V>):
+ 
+ /** @internal */
+ export function usingSingleLineStringWriter(action: (writer: EmitTextWriter) => void): string {
++    const stringWriter = getStringWriter();
+     const oldString = stringWriter.getText();
+     try {
+         action(stringWriter);
+@@ -6217,7 +6219,7 @@ export function escapeNonAsciiString(s: string, quoteChar?: CharacterCodes.doubl
+     s = escapeString(s, quoteChar);
+     // Replace non-ASCII characters with '\uNNNN' escapes if any exist.
+     // Otherwise just return the original string.
+-    return nonAsciiCharacters.test(s) ?
++    return s.search(nonAsciiCharacters) >= 0 ?
+         s.replace(nonAsciiCharacters, c => encodeUtf16EscapeSequence(c.charCodeAt(0))) :
+         s;
+ }
+@@ -6285,7 +6287,7 @@ export function getIndentString(level: number): string {
+     // prepopulate cache
+     const singleLevel = indentStrings[1];
+     for (let current = indentStrings.length; current <= level; current++) {
+-        indentStrings.push(indentStrings[current - 1] + singleLevel);
++        indentStrings[current] = indentStrings[current - 1] + singleLevel;
+     }
+     return indentStrings[level];
+ }
+@@ -7252,18 +7254,19 @@ function getModifierFlagsWorker(node: Node, includeJSDoc: boolean, alwaysInclude
+         return ModifierFlags.None;
+     }
+ 
+-    if (!(node.modifierFlagsCache & ModifierFlags.HasComputedFlags)) {
+-        node.modifierFlagsCache = getSyntacticModifierFlagsNoCache(node) | ModifierFlags.HasComputedFlags;
++    let cache = node.modifierFlagsCache;
++    if (!(cache & ModifierFlags.HasComputedFlags)) {
++        node.modifierFlagsCache = cache = getSyntacticModifierFlagsNoCache(node) | ModifierFlags.HasComputedFlags;
+     }
+ 
+     if (alwaysIncludeJSDoc || includeJSDoc && isInJSFile(node)) {
+-        if (!(node.modifierFlagsCache & ModifierFlags.HasComputedJSDocModifiers) && node.parent) {
+-            node.modifierFlagsCache |= getRawJSDocModifierFlagsNoCache(node) | ModifierFlags.HasComputedJSDocModifiers;
++        if (!(cache & ModifierFlags.HasComputedJSDocModifiers) && node.parent) {
++            node.modifierFlagsCache = cache |= getRawJSDocModifierFlagsNoCache(node) | ModifierFlags.HasComputedJSDocModifiers;
+         }
+-        return selectEffectiveModifierFlags(node.modifierFlagsCache);
++        return selectEffectiveModifierFlags(cache);
+     }
+ 
+-    return selectSyntacticModifierFlags(node.modifierFlagsCache);
++    return selectSyntacticModifierFlags(cache);
+ }
+ 
+ /**
+@@ -8481,8 +8484,6 @@ function Symbol(this: Symbol, flags: SymbolFlags, name: __String): void {
+     this.exports = undefined;
+     this.exportSymbol = undefined;
+     this.constEnumOnlyModule = undefined;
+-    this.isReferenced = undefined;
+-    this.lastAssignmentPos = undefined;
+     (this as any).links = undefined; // used by TransientSymbol
+ }
+ 
+@@ -11470,6 +11471,7 @@ export interface NameResolverOptions {
+     argumentsSymbol: Symbol;
+     requireSymbol: Symbol;
+     lookup: (symbols: SymbolTable, name: __String, meaning: SymbolFlags) => Symbol | undefined;
++    markReferenced: (symbol: Symbol, meaning: SymbolFlags) => void;
+     setRequiresScopeChangeCache: undefined | ((node: FunctionLikeDeclaration, value: boolean) => void);
+     getRequiresScopeChangeCache: undefined | ((node: FunctionLikeDeclaration) => boolean | undefined);
+     onPropertyWithInvalidInitializer?: (location: Node | undefined, name: __String, declaration: PropertyDeclaration, result: Symbol | undefined) => boolean;
+@@ -11496,6 +11498,7 @@ export function createNameResolver({
+     getSymbolOfDeclaration,
+     globals,
+     lookup,
++    markReferenced,
+     setRequiresScopeChangeCache = returnUndefined,
+     getRequiresScopeChangeCache = returnUndefined,
+     onPropertyWithInvalidInitializer = returnFalse,
+@@ -11865,7 +11868,7 @@ export function createNameResolver({
+         // If `result === lastSelfReferenceLocation.symbol`, that means that we are somewhere inside `lastSelfReferenceLocation` looking up a name, and resolving to `lastLocation` itself.
+         // That means that this is a self-reference of `lastLocation`, and shouldn't count this when considering whether `lastLocation` is used.
+         if (isUse && result && (!lastSelfReferenceLocation || result !== lastSelfReferenceLocation.symbol)) {
+-            result.isReferenced! |= meaning;
++            markReferenced(result, meaning);
+         }
+ 
+         if (!result) {

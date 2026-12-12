@@ -249,8 +249,11 @@ const cases = {
 
   "no write under a Lock is lost"() {
     const [lock, shared] = [new Lock(), { count: 0, list: [], map: new Map() }];
+    const meet = barrierOfAtomics(200);
     const run = i => {
       for (let round = 0; round < 40; round++) {
+        // Or a Thread may do all its rounds before the next has started.
+        if (!(round % 8)) meet();
         lock.hold(() => {
           const { count } = shared;
           if (!(count % 8)) Atomics.wait({ x: 0 }, "x", 0, 0.05);

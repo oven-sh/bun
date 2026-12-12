@@ -1994,6 +1994,7 @@
     "aot/what-threads-share-through-prototypes.test.ts",
     "aot/what-threads-share-through-the-language.test.ts",
     "aot/collection-pacing.test.ts",
-    "aot/stored-programs-with-everything-shared.test.ts"
+    "aot/stored-programs-with-everything-shared.test.ts",
+    "aot/what-threads-share-through-callbacks.test.ts"
   ]
 }

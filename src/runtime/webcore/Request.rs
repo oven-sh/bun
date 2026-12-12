@@ -862,14 +862,21 @@ pub(crate) enum Pristine<'a> {
 
 impl<'a> Pristine<'a> {
     /// `value` is an object.
+    #[inline]
     pub(crate) fn of(value: &'a JSValue) -> Self {
         if value.js_type() == bun_jsc::JSType::DOMWrapper {
-            if let Some(request) = value.as_direct::<Request>() {
-                return Self::Request(request);
-            }
-            if let Some(response) = value.as_direct::<Response>() {
-                return Self::Response(response);
-            }
+            return Self::of_wrapper(value);
+        }
+        Self::No
+    }
+
+    #[inline(never)]
+    fn of_wrapper(value: &'a JSValue) -> Self {
+        if let Some(request) = value.as_direct::<Request>() {
+            return Self::Request(request);
+        }
+        if let Some(response) = value.as_direct::<Response>() {
+            return Self::Response(response);
         }
         Self::No
     }

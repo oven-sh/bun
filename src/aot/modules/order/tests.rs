@@ -199,7 +199,7 @@ fn what_a_late_site_may_run_is_exposed() {
             "exports.f = () => require('./a.cjs'); require('./c.cjs');",
         ),
         ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = globalThis.run();"),
+        ("b.cjs", "exports.x = console.log();"),
         ("c.cjs", "exports.x = 1;"),
     ];
     assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
@@ -210,7 +210,7 @@ fn what_an_import_call_names_is_exposed() {
     let files = [
         ("main.cjs", "import('./a.cjs');"),
         ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = globalThis.run();"),
+        ("b.cjs", "exports.x = console.log();"),
     ];
     assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
 }
@@ -222,7 +222,7 @@ fn a_file_that_runs_its_own_code_alone_is_never_found_half_done() {
         "exports.x = exports.y = void 0; exports.y = function () {};",
         "const keys = { a: Symbol('a'), b: Symbol() }; module.exports = keys;",
         "const b = require('./b.cjs'); module.exports = { b, f() { return b.x; } };",
-        "class A { x = globalThis.run(); get y() { return 1; } static f() {} } module.exports = A;",
+        "class A { x = console.log(); get y() { return 1; } static f() {} } module.exports = A;",
         "'use strict'; Object.defineProperty(exports, '__esModule', { value: true }); exports.x = 1;",
         "exports = module.exports = { a: [1, 'b'] }; module.exports.c = () => 2;",
         "module.exports = exports = { a: 1 }; exports.b = exports.c = 2;",
@@ -270,7 +270,7 @@ fn what_a_computed_require_may_name_is_exposed() {
             "main.cjs",
             "module.exports = (name) => require(`./pages/${name}.js`);",
         ),
-        ("pages/home.js", "exports.x = globalThis.run();"),
+        ("pages/home.js", "exports.x = console.log();"),
     ];
     assert_eq!(half(&files), ["pages/home.js"]);
 }
@@ -314,7 +314,7 @@ fn the_main_entry_point_that_an_unknown_name_may_find_is_seen_half_done() {
         "main.cjs",
         "require('./asker.cjs'); module.exports = function () {};",
     );
-    let page = ("pages/home.js", "exports.x = globalThis.run();");
+    let page = ("pages/home.js", "exports.x = console.log();");
     let rows: [(&str, &[&str]); 4] = [
         ("require(process.argv[1]);", &["main.cjs"]),
         (

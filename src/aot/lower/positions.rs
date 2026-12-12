@@ -312,7 +312,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     pub(crate) fn create_member_position(&mut self, types: PositionTypes) -> DeclaredType {
         let position = self.build_position_of_types(types);
-        let ty = types.written.written().or(types.checked.ok());
+        let ty = types.written.written().or_else(|| types.checked.ok());
         self.mark_never(position, ty)
     }
 

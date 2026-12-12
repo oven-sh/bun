@@ -170,29 +170,31 @@ describe("a rule asks about an import with a type error that no check of the run
   const noError = read("c.k0.a");
   const es2022 = { lib: ["es2022"] };
   const withoutIterables = { target: "es2015", lib: ["es5"] };
-  const called = { ruleName: "no-deprecated", declared: "", statement: "read();\n", flags: [] as string[] };
+  const fromLib = 'import { read } from "./lib";\n';
+  const called = { ruleName: "no-deprecated", declared: fromLib, statement: "read();\n", flags: [] as string[] };
+  // `mid` returns what `read` returns, and mid.ts isn't linted either.
+  const calledThroughMid = { ...called, declared: 'import { mid } from "./mid";\n', statement: "mid();\n" };
+  // The check of demo.ts doesn't ask what `read` returns. The rule does.
   const passed = {
     ruleName: "no-misused-promises",
-    declared: "declare function take(f: () => void): void;\n",
+    declared: fromLib + "declare function take(f: () => void): void;\n",
     statement: "take(read);\n",
     flags: ["--type-check"],
   };
+  const project = (lib: string, asked: typeof called, statements: number, compilerOptions: object) => ({
+    "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [], ...compilerOptions } }),
+    "m.ts": "export type Id<T> = T;\n",
+    "lib.ts": lib,
+    "mid.ts": 'import { read } from "./lib";\nexport function mid() {\n  return read();\n}\n',
+    "demo.ts": asked.declared + asked.statement.repeat(statements),
+  });
 
-  async function queriesForEachStatement(
-    lib: string,
-    { ruleName, declared, statement, flags }: typeof called,
-    compilerOptions: object,
-  ) {
+  async function queriesForEachStatement(lib: string, asked: typeof called, compilerOptions: object) {
     const [few, many] = await Promise.all(
       [20, 60].map(async statements => {
-        using dir = tempDir("bun-lint-late-error", {
-          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [], ...compilerOptions } }),
-          "m.ts": "export type Id<T> = T;\n",
-          "lib.ts": lib,
-          "demo.ts": 'import { read } from "./lib";\n' + declared + statement.repeat(statements),
-        });
+        using dir = tempDir("bun-lint-late-error", project(lib, asked, statements, compilerOptions));
         await using proc = Bun.spawn({
-          cmd: [bunExe(), "lint", "--timing", "--threads=1", ...rule(ruleName), ...flags, "demo.ts"],
+          cmd: [bunExe(), "lint", "--timing", "--threads=1", ...rule(asked.ruleName), ...asked.flags, "demo.ts"],
           env,
           cwd: String(dir),
           stdout: "pipe",
@@ -208,6 +210,7 @@ describe("a rule asks about an import with a type error that no check of the run
     return (many.queries - few.queries) / 40;
   }
 
+  const generator = read("(function* () { yield c.k0; })()");
   test.concurrent.each([
     ["a property that doesn't exist", read("c.k0.missing"), noError, called, es2022],
     [
@@ -225,14 +228,22 @@ describe("a rule asks about an import with a type error that no check of the run
       called,
       es2022,
     ],
+    ["a generator without the global type `Generator`", generator, read("c.k0"), called, withoutIterables],
     [
-      "a generator without the global type `Generator`",
-      read("(function* () { yield c.k0; })()"),
-      read("c.k0"),
-      called,
+      "an async function without the global value `Promise`, called through another import",
+      "export async function read() {}\n",
+      "export function read() {}\n",
+      calledThroughMid,
       withoutIterables,
     ],
     ["a property that doesn't exist, with `--type-check`", read("c.k0.missing"), noError, passed, es2022],
+    [
+      "a generator without the global type `Generator`, with `--type-check`",
+      generator,
+      read("c.k0"),
+      passed,
+      withoutIterables,
+    ],
   ])("%s", async (_, withError, withoutError, asked, compilerOptions) => {
     const [wrong, right] = await Promise.all(
       [withError, withoutError].map(lib => queriesForEachStatement(lib, asked, compilerOptions)),
@@ -241,25 +252,72 @@ describe("a rule asks about an import with a type error that no check of the run
     expect(wrong).toBe(right);
   });
 
-  // With `--type-check` and lib.ts among the linted files, the check of lib.ts reports the error, whichever file
-  // comes first and whichever task gets there first.
-  test.concurrent.each(
+  // With `--type-check` and lib.ts among the linted files, a check reports the error of lib.ts. It's reported once,
+  // whichever file comes first and whichever task gets there first.
+  describe.each([
     [
-      ["lib.ts", "demo.ts"],
-      ["demo.ts", "lib.ts"],
-      ["demo.ts", "reads.ts", "lib.ts"],
-    ].flatMap(linted => [1, 2, 8].map(threads => [linted, threads] as const)),
-  )("the check of the import reports the error once: %j at %d threads", async (linted, threads) => {
-    const { errors, exitCode } = await lint(
-      {
-        "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [], ...es2022 } }),
-        "lib.ts": read("c.k0.missing"),
-        "demo.ts": 'import { read } from "./lib";\n' + passed.declared + passed.statement.repeat(20),
-        "reads.ts": 'import { read } from "./lib";\nexport const value = read();\n',
-      },
-      [...rule(passed.ruleName), "--type-check", `--threads=${threads}`, ...linted],
-    );
-    expect(errors).toEqual(["4:26 Property 'missing' does not exist on type '{ a: number; }'."]);
-    expect(exitCode).toBe(1);
+      "a property that doesn't exist",
+      read("c.k0.missing"),
+      "4:26 Property 'missing' does not exist on type '{ a: number; }'.",
+    ],
+    [
+      "a spread of what isn't iterable",
+      read("[...c.k0]"),
+      "4:25 Type '{ a: number; }' must have a '[Symbol.iterator]()' method that returns an iterator.",
+    ],
+    [
+      "a name that doesn't exist in the type arguments of `import()`",
+      idOf("{ x: Missing }") + read("(c as unknown as R).x"),
+      "1:32 Cannot find name 'Missing'.",
+    ],
+  ])("the check of the import reports %s", (_, lib, error) => {
+    test.concurrent.each(
+      [
+        ["lib.ts", "demo.ts"],
+        ["demo.ts", "lib.ts"],
+        ["demo.ts", "reads.ts", "lib.ts"],
+      ].flatMap(linted => [1, 2, 8].map(threads => [linted, threads] as const)),
+    )("once: %j at %d threads", async (linted, threads) => {
+      const { errors, exitCode } = await lint(
+        {
+          ...project(lib, passed, 20, es2022),
+          "reads.ts": 'import { read } from "./lib";\nexport const value = read();\n',
+        },
+        [...rule(passed.ruleName), "--type-check", `--threads=${threads}`, ...linted],
+      );
+      expect(errors).toEqual([error]);
+      expect(exitCode).toBe(1);
+    });
   });
+
+  // F's check never asks for the type in the tag. The rule's question about `helper` in a.ts is the first to ask, and
+  // it stores nothing, because the check of c.ts is the one that reports the error of b.js. Whether b.js has been
+  // checked by then depends on the threads, and the answer may not.
+  test.concurrent.each([1, 2, 8])(
+    "an error that only a later file's check reports is not lost to a rule's question, at %d threads",
+    async threads => {
+      const filler = (name: string, count: number) =>
+        Array.from(
+          { length: count },
+          (_, i) => `const ${name}${i} = [${i}, "${i}", { k: ${i} }].map(x => (typeof x === "number" ? x + 1 : x));\n`,
+        ).join("");
+      const { errors, exitCode } = await lint(
+        {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { strict: true, types: [], ...es2022, noEmit: true, allowJs: true, checkJs: true },
+            files: ["a.ts", "c.ts", "b.js", "d.ts"],
+          }),
+          "a.ts": filler("a", 40) + "declare function take(f: () => void): void;\n" + "take(helper);\n".repeat(20),
+          "b.js":
+            "var o = { a: 1 };\nclass F {\n  constructor() {\n" +
+            '    /** @type {{ x: typeof o.missing }} */\n    this.p = JSON.parse("1");\n  }\n}\n',
+          "c.ts": filler("c", 600) + "new F().p.x;\n",
+          "d.ts": "function helper() { return new F().p.x; }\n",
+        },
+        [...rule(passed.ruleName), "--type-check", `--threads=${threads}`, "a.ts", "c.ts", "b.js"],
+      );
+      expect(errors).toEqual(["4:30 Property 'missing' does not exist on type '{ a: number; }'."]);
+      expect(exitCode).toBe(1);
+    },
+  );
 });

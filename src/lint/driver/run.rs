@@ -473,7 +473,8 @@ pub(crate) struct Timing {
     pub(crate) without_filter: AtomicU64,
     /// Files that were linted with types. A file counts again for each pass of `--fix`.
     pub(crate) with_types: AtomicU64,
-    /// `bun_sema_driver::Report::queries` of the programs of those files: what their rules cost the type checker.
+    /// `bun_sema_driver::Report::queries` of the programs of those files: every query of their checkers, for the
+    /// check of a file and for its rules. A program counts again for each pass of `--fix`.
     pub(crate) queries: AtomicU64,
 }
 

@@ -734,7 +734,7 @@ impl Checker<'_, '_> {
             return self.discarded.insert(diagnostic);
         }
         if self.is_reported_too_late(None, (diagnostic.file, diagnostic.start)) {
-            self.store_nothing_in_progress();
+            self.store_nothing_for_check_of(diagnostic.file);
             return self.discarded.insert(diagnostic);
         }
         if self.serialization_level != 0 {
@@ -1011,11 +1011,11 @@ impl Checker<'_, '_> {
         } else if self.is_type_checked
             && self.task.file != Some(callback.file)
             && self.reports_semantic_errors(callback.file)
-            && self.p.is_check_pending(callback.file)
+            && self.is_error_still_reported_in(callback.file)
         {
             // `Emit` runs after every file's check. Here it runs after that of the task's file, and the check of
-            // `callback.file` is still to come. Nothing is stored, so it evaluates this itself and calls the callback.
-            self.store_nothing_in_progress();
+            // `callback.file` may still come. Nothing is stored, so it evaluates this itself and calls the callback.
+            self.store_nothing_for_check_of(callback.file);
         }
     }
 
@@ -1023,6 +1023,15 @@ impl Checker<'_, '_> {
     pub(super) fn store_nothing_in_progress(&mut self) {
         self.mark_tainted_from(0);
         self.rejected_at = self.work;
+    }
+
+    /// `store_nothing_in_progress`, so that a check which reports the type errors of `file` evaluates what's in
+    /// progress itself. If no task checks `file` that way (`Program::is_check_registered`), as when a lint rule asks
+    /// about an import that isn't linted, there's no such check, and every later query would evaluate it again.
+    pub(super) fn store_nothing_for_check_of(&mut self, file: FileId) {
+        if self.p.is_check_registered(file) {
+            self.store_nothing_in_progress();
+        }
     }
 
     /// Takes the diagnostics reported from index `from` on, for a caller that stores or rewrites
@@ -1231,15 +1240,15 @@ impl Checker<'_, '_> {
         }
         // `GetGlobalDiagnostics` runs after the last `checkSourceFile` and before `Emit` or a baseline writer. Whatever
         // those two are the first to evaluate isn't stored, so the check of a later file that needs it evaluates it
-        // again and reports. If no check reports type errors, there's no such file.
+        // again and reports. That's a file other than the task's, whose type errors a check reports.
         if self.is_type_checked && diagnostic.file == NOWHERE.0 {
-            if self.p.is_any_check_registered() {
+            if self.p.is_other_check_registered(self.task.file) {
                 self.store_nothing_in_progress();
             }
             return;
         }
         if self.is_reported_too_late(owner, (diagnostic.file, diagnostic.start)) {
-            return self.store_nothing_in_progress();
+            return self.store_nothing_for_check_of(diagnostic.file);
         }
         if diagnostic.file != NOWHERE.0 && self.defers_to_earlier_file(owner, &diagnostic) {
             // Not every error goes through `add_diagnostic`.
@@ -1332,8 +1341,7 @@ impl Checker<'_, '_> {
     /// diagnostics are collected. Here it runs after those of the task's file. Returns true if only
     /// `Emit` or a baseline writer causes a diagnostic at `start` in `file`, another checked file, because no
     /// check requests `owner` or a query in progress in time. The caller then stores no result, so
-    /// the check of a later file that does request it evaluates it and reports. What is resolved on demand at
-    /// `start` only counts if a check reports the type errors of `file`.
+    /// the check of a later file that does request it evaluates it and reports.
     pub(super) fn is_reported_too_late(
         &self,
         owner: Option<Query>,
@@ -1343,7 +1351,7 @@ impl Checker<'_, '_> {
             && file != NOWHERE.0
             && self.task.file != Some(file)
             && self.reports_semantic_errors(file)
-            && (self.bound(file).is_resolved_on_demand(start) && self.p.is_check_registered(file)
+            && (self.bound(file).is_resolved_on_demand(start)
                 || !self.is_requested_by_check_in_time(owner, &self.stack, file))
     }
 

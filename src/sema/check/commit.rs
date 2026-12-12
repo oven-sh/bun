@@ -156,13 +156,14 @@ pub(super) struct Commits<'s> {
     /// this file, or of an earlier one that counts as such (`View::hide_since_last_commit`). 0 if there's none. See
     /// `View::hides`.
     first_with_error: &'s [AtomicU32],
-    /// One bit per file. Set until the file's type errors have been collected. See `Program::set_check_pending`.
+    /// One bit per file. Set until the file's type errors have been collected. See
+    /// `Checker::is_error_still_reported_in`.
     pending_checks: &'s [AtomicU32],
-    /// One bit per file. Set with `pending_checks` and never cleared, so every task reads the same answer whatever
-    /// has been committed. See `Program::is_check_registered`.
+    /// One bit per file. Set with `pending_checks` and never cleared, so a task reads the same answer whatever has
+    /// been committed. See `Program::is_check_registered`.
     registered_checks: &'s [AtomicU32],
-    /// True if any bit of `registered_checks` is set.
-    is_any_check_registered: AtomicBool,
+    /// How many bits of `registered_checks` are set.
+    registered_check_count: AtomicU32,
     /// One bit per file. Set once the file is checked for good. See `Checker::is_reported_for_good`.
     checked: &'s [AtomicU32],
     /// `tables_written_immediately`
@@ -332,7 +333,7 @@ impl<'s> Commits<'s> {
             first_with_error: &[],
             pending_checks: &[],
             registered_checks: &[],
-            is_any_check_registered: AtomicBool::new(false),
+            registered_check_count: AtomicU32::new(0),
             checked: &[],
             immediate_tables: tables_written_immediately(),
             totals: Default::default(),
@@ -1058,14 +1059,15 @@ impl<'s> Program<'s> {
         self.commits.undecided.lock().get(&sym).copied()
     }
 
-    /// A task is going to check `file` and report its type errors. Call before any task begins. No other file's type
-    /// errors are reported by a check that is still to come, so whoever finds one late may store what it computed.
+    /// A task is going to check `file` and report its type errors. Call before any task begins.
     pub fn set_check_pending(&self, file: FileId) {
         let (word, bit) = (file.idx() / 32, 1 << (file.0 % 32));
         if let Some(pending) = self.commits.pending_checks.get(word) {
             pending.fetch_or(bit, Ordering::Relaxed);
-            self.commits.registered_checks[word].fetch_or(bit, Ordering::Relaxed);
-            (self.commits.is_any_check_registered).store(true, Ordering::Relaxed);
+            let registered = &self.commits.registered_checks[word];
+            if registered.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                (self.commits.registered_check_count).fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1076,22 +1078,22 @@ impl<'s> Program<'s> {
         }
     }
 
-    /// True until the check of `file` that `set_check_pending` announced has collected the file's type errors. The
-    /// answer changes when another task commits, so nothing that is reported may depend on it.
     pub(super) fn is_check_pending(&self, file: FileId) -> bool {
         let word = self.commits.pending_checks.get(file.idx() / 32);
         word.is_some_and(|it| it.load(Ordering::Acquire) >> (file.0 % 32) & 1 != 0)
     }
 
-    /// True if `set_check_pending` was called for `file`, also once the file is checked.
+    /// True if a task checks `file` and reports its type errors, before that check and after it. The type errors of
+    /// any other file are never shown, so no check has to find them itself.
     pub(super) fn is_check_registered(&self, file: FileId) -> bool {
         let word = self.commits.registered_checks.get(file.idx() / 32);
         word.is_some_and(|it| it.load(Ordering::Relaxed) >> (file.0 % 32) & 1 != 0)
     }
 
-    /// True if `set_check_pending` was called for any file: some check reports type errors.
-    pub(super) fn is_any_check_registered(&self) -> bool {
-        (self.commits.is_any_check_registered).load(Ordering::Relaxed)
+    /// True if `is_check_registered` for a file other than `file`.
+    pub(super) fn is_other_check_registered(&self, file: Option<FileId>) -> bool {
+        let own = file.is_some_and(|it| self.is_check_registered(it));
+        self.commits.registered_check_count.load(Ordering::Relaxed) > u32::from(own)
     }
 
     /// Returns the number of the last commit that has finished storing.

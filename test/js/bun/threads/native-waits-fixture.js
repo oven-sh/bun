@@ -3,7 +3,7 @@ import { Database, constants } from "bun:sqlite";
 import assert from "node:assert";
 import fs from "node:fs";
 import { release } from "node:os";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, backup } from "node:sqlite";
 
 function barrier(count) {
   const gate = { left: count };
@@ -36,6 +36,26 @@ async function queryTogether(open) {
   const path = createDatabase();
   const query = () => open(path).prepare(countTo(1e5, ", t")).get().count;
   assert.deepStrictEqual(await together(...Array(10).fill(query)), Array(10).fill(1e5));
+}
+
+const refusal = {
+  message: "SQLite's shared cache cannot be used on a Thread. Use a database file in WAL mode instead.",
+};
+
+async function isRefused(open) {
+  const path = createDatabase();
+  const refuse = () => together(...Array(10).fill(() => assert.throws(() => open(path), refusal)));
+  await refuse();
+  const onMainThread = open(path);
+  await refuse();
+  assert.strictEqual(onMainThread.prepare("select n from t").get().n, 0);
+}
+
+// On macOS its busy handler cannot park.
+function openAndAttach(path) {
+  const database = new Database(path);
+  database.exec("attach ':memory:' as other");
+  return database;
 }
 
 function attachShared(database, path) {
@@ -126,24 +146,121 @@ const cases = {
     await together(...Array(10).fill(nap));
   },
 
-    "SQLite: long queries on a shared cache": () => queryTogether(openWith(SQLITE_OPEN_SHAREDCACHE)),
-
-
-    "SQLite: a shared cache from a URI": () => queryTogether(path => new DatabaseSync(`file:${path}?cache=shared`)),
+  "SQLite: long queries with an attached database": () => queryTogether(openAndAttach),
+  "SQLite: a shared cache from a flag": () => isRefused(openWith(SQLITE_OPEN_SHAREDCACHE)),
+  "SQLite: a shared cache from a URI": () => isRefused(path => new DatabaseSync(`file:${path}?cache=shared`)),
   "SQLite: a shared cache from an escaped URI": () =>
-    queryTogether(path => new DatabaseSync(`file:${path}?%63ache=shared`)),
+    isRefused(path => new DatabaseSync(`file:${path}?%63ache=shared`)),
   "SQLite: a shared cache that a script attaches": () =>
-    queryTogether(path => {
+    isRefused(path => {
       const database = new DatabaseSync(":memory:");
       database.exec(`select 1;/**/AtTaCh'file:${path}?cache=' || 'shared' as other`);
       return database;
     }),
   "SQLite: a shared cache that a statement of node:sqlite attaches": () =>
-    queryTogether(path => attachShared(new DatabaseSync(":memory:"), path)),
+    isRefused(path => attachShared(new DatabaseSync(":memory:"), path)),
   "SQLite: a shared cache that a statement of bun:sqlite attaches": () =>
-    queryTogether(path => attachShared(openWith(constants.SQLITE_OPEN_URI)(":memory:"), path)),
+    isRefused(path => attachShared(openWith(constants.SQLITE_OPEN_URI)(":memory:"), path)),
 
-async "SQLite: a busy handler that cannot give way waits for a Thread that computes"() {
+  "SQLite: a shared cache in memory": () =>
+    together(async () => {
+      const [uri, database] = ["file::memory:?cache=shared", new DatabaseSync(createDatabase())];
+      assert.throws(() => new DatabaseSync(uri), { ...refusal, code: "ERR_SQLITE_ERROR" });
+      assert.throws(() => openWith(constants.SQLITE_OPEN_URI)(uri), { ...refusal, name: "SQLiteError" });
+      await assert.rejects(backup(database, uri), refusal);
+      for (const sql of ["attach ? as other", "vacuum into ?", "vacuum main into ?"])
+        assert.throws(() => database.prepare(sql).run(uri), refusal);
+      assert.throws(() => database.createTagStore().run`attach ${uri} as other`, refusal);
+      assert.strictEqual(database.prepare("select n from t").get().n, 0);
+    }),
+  "SQLite: each way to name the file of ATTACH": () =>
+    together(() => {
+      const spellings = uri => [
+        `'${uri}'`,
+        `"${uri}"`,
+        `[${uri}]`,
+        "`" + uri + "`",
+        `(("${uri}"))`,
+        `database'${uri}'`,
+        "uri()",
+        "Current_Date",
+        "current_time",
+        "current_timestamp",
+        `"uri" ()`,
+        `x'${Buffer.from(uri).toString("hex")}'`,
+        `cast('${uri}' as text)`,
+        `(select '${uri}' as [;)])`,
+        `/* as ; */ 'f' || '${uri.slice(1)}' -- as '\n`,
+        `case when 'x'' as' then 0 else '${uri}' end`,
+      ];
+      for (const open of [openWith(constants.SQLITE_OPEN_URI), path => new DatabaseSync(path)]) {
+        for (const uri of ["file::memory:?cache=shared", "file::memory:?cache=private"]) {
+          const database = open(":memory:");
+          for (const name of ["uri", "current_date", "current_time", "current_timestamp"])
+            database.function(name, () => uri);
+          const attach = run => {
+            if (uri.endsWith("shared")) assert.throws(run, refusal);
+            else (run(), database.exec("detach other"));
+          };
+          for (const file of spellings(uri)) {
+            attach(() => database.exec(`select ';';;\uFEFFattach ${file} as other; select * from other.sqlite_master`));
+            attach(() => database.prepare(`; attach ${file} as other`).run());
+          }
+          attach(() => database.prepare("attach ?1as other").run(uri));
+          for (const name of ["$a", ":as", "$a::b(;')"])
+            attach(() => database.prepare(`attach ${name} as other`).run({ [name]: uri }));
+          assert.throws(() => database.exec(`attach 'f') || ('${uri.slice(1)}' as other`), /syntax error/);
+        }
+      }
+    }),
+  async "SQLite: a blob does not get a shared cache past a UTF-16 database"() {
+    const uri = "file:wide?mode=memory&cache=shared";
+    using shared = new DatabaseSync(uri);
+    shared.exec("pragma encoding = 'UTF-16le'; create table t (n)");
+    await together(() => {
+      const database = openWith(constants.SQLITE_OPEN_URI)(":memory:");
+      const attach = database.prepare("attach ? as other", [Buffer.from(uri, "utf16le")]);
+      database.exec("pragma encoding = 'UTF-16le'");
+      assert.throws(() => (attach.run(), database.exec("select * from other.t")), /no such table|on a Thread/);
+    });
+  },
+  async "SQLite: ATTACH looks the same on a Thread"() {
+    async function observe() {
+      const [database, seen] = [new DatabaseSync(":memory:"), []];
+      database.exec("create table t (x); insert into t values ('; attach ? as a')");
+      seen.push(database.prepare("select x from t").get().x);
+      database.function("file", () => (seen.push("called"), ":memory:"));
+      database.setAuthorizer((...args) => (seen.push(args), 0));
+      database.exec("attach ':memory:' as a; attach file() as b");
+      const statement = database.prepare("attach ? as c");
+      statement.run(":memory:");
+      assert.throws(() => new Database().prepare("attach ? as a oops"), { byteOffset: 14 });
+      await using sql = new Bun.SQL("sqlite://:memory:");
+      await sql.unsafe("attach ':memory' || ':' as d; create table d.t (x); insert into d.t values (1)");
+      return [
+        seen,
+        statement.sourceSQL,
+        statement.expandedSQL,
+        (await sql`select x from d.t`)[0].x,
+        String(new Database().prepare("attach ? as e")),
+      ];
+    }
+    assert.deepStrictEqual(await together(observe), [await observe()]);
+  },
+  "SQLite: what only looks like a shared cache": () =>
+    together(() => {
+      for (const query of [
+        "cache=shared&cache=private",
+        "x=cache=shared",
+        "xcache=shared",
+        "x#&cache=shared",
+        "cache%3Dshared",
+      ])
+        new DatabaseSync(`file::memory:?${query}`).close();
+      openWith(SQLITE_OPEN_SHAREDCACHE | constants.SQLITE_OPEN_PRIVATECACHE)(createDatabase()).close();
+    }),
+
+  async "SQLite: a busy handler that cannot give way waits for a Thread that computes"() {
     const spin = () => {
       for (const end = Date.now() + 50; Date.now() < end;);
     };
@@ -161,14 +278,14 @@ async "SQLite: a busy handler that cannot give way waits for a Thread that compu
         };
         const wait = () => {
           Atomics.wait(state, "hasBegun", 0);
-          openWith(SQLITE_OPEN_SHAREDCACHE)(path).exec("pragma busy_timeout = 4000; begin immediate; commit");
+          openAndAttach(path).exec("pragma busy_timeout = 4000; begin immediate; commit");
         };
         await together(hold, wait);
       }
     }
   },
 
-    async "SQLite: the first shared cache is opened during the query of another Thread"() {
+  async "SQLite: the first database is attached during the query of another Thread"() {
     const [path, state] = [createDatabase(), { hasBegun: 0 }];
     const hold = () => {
       const database = new Database(path);
@@ -179,12 +296,12 @@ async "SQLite: a busy handler that cannot give way waits for a Thread that compu
     };
     const wait = () => {
       Atomics.wait(state, "hasBegun", 0);
-      openWith(SQLITE_OPEN_SHAREDCACHE)(path).exec("pragma busy_timeout = 20000; begin immediate; commit");
+      openAndAttach(path).exec("pragma busy_timeout = 20000; begin immediate; commit");
     };
     await together(hold, wait);
   },
 
-async "FFI: a call waits for another Thread"() {
+  async "FFI: a call waits for another Thread"() {
     const [{ wait_until }, turn] = [library(), new Int32Array(1)];
     const passOn = i => {
       for (let round = 0; round < 5; round++) {

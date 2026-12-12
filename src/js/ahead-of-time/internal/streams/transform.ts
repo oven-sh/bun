@@ -47,6 +47,7 @@
 "use strict";
 
 const Duplex = require("internal/streams/duplex");
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const streamState = require("internal/streams/state");
 const { getHighWaterMark, internals, isReadableState, isWritableState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
@@ -193,7 +194,7 @@ Transform.prototype._write = function (
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+    if (USES_THREADS) checkOwner(this, "A stream");
     if (err) {
       callback(err);
       return;

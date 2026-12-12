@@ -27,6 +27,7 @@ const enum Flag {
 }
 
 const { nextTick: originalNextTick, enqueueTick1 } = require("internal/process/next_tick_queue");
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const ProcessNextTick = process.nextTick;
 
 const kDestroy = Symbol("kDestroy");
@@ -86,7 +87,7 @@ function checkError(err: Error | null | undefined, w: WritableState | undefined,
 // Backwards compat. cb() is undocumented and unused in core but
 // unfortunately might be used by modules.
 const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null, cb?: $Node.ErrorCallback) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) checkOwner(this, "A stream");
   const r: ReadableState | undefined = this._readableState;
   const w: WritableState | undefined = this._writableState;
   // With duplex streams we use the writable side for state.
@@ -130,7 +131,7 @@ function _destroy(self: $Node.StreamWithState, err: Error | null | undefined, cb
   let called = false;
 
   function onDestroy(err?: Error | null) {
-    if (USES_THREADS) require("internal/threads").checkOwner(self, "A stream");
+    if (USES_THREADS) checkOwner(self, "A stream");
     if (called) {
       return;
     }
@@ -376,7 +377,7 @@ function constructNT(stream: $Node.StreamWithState) {
   let called = false;
 
   function onConstruct(err?: Error | null) {
-    if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+    if (USES_THREADS) checkOwner(stream, "A stream");
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;

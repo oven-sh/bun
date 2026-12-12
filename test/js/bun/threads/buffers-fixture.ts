@@ -28,6 +28,8 @@ export const cases: Record<string, () => unknown> = {
       buffers = [];
       for (let round = 0; round < 2; round++) {
         Bun.gc(true);
+        // These get the bytes if the views have not kept them.
+        for (let i = 0; i < 2000; i++) Buffer.alloc(size, 0xff);
         const [first, ...others] = inParallel(4, thread => views[thread].map(view => view.buffer));
         first.forEach((arrayBuffer, i) => {
           assert.equal(Buffer.from(arrayBuffer, 0, 4).toString("hex"), "01020304");

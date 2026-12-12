@@ -155,7 +155,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     && table::own_member(BuiltinId::PrivateGlobals, name)
                         == Some(BuiltinId::PrivateGlobalsAsyncContext)
                 {
-                    let getter = self.emit_private_global_get(b"asyncContextOfThisThread");
+                    let getter =
+                        self.emit_builtin_itself(BuiltinId::PrivateGlobalsAsyncContextOfThisThread);
                     return Ok(emit_call(self, getter, None, &[]));
                 }
                 let is_kept = matches!(intrinsic, Intrinsic::PrivateGlobal);

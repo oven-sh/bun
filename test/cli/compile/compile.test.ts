@@ -1,3 +1,4 @@
+// Runs alone: with AddressSanitizer its executables keep the disk busy for two minutes, and its time limits leave no room for those of another file.
 import { describe, expect, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";

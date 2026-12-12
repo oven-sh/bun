@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, testsAtOnce } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir, testsAtOnce } from "harness";
 import { availableParallelism } from "os";
 import { join } from "path";
 import { unsupported } from "../aot/harness/compiler";
 
 const TIMEOUT = 120_000;
 
-// Every test writes a copy of Bun. A few at a time are removed before they reach the disk. Twenty are more than the
-// kernel keeps in memory, and then whatever else writes a file waits for them.
-testsAtOnce(Math.max(2, availableParallelism() >> 1));
+// Every test writes a copy of Bun, which is removed before it reaches the disk unless there are more than Linux keeps in
+// memory. Then whatever writes a file waits. A CI machine with 4 processors keeps three, for three files side by side.
+if (isLinux && !isASAN) testsAtOnce(Math.ceil(availableParallelism() / 4));
 
 const program = {
   "main.ts": `

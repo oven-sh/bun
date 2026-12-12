@@ -105,7 +105,7 @@ impl FileBinder<'_, '_> {
 
     /// The options may ask for another type when the program runs, and then the file is another module.
     fn has_options(&self, call: ExprId) -> bool {
-        matches!(self.hir[call].kind, ExprKind::ImportCall { args } if args.len() > 1)
+        matches!(self.hir[call].kind, ExprKind::ImportCall { args, .. } if args.len() > 1)
     }
 
     fn is_then_of_promise(&self, name: Atom) -> bool {

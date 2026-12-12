@@ -53,3 +53,45 @@ test.concurrent.each(["--threads=1", "--threads=4"])(
   },
   longLimit,
 );
+
+// lowered.mjs and requires.cjs are not checked, and they come before checked.ts in the program. To add one, requires.cjs needs the
+// type of `level`, so lowering it is the first to evaluate the initializer in checked.ts. The error still belongs to
+// checked.ts, and it is reported once.
+const askedFirst = (wrong: string) => ({
+  "tsconfig.json": JSON.stringify({
+    compilerOptions: {
+      allowJs: true,
+      checkJs: false,
+      strict: true,
+      noEmit: true,
+      target: "esnext",
+      module: "esnext",
+      moduleResolution: "bundler",
+      types: [],
+      skipLibCheck: true,
+    },
+  }),
+  "package.json": `{ "name": "asked-first" }`,
+  "main.cjs": `console.log(require("./checked.ts").level);\n`,
+  "checked.ts": `import "./lowered.mjs";\nimport below from "./nothing.cjs";\nexport const level = ${wrong};\n`,
+  "nothing.cjs": `throw new Error("nothing here");\n`,
+  "lowered.mjs": `import above from "./requires.cjs";\nexport const level = above.level;\n`,
+  "requires.cjs": `module.exports = { level: require("./checked.ts").level + 1 };\n`,
+});
+
+// Both are reported at the end of a file's check, because their messages print a type.
+test.concurrent.each([
+  ["a property that the type does not have", "below.level", "checked.ts(3,28): error TS2339"],
+  ["a spread of a type that is not iterable", "[...below]", "checked.ts(3,26): error TS2488"],
+])(
+  "bun check --aot reports %s once if the lowering of a file that is not checked evaluates it first",
+  async (_, wrong, error) => {
+    using dir = tempDir("check-aot-asked-first", askedFirst(wrong));
+    for (const threads of ["--threads=1", "--threads=8"]) {
+      const plain = await check(String(dir), threads, "main.cjs");
+      expect({ threads, ...plain }).toEqual({ threads, errors: [error], exitCode: 1 });
+      expect({ threads, ...(await check(String(dir), threads, "--aot", "main.cjs")) }).toEqual({ threads, ...plain });
+    }
+  },
+  longLimit,
+);

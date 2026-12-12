@@ -460,22 +460,6 @@ impl PartialEq for AnyResponse<'_> {
     }
 }
 
-/// Mirrors `UWSResponseKind` in headers-handwritten.h.
-#[repr(i32)]
-enum Kind {
-    Tcp = 0,
-    Ssl = 1,
-    H2 = 2,
-    H3 = 3,
-}
-
-/// A unique, invariant `'r` pairs the kind with the `ErasedResponse` of the same `with_erased` call.
-#[repr(transparent)]
-pub struct ResponseKind<'r>(Kind, PhantomData<Cell<&'r ()>>);
-
-#[repr(transparent)]
-pub struct ErasedResponse<'r>(*mut c_void, PhantomData<Cell<&'r ()>>);
-
 /// A response with an erased lifetime. A cell can drop it through `&self` while a result of `get` is still live.
 pub struct StoredResponse(AnyResponse<'static>);
 
@@ -572,20 +556,6 @@ impl<'a> AnyResponse<'a> {
     #[inline]
     pub fn as_ptr(self) -> *mut c_void {
         any_dispatch!(self, |r| std::ptr::from_ref(r).cast_mut().cast())
-    }
-
-    pub fn with_erased<R>(
-        self,
-        f: impl for<'r> FnOnce(ResponseKind<'r>, ErasedResponse<'r>) -> R,
-    ) -> R {
-        let kind = match self {
-            AnyResponse::TCP(_) => Kind::Tcp,
-            AnyResponse::SSL(_) => Kind::Ssl,
-            AnyResponse::H2(_) => Kind::H2,
-            AnyResponse::H3(_) => Kind::H3,
-        };
-        let res = ErasedResponse(self.as_ptr(), PhantomData);
-        f(ResponseKind(kind, PhantomData), res)
     }
 
     pub fn get_remote_socket_info(self) -> Option<SocketAddress> {

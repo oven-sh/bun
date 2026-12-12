@@ -4,8 +4,18 @@ import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "compiled-list-loops-fixture.js");
 
-async function run(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+const preemptedOnOneVM = {
+  ON_THREAD: "1",
+  BUN_JSC_jsThreadCarriers: "1",
+  BUN_JSC_jsThreadSpareCarriers: "0",
+  BUN_JSC_jsThreadTimeSlice: "50",
+  BUN_JSC_useJSThreadInlineJoin: "0",
+};
+
+const run = (...cmd: string[]) => runWith({}, ...cmd);
+
+async function runWith(env: Record<string, string>, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
@@ -50,7 +60,12 @@ describe.each([
     "sortOfNumbersStoresOnlyElements",
     "unshiftsLoseNoElement",
   ])("%s", async name => {
-    expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    const [parallel, preempted] = await Promise.all([
+      run(executable, name),
+      runWith(preemptedOnOneVM, executable, name),
+    ]);
+    const passed = { stdout: name + "\n", stderr: "", exitCode: 0 };
+    expect({ parallel, preempted }).toEqual({ parallel: passed, preempted: passed });
   });
 });
 

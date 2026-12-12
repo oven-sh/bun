@@ -446,7 +446,8 @@ const cases = {
 };
 
 for (const name of process.argv.slice(2)) {
-  cases[name]();
+  if (process.env.ON_THREAD) new Thread(cases[name]).join();
+  else cases[name]();
   console.log(name);
 }
 export {};

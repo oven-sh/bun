@@ -106,7 +106,7 @@ impl Checker<'_, '_> {
                 self.check_module_syntax_position(hir, bound, file, s, code);
                 self.check_module_syntax_in_namespace(file, s, 1147);
                 self.check_import_attribute_values(hir, file, s);
-                // To `bun run`, `source` is the name of the default import.
+                // The compiler does not support source phase imports.
                 let import = &hir[import];
                 if import.phase == ImportPhase::Source {
                     let after_source = match import.default.is_some() {

@@ -27,7 +27,7 @@ declare module "*" with { type: "bytes" } {
    * The contents of the file.
    */
   var bytes: Uint8Array<ArrayBuffer>;
-  export = bytes;
+  export default bytes;
 }
 
 declare module "*" with { type: "file" } {

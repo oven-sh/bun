@@ -47,7 +47,6 @@ pub(super) struct Source<'r> {
     offsets: Offsets<'r>,
     /// Line starts where only `\n`, `\r\n` and `\r` end a line. `None` if they're the same as in `offsets`.
     lines: Option<LineStarts>,
-    /// [`Meta::is_oxlint`]
     tool: Tool,
 }
 
@@ -86,7 +85,7 @@ impl<'r> Source<'r> {
             text,
             offsets,
             lines,
-            tool: meta.tool,
+            tool: meta.flavor.tool(),
         }
     }
 

@@ -13,6 +13,7 @@ pub(crate) mod summary;
 mod unix;
 mod xml;
 
+use crate::configs::Flavor;
 use crate::results::{Counts, FileResult};
 use crate::run::Pool;
 use bun_core::fmt::TerminalHyperlink;
@@ -62,7 +63,7 @@ impl Format {
         .concat()
     }
 
-    /// With `is_oxlint`, the config is oxlint's, so the names mean oxlint's formats.
+    /// With [`Tool::Oxlint`], the names mean oxlint's formats.
     pub(crate) fn by_name(name: &[u8], tool: Tool) -> Option<Format> {
         Some(match name {
             b"json-with-metadata" => Format::JsonWithMetadata,
@@ -188,16 +189,14 @@ pub(crate) struct Meta<'m> {
     /// Also print the `github` format, because this runs in GitHub Actions.
     pub(crate) github_annotations: bool,
     pub(crate) run: oxlint::Run,
-    /// The config is oxlint's, so the output names oxlint as the tool.
-    pub(crate) tool: Tool,
-    /// No ESLint or oxlint config applies.
-    pub(crate) is_native: bool,
+    /// With oxlint's config, the output names oxlint as the tool.
+    pub(crate) flavor: Flavor,
     pub(crate) pool: &'m Pool,
     /// Bun's version.
     pub(crate) version: &'m [u8],
 }
 
-/// The line and column of `message` for a format that ESLint doesn't have. `is_oxlint` is [`Meta::is_oxlint`]. With it,
+/// The line and column of `message` for a format that ESLint doesn't have. With [`Tool::Oxlint`],
 /// a report at line 0 has no location.
 fn display_position(message: &LintMessage, tool: Tool) -> (u32, u32) {
     match tool {

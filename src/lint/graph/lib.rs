@@ -23,7 +23,7 @@
 use bun_core::strings;
 use bun_glob::{BunGlobWalker, Pattern};
 use bun_lint::ast::File;
-use bun_lint::language::{LanguageOptions, Parser, Tool};
+use bun_lint::language::{ConfigFlavor, LanguageOptions, Parser};
 use bun_lint::modules::{
     Declaration, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId, ModuleSystem,
     Modules, Reader, Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
@@ -962,16 +962,15 @@ impl<'h> Graph<'h> {
             return Some(self.make_record(path.to_vec(), &[], false, None));
         }
         // Accept anything that can be parsed.
-        let tool = if self.flavor() == Flavor::Oxlint {
-            Tool::Oxlint
-        } else {
-            Tool::Eslint
+        let flavor = match self.flavor() {
+            Flavor::Oxlint => ConfigFlavor::Oxlint,
+            Flavor::EslintPluginImport => ConfigFlavor::Eslint,
         };
         let language = LanguageOptions {
             parser: Parser::TypeScript,
             experimental_decorators: true,
-            tool,
-            rejects_what_parser_rejects: tool == Tool::Eslint,
+            flavor,
+            rejects_what_parser_rejects: flavor != ConfigFlavor::Oxlint,
             ..LanguageOptions::default()
         };
         with_file(path, &text, &language, None, |file| {

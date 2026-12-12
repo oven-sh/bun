@@ -154,7 +154,7 @@ impl NoFallthrough {
             return;
         }
         // With an ESLint or oxlint config, only what those tools treat as the end of a case counts.
-        let exits = || cx.language().has_no_foreign_config && previous.body().iter().any(never_completes);
+        let exits = || cx.language().has_no_foreign_config() && previous.body().iter().any(never_completes);
         let is_switch_exit_reachable = !ends_with_jump && previous.is_end_reachable() && !exits();
         let is_fallthrough = is_switch_exit_reachable && may_fall_through;
         if !is_fallthrough && (is_switch_exit_reachable || !self.report_unused_fallthrough_comment) {

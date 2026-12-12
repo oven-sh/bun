@@ -1536,7 +1536,7 @@ fn find_use_in_access(hir: &hir::File<'_>, access: ExprId, value: ExprId) -> Use
             name,
             presence,
         },
-        MemberKey::PrivateName(_) => Use::Object { presence: presence },
+        MemberKey::PrivateName(_) => Use::Object { presence },
         MemberKey::Computed(key) => Use::Keyed {
             access,
             key,

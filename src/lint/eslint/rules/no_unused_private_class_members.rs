@@ -444,7 +444,7 @@ impl Rule for NoUnusedPrivateClassMembers {
                         true => None,
                         // `--fix-suggestions` applies this without review, so keep `#sent = sendEmail()`.
                         false
-                            if cx.language().has_no_foreign_config
+                            if cx.language().has_no_foreign_config()
                                 && !is_safe_to_remove(declared) =>
                         {
                             None

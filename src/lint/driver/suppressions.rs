@@ -22,7 +22,7 @@ type ByRule = Vec<(Vec<u8>, u64)>;
 #[derive(Default)]
 pub(crate) struct Suppressions(Vec<(Vec<u8>, ByRule)>);
 
-/// Returns the file's name for `message`'s rule. `None` if it can't be suppressed. With `is_oxlint`, the file is
+/// Returns the file's name for `message`'s rule. `None` if it can't be suppressed. With `Tool::Oxlint`, the file is
 /// oxlint's. It uses oxlint's diagnostic names, `typescript/array-type` for `typescript(array-type)`, and has no
 /// entries for type checker errors.
 pub(crate) fn rule_of(message: &LintMessage, tool: Tool) -> Option<Vec<u8>> {

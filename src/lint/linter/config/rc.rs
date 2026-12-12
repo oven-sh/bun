@@ -10,13 +10,14 @@
 #[path = "oxlint_categories.rs"]
 mod categories;
 
-use super::flat::{ConfigError, Reader, Semantics};
+use super::flat::{ConfigError, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::{Config, ConfigObject, Pattern, oxlint_options, presets, shape};
 use crate::context::Severity;
 use crate::fix::SuggestionKind;
 use crate::js_plugin;
+use crate::language::ConfigFlavor;
 use crate::linter::registry::{
     Registry, canonical_oxlint_plugin, is_oxlint_rule_key, oxlint_rule_key, oxlint_written_name,
     parse_rule_id,
@@ -1233,8 +1234,7 @@ impl Config {
             reader: Reader {
                 registry,
                 base_path: base_path.clone(),
-                prefers_typescript_rules: true,
-                has_every_rule: false,
+                flavor: ConfigFlavor::Oxlint,
                 objects: Vec::new(),
                 notes: Vec::new(),
                 advice: Vec::new(),
@@ -1331,11 +1331,7 @@ impl Config {
             without_modules: !rc.has_plugin(Plugin::Import),
             oxlintrc_options,
             oxlint_print_config,
-            ..rc.reader.finish(Semantics {
-                keeps_options: false,
-                accepts_all_plugins: true,
-                is_legacy: false,
-            })
+            ..rc.reader.finish()
         })
     }
 

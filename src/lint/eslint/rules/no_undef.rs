@@ -92,7 +92,7 @@ impl Rule for NoUndef {
         let mut globals: ByName<u8> = ByName::default();
         // With no config file, a name that the file tests with `typeof` isn't reported anywhere in it. The author knows
         // it may be missing: `if (typeof define === "function" && define.amd) define(factory);`
-        let trusts_typeof = cx.language().has_no_foreign_config && !self.considers_typeof;
+        let trusts_typeof = cx.language().has_no_foreign_config() && !self.considers_typeof;
         let tested: OnceCell<Vec<Name>> = OnceCell::new();
         let names_with_typeof = || {
             file.unresolved_references()

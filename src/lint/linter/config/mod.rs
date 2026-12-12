@@ -74,7 +74,7 @@ use super::resolved::{
 use super::schema;
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::{GlobalsFromOptions, InferGlobals, LanguageOptions, Tool};
+use crate::language::{ConfigFlavor, GlobalsFromOptions, InferGlobals, LanguageOptions, Tool};
 use crate::languages::{Dialect, Language, Rejection};
 use crate::options::Json;
 use crate::paths;
@@ -384,11 +384,13 @@ impl ConfigObject {
 
 /// True if merging `settings` into nothing yields the same value. The merge drops `__proto__`, and a flat config keeps
 /// only one entry of a duplicated key.
-fn merge_is_identity(settings: &Json, is_legacy: bool) -> bool {
+fn merge_is_identity(settings: &Json, flavor: ConfigFlavor) -> bool {
     let entries = settings.as_object().unwrap_or_default();
     let is_again = |at: usize, key: &[u8]| entries.iter().take(at).any(|it| it.0 == key);
     let mut entries = entries.iter().enumerate();
-    entries.all(|(at, it)| it.0 != b"__proto__" && (is_legacy || !is_again(at, &it.0)))
+    entries.all(|(at, it)| {
+        it.0 != b"__proto__" && (flavor == ConfigFlavor::EslintRc || !is_again(at, &it.0))
+    })
 }
 
 impl Default for ConfigObject {
@@ -670,12 +672,7 @@ impl Heads {
 pub struct Config {
     base_path: Vec<u8>,
     objects: Vec<ConfigObject>,
-    /// A rule setting that's only a severity keeps the options of the one it overrides.
-    keeps_options: bool,
-    /// Any plugin that isn't built in counts as configured.
-    accepts_all_plugins: bool,
-    /// It's built from ESLint 8's files.
-    is_legacy: bool,
+    flavor: ConfigFlavor,
     /// [`LanguageOptions::eslint_major`]
     eslint_major: u8,
     /// [`LanguageOptions::without_modules`]
@@ -687,10 +684,6 @@ pub struct Config {
     lints_all_named_files: bool,
     /// The index of the object with the patterns that make ESLint 8 ignore dotfiles.
     dot_patterns: Option<usize>,
-    /// An ESLint rule that typescript-eslint extends means the extension rule, as in oxlint.
-    prefers_typescript_rules: bool,
-    /// [`ResolvedConfig::has_every_rule`]
-    has_every_rule: bool,
     /// The `options` of an `.oxlintrc.json` and of the files it extends.
     oxlintrc_options: Vec<(Vec<u8>, Json)>,
     /// [`Config::oxlint_print_config`]
@@ -847,7 +840,7 @@ impl Within<'_> {
         is_selected: bool,
     ) -> FileConfig {
         let config = self.config;
-        let must_match = !(is_selected && config.is_legacy);
+        let must_match = !(is_selected && config.flavor == ConfigFlavor::EslintRc);
         let missing = self.missing_frameworks;
         let matching = {
             let Some((parts, entry)) = self.see(path, PathKind::File) else {
@@ -1018,7 +1011,7 @@ impl Config {
         let mut seen: Vec<&[u8]> = Vec::new();
         let settings = self.objects.iter().flat_map(|it| &it.rules);
         for setting in
-            settings.filter(|_| self.prefers_typescript_rules && !self.js_plugins.is_empty())
+            settings.filter(|_| self.flavor == ConfigFlavor::Oxlint && !self.js_plugins.is_empty())
         {
             let id = &setting.id[..];
             let is_on = setting.severity != Severity::Off && setting.builtin_plugin.is_none();
@@ -1111,7 +1104,7 @@ impl Config {
     /// nothing is outside a config, so a path outside the base path is matched as an absolute path.
     fn relative(&self, path: &[u8]) -> Vec<u8> {
         let relative = paths::relative_to_base(&self.base_path, path);
-        match self.prefers_typescript_rules && paths::is_external(&relative) {
+        match self.flavor == ConfigFlavor::Oxlint && paths::is_external(&relative) {
             true => paths::rooted(path),
             false => relative,
         }
@@ -1126,7 +1119,7 @@ impl Config {
     pub fn see(&self, directory: &[u8]) -> Seen {
         let before_name = paths::relative_to_base_before_name(&self.base_path, directory);
         let before_name = before_name.map(|seen| {
-            if !(self.prefers_typescript_rules && paths::is_external(&seen)) {
+            if !(self.flavor == ConfigFlavor::Oxlint && paths::is_external(&seen)) {
                 return seen;
             }
             let mut rooted = paths::rooted(directory);
@@ -1229,7 +1222,12 @@ impl Config {
         }
         // ESLint 8 lints every file it's given, whatever its name.
         let missing = self.missing_frameworks(detected);
-        self.get_if(registry, file, !self.is_legacy, missing)
+        self.get_if(
+            registry,
+            file,
+            self.flavor != ConfigFlavor::EslintRc,
+            missing,
+        )
     }
 
     /// The same for a file that's known to be inside the base path and not ignored: the code that walks the directories
@@ -1379,7 +1377,7 @@ impl Config {
         let meta = entry.meta;
         let is_extension =
             meta.plugin == Plugin::TypeScript && meta.extends_base_rule == Some(meta.name);
-        if !self.prefers_typescript_rules || !is_extension {
+        if self.flavor != ConfigFlavor::Oxlint || !is_extension {
             return meta;
         }
         // A few are in both plugins.
@@ -1423,9 +1421,9 @@ impl Config {
     /// ESLint's or oxlint's error for options that the schema of a JavaScript plugin's rule rejects. `lines` come from
     /// [`schema::validate_js`].
     fn js_options_error(&self, rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
-        match self.prefers_typescript_rules {
-            true => oxlint_js_options_error(rule, options, lines),
-            false => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
+        match self.flavor.tool() {
+            Tool::Oxlint => oxlint_js_options_error(rule, options, lines),
+            Tool::Eslint => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
         }
     }
 
@@ -1450,7 +1448,7 @@ impl Config {
             setting_of(rules, id.as_bytes());
         }
         // An `.eslintrc` has them already.
-        if self.eslint_major == 8 && !self.is_legacy {
+        if self.eslint_major == 8 && self.flavor != ConfigFlavor::EslintRc {
             let all = eslintrc::default_options_of_eslint_8();
             for (id, defaults) in all.as_object().unwrap_or_default() {
                 if let Some(setting) = setting_of(rules, id) {
@@ -1472,11 +1470,11 @@ impl Config {
         options: Arc<[Json]>,
     ) -> ConfiguredJsRule {
         // ESLint 8 has already validated them, and accepts anything for a rule without a schema.
-        let validated = match self.is_legacy {
+        let validated = match self.flavor == ConfigFlavor::EslintRc {
             true => Ok(schema::with_js_defaults(rule, &options)),
             false => schema::validate_js(rule, &options),
         };
-        let is_checked = !(self.prefers_typescript_rules && options.is_empty());
+        let is_checked = !(self.flavor == ConfigFlavor::Oxlint && options.is_empty());
         if severity != Severity::Off
             && is_checked
             && config.error.is_none()
@@ -1506,10 +1504,7 @@ impl Config {
         };
         let mut rules: Vec<RuleSetting> = Vec::new();
         let mut config = ResolvedConfig {
-            skips_unknown_rules: self.accepts_all_plugins,
-            prefers_typescript_rules: self.prefers_typescript_rules,
-            has_every_rule: self.has_every_rule,
-            understands_oxlint_comments: self.prefers_typescript_rules,
+            flavor: self.flavor,
             ..ResolvedConfig::default()
         };
         let mut plugins: Vec<&[u8]> = Vec::new();
@@ -1547,13 +1542,13 @@ impl Config {
                 }
                 plugin_indices.push(plugin_index);
             }
-            let merge_into = match self.is_legacy {
+            let merge_into = match self.flavor == ConfigFlavor::EslintRc {
                 true => eslintrc::merge_into,
                 false => merge::deep_merge_into,
             };
             merge_into(&mut language_options, &object.language_options);
             if let Some(object_settings) = &object.settings {
-                if settings.is_none() && merge_is_identity(object_settings, self.is_legacy) {
+                if settings.is_none() && merge_is_identity(object_settings, self.flavor) {
                     settings = Some(Arc::clone(object_settings));
                 } else {
                     let merged = settings.get_or_insert_with(|| Arc::new(Json::Null));
@@ -1561,7 +1556,7 @@ impl Config {
                 }
             }
             linter.merge_json(&object.linter_options);
-            match self.is_legacy {
+            match self.flavor == ConfigFlavor::EslintRc {
                 true => eslintrc::merge_rules(&mut rules, &object.rules),
                 false => {
                     let skipped = match object.override_plugin_sets.is_some() && !have_categories {
@@ -1573,7 +1568,7 @@ impl Config {
                         }
                     };
                     let settings = object.rules.get(skipped..).unwrap_or_default();
-                    merge::merge_rules(&mut rules, settings, self.keeps_options);
+                    merge::merge_rules(&mut rules, settings, self.flavor.keeps_options());
                 }
             }
             for plugin in &object.foreign_plugins {
@@ -1594,8 +1589,8 @@ impl Config {
                 (config.processor_location).clone_from(&object.processor_location);
             }
         }
-        let resolved =
-            (self.is_legacy).then(|| eslintrc::resolve(&mut language_options, self.eslint_major));
+        let resolved = (self.flavor == ConfigFlavor::EslintRc)
+            .then(|| eslintrc::resolve(&mut language_options, self.eslint_major));
         let eslint_8 = match resolved {
             Some(Ok(eslint_8)) => Some(Arc::new(eslint_8)),
             Some(Err(message)) => {
@@ -1626,32 +1621,27 @@ impl Config {
             None => None,
         };
         config.line_breaks = line_breaks;
-        let env_tables = match (self.is_legacy, self.prefers_typescript_rules) {
-            (true, _) => Tables::Eslint8,
-            (false, true) => Tables::Oxlint,
-            (false, false) => Tables::Today,
+        let env_tables = match self.flavor {
+            ConfigFlavor::EslintRc => Tables::Eslint8,
+            ConfigFlavor::Oxlint => Tables::Oxlint,
+            ConfigFlavor::Eslint | ConfigFlavor::BuiltIn => Tables::Today,
         };
         let settings = settings.unwrap_or_else(|| Arc::new(Json::Null));
         // oxlint has no such setting.
         config.has_unknown_resolver =
-            !self.prefers_typescript_rules && flat::settings_have_unknown_resolver(&settings);
+            self.flavor != ConfigFlavor::Oxlint && flat::settings_have_unknown_resolver(&settings);
         let make = || GlobalsFromOptions::new(&language_options, env_tables);
         let globals = self.cache.globals(&language_options, make);
         config.language = LanguageOptions::from_json_with(&language_options, settings, globals);
         // oxlint has no `parser`.
-        config.language.rejects_what_parser_rejects = !self.prefers_typescript_rules;
-        config.language.tool = if self.prefers_typescript_rules {
-            Tool::Oxlint
-        } else {
-            Tool::Eslint
-        };
-        config.language.has_no_foreign_config = self.has_every_rule;
-        config.language.has_oxc_scopes = self.prefers_typescript_rules;
+        config.language.rejects_what_parser_rejects = self.flavor != ConfigFlavor::Oxlint;
+        config.language.flavor = self.flavor;
+        config.language.has_oxc_scopes = self.flavor == ConfigFlavor::Oxlint;
         config.language.eslint_8 = eslint_8;
         config.language.eslint_major = self.eslint_major;
         config.language.without_modules = self.without_modules;
         config.language.infers_globals = self.infers_globals;
-        let decides_by_syntax = self.has_every_rule
+        let decides_by_syntax = self.flavor == ConfigFlavor::BuiltIn
             && match config.language.resolve_source_type(&language_options) {
                 Ok(decides_by_syntax) => decides_by_syntax,
                 Err(message) => {
@@ -1706,8 +1696,8 @@ impl Config {
         for mut setting in rules {
             // ESLint's `throwRuleNotFoundError`, where it's certain that ESLint has no such rule.
             if setting.severity != Severity::Off
-                && !self.accepts_all_plugins
-                && !self.has_every_rule
+                && !self.flavor.accepts_all_plugins()
+                && self.flavor != ConfigFlavor::BuiltIn
                 && config.error.is_none()
             {
                 let problem = match &setting.plugin[..] {
@@ -1748,7 +1738,7 @@ impl Config {
                 continue;
             }
             let foreign = &config.foreign_plugins;
-            if !self.prefers_typescript_rules
+            if self.flavor != ConfigFlavor::Oxlint
                 && let Some(rule) =
                     find_formatting_rule(registry, &setting.id, foreign, &js_plugins)
             {
@@ -1769,9 +1759,9 @@ impl Config {
             // Except for a rule written with oxlint's name for the built-in plugin (`node/..`), or one that comes from
             // a category.
             let is_native_for_oxlint =
-                self.prefers_typescript_rules && setting.builtin_plugin.is_some();
+                self.flavor == ConfigFlavor::Oxlint && setting.builtin_plugin.is_some();
             let is_hidden = js.is_some()
-                && self.accepts_all_plugins
+                && self.flavor.accepts_all_plugins()
                 && !is_native_for_oxlint
                 && !config.prefers_native_rules_of(registry, prefix);
             let native = match is_hidden {
@@ -1805,7 +1795,7 @@ impl Config {
             };
             if let Some((_, old)) = renamed {
                 // The options are the old rule's. ESLint 8 has already validated them.
-                if !self.is_legacy
+                if self.flavor != ConfigFlavor::EslintRc
                     && setting.severity != Severity::Off
                     && config.error.is_none()
                     && let Err(lines) = schema::validate_js(old, &setting.options)
@@ -1852,7 +1842,7 @@ impl Config {
                 && setting.severity != Severity::Off
                 && renamed.is_none();
             let index = is_validated.then(|| registry.index_of(entry)).flatten();
-            if !self.is_legacy
+            if self.flavor != ConfigFlavor::EslintRc
                 && renamed.is_none()
                 && !index.is_some_and(|it| self.cache.is_valid(it, &options))
             {
@@ -1884,7 +1874,7 @@ impl Config {
                     .or(or_else),
             );
         }
-        if self.prefers_typescript_rules {
+        if self.flavor == ConfigFlavor::Oxlint {
             let makes_variables = |it: &ConfiguredRule| {
                 it.severity != Severity::Off && it.entry.meta.name == "no-unused-vars"
             };
@@ -1895,7 +1885,7 @@ impl Config {
             config.language.rules_missing_in_oxlint = lacking.map(|it| it.entry.meta).collect();
         }
         // oxlint looks up the severity of a tsgolint report by the rule's bare name, and finds ESLint's rule first if it's on.
-        if self.prefers_typescript_rules {
+        if self.flavor == ConfigFlavor::Oxlint {
             let is_on = |it: &ConfiguredRule, plugin: Plugin| {
                 it.severity != Severity::Off && it.entry.meta.plugin == plugin
             };
@@ -1916,7 +1906,9 @@ impl Config {
         if !self.js_plugins.is_empty() {
             // ESLint looks for a rule in the plugins of the objects that apply to the file.
             let has = |it: &&Arc<js_plugin::Plugin>| {
-                self.accepts_all_plugins || self.has_every_rule || plugins.contains(&&it.name[..])
+                self.flavor.accepts_all_plugins()
+                    || self.flavor == ConfigFlavor::BuiltIn
+                    || plugins.contains(&&it.name[..])
             };
             config.js_plugins = js_plugins.iter().filter(has).cloned().collect();
             let sources: Vec<&Json> = indices
@@ -1930,7 +1922,7 @@ impl Config {
             ));
         }
         // Only set from here on, because a rule that's turned off can be configured without its plugin.
-        if !self.accepts_all_plugins && !self.has_every_rule {
+        if !self.flavor.accepts_all_plugins() && self.flavor != ConfigFlavor::BuiltIn {
             let mut implemented: Vec<Plugin> = Vec::new();
             let is_foreign =
                 |it: &&&[u8]| config.foreign_plugins.iter().any(|other| **other == ***it);
@@ -1998,8 +1990,8 @@ impl Config {
         let (prefix, name) = (&full_name[..slash], &full_name[slash + 1..]);
         let is_built_in = plugins.contains(&prefix)
             && !config.foreign_plugins.iter().any(|it| **it == *prefix)
-            && !self.is_legacy
-            && !self.prefers_typescript_rules;
+            && self.flavor != ConfigFlavor::EslintRc
+            && self.flavor != ConfigFlavor::Oxlint;
         let language = registry.language(Plugin::from_prefix(prefix)?, name)?;
         is_built_in.then_some((language, name))
     }

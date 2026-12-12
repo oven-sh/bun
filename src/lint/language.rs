@@ -168,6 +168,40 @@ pub enum Tool {
     Oxlint,
 }
 
+/// Which tool's conventions apply: what's ignored by default, what a pattern means.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum ConfigFlavor {
+    /// `eslint.config.*`
+    #[default]
+    Eslint,
+    /// `.oxlintrc.json`
+    Oxlint,
+    /// `.eslintrc.*`
+    EslintRc,
+    /// No configuration file was found.
+    BuiltIn,
+}
+
+impl ConfigFlavor {
+    #[inline]
+    pub fn tool(self) -> Tool {
+        match self {
+            ConfigFlavor::Oxlint => Tool::Oxlint,
+            ConfigFlavor::Eslint | ConfigFlavor::EslintRc | ConfigFlavor::BuiltIn => Tool::Eslint,
+        }
+    }
+
+    /// A rule setting that's only a severity keeps the options of the one it overrides.
+    pub(crate) fn keeps_options(self) -> bool {
+        self != ConfigFlavor::Oxlint
+    }
+
+    /// Any plugin that isn't built in counts as configured.
+    pub(crate) fn accepts_all_plugins(self) -> bool {
+        matches!(self, ConfigFlavor::Oxlint | ConfigFlavor::EslintRc)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LanguageOptions {
     /// The year: 2015, 2016, .. For ES3 and ES5, 3 and 5.
@@ -217,12 +251,8 @@ pub struct LanguageOptions {
     /// [`parse_error`](crate::linter::parse_error). `false` with an oxlint config, because oxlint has its own parser
     /// and no `parser` option. Then only files that Bun can't parse are rejected.
     pub rejects_what_parser_rejects: bool,
-    /// The config is an oxlint config. Where an oxlint rule behaves differently from the ESLint or plugin rule it's a
-    /// port of, follow oxlint.
-    pub tool: Tool,
-    /// There's no ESLint or oxlint config, so no rule has to match an installed package's behavior.
-    pub has_no_foreign_config: bool,
-    /// Set with `has_no_foreign_config` when each file's syntax decides whether it's a module. `self` then applies to
+    pub flavor: ConfigFlavor,
+    /// Set with [`ConfigFlavor::BuiltIn`] when each file's syntax decides whether it's a module. `self` then applies to
     /// files with module syntax, and this copy applies to files without it, which are CommonJS.
     /// [`File::new`](crate::ast::File::new) picks one, so [`File::language`](crate::ast::File::language) is correct for
     /// the file. See [`LanguageOptions::resolve_source_type`].
@@ -298,13 +328,22 @@ fn source_type_of(value: Option<&Json>) -> Option<SourceType> {
 impl LanguageOptions {
     #[inline]
     pub fn tool(&self) -> Tool {
-        self.tool
+        self.flavor.tool()
     }
 
+    /// The config is an oxlint config. Where an oxlint rule behaves differently from the ESLint or plugin rule it's a
+    /// port of, follow oxlint.
     #[inline]
     pub fn is_oxlint(&self) -> bool {
-        self.tool == Tool::Oxlint
+        self.flavor == ConfigFlavor::Oxlint
     }
+
+    /// There's no ESLint or oxlint config, so no rule has to match an installed package's behavior.
+    #[inline]
+    pub fn has_no_foreign_config(&self) -> bool {
+        self.flavor == ConfigFlavor::BuiltIn
+    }
+
     /// The variables that oxlint's `addGlobals` defines for a plugin, in its order: for each enabled `env` the
     /// read-only variables and then the writable ones, followed by the entries of `globals`. A name in `globals` only
     /// appears in that last group, and not at all if it's `"off"`. Unlike oxlint's own rules, plugins only get `Array`
@@ -506,8 +545,7 @@ impl LanguageOptions {
                 .iter()
                 .any(|key| is_truthy(parser_options.get(key))),
             rejects_what_parser_rejects: true,
-            tool: Tool::Eslint,
-            has_no_foreign_config: false,
+            flavor: ConfigFlavor::Eslint,
             without_module_syntax: None,
             has_oxc_scopes: false,
             rules_missing_in_oxlint: Vec::new(),
@@ -621,7 +659,7 @@ impl LanguageOptions {
     /// written in TypeScript gets a function scope around it like any other CommonJS file.
     pub fn scope_source_type(&self) -> SourceType {
         match self.parser {
-            Parser::TypeScript if self.has_no_foreign_config => self.source_type,
+            Parser::TypeScript if self.has_no_foreign_config() => self.source_type,
             Parser::TypeScript => match self.parser_source_type.unwrap_or(self.source_type) {
                 SourceType::Module => SourceType::Module,
                 _ => SourceType::Script,
@@ -702,8 +740,7 @@ impl Default for LanguageOptions {
             isolated_declarations: false,
             wants_types: false,
             rejects_what_parser_rejects: true,
-            tool: Tool::Eslint,
-            has_no_foreign_config: false,
+            flavor: ConfigFlavor::Eslint,
             without_module_syntax: None,
             has_oxc_scopes: false,
             rules_missing_in_oxlint: Vec::new(),

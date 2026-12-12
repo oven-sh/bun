@@ -178,7 +178,7 @@ impl CapitalizedComments {
         let is_directive = match cx.language().tool() {
             Tool::Oxlint => oxlint_is_directive(comment, value),
             // Without a config, both tools' directive comments count.
-            Tool::Eslint if cx.language().has_no_foreign_config && oxlint_is_directive(comment, value) => true,
+            Tool::Eslint if cx.language().has_no_foreign_config() && oxlint_is_directive(comment, value) => true,
             Tool::Eslint => ast_utils::matches_comments_ignore_pattern(value) || is_maybe_url(value),
         };
         if is_directive

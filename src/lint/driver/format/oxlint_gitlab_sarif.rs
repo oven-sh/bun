@@ -258,7 +258,7 @@ pub(super) fn write_sarif(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
         }
         all.push(object(result));
     });
-    let (name, version, page): (&[u8], &[u8], &[u8]) = match meta.tool {
+    let (name, version, page): (&[u8], &[u8], &[u8]) = match meta.flavor.tool() {
         Tool::Oxlint => (
             b"oxlint",
             VERSION,

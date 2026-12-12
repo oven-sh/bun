@@ -50,7 +50,7 @@ impl RestrictTemplateExpressions {
             || !self.allow.is_empty()
                 && matches_type_or_base_type(|it| type_matches_some_specifier(it, &self.allow), inner_type)
             || self.uses_default_allow
-                && inner_type.file().language().has_no_foreign_config
+                && inner_type.file().language().has_no_foreign_config()
                 && matches_type_or_base_type(is_allowed_global, inner_type)
             || self.allow_array
                 && inner_type.is_array_or_tuple_type()

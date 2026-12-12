@@ -54,7 +54,7 @@ impl Dialect {
 #[inline]
 pub(crate) fn has_start_end(file: &File) -> bool {
     let language = file.language();
-    Dialect::of(file) == Dialect::Espree || language.is_oxlint() || language.has_no_foreign_config
+    Dialect::of(file) == Dialect::Espree || language.is_oxlint() || language.has_no_foreign_config()
 }
 
 impl FieldEntry {

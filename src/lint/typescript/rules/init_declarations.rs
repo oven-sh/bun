@@ -32,7 +32,7 @@ impl Rule for InitDeclarations {
         if !self.has_mode
             && language.eslint_major >= 10
             && !language.is_oxlint()
-            && !language.has_no_foreign_config
+            && !language.has_no_foreign_config()
         {
             return None;
         }

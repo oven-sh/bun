@@ -81,7 +81,7 @@ pub use syntax::{
 use crate::ast::File;
 use crate::context::{Diagnostic, Severity};
 use crate::js_plugin;
-use crate::language::Tool;
+use crate::language::{ConfigFlavor, Tool};
 use crate::linter::directives::CommentKind;
 use crate::options::{Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
@@ -308,10 +308,10 @@ impl Named<'_> {
     }
 
     /// [`schema::validate`]. `Ok` holds the options that a JavaScript plugin's rule receives.
-    fn validate(self, options: &[Json], has_no_foreign_config: bool) -> Result<Vec<Json>, Vec<u8>> {
+    fn validate(self, options: &[Json], flavor: ConfigFlavor) -> Result<Vec<Json>, Vec<u8>> {
         match self {
             Named::Native(entry) | Named::Instance(&ConfiguredRule { entry, .. }, _) => {
-                schema::validate(entry.meta, options, has_no_foreign_config).map(|()| Vec::new())
+                schema::validate(entry.meta, options, flavor).map(|()| Vec::new())
             }
             Named::Js(rule) => schema::validate_js(rule, options),
         }
@@ -515,7 +515,7 @@ impl<S: RuleSet> Linter<S> {
 
         // oxlint treats everything except `eslint-disable` and the like as ordinary comments: `/* eslint eqeqeq: 0 */`,
         // `/* global a */`, `/* eslint-env node */`.
-        let configures_in_comments = !config.understands_oxlint_comments;
+        let configures_in_comments = !config.understands_oxlint_comments();
         if !options.allow_inline_config || config.linter.no_inline_config || !configures_in_comments
         {
             file.ignore_config_comments();
@@ -528,9 +528,9 @@ impl<S: RuleSet> Linter<S> {
         // count.
         let is_understood = |it: &&ConfigComment| {
             let has_oxlint_prefix = file.slice(it.label_span).starts_with(b"oxlint");
-            match config.understands_oxlint_comments {
+            match config.understands_oxlint_comments() {
                 true => has_oxlint_prefix || options.respects_eslint_comments,
-                false => config.has_every_rule || (!has_oxlint_prefix && !it.is_oxlint_only),
+                false => config.has_every_rule() || (!has_oxlint_prefix && !it.is_oxlint_only),
             }
         };
         let prepared = config.prepared.get_or_init(|| self.prepare(config));
@@ -640,7 +640,7 @@ impl<S: RuleSet> Linter<S> {
             };
         }
         let mut off: Vec<RuleId> = Vec::new();
-        if config.has_every_rule {
+        if config.has_every_rule() {
             let is_on = |id: &RuleId| match is_plain {
                 _ if matches!(id, RuleId::Js(_)) => (running_js.iter()).any(|it| {
                     it.severity != Severity::Off
@@ -681,7 +681,7 @@ impl<S: RuleSet> Linter<S> {
         }
 
         let understands_oxlint_comments =
-            config.understands_oxlint_comments && !config.linter.no_inline_config;
+            config.understands_oxlint_comments() && !config.linter.no_inline_config;
         let is_directive = |it: &&ConfigComment| {
             matches!(
                 it.label,
@@ -1168,7 +1168,7 @@ impl<S: RuleSet> Linter<S> {
         }
         // This has to happen before the comments are applied, because they're compared with the position where a report
         // is shown.
-        if file.language().has_no_foreign_config {
+        if file.language().has_no_foreign_config() {
             problems.iter_mut().for_each(LintMessage::clamp_to_file);
         }
         if wants_positions && !in_run_order {
@@ -1408,7 +1408,7 @@ impl ThrownError<'_> {
     /// `path` is the file that was being linted. `Ok` means oxlint reports this for the file and continues. `Err` means
     /// ESLint ends the run and prints this.
     fn outcome(&self, path: &[u8], config: &ResolvedConfig) -> Result<LintMessage, Vec<u8>> {
-        if !config.prefers_typescript_rules {
+        if !config.prefers_typescript_rules() {
             let occurred: &[u8] = b"\nOccurred while linting ";
             let line = match self.at {
                 // ESLint's `createRuleListeners` puts the rule's name in the message, and then there's no `Rule:` line.
@@ -1499,7 +1499,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
         }
         let js = config.find_js_rule(id);
         // ESLint only accepts a rule's own name. `eslint/no-var` is oxlint's name for `no-var`.
-        let is_of_eslint = !config.has_every_rule && !config.prefers_typescript_rules;
+        let is_of_eslint = !config.has_every_rule() && !config.prefers_typescript_rules();
         let prefix = registry::parse_rule_id(id).0;
         let native = || {
             (config.find_rule(&self.linter.registry, id))
@@ -1513,7 +1513,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
             _ if lacks_it || is_about_layout => None,
             // A plugin in `jsPlugins` hides a built-in plugin with the same name.
             Some(js)
-                if config.skips_unknown_rules
+                if config.skips_unknown_rules()
                     && !config.prefers_native_rules_of(
                         &self.linter.registry,
                         registry::parse_rule_id(id).0,
@@ -1526,16 +1526,16 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
         };
         if found.is_none() {
             // All rules of a loaded plugin are known.
-            let is_known_to_be_missing = lacks_it || js.is_some() && !config.skips_unknown_rules;
+            let is_known_to_be_missing = lacks_it || js.is_some() && !config.skips_unknown_rules();
             // With every rule built in, there's no npm package that could provide the rule a comment enables.
             let may_come_from_package = !is_known_to_be_missing
                 && self.config.is_foreign(id)
-                && !(config.has_every_rule && is_turned_on);
+                && !(config.has_every_rule() && is_turned_on);
             if is_about_layout || may_come_from_package {
                 if is_turned_on && !self.skipped.iter().any(|it| **it == *id) {
                     self.skipped.push(id.into());
                 }
-            } else if is_turned_on || !config.has_every_rule {
+            } else if is_turned_on || !config.has_every_rule() {
                 let message = registry::missing_rule_message(id);
                 self.error(comment, Some(RuleId::Unknown(id.into())), message);
             }
@@ -1546,7 +1546,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
     /// Calls [`Registry::pair_of`], but only in configs where a pair acts as one rule.
     fn pair_of(&self, rule: Named) -> Option<(&'static RuleEntry, &'static RuleEntry)> {
         match rule {
-            Named::Native(entry) if self.config.has_every_rule => {
+            Named::Native(entry) if self.config.has_every_rule() => {
                 self.linter.registry.pair_of(entry.meta)
             }
             _ => None,
@@ -1561,9 +1561,8 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
             return rule;
         };
         let can_run = !extension.meta.requires_types || self.file.types.is_some();
-        let has_no_foreign_config = self.file.language().has_no_foreign_config;
-        let accepts_options =
-            |it: &RuleEntry| schema::validate(it.meta, given, has_no_foreign_config).is_ok();
+        let flavor = self.file.language().flavor;
+        let accepts_options = |it: &RuleEntry| schema::validate(it.meta, given, flavor).is_ok();
         let is_for_base = self.file.is_javascript()
             || !can_run
             || !accepts_options(extension) && accepts_options(base);
@@ -1598,7 +1597,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
         match comment.label {
             Label::Rules => {}
             Label::Env if self.file.language().eslint_8.is_some() => return,
-            Label::Env if self.file.language().has_no_foreign_config => return,
+            Label::Env if self.file.language().has_no_foreign_config() => return,
             Label::Env => {
                 return self.fatal(
                     comment,
@@ -1743,25 +1742,21 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
                 || keeps_options && existing.is_some_and(|it| it.severity() != Severity::Off);
             // ESLint only skips a rule that's off if that's written as `0`.
             let is_zero = matches!(inline.first(), Some(Json::Number(n)) if *n == 0.0);
-            let has_no_foreign_config = self.file.language().has_no_foreign_config;
+            let flavor = self.file.language().flavor;
             let validated = match (is_validated || is_zero, old) {
                 (true, _) => None,
                 (false, Some(old)) => {
                     Some(schema::validate_js(old, &inline[1..]).map(|_| Vec::new()))
                 }
                 // Options are valid for a pair if either rule accepts them.
-                (false, None) => Some(rule.validate(options, has_no_foreign_config).or_else(
-                    |lines| {
-                        let pair = self.pair_of(rule).map(|it| [it.0, it.1]);
-                        let mut pair = pair.iter().flatten();
-                        match pair.any(|it| {
-                            schema::validate(it.meta, options, has_no_foreign_config).is_ok()
-                        }) {
-                            true => Ok(Vec::new()),
-                            false => Err(lines),
-                        }
-                    },
-                )),
+                (false, None) => Some(rule.validate(options, flavor).or_else(|lines| {
+                    let pair = self.pair_of(rule).map(|it| [it.0, it.1]);
+                    let mut pair = pair.iter().flatten();
+                    match pair.any(|it| schema::validate(it.meta, options, flavor).is_ok()) {
+                        true => Ok(Vec::new()),
+                        false => Err(lines),
+                    }
+                })),
             };
             if let Some(Err(lines)) = &validated {
                 let message = quoted(&[

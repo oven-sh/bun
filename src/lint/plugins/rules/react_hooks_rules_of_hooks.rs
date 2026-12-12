@@ -94,13 +94,13 @@ fn is_locally_declared_use(callee: Expr) -> bool {
 /// the plugin.
 fn calls_hook(callee: Expr) -> bool {
     is_hook(callee)
-        && !(callee.file().language().has_no_foreign_config && is_locally_declared_use(callee))
+        && !(callee.file().language().has_no_foreign_config() && is_locally_declared_use(callee))
 }
 
 /// Storybook renders a story's `render` function as a component, so it can call hooks.
 fn is_story_render(name: FunctionName, file: &File) -> bool {
     matches!(name, FunctionName::Ident(name, _) if name.is("render"))
-        && file.language().has_no_foreign_config
+        && file.language().has_no_foreign_config()
         && strings::contains(paths::basename(file.path()), b".stories.")
 }
 

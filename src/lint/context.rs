@@ -790,7 +790,7 @@ impl<'a> Report<'a> {
         data: &[(&'static str, &[u8])],
         fix: impl FnOnce(Fixer<'a>) -> F,
     ) -> Self {
-        let kind = match self.file.language().has_no_foreign_config {
+        let kind = match self.file.language().has_no_foreign_config() {
             true => SuggestionKind::DangerousSuggestion,
             false => SuggestionKind::Suggestion,
         };

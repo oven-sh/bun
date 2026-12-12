@@ -1187,7 +1187,7 @@ impl<'a> Scope<'a> {
         match self.kind() {
             ScopeKind::Module => true,
             ScopeKind::Function => {
-                self.file.language().has_no_foreign_config && matches!(self.node(), Node::File(_))
+                self.file.language().has_no_foreign_config() && matches!(self.node(), Node::File(_))
             }
             _ => false,
         }

@@ -136,7 +136,7 @@ pub(super) fn write_junit(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     });
     let all: usize = files.iter().map(|it| it.all).sum();
     let errors: usize = files.iter().map(|it| it.errors).sum();
-    let name = match meta.tool {
+    let name = match meta.flavor.tool() {
         Tool::Oxlint => "Oxlint",
         Tool::Eslint => "bun lint",
     };

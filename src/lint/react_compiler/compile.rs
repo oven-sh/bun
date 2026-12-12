@@ -81,7 +81,7 @@ impl<'a> Compiler<'a> {
             file,
             flavor,
             wanted,
-            config: config_of(flavor, file.language().has_no_foreign_config),
+            config: config_of(flavor, file.language().has_no_foreign_config()),
             arena: bun_alloc::Arena::new(),
         }
     }

@@ -28,6 +28,7 @@ use crate::{Linter, eslintrc, evaluate, fs, native, paths, rulesdir};
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{Configuration, Host, Route};
+pub(crate) use bun_lint::language::ConfigFlavor as Flavor;
 use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
 use bun_lint::linter::config::json_for_oxlint;
@@ -86,19 +87,6 @@ pub(crate) fn package_that_depends_on<const N: usize>(
 fn installed_version(directory: &[u8], specifier: &[u8]) -> Option<Vec<u8>> {
     let package = installed_package(directory, specifier)?;
     Some(package.get(b"version")?.as_str()?.to_vec())
-}
-
-/// Which tool's conventions apply: what's ignored by default, what a pattern means.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Flavor {
-    /// `eslint.config.*`
-    Eslint,
-    /// `.oxlintrc.json`
-    Oxlint,
-    /// `.eslintrc.*`
-    EslintRc,
-    /// No configuration file was found.
-    BuiltIn,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

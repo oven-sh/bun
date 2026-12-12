@@ -564,7 +564,7 @@ fn style_for(cwd: &[u8], pretty: Option<bool>, to: Destination, show_all: bool) 
         layout,
         color: layout == Layout::Pretty && to.colors,
         cwd,
-        // Callers that print a report override this with `Report::is_case_sensitive`.
+        // Callers that print a report override this with `Report::case_sensitivity`.
         case_sensitivity: CaseSensitivity::Sensitive,
         github_annotations: Output::is_github_action(),
         width: if to.is_tty {

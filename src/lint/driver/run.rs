@@ -597,18 +597,18 @@ impl Run<'_> {
             .unwrap_or_else(|| configs::emulates_oxlint(self.options.flavor, &self.environment.cwd))
     }
 
-    /// `is_oxlint` means the working directory's config is oxlint's. `is_native` means it has no config.
-    fn format(&self, tool: Tool, is_native: bool) -> Result<Format, Vec<u8>> {
+    /// `flavor` is that of the working directory's config.
+    fn format(&self, flavor: Flavor) -> Result<Format, Vec<u8>> {
         let name: &[u8] = match &self.options.format {
             Some(name) => &name[..],
             // This format shows the code, so an agent doesn't have to open the files.
             None if self.environment.is_ai_agent => b"agent",
-            None if tool == Tool::Oxlint && is_agent_for_oxlint() => b"agent",
-            None if tool == Tool::Oxlint && self.environment.is_github_action => b"github",
-            None if tool == Tool::Oxlint || is_native => b"default",
+            None if flavor == Flavor::Oxlint && is_agent_for_oxlint() => b"agent",
+            None if flavor == Flavor::Oxlint && self.environment.is_github_action => b"github",
+            None if matches!(flavor, Flavor::Oxlint | Flavor::BuiltIn) => b"default",
             None => b"stylish",
         };
-        Format::by_name(name, tool).ok_or_else(|| Format::unknown_format_error(name))
+        Format::by_name(name, flavor.tool()).ok_or_else(|| Format::unknown_format_error(name))
     }
 
     /// Returns the error for an option combination that ESLint's `cli.execute` rejects.
@@ -1249,14 +1249,8 @@ impl Run<'_> {
         }
         // An unreadable config is reported when a file is linted with it.
         let cwd_config = loader.for_directory(&environment.cwd).ok();
-        let tool = if cwd_config
-            .as_ref()
-            .is_some_and(|it| it.flavor == Flavor::Oxlint)
-        {
-            Tool::Oxlint
-        } else {
-            Tool::Eslint
-        };
+        let flavor = (cwd_config.as_ref()).map_or(Flavor::Eslint, |it| it.flavor);
+        let tool = flavor.tool();
         self.emulates_oxlint =
             Some(tool == Tool::Oxlint || cwd_config.is_none() && loader.emulates_oxlint());
         if let Some(rejection) = loader.refused() {
@@ -1269,9 +1263,8 @@ impl Run<'_> {
             self.out.exit_code = 2;
             return self.out;
         }
-        let is_native = (cwd_config.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
         let store = bun_lint_graph::Store::new(&environment.cwd);
-        let store = if is_native {
+        let store = if flavor == Flavor::BuiltIn {
             store.with_nearest_tsconfig()
         } else {
             store
@@ -1286,7 +1279,7 @@ impl Run<'_> {
             let run_state = (&*linter, environment, &js_plugins);
             discover::list_as_eslint_8(run_state, &pool, patterns, extensions)
         }));
-        let format = match self.format(tool, is_native) {
+        let format = match self.format(flavor) {
             Ok(format) => format,
             Err(error) => return self.reject(&error),
         };
@@ -1439,7 +1432,10 @@ impl Run<'_> {
             false => self.lint_files(&loader, &context, &pool, &mut phases),
         };
         let warnings = std::mem::take(&mut *loader.warnings.lock());
-        for warning in warnings.iter().filter(|_| !(is_native && options.silent)) {
+        for warning in warnings
+            .iter()
+            .filter(|_| !(flavor == Flavor::BuiltIn && options.silent))
+        {
             self.warn(warning);
         }
         let ignored_eslint_config = loader.ignored_eslint_configs_below();
@@ -1581,13 +1577,12 @@ impl Run<'_> {
                 _ => b" rules enabled in comments",
             };
             // With no config file there's no plugin package these rules could come from, so skip the advice.
-            let is_native = (cwd_config.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
             loader.add_unsupported(&[
                 in_comments.len().to_string().as_bytes(),
                 noun,
                 b" did not run: ",
                 &in_comments.join(&b", "[..]),
-                match is_native {
+                match flavor == Flavor::BuiltIn {
                     true => &b""[..],
                     false => b"\n  Enable at least one rule from the same plugin in your config.",
                 },
@@ -1763,7 +1758,7 @@ impl Run<'_> {
 
         let suppressed = match options.stdin {
             true => Suppressed::default(),
-            false => match self.apply_suppressions(&mut results, tool, is_native) {
+            false => match self.apply_suppressions(&mut results, flavor) {
                 Ok(suppressed) => suppressed,
                 Err(Fatal(error)) => return self.fail(&error),
             },
@@ -1866,8 +1861,7 @@ impl Run<'_> {
                 threads: pool.threads(),
                 seconds: self.began.elapsed().as_secs_f64(),
             },
-            tool,
-            is_native,
+            flavor,
             pool: &pool,
             version: environment.version,
         };
@@ -2000,14 +1994,14 @@ impl Run<'_> {
     fn apply_suppressions(
         &self,
         results: &mut [FileResult],
-        tool: Tool,
-        is_native: bool,
+        flavor: Flavor,
     ) -> Result<Suppressed, Fatal> {
         let (options, cwd) = (self.options, &self.environment.cwd);
         let location = options
             .suppressions_location
             .as_deref()
             .map(paths::from_native);
+        let tool = flavor.tool();
         let default = match tool {
             Tool::Oxlint => suppressions::OXLINT_FILE_NAME,
             Tool::Eslint => suppressions::DEFAULT_FILE_NAME,
@@ -2025,7 +2019,7 @@ impl Run<'_> {
                 .find(|it| fs::is_file(&paths::join(it, default)))
                 .map_or_else(
                     || {
-                        if is_native {
+                        if flavor == Flavor::BuiltIn {
                             project.clone()
                         } else {
                             cwd.clone()

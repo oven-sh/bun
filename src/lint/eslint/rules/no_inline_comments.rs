@@ -83,7 +83,7 @@ impl NoInlineComments {
         let is_directive = match cx.language().tool() {
             Tool::Oxlint => is_directive_for_oxlint(comment),
             // Without a config, both tools' directive comments count.
-            Tool::Eslint if cx.language().has_no_foreign_config && is_directive_for_oxlint(comment) => {
+            Tool::Eslint if cx.language().has_no_foreign_config() && is_directive_for_oxlint(comment) => {
                 true
             }
             Tool::Eslint => ast_utils::is_directive_comment(&comment),

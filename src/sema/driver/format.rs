@@ -40,7 +40,7 @@ pub struct Style<'a> {
     pub color: bool,
     /// The directory that displayed paths are relative to, in the checker's path format.
     pub cwd: &'a [u8],
-    /// `UseCaseSensitiveFileNames`: `Report::is_case_sensitive`.
+    /// `UseCaseSensitiveFileNames`: `Report::case_sensitivity`.
     pub case_sensitivity: CaseSensitivity,
     /// Also print `::error` workflow commands, which GitHub Actions turns into annotations.
     pub github_annotations: bool,

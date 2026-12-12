@@ -11,14 +11,14 @@
 //! 3. [`Legacy::convert`]: one flat config object per element.
 //! 4. [`resolve`]: for the elements that apply to a file, what ESLint 8's `Linter` does with `env` and `parserOptions`.
 
-use super::flat::{ConfigError, LoadLocatedPlugin, Reader, Semantics};
+use super::flat::{ConfigError, LoadLocatedPlugin, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
 use super::{Config, ConfigObject, eslint8, presets};
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::Global;
+use crate::language::{ConfigFlavor, Global};
 use crate::linter::directives::CommentKind;
 use crate::linter::message::{RuleId, write_js_string};
 use crate::linter::registry::{Registry, parse_rule_id};
@@ -2261,8 +2261,7 @@ impl Config {
             reader: Reader {
                 registry,
                 base_path: paths::absolute(options.root),
-                prefers_typescript_rules: false,
-                has_every_rule: false,
+                flavor: ConfigFlavor::EslintRc,
                 objects: Vec::new(),
                 notes: Vec::new(),
                 advice: Vec::new(),
@@ -2339,11 +2338,7 @@ impl Config {
             lints_all_named_files: !options.ignore,
             dot_patterns: Some(dot_patterns),
             eslint_major: options.eslint_major,
-            ..legacy.reader.finish(Semantics {
-                keeps_options: true,
-                accepts_all_plugins: true,
-                is_legacy: true,
-            })
+            ..legacy.reader.finish()
         })
     }
 }

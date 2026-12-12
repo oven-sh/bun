@@ -478,6 +478,16 @@ impl<'p> Checker<'p, '_> {
                 if hir.kind(child) != Kind::Identifier {
                     return self.is_symbol_used_below(file, child, tested_symbol, target);
                 }
+                // `getSymbolAtLocation` resolves the name, which counts as a use even if it's only assigned.
+                if let NodeData::Expr(e) = hir.data(child)
+                    && let ExprKind::Ident(name) = hir[e].kind
+                    && !hir.is_declaration_name(child)
+                    && !hir.is_in_with(hir.start(child))
+                    && self.bound(file).is_write_only_access(hir, e)
+                {
+                    let scope = self.enclosing_scope_of_expr(file, e);
+                    self.note_use_of_tracked_name(file, scope, name, SymFlags::VALUE);
+                }
                 let child_symbol = self.get_symbol_at_location(file, child);
                 is_same_symbol(&child_symbol, tested_symbol)
                     && target.is_none_or(|(expr, tested_node)| {

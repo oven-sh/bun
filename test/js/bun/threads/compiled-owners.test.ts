@@ -54,6 +54,7 @@ describe.each([
   test.each([
     "factoryKeepsFieldsOfOthers",
     "comparisonSeesNewField",
+    "comparisonSeesPublishedField",
     "clearMeetsInsertions",
     "walkGoesOnBehindClear",
     "joinedKeysAreFound",

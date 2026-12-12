@@ -1,6 +1,8 @@
-// `map.set(key, map.get(key) + 1)` finds the place of a substring by its characters.
-// The keys of 49 characters are too long for the stub that does it, so they are what can be counted.
-// COUNT: operation:operationAOTFindCharacters8InMap >= 100
+// In a program with threads, `map.set(key, map.get(key) + 1)` finds the place of a substring by its characters.
+// The keys of 49 characters are too long for the stub that does it. Without the stub, 1833 lookups call the operation.
+// Flags: --compile-exec-argv=--useJSThreads
+// COUNT: operation:operationAOTSharedMapGet >= 100
+// COUNT: operation:operationAOTSharedMapGet <= 600
 function count(words, rounds, first) {
   const counts = new Map();
   counts.set(first, 0);

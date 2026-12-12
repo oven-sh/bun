@@ -2313,7 +2313,8 @@ describe("production headers and import.meta.env", () => {
       "bunfig.toml": `[serve.static]\n${option}\n`,
       "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
       "app.ts": `import "conditional";
-        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV);`,
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, process.env.ONLY_IN_PRODUCTION);`,
+      ".env.production": "ONLY_IN_PRODUCTION=from-the-file\n",
       "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
       "node_modules/conditional/development.js": `console.log("condition:development");`,
       "node_modules/conditional/default.js": `console.log("condition:default");`,
@@ -2324,6 +2325,7 @@ describe("production headers and import.meta.env", () => {
         const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
         console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
         console.log(js.match(/"condition:(\\w+)"/)[1]);
+        console.log(js.includes("from-the-file"));
       `,
     });
     await using proc = Bun.spawn({
@@ -2336,6 +2338,7 @@ describe("production headers and import.meta.env", () => {
     expect(stdout.trim().split(/\r?\n/)).toEqual([
       `${expected},${expected}`,
       development === "undefined" ? "default" : "development",
+      String(ambient === "production" && option.includes("inline")),
     ]);
     expect(exitCode).toBe(0);
   });

@@ -29,6 +29,12 @@ struct HeldRequires<'a, 's> {
     names: Vec<Atom>,
 }
 
+/// What a call hands to a `require()`.
+enum TextsHandedToRequire {
+    One(ExprId),
+    List(ExprId),
+}
+
 /// The relative paths that the file may load through a `require()` that it doesn't call by its own name.
 /// `mentions` are the expressions of the names `require` and `module`.
 pub(super) fn find_names_for_held_requires<'a>(
@@ -303,6 +309,14 @@ impl HeldRequires<'_, '_> {
     }
 
     fn look_at_call(&mut self, call: CallId) {
+        match self.find_texts_handed_to_require(call) {
+            Some(TextsHandedToRequire::One(text)) => self.add_text(Some(text)),
+            Some(TextsHandedToRequire::List(list)) => self.add_texts_in_list(list),
+            None => {}
+        }
+    }
+
+    fn find_texts_handed_to_require(&self, call: CallId) -> Option<TextsHandedToRequire> {
         let hir = self.request.hir;
         let call = hir[call];
         let mut callee = hir.skip_type_assertions(call.callee);
@@ -316,22 +330,21 @@ impl HeldRequires<'_, '_> {
         }
         let mut arguments = hir.ids(call.args);
         if self.may_be_require(callee) {
-            self.add_text(arguments.next());
-            return;
+            return arguments.next().map(TextsHandedToRequire::One);
         }
         let Some((function, MemberKey::Name(way))) = hir.member_key(callee) else {
-            return;
+            return None;
         };
         if way != known::call && way != known::apply
             || !self.may_be_require(hir.skip_type_assertions(function))
         {
-            return;
+            return None;
         }
-        match (arguments.nth(1), way == known::call) {
-            (text, true) => self.add_text(text),
-            (Some(list), false) => self.add_texts_in_list(list),
-            (None, false) => {}
-        }
+        let texts = match way == known::call {
+            true => TextsHandedToRequire::One,
+            false => TextsHandedToRequire::List,
+        };
+        arguments.nth(1).map(texts)
     }
 
     fn may_be_require(&self, callee: ExprId) -> bool {

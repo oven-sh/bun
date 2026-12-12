@@ -21,7 +21,8 @@ use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{ECMAMode, IllTypedCause, OperandKind};
 use crate::ir::{
-    BlockId, DeclaredType, Edge, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId,
+    BlockId, DeclaredType, Edge, FunctionId, FunctionKey, LocalVariable, PropertyKeyId, TypeTable,
+    ValueId,
 };
 use crate::known_helpers::{
     HeldFunction, Helper, KnownCallee, PrivateFieldAccess, PrivateMemberKind, PrivateStateKind,
@@ -46,6 +47,12 @@ pub(super) struct LoweredCall {
     declaration: Option<FnId>,
     pub(super) arguments: SmallVec<[ValueId; 4]>,
     pub(super) slow_path: BlockId,
+}
+
+/// Where the slow path of a call meets the fast one again.
+pub(super) struct JoinOfSlowPath {
+    result: LocalVariable,
+    done: BlockId,
 }
 
 pub(in crate::lower) type BuiltinPathExpr = (ExprId, BuiltinId);
@@ -421,16 +428,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         lowered: LoweredCall,
         fast_result: ValueId,
     ) -> ValueId {
-        self.finish_with_slow_path_of(lowered, fast_result, Tail::No, |_, arguments| arguments)
+        let joined = self.begin_slow_path(&lowered, fast_result);
+        self.finish_slow_path(lowered, joined, Tail::No)
     }
 
-    pub(super) fn finish_with_slow_path_of(
+    /// Goes on in the slow path, where the caller may complete the arguments.
+    pub(super) fn begin_slow_path(
         &mut self,
-        lowered: LoweredCall,
+        lowered: &LoweredCall,
         fast_result: ValueId,
-        tail: Tail<'_>,
-        complete_arguments: impl FnOnce(&mut Self, SmallVec<[ValueId; 4]>) -> SmallVec<[ValueId; 4]>,
-    ) -> ValueId {
+    ) -> JoinOfSlowPath {
         self.file.known_helpers_lowered.calls += 1;
         let result = self.builder.create_variable(None);
         let done = self.create_block();
@@ -438,6 +445,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(done);
 
         self.continue_in(lowered.slow_path);
+        JoinOfSlowPath { result, done }
+    }
+
+    pub(super) fn finish_slow_path(
+        &mut self,
+        lowered: LoweredCall,
+        JoinOfSlowPath { result, done }: JoinOfSlowPath,
+        tail: Tail<'_>,
+    ) -> ValueId {
         let LoweredCall {
             call,
             callee,
@@ -445,7 +461,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             arguments,
             ..
         } = lowered;
-        let arguments = complete_arguments(self, arguments);
         let returned = self.emit_slow_call(call, callee, declaration, arguments, tail);
         self.builder.write_variable(result, returned);
         self.jump(done);

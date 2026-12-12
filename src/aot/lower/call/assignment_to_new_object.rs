@@ -9,6 +9,15 @@ use crate::lower::expression::Tail;
 use crate::lower::object::MOST_VALUES_THAT_WAIT_IN_REGISTERS;
 use crate::lower::{FileLowering, FunctionLowering};
 
+/// How a call is lowered that may be one of Object.assign.
+struct PlanOfAssignment {
+    arguments: SmallVec<[ExprId; 4]>,
+    /// The target is `{}`, so the first source is copied.
+    copies_first: bool,
+    /// The last sources are literals, whose properties are stored one by one.
+    stores_literals: bool,
+}
+
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn lower_assignment_to_new_object(
         &mut self,
@@ -49,34 +58,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         site: Call,
         tail: Tail<'_>,
     ) -> Option<ValueId> {
+        let PlanOfAssignment {
+            arguments,
+            copies_first,
+            stores_literals,
+        } = self.plan_call_that_may_assign(call, site)?;
         let hir = self.file.hir;
-        let arguments: SmallVec<[ExprId; 4]> = hir.ids(site.args).collect();
-        let is_spread = |&argument: &ExprId| matches!(hir[argument].kind, ExprKind::Spread(_));
-        if arguments.len() < 2
-            || !self.begins_with_new_object(site)
-            || !self.names_same_function(site.callee, site.callee)
-            || arguments.iter().any(is_spread)
-        {
-            return None;
-        }
-        let is_in_loop = self.file.is_in_loop(call);
-        if !self.may_name_object_assign(site.callee, is_in_loop) {
-            return None;
-        }
-        let (target, sources) = (arguments[0], &arguments[1..]);
-        let target_is_literal = matches!(
-            hir[hir.skip_type_assertions(target)].kind,
-            ExprKind::Object(_)
-        );
-        let copies_first =
-            (is_in_loop || sources.len() == 1) && self.find_empty_literal_sources(site).is_some();
-        let has_literal = is_in_loop
-            && self.has_small_literal_of_plain_names(&sources[usize::from(copies_first)..]);
-        if !has_literal && !copies_first {
-            return None;
-        }
         let is_tail = matches!(tail, Tail::Yes { .. });
-        if !has_literal || target_is_literal && !copies_first {
+        if !stores_literals {
             let lowered = self.lower_call_operands(call, site);
             let function = lowered.callee.function;
             self.guard_builtin(function, BuiltinId::ObjectAssign, lowered.slow_path);
@@ -93,11 +82,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 }
             };
             let made = self.claim_call_result(call, made);
-            return Some(
-                self.finish_with_slow_path_of(lowered, made, tail, |_, arguments| arguments),
-            );
+            let joined = self.begin_slow_path(&lowered, made);
+            return Some(self.finish_slow_path(lowered, joined, tail));
         }
 
+        let (target, sources) = (arguments[0], &arguments[1..]);
         let mut lowered = self.lower_called_function(call, site);
         let target = self.lower_expression(target);
         lowered.arguments.push(target);
@@ -123,12 +112,41 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
         };
         let made = self.claim_call_result(call, made);
-        Some(
-            self.finish_with_slow_path_of(lowered, made, tail, |lowering, mut arguments| {
-                arguments.extend(lowering.make_sources(&stored));
-                arguments
-            }),
-        )
+        let joined = self.begin_slow_path(&lowered, made);
+        let sources = self.make_sources(&stored);
+        lowered.arguments.extend(sources);
+        Some(self.finish_slow_path(lowered, joined, tail))
+    }
+
+    fn plan_call_that_may_assign(&mut self, call: ExprId, site: Call) -> Option<PlanOfAssignment> {
+        let hir = self.file.hir;
+        let arguments: SmallVec<[ExprId; 4]> = hir.ids(site.args).collect();
+        let is_spread = |&argument: &ExprId| matches!(hir[argument].kind, ExprKind::Spread(_));
+        if arguments.len() < 2
+            || !self.begins_with_new_object(site)
+            || !self.names_same_function(site.callee, site.callee)
+            || arguments.iter().any(is_spread)
+        {
+            return None;
+        }
+        let is_in_loop = self.file.is_in_loop(call);
+        if !self.may_name_object_assign(site.callee, is_in_loop) {
+            return None;
+        }
+        let (target, sources) = (arguments[0], &arguments[1..]);
+        let target_is_literal = matches!(
+            hir[hir.skip_type_assertions(target)].kind,
+            ExprKind::Object(_)
+        );
+        let copies_first =
+            (is_in_loop || sources.len() == 1) && self.find_empty_literal_sources(site).is_some();
+        let has_literal = is_in_loop
+            && self.has_small_literal_of_plain_names(&sources[usize::from(copies_first)..]);
+        (has_literal || copies_first).then(|| PlanOfAssignment {
+            stores_literals: has_literal && (!target_is_literal || copies_first),
+            copies_first,
+            arguments,
+        })
     }
 
     fn has_small_literal_of_plain_names(&mut self, sources: &[ExprId]) -> bool {

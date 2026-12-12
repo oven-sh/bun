@@ -333,3 +333,23 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent.each(["{ x: a[i], y: 1.5 }", "new Point(a[i], 1.5)"])(
+  "a shared read of %s leaves the guards of other classes in front of the loop",
+  async temporary => {
+    const loops = await statisticOf(
+      "LoopsInVectors",
+      `const a = new Float64Array(4096 + process.argv.length), b = new Float64Array(a.length);
+      class Point { constructor(x, y) { this.x = x; this.y = y; } }
+      class Weight { constructor() { this.v = 2; } get() { return this.v; } }
+      if (a[0]) Weight.prototype.get = function () { return 3; };
+      const length = p => p.x * p.x + p.y * p.y, i = 0, common = ${temporary};
+      function weigh(a, b, w) { for (let i = 0; i < a.length; i++) b[i] = length(${temporary}) * w.get(); }
+      const thread = new Thread(() => { common.x = common.y = 2.5; });
+      weigh(a, b, new Weight());
+      console.log(length(common), b[0], thread.join());`,
+    );
+    expect(loops).toBe(1);
+  },
+  120_000,
+);

@@ -57,7 +57,7 @@ const writer = new Thread(() => {
 });
 try {
   while (!Atomics.load(word, 0));
-  for (const end = performance.now() + 400; performance.now() < end; ) for (let i = 0; i < 1000; i++) check(one, same);
+  for (const end = performance.now() + 400; performance.now() < end;) for (let i = 0; i < 1000; i++) check(one, same);
 } finally {
   Atomics.store(word, 64, 1);
   writer.join();

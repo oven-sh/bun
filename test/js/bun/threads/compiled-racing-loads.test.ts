@@ -1,6 +1,7 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { generate } from "./compiled-racing-loads-generator";
 
 async function run(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
@@ -26,3 +27,18 @@ async function expectToPass(name: string) {
 
 test.each(["testIsRepeated", "testIsRepeatedBehindLoad", "testIsRepeatedBehindCall"])("%s", expectToPass);
 test("loadIsUsedBehindNextLoad", () => expectToPass("loadIsUsedBehindNextLoad"));
+
+describe.each([1, 2])("generated reads, seed %d", seed => {
+  let program: string;
+
+  beforeAll(async () => {
+    const source = join(String(dir), `generated-${seed}.ts`);
+    program = join(String(dir), `generated-${seed}${isWindows ? ".exe" : ""}`);
+    await Bun.write(source, generate(seed, 200));
+    expect(await run(bunExe(), "compile", source, "--outfile", program)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  test("no older value follows a newer one", async () => {
+    expect(await run(program)).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  });
+});

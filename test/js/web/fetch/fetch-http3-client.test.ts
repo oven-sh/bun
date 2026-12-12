@@ -1012,6 +1012,46 @@ test("a gzip body that waits for its consumer ends at its Content-Length, with t
   }
 });
 
+test("a redirect stops the download of its body", async () => {
+  const stopped = Promise.withResolvers<bigint>();
+  const origin = await listen(
+    async (session: any) => {
+      session.onstream = (stream: any) => stream.closed.catch(() => {});
+      await session.closed.catch(() => {});
+    },
+    {
+      sni: { "*": { keys: [createPrivateKey(tls.key)], certs: [Buffer.from(tls.cert)] } },
+      transportParams: { maxIdleTimeout: 5 },
+      async onheaders(this: any, headers: Record<string, string>) {
+        if (headers[":path"] === "/target") {
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+          return;
+        }
+        this.onstopsending = (error: any) => stopped.resolve(error.errorCode);
+        this.sendHeaders({ ":status": "302", location: "/target" });
+        const { writer } = this;
+        writer.writeSync("a body that doesn't end");
+        // The 302 alone ends nothing: all of this has to be read or refused.
+        const chunk = new Uint8Array(16 * 1024);
+        for (let left = 512; left > 0 && writer.desiredSize !== null;) {
+          if (writer.writeSync(chunk)) left--;
+          else await new Promise(resolve => setImmediate(resolve));
+        }
+        writer.endSync();
+        stopped.resolve(-1n);
+      },
+    },
+  );
+  try {
+    const response = await fetch(`https://127.0.0.1:${origin.address!.port}/start`, h3);
+    expect({ status: response.status, redirected: response.redirected }).toEqual({ status: 200, redirected: true });
+    // H3_NO_ERROR
+    expect(await stopped.promise).toBe(0x100n);
+  } finally {
+    await origin.destroy();
+  }
+});
+
 test.each([
   ["FIN", (stream: any) => stream.writer.endSync(), true],
   ["RESET_STREAM", (stream: any) => stream.resetStream(0x102n), "HTTP3StreamReset"],
@@ -1805,8 +1845,8 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
     }
   `;
 
-  async function run(extra: { env?: Record<string, string>; args?: string[] }) {
-    using dir = tempDir("h3-altsvc", { "fixture.ts": fixture });
+  async function run(extra: { env?: Record<string, string>; args?: string[] }, source = fixture) {
+    using dir = tempDir("h3-altsvc", { "fixture.ts": source });
     await using proc = Bun.spawn({
       cmd: [bunExe(), ...(extra.args ?? []), "fixture.ts"],
       env: { ...bunEnv, ...extra.env },
@@ -1943,6 +1983,61 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
         dials: 2,
       });
     });
+  });
+
+  // Each response to /<n> carries the n-th list of Alt-Svc fields, and the request after it shows what fetch() kept.
+  test("an Alt-Svc field replaces what the origin advertised before", async () => {
+    const fixture = `
+      import { once } from "node:events";
+      import { createServer } from "node:https";
+      const rows = [
+        // [the fields, whether the next request goes to the HTTP/3 alternative]
+        [['h3=":PORT"'], true],
+        [['h2=":443"'], false],
+        [['h3=":PORT"'], true],
+        [['h3="other.example:443"'], false],
+        [['h3=":PORT"', 'h2=":443"'], true],
+        [['h2=":443"', 'h3=":PORT"'], true],
+        [[], true],
+        [[''], true],
+        [['clear'], false],
+        [['h3=":PORT"; ma="3600"'], true],
+        [['h3=":PORT"; ma="0"'], false],
+      ];
+      using alt = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: ${JSON.stringify(tls)},
+        http3: true,
+        http1: false,
+        fetch: () => new Response("h3"),
+      });
+      let row;
+      // Not Bun.serve, which joins the fields in one line.
+      const origin = createServer(${JSON.stringify(tls)}, (req, res) => {
+        res.writeHead(200, { "alt-svc": row.map(field => field.replace("PORT", alt.port)) }).end("h1");
+      });
+      await once(origin.listen(0, "127.0.0.1"), "listening");
+      const url = "https://127.0.0.1:" + origin.address().port;
+      const get = protocol =>
+        fetch(url, { protocol, tls: { rejectUnauthorized: false } }).then(r => r.text());
+      const wrong = [];
+      for (const [fields, expected] of rows) {
+        row = fields;
+        // A request pinned to HTTP/1.1 stays on TCP and still records the field.
+        await get("http1.1");
+        row = [];
+        const got = (await get()) === "h3";
+        if (got !== expected) wrong.push({ fields, got });
+      }
+      console.log(JSON.stringify(wrong));
+      origin.closeAllConnections();
+      origin.close();
+    `;
+    const { stdout, stderr, exitCode } = await run({ args: ["--experimental-http3-fetch"] }, fixture);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("[]\n");
+    expect(exitCode).toBe(0);
   });
 
   test("Alt-Svc on a proxy's CONNECT reply is not applied to the tunneled origin", async () => {

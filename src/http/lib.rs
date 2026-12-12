@@ -4328,6 +4328,7 @@ impl<'a> HTTPClient<'a> {
         let mut content_codings: u32 = 0;
         let mut has_keep_alive_token = false;
         let mut has_transfer_encoding = false;
+        let mut names_h3: Option<bool> = None;
         for header in response.headers.iter() {
             match KNOWN_HEADERS.get_ascii_case_insensitive(header.name()) {
                 Some(KnownHeader::ContentLength) => {
@@ -4422,15 +4423,22 @@ impl<'a> HTTPClient<'a> {
                         && !is_connect_reply
                         && h3_alt_svc_enabled()
                     {
-                        h3::alt_svc::record(
+                        let is_h3 = h3::alt_svc::record(
                             self.url.hostname,
                             self.url.get_port_auto(),
                             header.value(),
                         );
+                        // Without an alt-value, the field is malformed, so it replaces nothing.
+                        if is_h3 || strings::contains_char(header.value(), b'=') {
+                            names_h3 = Some(is_h3 || names_h3 == Some(true));
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+        if names_h3 == Some(false) {
+            h3::alt_svc::forget(self.url.hostname, self.url.get_port_auto());
         }
 
         if self.verbose != HTTPVerboseLevel::None {

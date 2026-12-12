@@ -27,6 +27,50 @@ fn is_executable_at(path: &mut Path, cwd: &[u8], segment: &[u8], bin: &[u8]) -> 
     bun_sys::is_executable_file_path(path)
 }
 
+/// For JS spawn, distinguish a denied PATH candidate from a missing executable.
+pub fn which_for_spawn_with_error(
+    path: &[u8],
+    cwd: &[u8],
+    bin: &[u8],
+) -> Result<Option<Path>, bun_sys::E> {
+    #[cfg(windows)]
+    {
+        Ok(which_for_spawn(path, cwd, bin))
+    }
+    #[cfg(not(windows))]
+    {
+        if bin.is_empty() || bin.len() >= MAX_PATH_BYTES || strings::contains_char(bin, b'/') {
+            return Ok(which(path, cwd, bin));
+        }
+        let mut found = Path::new();
+        let mut denied = false;
+        for segment in strings::tokenize(path, &[DELIMITER]) {
+            let prefix = if is_absolute(segment) { &b""[..] } else { cwd };
+            if is_executable_at(&mut found, prefix, segment, bin) {
+                // Probe from the parent, but exec runs after the child's chdir.
+                if !prefix.is_empty() && !is_absolute(prefix) {
+                    found.clear();
+                    found.extend_from_slice(segment);
+                    found.push_trailing_sep();
+                    found.extend_from_slice(bin);
+                }
+                return Ok(Some(found));
+            }
+            if !denied {
+                denied = match bun_sys::stat(&found) {
+                    Ok(_) => true,
+                    Err(err) => err.errno == bun_sys::E::EACCES as u16,
+                };
+            }
+        }
+        if denied {
+            Err(bun_sys::E::EACCES)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// `which()` for spawn-style executable resolution. Windows resolves bare
 /// names against the working directory before `$PATH` (CreateProcessW search
 /// order; libuv and Node.js spawn behave the same), unlike `which()` which is

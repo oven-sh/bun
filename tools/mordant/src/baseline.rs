@@ -241,7 +241,7 @@ pub fn emit_with_note(
 /// root, where only a crate-level attribute is seen. Then the node is the
 /// smallest one whose source contains `span`, so an attribute on the item,
 /// field or statement around the finding applies.
-fn level_node(cx: &LateContext<'_>, span: Span) -> HirId {
+pub(crate) fn level_node(cx: &LateContext<'_>, span: Span) -> HirId {
     let last = cx.last_node_with_lint_attrs;
     if last != CRATE_HIR_ID {
         return last;
@@ -419,7 +419,9 @@ fn write_section(cx: &LateContext<'_>, path: &Path, recorded: &Mutex<Vec<Key>>) 
             .get(&name)
             .into_iter()
             .flatten()
-            .filter(|(key, _)| key.starts_with("unused_pub:"))
+            .filter(|(key, _)| {
+                baseline_file::workspace_lints().any(|it| it == baseline_file::lint_of(key))
+            })
             .map(|(key, n)| (key.clone(), *n))
             .collect();
         section.extend(theirs);

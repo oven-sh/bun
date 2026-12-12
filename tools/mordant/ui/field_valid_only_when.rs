@@ -1,3 +1,4 @@
+// compile-flags: --crate-type=lib
 // A field read only under a test of a sibling, and filled with a placeholder otherwise.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -435,42 +436,6 @@ pub fn public(d: u32) -> [Public; 2] {
 
 pub fn public_data(p: &Public) -> u32 {
     if p.on { p.data } else { 0 }
-}
-
-fn main() {
-    let c = cmd(1);
-    let s = subproc(core::ptr::null_mut());
-    let _ = (dispatch(&c), dispatch(&s), captured(&c), format!("{c:?}"));
-    let _ = (apply(&no_request()), apply(&with_request(true)));
-    let mut j = job();
-    run(&mut j, 3);
-    let _ = finished(&j);
-    let mut ne = nest();
-    open(&mut ne, 6);
-    let _ = close(&mut ne);
-    let mut f = folder();
-    scan(&mut f, vec![1], true);
-    let _ = sweep(&f);
-    let [a, b] = bufs(9);
-    let _ = (a.len(), b.heap_len());
-    let [x, y, z] = addrs(3);
-    let _ = (port(&x), port_again(&y), port(&z));
-    let [p, q] = slots(5);
-    let _ = (slot_value(&p), slot_value(&q));
-    let [m, n] = opts(2);
-    let _ = (extra(&m), extra(&n));
-    let [t, w] = tallies(7);
-    let _ = (tally(&t), tally(&w));
-    let mut pr = printer();
-    reminify(&mut pr);
-    newline(&mut pr);
-    let _ = cursors(4).iter().map(last_line).sum::<u32>();
-    let _ = (
-        handle_raw(&cmd_handle(1)),
-        handle_raw(&demote(sub_handle(8))),
-    );
-    let [u, v] = public(1);
-    let _ = (public_data(&u), public_data(&v));
 }
 
 // Flagged: `Job` again with the common derives. The derived `Default` is one

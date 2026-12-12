@@ -762,8 +762,7 @@ fn cargo_prints_its_warning_count_line_after_the_crates_diagnostics() {
     );
 }
 
-/// `mordant-action` reads lint names off this, one indented
-/// `name  level  description` line per lint under a `mordant` heading.
+/// One indented `name  level  description` line per lint under a `mordant` heading.
 #[test]
 fn list_prints_each_lint_with_its_level() {
     let out = Command::new(CARGO_MORDANT)

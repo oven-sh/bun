@@ -29,6 +29,17 @@ pub fn entry(lint: &str, file: &str) -> String {
     format!("{lint}:{file}")
 }
 
+/// The lint of an [`entry`].
+pub fn lint_of(entry: &str) -> &str {
+    entry.split(':').next().unwrap_or(entry)
+}
+
+/// The lints that `cargo mordant` reports once the run is built.
+pub fn workspace_lints() -> impl Iterator<Item = &'static str> {
+    let world = mordant_world::LINTS.iter().map(|it| it.name);
+    world.chain(["unused_pub"])
+}
+
 /// `file` as a baseline names it: without `dir`, the directory the baseline
 /// file is in, when the path starts with it.
 pub fn relative(dir: &Path, file: &Path) -> String {

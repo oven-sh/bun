@@ -12,7 +12,7 @@ use serde_json::{Value as Json, json};
 
 use crate::Output;
 use crate::records::Note;
-use crate::unused_pub::RunUnit;
+use crate::report::RunUnit;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Severity {
@@ -267,13 +267,13 @@ impl<'a> Printer<'a> {
         };
         let summary = match (self.errors, self.warnings) {
             (0, w) => {
-                Level::WARNING.primary_title(format!("`{lint}` generated {}", plural(w, "warning")))
+                Level::WARNING.primary_title(format!("{lint} generated {}", plural(w, "warning")))
             }
             (e, 0) => {
-                Level::ERROR.primary_title(format!("`{lint}` generated {}", plural(e, "error")))
+                Level::ERROR.primary_title(format!("{lint} generated {}", plural(e, "error")))
             }
             (e, w) => Level::ERROR.primary_title(format!(
-                "`{lint}` generated {} and {}",
+                "{lint} generated {} and {}",
                 plural(e, "error"),
                 plural(w, "warning")
             )),

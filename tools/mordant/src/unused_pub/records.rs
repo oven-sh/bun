@@ -113,6 +113,10 @@ impl Unit {
         dir.join(format!("{}.refs", self.stem()))
     }
 
+    pub fn facts(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.facts", self.stem()))
+    }
+
     /// `dir` is the directory of the `.refs` and `.defs` files; the `.over`
     /// file is in `over_baseline_counts` beside it.
     pub fn over(&self, dir: &Path) -> PathBuf {
@@ -221,7 +225,7 @@ pub fn all_def_keys(dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-fn write_whole(path: &Path, contents: &str) {
+pub fn write_whole(path: &Path, contents: impl AsRef<[u8]>) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

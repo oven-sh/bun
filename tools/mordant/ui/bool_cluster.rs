@@ -1,3 +1,4 @@
+// compile-flags: --crate-type=lib
 // Bool fields that the crate only ever builds in some of their combinations.
 #![allow(dead_code)]
 

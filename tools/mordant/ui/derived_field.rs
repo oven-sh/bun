@@ -1,3 +1,4 @@
+// compile-flags: --crate-type=lib
 #![allow(dead_code, unused_variables)]
 
 pub const MAX_WORDS: u32 = 1024;

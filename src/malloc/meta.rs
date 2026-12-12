@@ -18,6 +18,8 @@ const CHUNK: usize = 1 << 20;
 const SPARE: usize = 4 * CHUNK;
 
 pub(crate) static LOCK: Lock = Lock::new();
+/// How often there was no memory for a record. Whoever asked may hold locks, so this does not wait for it.
+pub(crate) static REFUSALS: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
 static SPARE_END: AtomicUsize = AtomicUsize::new(0);
@@ -63,7 +65,10 @@ fn carve<T>(count: usize, align: usize) -> Option<*mut T> {
     let _guard = LOCK.lock();
     if NEXT.get().next_multiple_of(align) + size > END.get() {
         let length = (size + align).next_multiple_of(CHUNK);
-        let start = map_between_guards(length).or_else(|| take_spare(length))?;
+        let Some(start) = map_between_guards(length).or_else(|| take_spare(length)) else {
+            REFUSALS.set(REFUSALS.get() + 1);
+            return None;
+        };
         stats::COMMITTED.add(length);
         NEXT.set(start);
         END.set(start + length);

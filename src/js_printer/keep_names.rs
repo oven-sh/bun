@@ -41,7 +41,7 @@ pub fn may_capture_naming_global(
         return file.contains_with;
     }
     // The evaluated code can declare them.
-    if !is_output_strict && file.strict_mode == StrictModeKind::SloppyMode {
+    if !is_output_strict {
         return true;
     }
     let mut scopes = vec![file];
@@ -230,7 +230,8 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
     /// Starts a file that is not bundled.
     #[cold]
     pub(crate) fn print_top_level_function_names(&mut self, tree: &Ast) {
-        if may_capture_naming_global(&tree.module_scope, self.symbols(), false) {
+        let is_strict = tree.module_scope.strict_mode != StrictModeKind::SloppyMode;
+        if may_capture_naming_global(&tree.module_scope, self.symbols(), is_strict) {
             self.options.keep_names = false;
             return;
         }

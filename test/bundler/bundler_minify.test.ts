@@ -645,8 +645,8 @@ describe("bundler", () => {
             console.log(sandbox()().join() === "arrow,inner,Local");
           `,
         },
-        outfile: "/out.cjs",
-        ...(bundling ? { format: "cjs" } : { bundling }),
+        outfile: bundling && prologue ? "/out.mjs" : "/out.cjs",
+        ...(bundling ? { format: prologue ? "esm" : "cjs" } : { bundling }),
         keepNames: true,
         minifyIdentifiers: true,
         run: { stdout },
@@ -734,6 +734,20 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     keepNames: true,
     run: { stdout: `{"value":"plugin","writable":false,"enumerable":false,"configurable":true}` },
+  });
+  itBundled("minify/KeepNamesWithGlobalsDeclaredByEvalInSloppyOutput", {
+    files: {
+      "/entry.js": /* js */ `
+        export function run() { eval("var Object"); return () => { const arrow = () => {}; return arrow; }; }
+        console.log(typeof run()());
+      `,
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "bun",
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "function" },
   });
   itBundled("minify/KeepNamesWithGlobalsPinnedByAnotherFile", {
     files: {

@@ -334,6 +334,27 @@ allows src/aot/load/contents/held_requires.rs a member of a function in hand
     }
 allows src/aot/load/contents/held_requires.rs the function that a call hands its arguments on to
     let is_called_by_call = matches!(receiver, Some((_, MemberKey::Name(known::call))));
+allows src/aot/load/contents/held_requires.rs a name that a pattern takes out of node:module
+    specifiers.any(|it| it.imported == known::createRequire)
+        || properties.any(|it| matches!(it.key, PropKey::Name(known::createRequire)))
+allows src/aot/load/contents/scan.rs places that may hold a require
+    match kind {
+        ExprKind::Ident(known::require | known::module)
+        | ExprKind::Dot {
+            name: known::require,
+            ..
+        } => self.mentions_of_require.push(expression),
+        ExprKind::Index { .. } => match self.request.hir.member_key(expression) {
+            Some((_, MemberKey::Name(known::require))) => {
+                self.mentions_of_require.push(expression);
+            }
+            Some((_, MemberKey::Name(known::createRequire))) => {
+                self.reads_create_require = true;
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 finds src/aot/load/contents/held_requires.rs ==
     ExprKind::Dot { name, .. } if name == known::bind => {}
 allows src/sema/import_sites/made_requires.rs members that define accessors

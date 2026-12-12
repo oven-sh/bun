@@ -40,6 +40,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-native-module-imported-for-its-effects-in-a-trimmed-executable.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-preloads-mock-after-its-hook-mocked-a-test-files-mock.test.ts": {
     "default": 5000,
     "asan": 14000

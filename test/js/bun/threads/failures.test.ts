@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
-async function spawn(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+async function spawnWith(env: object, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
 }
 
+const spawn = (...cmd: string[]) => spawnWith({}, ...cmd);
 const prints = (...lines: string[]) => ({ stdout: lines.join("\n"), stderr: "", exitCode: 0 });
 const fixture = join(import.meta.dir, "failures-fixture.js");
 const dir = tempDir("threads-failures", {});
@@ -62,6 +64,45 @@ describe.concurrent.each([
     });
   });
 
+  test.each([
+    "a thread waits where a termination is deferred",
+    "callbacks join a thread",
+    "callbacks await a thread",
+    "callbacks wait for the lock of a thread",
+  ])("process.exit() keeps its code while %s", async name => {
+    const env = { BUN_DESTRUCT_VM_ON_EXIT: "1", BUN_JSC_jsThreadCarriers: "32" };
+    expect(await spawnWith(env, ...cmd, name)).toEqual({ stdout: "", stderr: "", exitCode: 42 });
+  });
+
+  test.each(["a thread fails while the main thread exits", "the main thread fails while a thread exits"])(
+    "an exit that is under way keeps its code: %s",
+    async name => {
+      await using proc = Bun.spawn({ cmd: [...cmd, name], env: bunEnv, stdin: "pipe", stderr: "pipe" });
+      const line = "error: from the thread";
+      const stdout = proc.stdout.text();
+      let stderr = "";
+      for await (const chunk of proc.stderr) {
+        const wasPrinted = stderr.includes(line);
+        stderr += Buffer.from(chunk);
+        if (wasPrinted || !stderr.includes(line)) continue;
+        proc.stdin.write("x");
+        await proc.stdin.end();
+      }
+      expect({ stdout: await stdout, errors: stderr.match(/^error: .*/gm), exitCode: await proc.exited }).toEqual({
+        stdout: "",
+        errors: [line],
+        exitCode: 42,
+      });
+    },
+  );
+
+  test.each(["in a finalizer", "in a callback"])(
+    "a thread that is terminated %s runs no further finalizer",
+    async name => {
+      expect(await spawn(...cmd, "terminate a Worker", name)).toEqual(prints("worker exit 1"));
+    },
+  );
+
   test("hold() throws where it would wait for its own thread's asyncHold()", async () => {
     expect(await spawn(...cmd, "hold() during asyncHold()")).toEqual(
       prints("held", "Lock is not recursive", "Lock is not recursive", "held"),
@@ -78,8 +119,14 @@ describe.concurrent.each([
 
   test.skipIf(!isLinux || isASAN)("new Thread() throws when its memory cannot be mapped", async () => {
     const limit = Number((await spawn(...cmd, "mapped kilobytes")).stdout) + 400_000;
-    expect(
-      await spawn("sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...cmd, "as many threads as can be mapped"),
-    ).toEqual(prints("RangeError", "true 2"));
+    const within = (limit: number) =>
+      spawn("sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...cmd, "as many threads as can be mapped");
+    const recovers = prints("RangeError", "true 2");
+    if (!hasHardenedMalloc) return expect(await within(limit)).toEqual(recovers);
+
+    // That malloc leaves a sixteenth of the limit unused. This is nearly all the room, so the first thread may be refused.
+    const refusal = expect.stringContaining("RangeError: Cannot start another thread");
+    expect(await within(limit)).toBeOneOf([recovers, { stdout: "", stderr: refusal, exitCode: 1 }]);
+    for (let more = 100_000; more <= 1_200_000; more += 100_000) expect(await within(limit + more)).toEqual(recovers);
   });
 });

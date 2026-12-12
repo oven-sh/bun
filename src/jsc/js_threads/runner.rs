@@ -31,6 +31,7 @@ use crate::{ContextId, JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM,
 unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
@@ -160,6 +161,22 @@ impl VirtualMachine {
         if let Some(hooks) = runtime_hooks() {
             (hooks.send_last_messages_of_threads)(self);
         }
+    }
+
+    /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
+    pub(crate) fn is_js_thread_being_ended(&self) -> bool {
+        self.is_js_thread() && Bun__JSThreads__areTerminating(self.jsc_vm())
+    }
+
+    /// Threads share the exit code.
+    pub fn set_exit_code_unless_another_thread_exits(&self, code: u8) {
+        if let Some(group) = self.js_thread_group() {
+            let exiting = group.exiting.load(Ordering::Acquire);
+            if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
+                return;
+            }
+        }
+        self.exit_handler.exit_code.set(code);
     }
 
     /// The root is exiting and its `exit` listeners have run.
@@ -456,6 +473,10 @@ pub fn will_use_event_loop() {
     }
 }
 
+pub(crate) fn current_id(vm: &VirtualMachine) -> u64 {
+    Bun__JSThreads__currentID(vm.jsc_vm())
+}
+
 /// Lets the other Threads of this VM run meanwhile.
 pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
     crate::call_check_slow(vm.global(), || {
@@ -466,6 +487,8 @@ pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
 /// Changes when script starts something. Each count has its own bits to start from, so that two changes do not cancel out.
 // HOST_EXPORT(Bun__JSThreads__stateOfEventLoop, c)
 pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
+    // Every switch asks this, and none sets the thread-locals of an `ASTMemoryAllocator` aside.
+    debug_assert!(bun_ast::stmt::data::Store::memory_allocator().is_null());
     let event_loop = vm.event_loop();
     let (polls, refs) =
         (vm.event_loop_handle.get()).map_or((0, 0), |it| (it.poll_count(), it.active_count()));

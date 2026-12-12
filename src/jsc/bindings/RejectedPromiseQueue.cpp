@@ -66,6 +66,7 @@ size_t RejectedPromiseQueue::hold(JSC::JSCell* owner)
 void RejectedPromiseQueue::release(JSC::JSCell* owner, size_t mark)
 {
     WTF::Locker locker { owner->cellLock() };
+    RELEASE_ASSERT(mark <= m_held.size());
     WTF::Vector<Entry> entries;
     for (size_t i = mark; i < m_held.size(); i++) {
         if (!isHandled(m_held[i]))

@@ -29,6 +29,7 @@ use crate::webcore::DomContext;
 
 unsafe extern "C" {
     safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: isize, seconds: f64) -> bool;
+    safe fn Bun__JSThreads__isBeingTerminated(vm: &VM) -> bool;
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
@@ -726,6 +727,12 @@ extern "C" fn Bun__JSThreads__tryWaitForLoop(loop_: &Loop, timeout: Option<&Time
     let of_spawn_sync = &vm.rare_data().spawn_sync_event_loop_;
     let own = of_spawn_sync.take();
     let did_wait = wait_for_loop(vm, loop_, timeout);
+    // That wait ends at once then, but spawnSync() goes on until its child has exited.
+    if did_wait && Bun__JSThreads__isBeingTerminated(vm.jsc_vm()) {
+        let pause = || std::thread::sleep(core::time::Duration::from_millis(5));
+        // SAFETY: it only sleeps.
+        with_thread_set_aside(vm, || unsafe { super::blocking_elsewhere(pause) });
+    }
     of_spawn_sync.set(own);
     did_wait
 }

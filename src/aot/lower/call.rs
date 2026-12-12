@@ -22,8 +22,8 @@ use super::{FileLowering, FunctionLowering, parameters, scope};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Resolved, builtin_value_of, table};
 use crate::ir::{
-    DeclaredType, Edge, ExpectedResultId, FunctionKey, PositionFlags, PropertyKey, PropertyKeyId, StringId,
-    TypeTable, ValueId,
+    DeclaredType, Edge, ExpectedResultId, FunctionKey, PositionFlags, PropertyKey, PropertyKeyId,
+    StringId, TypeTable, ValueId,
 };
 use crate::load::SourceKind;
 

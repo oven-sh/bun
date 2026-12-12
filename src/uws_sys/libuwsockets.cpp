@@ -641,6 +641,19 @@ __attribute__((callback (corker, ctx)))
     return withRes(res, [](auto *uwsRes) { return uwsRes->getHttpResponseData()->state; });
   }
 
+  static_assert(sizeof(uWS::HttpResponseData<false>::state) == sizeof(uint32_t)
+      && uWS::HttpResponseData<false>::HTTP_STATUS_CALLED == 1
+      && uWS::HttpResponseData<false>::HTTP_WRITE_CALLED == 2
+      && uWS::HttpResponseData<false>::HTTP_END_CALLED == 4
+      && uWS::HttpResponseData<false>::HTTP_RESPONSE_PENDING == 8
+      && uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE == 16
+      && uWS::HttpResponseData<false>::HTTP_REQUEST_BODY_TOO_LARGE == 128
+      && uWS::HttpResponseData<false>::HTTP_BODY_MASK == 3 << 9
+      && uWS::HttpResponseData<false>::HTTP_NODE_RECEIVED_FIN == 1 << 15
+      && uWS::HttpResponseData<false>::HTTP_NODE_CLOSE_AFTER_MESSAGE == 1 << 20
+      && uWS::HttpResponseData<false>::HTTP_WROTE_CONNECTION_HEADER == 1 << 27,
+      "State in src/uws_sys/Response.rs repeats these values and reads the word as a u32");
+
   void uws_res_flush_headers(uws_http1_res_r res, bool flushImmediately) {
     withRes(res, [&](auto *uwsRes) { uwsRes->flushHeaders(flushImmediately); });
   }

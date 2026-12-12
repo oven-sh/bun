@@ -2625,9 +2625,7 @@ pub(crate) mod tests {
     use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
     use bun_core::ZBox;
     use bun_options_types::bundle_enums::Format;
-    use bun_resolver::compiled_program::AliasKind;
     use bun_resolver::compiled_program::LoadKind;
-    use bun_resolver::compiled_program::PathKind;
 
     use super::*;
     use crate::StandaloneModuleGraph::{

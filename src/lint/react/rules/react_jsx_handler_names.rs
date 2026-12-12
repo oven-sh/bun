@@ -63,6 +63,8 @@ const OXLINT_INVALID_HANDLER_PROP_NAME: &Message = &Message::new("", "Invalid ha
 enum HandlerName<'a> {
     None,
     Name(&'a [u8]),
+    /// The `name` in `props.name` or `this.props.name`.
+    Prop(&'a [u8]),
     /// Everything between the braces. It becomes a name after [`normalize_handler_name`].
     Text(Span),
 }
@@ -208,9 +210,9 @@ impl JsxHandlerNames {
             let handler = match tool {
                 Tool::Oxlint => self.handler(value_expr),
                 // For upstream the name is a node's source text, whatever the node is.
-                Tool::Eslint => upstream_options.handler(value_expr).map(|span| (HandlerName::Text(span), span, false)),
+                Tool::Eslint => upstream_options.handler(value_expr).map(|span| (HandlerName::Text(span), span)),
             };
-            let Some((handler_name, handler_span, is_props_handler)) = handler else {
+            let Some((handler_name, handler_span)) = handler else {
                 continue;
             };
             let Some(key) = attribute.key() else {
@@ -235,8 +237,8 @@ impl JsxHandlerNames {
             let is_handler_name_correct = match handler_name {
                 HandlerName::None => Some(false),
                 // A handler passed down from the props may have a prop's name.
-                HandlerName::Name(name) if is_props_handler && self.match_event_handler_props_name(name) => Some(true),
-                HandlerName::Name(name) => self.match_event_handler_name(name),
+                HandlerName::Prop(name) if self.match_event_handler_props_name(name) => Some(true),
+                HandlerName::Name(name) | HandlerName::Prop(name) => self.match_event_handler_name(name),
                 HandlerName::Text(span) => match regexes {
                     Some(regexes) => {
                         let test = || regexes.event_handler.test(&normalize_handler_name(cx.slice(span), tool));
@@ -272,7 +274,7 @@ impl JsxHandlerNames {
                 continue;
             }
             let report = match (prop_is_event_handler, handler_name) {
-                (true, HandlerName::Name(name)) => {
+                (true, HandlerName::Name(name) | HandlerName::Prop(name)) => {
                     cx.report(handler_span, OXLINT_INVALID_HANDLER_NAME).data("handler_name", name)
                 }
                 (true, HandlerName::Text(span)) => cx
@@ -295,7 +297,7 @@ impl JsxHandlerNames {
                 }
                 let prop_value = match handler_name {
                     HandlerName::None => String::new(),
-                    HandlerName::Name(name) => format!(" for {}", text(name)),
+                    HandlerName::Name(name) | HandlerName::Prop(name) => format!(" for {}", text(name)),
                     HandlerName::Text(span) => {
                         format!(" for {}", text(&normalize_handler_name(cx.slice(span), tool)))
                     }
@@ -305,13 +307,9 @@ impl JsxHandlerNames {
         }
     }
 
-    /// Returns the handler's name if it has one, its span, and whether it's `props.name` or `this.props.name`. `None`
-    /// if the attribute isn't checked.
-    fn handler<'a>(&self, value_expr: Expr<'a>) -> Option<(HandlerName<'a>, Span, bool)> {
+    /// Returns the handler's name if it has one, and its span. `None` if the attribute isn't checked.
+    fn handler<'a>(&self, value_expr: Expr<'a>) -> Option<(HandlerName<'a>, Span)> {
         let is_plain = !value_expr.is_parenthesized() && !value_expr.is_chain_root();
-        let named = |(name, is_props_handler): (Ident<'a>, bool)| {
-            (HandlerName::Name(name.bytes()), name.span(), is_props_handler)
-        };
         match value_expr.kind() {
             ExprKind::Fn(arrow_function) if is_plain && arrow_function.is_arrow() => {
                 if !self.check_inline_functions {
@@ -335,20 +333,18 @@ impl JsxHandlerNames {
                     _ => arrow_function.body_span(),
                 };
                 match callee.map(|it| (it, it.kind())) {
-                    Some((callee, ExprKind::Ident(name))) => {
-                        Some((HandlerName::Name(name.bytes()), callee.span(), false))
-                    }
+                    Some((callee, ExprKind::Ident(name))) => Some((HandlerName::Name(name.bytes()), callee.span())),
                     Some((callee, ExprKind::Dot { .. })) if !callee.is_private_member() => {
-                        get_event_handler_name_from_static_member_expression(callee).map(named)
+                        get_event_handler_name_from_static_member_expression(callee)
                     }
-                    _ => Some((HandlerName::None, body()?, false)),
+                    _ => Some((HandlerName::None, body()?)),
                 }
             }
             ExprKind::Ident(name) if is_plain => {
-                self.check_local_variables.then(|| (HandlerName::Name(name.bytes()), value_expr.span(), false))
+                self.check_local_variables.then(|| (HandlerName::Name(name.bytes()), value_expr.span()))
             }
             ExprKind::Dot { .. } if is_plain && !value_expr.is_private_member() => {
-                get_event_handler_name_from_static_member_expression(value_expr).map(named)
+                get_event_handler_name_from_static_member_expression(value_expr)
             }
             // Everything between the braces is the name, and it's a bad one.
             _ => {
@@ -358,7 +354,7 @@ impl JsxHandlerNames {
                     return None;
                 }
                 let span = value_expr.jsx_container_span()?.shrink(1, 1);
-                Some((HandlerName::Text(span), span, false))
+                Some((HandlerName::Text(span), span))
             }
         }
     }
@@ -540,8 +536,7 @@ fn end_of_handler_name_start(prefixes: &[Box<[u8]>], text: &[u8], from: u32, too
     prefixes.iter().filter_map(|it| end_with(it)).min()
 }
 
-/// Returns the name, and whether it's a member of `props` or `this.props`.
-fn get_event_handler_name_from_static_member_expression(member_expr: Expr<'_>) -> Option<(Ident<'_>, bool)> {
+fn get_event_handler_name_from_static_member_expression(member_expr: Expr<'_>) -> Option<(HandlerName<'_>, Span)> {
     let ExprKind::Dot { obj, name, .. } = member_expr.kind() else {
         return None;
     };
@@ -553,7 +548,8 @@ fn get_event_handler_name_from_static_member_expression(member_expr: Expr<'_>) -
             }
             _ => false,
         };
-    Some((name, is_props_handler))
+    let handler_name = if is_props_handler { HandlerName::Prop(name.bytes()) } else { HandlerName::Name(name.bytes()) };
+    Some((handler_name, name.span()))
 }
 
 /// Strips a leading `this.` and all whitespace.

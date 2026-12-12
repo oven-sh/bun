@@ -82,6 +82,7 @@ impl TypeSet {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reach {
     Descendants,
+    /// Each selector starts with `>`.
     Children,
 }
 
@@ -117,11 +118,7 @@ pub(super) enum Op {
     /// `:not()`
     NotAny(Run),
     /// `:has()`
-    Has {
-        selectors: Run,
-        /// True if each one starts with `>`.
-        reach: Reach,
-    },
+    Has { selectors: Run, reach: Reach },
     /// `left > right`
     Child(Id, Id),
     /// `left right`
@@ -309,7 +306,6 @@ pub(super) enum LiteralType {
 pub(super) struct Literal {
     /// `String(value)`
     pub(super) text: Box<[u8]>,
-    /// True if it's written as a number.
     pub(super) written_as: LiteralType,
     /// `Number(value)`
     pub(super) number: f64,

@@ -56,8 +56,6 @@ pub struct SkippedSection<'a> {
     /// Byte offset of the section's first line in the patch file.
     pub offset: usize,
     pub path: Option<&'a [u8]>,
-    /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new
-    /// content.
     pub reason: SkipReason,
 }
 
@@ -1501,13 +1499,19 @@ fn git_diff_postprocess(
     let old_folder_trimmed = strings::trim(old_folder, b"/");
     let new_folder_trimmed = strings::trim(new_folder, b"/");
 
+    #[derive(Clone, Copy)]
+    enum Folder {
+        Old,
+        New,
+    }
+
     let prefixed = |prefix: &[u8], folder: &[u8]| [prefix, folder, b"/"].concat();
     // An added file has the new folder on both sides of its headers, a deleted one the old folder.
-    let prefixed_folders: [(Vec<u8>, bool); 4] = [
-        (prefixed(b"a/", old_folder_trimmed), true),
-        (prefixed(b"b/", old_folder_trimmed), true),
-        (prefixed(b"a/", new_folder_trimmed), false),
-        (prefixed(b"b/", new_folder_trimmed), false),
+    let prefixed_folders: [(Vec<u8>, Folder); 4] = [
+        (prefixed(b"a/", old_folder_trimmed), Folder::Old),
+        (prefixed(b"b/", old_folder_trimmed), Folder::Old),
+        (prefixed(b"a/", new_folder_trimmed), Folder::New),
+        (prefixed(b"b/", new_folder_trimmed), Folder::New),
     ];
 
     // these vars are here to disambguate `a/$OLD_FOLDER` when $OLD_FOLDER itself contains "a/"
@@ -1543,19 +1547,18 @@ fn git_diff_postprocess(
 
         if !skip {
             // (a|b)/$old_folder/ and (a|b)/$new_folder/
-            if let Some((idx, len, is_old)) =
-                prefixed_folders.iter().find_map(|(needle, is_old)| {
+            if let Some((idx, len, folder)) =
+                prefixed_folders.iter().find_map(|(needle, folder)| {
                     strings::index_of(&stdout[line_start..line_end], needle)
-                        .map(|idx| (idx, needle.len(), *is_old))
+                        .map(|idx| (idx, needle.len(), *folder))
                 })
             {
                 stdout.drain(line_start + idx + 2..line_start + idx + len);
                 // Re-examine this same line.
                 cursor = line_start;
-                if is_old {
-                    saw_a_folder = Some(line_idx as usize);
-                } else {
-                    saw_b_folder = Some(line_idx as usize);
+                match folder {
+                    Folder::Old => saw_a_folder = Some(line_idx as usize),
+                    Folder::New => saw_b_folder = Some(line_idx as usize),
                 }
                 continue;
             }

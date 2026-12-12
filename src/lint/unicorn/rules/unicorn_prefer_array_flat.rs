@@ -39,7 +39,8 @@ impl Rule for PreferArrayFlat {
             b"concat" if is_array_concat_case(call) => {
                 cx.report(e, PREFER_ARRAY_FLAT);
             }
-            b"call" | b"apply" => check_array_prototype_concat_case(e, call, if method.is("apply") { Invocation::Apply } else { Invocation::Call }, cx),
+            b"call" => check_array_prototype_concat_case(e, call, Invocation::Call, cx),
+            b"apply" => check_array_prototype_concat_case(e, call, Invocation::Apply, cx),
             _ => {}
         }
     }
@@ -168,7 +169,12 @@ enum Invocation {
 }
 
 /// `[].concat.apply([], array)`, `Array.prototype.concat.apply([], array)`, `[].concat.call([], ...array)`
-fn check_array_prototype_concat_case<'a>(e: Expr<'a>, call: Call<'a>, invocation: Invocation, cx: &Cx<'a, PreferArrayFlat>) {
+fn check_array_prototype_concat_case<'a>(
+    e: Expr<'a>,
+    call: Call<'a>,
+    invocation: Invocation,
+    cx: &Cx<'a, PreferArrayFlat>,
+) {
     let (Some(this_argument), Some(array)) = (call.args().first(), call.args().get(1)) else {
         return;
     };

@@ -333,6 +333,7 @@ impl Spanned for Token<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
     Forward,
+    /// Nearest first, as `tokens_before` returns them.
     Backward,
 }
 
@@ -345,7 +346,6 @@ pub struct Tokens<'a> {
     comments: &'a [RawToken],
     /// The text range `tokens` was selected by. `with_comments` selects the comments by it too.
     within: Span,
-    /// Nearest first, as `tokens_before` returns them.
     direction: Direction,
 }
 

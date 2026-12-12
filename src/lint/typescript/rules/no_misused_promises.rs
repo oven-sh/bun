@@ -6,7 +6,7 @@ use bun_lint::types::utils::{
     get_constrained_type_at_location, is_array_method_call_with_predicate, is_promise_like,
     is_rest_parameter_declaration, parse_finally_call,
 };
-use bun_lint::types::{NameOf, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
+use bun_lint::types::{NameOf, SignatureKind, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::oxlint::tsgolint_function_head_loc;
 use bun_lint::utils::ts_utils::get_function_head_loc;
@@ -398,6 +398,14 @@ fn add_rest_parameter_type<'a>(expression: TsNode<'a>, index: usize, ty: Type<'a
     }
 }
 
+/// The kind of signature a call or a `new` expression resolves to.
+fn signature_kind(node: Expr) -> SignatureKind {
+    match node.tag() {
+        ExprTag::New => SignatureKind::Construct,
+        _ => SignatureKind::Call,
+    }
+}
+
 /// Works out which of `arguments` are passed for void functions and not also for thenable functions. It looks at all
 /// signatures, because the resolved one could be an early `() => void` where a later `() => Promise<void>` applies as
 /// well.
@@ -406,14 +414,10 @@ fn void_function_arguments<'a>(
     call: Call<'a>,
     arguments: &mut [Argument<'a>],
 ) {
-    let (node, is_new) = (node.ts_node(), node.tag() == ExprTag::New);
+    let (node, kind) = (node.ts_node(), signature_kind(node));
     let expression = call.callee().ts_node_with_parentheses();
     for sub_type in union_constituents(expression.get_type_at_location()) {
-        let signatures = match is_new {
-            true => sub_type.get_construct_signatures(),
-            false => sub_type.get_call_signatures(),
-        };
-        for signature in signatures {
+        for signature in sub_type.get_signatures(kind) {
             for (index, parameter) in signature.parameters().iter().enumerate() {
                 if parameter.value_declaration().is_some_and(is_rest_parameter_declaration) {
                     add_rest_parameter_type(expression, index, parameter.get_type_at_location(expression), arguments);
@@ -483,11 +487,7 @@ fn tsgolint_expectation_for_argument<'a>(node: Expr<'a>, call: Call<'a>, index: 
     };
     let (mut parameter_expectation, mut context_expectation) = (None, None);
     for sub_type in union_constituents(expression.get_type_at_location()) {
-        let signatures = match node.tag() == ExprTag::New {
-            true => sub_type.get_construct_signatures(),
-            false => sub_type.get_call_signatures(),
-        };
-        for signature in signatures {
+        for signature in sub_type.get_signatures(signature_kind(node)) {
             for (at, parameter) in signature.parameters().iter().enumerate() {
                 let Some(declaration) = parameter.value_declaration().filter(|it| it.is_in_linted_file()) else {
                     continue;

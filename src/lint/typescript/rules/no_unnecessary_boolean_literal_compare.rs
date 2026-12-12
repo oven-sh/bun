@@ -93,7 +93,7 @@ fn get_boolean_comparison(node: Expr<'_>) -> Option<BooleanComparison<'_>> {
         (None, Some(value)) => (value, right),
         (None, None) => return None,
     };
-    let constraint_type = get_constraint_info(expression.ty()).constraint_type?;
+    let constraint_type = get_constraint_info(expression.ty()).constraint_type()?;
     let expression_is_nullable_boolean = match is_boolean_type(constraint_type) {
         true => false,
         false if is_nullable_boolean(constraint_type, expression.file().language().tool()) => true,
@@ -224,7 +224,7 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
     if is_nullable {
         // tsgolint also rewrites `boolean | string | undefined`, where `x === true` isn't `!!x`. A `void` member is
         // `undefined`, and an always-falsy member such as `0` is never `true`.
-        let constraint_type = get_constraint_info(expression.ty()).constraint_type?;
+        let constraint_type = get_constraint_info(expression.ty()).constraint_type()?;
         for member in constraint_type.types() {
             let is_boolean_or_nullish = is_boolean_type(member)
                 || member.has_flags(TypeFlags::UNDEFINED | TypeFlags::NULL | TypeFlags::VOID);

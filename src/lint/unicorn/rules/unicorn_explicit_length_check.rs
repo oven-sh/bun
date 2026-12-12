@@ -9,13 +9,14 @@ use bun_lint::utils::ancestor_memo::AncestorMemo;
 /// The option `non-zero`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NonZero {
+    /// `> 0`
     GreaterThan,
+    /// `!== 0`
     NotEqual,
 }
 
 /// Enforce explicitly comparing the `length` or `size` property of a value.
 pub struct ExplicitLengthCheck {
-    /// `!== 0`, not `> 0`.
     non_zero: NonZero,
 }
 
@@ -105,7 +106,10 @@ impl Rule for ExplicitLengthCheck {
 
     fn new(options: &Options) -> Self {
         ExplicitLengthCheck {
-            non_zero: if options.object(0).str("non-zero") == Some("not-equal") { NonZero::NotEqual } else { NonZero::GreaterThan },
+            non_zero: match options.object(0).str("non-zero") {
+                Some("not-equal") => NonZero::NotEqual,
+                _ => NonZero::GreaterThan,
+            },
         }
     }
 

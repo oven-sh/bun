@@ -8,7 +8,7 @@
 
 use super::ScopeKind;
 use super::references::{self, RawReference};
-use super::scopes;
+use super::scopes::ScopeManager;
 use crate::ast::File;
 use bun_sema::bind::{MemberOwner, Parent};
 use bun_sema::hir::{self, ExprKind, ExprTag, MemberKind, ModifierKind, UnOp};
@@ -273,7 +273,7 @@ impl Moves<'_, '_> {
         let file = self.file;
         file.every_expr_of(&[ExprTag::Index], |it| self.member(it.id()));
         // Without types and decorators, that's all.
-        if scopes::is_javascript_mode(file) {
+        if ScopeManager::of(file) == ScopeManager::EslintScope {
             return;
         }
         file.every_expr_of(&[ExprTag::As], |it| self.assertion(it.id()));

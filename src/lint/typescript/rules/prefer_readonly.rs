@@ -42,7 +42,7 @@ enum ParameterOrPropertyDeclaration<'a> {
 struct PrivateModifiable<'a> {
     name: &'a [u8],
     node: ParameterOrPropertyDeclaration<'a>,
-    is_static: bool,
+    side: ClassSide,
     is_modified: bool,
     has_constructor_modifications: bool,
 }
@@ -51,8 +51,8 @@ struct ClassScope<'a> {
     class: Class<'a>,
     class_type: Option<Type<'a>>,
     private_modifiables: SmallVec<[PrivateModifiable<'a>; 4]>,
-    /// Maps a name and whether it's static to its index in `private_modifiables`.
-    positions: FxHashMap<(&'a [u8], bool), usize>,
+    /// Maps a name and its side of the class to its index in `private_modifiables`.
+    positions: FxHashMap<(&'a [u8], ClassSide), usize>,
 }
 
 /// The classes that have a private member that isn't `readonly`.
@@ -160,13 +160,13 @@ fn get_type_to_class_relation<'a>(ty: Type<'a>, class_type: Type<'a>) -> TypeToC
 }
 
 impl<'a> ClassScope<'a> {
-    fn position(&self, name: &[u8], is_static: bool) -> Option<usize> {
-        self.positions.get(&(name, is_static)).copied()
+    fn position(&self, name: &[u8], side: ClassSide) -> Option<usize> {
+        self.positions.get(&(name, side)).copied()
     }
 
     fn push(&mut self, member: PrivateModifiable<'a>) {
         self.positions.insert(
-            (member.name, member.is_static),
+            (member.name, member.side),
             self.private_modifiables.len(),
         );
         self.private_modifiables.push(member);
@@ -221,14 +221,14 @@ impl<'a> ClassScope<'a> {
         if is_oxlint && member_name.is_empty() {
             return;
         }
-        let is_static = flags.contains(Flags::STATIC);
-        let existing = self.position(member_name, is_static);
+        let side = if flags.contains(Flags::STATIC) { ClassSide::Static } else { ClassSide::Instance };
+        let existing = self.position(member_name, side);
         match existing.and_then(|i| self.private_modifiables.get_mut(i)) {
             Some(existing) => existing.node = node,
             None => self.push(PrivateModifiable {
                 name: member_name,
                 node,
-                is_static,
+                side,
                 is_modified: false,
                 has_constructor_modifications: false,
             }),
@@ -241,7 +241,7 @@ impl<'a> ClassScope<'a> {
         member_name: &[u8],
         is_directly_inside_constructor: bool,
     ) {
-        let named = [false, true].map(|is_static| self.position(member_name, is_static));
+        let named = [ClassSide::Instance, ClassSide::Static].map(|side| self.position(member_name, side));
         if named == [None, None] {
             return;
         }
@@ -266,12 +266,12 @@ impl<'a> ClassScope<'a> {
                 it.has_constructor_modifications = true;
                 continue;
             }
-            it.is_modified |= match it.is_static {
-                true => matches!(
+            it.is_modified |= match it.side {
+                ClassSide::Static => matches!(
                     relation,
                     TypeToClassRelation::Class | TypeToClassRelation::ClassAndInstance
                 ),
-                false => matches!(
+                ClassSide::Instance => matches!(
                     relation,
                     TypeToClassRelation::Instance | TypeToClassRelation::ClassAndInstance
                 ),
@@ -609,14 +609,14 @@ impl Rule for PreferReadonly {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         // tsgolint reports a class's statics after its other members.
-        let passes: &[Option<bool>] = match cx.language().tool() {
-            Tool::Oxlint => &[Some(false), Some(true)],
+        let passes: &[Option<ClassSide>] = match cx.language().tool() {
+            Tool::Oxlint => &[Some(ClassSide::Instance), Some(ClassSide::Static)],
             Tool::Eslint => &[None],
         };
         for class_scope in utils::sort::collect_sorted_by_key(&cx.state.scopes, |it| it.class.span().start) {
-            for &statics in passes {
+            for &side in passes {
                 for violating in class_scope.private_modifiables.iter().filter(|it| {
-                    !it.is_modified && statics.is_none_or(|statics| it.is_static == statics)
+                    !it.is_modified && side.is_none_or(|side| it.side == side)
                 }) {
                     report(cx, violating);
                 }

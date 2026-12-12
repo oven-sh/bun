@@ -35,7 +35,6 @@ pub struct JSON5Parser<'a> {
     token: Token<'a>,
     /// Set for [`SourceTokens`]: comments become tokens, and a string without escapes is a slice of the source.
     as_written: bool,
-    /// [`SourceTokens::new`]
     dialect: Dialect,
     /// [`SourceTokens::not_in_json`]
     not_in_json: Option<usize>,
@@ -120,8 +119,7 @@ pub struct SourceToken<'a> {
 pub struct SourceTokens<'a>(JSON5Parser<'a>);
 
 impl<'a> SourceTokens<'a> {
-    /// With `is_jsonc`, only `\n` and `\r` end a `//` comment, as in Microsoft's `jsonc-parser`. In JSON5, U+2028 and
-    /// U+2029 end one too. Returns `None` if the text is too long.
+    /// Returns `None` if the text is too long.
     pub fn new(text: &'a [u8], bump: &'a Bump, dialect: Dialect) -> Option<SourceTokens<'a>> {
         i32::try_from(text.len()).ok()?;
         Some(SourceTokens(JSON5Parser {

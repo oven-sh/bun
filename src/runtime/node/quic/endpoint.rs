@@ -12,7 +12,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
-use bun_lsquic_sys::{self as lsquic, PathAddr};
+use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
 use bun_ptr::OptionCellExt as _;
 use bun_uws as uws;
 use bun_uws::TlsRole;
@@ -1245,7 +1245,7 @@ impl QuicEndpoint {
             return false;
         };
         session.push_event(session::SessionEvent::PeerClose {
-            app_error: false,
+            kind: ErrorKind::Transport,
             code: CRYPTO_ERROR_HANDSHAKE_FAILURE,
             reason: b"handshake failed".to_vec(),
         });
@@ -1334,7 +1334,7 @@ impl QuicEndpoint {
         let Some(session) = session else {
             if self.closing.get() {
                 // A code-0 close wouldn't make the client of a closing endpoint reject.
-                new_conn.abort_error(false, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
+                new_conn.abort_error(ErrorKind::Transport, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
             } else {
                 // Node's dead server goes silent: no CONNECTION_CLOSE.
                 new_conn.abort_silent();
@@ -1348,7 +1348,7 @@ impl QuicEndpoint {
             session.bind_conn(new_conn);
             if refused {
                 self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
-                new_conn.abort_error(false, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
+                new_conn.abort_error(ErrorKind::Transport, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
             } else {
                 // lsquic only promotes a server conn once its handshake is done, and never calls `on_hsk_done` for it.
                 session.note_handshake_ok(new_conn);

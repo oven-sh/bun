@@ -21,17 +21,13 @@ enum Suggestion {
 
 fn suggestion(e: Expr) -> Option<Suggestion> {
     let parent = e.parent().as_expr()?;
-    let is_computed = match parent.kind() {
-        ExprKind::Dot { obj, .. } if obj == e && !is_assignee(parent) => false,
-        ExprKind::Index { obj, .. } if obj == e && !is_assignee(parent) => true,
-        ExprKind::Call(call) if call.callee() == e => true,
+    let suggestion = match parent.kind() {
+        ExprKind::Dot { obj, .. } if obj == e && !is_assignee(parent) => Suggestion::MoveBeforeDot,
+        ExprKind::Index { obj, .. } if obj == e && !is_assignee(parent) => Suggestion::ReplaceWithOptional,
+        ExprKind::Call(call) if call.callee() == e => Suggestion::ReplaceWithOptional,
         _ => return None,
     };
-    Some(match (parent.is_optional(), is_computed) {
-        (true, _) => Suggestion::Remove,
-        (false, true) => Suggestion::ReplaceWithOptional,
-        (false, false) => Suggestion::MoveBeforeDot,
-    })
+    Some(if parent.is_optional() { Suggestion::Remove } else { suggestion })
 }
 
 impl Rule for NoNonNullAssertion {

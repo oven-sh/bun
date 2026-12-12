@@ -1667,8 +1667,6 @@ mod tests {
 
     #[cfg(not(windows))]
     mod module_resolution {
-        use crate::compiled_program::LoadKind;
-
         use super::*;
 
         const ROOT: &[u8] = b"/$bunfs/root/";
@@ -2036,8 +2034,6 @@ mod tests {
 
         mod path_aliases {
             use super::*;
-            use crate::compiled_program::AliasKind;
-            use crate::compiled_program::LoadKind;
             use PackageLookup::{Found, Unknown};
 
             const FILES: [&[u8]; 7] = [
@@ -2144,7 +2140,6 @@ mod tests {
 
         mod package_names {
             use super::*;
-            use crate::compiled_program::LoadKind;
             use PackageLookup::{Found, Hidden, Unknown};
 
             const FILES: [&[u8]; 9] = [

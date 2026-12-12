@@ -3,7 +3,7 @@ use crate::compat;
 use crate::helpers;
 use crate::links::{BracketMatches, LabelLeave, LinkKind};
 use crate::parser::{self, MARK_DELIMITER, MARK_EXTENSION, MARK_HIDES, Parser};
-use crate::types::{OFF, SpanStart, SpanType, TextType, VerbatimLine};
+use crate::types::{AutolinkKind, OFF, SpanStart, SpanType, TextType, VerbatimLine};
 
 /// Emphasis delimiter entry for CommonMark emphasis algorithm.
 pub(crate) const MAX_EMPH_MATCHES: usize = 6;
@@ -41,9 +41,7 @@ pub(crate) enum HiddenKind {
     /// Backticks that nothing closes.
     Backticks,
     Html,
-    Autolink {
-        is_email: bool,
-    },
+    Autolink(AutolinkKind),
     FootnoteReference,
     /// See `Extensions::span`.
     Extension {
@@ -484,8 +482,8 @@ impl Parser<'_> {
                             self.at(base + beg, base + end);
                             self.emit_text(TextType::Html, &content[beg..end])?;
                         }
-                        HiddenKind::Autolink { is_email } => {
-                            self.render_autolink(&content[beg + 1..end - 1], is_email, base + beg)?;
+                        HiddenKind::Autolink(kind) => {
+                            self.render_autolink(&content[beg + 1..end - 1], kind, base + beg)?;
                         }
                         HiddenKind::FootnoteReference => {
                             self.render_footnote_reference(&content[beg + 2..end - 1], base + beg)?;
@@ -660,9 +658,11 @@ impl Parser<'_> {
                             SpanType::A,
                             crate::types::SpanDetail {
                                 href: link_text,
-                                permissive_autolink: true,
-                                autolink_email: c == b'@',
-                                autolink_www: c == b'.',
+                                autolink: Some(match c {
+                                    b'@' => AutolinkKind::PermissiveEmail,
+                                    b'.' => AutolinkKind::PermissiveWww,
+                                    _ => AutolinkKind::PermissiveUrl,
+                                }),
                                 ..Default::default()
                             },
                         )?;
@@ -878,8 +878,7 @@ impl Parser<'_> {
                 Some(end) => (end, HiddenKind::Html),
                 None => {
                     let autolink = self.find_autolink(content, pos)?;
-                    let is_email = autolink.is_email;
-                    (autolink.end_pos, HiddenKind::Autolink { is_email })
+                    (autolink.end_pos, HiddenKind::Autolink(autolink.kind))
                 }
             },
             b'[' if self.flags.footnotes => (
@@ -1064,14 +1063,10 @@ impl Parser<'_> {
             }
             // Skip link/image constructs — links take precedence over emphasis (CommonMark §6.3)
             if c == b'[' || (c == b'!' && i + 1 < content.len() && content[i + 1] == b'[') {
-                let kind = if c == b'!' {
-                    LinkKind::Image
+                let (kind, bracket_start) = if c == b'!' {
+                    (LinkKind::Image, i + 1)
                 } else {
-                    LinkKind::Link
-                };
-                let bracket_start = match kind {
-                    LinkKind::Image => i + 1,
-                    LinkKind::Link => i,
+                    (LinkKind::Link, i)
                 };
                 if let Some(link_end) = brackets
                     .link(base + bracket_start, kind)

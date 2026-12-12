@@ -22,7 +22,6 @@ pub struct Finding {
     /// [`Detail::Error`] without a message.
     pub details: Vec<Detail>,
     pub suggestions: Vec<Suggestion>,
-    /// True if it was a `CompilerErrorDetail`, which has one span and no separate message.
     pub kind: FindingKind,
     /// oxc's `FunctionNode::diagnostic_span()` for the compiled function. A diagnostic without a
     /// span is reported there.

@@ -1,9 +1,8 @@
 //! `esquery.matches`, on the nodes of [`crate::estree`].
 
-use super::program::{Bound, Id, Key, Op, Program, Relation, Test};
+use super::program::{Bound, Id, Key, Op, Program, Reach, Relation, Test};
 use super::value::Val;
 use crate::estree::{Dialect, FieldEntry, NodeType, Nodes, VNode, Value};
-use crate::selector::program::Reach;
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::cmp::Ordering;

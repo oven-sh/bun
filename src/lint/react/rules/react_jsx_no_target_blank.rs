@@ -52,8 +52,13 @@ pub struct State<'a> {
 struct Checked<'a> {
     /// For `target`, true if it can be `_blank`. For `rel`, true if it's always safe.
     is_match: bool,
-    /// The parts of `test ? consequent : alternate`.
-    test: Option<Expr<'a>>,
+    conditional: Option<Conditional<'a>>,
+}
+
+/// The parts of `test ? consequent : alternate`.
+#[derive(Copy, Clone)]
+struct Conditional<'a> {
+    test: Expr<'a>,
     is_match_in_consequent: bool,
     is_match_in_alternate: bool,
 }
@@ -163,7 +168,8 @@ impl JsxNoTargetBlank {
                     spread_span = Some(attribute.span());
                     if is_as_configured {
                         rel_valid = Checked::default();
-                        href = Href { is_external_link: true, is_dynamic_link: href.is_dynamic_link && tool == Tool::Eslint };
+                        let is_dynamic_link = href.is_dynamic_link && tool == Tool::Eslint;
+                        href = Href { is_external_link: true, is_dynamic_link };
                     }
                 }
                 continue;
@@ -188,7 +194,8 @@ impl JsxNoTargetBlank {
             }
             // For oxlint an attribute is either the URL or `rel`, not both.
             if name == b"rel" && !(tool == Tool::Oxlint && is_url) {
-                rel_valid = check_value(attribute, LinkAttribute::Rel, tool, &|it| check_rel_val(it, allow_referrer, tool));
+                let is_valid = |it: &[u8]| check_rel_val(it, allow_referrer, tool);
+                rel_valid = check_value(attribute, LinkAttribute::Rel, tool, &is_valid);
             }
         }
         let is_href_valid = match self.enforce_dynamic_links {
@@ -208,17 +215,17 @@ impl JsxNoTargetBlank {
         if !target_blank.is_match && spread_span.is_none() {
             return;
         }
-        let is_rel_valid = match (target_blank.test, rel_valid.test, target) {
-            (Some(target_test), Some(rel_test), Some(target)) if is_same_test(target_test, rel_test, tool) => {
+        let is_rel_valid = match (target_blank.conditional, rel_valid.conditional, target) {
+            (Some(blank), Some(valid), Some(target)) if is_same_test(blank.test, valid.test, tool) => {
                 // Upstream uses the first branch that's exactly `"_blank"`, case included.
-                let exactly = check_value(target, LinkAttribute::Target, tool, &|it| it == b"_blank");
+                let exactly = check_value(target, LinkAttribute::Target, tool, &|it| it == b"_blank").conditional;
                 match tool {
                     Tool::Oxlint => {
-                        (!target_blank.is_match_in_consequent || rel_valid.is_match_in_consequent)
-                            && (!target_blank.is_match_in_alternate || rel_valid.is_match_in_alternate)
+                        (!blank.is_match_in_consequent || valid.is_match_in_consequent)
+                            && (!blank.is_match_in_alternate || valid.is_match_in_alternate)
                     }
-                    Tool::Eslint if exactly.is_match_in_consequent => rel_valid.is_match_in_consequent,
-                    Tool::Eslint => exactly.is_match_in_alternate && rel_valid.is_match_in_alternate,
+                    Tool::Eslint if exactly.is_some_and(|it| it.is_match_in_consequent) => valid.is_match_in_consequent,
+                    Tool::Eslint => exactly.is_some_and(|it| it.is_match_in_alternate) && valid.is_match_in_alternate,
                 }
             }
             _ => rel_valid.is_match,
@@ -351,22 +358,29 @@ enum LinkAttribute {
     Rel,
 }
 
-/// `check_target` and `check_rel`; upstream's `attributeValuePossiblyBlank` and `getStringFromValue`. `is_rel`:
-/// `predicate` has to be true for all the strings the value can be, not just one.
-fn check_value<'a>(attribute: Prop<'a>, kind: LinkAttribute, tool: Tool, predicate: &dyn Fn(&[u8]) -> bool) -> Checked<'a> {
+/// `check_target` and `check_rel`; upstream's `attributeValuePossiblyBlank` and `getStringFromValue`.
+fn check_value<'a>(
+    attribute: Prop<'a>,
+    kind: LinkAttribute,
+    tool: Tool,
+    predicate: &dyn Fn(&[u8]) -> bool,
+) -> Checked<'a> {
     let is_match_in = |expr: Expr<'a>| {
         let (mut all, mut any) = (true, false);
         for_each_branch(expr, tool, |branch| {
             let branch_matches = string_literal(branch, tool).is_some_and(predicate);
             (all, any) = (all && branch_matches, any || branch_matches);
         });
-        if kind == LinkAttribute::Rel { all } else { any }
+        match kind {
+            LinkAttribute::Rel => all,
+            LinkAttribute::Target => any,
+        }
     };
     let Some(value) = get_prop_value(attribute) else {
         return Checked::default();
     };
     if let AttributeValue::StringLiteral(literal) = value {
-        return Checked { is_match: predicate(value_of(attribute, literal, tool)), ..Checked::default() };
+        return Checked { is_match: predicate(value_of(attribute, literal, tool)), conditional: None };
     }
     let Some(expr) = value.as_expression() else {
         return Checked::default();
@@ -378,13 +392,13 @@ fn check_value<'a>(attribute: Prop<'a>, kind: LinkAttribute, tool: Tool, predica
                 LinkAttribute::Rel => is_match_in_consequent && is_match_in_alternate,
                 LinkAttribute::Target => is_match_in_consequent || is_match_in_alternate,
             };
-            Checked { is_match, test: Some(test), is_match_in_consequent, is_match_in_alternate }
+            Checked { is_match, conditional: Some(Conditional { test, is_match_in_consequent, is_match_in_alternate }) }
         }
         // Upstream only reads a template up to its first substitution.
         ExprKind::Template(template) if kind == LinkAttribute::Rel && tool == Tool::Eslint => {
-            Checked { is_match: template.cooked(0).is_some_and(|it| predicate(it.bytes())), ..Checked::default() }
+            Checked { is_match: template.cooked(0).is_some_and(|it| predicate(it.bytes())), conditional: None }
         }
-        _ => Checked { is_match: is_match_in(expr), ..Checked::default() },
+        _ => Checked { is_match: is_match_in(expr), conditional: None },
     }
 }
 

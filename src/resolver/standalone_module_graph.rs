@@ -239,8 +239,6 @@ pub trait StandaloneModuleGraph: Send + Sync {
 
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use crate::compiled_program::LoadKind;
-
     use super::*;
 
     const ROOT: &[u8] = b"/$bunfs/root/";

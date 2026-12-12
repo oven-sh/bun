@@ -103,20 +103,20 @@ fn find_directive_in_comment(comment: Token<'_>) -> Option<MatchedTsDirective<'_
 
 /// oxlint's `find_ts_comment_directive`, plus the matches it then ignores. Only a `\n` ends a line.
 fn oxlint_find_directive_in_comment(comment: Token<'_>) -> Option<MatchedTsDirective<'_>> {
-    let (value, is_block) = (comment.comment_value(), comment.kind() == TokenKind::Block);
-    if comment.kind() == TokenKind::Shebang {
+    let (value, kind) = (comment.comment_value(), comment.kind());
+    if kind == TokenKind::Shebang {
         return None;
     }
-    let line = match strings::last_index_of_char(value, b'\n').filter(|_| is_block) {
+    let line = match strings::last_index_of_char(value, b'\n').filter(|_| kind == TokenKind::Block) {
         Some(at) => value.get(at + 1..)?,
         None => value,
     };
     let found = directive_at(
-        after_comment_decoration(line, is_block),
+        after_comment_decoration(line, kind),
         &["expect-error", "ignore", "nocheck", "check"],
     )?;
     // A pragma has two slashes.
-    let is_not_pragma = is_block || strings::trim_unicode_whitespace_start(value).starts_with(b"/");
+    let is_not_pragma = kind == TokenKind::Block || strings::trim_unicode_whitespace_start(value).starts_with(b"/");
     (!(is_not_pragma && matches!(found.directive, "check" | "nocheck"))).then_some(found)
 }
 

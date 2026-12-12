@@ -3,7 +3,7 @@
 //! The declarations come straight from the HIR's lists. This module works out which [`ScopeTree`] scope each one
 //! belongs to, and which declarations share one variable.
 
-use super::scopes::{self, Block, NONE, ScopeTree};
+use super::scopes::{self, Block, NONE, ScopeManager, ScopeTree};
 use super::{DeclarationKind, ScopeKind};
 use crate::ast::File;
 use crate::tokens::skip_trivia;
@@ -111,16 +111,16 @@ struct NameSlot {
 /// How a name finds its slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Indexing {
+    /// An open-addressing hash table, at most half full, with a power-of-two number of slots.
     ByHash,
+    /// A name's atom number is its slot index, and the last slot, which stays free, covers all higher numbers. That
+    /// works because a file that's linted on its own numbers its names from 0.
     ByAtom,
 }
 
 /// The names of a file's variables.
 struct NameTable {
     slots: Vec<NameSlot>,
-    /// If true, a name's atom number is its slot index, and the last slot, which stays free, covers all higher numbers.
-    /// That works because a file that's linted on its own numbers its names from 0. Otherwise it's an open-addressing
-    /// hash table, at most half full, with a power-of-two number of slots.
     indexing: Indexing,
 }
 
@@ -431,7 +431,7 @@ fn entries_in_order(
                 .for_each(|spec| add(Decl::ImportSpec(spec)));
         }
     }
-    if !scopes::is_javascript_mode(file) {
+    if ScopeManager::of(file) == ScopeManager::TypescriptEslint {
         for (i, _) in hir.type_params.iter().enumerate() {
             if bound.type_param_scope.get(i).is_some_and(|it| it.is_some()) {
                 add(Decl::TypeParam(hir::TypeParamId(i as u32)));

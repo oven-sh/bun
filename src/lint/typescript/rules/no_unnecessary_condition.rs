@@ -433,7 +433,7 @@ fn get_resolved_type(e: Expr<'_>) -> Option<Type<'_>> {
     if !e.file().language().is_oxlint() {
         return Some(get_constrained_type_at_location(e));
     }
-    get_constraint_info(e.ty()).constraint_type.map(tsgolint_resolve_indexed_access_type)
+    get_constraint_info(e.ty()).constraint_type().map(tsgolint_resolve_indexed_access_type)
 }
 
 /// tsgolint's `checkTypeCondition`: returns whether the type is always truthy, and whether it's always falsy. `never`
@@ -1070,10 +1070,10 @@ impl NoUnnecessaryCondition {
             return;
         }
         let first_return_type =
-            signatures.first().and_then(|it| get_constraint_info(it.get_return_type()).constraint_type);
+            signatures.first().and_then(|it| get_constraint_info(it.get_return_type()).constraint_type());
         let (mut has_falsy_return_types, mut has_truthy_return_types) = (false, false);
         for signature in signatures {
-            let Some(constraint_type) = get_constraint_info(signature.get_return_type()).constraint_type
+            let Some(constraint_type) = get_constraint_info(signature.get_return_type()).constraint_type()
             else {
                 return;
             };
@@ -1089,7 +1089,8 @@ impl NoUnnecessaryCondition {
                 return;
             }
         }
-        Self::report_predicate_function(callback, if has_falsy_return_types { Truthiness::Falsy } else { Truthiness::Truthy }, first_return_type, cx);
+        let truthiness = if has_falsy_return_types { Truthiness::Falsy } else { Truthiness::Truthy };
+        Self::report_predicate_function(callback, truthiness, first_return_type, cx);
     }
 
     /// Reports an array method's callback, whose return type `return_type` is always truthy or always falsy.
@@ -1154,7 +1155,8 @@ impl NoUnnecessaryCondition {
             let return_type = get_constraint_of_type_parameter(return_type).unwrap_or(return_type);
             let (is_truthy, is_falsy) = tsgolint_check_type_condition(return_type);
             if is_truthy || is_falsy {
-                Self::report_predicate_function(callback, if is_truthy { Truthiness::Truthy } else { Truthiness::Falsy }, Some(return_type), cx);
+                let truthiness = if is_truthy { Truthiness::Truthy } else { Truthiness::Falsy };
+                Self::report_predicate_function(callback, truthiness, Some(return_type), cx);
             }
         }
     }

@@ -9,10 +9,10 @@ use super::spans::{self, push_without_nul};
 use super::strings::{normalize_identifier, push_lowercase, unescape};
 use bun_md::root::{Options, render_with_extensions};
 use bun_md::types::{
-    BLOCK_CLOSED, BLOCK_DIRECTIVE, BLOCK_EXTENSION, BLOCK_FENCED_CODE, BLOCK_FOOTNOTE,
-    BLOCK_HTML_UNTIL_TEXT, BLOCK_SETEXT_HEADER, BlockType, Definition, ExtensionSpan, Extensions,
-    JsResult, LeafStart, OFF, Reference, Renderer, RendererImpl, SpanDetail, SpanStart, SpanType,
-    TextType, VerbatimLine,
+    AutolinkKind, BLOCK_CLOSED, BLOCK_DIRECTIVE, BLOCK_EXTENSION, BLOCK_FENCED_CODE,
+    BLOCK_FOOTNOTE, BLOCK_HTML_UNTIL_TEXT, BLOCK_SETEXT_HEADER, BlockType, Definition,
+    ExtensionSpan, Extensions, JsResult, LeafStart, OFF, Reference, Renderer, RendererImpl,
+    SpanDetail, SpanStart, SpanType, TextType, VerbatimLine,
 };
 use std::cell::Cell;
 
@@ -1905,19 +1905,22 @@ impl RendererImpl for Builder<'_> {
         let node = self.enter(kind);
         match kind {
             Kind::Link | Kind::Image => {
-                let url = if detail.autolink_email {
-                    self.tree.owned(|out| {
-                        out.extend_from_slice(b"mailto:");
-                        out.extend_from_slice(detail.href);
-                    })
-                } else if detail.autolink {
-                    let nul = self.nul;
-                    self.tree
-                        .owned(|out| push_without_nul(detail.href, nul, out))
-                } else if detail.href.is_empty() {
-                    Str::EMPTY
-                } else {
-                    self.decoded(detail.href)
+                let url = match detail.autolink {
+                    Some(AutolinkKind::Email | AutolinkKind::PermissiveEmail) => {
+                        self.tree.owned(|out| {
+                            out.extend_from_slice(b"mailto:");
+                            out.extend_from_slice(detail.href);
+                        })
+                    }
+                    Some(AutolinkKind::Uri) => {
+                        let nul = self.nul;
+                        self.tree
+                            .owned(|out| push_without_nul(detail.href, nul, out))
+                    }
+                    _ if detail.href.is_empty() => Str::EMPTY,
+                    Some(AutolinkKind::PermissiveUrl | AutolinkKind::PermissiveWww) | None => {
+                        self.decoded(detail.href)
+                    }
                 };
                 let title = match detail.title.is_empty() {
                     true => Str::NO,

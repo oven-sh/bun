@@ -32,8 +32,15 @@ struct ReportValueExport<'a> {
     value_or_unresolved_specifiers: Vec<ExportSpec<'a>>,
 }
 
-/// True if a symbol resolves to a TypeScript type and not to a JavaScript value. `None` if it can't be resolved.
-fn is_symbol_type_based(symbol: Option<TsSymbol>) -> Option<bool> {
+/// What a symbol resolves to.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Meaning {
+    Type,
+    Value,
+}
+
+/// Upstream's `isSymbolTypeBased`. `None` if the symbol can't be resolved.
+fn meaning_of_symbol(symbol: Option<TsSymbol>) -> Option<Meaning> {
     let mut symbol = symbol?;
     // Aliases can form a cycle through other modules.
     let mut seen: IdSet<TsSymbol> = IdSet::new();
@@ -42,26 +49,26 @@ fn is_symbol_type_based(symbol: Option<TsSymbol>) -> Option<bool> {
             return None;
         }
         if symbol.declarations().any(|it| it.is_type_only_import_or_export_declaration()) {
-            return Some(true);
+            return Some(Meaning::Type);
         }
         if symbol.has_flags(SymbolFlags::VALUE) {
-            return Some(false);
+            return Some(Meaning::Value);
         }
         if !symbol.has_flags(SymbolFlags::ALIAS) {
-            return Some(true);
+            return Some(Meaning::Type);
         }
         symbol = symbol.get_immediate_aliased_symbol()?;
     }
     None
 }
 
-fn is_specifier_type_based(specifier: ExportSpec, tool: Tool) -> Option<bool> {
+fn meaning_of_specifier(specifier: ExportSpec, tool: Tool) -> Option<Meaning> {
     // tsgolint queries the `propertyName` of `a as b`, which gives the specifier's immediate alias.
     let property_name = match tool {
         Tool::Oxlint => specifier.ts_node().property_name(),
         Tool::Eslint => None,
     };
-    is_symbol_type_based(match property_name {
+    meaning_of_symbol(match property_name {
         Some(property_name) => property_name.get_symbol_at_location(),
         None => NameOf(specifier).ts_symbol(),
     })
@@ -253,7 +260,7 @@ impl ConsistentTypeExports {
         }
         let tool = cx.language().tool();
         let is_type_based = |specifier: ExportSpec<'a>| {
-            !specifier.is_type_only() && is_specifier_type_based(specifier, tool) == Some(true)
+            !specifier.is_type_only() && meaning_of_specifier(specifier, tool) == Some(Meaning::Type)
         };
         if !export.items().iter().any(is_type_based) {
             return;
@@ -274,16 +281,16 @@ impl ConsistentTypeExports {
                 }
                 continue;
             }
-            let is_type_based = is_specifier_type_based(specifier, tool);
-            match is_type_based {
-                Some(true) => report.type_based_specifiers.push(specifier),
-                Some(false) => report.value_specifiers.push(specifier),
+            let meaning = meaning_of_specifier(specifier, tool);
+            match meaning {
+                Some(Meaning::Type) => report.type_based_specifiers.push(specifier),
+                Some(Meaning::Value) => report.value_specifiers.push(specifier),
                 None => {}
             }
             if tool == Tool::Oxlint {
-                match is_type_based {
-                    Some(true) => report.type_specifiers.push(specifier),
-                    _ => report.value_or_unresolved_specifiers.push(specifier),
+                match meaning {
+                    Some(Meaning::Type) => report.type_specifiers.push(specifier),
+                    Some(Meaning::Value) | None => report.value_or_unresolved_specifiers.push(specifier),
                 }
             }
         }

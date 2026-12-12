@@ -4,11 +4,11 @@
 //! be skipped just because it can't match.
 
 use super::Error;
-use super::program::{Bound, Id, JsType, Key, Literal, Op, Program, Relation, Run, Test, TypeSet};
+use super::program::{
+    Bound, Id, JsType, Key, Literal, LiteralType, Op, Program, Reach, Relation, Run, Test, TypeSet,
+};
 use crate::estree::NodeType;
 use crate::regex::Regex;
-use crate::selector::program::LiteralType;
-use crate::selector::program::Reach;
 use crate::utils::text;
 use bun_core::strings;
 use smallvec::SmallVec;

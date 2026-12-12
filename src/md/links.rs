@@ -2,7 +2,7 @@ use crate::compat;
 use crate::helpers;
 use crate::inlines::Walk;
 use crate::parser::{self, MARK_CLOSER, MARK_HIDES, MARK_OPENER, Parser};
-use crate::types::{OFF, Reference, SpanDetail, SpanType, TextType};
+use crate::types::{AutolinkKind, OFF, Reference, SpanDetail, SpanType, TextType};
 
 // Aliases for the real `SpanType` / `SpanDetail` types (named `Span` /
 // `SpanAttrs` in the original implementation).
@@ -55,7 +55,7 @@ pub(crate) struct WikiLinkMatch {
 /// Result of `find_autolink`.
 pub(crate) struct Autolink {
     pub(crate) end_pos: usize,
-    pub(crate) is_email: bool,
+    pub(crate) kind: AutolinkKind,
 }
 
 /// Result of `scan_link_destination`.
@@ -141,7 +141,6 @@ pub(crate) struct Bracket {
     close: OFF,
     /// Where the link or the image ends that it starts. 0: it starts none.
     link_end: OFF,
-    /// It is the `[` of `![`.
     kind: LinkKind,
 }
 
@@ -834,7 +833,7 @@ impl Parser<'_> {
                 if uri_end < content.len() && content[uri_end] == b'>' {
                     return Some(Autolink {
                         end_pos: uri_end + 1,
-                        is_email: false,
+                        kind: AutolinkKind::Uri,
                     });
                 }
             }
@@ -887,7 +886,7 @@ impl Parser<'_> {
             {
                 return Some(Autolink {
                     end_pos: email_pos + 1,
-                    is_email: true,
+                    kind: AutolinkKind::Email,
                 });
             }
         }
@@ -898,7 +897,7 @@ impl Parser<'_> {
     pub(crate) fn render_autolink(
         &mut self,
         url: &[u8],
-        is_email: bool,
+        kind: AutolinkKind,
         // Where the `<` is in the block's inline content.
         beg: usize,
     ) -> crate::types::JsResult<()> {
@@ -907,8 +906,7 @@ impl Parser<'_> {
             Span::A,
             SpanAttrs {
                 href: url,
-                autolink: true,
-                autolink_email: is_email,
+                autolink: Some(kind),
                 ..Default::default()
             },
         )?;

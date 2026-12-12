@@ -33,13 +33,13 @@ fn is_valid_ts_ignore_present(comment: Token) -> bool {
 
 /// The same for oxlint. Only a `\n` ends a line.
 fn is_valid_ts_ignore_present_for_oxlint(comment: Token) -> bool {
-    let (value, is_block) = (comment.comment_value(), comment.kind() == TokenKind::Block);
+    let (value, kind) = (comment.comment_value(), comment.kind());
     let mut rest = value;
-    if is_block {
+    if kind == TokenKind::Block {
         let lines = value.strip_suffix(b"\n").unwrap_or(value);
         rest = strings::last_index_of_char(lines, b'\n').and_then(|at| lines.get(at + 1..)).unwrap_or(lines);
     }
-    after_comment_decoration(rest, is_block).starts_with(TS_IGNORE) && comment.kind() != TokenKind::Shebang
+    after_comment_decoration(rest, kind).starts_with(TS_IGNORE) && kind != TokenKind::Shebang
 }
 
 impl Rule for PreferTsExpectError {

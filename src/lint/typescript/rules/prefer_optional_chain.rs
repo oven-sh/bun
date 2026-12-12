@@ -1670,6 +1670,16 @@ impl<'a> SubChain<'a> {
     }
 }
 
+/// What the last operand of a reported chain is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ChainEnd {
+    Check,
+    /// `lastChain`
+    LastChainOperand,
+    /// tsgolint ended the chain before the last operand that continues it, so there's no fix or suggestion.
+    Truncated,
+}
+
 /// True if `node`'s type includes `null` or `undefined`.
 fn is_maybe_nullish(node: Expr) -> bool {
     union_constituents(node.ty()).iter().any(|ty| is_type_flag_set(ty, NULLISH_FLAGS))
@@ -1779,16 +1789,14 @@ impl PreferOptionalChain {
     }
 
     /// `checkNullishAndReport` on the result of `getReportDescriptor`. `chain` is the operands plus `lastChain`, if
-    /// there is one. `node` is the whole logical expression. `is_truncated` means tsgolint ended the chain before the
-    /// last operand that continues it, so there's no fix or suggestion.
+    /// there is one. `node` is the whole logical expression.
     fn report_chain<'a>(
         &self,
         cx: &Cx<'a, Self>,
         node: Expr<'a>,
         operator: BinOp,
         chain: &[ValidOperand<'a>],
-        has_last_chain: bool,
-        is_truncated: bool,
+        end: ChainEnd,
     ) {
         use NullishComparisonType as T;
         let Some((last_operand, maybe_nullish)) = chain.split_last() else {
@@ -1818,7 +1826,7 @@ impl PreferOptionalChain {
         let first = chain.first().map_or(T::Other, |it| it.comparison_type);
         // tsgolint skips `!a || a.b === null`.
         if is_oxlint
-            && !is_truncated
+            && end != ChainEnd::Truncated
             && matches!((operator, first, last_operand.comparison_type), (BinOp::Or, T::NotBoolean, T::StrictEqualNull))
         {
             return;
@@ -1874,7 +1882,7 @@ impl PreferOptionalChain {
                 let (has_null, has_undefined, is_any) = tsgolint_nullable_types(it.compared_name.expr());
                 is_any || has_null && has_undefined
             }),
-            _ if is_oxlint && has_last_chain => {
+            _ if is_oxlint && end == ChainEnd::LastChainOperand => {
                 operator == BinOp::Or && tsgolint_strict_check_requires_suggestion(chain)
             }
             // After `typeof a !== 'undefined'` it fixes if a type has `undefined`.
@@ -1894,7 +1902,7 @@ impl PreferOptionalChain {
             {
                 true
             }
-            _ if has_last_chain => true,
+            _ if end == ChainEnd::LastChainOperand => true,
             T::EqualNullOrUndefined
             | T::NotEqualNullOrUndefined
             | T::StrictEqualUndefined
@@ -1919,7 +1927,7 @@ impl PreferOptionalChain {
         };
         // tsgolint's `a?.b === null || !a.b.c` is `false` where `!a || a.b === null || !a.b.c` is `true`.
         let fix_or_suggest = match use_suggestion_fixer {
-            _ if is_truncated => FixOrSuggest::None,
+            _ if end == ChainEnd::Truncated => FixOrSuggest::None,
             true => FixOrSuggest::Suggest,
             false => FixOrSuggest::Fix,
         };
@@ -1949,7 +1957,8 @@ impl PreferOptionalChain {
         let is_chain = sub_chain.len + usize::from(last_chain.is_some()) > 1;
         if is_chain {
             sub_chain.operands.extend(last_chain);
-            self.report_chain(cx, node, operator, &sub_chain.operands, last_chain.is_some(), false);
+            let end = if last_chain.is_some() { ChainEnd::LastChainOperand } else { ChainEnd::Check };
+            self.report_chain(cx, node, operator, &sub_chain.operands, end);
         }
         sub_chain.operands.clear();
         sub_chain.operands.extend_from_slice(new_chain_seed);
@@ -2036,8 +2045,7 @@ impl PreferOptionalChain {
                     })
                 {
                     sub_chain.push(operand);
-                    let is_truncated = true;
-                    self.report_chain(cx, node, operator, &sub_chain.operands, false, is_truncated);
+                    self.report_chain(cx, node, operator, &sub_chain.operands, ChainEnd::Truncated);
                     return true;
                 }
                 if continues_chain && cx.language().is_oxlint() && tsgolint_skips_chain_before(operator, first, operand) {

@@ -43,7 +43,11 @@ impl Rule for ExplicitTimerDelay {
         let (Some(first_argument), Some(last_argument)) = (arguments.first(), arguments.last()) else {
             return;
         };
-        if if self.mode == Mode::Never { !is_zero_delay(last_argument) } else { first_argument.tag() == ExprTag::Spread } {
+        let is_allowed = match self.mode {
+            Mode::Never => !is_zero_delay(last_argument),
+            Mode::Always => first_argument.tag() == ExprTag::Spread,
+        };
+        if is_allowed {
             return;
         }
         let Some(name) = timer_name(call_expr).map(Name::bytes) else {

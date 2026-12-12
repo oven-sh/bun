@@ -35,7 +35,7 @@ impl Rule for PreferEs6Class {
     type State<'a> = State<'a>;
 
     fn new(options: &Options) -> Self {
-        PreferEs6Class { mode: if options.str(0) != Some("never") { Mode::Always } else { Mode::Never } }
+        PreferEs6Class { mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always } }
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

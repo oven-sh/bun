@@ -97,7 +97,7 @@ enum HeaderKind {
 /// What begins a top-level expression.
 enum LineStart<'a> {
     Eof,
-    /// `[` (`aot` for `[[`) at `pos`.
+    /// `[` or `[[` at `pos`.
     TableOpen {
         header: HeaderKind,
         pos: usize,
@@ -497,13 +497,11 @@ impl<'a, 'log> Scanner<'a, 'log> {
             self.pos += 1;
             // `array-table-open = %x5B.5B`: the second bracket is adjacent.
             let header = if self.peek() == b'[' {
+                self.pos += 1;
                 HeaderKind::ArrayOfTables
             } else {
                 HeaderKind::Table
             };
-            if header == HeaderKind::ArrayOfTables {
-                self.pos += 1;
-            }
             return Ok(LineStart::TableOpen { header, pos });
         }
         Ok(LineStart::Key(self.scan_key_segment()?))

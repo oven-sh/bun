@@ -40,11 +40,14 @@ impl Rule for StateInConstructor {
     type State<'a> = State<'a>;
 
     fn new(options: &Options) -> Self {
-        StateInConstructor { mode: if options.str(0) != Some("never") { Mode::Always } else { Mode::Never } }
+        StateInConstructor { mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always } }
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
-        if self.mode == Mode::Always { On::new().members() } else { On::new().exprs(&[ExprTag::Assign]) }
+        match self.mode {
+            Mode::Always => On::new().members(),
+            Mode::Never => On::new().exprs(&[ExprTag::Assign]),
+        }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {

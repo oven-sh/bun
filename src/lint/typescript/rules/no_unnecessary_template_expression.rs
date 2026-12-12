@@ -2,7 +2,7 @@ use bun_core::strings;
 use bun_lint::ast::Regex as RegexLiteral;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{is_union_or_intersection_type, type_constituents};
-use bun_lint::types::utils::{get_constraint_info, is_string_like};
+use bun_lint::types::utils::{ConstraintTypeInfo, get_constraint_info, is_string_like};
 use bun_lint::types::{SyntaxKind, Type};
 use bun_lint::utils::text::number_to_string;
 use bun_lint::utils::ts_utils::{
@@ -516,7 +516,7 @@ impl NoUnnecessaryTemplateExpression {
         }
         let outer = first.outer_span();
         if is_trivial_interpolation(template, expressions.len(), outer, cx)
-            && get_constraint_info(first.ty()).constraint_type.is_some_and(is_string_like)
+            && get_constraint_info(first.ty()).constraint_type().is_some_and(is_string_like)
         {
             report_single_interpolation(node.into(), first.into(), template.quasi_span(0), outer, cx);
             return;
@@ -536,9 +536,9 @@ impl NoUnnecessaryTemplateExpression {
         let tool = cx.language().tool();
         let outer = first.outer_span();
         if is_trivial_interpolation(template, types.len(), outer, cx) {
-            let info = get_constraint_info(first.ty());
-            if !info.is_type_parameter
-                && info.constraint_type.is_some_and(|it| is_string_like(it) && !is_enum_member_type(it, tool))
+            if let ConstraintTypeInfo::NonGeneric(ty) = get_constraint_info(first.ty())
+                && is_string_like(ty)
+                && !is_enum_member_type(ty, tool)
             {
                 report_single_interpolation(node.into(), first.into(), template.quasi_span(0), outer, cx);
                 return;

@@ -893,6 +893,13 @@ fn oxlint_is_self_call<'a>(
     can_be && oxlint_is_in_function_held_by_variable(variable, reference, walks)
 }
 
+/// What a node's parent assigns or passes the node's value to.
+enum PassedTo {
+    Nothing,
+    TheVariable,
+    SomethingElse,
+}
+
 fn oxlint_is_in_function_held_by_variable<'a>(
     variable: Variable<'a>,
     reference: Reference<'a>,
@@ -904,24 +911,26 @@ fn oxlint_is_in_function_held_by_variable<'a>(
     while let Some(parent) = next_parent {
         next_parent = oxlint_relevant_parent(parent, walks);
         let is_function_expression = matches!(parent, Node::Func(func) if matches!(func.kind(), FnKind::Expr | FnKind::Arrow));
-        // Whether the parent assigns or passes the value to something, and whether that's the variable.
-        let (is_passed_on, is_variable) = match next_parent {
-            Some(Node::VarDecl(declarator)) => {
-                (true, declarator.pat().symbol() == Some(variable.symbol()))
+        let passed_to = match next_parent {
+            Some(Node::VarDecl(declarator)) if declarator.pat().symbol() == Some(variable.symbol()) => {
+                PassedTo::TheVariable
             }
+            Some(Node::VarDecl(_)) => PassedTo::SomethingElse,
             Some(Node::Expr(next_parent)) => match next_parent.kind() {
-                ExprKind::Assign { target, .. } => (true, refers_to(target, variable)),
-                ExprKind::Call(call) | ExprKind::New(call) => {
-                    (!call.callee().outer_span().contains(parent.span()), false)
+                ExprKind::Assign { target, .. } if refers_to(target, variable) => PassedTo::TheVariable,
+                ExprKind::Assign { .. } => PassedTo::SomethingElse,
+                ExprKind::Call(call) | ExprKind::New(call) if !call.callee().outer_span().contains(parent.span()) => {
+                    PassedTo::SomethingElse
                 }
-                _ => (false, false),
+                _ => PassedTo::Nothing,
             },
-            _ => (false, false),
+            _ => PassedTo::Nothing,
         };
-        if is_value_of_variable && is_passed_on && !is_variable {
-            return false;
+        match passed_to {
+            PassedTo::SomethingElse if is_value_of_variable => return false,
+            PassedTo::TheVariable => is_value_of_variable |= is_function_expression,
+            PassedTo::SomethingElse | PassedTo::Nothing => {}
         }
-        is_value_of_variable |= is_function_expression && is_variable;
     }
     is_value_of_variable
 }

@@ -408,13 +408,20 @@ pub struct State<'a> {
     type_declarations: AncestorMemo<'a, ()>,
 }
 
+/// What a pattern destructures.
+#[derive(Copy, Clone)]
+enum Source<'a> {
+    Unknown,
+    Value(Expr<'a>),
+    /// The right side of an `AssignmentPattern`.
+    Default(Expr<'a>),
+}
+
 /// An `ObjectPattern`.
 #[derive(Copy, Clone)]
 struct ObjectPattern<'a> {
     node: TsNode<'a>,
-    /// The destructured value, or its default.
-    init_node: Option<Expr<'a>>,
-    is_in_assignment_pattern: bool,
+    source: Source<'a>,
 }
 
 impl UnboundMethod {
@@ -571,14 +578,14 @@ impl UnboundMethod {
         property: PropertyNode<'a>,
     ) {
         let tool = cx.language().tool();
-        if let Some(init_node) = pattern.init_node {
+        if let Source::Value(init_node) | Source::Default(init_node) = pattern.source {
             if !is_natively_bound(init_node.into(), property, tool) {
                 if self.check_if_method_and_report(cx, key, init_node.ty().get_property(property_name)) {
                     return;
                 }
             // A default isn't the only value that can be destructured:
             // `function ({ nativelyBound }: Foo = NativeObject) {}`
-            } else if !pattern.is_in_assignment_pattern {
+            } else if let Source::Value(_) = pattern.source {
                 return;
             }
         }
@@ -597,17 +604,16 @@ impl UnboundMethod {
         {
             return;
         }
-        let (init_node, is_in_assignment_pattern) = match node.parent() {
-            Node::VarDecl(declarator) => (declarator.init(), false),
-            Node::Param(it) => (it.default(), it.default().is_some()),
-            Node::PatProp(it) => (it.default(), it.default().is_some()),
-            Node::PatElem(it) => (it.default(), it.default().is_some()),
-            _ => (None, false),
+        let source = match node.parent() {
+            Node::VarDecl(declarator) => declarator.init().map_or(Source::Unknown, Source::Value),
+            Node::Param(it) => it.default().map_or(Source::Unknown, Source::Default),
+            Node::PatProp(it) => it.default().map_or(Source::Unknown, Source::Default),
+            Node::PatElem(it) => it.default().map_or(Source::Unknown, Source::Default),
+            _ => Source::Unknown,
         };
         let pattern = ObjectPattern {
             node: node.ts_node(),
-            init_node,
-            is_in_assignment_pattern,
+            source,
         };
         for property in properties {
             let name_node = || {
@@ -615,7 +621,8 @@ impl UnboundMethod {
                 element.property_name().or_else(|| element.name())
             };
             if let Some(key) = property.key()
-                && let Some((property_name, property_node)) = property_of_key(key, name_node, tool, PatternKind::Binding)
+                && let Some((property_name, property_node)) =
+                    property_of_key(key, name_node, tool, PatternKind::Binding)
             {
                 let key = key.inner_span(cx.file());
                 self.check_property(cx, pattern, key, property_name, property_node);
@@ -634,29 +641,30 @@ impl UnboundMethod {
         {
             return;
         }
-        let (init_node, is_in_assignment_pattern) = match node.parent() {
+        let source = match node.parent() {
             Node::Expr(parent) => match parent.kind() {
-                ExprKind::Assign { target, value, .. } if target == node => {
-                    (Some(value), parent.is_assignment_target())
-                }
-                _ => (None, false),
+                ExprKind::Assign { target, value, .. } if target == node => match parent.is_assignment_target() {
+                    true => Source::Default(value),
+                    false => Source::Value(value),
+                },
+                _ => Source::Unknown,
             },
-            _ => (None, false),
+            _ => Source::Unknown,
         };
         // tsgolint checks a pattern on the left of an assignment, but not where that assignment is a default in a
         // pattern.
-        if tool == Tool::Oxlint && (init_node.is_none() || is_in_assignment_pattern) {
+        if tool == Tool::Oxlint && matches!(source, Source::Unknown | Source::Default(_)) {
             return;
         }
         let pattern = ObjectPattern {
             node: node.ts_node(),
-            init_node,
-            is_in_assignment_pattern,
+            source,
         };
         for property in properties {
             let name_node = || Some(NameOf(property).ts_node());
             if let Some(key) = property.key()
-                && let Some((property_name, property_node)) = property_of_key(key, name_node, tool, PatternKind::Assignment)
+                && let Some((property_name, property_node)) =
+                    property_of_key(key, name_node, tool, PatternKind::Assignment)
             {
                 let key = key.inner_span(cx.file());
                 self.check_property(cx, pattern, key, property_name, property_node);

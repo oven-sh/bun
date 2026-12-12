@@ -1,9 +1,8 @@
 //! The JavaScript values that a path from a node can lead to, and how JavaScript's operators treat them.
 
-use super::program::{JsType, Key, Literal, Names, Property};
+use super::program::{JsType, Key, Literal, LiteralType, Names, Property};
 use crate::ast::File;
 use crate::estree::{Dialect, FieldEntry, Nodes, Object, VNode, Value};
-use crate::selector::program::LiteralType;
 use crate::span::Span;
 use crate::utils::text;
 use std::cmp::Ordering;

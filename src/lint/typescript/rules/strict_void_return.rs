@@ -1,6 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::types::utils::get_base_types_of_class_member;
-use bun_lint::types::{Signature, Type, TypeFlags, tsutils};
+use bun_lint::types::{Signature, SignatureKind, Type, TypeFlags, tsutils};
 use bun_lint::utils::eslint_utils::{HasSideEffectOptions, has_side_effect};
 use bun_lint::utils::ts_utils::{WrappingFixerParams, get_function_head_loc, get_wrapping_fixer};
 use smallvec::SmallVec;
@@ -234,9 +234,9 @@ impl StrictVoidReturn {
 
     /// `checkFunctionCallNode`
     fn check_function_call_node<'a>(&self, call_node: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let (call, is_new) = match call_node.kind() {
-            ExprKind::Call(call) => (call, false),
-            ExprKind::New(call) => (call, true),
+        let (call, kind) = match call_node.kind() {
+            ExprKind::Call(call) => (call, SignatureKind::Call),
+            ExprKind::New(call) => (call, SignatureKind::Construct),
             _ => return,
         };
         let mut callee: Option<SmallVec<[Signature<'a>; 4]>> = None;
@@ -245,13 +245,9 @@ impl StrictVoidReturn {
                 continue;
             }
             let func_signatures = callee.get_or_insert_with(|| {
-                let signatures_of = |ty: Type<'a>| match is_new {
-                    true => ty.get_construct_signatures(),
-                    false => ty.get_call_signatures(),
-                };
                 tsutils::union_constituents(call.callee().ts_node_with_parentheses().get_type_at_location())
                     .iter()
-                    .flat_map(signatures_of)
+                    .flat_map(|ty| ty.get_signatures(kind))
                     .collect()
             });
 

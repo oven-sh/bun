@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 
@@ -187,4 +187,50 @@ test.concurrent("Threads that want no Lock come to run side by side while others
     console.log("done");`;
   const env = { WTF_numberOfProcessorCores: "8", BUN_JSC_jsThreadsKeptApart: "512", BUN_JSC_jsThreadTimeSlice: "5000" };
   expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual(done);
+});
+
+describe.each([1, 2, 8])("with %d cores and every VM behind a Lock", cores => {
+  async function medianTimeOfTurns(timeSlice: number, ...args: string[]) {
+    const env = {
+      WTF_numberOfProcessorCores: `${cores}`,
+      BUN_JSC_jsThreadsKeptApart: "512",
+      BUN_JSC_jsThreadTimeSlice: `${timeSlice * 1000}`,
+      // Or join() would run the new Thread itself.
+      BUN_JSC_useJSThreadInlineJoin: args.includes("joins") ? "0" : "1",
+    };
+    const result = await run(
+      [bunExe(), "--useJSThreads", join(import.meta.dir, "starvation-lock-fixture.js"), ...args],
+      env,
+    );
+    expect(result).toEqual({ stdout: expect.stringContaining(`"turns":7,`), stderr: "", exitCode: 0 });
+    return JSON.parse(result.stdout).medianTime;
+  }
+
+  const sleepers = [
+    ["a Thread", "joins"],
+    ["a Thread", "waits for"],
+    ["main", "joins"],
+    ["main", "waits for"],
+  ];
+
+  // With such a slice nothing is ever overdue.
+  test.concurrent.each(sleepers)("%s holds it and %s a new Thread, which starts at once", async (holder, need) => {
+    await medianTimeOfTurns(60_000, holder, need);
+  });
+
+  // The rest one at a time, since they keep cores busy.
+  test.each([...sleepers, ["a Thread", "spins for"]])(
+    "%s holds it and %s a new Thread, while another computes",
+    async (holder, need) => {
+      await medianTimeOfTurns(2, holder, need, "computes");
+    },
+  );
+
+  // A turn that is held up takes at least 50 slices. On one core so does any start beside a Thread that forks, Lock or not.
+  if (cores > 1) {
+    test("the holder is not held up in each turn", async () => {
+      const slice = isDebug || isASAN ? 25 : 10;
+      expect(await medianTimeOfTurns(slice, "a Thread", "waits for", "computes", "forks")).toBeLessThan(45 * slice);
+    });
+  }
 });

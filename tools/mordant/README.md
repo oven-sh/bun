@@ -89,7 +89,3 @@ Each `ui/*.rs` fixture must print exactly the `.stderr` file beside it, so a cha
 ## Name
 
 Stroud dyed wool scarlet, and a mordant is the compound that binds the dye to the fiber so it holds.
-
-## License
-
-MIT or Apache-2.0, at your option.

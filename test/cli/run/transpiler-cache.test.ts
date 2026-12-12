@@ -1254,7 +1254,7 @@ test("add", () => { expect(add(1, 2)).toBe(3); });
 });
 
 // The section says where generated code adds to an array (`PlacedInText::encode` in src/ast/coverage.rs):
-//   [n u32][n counters without a place u32][offset u32, counter | event << 30 u32]...
+//   [number of counters u32][offset u32, counter | event << 30 u32]...
 describe.concurrent("cached places of coverage counters", () => {
   const COVERAGE_BYTE_OFFSET_AT = 102;
   const COVERAGE_BYTE_LENGTH_AT = 110;
@@ -1262,11 +1262,11 @@ describe.concurrent("cached places of coverage counters", () => {
 
   test.each<[string, (section: Buffer, entry: Buffer) => void]>([
     ["a counter past the last", s => void s.writeUInt32LE((s.length - 4) / 8, 8)],
-    ["the largest counter", s => void s.writeUInt32LE(0xffffffff, 8)],
+    ["the largest counter", s => void s.writeUInt32LE(0x3fffffff, 8)],
     ["offsets out of order", s => void s.writeUInt32LE(0xffffffff, 4)],
-    ["more counters without a place than bytes", s => void s.writeUInt32LE(0xffffffff, 0)],
-    ["a counter without a place past the last", s => void (s.writeUInt32LE(2, 0), s.fill(0xff, 4, 12))],
-    ["counters without a place out of order", s => void (s.writeUInt32LE(2, 0), s.fill(0xff, 4, 8), s.fill(0, 8, 12))],
+    ["more counters than the file has room for", s => void s.writeUInt32LE(0xffffffff, 0)],
+    ["fewer counters than its places name", s => void s.writeUInt32LE(2, 0)],
+    ["an event that does not exist", s => void (s[27] |= 0x80)],
     ["another hash", (_, entry) => void entry.writeBigUInt64LE(0n, COVERAGE_HASH_AT)],
     ["no section", (_, entry) => void entry.writeBigUInt64LE(0n, COVERAGE_BYTE_LENGTH_AT)],
     ["a section past the end", (_, entry) => void entry.writeBigUInt64LE(1n << 40n, COVERAGE_BYTE_LENGTH_AT)],

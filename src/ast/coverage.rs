@@ -129,7 +129,8 @@ impl PlacedInText {
         let places: Vec<Place> = (Unaligned::slice_of(places).iter().map(|it| it.get())).collect();
         let is_valid = u64::from(counters / 2) <= length_of_file
             && places.is_sorted_by_key(|it| it.order())
-            && (places.iter()).all(|it| it.counter() < counters);
+            && (places.iter())
+                .all(|it| it.counter() < counters && it.order().1 <= Event::Skipped as u32);
         is_valid.then_some(PlacedInText { counters, places })
     }
 }

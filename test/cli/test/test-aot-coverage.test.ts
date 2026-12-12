@@ -954,6 +954,26 @@ test("the type errors are those of a list of variables as it is written", async 
   });
 });
 
+test("a counted callback takes its types from the call", async () => {
+  using dir = tempDir("test-aot-coverage-types", {
+    "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }`,
+    "node_modules/@types/bun/index.d.ts": `declare module "bun" {}`,
+    "tsconfig.json": `{ "compilerOptions": { "strict": true, "types": ["bun"] } }`,
+    "typed.ts": `const call = <T, U>(it: (a: T) => U, a: T) => it(a);
+    const make = <T, U>(it: () => (a: T) => U, a: T) => it()(a);
+    export function typed(yes: boolean, none?: never) {
+      call(yes ? a => a : a => a, "a").chosen;
+      call(none ?? (a => a), "a").right;
+      make(() => a => a, "a").returned;
+    }`,
+    "typed.test.js": `import { typed } from "./typed.ts"; typed(true);`,
+  });
+  expect(await compile(dir, /^warn: .*/gm, "--coverage")).toEqual({
+    said: ["chosen", "right", "returned"].map(it => `warn: TS2339: Property '${it}' does not exist on type 'string'.`),
+    exitCode: 0,
+  });
+});
+
 test("coverageIgnoreSourcemaps is said to have no effect", async () => {
   const bunfig = "[test]\ncoverageIgnoreSourcemaps = true\n";
   const [plain, compiled] = await Promise.all([report([], "", neverRead), report(["--aot"], bunfig, neverRead)]);

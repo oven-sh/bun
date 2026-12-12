@@ -9,8 +9,8 @@ use bun_core::strings;
 use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
-    ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
-    public_path_from_root,
+    AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, PathKind,
+    compare_source_paths, public_path_from_root,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -38,7 +38,7 @@ pub struct PackageName {
 pub struct RefusedName {
     pub directory: Vec<u8>,
     pub specifier: Vec<u8>,
-    pub is_require: bool,
+    pub load_kind: LoadKind,
 }
 
 /// `compiled_program::CompiledPathAlias`
@@ -47,7 +47,7 @@ pub struct PathAlias {
     pub folder: Vec<u8>,
     pub key: Vec<u8>,
     pub target: Vec<u8>,
-    pub is_base_url: bool,
+    pub kind: AliasKind,
 }
 
 /// A name that code from disk may ask for and that leads to a file of the program, which need not be an entry point: public paths.
@@ -479,7 +479,7 @@ impl Resolver<'_> {
             .map(|it| &it.source_path[..without_extension(it.source_path)])
             .collect();
         stems_of_entry_points.shared_sort_by(|a, b| compare_source_paths(a, b));
-        let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, bool)> = Vec::new();
+        let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, PathKind)> = Vec::new();
         for file in files {
             let (Some(source_path), Some(public_path)) =
                 (parent(file.source_path), parent(file.public_path))
@@ -498,9 +498,10 @@ impl Resolver<'_> {
                     source_path,
                     public_path,
                 };
-                asked.push((above, last_component(folder.source_path).to_vec(), true));
+                let name = last_component(folder.source_path).to_vec();
+                asked.push((above, name, PathKind::Folder));
             }
-            asked.extend(names.into_iter().map(|name| (folder, name, false)));
+            asked.extend(names.into_iter().map(|name| (folder, name, PathKind::File)));
         }
         asked.shared_sort();
         asked.dedup();
@@ -516,11 +517,11 @@ impl Resolver<'_> {
                 .is_ok()
         };
         let mut listed: (&[u8], Vec<Vec<u8>>) = (b"", Vec::new());
-        for (folder, name, is_folder) in &asked {
+        for (folder, name, kind) in &asked {
             if listed.0 != folder.source_path {
                 listed = (folder.source_path, this.list_names_in(folder.source_path));
             }
-            let names_main_file = *is_folder
+            let names_main_file = *kind == PathKind::Folder
                 && this
                     .read_dir_info_ignore_error(&Path::from_parts(&[folder.source_path, name]))
                     .is_some_and(|it| it.get_entry(generation, b"package.json").is_some());
@@ -531,7 +532,7 @@ impl Resolver<'_> {
                 .take_while(|entry| entry.starts_with(&lower))
                 .map(|entry| &entry[lower.len()..]);
             let outside = spellings.filter(|spelling| {
-                SPELLINGS[usize::from(*is_folder)..].contains(spelling)
+                SPELLINGS[usize::from(*kind == PathKind::Folder)..].contains(spelling)
                     && !is_compiled(&[folder.source_path, separator, &name[..], spelling].concat())
             });
             let mark = |written: &[&[u8]], for_require: bool, for_import: bool| PackageName {
@@ -548,7 +549,7 @@ impl Resolver<'_> {
                 is_hidden_from_import: for_import,
             };
             // An entry point is embedded under a `.js` name, and the executable finds it under every extension of a source.
-            let is_stem_of_entry_point = !*is_folder
+            let is_stem_of_entry_point = *kind == PathKind::File
                 && stems_of_entry_points
                     .binary_search_by(|stem| {
                         let asked = [folder.source_path, separator, &name[..]].concat();
@@ -564,7 +565,7 @@ impl Resolver<'_> {
             }
             // `./lib.js` is lib.ts where no file is called lib.js, also where a folder is, and so is `./lib.js/`.
             let extension = bun_paths::extension(name);
-            let is_written_for_typescript_file = *is_folder
+            let is_written_for_typescript_file = *kind == PathKind::Folder
                 && rewritten_file_extensions(extension, || false)
                     .iter()
                     .any(|rewritten| {
@@ -629,7 +630,7 @@ impl Resolver<'_> {
                 true => &tsconfig.base_url,
                 false => &tsconfig.base_url_for_paths,
             };
-            let mut add = |resolver: &Self, key: &[u8], target: &[u8], is_base_url: bool| {
+            let mut add = |resolver: &Self, key: &[u8], target: &[u8], kind: AliasKind| {
                 let parts = [resolver.fs_ref().top_level_dir(), base_url, target];
                 let target = crate::resolve_keeping_sep(&parts);
                 let names_folder = bun_paths::has_trailing_sep(&target);
@@ -644,19 +645,19 @@ impl Resolver<'_> {
                     folder: folder.clone(),
                     key: key.to_vec(),
                     target,
-                    is_base_url,
+                    kind,
                 }));
             };
             let paths = tsconfig.paths.keys().iter().zip(tsconfig.paths.values());
             for (key, targets) in paths {
                 for target in targets.iter() {
                     if !self.is_type_only_tsconfig_path(target) {
-                        add(self, key, target, false);
+                        add(self, key, target, AliasKind::Paths);
                     }
                 }
             }
             if tsconfig.has_base_url() {
-                add(self, b"*", b"*", true);
+                add(self, b"*", b"*", AliasKind::BaseUrl);
             }
             // Below a folder with aliases, a tsconfig.json without any hides them.
             let hides_aliases = aliases.len() == count_before
@@ -668,7 +669,7 @@ impl Resolver<'_> {
                     folder,
                     key: Vec::new(),
                     target: Vec::new(),
-                    is_base_url: false,
+                    kind: AliasKind::Paths,
                 });
             }
         }
@@ -844,8 +845,8 @@ impl Resolver<'_> {
                 required: None,
                 imported: None,
                 hides_other_paths: false,
-                is_hidden_from_require: name.is_require,
-                is_hidden_from_import: !name.is_require,
+                is_hidden_from_require: name.load_kind == LoadKind::Require,
+                is_hidden_from_import: name.load_kind == LoadKind::Import,
             });
         }
         names

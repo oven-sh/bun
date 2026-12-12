@@ -24,6 +24,14 @@ pub enum DeclaredImport<'p> {
     Unresolved,
 }
 
+/// Where the JavaScript gets what a module specifier names, wherever `paths` has its types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Linkage {
+    Bundled,
+    /// From a package: the specifier stays an import.
+    External,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
     Type,
@@ -196,15 +204,14 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `specifier` is in `file`, or in text that was printed for `file` since it was checked: as it was, if it's one of
-    /// the `rewritten_specifiers`. `owner`: the file of the project that leads to `file`. `is_external`: whether the
-    /// JavaScript gets it from a package, wherever `paths` has its types.
+    /// the `rewritten_specifiers`. `owner`: the file of the project that leads to `file`.
     pub fn resolve_declared_import(
         &self,
         (file, owner): (FileId, FileId),
         (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
         kind: SpecifierKind,
         specified_mode: ResolutionMode,
-        is_external: Option<bool>,
+        linkage: Option<Linkage>,
     ) -> DeclaredImport<'p> {
         let files = self.files();
         let mode = match kind {
@@ -213,7 +220,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let atom = files.atoms.lookup(specifier).unwrap_or(Atom::NONE);
         let is_local = is_relative(specifier) || specifier.starts_with(b"#");
-        let is_bundled = is_local || is_external == Some(false);
+        let is_bundled = is_local || linkage == Some(Linkage::Bundled);
         let is_dependency = !is_local && self.names_a_dependency(owner, specifier);
         let without_file = match is_bundled && (!is_dependency || kind == SpecifierKind::SideEffect)
         {
@@ -221,7 +228,7 @@ impl<'p, 's> Checker<'p, 's> {
             false => DeclaredImport::Package(None),
         };
         // The bundler picks no loader for a package that it leaves out.
-        let is_left_out = is_external == Some(true) && !is_relative(specifier);
+        let is_left_out = linkage == Some(Linkage::External) && !is_relative(specifier);
         let attributes = (attributes.iter())
             .filter(|_| !is_left_out || kind == SpecifierKind::SideEffect)
             .filter_map(|(name, value)| {
@@ -230,7 +237,7 @@ impl<'p, 's> Checker<'p, 's> {
             });
         let attributes: ImportAttributes = attributes.collect();
         let is_external = !is_local
-            && is_external == Some(true)
+            && linkage == Some(Linkage::External)
             && self.subpath_of_own_package(owner, specifier).is_none();
         let as_ambient = |module: Sym| {
             let (_, _, name) = self.ambient_blocks(module).next()?;

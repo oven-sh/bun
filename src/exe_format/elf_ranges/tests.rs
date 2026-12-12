@@ -1,7 +1,7 @@
 use bun_core::slice_to_nul;
 
 use super::*;
-use crate::cut_model::RemovableBytes;
+use crate::cut_model::{Contents, RemovableBytes};
 pub(crate) use crate::elf_program_headers::tests::toy_elf;
 use crate::elf_program_headers::tests::{
     BASE_ADDRESS, BUILD_ID_NOTE_SIZE, DATA_INDEX, DYNAMIC_INDEX, EHDR_SIZE, NOTE_HEADER_SIZE,
@@ -510,7 +510,7 @@ fn full_table_takes_what_needs_no_header() {
         let beside = text_pages(&original, 2..3);
         let removable = [beside, text_pages(&original, 4..5)].map(|range| RemovableBytes {
             range,
-            is_code: true,
+            contents: Contents::Code,
             can_be_cut: true,
             can_be_filled: true,
         });

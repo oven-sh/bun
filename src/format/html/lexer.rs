@@ -3,6 +3,7 @@
 //! The text only has `\n` line breaks. A token's contents are always substrings of the text, so a token stores spans.
 
 use super::error::{ErrorKind, SyntaxError};
+use crate::text::CommentKind;
 use bun_core::strings;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -79,8 +80,8 @@ pub(crate) enum Parts {
     ElseIf,
     /// `default never`, with any amount of whitespace in between.
     DefaultNever,
-    /// The contents of a comment in a start tag, and whether the comment ends at the end of the line.
-    Comment(Span, bool),
+    /// The contents of a comment in a start tag.
+    Comment(Span, CommentKind),
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -952,13 +953,13 @@ impl<'a> Tokenizer<'a, '_> {
         Ok(Parts::Name(prefix, self.span_from(name_start)))
     }
 
-    fn consume_start_tag_comment(&mut self, start: usize, is_single_line: bool) -> Result<()> {
+    fn consume_start_tag_comment(&mut self, start: usize, kind: CommentKind) -> Result<()> {
         let content_start = self.pos;
-        if is_single_line {
+        if kind == CommentKind::Line {
             self.attempt_char_code_until(|code| is_new_line(code) || code == 0)?;
             let content = self.span_from(content_start);
             self.begin_token_at(TokenType::InElementComment, start);
-            self.end_token(Parts::Comment(content, true))?;
+            self.end_token(Parts::Comment(content, kind))?;
             self.skip_whitespace();
             return Ok(());
         }
@@ -972,7 +973,7 @@ impl<'a> Tokenizer<'a, '_> {
             self.skip_whitespace();
         }
         self.begin_token_at(TokenType::InElementComment, start);
-        self.end_token_at(Parts::Comment(content, false), span_end)?;
+        self.end_token_at(Parts::Comment(content, kind), span_end)?;
         Ok(())
     }
 
@@ -993,11 +994,11 @@ impl<'a> Tokenizer<'a, '_> {
             if self.options.allow_start_tag_comments {
                 let comment_start = self.pos;
                 if self.attempt_str(b"//") {
-                    self.consume_start_tag_comment(comment_start, true)?;
+                    self.consume_start_tag_comment(comment_start, CommentKind::Line)?;
                     continue;
                 }
                 if self.attempt_str(b"/*") {
-                    self.consume_start_tag_comment(comment_start, false)?;
+                    self.consume_start_tag_comment(comment_start, CommentKind::Block)?;
                     continue;
                 }
             }

@@ -28,7 +28,7 @@ impl Rule for SelfClosingComp {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        if file.language().is_oxlint && !is_jsx(file) {
+        if file.language().is_oxlint() && !is_jsx(file) {
             return None;
         }
         Some(())
@@ -41,7 +41,7 @@ impl Rule for SelfClosingComp {
         let Some(closing) = jsx.closing_span() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let opening = jsx.opening_span();
         // Empty means nothing between the tags, or only whitespace that includes a line break.
         let between = cx.slice(opening.between(closing));

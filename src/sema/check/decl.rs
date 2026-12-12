@@ -5276,7 +5276,7 @@ impl<'p, 's> Checker<'p, 's> {
         index: usize,
     ) -> Option<TypeId> {
         match params.get(index) {
-            Some(param) if param.ty == TypeId::UNRESOLVED && !param.rest => {
+            Some(param) if param.ty == TypeId::UNRESOLVED && !param.is_rest() => {
                 cold_path();
                 self.type_of_open_parameter(sig, param, index)
             }
@@ -5314,7 +5314,7 @@ impl<'p, 's> Checker<'p, 's> {
         index: usize,
     ) -> Option<TypeId> {
         match params.get(index) {
-            Some(param) if param.ty == TypeId::UNRESOLVED && !param.rest => {
+            Some(param) if param.ty == TypeId::UNRESOLVED && !param.is_rest() => {
                 cold_path();
                 self.get_type_of_parameter(param);
                 if let Some((file, p)) = param.declaration
@@ -5745,7 +5745,7 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         let p = self.declaration_of_parameter_symbol(file, func, hir[func].params.at(i));
         let param = &hir[p];
-        let rest = param.flags.contains(Flags::REST);
+        let rest = Rest::of(param.flags);
         let name = match hir[param.pat].kind {
             PatKind::Ident(name) => name,
             _ => Atom::NONE,
@@ -5753,10 +5753,10 @@ impl<'p, 's> Checker<'p, 's> {
         let has_default = param.default.is_some();
         let is_optional = Self::has_default_or_question_token(param);
         let is_known = (self.p.pat_types.get(&self.task, &(file, param.pat))).is_some();
-        if is_known || !rest && (param.ty.is_some() || !has_default && !name.is_none()) {
+        if is_known || rest == Rest::No && (param.ty.is_some() || !has_default && !name.is_none()) {
             return None;
         }
-        let ty = match rest || i < count {
+        let ty = match rest != Rest::No || i < count {
             true => {
                 let declared = self.type_of_param(file, p);
                 match is_optional {
@@ -5787,9 +5787,8 @@ impl<'p, 's> Checker<'p, 's> {
         Some(SigParam {
             name,
             ty,
-            optional: is_optional || is_untyped_in_js && !rest,
+            optional: is_optional || is_untyped_in_js && rest == Rest::No,
             rest,
-            is_required_rest: false,
             declaration: Some((file, p)),
         })
     }
@@ -5956,13 +5955,12 @@ impl<'p, 's> Checker<'p, 's> {
             true => self.optional(declared),
             false => declared,
         };
-        let rest = param.flags.contains(Flags::REST);
+        let rest = Rest::of(param.flags);
         SigParam {
             name,
             ty,
-            optional: is_optional || is_untyped_in_js && !rest,
+            optional: is_optional || is_untyped_in_js && rest == Rest::No,
             rest,
-            is_required_rest: false,
             declaration: Some((file, p)),
         }
     }
@@ -5996,7 +5994,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return declared.ty;
         }
-        if is_asked || declared.rest {
+        if is_asked || declared.is_rest() {
             return self.instantiate(declared.ty, mapper);
         }
         self.instantiation_if_known(declared.ty, mapper)
@@ -6084,13 +6082,13 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 continue;
             }
-            let mut is_resolved =
-                declared[i].rest || (self.resolved_parameter_types).contains(&(target, i as u32));
+            let mut is_resolved = declared[i].is_rest()
+                || (self.resolved_parameter_types).contains(&(target, i as u32));
             if !is_resolved && i < required {
                 let min_count = *min_count.get_or_insert_with(|| {
                     let target_params: SmallVec<[SigParam; 8]> = (declared.iter().enumerate())
                         .map(|(index, parameter)| SigParam {
-                            ty: match parameter.rest || index + 1 == required {
+                            ty: match parameter.is_rest() || index + 1 == required {
                                 true => self.instantiate_parameter(
                                     parameter,
                                     mapper,
@@ -6138,7 +6136,7 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::Synth(&SynthSig {
                 ret: TypeId::UNRESOLVED,
                 ref of,
-                is_union,
+                composite,
                 ref type_params,
                 ..
             }) if of.len() > 1 => self.resolve_return_type(sig, |c| {
@@ -6146,10 +6144,9 @@ impl<'p, 's> Checker<'p, 's> {
                     return as_before;
                 }
                 let returns: Vec<TypeId> = of.iter().map(|&member| c.sig_return(member)).collect();
-                let combined = if is_union {
-                    c.union_reduced(&returns)
-                } else {
-                    c.intersection(&returns)
+                let combined = match composite {
+                    CompositeKind::Union => c.union_reduced(&returns),
+                    CompositeKind::Intersection => c.intersection(&returns),
                 };
                 // `sig.mapper`, the `paramMapper` of `combineUnionOrIntersectionMemberSignatures`:
                 // the type parameters of each later signature become those of the first. Applied
@@ -6485,14 +6482,14 @@ impl<'p, 's> Checker<'p, 's> {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::WithReturn { sig: inner, .. } => return self.sig_predicate(inner),
             SigData::Synth(&SynthSig {
-                ref of, is_union, ..
+                ref of, composite, ..
             }) => {
                 return match of[..] {
                     [] => None,
                     // `cloneSignature`, `instantiateSignatureEx`: the declaration, the target and
                     // the mapper are those of the signature it was made from.
                     [only] => self.sig_predicate(only),
-                    _ => self.union_or_intersection_type_predicate(of, is_union),
+                    _ => self.union_or_intersection_type_predicate(of, composite),
                 };
             }
             SigData::Decl { file, func, mapper } => (file, func, mapper),
@@ -6544,7 +6541,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn union_or_intersection_type_predicate(
         &mut self,
         sigs: &[SigId],
-        is_union: bool,
+        composite: CompositeKind,
     ) -> Option<Predicate> {
         let mut last: Option<Predicate> = None;
         let mut types = Vec::with_capacity(sigs.len());
@@ -6562,7 +6559,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 // In a union, a signature that returns `false` is skipped.
                 None => {
-                    if !is_union
+                    if composite == CompositeKind::Intersection
                         || !matches!(self.sig_return(sig), TypeId::FALSE | TypeId::FRESH_FALSE)
                     {
                         return None;
@@ -6571,10 +6568,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let last = last?;
-        let ty = if is_union {
-            self.union(&types)
-        } else {
-            self.intersection(&types)
+        let ty = match composite {
+            CompositeKind::Union => self.union(&types),
+            CompositeKind::Intersection => self.intersection(&types),
         };
         Some(Predicate {
             ty: Some(ty),
@@ -6585,7 +6581,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub fn min_args(params: &[SigParam]) -> usize {
         params
             .iter()
-            .rposition(|p| !p.optional && (!p.rest || p.is_required_rest))
+            .rposition(|p| !p.optional && p.rest != Rest::MayBeEmpty)
             .map_or(0, |i| i + 1)
     }
 
@@ -6607,17 +6603,17 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub fn param_type_at(&mut self, params: &[SigParam], index: usize) -> Option<TypeId> {
         match params.get(index) {
-            Some(param) if !param.rest && !param.name.is_none() => Some(param.ty),
+            Some(param) if !param.is_rest() && !param.name.is_none() => Some(param.ty),
             _ => self.param_type_at_slow(params, index),
         }
     }
 
     fn param_type_at_slow(&mut self, params: &[SigParam], index: usize) -> Option<TypeId> {
         let last = params.last()?;
-        if index < params.len() - usize::from(last.rest) {
+        if index < params.len() - usize::from(last.is_rest()) {
             return Some(self.get_type_of_parameter(&params[index]));
         }
-        if !last.rest {
+        if !last.is_rest() {
             return None;
         }
         let rest = self.get_type_of_parameter(last);

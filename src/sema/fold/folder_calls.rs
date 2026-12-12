@@ -29,7 +29,7 @@ impl<'s> Folder<'_, 's> {
             return self.decide(e, Decision::Constant(Constant::Number(code)));
         }
         let callee_state = self.path_states.get(&call.callee).copied();
-        let is_dropped = callee_state.is_some_and(|state| state.is_dropped);
+        let is_dropped = callee_state.is_some_and(|state| state.is_dropped());
         if !(is_dropped && callee_state.is_some_and(|state| self.inputs.is_user_defined(state))) {
             self.mark_folded_by_build_alone(e);
         }

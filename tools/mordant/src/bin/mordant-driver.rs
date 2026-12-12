@@ -36,7 +36,7 @@ use mordant::protocol::{CONFIG_ENV, FACTS_ENV, LIST_ARG};
 /// dependency with them.
 const RUSTFLAGS_ENV: &str = "MORDANT_RUSTFLAGS";
 
-const BUG_REPORT_URL: &str = "https://github.com/scarletindustries/mordant/issues/new";
+const BUG_REPORT_URL: &str = "https://github.com/oven-sh/bun/issues/new";
 
 /// Set while mordant lints, so code can allow one of its lints with
 /// `#[cfg_attr(mordant, allow(..))]` without plain rustc calling it unknown.
@@ -46,11 +46,7 @@ fn main() -> ExitCode {
     let early_dcx = EarlyDiagCtxt::new(ErrorOutputType::default());
     rustc_driver::init_rustc_env_logger(&early_dcx);
     rustc_driver::install_ice_hook(BUG_REPORT_URL, |dcx| {
-        dcx.note(format!(
-            "mordant {} ({})",
-            env!("CARGO_PKG_VERSION"),
-            env!("MORDANT_SOURCE_REV")
-        ));
+        dcx.note(concat!("mordant ", env!("CARGO_PKG_VERSION")));
     });
     rustc_driver::catch_with_exit_code(move || {
         let mut args = rustc_driver::args::raw_args(&early_dcx);

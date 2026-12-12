@@ -45,7 +45,7 @@ Options:
       --fix      Run `cargo fix` instead of `cargo check`, applying the fixes
                  the lints suggest
       --list     Print every lint, with its default level and description
-  -V, --version  Print the version, the commit it was built from, and its rustc
+  -V, --version  Print the version and its rustc
   -h, --help     Print this help
 
 Every other option goes to `cargo check` as written: `--workspace`,
@@ -197,9 +197,8 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!(
-            "mordant {} ({}, {})",
+            "mordant {} ({})",
             env!("CARGO_PKG_VERSION"),
-            env!("MORDANT_SOURCE_REV"),
             env!("MORDANT_RUSTC_VERSION")
         );
         return ExitCode::SUCCESS;

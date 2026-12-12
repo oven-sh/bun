@@ -1,5 +1,3 @@
-<img width="128" src="https://github.com/scarletindustries.png" />
-
 ### Mordant
 
 Lints that find code where the type system is not enforcing the invariants the code depends on.
@@ -10,25 +8,15 @@ Lints that find code where the type system is not enforcing the invariants the c
 
 Mordant is a lint pack for Rust. It finds rules your code depends on but its types do not enforce, such as two flags that must never both be true, and suggests the type that would. A lint that cannot prove its claim stays silent.
 
-## Install
-
-Mordant lints stable Rust projects. It is built with the nightly pinned in [`rust-toolchain`](rust-toolchain), and your own toolchain does not change.
-
-```sh
-rustup toolchain install nightly-2026-11-14 --component rustc-dev --component llvm-tools-preview
-cargo +nightly-2026-11-14 install --locked --git https://github.com/scarletindustries/mordant
-```
-
-Add `--rev <commit>` to pin the lints to one version.
-
 ## Run
 
 ```sh
-cargo mordant --workspace --all-targets
-cargo mordant --workspace --fix
+bun run rust:mordant          # build mordant, then lint the workspace
+bun run rust:mordant --fix    # apply the fixes Mordant is sure of
+bun run rust:mordant:test     # mordant's own tests. BLESS=1 rewrites the .stderr files
 ```
 
-`--fix` applies the fixes Mordant is sure of, and every other flag goes to `cargo check`. `cargo mordant --list` prints every lint.
+Mordant is built with the nightly pinned in [`rust-toolchain`](rust-toolchain). The `clippy_utils` commit in `Cargo.toml` has to match it.
 
 ## Configure
 

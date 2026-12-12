@@ -14,13 +14,16 @@
  *   bun run rust:mordant               # lint; exits 101 when a crate is over the baseline
  *   bun run rust:mordant -p bun_paths  # extra args go to `cargo mordant`
  *   bun run rust:mordant:baseline      # regenerate mordant-baseline.toml
+ *   bun run rust:mordant:test          # mordant's own tests and lints
  */
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dirname, "..");
+const source = join(repo, "tools/mordant");
 
 // Once any `--target` is given, cargo checks only the targets listed, so the
 // Linux one is named too. One target per OS: a second Windows or macOS
@@ -32,29 +35,52 @@ const TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-
 // lints added since then are unknown to it.
 const RUSTFLAGS = "-A unknown_lints";
 
-/** The nightly mordant is built with, which is the pin next to `MORDANT_REV` in the job. */
-const toolchain =
-  process.env.MORDANT_TOOLCHAIN ??
-  /^\s*MORDANT_TOOLCHAIN: (\S+)/m.exec(readFileSync(join(repo, ".github/workflows/rust-lints.yml"), "utf8"))?.[1];
-if (toolchain === undefined) {
-  console.error("rust-mordant: no MORDANT_TOOLCHAIN in .github/workflows/rust-lints.yml");
-  process.exit(1);
+const toolchain: string = (Bun.TOML.parse(readFileSync(join(source, "rust-toolchain"), "utf8")) as any).toolchain
+  .channel;
+
+function run(cmd: string, args: string[], env: Record<string, string> = {}, cwd = repo): number {
+  console.log(`\x1b[36m[mordant]\x1b[0m ${cmd} ${args.join(" ")}`);
+  const all = { ...process.env, RUSTUP_TOOLCHAIN: toolchain, ...env };
+  return spawnSync(cmd, args, { stdio: "inherit", cwd, env: all }).status ?? 1;
 }
 
-function run(cmd: string, args: string[], env: Record<string, string> = {}): number {
-  console.log(`\x1b[36m[mordant]\x1b[0m ${cmd} ${args.join(" ")}`);
-  return spawnSync(cmd, args, { stdio: "inherit", cwd: repo, env: { ...process.env, ...env } }).status ?? 1;
+function must(status: number) {
+  if (status !== 0) process.exit(status);
 }
 
 function mordant(targets: string[], extra: string[], env: Record<string, string> = {}): number {
-  const args = [`+${toolchain}`, "mordant", "--workspace", ...targets.flatMap(t => ["--target", t]), ...extra];
-  return run("cargo", args, { MORDANT_RUSTFLAGS: RUSTFLAGS, ...env });
+  const args = ["mordant", "--workspace", ...targets.flatMap(t => ["--target", t]), ...extra];
+  return run(join(bin, "cargo-mordant"), args, { MORDANT_RUSTFLAGS: RUSTFLAGS, ...env });
 }
 
-// Idempotent, and a fraction of a second once they are there.
-if (run("rustup", ["target", "add", "--toolchain", toolchain, ...TARGETS]) !== 0) process.exit(1);
-
 const args = process.argv.slice(2);
+const isTest = args.includes("--test");
+
+// Idempotent, and a fraction of a second once they are there.
+const components = ["rustc-dev", "llvm-tools-preview", ...(isTest ? ["rust-src", "rustfmt", "clippy"] : [])];
+if (spawnSync("rustup", ["run", toolchain, "rustc", "-V"]).status !== 0) {
+  must(run("rustup", ["toolchain", "install", toolchain, "--profile", "minimal"]));
+}
+must(run("rustup", ["component", "add", ...components]));
+must(run("rustup", ["target", "add", ...TARGETS]));
+
+if (isTest) {
+  // Outside the repository: the tests write workspaces under the target directory, and
+  // mordant looks for a baseline upward from there, where it would find this repository's.
+  const env = { CARGO_TARGET_DIR: join(tmpdir(), "bun-mordant-test") };
+  must(run("cargo", ["fmt", "--check"], env, source));
+  must(run("cargo", ["test", "--locked"], env, source));
+  must(run("cargo", ["clippy", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
+  const itself = join(env.CARGO_TARGET_DIR, "debug/cargo-mordant");
+  process.exit(run(itself, ["mordant", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source));
+}
+
+// CI caches the two binaries and names their directory.
+const bin = process.env.MORDANT_BIN_DIR ?? join(source, "target/release");
+if (process.env.MORDANT_BIN_DIR === undefined) {
+  must(run("cargo", ["build", "--release", "--locked", "--target-dir", "target"], {}, source));
+}
+
 if (!args.includes("--baseline")) {
   process.exit(mordant(TARGETS, ["--keep-going", ...args]));
 }

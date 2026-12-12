@@ -5,8 +5,10 @@ authors = ["Alistair Smith"]
 description = "Lints that find code where the type system is not enforcing the invariants the code depends on"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/scarletindustries/mordant"
 publish = false
+
+# Links the compiler's own crates, so it stays out of the workspace that it lints.
+[workspace]
 
 [lints.rust]
 # `mordant-driver` sets `--cfg mordant` while it lints, and a plain `cargo build`

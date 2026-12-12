@@ -394,12 +394,24 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     [{ static: { "@@hasInstance": { function: b.fn({}) } } }, "an @@ key is a property of the prototype"],
     [{ proto: { "@@dispose": { writable: false } } }, "writable is for a function whose only key is a string"],
     [{ proto: { x: { privateSymbol: "x", configurable: true } } }, "x: configurable is for a function whose only key"],
-    [{ proto: { x: { getter: b.u32, invalidThis: "accept" } } }, "x: the invalidThis of an accessor is"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "ignore" } } }, "x: the invalidThis of an accessor is"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "accept", passThis: true } } }, "x: passThis needs an instance"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "accept", cache: true } } }, "x: cache needs an instance"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "accept", setter: true } } }, "x: setter needs an instance"],
+    [
+      { webIDL: true, construct: "illegal", proto: { x: { getter: b.u32, invalidThis: "accept" } } },
+      'x: a getter of a webIDL class has no invalidThis: "accept" yet',
+    ],
+    [{ inheritsToStringTag: true }, "inheritsToStringTag takes extends"],
     [{ proto: { x: { getter: b.u32, invalidThis: "undefined", pure: true } } }, "x: invalidThis is not with pure"],
     [{ forBind: true, proto: { x: { getter: b.u32, invalidThis: "undefined" } } }, "x: a getter of a forBind class"],
     [
       { static: { x: { getter: b.u32, looksLikeData: true, ignoresAssignment: true } } },
       "x: ignoresAssignment is not with looksLikeData",
+    ],
+    [
+      { static: { x: { getter: b.u32, ignoresAssignment: "asSuccess" } } },
+      'x: ignoresAssignment: "asSuccess" is not for a static getter',
     ],
     [
       { webIDL: true, static: { x: [{ rustName: "y" }, { rustName: "z", args: { z: b.string } }] } },
@@ -500,9 +512,16 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     "cache: a class that has its base's struct adds no internal field",
   );
   for (const construct of [{}, "illegal"] as const)
-    expect(() => b.class({ extends: base, construct })).toThrow(
-      'extends: construct is "illegal", and the base has a constructor too',
-    );
+    expect(() => b.class({ extends: base, construct })).toThrow("extends: the base has a constructor too");
+  expect(() =>
+    b.class({
+      extends: b.class({ rustPath: "T", final: false, construct: "illegal" }),
+      construct: { passStructure: true },
+    }),
+  ).toThrow("construct: a class that has its base's struct returns the struct");
+  expect(() =>
+    b.class({ extends: b.class({ rustPath: "T", final: false, construct: "illegal" }), construct: {} }),
+  ).toThrow("construct: a class that has its base's struct names its function with rustName");
   expect(() => b.class({ extends: base, proto: { x: { mutates: true } } })).toThrow(
     "a class that is or has a subclass has no mutates",
   );
@@ -3338,8 +3357,8 @@ describe("classes", () => {
   });
 
   describe("extends", () => {
-    const { TestShape, TestSquare, makeShape, makeSquare, makeSquareWrapper, shapeFromJS, droppedShapes } =
-      bindgen as any;
+    const { TestShape, TestSquare, TestTriangle } = bindgen as any;
+    const { makeShape, makeSquare, makeSquareWrapper, shapeFromJS, droppedShapes } = bindgen as any;
 
     it("the prototype and the constructor inherit from the base's", () => {
       expect(Object.getPrototypeOf(TestSquare.prototype)).toBe(TestShape.prototype);
@@ -3418,6 +3437,42 @@ describe("classes", () => {
       expect(value.name).toBe("[nodejs.util.inspect.custom]");
       expect(inspect(makeSquare(2))).toBe("a square of 2");
     });
+
+    it("a constructor returns the struct of the base", () => {
+      class Sub extends TestTriangle {}
+      for (const Class of [TestTriangle, Sub]) {
+        const triangle = new Class(7);
+        expect(Object.getPrototypeOf(triangle)).toBe(Class.prototype);
+        expect([triangle.sides, triangle.side, triangle.describe()]).toEqual([3, 7, "3 sides"]);
+        expect(shapeFromJS(triangle)).toEqual([true, false, false]);
+      }
+      expect(() => new TestTriangle("7")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    });
+
+    it("inheritsToStringTag", () => {
+      expect(Object.hasOwn(TestTriangle.prototype, Symbol.toStringTag)).toBe(false);
+      expect(Object.prototype.toString.call(new TestTriangle(1))).toBe("[object TestShape]");
+    });
+
+    it('a getter with invalidThis: "throwAsNode"', () => {
+      const { get } = Object.getOwnPropertyDescriptor(TestTriangle.prototype, "side")!;
+      for (const receiver of [makeShape(3), makeSquare(3), {}, undefined, 1, TestTriangle.prototype])
+        expect(() => get!.call(receiver)).toThrow(
+          expect.objectContaining({
+            name: "TypeError",
+            code: "ERR_INVALID_THIS",
+            message: 'Value of "this" must be of type TestTriangle',
+          }),
+        );
+    });
+
+    it('a getter with invalidThis: "accept"', () => {
+      const { get } = Object.getOwnPropertyDescriptor(TestTriangle.prototype, "receiver")!;
+      for (const receiver of [new TestTriangle(1), makeShape(3), {}, undefined, null, 1, "a", globalThis])
+        expect(get!.call(receiver)).toBe(receiver);
+      const heir = Object.create(TestTriangle.prototype);
+      expect(heir.receiver).toBe(heir);
+    });
   });
 
   describe("what the classes of the Web APIs use", () => {
@@ -3468,6 +3523,11 @@ describe("classes", () => {
       (type as any).essence = "a/b";
       expect(type.essence).toBe("text/plain");
       expect(() => ((new URL("http://a") as any).origin = "b")).toThrow(TypeError);
+      expect(Reflect.set(type, "essence", "a/b")).toBe(false);
+      const { subtle } = crypto;
+      for (const receiver of [crypto, {}, new Proxy(crypto, {})])
+        expect(Reflect.set(crypto, "subtle", 1, receiver)).toBe(true);
+      expect(crypto.subtle).toBe(subtle);
     });
 
     it("a static function that b.fn declares", () => {

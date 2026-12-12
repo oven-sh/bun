@@ -26,7 +26,6 @@
 #pragma once
 
 #include "IDLTypes.h"
-#include "JSDOMConvertAny.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMConvertNumbers.h"
 #include "JSDOMConvertStrings.h"
@@ -47,11 +46,6 @@ struct NullableConversionType {
 template<typename T>
 struct NullableConversionType<IDLInterface<T>> {
     using Type = typename Converter<IDLInterface<T>>::ReturnType;
-};
-
-template<>
-struct NullableConversionType<IDLAny> {
-    using Type = typename Converter<IDLAny>::ReturnType;
 };
 
 }

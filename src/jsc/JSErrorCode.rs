@@ -66,5 +66,4 @@ pub enum DOMExceptionCode {
     ExistingExceptionError,
 
     InvalidThisError,
-    CryptoOperationFailedError,
 }

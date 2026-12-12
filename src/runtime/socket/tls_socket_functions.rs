@@ -10,7 +10,7 @@ use bun_jsc::{
 };
 use bun_uws as uws;
 
-use crate::api::bun_x509 as X509;
+use crate::node::crypto::x509_certificate::X509Certificate;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Local BoringSSL FFI surface not yet in bun_boringssl_sys.
@@ -215,7 +215,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ssl.peer_certificate() {
-            Some(cert) => X509::to_js_object(cert, cx.global()),
+            Some(cert) => Ok(X509Certificate::create(&cx.heap, cert).to_js()),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -226,7 +226,9 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
+            Some(cert) => {
+                Ok(X509Certificate::create(&cx.heap, boringssl::OwnedX509::retain(cert)).to_js())
+            }
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -294,11 +296,11 @@ impl Members<'_> {
 
         if abbreviated {
             if is_server_ssl && let Some(cert) = ssl.peer_certificate() {
-                return X509::to_js(&cert, global);
+                return global.create_legacy_certificate(&cert);
             }
 
             return match ssl.peer_leaf_certificate() {
-                Some(cert) => X509::to_js(cert, global),
+                Some(cert) => global.create_legacy_certificate(cert),
                 None => Ok(JSValue::UNDEFINED),
             };
         }
@@ -321,10 +323,10 @@ impl Members<'_> {
         // `issuerCertificate`, the way Node's getPeerCertificate(true) does.
         // SSL_get_peer_cert_chain includes the leaf on the client side but not on
         // the server side, where the peer certificate above is the leaf instead.
-        let first_obj = X509::to_js(first_cert, global)?;
+        let first_obj = global.create_legacy_certificate(first_cert)?;
         // Link each certificate to its predecessor immediately so every object in
         // the chain is reachable from the stack-rooted `first_obj` before the next
-        // `X509::to_js` allocation can trigger a GC - a heap-backed Vec<JSValue>
+        // `create_legacy_certificate` can trigger a GC - a heap-backed Vec<JSValue>
         // is not stack-scanned.
         let mut prev_obj: JSValue = first_obj;
         let mut last_sent = first_cert;
@@ -340,7 +342,7 @@ impl Members<'_> {
                 .position(|candidate| ffi::X509_check_issued(candidate, last_sent) == 0)
             {
                 let issuer = candidates.remove(i);
-                let obj = X509::to_js(issuer, global)?;
+                let obj = global.create_legacy_certificate(issuer)?;
                 prev_obj.put(global, b"issuerCertificate", obj);
                 prev_obj = obj;
                 last_sent = issuer;
@@ -374,7 +376,7 @@ impl Members<'_> {
             let Some(issuer) = lookup.issuer_of(subject) else {
                 break;
             };
-            let obj = X509::to_js(&issuer, global)?;
+            let obj = global.create_legacy_certificate(&issuer)?;
             prev_obj.put(global, b"issuerCertificate", obj);
             prev_obj = obj;
             last_found = Some(issuer);
@@ -394,7 +396,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js(cert, cx.global()),
+            Some(cert) => cx.global().create_legacy_certificate(cert),
             None => Ok(JSValue::UNDEFINED),
         }
     }

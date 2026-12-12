@@ -1928,8 +1928,6 @@ export function bunIncludes(cfg: Config): string[] {
     join(cwd, "packages/bun-usockets/src"),
     join(cwd, "src/jsc/bindings"),
     join(cwd, "src/jsc/bindings/webcore"),
-    join(cwd, "src/jsc/bindings/webcrypto"),
-    join(cwd, "src/jsc/bindings/node/crypto"),
     join(cwd, "src/jsc/bindings/node/http"),
     join(cwd, "src/jsc/bindings/sqlite"),
     join(cwd, "src/jsc/bindings/v8"),

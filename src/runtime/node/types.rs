@@ -603,7 +603,9 @@ pub(crate) fn assert_encoding_valid<'a>(
 impl Encoding {
     /// Caller must verify the value is a string
     pub(crate) fn from(slice: &[u8]) -> Option<Encoding> {
-        ENCODING_MAP.get_ascii_case_insensitive(slice).copied()
+        (ENCODING_MAP.get(slice))
+            .or_else(|| ENCODING_MAP.get_ascii_case_insensitive(slice))
+            .copied()
     }
 
     /// Case-insensitive lookup against a `bun.String` without allocating

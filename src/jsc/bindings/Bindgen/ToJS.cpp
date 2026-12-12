@@ -29,6 +29,15 @@ EncodedJSValue createFunctionNamedAsBound(JSGlobalObject* globalObject, unsigned
     return JSValue::encode(result);
 }
 
+EncodedJSValue rejectedPromiseUnlessContextIsStopped(JSGlobalObject* globalObject, ThrowScope& scope)
+{
+    if (auto* context = defaultGlobalObject(globalObject)->currentScriptExecutionContext(); context->isStopped() || context->isJSExecutionForbidden()) {
+        TRY_CLEAR_EXCEPTION(scope, {});
+        return JSValue::encode(JSPromise::create(getVM(globalObject), globalObject->promiseStructure()));
+    }
+    return JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
+}
+
 class BoundFunctionReplacement final : public JSFunction {
 public:
     using Base = JSFunction;
@@ -76,7 +85,7 @@ EncodedJSValue createBoundFunctionReplacement(JSGlobalObject* globalObject, unsi
     return JSValue::encode(BoundFunctionReplacement::create(vm, globalObject, cached.get(), executable));
 }
 
-static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::GlobalObject* globalObject, WriteBarrier<Structure>& cached, unsigned firstMemberNameIndex, unsigned count)
+static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::GlobalObject* globalObject, WriteBarrierStructureID& cached, unsigned firstMemberNameIndex, unsigned count)
 {
     const Identifier* memberNames = schemaStrings(vm).memberNames(firstMemberNameIndex, count);
     Structure* structure = globalObject->structureCache().emptyObjectStructureForPrototype(globalObject, globalObject->objectPrototype(), count);

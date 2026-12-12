@@ -91,7 +91,8 @@ impl Attachment {
             Self::Buffer(contents) => contents.byte_length(),
             Self::String(string) => string.byte_length(),
             Self::Memory(memory) => memory.as_ref().map_or(0, SharedWasmMemory::byte_length),
-            Self::Module(_) | Self::Native(_) | Self::Nothing => 0,
+            Self::Native(shared) => shared.memory_cost(),
+            Self::Module(_) | Self::Nothing => 0,
         }
     }
 }

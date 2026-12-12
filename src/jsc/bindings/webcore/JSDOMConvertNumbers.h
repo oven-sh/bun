@@ -51,13 +51,6 @@ template<> WEBCORE_EXPORT uint64_t convertToInteger<uint64_t>(JSC::JSGlobalObjec
 double enforceRange(JSC::JSGlobalObject&, double x, double minimum, double maximum);
 
 template<typename T> T convertToIntegerEnforceRange(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int8_t convertToIntegerEnforceRange<int8_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint8_t convertToIntegerEnforceRange<uint8_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int16_t convertToIntegerEnforceRange<int16_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint16_t convertToIntegerEnforceRange<uint16_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int32_t convertToIntegerEnforceRange<int32_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint32_t convertToIntegerEnforceRange<uint32_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int64_t convertToIntegerEnforceRange<int64_t>(JSC::JSGlobalObject&, JSC::JSValue);
 template<> WEBCORE_EXPORT uint64_t convertToIntegerEnforceRange<uint64_t>(JSC::JSGlobalObject&, JSC::JSValue);
 
 template<typename T> T convertToIntegerClamp(JSC::JSGlobalObject&, JSC::JSValue);
@@ -239,27 +232,6 @@ template<typename T> struct Converter<IDLClampAdaptor<T>> : DefaultConverter<IDL
 
 template<typename T> struct JSConverter<IDLClampAdaptor<T>> {
     using Type = typename IDLClampAdaptor<T>::ImplementationType;
-
-    static constexpr bool needsState = false;
-    static constexpr bool needsGlobalObject = false;
-
-    static JSC::JSValue convert(Type value)
-    {
-        return JSConverter<T>::convert(value);
-    }
-};
-
-template<typename T> struct Converter<IDLEnforceRangeAdaptor<T>> : DefaultConverter<IDLEnforceRangeAdaptor<T>> {
-    using ReturnType = typename IDLEnforceRangeAdaptor<T>::ImplementationType;
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
-    {
-        return convertToIntegerEnforceRange<ReturnType>(lexicalGlobalObject, value);
-    }
-};
-
-template<typename T> struct JSConverter<IDLEnforceRangeAdaptor<T>> {
-    using Type = typename IDLEnforceRangeAdaptor<T>::ImplementationType;
 
     static constexpr bool needsState = false;
     static constexpr bool needsGlobalObject = false;

@@ -10,3 +10,11 @@ export const getDefaultCACertificateTypes = b.fn({
   returns: b.array(b.string.utf8),
   rustPath: "bun_core::Global::default_ca_certificate_types",
 });
+/** Each certificate in a list of strings and views, once, as PEM. */
+export const parseCACertificates = b.fn({
+  args: { certs: b.any },
+  returns: b.array(b.string.utf8),
+  capability: "js",
+  throws: true,
+  rustPath: "crate::node::crypto::x509_certificate::parse_ca_certificates",
+});

@@ -4648,85 +4648,89 @@ node:cluster.Worker.prototype destroy("a", 1)
 
 exports[`members of the prototype objects of node:crypto 1`] = `
 "node:crypto.KeyObject.prototype equals()
-  throws TypeError ERR_INVALID_THIS: Can only call KeyObject.equals on instances of KeyObject <- every receiver
+  throws TypeError ERR_INVALID_ARG_TYPE: The "otherKeyObject" argument must be an instance of KeyObject. Received undefined <- every receiver
 node:crypto.KeyObject.prototype equals("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call KeyObject.equals on instances of KeyObject <- every receiver
+  throws TypeError ERR_INVALID_ARG_TYPE: The "otherKeyObject" argument must be an instance of KeyObject. Received type string ('a') <- every receiver
 node:crypto.KeyObject.prototype type, read
   throws TypeError ERR_INVALID_THIS: Value of "this" must be of type KeyObject <- every receiver
+node:crypto.KeyObject.prototype toCryptoKey()
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type KeyObject <- every receiver
+node:crypto.KeyObject.prototype toCryptoKey("a", 1)
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type KeyObject <- every receiver
 node:crypto.X509Certificate.prototype ca, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.ca on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkEmail()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkEmail on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkEmail("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkEmail on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkHost()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkHost on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkHost("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkHost on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIP()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkIP on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIP("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.checkIP on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIssued()
-  throws TypeError ERR_INVALID_THIS: checkIssued called on incompatible receiver <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkIssued("a", 1)
-  throws TypeError ERR_INVALID_THIS: checkIssued called on incompatible receiver <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkPrivateKey()
-  throws TypeError ERR_INVALID_THIS: checkPrivateKey called on incompatible receiver <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype checkPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: checkPrivateKey called on incompatible receiver <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype fingerprint, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.fingerprint on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype fingerprint256, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.fingerprint256 on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype fingerprint512, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.fingerprint512 on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype infoAccess, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.infoAccess on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype issuer, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.issuer on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype issuerCertificate, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.issuerCertificate on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype keyUsage, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.keyUsage on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype publicKey, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.publicKey on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype raw, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.raw on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype serialNumber, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.serialNumber on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype signatureAlgorithm, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.signatureAlgorithm on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype signatureAlgorithmOid, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.signatureAlgorithmOid on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype subject, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.subject on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype subjectAltName, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.subjectAltName on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toJSON()
-  throws TypeError ERR_INVALID_THIS: toJSON called on incompatible receiver <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toJSON("a", 1)
-  throws TypeError ERR_INVALID_THIS: toJSON called on incompatible receiver <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toLegacyObject()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toLegacyObject on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toLegacyObject("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toLegacyObject on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toString()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toString on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype toString("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.toString on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validFrom, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validFrom on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validFromDate, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validFromDate on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validTo, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validTo on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype validToDate, read
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.validToDate on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype verify()
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.verify on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.X509Certificate.prototype verify("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call X509Certificate.verify on instances of X509Certificate <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type X509Certificate <- every receiver
 node:crypto.Sign.prototype _write()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   throws TypeError: undefined is not an object <- an heir of the prototype object, a proxy of such an heir, the prototype object, undefined
@@ -4842,85 +4846,85 @@ node:crypto.Hmac.prototype _flush("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:crypto.DiffieHellmanGroup.prototype generateKeys()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.generateKeys on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype generateKeys("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.generateKeys on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype computeSecret()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.computeSecret on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype computeSecret("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.computeSecret on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrime()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrime on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrime("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrime on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getGenerator()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getGenerator on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getGenerator("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getGenerator on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPublicKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPublicKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrivateKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellmanGroup.prototype getPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellmanGroup.getPrivateKey on instances of DiffieHellmanGroup <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellmanGroup <- every receiver
 node:crypto.DiffieHellman.prototype generateKeys()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.generateKeys on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype generateKeys("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.generateKeys on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype computeSecret()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.computeSecret on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype computeSecret("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.computeSecret on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrime()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrime on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrime("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrime on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getGenerator()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getGenerator on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getGenerator("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getGenerator on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype getPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.getPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPublicKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.DiffieHellman.prototype setPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call DiffieHellman.setPrivateKey on instances of DiffieHellman <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type DiffieHellman <- every receiver
 node:crypto.ECDH.prototype getPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype getPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype getPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype getPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.getPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPublicKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPublicKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPublicKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPrivateKey()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype setPrivateKey("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.setPrivateKey on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype generateKeys()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.generateKeys on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype generateKeys("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.generateKeys on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype computeSecret()
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.computeSecret on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.ECDH.prototype computeSecret("a", 1)
-  throws TypeError ERR_INVALID_THIS: Can only call ECDH.computeSecret on instances of ECDH <- every receiver
+  throws TypeError ERR_INVALID_THIS: Value of "this" must be of type ECDH <- every receiver
 node:crypto.Cipheriv.prototype setAutoPadding()
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null

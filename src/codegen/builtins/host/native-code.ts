@@ -23,10 +23,6 @@ const protocolsOfDeepComparison = ["OwnKeys", "OwnValues", "PrototypeChain", "To
 export const comparedDeeply = [b.readsContents(), b.runsTransitively(...protocolsOfDeepComparison)];
 // Bun__deepMatch() in bindings.cpp lists private names too, at every object that it comes to.
 export const matchedDeeply = [...comparedDeeply, b.privateFieldsCompared];
-export const comparedDeeplyCalling = (...members: readonly string[]) => [
-  b.readsContents(),
-  b.runsTransitively(...protocolsOfDeepComparison, b.calls(...members)),
-];
 export const deepComparison = (
   args: Readonly<Record<string, b.TableType>>,
   uses: Readonly<Record<string, readonly b.UseSpec[]>>,

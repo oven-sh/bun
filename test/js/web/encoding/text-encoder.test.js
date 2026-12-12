@@ -375,6 +375,22 @@ describe("TextEncoder", () => {
       expect(decoded3).toBe("A\uFFFDB\uFFFDC");
     });
 
+    it("should keep the pairs of a long string that has an unpaired surrogate", () => {
+      const filler = Buffer.alloc(3 * 4100, "你").toString();
+      for (const offset of [2045, 2046, 2047, 2048, 4093, 4094, 4095, 4096]) {
+        for (const piece of ["🌍", "\ud83c", "\udf0d", "\ud83c🌍", "🌍\udf0d"]) {
+          for (const text of [
+            "\udc00" + filler.slice(0, offset) + piece,
+            filler.slice(0, offset) + piece + "x\ud800",
+          ]) {
+            expect(new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(text))).toBe(
+              text.toWellFormed(),
+            );
+          }
+        }
+      }
+    });
+
     it("should handle strings with only unpaired surrogates", () => {
       const encoder = new TextEncoder();
 

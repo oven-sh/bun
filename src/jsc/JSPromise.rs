@@ -267,6 +267,13 @@ impl JSPromise {
         crate::cpp::JSC__JSPromise__resolve(self, global, value)
     }
 
+    /// As [`resolve`](Self::resolve), without looking up the `then` of `value`.
+    pub fn fulfill(&self, global: &JSGlobalObject, value: JSValue) {
+        if !global.bun_vm().reports_to_nobody() {
+            crate::cpp::JSC__JSPromise__fulfill(self, global, value);
+        }
+    }
+
     /// See [`Strong::settle`].
     pub fn settle(&self, global: &JSGlobalObject, value: JsResult<JSValue>) -> JsResult<()> {
         match value {

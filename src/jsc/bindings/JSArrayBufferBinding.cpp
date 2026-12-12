@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include "JSBuffer.h"
 #include "JSDOMConvertBufferSource.h"
 #include "MimallocWTFMalloc.h"
 #include "ZigGlobalObject.h"
@@ -51,6 +52,23 @@ extern "C" void* JSC__JSArrayBufferView__bytes(JSArrayBufferView* view, size_t& 
 {
     length = view->byteLength();
     return view->vector();
+}
+
+extern "C" EncodedJSValue Bun__createUninitializedBuffer(JSGlobalObject* globalObject, size_t length, void*& start)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSUint8Array* buffer;
+    if (!length)
+        buffer = WebCore::createEmptyBuffer(globalObject);
+    else if (RefPtr contents = ArrayBuffer::tryCreateUninitialized(length, 1))
+        buffer = WebCore::createBuffer(globalObject, contents.releaseNonNull());
+    else {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    RETURN_IF_EXCEPTION(scope, {});
+    start = buffer->vector();
+    return JSValue::encode(buffer);
 }
 
 // Returns how many it wrote. Another thread can write to the source meanwhile.

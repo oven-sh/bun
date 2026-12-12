@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 fb0fe06029a25ef496fbb8e74011256f6daf351bbd3be9a2b9be0a303f7ddec7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -174,10 +174,9 @@ const getOpenSSLDefaultCertificates: () => string[] = $newCppFunction(
   0,
 );
 const canonicalizeIP: (ip: string) => string | undefined = $bindgen("answer_jsc.bind.ts", "canonicalizeIP");
-const parseCACertificates: (certs: CACertInput[]) => string[] = $newCppFunction(
-  "NodeTLS.cpp",
+const parseCACertificates: (certs: CACertInput[]) => string[] = $bindgen(
+  "node_tls_binding.bind.ts",
   "parseCACertificates",
-  1,
 );
 
 const getTLSDefaultCiphers: () => string = $bindgen("rare_data.bind.ts", "getTLSDefaultCiphers");

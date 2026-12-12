@@ -340,8 +340,7 @@ impl Worker {
         ];
         let cx = cx.default_realm();
         if !options.is_undefined() {
-            cx.validate_object(options, c"options")?;
-            let options = options.downcast::<JSObject>().expect("it is valid");
+            let options = cx.validate_object(options, &"options")?;
             for (key, name) in FLAGS {
                 let value = options.get_named(cx, key)?;
                 if !value.is_undefined() && !value.to_js().is_boolean() {

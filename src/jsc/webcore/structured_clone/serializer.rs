@@ -17,12 +17,11 @@ use super::{
 use crate::bindgen::{
     BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, OrdinaryElements,
 };
-use crate::crypto_key::KeyType;
 use crate::js_array::Elements;
 use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
-use crate::webcore::DOMException;
+use crate::webcore::{CryptoKey, DOMException};
 use crate::webcore_types::serializable;
 use crate::{
     BuiltinName, ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSBigInt,
@@ -2030,15 +2029,19 @@ impl<'a> Serializer<'_, 'a> {
                 return Err(Failure::PortNotListed);
             }
             Class::CryptoKey(key) => {
-                if self.purpose.leaves_memory() && !key.is_extractable() {
+                let key = key.payload_guard();
+                let leaves_memory = self.purpose.leaves_memory();
+                if leaves_memory && !key.is_extractable() {
                     return Err(Failure::DataClone);
                 }
-                if self.record(object) {
-                    let (properties, parts) = key.export().ok_or(Failure::DataClone)?;
-                    self.out.writer.holds_secret = true;
-                    self.out.writer.u8(tag::CRYPTO_KEY);
-                    crypto_key::write(&mut self.out.writer, &properties, &parts);
+                if !self.record(object) {
+                    return Ok(());
                 }
+                if leaves_memory {
+                    return crypto_key::write(&mut self.out.writer, &key);
+                }
+                let shared = Box::new(CryptoKey::clone(&key));
+                self.out.attach(tag::ATTACHMENT, Attachment::Native(shared));
             }
             Class::WasmModule(module) => {
                 if self.purpose.context == Context::Default {
@@ -2060,27 +2063,6 @@ impl<'a> Serializer<'_, 'a> {
                     let heap = self.world.heap();
                     for part in [DOMException::message, DOMException::name] {
                         (self.out).untagged_string(heap, &*part(exception, heap).resolve(heap)?);
-                    }
-                }
-            }
-            Class::Certificate(certificate) => {
-                if self.record(object) {
-                    let der = certificate.export().ok_or(Failure::DataClone)?;
-                    self.out.writer.u8(tag::CERTIFICATE);
-                    self.out.writer.counted(der.at(0));
-                }
-            }
-            Class::KeyObject(key) => {
-                if self.record(object) {
-                    let (kind, parts) = (key.key_type(), key.export().ok_or(Failure::DataClone)?);
-                    let writer = &mut self.out.writer;
-                    writer.holds_secret = true;
-                    writer.tagged_u8(tag::KEY_OBJECT, kind as u8);
-                    if kind == KeyType::Secret {
-                        writer.counted(parts.at(0));
-                    } else {
-                        writer.u64(parts.at(0).len() as u64);
-                        writer.slice(parts.at(0));
                     }
                 }
             }
@@ -2108,6 +2090,15 @@ impl<'a> Serializer<'_, 'a> {
                 if !serializable::write_blob(value, &mut self.out.writer) {
                     return Err(Failure::DataClone);
                 }
+            }
+            serializable::Class::KeyObject if leaves_memory => {
+                let key = serializable::key_of(value).ok_or(Failure::DataClone)?;
+                crypto_key::write_key_object(&mut self.out.writer, &key)?;
+            }
+            serializable::Class::X509Certificate => {
+                let der = serializable::certificate_of(value).and_then(|it| it.to_der());
+                self.out.writer.u8(tag::CERTIFICATE);
+                self.out.writer.counted(&der.ok_or(Failure::DataClone)?);
             }
             _ if leaves_memory => self.out.empty_object(),
             _ => {

@@ -1,5 +1,6 @@
 use core::cell::Cell;
 
+use bun_boringssl_sys::{ClearErrorOnReturn, OwnedX509};
 use bun_core::{RacyBytes, WTFStringImplStruct};
 
 use super::format::{
@@ -11,7 +12,6 @@ use super::table::Hash;
 use super::value::Kind;
 use super::{Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, crypto_key, poll};
 use crate::bindgen::{Fillable, Fresh, FreshIfFillable, JsHeap, JsLocal};
-use crate::crypto_key::KeyType;
 use crate::error_instance::ErrorParts;
 use crate::js_array::ArrayStorage;
 use crate::js_array_buffer::ArrayBufferContents;
@@ -1701,8 +1701,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 port.ok_or(Failure::Invalid)?
             }
             tag::CRYPTO_KEY => {
-                let key = crypto_key::read(heap, self.input.counted()?)?;
-                self.pooled_since_14(key)
+                let key = crypto_key::read(self.input.counted()?)?;
+                self.pooled_since_14(heap.create_crypto_key(key).as_value())
             }
             tag::BLOB if self.has_blobs => {
                 let blob =
@@ -1710,26 +1710,17 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 self.pooled_since_14(blob)
             }
             tag::CERTIFICATE => {
-                let certificate = heap.try_import_certificate(self.input.counted()?)?;
-                self.pooled_since_14(certificate.ok_or(Failure::Invalid)?)
+                let _clear = ClearErrorOnReturn::enter();
+                let certificate = OwnedX509::from_der(self.input.counted()?);
+                let certificate = certificate.ok_or(Failure::Invalid)?;
+                self.pooled_since_14(serializable::create_certificate(heap, certificate))
             }
             tag::KEY_OBJECT => {
-                let (kind, key) = match self.input.u8()? {
-                    0 => (KeyType::Public, self.long_counted()?),
-                    1 => (KeyType::Private, self.long_counted()?),
-                    2 => (KeyType::Secret, self.input.counted()?),
-                    _ => return Err(Failure::Invalid),
-                };
-                let key = heap.try_import_key_object(kind, key)?;
-                self.pooled_since_14(key.ok_or(Failure::Invalid)?)
+                let key = crypto_key::read_key_object(&mut self.input)?;
+                self.pooled_since_14(serializable::create_key_object(heap, key))
             }
             _ => return Err(Failure::Invalid),
         })
-    }
-
-    fn long_counted(&mut self) -> Result<RacyBytes<'i>> {
-        let length = self.input.u64()?;
-        self.input.take(length)
     }
 
     #[inline(never)]

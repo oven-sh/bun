@@ -1,6 +1,5 @@
 import * as b from "bun-builtins-table";
 import { prototypeBehindGlobalListsAllMembers } from "../collect-webcore-tables.ts";
-import { methodsOfSubtleCrypto } from "./methods-of-subtle-crypto.ts";
 import { cookiesOfRequestsCell, parametersOfRequestsCell, parametersOfRoutesWithoutAnyCell } from "./native-cells.ts";
 import {
   answering,
@@ -161,9 +160,8 @@ export default b.declarations(
     },
   }),
 
-  webCoreClass("SubtleCrypto", b.cppClass("JSSubtleCrypto"), {
+  webCoreClass("SubtleCrypto", generatedClass("SubtleCrypto", "SubtleCrypto"), {
     proto: {
-      ...Object.fromEntries(methodsOfSubtleCrypto.map(name => [name, b.otherwiseBy(b.generic)])),
       digest: answering(promiseOf(b.instance("ArrayBuffer"))),
       sign: answering(promiseOf(b.instance("ArrayBuffer"))),
       verify: answering(promiseOf(b.bool)),
@@ -275,7 +273,7 @@ export default b.declarations(
     uses: { input: [b.readsContents(), b.runs("ToPrimitive")], boundary: convertedToCharacters },
     reads: ["TypedArrayStorage", "TypedArrayElements", ...externalState],
   }),
-  // JSSubtleCrypto.cpp: it reads the members of the algorithms as the methods of crypto.subtle do.
+  // SubtleCrypto.rs: it reads the members of the algorithms as the methods of crypto.subtle do.
   b.static("SubtleCrypto.supports", {
     ...runsCodeOfOperands,
     this: b.any,

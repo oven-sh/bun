@@ -44,14 +44,8 @@ public:
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         } else {
             auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
-            if (!thisObject) [[unlikely]] {
-                if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
-                    return JSC::throwVMDOMAttributeGetterTypeError(&lexicalGlobalObject, throwScope, JSClass::info(), attributeName);
-                else if constexpr (shouldThrow == CastedThisErrorBehavior::RejectPromise)
-                    RELEASE_AND_RETURN(throwScope, rejectPromiseWithGetterTypeError(lexicalGlobalObject, JSClass::info(), attributeName));
-                else
-                    return JSC::JSValue::encode(JSC::jsUndefined());
-            }
+            if (!thisObject) [[unlikely]]
+                return JSC::throwVMDOMAttributeGetterTypeError(&lexicalGlobalObject, throwScope, JSClass::info(), attributeName);
 
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         }

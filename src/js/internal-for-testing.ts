@@ -309,6 +309,7 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   TestNonFinal: $bindgen("bindgen_test.bind.ts", "TestNonFinal"),
   TestShape: $bindgen("bindgen_test.bind.ts", "TestShape"),
   TestSquare: $bindgen("bindgen_test.bind.ts", "TestSquare"),
+  TestTriangle: $bindgen("bindgen_test.bind.ts", "TestTriangle"),
   makeShape: $bindgen("bindgen_test.bind.ts", "makeShape"),
   makeSquare: $bindgen("bindgen_test.bind.ts", "makeSquare"),
   makeSquareWrapper: $bindgen("bindgen_test.bind.ts", "makeSquareWrapper"),

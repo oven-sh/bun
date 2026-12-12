@@ -141,7 +141,7 @@ fn call_check_server_identity(
     let Some(cert) = tls.peer_certificate() else {
         return Ok(false);
     };
-    let js_cert = crate::api::bun_x509::to_js(&cert, global)?;
+    let js_cert = global.create_legacy_certificate(&cert)?;
     let js_hostname = bun_jsc::bun_string_jsc::create_utf8_for_js(global, hostname)?;
     let verdict = callback.call(global, JSValue::UNDEFINED, &[js_hostname, js_cert])?;
     js_hostname.ensure_still_alive();

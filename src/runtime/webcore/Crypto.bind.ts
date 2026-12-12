@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { SubtleCrypto } from "../../jsc/webcore/SubtleCrypto.bind.ts";
 
 export default b.module({ rustPath: "crate::webcore::crypto" });
 
@@ -56,11 +57,20 @@ export const timingSafeEqual = b.fn(equal);
 
 export const Crypto = b.class({
   rustPath: "crate::webcore::crypto::Crypto",
+  outlivesFeature: "names",
   construct: "illegal",
   proto: {
     /** A view that is not an integer typed array throws WebCrypto's `TypeMismatchError`, which no type here throws. */
     getRandomValues: { args: { array: b.any }, returns: b.any, capability: "js", throws: true, requiredArguments: 1 },
     randomUUID: { returns: b.string },
     timingSafeEqual: equal,
+    subtle: {
+      getter: b.instance(() => SubtleCrypto),
+      cache: true,
+      passThis: true,
+      capability: "heap",
+      invalidThis: "throwAsNode",
+      ignoresAssignment: "asSuccess",
+    },
   },
 });

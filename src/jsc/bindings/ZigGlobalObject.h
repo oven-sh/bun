@@ -21,7 +21,6 @@ enum class JSPromiseRejectionOperation : unsigned;
 
 namespace WebCore {
 class ScriptExecutionContext;
-class DOMGuardedObject;
 class EventLoopTask;
 class DOMWrapperWorld;
 class JSBuiltinInternalFunctions;
@@ -90,8 +89,6 @@ namespace Zig {
 
 class JSCStackTrace;
 
-using DOMGuardedObjectSet = HashSet<WebCore::DOMGuardedObject*>;
-
 class GlobalObject : public Bun::GlobalScope {
     using Base = Bun::GlobalScope;
 
@@ -131,19 +128,6 @@ public:
     GlobalObject(JSC::VM& vm, JSC::Structure* structure, const JSC::GlobalObjectMethodTable*);
     GlobalObject(JSC::VM& vm, JSC::Structure* structure, uint32_t, const JSC::GlobalObjectMethodTable*);
 
-    DOMGuardedObjectSet& guardedObjects() WTF_REQUIRES_LOCK(m_gcLock) { return m_guardedObjects; }
-
-    const DOMGuardedObjectSet& guardedObjects() const WTF_IGNORES_THREAD_SAFETY_ANALYSIS
-    {
-        ASSERT(!Thread::mayBeGCThread());
-        return m_guardedObjects;
-    }
-    DOMGuardedObjectSet& guardedObjects(NoLockingNecessaryTag) WTF_IGNORES_THREAD_SAFETY_ANALYSIS
-    {
-        ASSERT(!vm().heap.mutatorShouldBeFenced());
-        return m_guardedObjects;
-    }
-
     static GlobalObject* create(JSC::VM& vm, JSC::Structure* structure);
     static GlobalObject* create(JSC::VM& vm, JSC::Structure* structure, uint32_t scriptExecutionContextId);
     static GlobalObject* create(JSC::VM& vm, JSC::Structure* structure, const JSC::GlobalObjectMethodTable* methodTable);
@@ -182,10 +166,6 @@ public:
 
     WebCore::DOMConstructors& constructors() { return *m_constructors; }
 
-    Lock& gcLock() WTF_RETURNS_LOCK(m_gcLock) { return m_gcLock; }
-
-    void clearDOMGuardedObjects();
-
     static void reportUncaughtExceptionAtEventLoop(JSGlobalObject*, JSC::Exception*);
 #if !defined(BUN_DISABLE_SHADOW_REALM)
     static JSGlobalObject* deriveShadowRealmGlobalObject(JSGlobalObject* globalObject);
@@ -204,9 +184,6 @@ public:
     static void promiseRejectionTracker(JSGlobalObject*, JSC::JSPromise*, JSC::JSPromiseRejectionOperation);
     JSC::Structure* FFIFunctionStructure() const { return m_JSFFIFunctionStructure.getInitializedOnMainThread(this); }
     JSC::Structure* NapiClassStructure() const { return m_NapiClassStructure.getInitializedOnMainThread(this); }
-
-    JSC::JSObject* KeyObject() const { return m_JSKeyObjectClassStructure.constructorInitializedOnMainThread(this); }
-    JSC::JSValue KeyObjectPrototype() const { return m_JSKeyObjectClassStructure.prototypeInitializedOnMainThread(this); }
 
     JSC::JSObject* JSBufferConstructor() const { return m_JSBufferClassStructure.constructorInitializedOnMainThread(this); }
     JSC::JSValue JSBufferPrototype() const { return m_JSBufferClassStructure.prototypeInitializedOnMainThread(this); }
@@ -312,8 +289,6 @@ public:
     void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
     bool isThreadLocalDefaultGlobalObject = false;
-
-    JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }
 
     void resetOnEachMicrotaskTick();
 
@@ -465,21 +440,7 @@ public:
     V(public, LazyClassStructure, m_NodeVMScriptClassStructure)                                              \
     V(public, LazyClassStructure, m_NodeVMSourceTextModuleClassStructure)                                    \
     V(public, LazyClassStructure, m_NodeVMSyntheticModuleClassStructure)                                     \
-    V(public, LazyClassStructure, m_JSX509CertificateClassStructure)                                         \
     V(public, LazyClassStructure, m_JSWebViewClassStructure)                                                 \
-    V(public, LazyClassStructure, m_JSSignClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSVerifyClassStructure)                                                  \
-    V(public, LazyClassStructure, m_JSDiffieHellmanClassStructure)                                           \
-    V(public, LazyClassStructure, m_JSDiffieHellmanGroupClassStructure)                                      \
-    V(public, LazyClassStructure, m_JSHmacClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSHashClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSECDHClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSCipherClassStructure)                                                  \
-    V(public, LazyClassStructure, m_JSKeyObjectClassStructure)                                               \
-    V(public, LazyClassStructure, m_JSSecretKeyObjectClassStructure)                                         \
-    V(public, LazyPropertyOfGlobalObject<JSObject>, m_JSAsymmetricKeyObjectPrototype)                        \
-    V(public, LazyClassStructure, m_JSPublicKeyObjectClassStructure)                                         \
-    V(public, LazyClassStructure, m_JSPrivateKeyObjectClassStructure)                                        \
                                                                                                              \
     V(public, LazyClassStructure, m_JSConnectionsListClassStructure)                                         \
                                                                                                              \
@@ -494,7 +455,6 @@ public:
     V(private, LazyPropertyOfGlobalObject<JSFunction>, m_wasmStreamingConsumeStreamFunction)                 \
     V(private, WebCore::JSStreamsRuntime, m_streamsRuntime)                                                  \
     V(private, LazyPropertyOfGlobalObject<JSMap>, m_requireMap)                                              \
-    V(private, LazyPropertyOfGlobalObject<JSObject>, m_subtleCryptoObject)                                   \
     V(public, LazyPropertyOfGlobalObject<Structure>, m_JSBufferSubclassStructure)                            \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_JSResizableOrGrowableSharedBufferSubclassStructure)  \
     V(private, LazyPropertyOfGlobalObject<JSWeakMap>, m_vmModuleContextMap)                                  \
@@ -602,7 +562,6 @@ public:
 
     JSC::JSWeakMap* napiTypeTags() const { return m_napiTypeTags.getInitializedOnMainThread(this); }
 
-    JSObject* cryptoObject() const { return m_cryptoObject.getInitializedOnMainThread(this); }
     JSObject* JSDOMFileConstructor() const { return m_JSDOMFileConstructor.getInitializedOnMainThread(this); }
 
     Bun::MarkdownTagStrings& markdownTagStrings() { return m_markdownTagStrings; }
@@ -615,7 +574,6 @@ private:
 
     friend class WebCore::JSBuiltinInternalFunctions;
     JSC::WriteBarrier<JSC::Structure> m_domStructures[static_cast<size_t>(WebCore::DOMStructureSlot::Count)];
-    Lock m_gcLock;
     Ref<WebCore::DOMWrapperWorld> m_world;
 
 public:
@@ -623,12 +581,6 @@ public:
     bool hasOverriddenModuleResolveFilenameFunction = false;
     // De-optimization once `require("module").wrapper` or `require("module").wrap` is written to
     bool hasOverriddenModuleWrapper = false;
-
-    // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
-    // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be
-    // process-wide statics: each worker thread has its own realm and warns independently.
-    bool hasWarnedCryptoKeyDeprecation = false;
-    bool hasWarnedNonExtractableCryptoKeyDeprecation = false;
 
     // WeakGCMap<uint64_t, JSObject> — JS-level dedup of SecureContext by
     // config digest. WeakGCMap self-registers with the heap, so no
@@ -655,8 +607,6 @@ public:
     void addDerivedRealm(JSC::JSGlobalObject*);
 
 private:
-    DOMGuardedObjectSet m_guardedObjects WTF_GUARDED_BY_LOCK(m_gcLock);
-
     // Promises rejected while they had no handler, awaiting handleRejectedPromises()
     // after the microtask drain, each with whose rejection it is as decided when it
     // happened: a Bun.ModuleGraph, or null for the global object's own code.

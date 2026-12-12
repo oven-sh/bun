@@ -48,7 +48,6 @@ const errors: ErrorCodeMapping = [
   ["ERR_CRYPTO_INVALID_KEYLEN", RangeError],
   ["ERR_CRYPTO_INVALID_KEYPAIR", RangeError],
   ["ERR_CRYPTO_INVALID_KEYTYPE", RangeError],
-  ["ERR_CRYPTO_INVALID_MESSAGELEN", RangeError],
   ["ERR_CRYPTO_INVALID_SCRYPT_PARAMS", RangeError],
   ["ERR_CRYPTO_INVALID_STATE", Error],
   ["ERR_CRYPTO_JWK_UNSUPPORTED_CURVE", Error],

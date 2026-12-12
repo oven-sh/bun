@@ -1,0 +1,94 @@
+//! The error queue of the current thread.
+
+use core::ffi::{c_char, c_int, c_uint};
+use core::marker::PhantomData;
+
+use crate::{ERR_clear_error, ERR_reason_error_string};
+
+pub const ERR_LIB_BN: c_int = 3;
+pub const ERR_LIB_DH: c_int = 5;
+pub const ERR_LIB_EVP: c_int = 6;
+pub const ERR_LIB_PEM: c_int = 9;
+pub const ERR_LIB_SSL: c_int = 16;
+
+pub const BN_R_BIGNUM_TOO_LONG: c_int = 102;
+pub const BN_R_BITS_TOO_SMALL: c_int = 103;
+pub const DH_R_BAD_GENERATOR: c_int = 100;
+pub const EVP_R_UNSUPPORTED_ALGORITHM: c_int = 128;
+pub const EVP_R_NOT_XOF_OR_INVALID_LENGTH: c_int = 135;
+pub const PEM_R_BAD_PASSWORD_READ: c_int = 104;
+pub const PEM_R_NO_START_LINE: c_int = 110;
+
+unsafe extern "C" {
+    pub safe fn ERR_peek_error() -> u32;
+    safe fn ERR_set_mark() -> c_int;
+    safe fn ERR_pop_to_mark() -> c_int;
+    fn ERR_put_error(
+        library: c_int,
+        unused: c_int,
+        reason: c_int,
+        file: *const c_char,
+        line: c_uint,
+    );
+}
+
+pub const fn ERR_GET_LIB(packed_error: u32) -> c_int {
+    (packed_error >> 24) as c_int
+}
+
+pub const fn ERR_PACK(library: c_int, reason: c_int) -> u32 {
+    (library as u32 & 0xff) << 24 | (reason as u32 & 0xfff)
+}
+
+pub fn put_error(library: c_int, reason: c_int) {
+    // SAFETY: the queue keeps the pointer, which is to a static string.
+    unsafe { ERR_put_error(library, 0, reason, c"".as_ptr(), 0) }
+}
+
+/// `ERR_reason_error_string`
+pub fn reason_error_string(packed_error: u32) -> Vec<u8> {
+    // SAFETY: it is copied at once.
+    let reason = unsafe { ERR_reason_error_string(packed_error) };
+    reason.to_cstr().to_bytes().to_vec()
+}
+
+fn clear_errors() {
+    // Clearing visits every slot.
+    if ERR_peek_error() != 0 {
+        ERR_clear_error();
+    }
+}
+
+/// Empties the queue when it is made, and when it is dropped.
+#[must_use]
+pub struct ClearErrorOnReturn(PhantomData<*const ()>);
+
+impl ClearErrorOnReturn {
+    pub fn enter() -> Self {
+        clear_errors();
+        Self(PhantomData)
+    }
+}
+
+impl Drop for ClearErrorOnReturn {
+    fn drop(&mut self) {
+        clear_errors();
+    }
+}
+
+/// Removes the errors that were added while it was alive, or all of them if another one has taken the mark away.
+#[must_use]
+pub struct MarkPopErrorOnReturn(PhantomData<*const ()>);
+
+impl MarkPopErrorOnReturn {
+    pub fn enter() -> Self {
+        ERR_set_mark();
+        Self(PhantomData)
+    }
+}
+
+impl Drop for MarkPopErrorOnReturn {
+    fn drop(&mut self) {
+        ERR_pop_to_mark();
+    }
+}

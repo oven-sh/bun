@@ -1,6 +1,5 @@
 import * as b from "bun-builtins-table";
 import { pathOfNativeBinding } from "../paths.ts";
-import { methodsOfSubtleCrypto } from "./methods-of-subtle-crypto.ts";
 
 const extendAll = (uses: readonly b.FeatureUseSpec[], ...paths: readonly b.BuiltinPath[]) =>
   paths.flatMap(path => b.extend(path, { usesFeature: uses }));
@@ -100,13 +99,8 @@ export default b.declarations(
     ),
   ),
 
-  extendAll(
-    ["WebCrypto", "X509"],
-    "Crypto.prototype.subtle",
-    "CryptoKey",
-    "SubtleCrypto",
-    ...methodsOfSubtleCrypto.map(name => `SubtleCrypto.prototype.${name}`),
-  ),
+  extendAll(["WebCrypto"], "Crypto.prototype.subtle", "CryptoKey", "SubtleCrypto"),
+  extendAll(["WebCrypto", "X509"], "%KeyObject%.prototype.toCryptoKey"),
   extendAll(["CryptoObject", "CryptoGlobal"], "Crypto"),
   extendAll(["CryptoGlobal", "CryptoObject"], "crypto"),
 
@@ -197,7 +191,6 @@ export default b.declarations(
   extendAll(["Bodies", "Headers", "WebStreams"], "WebAssembly.compileStreaming", "WebAssembly.instantiateStreaming"),
 
   extendAll(["NodeBufferModule", "Bodies"], "node:buffer.resolveObjectURL"),
-  extendAll(["WebCrypto"], ...nativeBindings("Cpp", "node_crypto_binding.cpp", "createNodeCryptoBinding")),
   extendAll(
     ["Bodies", "Headers", "FormData", "WebStreams"],
     ...nativeBindings("Cpp", "NodeFetch.cpp", "createNodeFetchInternalBinding"),

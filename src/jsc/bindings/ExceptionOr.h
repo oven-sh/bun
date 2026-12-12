@@ -29,7 +29,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "root.h"
 
 #include "Exception.h"
-#include <wtf/CrossThreadCopier.h>
 #include <expected>
 #include <wtf/StdLibExtras.h>
 
@@ -88,8 +87,6 @@ public:
 private:
     std::expected<void, Exception> m_value;
 };
-
-ExceptionOr<void> isolatedCopy(ExceptionOr<void>&&);
 
 template<typename ReturnType> inline ExceptionOr<ReturnType>::ExceptionOr(Exception&& exception)
     : m_value(makeUnexpected(WTF::move(exception)))
@@ -186,13 +183,6 @@ inline Exception ExceptionOr<void>::releaseException()
     return WTF::move(m_value.error());
 }
 
-inline ExceptionOr<void> isolatedCopy(ExceptionOr<void>&& value)
-{
-    if (value.hasException())
-        return isolatedCopy(value.releaseException());
-    return {};
-}
-
 template<typename T> inline constexpr bool IsExceptionOr = WTF::IsTemplate<std::decay_t<T>, ExceptionOr>::value;
 
 template<typename T, bool isExceptionOr = IsExceptionOr<T>> struct TypeOrExceptionOrUnderlyingTypeImpl;
@@ -203,28 +193,5 @@ template<typename T> struct TypeOrExceptionOrUnderlyingTypeImpl<T, false> {
     using Type = T;
 };
 template<typename T> using TypeOrExceptionOrUnderlyingType = typename TypeOrExceptionOrUnderlyingTypeImpl<T>::Type;
-
-}
-
-namespace WTF {
-template<typename T> struct CrossThreadCopierBase<false, false, WebCore::ExceptionOr<T>> {
-    typedef WebCore::ExceptionOr<T> Type;
-    static Type copy(const Type& source)
-    {
-        if (source.hasException())
-            return crossThreadCopy(source.exception());
-        return crossThreadCopy(source.returnValue());
-    }
-};
-
-template<> struct CrossThreadCopierBase<false, false, WebCore::ExceptionOr<void>> {
-    typedef WebCore::ExceptionOr<void> Type;
-    static Type copy(const Type& source)
-    {
-        if (source.hasException())
-            return crossThreadCopy(source.exception());
-        return {};
-    }
-};
 
 }

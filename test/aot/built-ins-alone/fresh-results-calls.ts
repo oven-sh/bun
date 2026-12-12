@@ -93,6 +93,15 @@ const observed = [
   "const list = await promise;",
 ].join("\n");
 const ofJSC = (name: string, operands = "") => [`import { ${name} } from "bun:jsc";\n${name}(${operands})`];
+const ofCrypto = (name: string, ...calls: string[]) =>
+  calls.map(call => `import { ${name} } from "node:crypto";\n${call}`);
+const handleOf = (name: string, operands: string) =>
+  ofCrypto(
+    name,
+    `const handleOf = object => object[Object.getOwnPropertySymbols(object).find(key => key.description === "kHandle")];\nhandleOf(${name}(${operands}))`,
+  );
+const certificate =
+  'import { rootCertificates } from "node:tls";\nimport { X509Certificate } from "node:crypto";\nconst pem = rootCertificates[0];';
 
 export const calls: Record<string, string[]> = {
   // The rows under the names of the classes are the constructors'. What native code makes is judged under the methods of the binding, as node:fs hands it on.
@@ -414,6 +423,35 @@ export const calls: Record<string, string[]> = {
   ],
   "%SecureContext%": ['import { createSecureContext } from "node:tls";\ncreateSecureContext().context'],
   "%HTTPParser%": ['import { HTTPParser } from "node:_http_common";\nnew HTTPParser()'],
+  "%Cipher%": [
+    ...handleOf("createCipheriv", '"aes-128-gcm", "0123456789abcdef", "0123456789ab"'),
+    ...handleOf("createDecipheriv", '"aes-128-gcm", "0123456789abcdef", "0123456789ab"'),
+  ],
+  "%DiffieHellman%": ofCrypto("DiffieHellman", 'new DiffieHellman("17", "hex", 5)', 'DiffieHellman("17", "hex", 5)'),
+  "%DiffieHellmanGroup%": ofCrypto(
+    "DiffieHellmanGroup",
+    'new DiffieHellmanGroup("modp14")',
+    'DiffieHellmanGroup("modp14")',
+  ),
+  "%ECDH%": ofCrypto("ECDH", 'new ECDH("prime256v1")', 'ECDH("prime256v1")'),
+  "%Hash%": handleOf("createHash", '"sha256"'),
+  "%Hmac%": handleOf("createHmac", '"sha256", "key"'),
+  "%Sign%": handleOf("createSign", '"sha256"'),
+  "%Verify%": handleOf("createVerify", '"sha256"'),
+  "%X509Certificate%": [`${certificate}\nnew X509Certificate(pem)`],
+  "%X509Certificate%.prototype.validFromDate": [`${certificate}\nnew X509Certificate(pem).validFromDate`],
+  "%X509Certificate%.prototype.validToDate": [`${certificate}\nnew X509Certificate(pem).validToDate`],
+  "%NodeCryptoBindingCrypto%.generateKeyPairSync": ofCrypto(
+    "generateKeyPairSync",
+    'generateKeyPairSync("ed25519")',
+    'generateKeyPairSync("ed25519", { publicKeyEncoding: { format: "jwk" }, privateKeyEncoding: { format: "jwk" } })',
+  ),
+  "%NodeCryptoBindingCrypto%.getCipherInfo": ofCrypto(
+    "getCipherInfo",
+    'getCipherInfo("aes-128-gcm")',
+    'getCipherInfo("rc4")',
+    'getCipherInfo("unknown")',
+  ),
   CompressionStream: ['new CompressionStream("gzip")'],
   DecompressionStream: ['new DecompressionStream("gzip")'],
   FinalizationRegistry: ["new FinalizationRegistry(() => {})"],
@@ -606,6 +644,11 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
 export const notCalled: Record<string, string> = {
   "%Expect%": alwaysThrows,
   "%ExpectTypeOf%": alwaysThrows,
+  "%KeyObject%": alwaysThrows,
+  "%SecretKeyObject%": alwaysThrows,
+  "%AsymmetricKeyObject%": alwaysThrows,
+  "%PublicKeyObject%": alwaysThrows,
+  "%PrivateKeyObject%": alwaysThrows,
   "%ServerWebSocket%": alwaysThrows,
   "%TypedArray%": alwaysThrows,
   "%LinkTimeConstant:arrayFromFastWithoutMapFn%": ofTheEngine,
@@ -648,6 +691,7 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),
   "native:Bindgen:node_fs_binding.bind.ts:binding": ofOneModule("internal/fs/binding"),
   "native:Bindgen:node_tls_binding.bind.ts:getDefaultCACertificateTypes": ofOneModule("node:tls"),
+  "native:Bindgen:node_tls_binding.bind.ts:parseCACertificates": ofOneModule("node:tls"),
   "native:Bindgen:node_util_binding.bind.ts:diffNumbers": ofOneModule("internal/util/diff"),
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
@@ -657,7 +701,6 @@ export const notCalled: Record<string, string> = {
   ),
   "native:NewCppFunction:BunProcess.cpp:Process_functionWriteToStandardSink":
     "native code hands it to a function of builtins/stdio, which hands it to nobody",
-  "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": ofOneModule("node:tls"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
   "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",

@@ -3532,10 +3532,10 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   enumerable?: boolean;
   /** For a static getter: JavaScript sees a data property, whose value is what the getter returns at each read. */
   looksLikeData?: boolean;
-  /** When `this` is not an instance: `"throwAsFunction"` throws what a function of the class does, and with `"undefined"` the getter returns `undefined`. Defaults to the engine's `TypeError`. */
-  invalidThis?: "throwAsFunction" | "undefined";
-  /** Without a setter: assigning does nothing in strict mode either. */
-  ignoresAssignment?: true;
+  /** When `this` is not an instance: `"throwAsFunction"` throws what a function of the class does, and the others are as a function's. Defaults to the engine's `TypeError`. */
+  invalidThis?: "throwAsFunction" | "throwAsNode" | "undefined" | "accept";
+  /** Without a setter: assigning does nothing in strict mode either. With `"asSuccess"`, `Reflect.set()` returns `true`. */
+  ignoresAssignment?: true | "asSuccess";
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3628,12 +3628,14 @@ export interface ClassOptions extends ClassTableColumns {
   jsType?: JSTypeOfInstances;
   /** What `Symbol.toStringTag` and the engine's messages call the class. Defaults to what it is exported as. */
   className?: string;
+  /** With `extends`: the prototype has no `Symbol.toStringTag` of its own. */
+  inheritsToStringTag?: boolean;
   /** With `webIDL`: the `code` of the error that calling the constructor throws. Defaults to `ERR_ILLEGAL_CONSTRUCTOR`. */
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
   immutablePrototype?: boolean;
-  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. */
-  outlivesFeature?: boolean;
+  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. With `"names"`, every function goes. */
+  outlivesFeature?: boolean | "names";
   /** The class inherits from this one, which has `final: false`, as one WebIDL interface does from another. See "extends" in the docs. */
   extends?: ClassType;
   /** The struct is intrusively refcounted and the JS object holds one ref, so it can outlive the object. Every member takes `&self`. */
@@ -3670,8 +3672,8 @@ export interface ClassOptions extends ClassTableColumns {
   estimatedSize?: boolean;
   /** Absent: JavaScript cannot construct one, and there is no constructor object. `"illegal"`: there is one, and `new` on it throws `Illegal constructor`. With `webIDL`, several are overloads. */
   construct?: ConstructOptions | readonly ConstructOptions[] | "illegal";
-  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. */
-  call?: Omit<SignatureOptions, "rustPath">;
+  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`, or `rustName`. */
+  call?: Omit<SignatureOptions, "rustPath"> & { rustName?: string };
   /** `instance(..)`, which makes `typeof instance` `"function"`. The Rust function is `call_instance`. */
   callInstance?: Omit<SignatureOptions, "rustPath">;
   /**
@@ -3682,7 +3684,7 @@ export interface ClassOptions extends ClassTableColumns {
     readonly string[] | Readonly<Record<string, AnyType | CellClass | LocalType | LocalStringType | InstanceType>>;
   /** Properties of the prototype. */
   proto?: Record<string, Field>;
-  /** Accessors that are own properties of each instance, as WebIDL's `[LegacyUnforgeable]`. They are not configurable. */
+  /** Accessors that are own properties of each instance, as WebIDL's `[LegacyUnforgeable]`. `configurable` defaults to `false`. */
   own?: Record<string, GetterField>;
   /** Functions that are own properties of each instance, and that optimized code calls directly: `fn() -> f64`, which is as a `pure` getter but for its result, and does not return NaN. With `extends`, a `rustPath` and `construct: "illegal"`. */
   ownClocks?: readonly string[];
@@ -3865,8 +3867,8 @@ export class Getter {
   readonly configurable: boolean | undefined;
   readonly isPure: boolean;
   readonly looksLikeData: boolean;
-  readonly invalidThis: "throwAsFunction" | "undefined" | undefined;
-  readonly ignoresAssignment: boolean;
+  readonly invalidThis: GetterField["invalidThis"];
+  readonly ignoresAssignment: GetterField["ignoresAssignment"];
   readonly columns: SignatureColumns & EntryColumns;
   readonly enumerable: boolean | undefined;
   constructor(name: string, options: GetterField, isStatic = false, sharedThis = false) {
@@ -3902,7 +3904,7 @@ export class Getter {
     this.setterCapability = typeof options.setter === "object" ? options.setter.capability : this.capability;
     refuseReentrancy(name, isStatic, sharedThis, this.capability);
     refuseReentrancy(name, isStatic, sharedThis, this.setterCapability);
-    this.receiver = memberReceiver(isStatic, sharedThis, false);
+    this.receiver = options.invalidThis === "accept" ? "value" : memberReceiver(isStatic, sharedThis, false);
     this.setterReceiver = memberReceiver(isStatic, sharedThis, true);
     this.passThis = !!options.passThis;
     assert(!(this.passThis && isStatic), `${name}: a static getter has no passThis`);
@@ -3920,21 +3922,27 @@ export class Getter {
     );
     this.invalidThis = options.invalidThis;
     assert(
-      [undefined, "throwAsFunction", "undefined"].includes(this.invalidThis),
-      `${name}: the invalidThis of an accessor is "throwAsFunction" or "undefined"`,
+      [undefined, "throwAsFunction", "throwAsNode", "undefined", "accept"].includes(this.invalidThis),
+      `${name}: the invalidThis of an accessor is "throwAsFunction", "throwAsNode", "undefined" or "accept"`,
     );
+    for (const key of this.receiver === "value" ? (["passThis", "cache", "setter"] as const) : [])
+      assert(!options[key], `${name}: ${key} needs an instance, and invalidThis is "accept"`);
     assert(!(isStatic && this.invalidThis), `${name}: a static getter ignores its receiver`);
     assert(!(this.invalidThis && (options.pure || this.writable)), `${name}: invalidThis is not with pure or writable`);
     assert(
       this.invalidThis !== "undefined" || !(this.hasSetter || this.writable),
       `${name}: invalidThis: "undefined" is for a getter without a setter`,
     );
-    this.ignoresAssignment = !!options.ignoresAssignment;
+    this.ignoresAssignment = options.ignoresAssignment;
     assert(
       !this.ignoresAssignment || !(this.hasSetter || this.writable),
       `${name}: ignoresAssignment is for a getter without a setter`,
     );
     assert(!(this.ignoresAssignment && this.looksLikeData), `${name}: ignoresAssignment is not with looksLikeData`);
+    assert(
+      !(isStatic && this.ignoresAssignment === "asSuccess"),
+      `${name}: ignoresAssignment: "asSuccess" is not for a static getter`,
+    );
     if (this.hasSetter) refuseResultType(name, this.type);
     assert(!(isStatic && options.cache), `${name}: a static getter has no cache`);
     assert(
@@ -4062,8 +4070,9 @@ export class ClassType extends NamedType {
   readonly jsType: JSTypeOfInstances;
   readonly #className: string | undefined;
   readonly errorCodeIfCalled: string | undefined;
+  readonly inheritsToStringTag: boolean;
   readonly immutablePrototype: boolean;
-  readonly outlivesFeature: boolean;
+  readonly outlivesFeature: boolean | "names";
   readonly refCounted: boolean;
   /** No member has `mutates`, so every member takes `&self`. */
   readonly sharedThis: boolean;
@@ -4122,6 +4131,7 @@ export class ClassType extends NamedType {
       "structForCppSubclass",
       "jsType",
       "className",
+      "inheritsToStringTag",
       "errorCodeIfCalled",
       "immutablePrototype",
       "outlivesFeature",
@@ -4189,9 +4199,15 @@ export class ClassType extends NamedType {
         "calledFromRust",
       ] as const)
         assert(options[key] === undefined, `${key}: a class with extends has what its base has`);
+      assert(!options.construct || this.base.construct, "extends: the base has a constructor too");
       assert(
-        options.construct === undefined || (options.construct === "illegal" && this.base.construct),
-        'extends: construct is "illegal", and the base has a constructor too',
+        typeof options.construct !== "object" ||
+          !(this.webIDL || this.base.refCounted || "passStructure" in options.construct),
+        "construct: a class that has its base's struct returns the struct, and is neither webIDL nor refCounted",
+      );
+      assert(
+        typeof options.construct !== "object" || [options.construct].flat().every(overload => overload.rustName),
+        "construct: a class that has its base's struct names its function with rustName",
       );
     }
     for (const key of this.webIDL
@@ -4220,6 +4236,8 @@ export class ClassType extends NamedType {
       "jsType: WebCore::JSEventType is that of Event",
     );
     this.#className = options.className;
+    this.inheritsToStringTag = options.inheritsToStringTag ?? false;
+    assert(this.base || !this.inheritsToStringTag, "inheritsToStringTag takes extends");
     this.errorCodeIfCalled = options.errorCodeIfCalled;
     this.immutablePrototype = options.immutablePrototype ?? false;
     this.outlivesFeature = options.outlivesFeature ?? false;
@@ -4386,7 +4404,7 @@ export class ClassType extends NamedType {
     );
     assert(!(this.protoCaller !== undefined && this.refCounted), "protoCaller is not for a refCounted class");
     this.ownGetters = Object.entries(options.own ?? {}).map(
-      ([name, field]) => new Getter(name, { ...field, configurable: false }, false, this.sharedThis),
+      ([name, field]) => new Getter(name, { configurable: false, ...field }, false, this.sharedThis),
     );
     this.ownClocks = (options.ownClocks ?? []).map(
       name => new Method(name, { returns: new DoubleType() }, true, this.sharedThis, false),
@@ -4396,8 +4414,13 @@ export class ClassType extends NamedType {
       'ownClocks: with extends, a rustPath and construct: "illegal"',
     );
     this.getters = [...this.protoMembers.filter(member => member instanceof Getter), ...this.ownGetters];
-    for (const { name, invalidThis } of this.getters)
+    for (const { name, invalidThis } of this.getters) {
       assert(!(this.forBind && invalidThis), `${name}: a getter of a forBind class has no invalidThis`);
+      assert(
+        !(this.webIDL && invalidThis === "accept"),
+        `${name}: a getter of a webIDL class has no invalidThis: "accept" yet`,
+      );
+    }
     this.internalFieldAccessors = this.protoMembers.filter(member => member instanceof InternalFieldAccessor);
     this.builtins = this.protoMembers.filter(member => member instanceof Builtin);
     this.constants = this.protoMembers.filter(member => member instanceof Constant);

@@ -220,14 +220,6 @@ extern "C" double WTF__parseDouble(const Latin1Character* string, size_t length,
     return WTF::parseDouble({ string, length }, *position);
 }
 
-extern "C" size_t WTF__base64URLEncode(const char* __restrict inputDataBuffer, size_t inputDataBufferSize,
-    char* __restrict destinationDataBuffer,
-    size_t destinationDataBufferSize)
-{
-    UNUSED_PARAM(destinationDataBufferSize);
-    return simdutf::binary_to_base64(inputDataBuffer, inputDataBufferSize, destinationDataBuffer, simdutf::base64_url);
-}
-
 // JS `Date.parse` with no VM, except that a date-time with no time zone reads as UTC.
 extern "C" double Bun__parseDateTimeString(const Latin1Character* string, size_t length)
 {
@@ -241,27 +233,6 @@ extern "C" double WTF__parseDate(const Latin1Character* string, size_t length)
 }
 
 namespace Bun {
-String base64URLEncodeToString(const Vector<uint8_t>& data)
-{
-    auto size = data.size();
-    size_t encodedLength = ((size * 4) + 2) / 3;
-    if (!encodedLength)
-        return String();
-
-    // String::createUninitialized CRASH()es above String::MaxLength.
-    if (encodedLength > std::min(Bun__stringSyntheticAllocationLimit, static_cast<size_t>(String::MaxLength))) [[unlikely]]
-        return String();
-
-    std::span<Latin1Character> ptr;
-    auto result = String::createUninitialized(encodedLength, ptr);
-
-    encodedLength = WTF__base64URLEncode(reinterpret_cast<const char*>(data.begin()), data.size(), reinterpret_cast<char*>(ptr.data()), encodedLength);
-    if (result.length() != encodedLength) {
-        return result.substringSharingImpl(0, encodedLength);
-    }
-    return result;
-}
-
 // https://github.com/oven-sh/WebKit/blob/b7bc2ba65db9774d201018f2e1a0a891d6365c13/Source/JavaScriptCore/runtime/DatePrototype.cpp#L323-L345
 size_t toISOString(JSC::VM& vm, double date, char in[64])
 {

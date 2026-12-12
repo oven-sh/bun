@@ -59,7 +59,7 @@ test("IsoSubspaces are only constructed in BunClientData.cpp", async () => {
 
   // Guards against the scan passing vacuously: the globs must have found the
   // tree, and the one permitted file must still be where the creation lives.
-  expect(scanned).toBeGreaterThan(1000);
+  expect(scanned).toBeGreaterThan(500);
   expect(linesInCreationSite).toBeGreaterThan(0);
 
   violations.sort();

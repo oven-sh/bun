@@ -7,6 +7,8 @@ const extendAll = (uses: readonly b.FeatureUseSpec[], ...paths: readonly b.Built
 const nativeBindings = (kind: b.NativeCallKind, file: string, ...symbols: readonly string[]) =>
   symbols.map(symbol => pathOfNativeBinding(kind, file, symbol));
 
+const classesOfNodeCrypto = ["Cipher", "DiffieHellman", "DiffieHellmanGroup", "ECDH", "Hash", "Hmac", "Sign", "Verify"];
+
 export default b.declarations(
   extendAll(
     ["NodeQuic", "TlsSockets", "X509", "Tls", "NetAddresses", "Buffer"],
@@ -78,10 +80,20 @@ export default b.declarations(
 
   extendAll(
     ["NodeCrypto", "X509", "Buffer"],
-    ...nativeBindings("Cpp", "node_crypto_binding.cpp", "createNodeCryptoBinding"),
+    ...nativeBindings("Bindgen", "node_crypto_binding.bind.ts", "crypto", ...classesOfNodeCrypto),
   ),
-  extendAll(["NodeCrypto", "Buffer"], ...nativeBindings("Bindgen", "node_crypto_binding.bind.ts", "crypto")),
-  extendAll(["NodeCrypto"], "node:crypto"),
+  extendAll(["NodeCrypto"], "node:crypto", ...classesOfNodeCrypto.map(name => `%${name}%`)),
+  extendAll(
+    ["X509", "Buffer"],
+    "%KeyObject%",
+    "%SecretKeyObject%",
+    "%AsymmetricKeyObject%",
+    "%PublicKeyObject%",
+    "%PrivateKeyObject%",
+    "%X509Certificate%",
+    ...nativeBindings("Bindgen", "KeyObject.bind.ts", "KeyObject"),
+    ...nativeBindings("Bindgen", "X509Certificate.bind.ts", "X509Certificate"),
+  ),
 
   extendAll(
     ["NodeOs"],

@@ -506,37 +506,12 @@ impl JSGlobalObject {
         Ok(str)
     }
 
-    pub fn throw_incompatible_option_pair(&self, opt1: &[u8], opt2: &[u8]) -> JsError {
-        self.err(
-            JscError::INCOMPATIBLE_OPTION_PAIR,
-            format_args!(
-                "Option \"{}\" cannot be used in combination with option \"{}\"",
-                bstr::BStr::new(opt1),
-                bstr::BStr::new(opt2)
-            ),
-        )
-        .throw()
-    }
-
-    pub fn throw_invalid_scrypt_params(&self) -> JsError {
-        let err = bun_boringssl::c::ERR_peek_last_error();
-        bun_boringssl::c::ERR_clear_error();
-        if err != 0 {
-            let mut buf = [0u8; 256];
-            let msg = bun_boringssl::c::error_string(err, &mut buf);
-            return self
-                .err(
-                    JscError::CRYPTO_INVALID_SCRYPT_PARAMS,
-                    format_args!("Invalid scrypt params: {}", bstr::BStr::new(msg)),
-                )
-                .throw();
-        }
-
-        self.err(
-            JscError::CRYPTO_INVALID_SCRYPT_PARAMS,
-            format_args!("Invalid scrypt params"),
-        )
-        .throw()
+    /// Renders `value` the way Node's `ERR_OUT_OF_RANGE` does.
+    pub(crate) fn describe_out_of_range(global: &Self, value: JSValue) -> JsResult<BunString> {
+        crate::top_scope!(scope, global);
+        let str = Bun__ErrorCode__describeOutOfRange(global, value);
+        scope.return_if_exception()?;
+        Ok(str)
     }
 
     /// "The {argname} argument must be of type {typename}. Received {value}"
@@ -1411,6 +1386,11 @@ unsafe extern "C" {
         value: JSValue,
     ) -> BunString;
 
+    safe fn Bun__ErrorCode__describeOutOfRange(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> BunString;
+
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
     // ABI-identical to non-null `*const`); `Option<&BunString>` is ABI-identical
     // to a nullable `*const BunString` via the guaranteed null-pointer
@@ -1532,11 +1512,7 @@ unsafe extern "C" {
     safe fn JSC__createErrorForLimitOfHeap<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
     safe fn Bun__createCodeGenerationFromStringsError<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
     safe fn Bun__validateArray(global: &JSGlobalObject, value: JsLocal<'_>, name: CStrRef<'static>);
-    safe fn Bun__validateObject(
-        global: &JSGlobalObject,
-        value: JsLocal<'_>,
-        name: CStrRef<'static>,
-    );
+    safe fn JSC__isArray(global: &JSGlobalObject, value: JsLocal<'_>) -> bool;
     safe fn Bun__throwInvalidArgType(
         global: &JSGlobalObject,
         value: JsLocal<'_>,
@@ -1611,14 +1587,15 @@ impl<'a> JsScope<'a> {
         crate::call_check_slow(global, || Bun__validateArray(global, value, name.into()))
     }
 
-    /// `validateObject()` of the same.
-    pub(crate) fn validate_object(
-        &mut self,
-        value: JsLocal<'a>,
-        name: &'static CStr,
-    ) -> JsResult<()> {
-        let global = self.global();
-        crate::call_check_slow(global, || Bun__validateObject(global, value, name.into()))
+    /// `Array.isArray()`
+    pub(crate) fn is_array(&mut self, value: JsLocal<'a>) -> JsResult<bool> {
+        match value.to_js().js_type() {
+            crate::JSType::ProxyObject => {
+                let global = self.global();
+                crate::call_check_slow(global, || JSC__isArray(global, value))
+            }
+            kind => Ok(kind.is_array()),
+        }
     }
 
     /// `throw new ERR_INVALID_ARG_TYPE(name, expected, value)`

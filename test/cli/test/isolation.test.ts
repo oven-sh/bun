@@ -657,6 +657,35 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("with --isolate, crypto.subtle stays pending for a leaked socket's close handler", async () => {
+    using dir = tempDir("isolate-close-handler-subtle", {
+      "a-leak.test.ts": `
+        import { test } from "bun:test";
+
+        test("leak a socket", async () => {
+          const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+          const importKey = (length: number) =>
+            crypto.subtle.importKey("raw", new Uint8Array(length), "AES-GCM", false, ["encrypt"]);
+          function close() {
+            console.log("closed");
+            importKey(16).then(() => console.log("fulfilled"));
+            importKey(1).catch(() => console.log("rejected"));
+          }
+          await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, close } });
+        });
+      `,
+      "b-next.test.ts": `
+        import { test } from "bun:test";
+
+        test("next", () => console.log("next"));
+      `,
+    });
+
+    const { stdout, exitCode } = await runTests(String(dir), ["--isolate"], ["./a-leak.test.ts", "./b-next.test.ts"]);
+    expect(stdout.split(/\r?\n/).slice(1)).toEqual(["closed", "next", ""]);
+    expect(exitCode).toBe(0);
+  });
+
   // The dial is still connecting when the swap closes it. Its owner keeps a pointer to the native
   // socket, and a connection timeout armed, until it hears that the dial failed.
   const redialWithBunConnect = (hostname: string) => `

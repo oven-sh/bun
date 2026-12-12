@@ -15,9 +15,6 @@ pub(crate) mod evp;
 #[path = "HMAC.rs"]
 pub(crate) mod hmac;
 
-#[path = "PBKDF2.rs"]
-pub(crate) mod pbkdf2;
-
 #[path = "boringssl_jsc.rs"]
 pub(crate) mod boringssl_jsc;
 

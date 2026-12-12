@@ -30,21 +30,15 @@
 #include <JavaScriptCore/Strong.h>
 #include <type_traits>
 #include <variant>
-#include <wtf/Brigand.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/URL.h>
 
 namespace JSC {
-class ArrayBuffer;
-class ArrayBufferView;
-class DataView;
 class JSValue;
 class JSObject;
 }
 
 namespace WebCore {
-
-class DOMPromise;
 
 template<typename T>
 struct IDLType {
@@ -65,27 +59,6 @@ struct IDLType {
     static bool isNullValue(const NullableType& value) { return !value; }
     static ImplementationType extractValueFromNullable(const NullableType& value) { return value.value(); }
     static ImplementationType extractValueFromNullable(NullableType&& value) { return std::move(value.value()); }
-};
-
-// IDLNull is a special type for use as a subtype in an IDLUnion that is nullable.
-struct IDLNull : IDLType<std::nullptr_t> {
-};
-
-// See also: Bun::Bindgen::IDLRawAny
-struct IDLAny : IDLType<JSC::Strong<JSC::Unknown>> {
-    // SequenceStorageType must be left as JSC::Strong<JSC::Unknown>; otherwise
-    // IDLSequence<IDLAny> would yield a Vector<JSC::JSValue>, whose contents
-    // are invisible to the GC.
-    // [do not uncomment] using SequenceStorageType = JSC::JSValue;
-    using ConversionResultType = JSC::JSValue;
-    using NullableConversionResultType = JSC::JSValue;
-    using ParameterType = JSC::JSValue;
-    using NullableParameterType = JSC::JSValue;
-
-    using NullableType = JSC::Strong<JSC::Unknown>;
-    static inline std::nullptr_t nullValue() { return nullptr; }
-    template<typename U> static inline bool isNullValue(U&& value) { return !value; }
-    template<typename U> static inline U&& extractValueFromNullable(U&& value) { return std::forward<U>(value); }
 };
 
 struct IDLUndefined : IDLType<void> {
@@ -117,10 +90,6 @@ struct IDLUnsignedLongLong : IDLInteger<uint64_t> {
 };
 
 template<typename T> struct IDLClampAdaptor : IDLInteger<typename T::ImplementationType> {
-    using InnerType = T;
-};
-
-template<typename T> struct IDLEnforceRangeAdaptor : IDLInteger<typename T::ImplementationType> {
     using InnerType = T;
 };
 
@@ -161,20 +130,6 @@ template<typename T> struct IDLAtomStringAdaptor : IDLString<AtomString> {
 
 template<typename T> struct IDLRequiresExistingAtomStringAdaptor : IDLString<AtomString> {
     using InnerType = T;
-};
-
-template<typename T> struct IDLAllowSharedAdaptor : T {
-    using InnerType = T;
-};
-
-struct IDLObject : IDLType<JSC::Strong<JSC::JSObject>> {
-    using ConversionResultType = JSC::Strong<JSC::JSObject>;
-    using NullableConversionResultType = JSC::Strong<JSC::JSObject>;
-    using NullableType = JSC::Strong<JSC::JSObject>;
-
-    static inline NullableType nullValue() { return {}; }
-    template<typename U> static inline bool isNullValue(U&& value) { return !value; }
-    template<typename U> static inline U&& extractValueFromNullable(U&& value) { return std::forward<U>(value); }
 };
 
 template<typename T> struct IDLWrapper : IDLType<RefPtr<T>> {
@@ -236,68 +191,6 @@ struct IDLSequence : IDLType<VectorType> {
     using NullableParameterType = const std::optional<VectorType>&;
 };
 
-template<typename T> struct IDLFrozenArray : IDLType<Vector<typename T::SequenceStorageType>> {
-    using InnerType = T;
-
-    using ParameterType = const Vector<typename T::SequenceStorageType>&;
-    using NullableParameterType = const std::optional<Vector<typename T::SequenceStorageType>>&;
-};
-
-template<typename T> struct IDLPromise : IDLWrapper<DOMPromise> {
-    using InnerType = T;
-};
-
-template<typename... Ts>
-struct IDLUnion : IDLType<std::variant<typename Ts::ImplementationType...>> {
-    using TypeList = brigand::list<Ts...>;
-
-    // If `SequenceStorageType` and `ImplementationType` are different for any
-    // type in `Ts`, this union should not be allowed to be stored in a
-    // sequence. Sequence elements are stored on the heap (in a `Vector`), so
-    // if `SequenceStorageType` and `ImplementationType` differ for some type,
-    // this is an indication that the `ImplementationType` should not be stored
-    // on the heap (e.g., because it is or contains a raw `JSValue`). When this
-    // is the case, we indicate that the union itself should not be stored on
-    // the heap by defining its `SequenceStorageType` as void.
-    //
-    // Note that we cannot define `SequenceStorageType` as
-    // `std::variant<Ts::SequenceStorageType...>`, as this would cause
-    // sequence conversion to fail to compile, because
-    // `std::variant<Ts::ImplementationType...>` is not convertible to
-    // `std::variant<Ts::SequenceStorageType...>`.
-    //
-    // A potential avenue for future work would be to extend the IDL type
-    // traits interface to allow defining custom conversions from
-    // `ImplementationType` to `SequenceStorageType`, and to properly propagate
-    // `SequenceStorageType` in other types like `IDLDictionary`; however, one
-    // should keep in mind that some types may still disallow heap storage
-    // entirely by defining `SequenceStorageType` as void.
-    using SequenceStorageType = std::conditional_t<
-        (std::is_same_v<typename Ts::SequenceStorageType, typename Ts::ImplementationType> && ...),
-        std::variant<typename Ts::ImplementationType...>,
-        void>;
-    using ParameterType = const std::variant<typename Ts::ImplementationType...>&;
-    using NullableParameterType = const std::optional<std::variant<typename Ts::ImplementationType...>>&;
-};
-
-template<typename T> struct IDLBufferSource : IDLWrapper<T> {
-};
-
-struct IDLArrayBuffer : IDLBufferSource<JSC::ArrayBuffer> {
-};
-// NOTE: WebIDL defines ArrayBufferView as an IDL union of all the TypedArray types.
-//       and DataView. For convience in our implementation, we give it a distinct
-//       type that maps to the shared based class of all those classes.
-struct IDLArrayBufferView : IDLBufferSource<JSC::ArrayBufferView> {
-};
-struct IDLDataView : IDLBufferSource<JSC::DataView> {
-};
-
-template<typename T> struct IDLTypedArray : IDLBufferSource<T> {
-};
-// NOTE: The specific typed array types are IDLTypedArray specialized on the typed array
-//       implementation type, e.g. IDLUint8Array is IDLTypedArray<JSC::Uint8Array>
-
 // Non-WebIDL extensions
 
 template<typename T> struct IDLEventListener : IDLWrapper<T> {
@@ -306,31 +199,7 @@ template<typename T> struct IDLEventListener : IDLWrapper<T> {
 // Helper predicates
 
 template<typename T>
-struct IsIDLInterface : public std::integral_constant<bool, WTF::IsTemplate<T, IDLInterface>::value> {
-};
-
-template<typename T>
-struct IsIDLDictionary : public std::integral_constant<bool, WTF::IsTemplate<T, IDLDictionary>::value> {
-};
-
-template<typename T>
-struct IsIDLSequence : public std::integral_constant<bool, WTF::IsTemplate<T, IDLSequence>::value> {
-};
-
-template<typename T>
-struct IsIDLFrozenArray : public std::integral_constant<bool, WTF::IsTemplate<T, IDLFrozenArray>::value> {
-};
-
-template<typename T>
 struct IsIDLString : public std::integral_constant<bool, WTF::IsBaseOfTemplate<IDLString, T>::value> {
-};
-
-template<typename T>
-struct IsIDLStringOrEnumeration : public std::integral_constant<bool, WTF::IsBaseOfTemplate<IDLString, T>::value || WTF::IsTemplate<T, IDLEnumeration>::value> {
-};
-
-template<typename T>
-struct IsIDLNumber : public std::integral_constant<bool, WTF::IsBaseOfTemplate<IDLNumber, T>::value> {
 };
 
 template<typename T>
@@ -339,30 +208,6 @@ struct IsIDLInteger : public std::integral_constant<bool, WTF::IsBaseOfTemplate<
 
 template<typename T>
 struct IsIDLFloatingPoint : public std::integral_constant<bool, WTF::IsBaseOfTemplate<IDLFloatingPoint, T>::value> {
-};
-
-template<typename T>
-struct IsIDLTypedArray : public std::integral_constant<bool, WTF::IsBaseOfTemplate<IDLTypedArray, T>::value> {
-};
-
-template<typename T>
-struct IsIDLTypedArrayAllowShared : public std::integral_constant<bool, WTF::IsBaseOfTemplate<IDLTypedArray, T>::value && WTF::IsBaseOfTemplate<IDLAllowSharedAdaptor, T>::value> {
-};
-
-template<typename T>
-struct IsIDLArrayBuffer : public std::integral_constant<bool, std::is_base_of<IDLArrayBuffer, T>::value> {
-};
-
-template<typename T>
-struct IsIDLArrayBufferView : public std::integral_constant<bool, std::is_base_of<IDLArrayBufferView, T>::value> {
-};
-
-template<typename T>
-struct IsIDLArrayBufferAllowShared : public std::integral_constant<bool, std::is_base_of<IDLAllowSharedAdaptor<IDLArrayBuffer>, T>::value> {
-};
-
-template<typename T>
-struct IsIDLArrayBufferViewAllowShared : public std::integral_constant<bool, std::is_base_of<IDLAllowSharedAdaptor<IDLArrayBufferView>, T>::value> {
 };
 
 } // namespace WebCore

@@ -220,6 +220,7 @@ describe.concurrent("a checkout at another path", () => {
     expect(await copied(files, { args: [flag, "app"] })).toMatchObject({ codes: [], checked: 0 });
   });
 
+  // On Windows the drive letter would be in the middle of the old path.
   test.skipIf(isWindows)("the old path ends with the new one", async () => {
     using it = project({ "a.ts": a, "user.ts": uses("./a") });
     using outer = project({});

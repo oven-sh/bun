@@ -5635,6 +5635,27 @@ create(() => ({ n: 0, ${member} })).inc();`,
       expect(exitCode).toBe(codes.length);
     });
 
+    test.each([
+      ["f(list[0])", "{ n: number; m: unknown; }"],
+      ["f({ x: list[0] })", "{ x: unknown; }"],
+      ["const widened = list[0]; f(widened)", "unknown"],
+      ["const widened = a.n ? list[0] : { z: 1 }; if (widened.m) f(widened)", "unknown"],
+    ])("a literal in an evolving array is partially inferable until it's widened: %s", async (call, inferred) => {
+      using dir = project({
+        "a.ts": `declare function f<T>(o: { [K in keyof T]: T[K] }): [T];
+export function g(a: { n: number }) {
+  const list = [];
+  list.push({ n: a.n, m: (x = 1) => x });
+  ${call} satisfies never;
+}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/TS\d+.*/g)).toEqual([
+        `TS1360: Type '[${inferred}]' does not satisfy the expected type 'never'.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     test("which of two mutual subtypes stays in a union doesn't depend on unrelated files", async () => {
       const source = `export function f<T extends Record<string, string>, K extends keyof T>(obj: T, k: K, b: boolean, fallback: T[K]) {
   const x = b ? obj[k] : fallback;

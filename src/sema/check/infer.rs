@@ -2490,7 +2490,9 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         // `getWidenedTypeOfObjectLiteral` drops `ObjectFlagsObjectLiteral`, but `Literalness::Partial` stays.
-        let is_widened = matches!(self.data(ty), TypeData::Synth(shape) if shape.is_regular);
+        // `getRegularTypeOfObjectLiteral` keeps the flag, and its properties have `PropFlags::REGULAR`.
+        let is_widened = matches!(self.data(ty), TypeData::Synth(shape)
+            if shape.is_regular && !shape.props.iter().any(|it| it.flags.contains(PropFlags::REGULAR)));
         if self.is_object_literal_type(ty) && !is_widened {
             return self.members(ty).is_some_and(|members| {
                 members.shape().props.iter().any(|p| {

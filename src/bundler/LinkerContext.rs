@@ -648,7 +648,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         self.tree_shaking_and_code_splitting()?;
         self.warn_about_ignored_bare_imports(log);
-        self.validate_function_text(log);
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();

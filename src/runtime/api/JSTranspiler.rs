@@ -688,14 +688,14 @@ impl TransformTask {
             None => transpiler.options.jsx.clone(),
         };
 
-        let parse_options = ParseOptions {
+        let parse_options = || ParseOptions {
             arena: &arena,
             log,
             macro_remappings: clone_macro_map(&self.macro_map),
             dirname_fd: bun_sys::Fd::INVALID,
             file_descriptor: None,
             loader: self.loader,
-            jsx,
+            jsx: jsx.clone(),
             path: source.path,
             virtual_source: Some(source),
             data_url_body: None,
@@ -714,11 +714,15 @@ impl TransformTask {
             allow_bytecode_cache: false,
         };
 
-        let Some(parse_result) = transpiler.parse(parse_options, None) else {
-            self.err = Some(crate::Error::ParseError);
-            return;
+        let parse_result = loop {
+            let Some(parsed) = transpiler.parse(parse_options(), None) else {
+                self.err = Some(crate::Error::ParseError);
+                return;
+            };
+            if log.has_any() || !transpiler.starts_to_keep_function_text(&parsed) {
+                break parsed;
+            }
         };
-        transpiler.validate_function_text(&self.log, &parse_result);
 
         if parse_result.empty {
             self.output_code = BunString::EMPTY;
@@ -1178,15 +1182,16 @@ impl JSTranspiler {
         log.level.set(self.config.log.level.get());
 
         let last_argument = macro_context.as_deref();
-        let Some(parse_result) =
-            self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
-        else {
-            return Err(global.throw(format_args!("Failed to parse code")));
+        let parse_result = loop {
+            let Some(parsed) =
+                self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
+            else {
+                return Err(global.throw(format_args!("Failed to parse code")));
+            };
+            if !(self.transpiler).with_mut(|it| it.starts_to_keep_function_text(&parsed)) {
+                break parsed;
+            }
         };
-        (self.transpiler.get()).validate_function_text(&log, &parse_result);
-        if log.has_any() {
-            return Err(global.throw_value(log.to_js(global, format_args!("Parse error"))?));
-        }
 
         let mut buffer_writer = self.buffer_writer.take().unwrap_or_else(|| {
             let mut writer = JSPrinter::BufferWriter::init();

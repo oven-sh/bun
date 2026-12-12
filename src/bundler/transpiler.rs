@@ -2211,7 +2211,17 @@ impl<'a> Transpiler<'a> {
 
         let mut others = no_bundle::OtherOutputs::default();
         if self.options.validate_legal_comments(self.log()).is_ok() {
+            let kept_function_text = self.options.keep_function_text;
             self.process_resolve_queue(self.options.import_path_format, &mut others)?;
+            if self.options.keep_function_text != kept_function_text && !self.log().has_errors() {
+                self.output_files.clear();
+                self.resolve_results.clear();
+                others = Default::default();
+                crate::function_text::repeat(self.log(), &mut || {
+                    let _ = self.enqueue_entry_points();
+                    self.process_resolve_queue(self.options.import_path_format, &mut others)
+                })?;
+            }
         }
 
         if bun_core::FeatureFlags::TRACING && self.log().level.get().at_least(bun_ast::Level::Info)
@@ -2439,7 +2449,7 @@ impl<'a> Transpiler<'a> {
                 let Some(mut result) = self.parse(parse_opts, None) else {
                     return Ok(None);
                 };
-                self.validate_function_text(self.log(), &result);
+                self.starts_to_keep_function_text(&result);
 
                 if !self.options.transform_only {
                     let origin = self.options.origin.url();

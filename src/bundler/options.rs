@@ -33,24 +33,39 @@ pub use bun_collections::StringSet;
 
 /// Whether the project has a package that decides how to call a function from all of `fn.toString()`.
 /// Nearly any rewrite can change what it finds, and the imports of a build are not known before parsing.
+#[optimize(size)]
 pub fn may_read_function_text(entry_points: &[Box<[u8]>]) -> bool {
-    const INSTALLED_AT: [&[u8]; 3] = [
-        b"elysia",
-        b".bun/node_modules/elysia",
-        b".pnpm/node_modules/elysia",
-    ];
+    let has = |dir: &[u8], name: &[u8]| bun_sys::exists(&bun_paths::Path::resolve(&[dir, name]));
+    let is_in_store = |dir: &[u8], store: &[u8]| {
+        let store = bun_paths::Path::from_parts(&[dir, store]);
+        if has(&store, b"node_modules") {
+            return has(&store, b"node_modules/elysia");
+        }
+        // Hoisting is off.
+        bun_sys::exists(&store)
+            && crate::entry_point_globs::glob_matches(b"elysia@*/node_modules/elysia/*", &store)
+                .is_some_and(|files| !files.is_empty())
+    };
+    let is_installed_in = |dir: &[u8]| {
+        let dir = bun_paths::Path::from_parts(&[dir, b"node_modules"]);
+        bun_sys::exists(&dir)
+            && (has(&dir, b"elysia") || is_in_store(&dir, b".bun") || is_in_store(&dir, b".pnpm"))
+    };
+    // It can have another name, or be external and only installed where the output runs.
+    let is_dependency_in = |dir: &[u8]| {
+        const WRITTEN_AS: [&[u8]; 3] = [b"\"elysia\":", b"\"npm:elysia@", b"\"npm:elysia\""];
+        let file = bun_paths::Path::from_parts(&[dir, b"package.json"]);
+        bun_sys::exists(&file)
+            && bun_sys::File::read_from(bun_sys::Fd::cwd(), &file)
+                .is_ok_and(|text| WRITTEN_AS.iter().any(|it| strings::contains(&text, it)))
+    };
     let mut seen = bun_hash::FxHashSet::default();
     let scripts = entry_points.iter().filter(|it| !it.ends_with(b".html"));
     scripts.flat_map(|it| [&**it, b"."]).any(|start| {
         let path = bun_paths::Path::resolve(&[bun_core::top_level_dir(), start]);
         bun_paths::ancestors(&path)
             .take_while(|dir| seen.insert(dir.to_vec()))
-            .map(|dir| bun_paths::Path::from_parts(&[dir, b"node_modules"]))
-            .filter(|dir| bun_sys::exists(dir))
-            .any(|dir| {
-                (INSTALLED_AT.iter())
-                    .any(|it| bun_sys::exists(&bun_paths::Path::resolve(&[&dir, it])))
-            })
+            .any(|dir| is_installed_in(dir) || is_dependency_in(dir))
     })
 }
 

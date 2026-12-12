@@ -2514,7 +2514,8 @@ describe("bundler", () => {
   });
 
   describe.concurrent("a package that reads fn.toString() and is not installed above an entry point", () => {
-    const message = `"elysia" reads fn.toString(), but this build rewrites functions because the package is not installed above an entry point`;
+    const hook = `use(() => { if (first) second(); });`;
+    const [kept, rewritten] = ["if(first)second()", "first&&second()"];
     const server = `import { Elysia } from "elysia"; new Elysia();`;
     const unused = `import { Elysia, t } from "elysia"; export { t }; export const create = () => new Elysia();`;
     const library = `export class Elysia {}; export default Elysia; export const t = {};`;
@@ -2522,18 +2523,21 @@ describe("bundler", () => {
       "main.ts": `import "./server/app.ts";`,
       "nested.ts": `import { Elysia } from "wrapper"; new Elysia();`,
       "serve.ts": `import page from "./index.html"; console.log(page);`,
-      "empty.ts": ``,
-      "external.ts": server,
+      "external.ts": server + hook,
       "class.ts": `import { Elysia } from "./server/app.ts"; new Elysia();`,
       "schema.ts": `import { t } from "./server/app.ts"; console.log(t);`,
       "namespace.ts": `import all from "./server/app.ts"; new all.Elysia();`,
       "optional-import.ts": `try { await import("elysia"); } catch {}`,
       "optional-require.ts": `try { require("elysia"); } catch {}`,
-      "hook.ts": `use(() => { if (first) second(); });`,
+      "hook.ts": hook,
       "index.html": `<script src="./main.ts"></script>`,
       "server/node_modules/elysia/index.js": library,
       "node_modules/wrapper/index.js": `module.exports = require("elysia");`,
       "node_modules/wrapper/node_modules/elysia/index.js": library,
+      "node_modules/alias/package.json": `{ "name": "elysia" }`,
+      "node_modules/alias/index.js": `export default class {}`,
+      "node_modules/fork/index.js": `class a {}; export { a as Elysia, a as default };`,
+      "node_modules/inlined/index.js": `var Elysia = class {}; module.exports = new Elysia();`,
     };
 
     // In a process of its own, because the working directory counts and test/ has the package.
@@ -2544,61 +2548,132 @@ describe("bundler", () => {
     }
 
     test.each([
-      [server, "main.ts", {}, "error"],
-      [server, "main.ts", { target: "bun" }, "error"],
-      [server, "main.ts", { minify: { keepNames: true } }, "error"],
-      [server, "main.ts", { minify: { whitespace: true, identifiers: true } }, undefined],
-      [server, "nested.ts", {}, "error"],
-      [server, "external.ts", { packages: "external" }, "error"],
-      [server, "index.html main.ts", {}, "error"],
-      [`import App from "elysia"; new App();`, "main.ts", {}, "error"],
-      [`import * as all from "elysia"; new all.Elysia();`, "main.ts", {}, "error"],
-      [`export * from "elysia";`, "class.ts", {}, "error"],
-      [`export { Elysia } from "elysia";`, "class.ts", {}, "error"],
-      [`import { Elysia } from "elysia"; export { Elysia };`, "class.ts", { packages: "external" }, "error"],
-      [`new (await import("elysia")).Elysia();`, "main.ts", { splitting: true }, "error"],
-      [`new (await import("elysia")).Elysia();`, "main.ts", {}, "error"],
-      [server, "main.ts server/app.ts", {}, undefined],
-      [`new (require("elysia").Elysia)();`, "main.ts", {}, "error"],
-      [`import * as all from "elysia"; export default all;`, "namespace.ts", {}, "error"],
-      [server, "optional-import.ts", {}, "warn"],
-      [server, "optional-require.ts", {}, undefined],
-      [unused, "schema.ts", {}, undefined],
-      [unused, "schema.ts", { packages: "external" }, undefined],
-      [`export * from "elysia";`, "schema.ts", {}, undefined],
-      [`export const load = () => import("elysia");`, "main.ts", { splitting: true }, undefined],
-      [server, "index.html empty.ts", {}, undefined],
-      [server, "serve.ts", { target: "bun" }, undefined],
-      [`import { Elysia } from "elysia"; let app: Elysia;`, "main.ts", {}, undefined],
-      [`import { t, type Elysia } from "elysia"; console.log(t);`, "main.ts", {}, undefined],
-    ] as const)("%s from %s with %j", async (app, entries, options, level) => {
+      [server, "main.ts", {}, kept],
+      [server, "main.ts", { target: "bun" }, kept],
+      [server, "nested.ts", {}, kept],
+      [server, "external.ts", { packages: "external" }, kept],
+      [server, "index.html main.ts", {}, kept],
+      [`import App from "elysia"; new App();`, "main.ts", {}, kept],
+      [`import * as all from "elysia"; new all.Elysia();`, "main.ts", {}, kept],
+      [`export * from "elysia";`, "class.ts", {}, kept],
+      [`export { Elysia } from "elysia";`, "class.ts", {}, kept],
+      [`import { Elysia } from "elysia"; export { Elysia };`, "class.ts", { packages: "external" }, kept],
+      [`new (await import("elysia")).Elysia();`, "main.ts", { splitting: true }, kept],
+      [`new (await import("elysia")).Elysia();`, "main.ts", {}, kept],
+      [server, "main.ts server/app.ts", {}, kept],
+      [`new (require("elysia").Elysia)();`, "main.ts", {}, kept],
+      [`import * as all from "elysia"; export default all;`, "namespace.ts", {}, kept],
+      [server, "optional-import.ts", {}, kept],
+      [server, "optional-require.ts", {}, kept],
+      [unused, "schema.ts", {}, kept],
+      [unused, "schema.ts", { packages: "external" }, kept],
+      [`export * from "elysia";`, "schema.ts", {}, kept],
+      [`export const load = () => import("elysia");`, "main.ts", { splitting: true }, kept],
+      [server, "index.html", {}, rewritten],
+      [server, "serve.ts", { target: "bun" }, rewritten],
+      [`import { Elysia } from "elysia"; let app: Elysia;`, "main.ts", {}, rewritten],
+      [`import { t, type Elysia } from "elysia"; console.log(t);`, "main.ts", {}, rewritten],
+      [`export { Elysia, t } from "elysia";`, "schema.ts", { packages: "external" }, kept],
+      [`import App from "alias"; new App();`, "main.ts", {}, kept],
+      [`import { Elysia as App } from "alias"; new App();`, "main.ts", { packages: "external" }, kept],
+      [`import App from "fork"; new App();`, "main.ts", {}, kept],
+      [`import "inlined";`, "main.ts", {}, kept],
+    ] as const)("%s from %s with %j", async (app, entries, options, text) => {
       using dir = tempDir("function-text", { ...files, "server/app.ts": app });
-      const config = { entrypoints: entries.split(" ").map(it => `./${it}`), minify: true, throw: false, ...options };
-      const script = `const { logs, success } = await Bun.build(${JSON.stringify(config)});
-        console.log(success, ...logs.map(log => log.level + ": " + log.message));`;
+      const config = { entrypoints: `hook.ts ${entries}`.split(" ").map(it => `./${it}`), minify: true, ...options };
+      const script = `const { logs, outputs } = await Bun.build(${JSON.stringify(config)});
+        console.log(await outputs.find(it => it.path.endsWith("hook.js")).text());
+        for (const log of logs) console.error(log.message);`;
       expect(await run(`${dir}`, "-e", script)).toEqual({
-        stdout: level ? `${level !== "error"} ${level}: ${message}\n` : "true\n",
+        stdout: expect.stringContaining(text),
         stderr: "",
         exitCode: 0,
       });
     });
 
+    test.each(["--minify", "--keep-names"])("%s gives what it does where the package is installed", async flag => {
+      const app = `${server} ${hook} use(({ a = function use() {} }) => a); use({ a: 1, a: 2 });`;
+      using dir = tempDir("function-text", { ...files, "server/app.ts": app });
+      const notInstalled = await run(`${dir}`, "build", flag, "main.ts");
+      await Bun.write(`${dir}/node_modules/elysia/index.js`, "");
+      expect(notInstalled).toEqual({ ...(await run(`${dir}`, "build", flag, "main.ts")), exitCode: 0 });
+    });
+
+    test.each([
+      ["node_modules", "--minify", 1],
+      ["app/node_modules", "--minify", 1],
+      ["node_modules/.bun/node_modules", "--minify", 1],
+      ["node_modules/.pnpm/node_modules", "--keep-names", 1],
+      ["node_modules/.bun/elysia@1.0.0/node_modules", "--minify", 1],
+      ["node_modules/.pnpm/elysia@1.0.0/node_modules", "--minify", 1],
+      ["server/node_modules", "--target=bun", 1],
+      ["server/node_modules", "--target=bun --minify-whitespace --minify-identifiers", 1],
+      ["server/node_modules", "--minify", 2],
+    ])("in %s, %s parses %d time(s)", async (installedIn, flags, times) => {
+      using dir = tempDir("function-text", {
+        "app/main.ts": `import "../server/app.ts"; import { log } from "./macro.ts" with { type: "macro" }; use(log());`,
+        "app/macro.ts": `export const log = () => (console.error("parsed"), 1);`,
+        "server/app.ts": server,
+        "server/node_modules/elysia/index.js": library,
+        [`${installedIn}/elysia/index.js`]: library,
+      });
+      const { stderr, exitCode } = await run(`${dir}/app`, "build", ...flags.split(" "), "main.ts");
+      expect({ times: stderr.match(/^parsed$/gm)?.length, exitCode }).toEqual({ times, exitCode: 0 });
+    });
+
+    test("plugins are asked once", async () => {
+      const app = `${server} import "js"; import url from "file"; use(url);`;
+      using dir = tempDir("function-text", { ...files, "server/app.ts": app });
+      const script = `const seen = [];
+        function setup(build) {
+          build.onResolve({ filter: /./ }, ({ path }) => {
+            seen.push("resolve " + path);
+            if (path === "js" || path === "file") return { path, namespace: "virtual" };
+          });
+          build.onLoad({ filter: /./ }, ({ path }) => void seen.push(path));
+          build.onLoad({ filter: /./, namespace: "virtual" }, async ({ path, defer }) => {
+            seen.push(path);
+            await defer();
+            return { contents: ${JSON.stringify(hook)}, loader: path, warnings: [{ text: path }] };
+          });
+        }
+        const { logs, outputs } = await Bun.build({ entrypoints: ["./main.ts"], minify: true, plugins: [{ name: "a", setup }] });
+        console.log(JSON.stringify([seen.length, new Set(seen).size, logs.length, await outputs[0].text(), await outputs[1].text()]));`;
+      const { stdout, stderr } = await run(`${dir}`, "-e", script);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual([10, 10, 2, expect.stringContaining(kept), hook]);
+    });
+
     const transpile = (method: string) =>
       `await new Bun.Transpiler({ minify: true }).${method}(await Bun.file("external.ts").text())`;
+    const warning = `warn: "elysia" reads fn.toString(), but functions are rewritten in the files that are transpiled apart from`;
 
-    test.each(
-      [
-        ["build", "--minify", "--external=elysia", "external.ts"],
-        ["build", "--minify", "--no-bundle", "external.ts"],
-        ["-p", transpile("transformSync")],
-        ["-p", transpile("transform")],
-      ].map(args => [args]),
-    )("bun %j fails", async args => {
+    test.each(["transformSync", "transform"])("Bun.Transpiler warns in %s", async method => {
       using dir = tempDir("function-text", files);
-      const { stdout, stderr, exitCode } = await run(`${dir}`, ...args);
-      expect(stderr).toContain(`error: ${message}`);
-      expect(stderr).toContain(`note: Install "elysia" in or above the working directory`);
-      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+      expect(await run(`${dir}`, "-p", transpile(method))).toEqual({
+        stdout: expect.stringContaining(kept),
+        stderr: expect.stringContaining(warning),
+        exitCode: 0,
+      });
+    });
+
+    test("--no-bundle warns", async () => {
+      using dir = tempDir("function-text", files);
+      const result = await run(`${dir}`, "build", "--minify", "--no-bundle", "--outdir=out", "hook.ts", "external.ts");
+      expect(result).toMatchObject({ stderr: expect.stringContaining(warning), exitCode: 0 });
+      expect(await Bun.file(`${dir}/out/hook.js`).text()).toContain(kept);
+      expect(await Bun.file(`${dir}/out/external.js`).text()).toContain(kept);
+    });
+
+    test.each([
+      [{ elysia: "1" }, kept],
+      [{ server: "npm:elysia@1" }, kept],
+      [{ server: "npm:elysia" }, kept],
+      [{ "not-elysia": "npm:elysia-like@1" }, rewritten],
+    ])("the package.json lists %j", async (dependencies, text) => {
+      using dir = tempDir("function-text", { "hook.ts": hook, "package.json": JSON.stringify({ dependencies }) });
+      const result = await run(`${dir}`, "build", "--minify", "--no-bundle", "hook.ts");
+      expect(result).toEqual({ stdout: expect.stringContaining(text), stderr: "", exitCode: 0 });
     });
 
     test("Bun.Transpiler still scans", async () => {

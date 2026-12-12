@@ -1278,9 +1278,9 @@ void 0;
 
 ## Libraries that read function source
 
-Elysia decides how to call a handler from its `toString()`. If it is installed in a `node_modules` folder above an entry point or in or above the working directory, Bun leaves the branches, calls and dead code in functions as `bun run` has them, and does not inline across files. The output is slightly larger, and `--keep-names` skips the default values of a destructuring pattern in a function, and a function whose only use starts a `return`. HTML entry points do not count.
+Elysia decides how to call a handler from its `toString()`. If it is installed, or listed in a `package.json`, above an entry point or in or above the working directory, Bun leaves the branches, calls and dead code in functions as `bun run` has them, and does not inline across files. The output is slightly larger, and `--keep-names` skips the default values of a destructuring pattern in a function, and a function whose only use starts a `return`. HTML entry points do not count.
 
-When it is not installed there, code that uses Elysia fails to build with `--minify-syntax` or `--keep-names`: install it in one of those folders, even if it is external. Importing only its types or `t` does not count, and neither does code that only an HTML file imports. An optional `import()` that a bundle cannot resolve is a warning.
+A build with `--minify-syntax` or `--keep-names` that finds it anywhere else parses its files a second time, with the same result. Importing only its types or `t` does not count, and neither does code that only an HTML file imports. `--no-bundle` and `Bun.Transpiler` also warn, because they cannot see the files that you transpile separately.
 
 ## Keep Names
 

@@ -519,6 +519,7 @@ unsafe extern "C" fn Bun__JSThreads__setThreadAside(function: *const c_void) {
 pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
     let flags = [
         &vm.is_inside_deferred_task_queue,
+        &vm.deferred_task_called_js,
         &vm.suppress_microtask_drain,
         &vm.is_handling_uncaught_exception,
         &vm.is_in_on_resolve,

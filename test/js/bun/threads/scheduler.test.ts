@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -466,6 +466,129 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       );`;
     const { stdout, exitCode } = await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "2000" } });
     expect({ stdout, exitCode }).toEqual({ stdout: "true\n", exitCode: 0 });
+  });
+
+  describe.skipIf(!isLinux)("output that waits for another Thread", () => {
+    const setup = () => `
+      import { dlopen } from "bun:ffi";
+      import { openSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
+      const takes = (...args) => ({ args, returns: "i32" });
+      const libc = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        pipe: takes("ptr"),
+        dup2: takes("i32", "i32"),
+        socketpair: takes("i32", "i32", "i32", "ptr"),
+        send: takes("i32", "ptr", "usize", "i32"),
+        splice: takes("i32", "ptr", "i32", "ptr", "usize", "i32"),
+        unlockpt: takes("i32"),
+        ptsname: { args: ["i32"], returns: "cstring" },
+      }).symbols;
+      const pipe = new Int32Array(2), sockets = new Int32Array(2);
+      libc.pipe(pipe), libc.socketpair(1, 1, 0, sockets), libc.dup2(pipe[1], 2);
+      function read(fd, length) {
+        const bytes = Buffer.alloc(length);
+        for (let at = 0; at < length; ) at += readSync(fd, bytes, at, length - at);
+        return String(bytes);
+      }
+      const line = length => Buffer.alloc(length, "x").fill("\\n", length - 1);`;
+
+    test.each([
+      ["console.error()", 100, "console.error(String(bytes).trim())"],
+      ["process.stderr.write()", 100, "stream.write(bytes)"],
+      ["process.stderr.write() of more than fits", 200_000, "new Promise(done => stream.write(bytes, done))"],
+      ["Bun.write()", 100, "Bun.write(Bun.stderr, bytes)"],
+      ["flush() of a FileSink", 100, "sink.write(bytes), sink.flush()"],
+      ["a FileSink that flushes by itself", 100, "sink.write(bytes)"],
+      ["a FileSink with more than fits", 200_000, "sink.write(bytes)"],
+    ])("%s, while splice() has the mutex of the pipe", async (_, length, write) => {
+      const script = `${setup()}
+        const MSG_DONTWAIT = 64, bytes = line(${length}), stream = process.stderr;
+        let filler = 0;
+        for (let sent; (sent = libc.send(sockets[0], line(4096), 4096, MSG_DONTWAIT)) > 0; ) filler += sent;
+        writeSync(2, "x");
+        const results = all(
+          () => (go(1), until(3), bytes.buffer.transfer(0), read(sockets[1], filler + 1), read(sockets[1], ${length})),
+          () => {
+            const sink = Bun.stderr.writer();
+            // Until the main thread sleeps in splice().
+            for (until(2); !readFileSync("/proc/self/stat", "utf8").includes(") S "); );
+            return go(3), ${write};
+          },
+        );
+        until(1), go(2);
+        for (let left = ${length} + 1; left; ) left -= libc.splice(pipe[0], null, sockets[0], null, left, 0);
+        console.log((await results)[0] === String(line(${length})));`;
+      // The reader only runs when the writer lets it.
+      expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("true\n"));
+    });
+
+    test.each([
+      "console.clear()",
+      `expect(() => console.log("a", { [Bun.inspect.custom]() { throw new Error("b"); } })).toThrow("b")`,
+    ])("%s, behind a message that waits for room", async call => {
+      const script = `${setup()}
+        libc.dup2(1, 2), libc.dup2(pipe[1], 1);
+        await all(
+          () => (go(1), until(3), read(pipe[0], 199_999)),
+          () => (until(1), go(2), read(pipe[0], 1), go(3), ${call}),
+          () => (until(2), console.log(String(line(200_000)))),
+        );
+        console.error("done");`;
+      expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("done\n"));
+    });
+
+    test("console.clear() with colors, while the pipe is full", async () => {
+      const script = `${setup()}
+        const clear = "\\x1B[2J\\x1B[3J\\x1B[H";
+        const [got] = await all(
+          () => (go(1), until(3), read(pipe[0], 199_999 + clear.length)),
+          () => (until(1), go(2), read(pipe[0], 1), go(3), console.clear()),
+          () => (until(2), writeSync(2, line(200_000))),
+        );
+        console.log(String(got.includes(clear)));`;
+      const env = { BUN_JSC_jsThreadTimeSlice: "10000000", FORCE_COLOR: "1", NO_COLOR: undefined };
+      expect(await runScript(script, { env })).toEqual(prints("true\n"));
+    });
+
+    test("a Thread that waits for a terminal can be paused", async () => {
+      const result = await runScript(`${setup()}
+        const master = openSync("/dev/ptmx", "r+"), bytes = Buffer.alloc(200_000, "x"), text = String(bytes);
+        libc.unlockpt(master);
+        all(() => Bun.file(openSync(String(libc.ptsname(master)), "w")).writer().write(bytes));
+        const first = read(master, 1);
+        bytes.buffer.transfer(0), Bun.gc(true);
+        console.log(first + read(master, text.length - 1) === text);`);
+      expect(result).toEqual(prints("true\n"));
+    });
+
+    test("a FileSink of a terminal", async () => {
+      const result = await runScript(`${setup()}
+        const master = openSync("/dev/ptmx", "r+"), text = String(Buffer.alloc(200_000, "x"));
+        libc.unlockpt(master);
+        const terminal = openSync(String(libc.ptsname(master)), "w");
+        const [got] = await all(
+          () => (go(1), until(2), read(master, text.length)),
+          () => (until(1), go(2), Bun.file(terminal).writer().write(text)),
+        );
+        console.log(got === text);`);
+      expect(result).toEqual(prints("true\n"));
+    });
+
+    test.each(["pipe", "sockets"])("console.error() of many Threads takes few native threads: %s", async ends => {
+      const result = await runScript(`${setup()}
+        libc.dup2(${ends}[1], 2);
+        const count = 200, lines = Array.from({ length: count }, (_, i) => String(i).padEnd(9999, i + " "));
+        const helpers = () => readdirSync("/proc/self/task").length, started = { count: 0 };
+        const before = helpers();
+        await all(
+          () => {
+            go(1), until(2);
+            const added = helpers() - before, got = read(${ends}[0], count * 10_000).split("\\n");
+            console.log(added < count / 4, lines.every(line => got.includes(line)));
+          },
+          ...lines.map(line => () => (until(1), Atomics.add(started, "count", 1) === count - 1 && go(2), console.error(line))),
+        );`);
+      expect(result).toEqual(prints("true true\n"));
+    });
   });
 
   describe("a shared cache of SQLite", () => {

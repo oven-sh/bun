@@ -15,6 +15,7 @@ struct QueuedOutput : ThreadSafeRefCounted<QueuedOutput> {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(QueuedOutput);
 
     Vector<char> bytes;
+    // Null until the write returns: only its Thread can claim an event loop.
     RefPtr<const BunVmHandleRef> writer;
     const void* addressee { nullptr };
     size_t written { 0 };
@@ -39,6 +40,7 @@ JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject*, int fd, StandardO
 void writeAllToSharedStandardError(std::span<const char>);
 
 // BunProcess.cpp
+StandardOutputKind kindOfStandardOutput(JSC::VM&, int fd);
 int writeToStandardDescriptor(int descriptor, std::span<const char>);
 #if !OS(WINDOWS)
 bool waitUntilWritable(int descriptor);

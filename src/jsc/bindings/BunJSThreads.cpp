@@ -424,7 +424,7 @@ extern "C" bool Bun__JSThreads__sharesVM()
 
 extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*), bool isLikelyBrief)
 {
-    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }, isLikelyBrief ? 5_ms : 0_ms))
+    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }, isLikelyBrief ? Bun::patienceWithBriefCall : 0_ms))
         Bun__JSThreads__runBlocking(function, call);
 }
 

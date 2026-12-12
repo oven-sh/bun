@@ -25,6 +25,114 @@ test("random operations race", async () => {
   expect(exitCode).toBe(0);
 }, 120_000);
 
+describe("rare paths of owners and bursts", () => {
+  const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });
+
+  async function runWithTimeLimit(text: string, env = {}) {
+    using dir = tempDir("threads-compiled-races", { "races.js": text });
+    const executable = join(String(dir), isWindows ? "races.exe" : "races");
+    const source = join(String(dir), "races.js");
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+    await using proc = Bun.spawn({
+      cmd: [executable],
+      env: { ...bunEnv, ...env },
+      stderr: "pipe",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+  }
+
+  test("a list that all threads read is spread in one step", async () => {
+    const result = await runWithTimeLimit(`
+      const state = new Int32Array(2), source = [];
+      for (let i = 0; i < 20; i++) source.push(0);
+      let published = [0];
+      const readers = [0, 1].map(() => new Thread(() => {
+        let torn = 0;
+        while (!Atomics.load(state, 0)) {
+          // Behind the branch the literal counts as shared too.
+          const copy = [...source, Atomics.add(state, 1, 1) < 0 ? 1 : published.indexOf(-1), ...source];
+          published = copy;
+          if (copy.length !== 41 || copy[0] !== copy[19] || copy[21] !== copy[40]) torn++;
+        }
+        return torn;
+      }));
+      for (let round = 0; round < 10; round++) {
+        // Reads with no write in between give it the shared tag.
+        for (Atomics.store(state, 1, 0); Atomics.load(state, 1) < 2000; );
+        for (let i = 0; Atomics.load(state, 1) < 4000 && i < 20000; i++) source.fill(i);
+      }
+      Atomics.store(state, 0, 1);
+      console.log(readers[0].join() + readers[1].join());
+    `);
+    expect(result).toEqual(printing("0"));
+  }, 120_000);
+
+  test("the owner of a list waits for another thread's loop before it changes the storage", async () => {
+    const result = await runWithTimeLimit(`
+      const options = JSON.parse('{"step":1}'), box = structuredClone({});
+      box.lend = (list, options, n) => { for (let i = 0; i < n; i++) list[i & 7] = (list[i & 7] + options.step) | 0; };
+      box.hold = (list, n) => { for (let i = 0; i < n; i++) list[i & 7] = (list[i & 7] + 1) | 0; };
+      const sums = new Set(), idle = new Int32Array(1);
+      // With the owner's test of the lock bits removed, the first 34 rounds still pass.
+      for (let round = 0; round < 100; round++) {
+        const list = [];
+        for (let i = 0; i < 9; i++) list.push(0);
+        // Its pause sets the shared bit and leaves the tag, so the other loop takes no tag off.
+        box.lend(list, options, 8000);
+        const thread = new Thread(() => box.hold(list, 400000));
+        while (list[0] === 1000) Atomics.load(idle, 0);
+        if (round & 1) list[8] = 0.5;
+        else for (let i = 0; i < 50; i++) list.push(0);
+        thread.join();
+        sums.add(list.slice(0, 9).join() + " of " + list.length);
+      }
+      console.log([...sums].join("; "));
+    `);
+    const counters = Array(8).fill(51000);
+    expect(result).toEqual(printing(`${counters},0 of 59; ${counters},0.5 of 9`));
+  }, 120_000);
+
+  test("a spread that is too long for its stub lets go of the lock", async () => {
+    const result = await runWithTimeLimit(`
+      const source = Array.from({ length: 100 }, (_, i) => i), target = [];
+      function work() {
+        for (let i = 0; i < 500; i++) {
+          source[0] = i;
+          const own = [i, ...source];
+          target.push(...own);
+        }
+      }
+      const thread = new Thread(work);
+      work();
+      thread.join();
+      console.log(target.length, target.findIndex((x, i) => (i % 101 < 2 ? !(x < 500) : x !== (i % 101) - 1)));
+    `);
+    expect(result).toEqual(printing("101000 -1"));
+  }, 120_000);
+
+  test("a Worker ends that had more VMs than there are tags", async () => {
+    // There are 92 tags, and up to one VM for each core.
+    const result = await runWithTimeLimit(
+      `
+      if (Bun.isMainThread) {
+        new Worker(import.meta.url).addEventListener("close", event => console.log("closed", event.code));
+      } else {
+        const started = new Int32Array(1);
+        const threads = Array.from({ length: 100 }, () => new Thread(() => {
+          for (Atomics.add(started, 0, 1); Atomics.load(started, 0) < 100; ) Bun.sleepSync(1);
+        }));
+        for (const thread of threads) thread.join();
+      }
+    `,
+      { WTF_numberOfProcessorCores: "110", BUN_JSC_jsThreadCarriers: undefined },
+    );
+    expect(result).toEqual(printing("closed 0"));
+  }, 120_000);
+});
+
 test("threads read the stacks of errors that another has made", async () => {
   const result = await compileAndRun(String.raw`
     const inner = [n => new Error("a" + n), n => [n].map(m => new TypeError("b" + m))[0], n => new AggregateError([n])];

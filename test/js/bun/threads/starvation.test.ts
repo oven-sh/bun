@@ -67,3 +67,75 @@ test.concurrent.skipIf(isWindows)("waiting Threads leave the program its file de
     await run(["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", bunExe(), "--useJSThreads", "-e", source]),
   ).toEqual(done);
 });
+
+const countIn = (log: string, what: string) =>
+  Number(
+    log
+      .match(new RegExp(`(\\d+) ${what}`, "g"))
+      ?.at(-1)
+      ?.split(" ")[0],
+  );
+
+test.concurrent("nobody spins for work while long-running Threads use every core", async () => {
+  const source = `
+    const state = { isOver: 0, isOld: 0 };
+    new Thread(() => {
+      for (const start = performance.now(); !Atomics.load(state, "isOver"); )
+        if (performance.now() - start > 150 && !Atomics.exchange(state, "isOld", 1)) Atomics.notify(state, "isOld");
+    });
+    Atomics.wait(state, "isOld", 0);
+    for (let i = 0; i < 100; i++) Atomics.wait(state, "isOver", 0, 1);
+    Atomics.store(state, "isOver", 1);`;
+  const env = { WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadsKeptApart: "16", BUN_JSC_logJSThreadScheduler: "1" };
+  const { stderr, exitCode } = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(countIn(stderr, "spins")).toBeLessThan(50);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("a Thread that joins its children in order is left the next of them", async () => {
+  const source = `
+    const state = { step: 0, first: 0 };
+    new Thread(() => {
+      const oldest = new Thread(() => {
+        Atomics.store(state, "step", 1);
+        Atomics.notify(state, "step");
+        while (Atomics.load(state, "step") < 2);
+        for (const end = performance.now() + 10; performance.now() < end; );
+        Atomics.wait(state, "first", 0);
+      });
+      for (const i of [1, 2, 3]) new Thread(() => (Atomics.compareExchange(state, "first", 0, i), Atomics.notify(state, "first")));
+      Atomics.wait(state, "step", 0);
+      Atomics.store(state, "step", 2);
+      oldest.join();
+    }).join();
+    console.log(state.first);`;
+  const env = {
+    BUN_JSC_jsThreadCarriers: "1",
+    BUN_JSC_jsThreadsKeptApart: "16",
+    BUN_JSC_jsThreadTimeSlice: "60000000",
+  };
+  // Nothing tells the oldest that its parent has got into join(), so an attempt can come too early. Stealing in order always gives 1.
+  let result;
+  for (let attempts = 10; attempts-- && (!result || result.stdout === "1\n");)
+    result = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(result).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("waiters of one VM go on in their order, with a timeout or without", async () => {
+  const source = `
+    const [state, order] = [{ waiting: 0, gate: 0 }, []];
+    const wait = () => {
+      const place = Atomics.add(state, "waiting", 1);
+      if (place === 5) return void Atomics.notify(state, "gate");
+      Atomics.wait(state, "gate", 0, place === 2 ? 1e9 : Infinity);
+      order.push(place);
+    };
+    await Promise.all(Array.from({ length: 6 }, () => new Thread(wait).asyncJoin()));
+    console.log(order.join());`;
+  const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_maxJSThreads: "1", BUN_JSC_jsThreadTimeSlice: "60000000" };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual({
+    stdout: "0,1,2,3,4\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

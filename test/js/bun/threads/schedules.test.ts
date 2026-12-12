@@ -23,8 +23,7 @@ const compiledWithEverythingShared = (file: string) => compiled(file, "--aot-tes
 
 const fixtures: Record<string, Fixture> = {
   "interrupted-reads-fixture.js": { ways: [interpreted, compiled] },
-  // A loop that has been preempted goes on in its generic copy.
-  "compiled-arrays-fixture.js": { env: { SCALE: "0.2" }, tooSlow: { "preempted": ["views"] } },
+  "compiled-arrays-fixture.js": { env: { SCALE: "0.2" } },
   "compiled-ordering-fixture.js": {
     ways: [compiledWithEverythingShared],
     args: ["100"],

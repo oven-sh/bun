@@ -73,6 +73,31 @@ describe.each([
   });
 });
 
+describe("a preempted loop", () => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-preempted-loops", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const source = join(import.meta.dir, "compiled-preempted-loops-fixture.js");
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test.concurrent.each(["growth", "shrinking", "kind", "hole", "resize", "detach", "stores"])(
+    "stays in its typed copy until another Thread of the VM changes what it reads: %s",
+    async name => {
+      const env = { ...preemptedOnOneVM, BUN_JSC_jsThreadTimeSlice: "200", BUN_JSC_logJSThreadScheduler: "1" };
+      const { stdout, stderr, exitCode } = await runWith(env, executable, name);
+      expect(stdout).toBe("ok\n");
+      expect(Number(/(\d+) bursts resumed/.exec(stderr)?.[1])).toBeGreaterThan(10);
+      expect(exitCode).toBe(0);
+    },
+  );
+});
+
 test("a call of a method that is assigned to a prototype is compiled once", async () => {
   const source = (calls: number) => `
     function Counter() {

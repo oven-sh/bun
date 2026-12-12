@@ -1240,6 +1240,8 @@ pub(crate) fn scan_imports_and_exports(
                                     && uses.ast_flags[other_id]
                                         .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)))
                             && output_format != Format::InternalBakeDev
+                            && input_files[other_id].path.namespace
+                                != crate::resolve_import::DISABLED_NAMESPACE
                         {
                             ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                 .flags

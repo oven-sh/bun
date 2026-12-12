@@ -212,6 +212,9 @@ pub(crate) fn generate_code_for_lazy_export(
                 )?;
             }
         }
+        // Unlike in esbuild it has no default export, which code tests for.
+        _ if all_sources[source_index as usize].path.namespace
+            == crate::resolve_import::DISABLED_NAMESPACE => {}
         _ => {
             // Otherwise, generate ES6 export statements. These are added as additional
             // parts so they can be tree shaken individually.

@@ -367,7 +367,7 @@ describe("bundler", () => {
           import dual from "dual"
           import * as star from "./star.js"
           import "./style.css"
-          console.log(JSON.stringify([file, name, missing, dual, star, require("fs"), require("./node.js") === file]))
+          console.log(JSON.stringify([file, name, missing, dual, star, require("fs"), require("./node.js"), file ? file.f() : 0]))
           import("./lazy.js").then(lazy => console.log(JSON.stringify(lazy)))
         `,
         "/star.js": `export * from "./node.js"; export * from "fs"; export { a as b } from "missing"; export const own = 1`,
@@ -383,7 +383,7 @@ describe("bundler", () => {
       ...options,
       outdir: "/out",
       bundleWarnings: {},
-      run: { stdout: `[{},null,{"default":{}},{},{"own":1},{},true]\n{"default":{}}` },
+      run: { stdout: `[null,null,{},null,{"own":1},{},{},0]\n{}` },
     });
     itBundled(`packagejson/BrowserDisabledBehindExportStar${name}`, {
       files: {

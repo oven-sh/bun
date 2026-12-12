@@ -3045,7 +3045,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             // ESM exports
             && !flags.contains(AstFlags::USES_EXPORT_KEYWORD)
             // SAFETY: `alias` is an arena `*const [u8]` valid for the link pass.
-            && alias.map(|a| a.slice() != b"default").unwrap_or(true)
+            && (alias.is_none_or(|a| a.slice() != b"default")
+                || self.get_source(other_id).path.namespace == crate::resolve_import::DISABLED_NAMESPACE)
             // CommonJS exports
             && (!flags.intersects(AstFlags::USES_EXPORTS_REF | AstFlags::USES_MODULE_REF)
                 || self.bundle.graph.input_files.items_loader()[other_id as usize] == Loader::Empty)

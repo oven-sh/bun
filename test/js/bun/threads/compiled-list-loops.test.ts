@@ -109,3 +109,29 @@ test("a call of a method that is assigned to a prototype is compiled once", asyn
   );
   expect(many - few).toBeLessThan(256 * 1024);
 }, 120_000);
+
+test("a loop behind a yield reads a property of an unknown object", async () => {
+  using dir = tempDir("threads-loop-behind-yield", {
+    "main.js": `
+      async function* sums(options, list) {
+        for (let round = 0; round < 2; round++) {
+          yield round;
+          let sum = 0;
+          for (const element of list) sum += element * options.scale;
+          yield sum;
+        }
+      }
+      const options = new WeakRef([JSON.parse("{}")]).deref()[process.argv.length ? 0 : "x"];
+      const list = (globalThis.list = Array.from({ length: 100_000 }, (_, i) => i & 7));
+      const thread = new Thread(() => {
+        list[0] = 0;
+        options.scale = 2;
+        return Array.fromAsync(sums(options, list));
+      });
+      console.log((await thread.asyncJoin()).join());`,
+  });
+  const executable = join(String(dir), "main.exe");
+  const build = await run(bunExe(), "compile", join(String(dir), "main.js"), "--outfile", executable);
+  expect(build).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual({ stdout: "0,700000,1,700000\n", stderr: "", exitCode: 0 });
+}, 120_000);

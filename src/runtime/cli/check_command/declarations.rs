@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use bstr::BStr;
 use bun_bundler::options::{DeclaredExports, TypeChecked};
 use bun_core::fmt::format_json_string_utf8;
-use bun_core::strings::contains_char;
 use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
 use bun_sema::check::{Checker, ExportKind};
@@ -162,6 +161,7 @@ fn emit_declarations(
         loaders,
         entry_points,
         sources,
+        values,
         completion: _,
         outdir,
         root_dir,
@@ -177,25 +177,27 @@ fn emit_declarations(
         }
         (path, text)
     });
-    let mut sources: Vec<(&[u8], &[u8])> = sources.collect();
+    let sources: Vec<(&[u8], &[u8])> = sources.collect();
     let is_source = |path: &&[u8]| {
-        has_types_with(&by_extension, path)
-            || script_kinds.iter().any(|it| it.0 == **path)
-            || path.ends_with(b".json") && (cfg!(windows) || !contains_char(path, b'\\'))
+        has_types_with(&by_extension, path) || script_kinds.iter().any(|it| it.0 == **path)
     };
     let paths: Vec<Vec<u8>> = (entry_points.filter(is_source))
         .map(<[u8]>::to_vec)
         .collect();
-    if paths.is_empty() {
+    let values: Vec<_> = values.iter().filter(|it| !is_source(&it.0)).collect();
+    if paths.is_empty() && values.is_empty() {
         return true;
     }
-    if !check_entry_point_dirs(cwd, &paths, log) {
+    if !paths.is_empty() && !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
-    let mut entry_points: Vec<EntryPoint> = (paths.into_iter())
-        .map(|as_written| EntryPoint {
+    let is_only = paths.len() == 1;
+    let mut entry_points: Vec<EntryPoint> = (paths.into_iter().map(|it| (it, false)))
+        .chain(values.iter().map(|it| (it.0.to_vec(), true)))
+        .map(|(as_written, is_value)| EntryPoint {
             source: Path::resolve(&[cwd, &as_written]).to_vec(),
             as_written,
+            is_value,
             hand_written: None,
             specifiers: Vec::new(),
         })
@@ -208,11 +210,7 @@ fn emit_declarations(
     } else {
         &LIBS_WITHOUT_CONFIGURATION
     };
-    let json = match entry_points.iter().any(EntryPoint::is_json) {
-        true => &[&b"--resolveJsonModule"[..]][..],
-        false => &[],
-    };
-    let command_line = bun_sema_driver::parse_command_line(&[&flags, libs, json].concat(), cwd);
+    let command_line = bun_sema_driver::parse_command_line(&[&flags, libs].concat(), cwd);
 
     let build_files = build_files(
         cwd,
@@ -221,11 +219,10 @@ fn emit_declarations(
         &mut sources.iter().map(|it| it.0),
     );
     let written = (!outdir.is_empty()).then(|| from_native(&Path::resolve(&[cwd, outdir])));
-    let is_only = entry_points.len() == 1;
     let types_named_for = |source: &[u8]| {
         let root_dir = root_dir.filter(|_| is_javascript(source))?;
         let in_root = bun_paths::strip_prefix(source, root_dir).map(bun_paths::to_portable);
-        // As in `find_exported_files`.
+        // As in `find_exported_files`, but `main` is not built from data.
         let published = match is_only {
             true => Some(b".".to_vec()),
             false => in_root.as_deref().map(subpath_named_after),
@@ -238,24 +235,11 @@ fn emit_declarations(
     for it in &mut entry_points {
         let (specifiers, named) = types_named_for(&it.source).unwrap_or_default();
         it.specifiers = specifiers;
-        it.hand_written = match it.is_json() {
-            true => Some([&it.source[..], b".d.cts"].concat()),
-            false => (declaration_file_beside(&it.source).into_iter().chain(named))
-                .map(|it| bundler_path(&from_native(&it)))
-                .find(|path| bun_sys::exists(path) && outdir.path_of(path).is_none()),
-        };
+        it.hand_written = (it.declaration_files_beside().into_iter().chain(named))
+            .map(|it| bundler_path(&from_native(&it)))
+            .find(|path| bun_sys::exists(path) && outdir.path_of(path).is_none());
     }
     let bundled: BTreeSet<&[u8]> = sources.iter().map(|it| it.0).collect();
-    // The check only emits for code.
-    let imports_of_json: Vec<(&[u8], Vec<u8>)> = (entry_points.iter().filter(|it| it.is_json()))
-        .filter_map(|it| {
-            let name = [b"./", bun_paths::basename(&it.source)].concat();
-            let name = format_json_string_utf8(&name, Default::default());
-            let text = format!("import value = require({name});\nexport = value;\n");
-            Some((it.hand_written.as_deref()?, text.into_bytes()))
-        })
-        .collect();
-    sources.extend(imports_of_json.iter().map(|it| (it.0, &it.1[..])));
 
     // A task of the checker can run again: the last time counts.
     let emitted: Guarded<BTreeMap<Vec<u8>, Emitted>> = Guarded::new(BTreeMap::new());
@@ -307,7 +291,10 @@ fn emit_declarations(
         let provided = Provided {
             already_read: already_read(cwd, &mut sources.iter().copied()),
             content_mapper_transport: content_mapper_transport(content_mappers.cloned()),
-            build_files: build_files.clone(),
+            build_files: BuildFiles {
+                publishes_types: true,
+                ..build_files.clone()
+            },
             ..Default::default()
         };
         let provided = with_pages(cwd, provided);
@@ -339,15 +326,17 @@ fn emit_declarations(
     };
 
     let hand_written = entry_points.iter().filter_map(|it| it.hand_written.clone());
-    let roots: Vec<Vec<u8>> = (entry_points.iter().filter(|it| !it.is_json()))
+    let roots: Vec<Vec<u8>> = (entry_points.iter().filter(|it| !it.is_value))
         .map(|it| it.as_written.clone())
         .chain(hand_written)
         .collect();
     let module_types = NotedModuleTypes::default();
-    let report = check(tsconfig, &roots, Some(&module_types));
-    add_to_log(&report, log);
-    if !report.is_ok() {
-        return false;
+    if !roots.is_empty() {
+        let report = check(tsconfig, &roots, Some(&module_types));
+        add_to_log(&report, log);
+        if !report.is_ok() {
+            return false;
+        }
     }
     // The check follows imports, and the type of a global can be declared in a file that no import leads to.
     let imported: BTreeSet<Vec<u8>> = emitted.lock().keys().cloned().collect();
@@ -373,20 +362,31 @@ fn emit_declarations(
     }
     *MODULE_TYPES.lock() = module_types;
     let mut files: Vec<DeclarationFile> = Vec::with_capacity(emitted.len());
-    let mut described = std::mem::take(&mut *described.lock());
     for (path, Emitted { mut file, .. }) in emitted {
         file.is_in_bundle = bundled.contains(&file.source[..]);
         if file.origin == Origin::Imported && !imported.contains(&path) {
             file.origin = Origin::NamedByTypes;
         }
-        let json = (imports_of_json.iter().any(|it| it.0 == file.source))
-            .then(|| described.get_mut(file.imported_sources().next()?));
-        match json.flatten() {
-            Some(it) => (it.entry_points, it.exports) = (file.entry_points, file.exports),
-            None => files.push(file),
+        files.push(file);
+    }
+    files.extend(std::mem::take(&mut *described.lock()).into_values());
+    for inferred in describe_values(cwd, &values) {
+        let source = &inferred.entry_points[0];
+        let imported = [source, &b".ts"[..]].concat();
+        let is_imported = |it: &&mut DeclarationFile| {
+            it.source == imported && matches!(it.origin, Origin::Described(_))
+        };
+        if let Some(it) = files.iter_mut().find(|it| it.entry_points.contains(source)) {
+            // The default export of data is all of it.
+            let names = inferred.exports.into_iter().map(|it| it.0);
+            let names = names.filter(|it| it != b"default");
+            it.assigned = it.has_default_export().then(|| names.collect());
+        } else if let Some(it) = files.iter_mut().find(is_imported) {
+            (it.entry_points, it.exports) = (inferred.entry_points, inferred.exports);
+        } else {
+            files.push(inferred);
         }
     }
-    files.extend(described.into_values());
     for file in &files {
         let names = |is_meant: fn(ExportKind) -> bool| {
             (file.exports.iter().filter(move |it| is_meant(it.1))).map(|it| &it.0)
@@ -412,6 +412,8 @@ fn emit_declarations(
 struct EntryPoint {
     as_written: Vec<u8>,
     source: Vec<u8>,
+    /// One of `TypeChecked::values`.
+    is_value: bool,
     /// The declaration file that has its types.
     hand_written: Option<Vec<u8>>,
     /// What can import it from its package. Empty unless it's JavaScript that is bundled.
@@ -419,18 +421,82 @@ struct EntryPoint {
 }
 
 impl EntryPoint {
-    fn is_json(&self) -> bool {
-        self.source.ends_with(b".json")
+    fn declaration_files_beside(&self) -> Vec<Vec<u8>> {
+        if !self.is_value {
+            return Vec::from_iter(declaration_file_beside(&self.source));
+        }
+        let extension = bun_paths::extension(&self.source);
+        let stem = &self.source[..self.source.len() - extension.len()];
+        vec![
+            [stem, b".d", extension, b".ts"].concat(),
+            [stem, extension, b".d.ts"].concat(),
+        ]
     }
 
     fn has_types_in(&self, path: &[u8], checker: &Checker<'_, '_>) -> bool {
         // `index.d.ts` can be where the project has its globals.
         let hand_written = (self.hand_written.as_ref()).filter(|it| {
             checker.is_module_at(&from_native(it))
-                || !checker.has_exports_at(&from_native(&self.source))
+                || !self.is_value && !checker.has_exports_at(&from_native(&self.source))
         });
-        hand_written.unwrap_or(&self.source) == path
+        // A content mapper can make a source of data.
+        let source = (!self.is_value).then_some(&self.source);
+        hand_written.or(source).is_some_and(|it| it == path)
     }
+}
+
+/// The checker only reads a value from JSON, and only emits for code. These files have their own project, so that the
+/// options of the other one stay as they are.
+fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationFile> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let path = |name: &str| Path::from_parts(&[cwd, b".bun-values", name.as_bytes()]).to_vec();
+    let options =
+        r#"{"compilerOptions":{"strict":true,"module":"preserve","lib":["es5"],"types":[]}}"#;
+    let (project, mut roots) = (path("tsconfig.json"), Vec::new());
+    let mut files = vec![(project.clone(), options.as_bytes().to_vec())];
+    for (index, (_, json)) in values.iter().enumerate() {
+        let text = format!("import value = require(\"./{index}.json\");\nexport = value;\n");
+        roots.push(path(&format!("{index}.d.cts")));
+        files.push((roots[index].clone(), text.into_bytes()));
+        files.push((path(&format!("{index}.json")), json.clone()));
+    }
+    let found = Guarded::new(BTreeMap::new());
+    let describe_value = |checker: &mut Checker<'_, '_>, file: FileId| {
+        let index = (roots.iter()).position(|it| from_native(it) == checker.file_path(file))?;
+        let imports = resolve_imports(checker, file, checker.file_text(file)?, &|_| None).imports;
+        let Target::Described(json, what @ Described::Json(_)) = &imports.first()?.target else {
+            return None;
+        };
+        let declarations = describe(checker, file, (json, *what), &|_| None)?;
+        let source = Path::resolve(&[cwd, values[index].0]).to_vec();
+        // There can be an `a.yaml.ts`.
+        let unique = [&source[..], b"*.ts"].concat();
+        let mut types = DeclarationFile::new(unique, declarations, Origin::Described(*what));
+        types.entry_points.push(source);
+        types.exports = checker.declared_exports(file);
+        found.lock().insert(index, types)
+    };
+    let paths = Paths::EntryPoints(Entries {
+        paths: &roots,
+        ..Default::default()
+    });
+    let request = Request {
+        plan_options: PlanOptions {
+            after_file_only_for_checked_files: true,
+            skips_file_diagnostics: true,
+            ..Default::default()
+        },
+        after_file: Some(&|checker, file| drop(describe_value(checker, file))),
+        ..request(cwd, Some(&project), &paths, &[], 0, None)
+    };
+    let provided = Provided {
+        already_read: already_read(cwd, &mut files.iter().map(|it| (&it.0[..], &it.1[..]))),
+        ..Default::default()
+    };
+    bun_sema_driver::check_provided_then(&request, provided, drop);
+    std::mem::take(&mut *found.lock()).into_values().collect()
 }
 
 /// The sources that the types of the entry points lead to.
@@ -498,6 +564,7 @@ pub(super) fn build_files(
             .collect(),
         inputs,
         packages,
+        ..Default::default()
     }
 }
 

@@ -28,7 +28,7 @@
 #     v4: anything?ResultOfUnknownCallee @JSValue = CallList v2, -, v3 traits=[mayThrow, mayThrowByRule, mayCollect, mayCallUnknownCode, mayBeTerminated, mayWriteObservableState, mayTouchMemory, mayWriteOutsideObjects]
 #     v5: i32 @Int32 = CallDirect v4, v0 function=f2 traits=[mayThrow, mayThrowByRule, mayCollect, mayCallUnknownCode, mayBeTerminated, mayWriteObservableState, mayTouchMemory, mayWriteOutsideObjects]
 #     v6: i32 @JSValue = Box v5
-#     v7: i32 @Double = Unbox v6
+#     v7: i32 @Int64 = Unbox v6
 #     Return v7
 # }
 # -- end of code

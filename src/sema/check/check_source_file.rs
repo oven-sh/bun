@@ -77,7 +77,7 @@ impl<'s> Checker<'_, 's> {
         self.order_dependent.clear();
         self.unions_awaited.clear();
         self.cycles_met.clear();
-        self.clones_created.get_mut().clear();
+        self.clones_created.clear();
         self.exporting_modules_built = None;
         self.nodes_deferred_in_earlier_files.clear();
         self.has_uncommitted_measurement_cycle = false;

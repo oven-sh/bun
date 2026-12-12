@@ -452,7 +452,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
-    fn is_in_loop(&self, expression: ExprId) -> bool {
+    pub(super) fn is_in_loop(&self, expression: ExprId) -> bool {
         let hir = self.hir;
         let mut node = hir.node(expression);
         loop {

@@ -115,16 +115,16 @@ impl Finder<'_, '_> {
             if branch == no
                 && names.is_none()
                 && self.can_lose_else(statement, yes)
-                && let Some((start, end)) = else_of_dead_branch(hir, yes, no)
+                && let Some(gone) = else_of_dead_branch(hir, yes, no)
             {
-                self.leave_out(start, end);
+                self.leave_out(gone.start, gone.end);
                 continue;
             }
             let declaration = names.map_or(Vec::new(), |names| {
                 let names: Vec<&[u8]> = names.iter().map(|&name| self.atoms.bytes(name)).collect();
                 [b"var ", &names.join(&b", "[..])[..]].concat()
             });
-            let Some((start, end)) = inside_of_dead_branch(hir, branch) else {
+            let Some(inside) = inside_of_dead_branch(hir, branch) else {
                 continue;
             };
             let declaration = match hir[branch].kind {
@@ -133,8 +133,8 @@ impl Finder<'_, '_> {
                 }
                 _ => declaration,
             };
-            self.replace(start, start, declaration.into_boxed_slice());
-            self.leave_out(start, end);
+            self.replace(inside.start, inside.start, declaration.into_boxed_slice());
+            self.leave_out(inside.start, inside.end);
         }
     }
 

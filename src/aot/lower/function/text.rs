@@ -7,7 +7,7 @@ use bun_sema::erasure::{
 };
 use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{
-    BinOp, ExprId, ExprKind, File, FnBody, FnId, PropKind, StmtId, StmtKind, end_of_expr,
+    BinOp, ExprId, ExprKind, File, FnBody, FnId, PropKind, Stmt, StmtId, StmtKind, end_of_expr,
     find_transpiled_mark, start_of,
 };
 use bun_sema::module_format::list_this_of_file;
@@ -170,7 +170,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 not_evaluated.extend(operands);
                 continue;
             }
-            let Some((start, end)) = text_range_of_statement(hir, id) else {
+            let Some(SourceRange { start, end }) = text_range_of_statement(hir, id) else {
                 continue;
             };
             left_out.push((start, end));
@@ -495,27 +495,31 @@ pub(super) fn follows_keyword(hir: &File<'_>, start: u32) -> bool {
 }
 
 /// A statement without text has an empty range: what the parser or a loader added. Not told apart: output of the React Compiler that has the range of an expression.
-fn text_range_of_statement(hir: &File<'_>, statement: StmtId) -> Option<(u32, u32)> {
-    let written = hir[statement];
-    (written.start < written.loc.end).then_some((written.start, written.loc.end))
+fn text_range_of_statement(hir: &File<'_>, statement: StmtId) -> Option<SourceRange> {
+    let Stmt { start, loc, .. } = hir[statement];
+    (start < loc.end).then_some(SourceRange {
+        start,
+        end: loc.end,
+    })
 }
 
 pub(super) fn last_byte_of_statement(hir: &File<'_>, statement: StmtId) -> Option<u8> {
-    let (_, end) = text_range_of_statement(hir, statement)?;
-    hir.text.get(end as usize - 1).copied()
+    let text = text_range_of_statement(hir, statement)?;
+    hir.text.get(text.end as usize - 1).copied()
 }
 
 /// What is left out of a branch that never runs: the inside of a block, or another statement up to its `;`. The printer of whole functions finds the branch by this range.
 pub(in crate::lower) fn inside_of_dead_branch(
     hir: &File<'_>,
     branch: StmtId,
-) -> Option<(u32, u32)> {
-    let (start, end) = text_range_of_statement(hir, branch)?;
-    match hir[branch].kind {
-        StmtKind::Block(_) => Some((start + 1, end - 1)),
-        _ if last_byte_of_statement(hir, branch) == Some(b';') => Some((start, end - 1)),
-        _ => None,
-    }
+) -> Option<SourceRange> {
+    let SourceRange { start, end } = text_range_of_statement(hir, branch)?;
+    let (start, end) = match hir[branch].kind {
+        StmtKind::Block(_) => (start + 1, end - 1),
+        _ if last_byte_of_statement(hir, branch) == Some(b';') => (start, end - 1),
+        _ => return None,
+    };
+    Some(SourceRange { start, end })
 }
 
 /// What is left out where the `else` of an `if` never runs and goes: from the end of the other branch to its own end.
@@ -523,10 +527,15 @@ pub(in crate::lower) fn else_of_dead_branch(
     hir: &File<'_>,
     yes: StmtId,
     no: StmtId,
-) -> Option<(u32, u32)> {
-    let (_, end_of_yes) = text_range_of_statement(hir, yes)?;
-    let (start_of_no, end_of_no) = text_range_of_statement(hir, no)?;
-    (end_of_yes <= start_of_no).then_some((end_of_yes, end_of_no))
+) -> Option<SourceRange> {
+    let (yes, no) = (
+        text_range_of_statement(hir, yes)?,
+        text_range_of_statement(hir, no)?,
+    );
+    (yes.end <= no.start).then_some(SourceRange {
+        start: yes.end,
+        end: no.end,
+    })
 }
 
 pub(in crate::lower) fn print_number(number: f64, is_followed_by_dot: bool) -> Vec<u8> {
@@ -560,7 +569,7 @@ pub(in crate::lower) fn print_string(text: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use bun_sema::hir::{FileBuilder, IdList, Stmt, TextRange};
+    use bun_sema::hir::{FileBuilder, IdList, TextRange};
     use bun_sema::session::Session;
 
     use super::*;
@@ -585,21 +594,20 @@ mod tests {
         let made = [(0, at(0, 0)), (1, at(1, 1)), (5, TextRange::default())];
         let made = made.map(|(start, loc)| [add(block, start, loc), add(other, start, loc)]);
         let (hir, _) = file.into_arena(session.arena(), &session);
+        let pair = |range: Option<SourceRange>| range.map(|range| (range.start, range.end));
         let ask = |statement: StmtId| {
             let last = last_byte_of_statement(&hir, statement);
-            (last, inside_of_dead_branch(&hir, statement))
+            (last, pair(inside_of_dead_branch(&hir, statement)))
         };
+        let ask_else = |yes: StmtId, no: StmtId| pair(else_of_dead_branch(&hir, yes, no));
         assert_eq!(ask(written[0]), (Some(b'}'), Some((2, 4))));
         assert_eq!(ask(written[1]), (Some(b';'), Some((2, 3))));
         assert_eq!(ask(written[2]), (Some(b'b'), None));
-        assert_eq!(
-            else_of_dead_branch(&hir, written[1], written[2]),
-            Some((4, 6))
-        );
+        assert_eq!(ask_else(written[1], written[2]), Some((4, 6)));
         for &statement in made.as_flattened() {
             assert_eq!(ask(statement), (None, None));
-            assert_eq!(else_of_dead_branch(&hir, written[1], statement), None);
-            assert_eq!(else_of_dead_branch(&hir, statement, written[2]), None);
+            assert_eq!(ask_else(written[1], statement), None);
+            assert_eq!(ask_else(statement, written[2]), None);
         }
     }
 }

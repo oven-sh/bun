@@ -141,7 +141,7 @@ impl Printer<'_, '_, '_, '_, '_> {
 impl<'f> Printer<'f, '_, '_, '_, '_> {
     /// Finds what Bun leaves of a branch that never runs: the declaration of its variables.
     fn find_rest_of_dead_branch(&mut self, branch: StmtId) -> Option<&'f [u8]> {
-        let (start, end) = inside_of_dead_branch(self.file.hir, branch)?;
+        let SourceRange { start, end } = inside_of_dead_branch(self.file.hir, branch)?;
         if !self.is_left_out(start, end) {
             return None;
         }
@@ -629,7 +629,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             _ => false,
         };
         let is_left_out = else_of_dead_branch(hir, yes, no)
-            .is_some_and(|(start, end)| self.is_left_out(start, end));
+            .is_some_and(|gone| self.is_left_out(gone.start, gone.end));
         (!is_empty && !is_left_out).then_some(no)
     }
 
@@ -661,9 +661,9 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.head(b"if", test);
         let otherwise = self.find_else(statement);
         if let (None, Some(left_out)) = (otherwise, no.some())
-            && let Some((start, end)) = else_of_dead_branch(hir, yes, left_out)
+            && let Some(gone) = else_of_dead_branch(hir, yes, left_out)
         {
-            self.skip_replaced_texts(start, end);
+            self.skip_replaced_texts(gone.start, gone.end);
         }
         let rest = self.find_rest_of_dead_branch(yes);
         match hir[yes].kind {

@@ -76,11 +76,8 @@ class DOMWrapperWorld;
 #include <wtf/StdLibExtras.h>
 #include <wtf/WeakHashSet.h>
 #include "JSCTaskScheduler.h"
-#include "HTTPHeaderIdentifiers.h"
 #include "BunCommonStrings.h"
 #include "Bindgen/SchemaStrings.h"
-#include "DOMURLBaseCache.h"
-#include "NodeHTTPRequestHeaderValues.h"
 #include "NodeVMOptionNames.h"
 #include "NodeVMSourceOriginCache.h"
 #include <JavaScriptCore/HeapObserver.h>
@@ -239,17 +236,10 @@ public:
 
     ExtendedDOMClientIsoSubspaces& clientSubspaces() { return *m_clientSubspaces.get(); }
 
-    // Marked with the common strings. Constructed eagerly: the ctor only calls
-    // LazyProperty::initLater ~90 times (stores a tagged function pointer),
-    // so there is no startup cost worth deferring.
-    WebCore::HTTPHeaderIdentifiers& httpHeaderIdentifiers() { return m_httpHeaderIdentifiers; }
-
     // Public so Bun::commonStrings(vm) below is a static_cast and a member load.
     Bun::CommonStrings commonStrings;
     Bun::Bindgen::SchemaStrings schemaStrings;
 
-    WebCore::DOMURLBaseCache& urlBaseCache() { return m_urlBaseCache; }
-    Bun::NodeHTTPRequestHeaderValues& nodeHTTPRequestHeaderValues() { return m_nodeHTTPRequestHeaderValues; }
     Bun::NodeVMOptionNames& nodeVMOptionNames() { return m_nodeVMOptionNames; }
     Bun::NodeVMSourceOriginCache& nodeVMSourceOriginCache() { return m_nodeVMSourceOriginCache; }
 
@@ -357,10 +347,6 @@ private:
 
     std::unique_ptr<ExtendedDOMClientIsoSubspaces> m_clientSubspaces;
 
-    WebCore::HTTPHeaderIdentifiers m_httpHeaderIdentifiers;
-
-    WebCore::DOMURLBaseCache m_urlBaseCache;
-    Bun::NodeHTTPRequestHeaderValues m_nodeHTTPRequestHeaderValues;
     Bun::NodeVMOptionNames m_nodeVMOptionNames;
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 

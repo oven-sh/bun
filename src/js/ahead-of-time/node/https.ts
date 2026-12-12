@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d62c8ceb89342c7e07a54b885b01dd12b942a17b39e3a7178359623b6db059ef.
+// Written against that file with the SHA-256 8006c9531e028026516eebd9d3e412d4fe6b4d1ffdd0fb17a54ed137e277df0e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -439,6 +439,10 @@ function poolKeyPart(value: unknown): unknown {
   const { pem } = value as { pem?: unknown };
   if (pem != null) return poolKeyPart(pem);
   // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
+  return poolKeyOfIdentity(value);
+}
+
+function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
   if (id === undefined)
     WeakMapPrototypeSet.$call(
@@ -502,6 +506,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
     caFile,
     allowPartialTrustChain,
     secureContext,
+    pskCallback,
   } = options;
 
   name += ":";
@@ -572,6 +577,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (caFile) name += `:caFile=${JSONStringify(caFile)}`;
   if (allowPartialTrustChain) name += ":allowPartialTrustChain";
   if (secureContext) name += `:secureContext=${poolKeyPart(secureContext)}`;
+  if (typeof pskCallback === "function") name += `:pskCallback=${poolKeyOfIdentity(pskCallback)}`;
   // It trusts nothing, so it can't take what the default roots verified.
   if (caIsEmpty) name += ":ca=empty";
 

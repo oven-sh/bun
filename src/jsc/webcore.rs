@@ -1,4 +1,4 @@
-//! Events, messages, workers, the performance timeline and structured clone.
+//! Events, messages, workers, URLs, headers, the performance timeline and structured clone.
 #![forbid(unsafe_code)]
 
 pub use crate::webcore_types::Blob;
@@ -31,6 +31,9 @@ pub use dom_context::{DomContext, DomContextTask, WeakDomContext};
 #[path = "webcore/DOMException.rs"]
 mod dom_exception;
 pub use dom_exception::DOMException;
+#[path = "webcore/DOMURL.rs"]
+pub(crate) mod dom_url;
+pub use dom_url::{DOMURL, ToFileSystemPathError};
 #[path = "webcore/envelope.rs"]
 mod envelope;
 #[path = "webcore/ErrorEvent.rs"]
@@ -43,9 +46,17 @@ pub use event::Event;
 #[path = "webcore/EventTarget.rs"]
 pub mod event_target;
 pub use event_target::EventTarget;
+#[path = "webcore/FetchHeaders.rs"]
+pub mod fetch_headers;
+pub use fetch_headers::{Headers, HeadersIterator};
 #[path = "webcore/GlobalScope.rs"]
 pub(crate) mod global_scope;
 pub use global_scope::GlobalScope;
+#[path = "webcore/HTTPHeaderName.rs"]
+mod http_header_name;
+pub use http_header_name::HTTPHeaderName;
+#[path = "webcore/inspect.rs"]
+mod inspect;
 #[path = "webcore/MessageChannel.rs"]
 mod message_channel;
 pub use message_channel::MessageChannel;
@@ -78,6 +89,11 @@ pub use performance_observer::{
 pub mod structured_clone;
 #[path = "webcore/transfer_list.rs"]
 mod transfer_list;
+#[path = "webcore/URLSearchParams.rs"]
+mod url_search_params;
+pub use url_search_params::{URLSearchParams, URLSearchParamsIterator};
+#[path = "webcore/webidl.rs"]
+pub mod webidl;
 #[path = "webcore/Worker.rs"]
 mod worker;
 pub use worker::{Worker, WorkerRef};

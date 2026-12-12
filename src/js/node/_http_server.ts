@@ -47,6 +47,7 @@ const {
   kSharesWrites,
   kForeignListener,
   kHandleClosed,
+  kPsk,
   kRealListen,
   kSNIContexts,
   readInProgress,
@@ -849,12 +850,14 @@ Server.prototype.listen = function () {
   let ipv6Only = false;
   let exclusive = false;
   const tlsServer = this[tlsSymbol];
+  const listenerTLS = tlsServer?.[buntls](null)[0];
   // tls.Server's context for its own listener always has the server's verify mode. socket.authorized reads requestCert.
   let tls = tlsServer && {
     __proto__: null,
-    secureContext: tlsServer[buntls](null)[0].secureContext,
+    secureContext: listenerTLS.secureContext,
     requestCert: tlsServer._requestCert === true,
     serverName: tlsServer.servername,
+    [kPsk]: listenerTLS[kPsk],
   };
 
   // This logic must align with:
@@ -905,7 +908,11 @@ Server.prototype.listen = function () {
 
     const otherTLS = options.tls;
     if ($isObject(otherTLS)) {
-      tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined });
+      // A listener made from it takes no PSK.
+      if (tls?.[kPsk]) {
+        throw $ERR_INCOMPATIBLE_OPTION_PAIR('Option "tls" cannot be used in combination with option "pskCallback"');
+      }
+      tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined, [kPsk]: undefined });
     }
 
     // Bun defaults to port 3000.
@@ -1431,12 +1438,14 @@ function applyServerCustomOptions(server: Server) {
     onServerClientError.bind(server, server[kListenerGeneration]),
   );
   setServerMaxHeadersCount(handle, nativeMaxHeadersCount(server.maxHeadersCount));
-  const SocketClass = server[kListenerGeneration].tls ? TLSSocket : NetSocket;
+  const { tls } = server[kListenerGeneration];
+  const SocketClass = tls ? TLSSocket : NetSocket;
   const { 0: handlers, 1: data } = require("node:net").Server.prototype[kForeignListener].$call(
     server,
     SocketClass,
     attachConnection,
     attachSecureConnection,
+    tls?.[kPsk],
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
@@ -1455,7 +1464,7 @@ function applyServerCustomOptions(server: Server) {
 // 'connection', 'secureConnection', 'keylog' and the TLS callbacks are the server's: they run in the context of listen().
 function withServerEventsIn(frame, handlers) {
   const table = { ...handlers };
-  for (const name of ["open", "handshake", "keylog", "serverName", "alpnCallback"]) {
+  for (const name of ["open", "handshake", "keylog", "serverName", "alpnCallback", "pskCallback"]) {
     const handler = handlers[name];
     if (handler) table[name] = (...args) => AsyncContextFrame.run(frame, handler, undefined, ...args);
   }

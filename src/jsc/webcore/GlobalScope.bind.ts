@@ -7,7 +7,7 @@ export default b.module({ rustPath: "crate::webcore::global_scope" });
 
 const ofRealm = { static: true, capability: "heap" } as const;
 
-/** What the global object has as a target of events and as that of a worker. Script never gets it. */
+/** What the global object has as a target of events, as that of a worker and for `Bun.serve()`. Script never gets it. */
 export const GlobalScope = b.class({
   rustPath: "crate::webcore::GlobalScope",
   threads: "any",
@@ -17,6 +17,7 @@ export const GlobalScope = b.class({
     entryEvaluatedHook: b.object,
     stdioPorts: b.object,
     parentPort: b.instance(() => MessagePort),
+    requestParamsPrototype: b.object,
   },
   proto: {},
   calledFromCpp: {

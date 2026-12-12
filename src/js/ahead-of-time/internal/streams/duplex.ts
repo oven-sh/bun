@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/duplex.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf2af957ecec8c5faf81b5759b263202d0813415f3f6147425ce820aa69e85a9.
+// Written against that file with the SHA-256 ad035c03e41739c30e4d9873f968081072891892261af984c1dd20db7fe61358.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a duplex stream is just a stream that is both readable and writable.

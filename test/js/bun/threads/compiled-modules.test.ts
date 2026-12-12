@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { endOfCompiledTestRun } from "./compiled-test-run";
 
 const helpers = /* js */ `
   const runs = (exports.runs = {});
@@ -308,10 +309,7 @@ test.concurrent(
       "sync.test.js": testFile(`() => (until("all", 4), { value: "mock" })`),
       "async.test.js": testFile(`async () => (until("all", 4), await new Promise(setImmediate), { value: "mock" })`),
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject({
-      stderr: expect.stringContaining(" 2 pass"),
-      exitCode: 0,
-    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(2));
   },
   120_000,
 );

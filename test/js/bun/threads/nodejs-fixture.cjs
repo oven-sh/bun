@@ -511,6 +511,36 @@ const cases = {
     });
   },
 
+  async "a session skips pskCallback only with a sessionIdContext, and for its server name"() {
+    const https = require("node:https");
+    const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+    const psk = Buffer.alloc(16, 1);
+    const results = await race(async id => {
+      const asked = [];
+      const pskCallback = socket => (asked.push(socket.servername), psk);
+      const server = https.createServer(
+        { ...suites, pskCallback, sessionIdContext: id % 2 ? "name" : undefined },
+        (req, res) => res.end(req.socket.isSessionReused() ? "resumed" : "full"),
+      );
+      const agent = new https.Agent({
+        ...suites,
+        pskCallback: () => ({ identity: "a", psk }),
+        checkServerIdentity() {},
+      });
+      agent.getName = () => "one cache entry";
+      const options = { agent, host: "127.0.0.1", port: await listen(server) };
+      const handshakes = [];
+      for (const servername of ["a", "a", "b"]) {
+        handshakes.push(await text(await new Promise(resolve => https.get({ ...options, servername }, resolve))));
+      }
+      server.close();
+      return `${handshakes} ${asked}`;
+    });
+    const unnamed = "full,full,full a,a,b";
+    const named = "full,resumed,full a,b";
+    assert.deepStrictEqual(results, [unnamed, named, unnamed, named]);
+  },
+
   async "no two requests with a pskCallback have the same name in an agent"() {
     const https = require("node:https");
     const pskCallback = () => {};

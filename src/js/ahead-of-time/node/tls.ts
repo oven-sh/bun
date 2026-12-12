@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 57e3b76975dd01cc4492a12284b7a905a2fcc9b0de8e75a537991cf3ee9f4e7e.
+// Written against that file with the SHA-256 09259fd5c8a3f6c96f52f7c47fa8898f5cf28fdb21180644b243e719328e0e0e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1251,7 +1251,8 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
         ca,
         crl: given.crl,
         allowPartialTrustChain: !!given.allowPartialTrustChain,
-        sessionIdContext: given.sessionIdContext ?? defaultSessionIdContext(),
+        // Without one, us_ssl_on_psk turns resumption off.
+        sessionIdContext: given.sessionIdContext ?? (psk ? undefined : defaultSessionIdContext()),
         sessionTimeout: given.sessionTimeout,
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1482-L1483: omitting it keeps the previous keys
         ticketKeys: given.ticketKeys || this.ticketKeys,

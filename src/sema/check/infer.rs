@@ -2277,7 +2277,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.with_candidates(n, |_, n| n.candidates[index].fixed.is_none())
                     && let Some(inferred) = self.reverse_mapped_type(source, target, of)
                 {
-                    let inferred = match self.with_candidates(n, |_, n| n.is_second_pass) {
+                    let inferred = match n.is_second_pass {
                         true => self.reverse_mapped_type_of_second_pass(inferred),
                         false => inferred,
                     };
@@ -2414,6 +2414,29 @@ impl<'p, 's> Checker<'p, 's> {
                     is_of_second_pass: true,
                 })
             }
+            TypeData::Ref {
+                args: TypeArguments::Given(ref elements),
+                ..
+            }
+            | TypeData::Tuple {
+                elems: TypeArguments::Given(ref elements),
+                ..
+            } if (self.is_array(ty) || self.is_tuple(ty)) && !self.is_stack_low() => {
+                let new: Parts = elements
+                    .iter()
+                    .map(|&it| self.reverse_mapped_type_of_second_pass(it))
+                    .collect();
+                match self.data(ty) {
+                    _ if new[..] == elements[..] => ty,
+                    TypeData::Tuple {
+                        flags, readonly, ..
+                    } => self.normalized_tuple(&new, flags, *readonly),
+                    _ if self.is_reference_to_global(ty, known::ReadonlyArray, 1) => {
+                        self.readonly_array_of(new[0])
+                    }
+                    _ => self.array_of(new[0]),
+                }
+            }
             _ => ty,
         }
     }
@@ -2466,7 +2489,9 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_non_inferrable(ty) {
             return true;
         }
-        if self.is_object_literal_type(ty) {
+        // `getWidenedTypeOfObjectLiteral` drops `ObjectFlagsObjectLiteral`, but `Literalness::Partial` stays.
+        let is_widened = matches!(self.data(ty), TypeData::Synth(shape) if shape.is_regular);
+        if self.is_object_literal_type(ty) && !is_widened {
             return self.members(ty).is_some_and(|members| {
                 members.shape().props.iter().any(|p| {
                     let ty = self.type_of_prop(p, members.mapper);
@@ -3339,6 +3364,7 @@ impl<'p, 's> Checker<'p, 's> {
         (state.candidates).resize_with(n.params.len(), Candidate::default);
         (state.sig, state.source_outer_mapper) = (n.sig, n.source_outer_mapper);
         (state.level, state.is_state_only) = (level, true);
+        state.is_second_pass = n.is_second_pass;
         let sites = n.intra_expression_inference_sites.clone();
         self.swap_with_inference_context(level, n);
         for (file, e, ty) in sites {

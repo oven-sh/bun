@@ -19,7 +19,7 @@ use bun_sema::json::Json;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::{
-    Host, basename, displayed_path, get_relative_path_from_directory, parent_directory,
+    Host, basename, displayed_path, get_relative_path_from_directory, join, parent_directory,
     typescript_path,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -88,15 +88,20 @@ pub(crate) struct Fingerprint {
     roots: u64,
 }
 
-/// `text`, or the way to it from the project's directory if it's an absolute path.
-fn relative_to<'t>(project: &Project, text: &'t [u8]) -> Cow<'t, [u8]> {
-    match text.starts_with(b"/") && !project.config_path.is_empty() {
-        true => {
-            get_relative_path_from_directory(parent_directory(&project.config_path), text, true)
-                .into()
-        }
-        false => text.into(),
-    }
+/// An absolute path is hashed as the way to it from the project's directory.
+fn hash_in_project(project: &Project, text: &[u8]) -> u64 {
+    let directory = parent_directory(&project.config_path);
+    let path: Cow<'_, [u8]> = match text {
+        _ if directory.is_empty() => return hash_of(&(false, text)),
+        [b'/', ..] => text.into(),
+        // `paths` has displayed paths.
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..] => join(directory, text).into(),
+        _ => return hash_of(&(false, text)),
+    };
+    hash_of(&(
+        true,
+        get_relative_path_from_directory(directory, &path, true),
+    ))
 }
 
 impl Fingerprint {
@@ -108,30 +113,33 @@ impl Fingerprint {
             {
                 continue;
             }
-            options = hash_of(&(options, name));
+            options = hash_of(&(options, name, value.as_array().map(<[Json]>::len)));
             for item in value
                 .as_array()
                 .unwrap_or_else(|| std::slice::from_ref(value))
             {
-                let mut text = Vec::new();
-                match item {
-                    Json::String(it) => text.extend_from_slice(&relative_to(project, it)),
-                    _ => item.stringify(&mut text),
-                }
-                options = hash_of(&(options, text));
+                let item = match item {
+                    Json::String(it) => hash_in_project(project, it),
+                    _ => {
+                        let mut text = Vec::new();
+                        item.stringify(&mut text);
+                        hash_of_bytes(&text)
+                    }
+                };
+                options = hash_of(&(options, item));
             }
         }
         // `raw_compiler_options` lacks `paths`.
         for (pattern, substitutions) in project.options.paths.iter() {
             options = hash_of(&(options, pattern, substitutions.len()));
             for it in substitutions {
-                options = hash_of(&(options, it.starts_with(b"/"), relative_to(project, it)));
+                options = hash_of(&(options, hash_in_project(project, it)));
             }
         }
         Fingerprint {
             options: hash_of(&(
                 options,
-                relative_to(project, &project.options.paths_base_dir),
+                hash_in_project(project, &project.options.paths_base_dir),
             )),
             roots: hash_of(&(
                 &project.config_path,
@@ -195,7 +203,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
             (
-                relative_to(&project, &host::from_native(request.cwd)),
+                hash_in_project(&project, &host::from_native(request.cwd)),
                 request.threads,
                 host.is_case_sensitive(),
             ),

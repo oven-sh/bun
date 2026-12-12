@@ -1467,6 +1467,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return !hir[export].has_module_specifier
                     && self.is_container_visible(file, bound.parent_of_stmt(statement));
             }
+            Decl::Member(m) => return self.is_member_visible(file, m),
             _ => return false,
         };
         let is_module = self.files().module(file).is_module();
@@ -1491,31 +1492,31 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isDeclarationVisible` for a function-like node. A type node is assumed to be in a visible position.
     fn is_function_visible(&mut self, file: FileId, f: FnId) -> bool {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        match bound.fns[f.idx()].owner {
+        match self.bound(file).fns[f.idx()].owner {
             FnOwner::Stmt(_) => self.is_declaration_visible(file, Decl::Fn(f)),
-            FnOwner::Member(m) => {
-                let is_signature = matches!(
-                    hir[m].kind,
-                    MemberKind::Constructor
-                        | MemberKind::CallSignature
-                        | MemberKind::ConstructSignature
-                        | MemberKind::IndexSignature
-                );
-                if !is_signature && hir[m].flags.intersects(Flags::PRIVATE | Flags::PROTECTED) {
-                    return false;
-                }
-                match bound.member_owner[m.idx()] {
-                    MemberOwner::Class(c) => self.is_declaration_visible(file, Decl::Class(c)),
-                    MemberOwner::Interface(i) => {
-                        self.is_declaration_visible(file, Decl::Interface(i))
-                    }
-                    MemberOwner::TypeLiteral(_) => true,
-                    MemberOwner::None => false,
-                }
-            }
+            FnOwner::Member(m) => self.is_member_visible(file, m),
             FnOwner::Type(_) => true,
             FnOwner::Expr(_) | FnOwner::None => false,
+        }
+    }
+
+    fn is_member_visible(&mut self, file: FileId, m: MemberId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_signature = matches!(
+            hir[m].kind,
+            MemberKind::Constructor
+                | MemberKind::CallSignature
+                | MemberKind::ConstructSignature
+                | MemberKind::IndexSignature
+        );
+        if !is_signature && hir[m].flags.intersects(Flags::PRIVATE | Flags::PROTECTED) {
+            return false;
+        }
+        match bound.member_owner[m.idx()] {
+            MemberOwner::Class(c) => self.is_declaration_visible(file, Decl::Class(c)),
+            MemberOwner::Interface(i) => self.is_declaration_visible(file, Decl::Interface(i)),
+            MemberOwner::TypeLiteral(_) => true,
+            MemberOwner::None => false,
         }
     }
 

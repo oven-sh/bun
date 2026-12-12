@@ -220,6 +220,23 @@ describe.concurrent("a checkout at another path", () => {
     expect(await copied(files, { args: [flag, "app"] })).toMatchObject({ codes: [], checked: 0 });
   });
 
+  test.skipIf(isWindows)("the old path ends with the new one", async () => {
+    using it = project({ "a.ts": a, "user.ts": uses("./a") });
+    using outer = project({});
+    cpSync(it.cwd, join(outer.cwd, it.cwd), { recursive: true });
+    await outer.checkIn(it.cwd);
+    cpSync(join(outer.cwd, it.cwd, state), join(it.cwd, state));
+    expect(await it.check()).toMatchObject({ codes: [], checked: 0 });
+  });
+
+  test("an absolute path in an option isn't taken for a name", async () => {
+    using it = project({ "tsconfig.json": config({ types: undefined }, { extends: "./base.json" }), "dep.d.ts": "" });
+    it.edit({ "base.json": config({ types: [join(it.cwd, "dep").replaceAll("\\", "/")] }) });
+    expect(await it.check()).toMatchObject({ codes: [] });
+    it.edit({ "base.json": config({ types: ["dep"] }) });
+    expect(await it.check()).toMatchObject({ codes: ["TS2688"] });
+  });
+
   test("with a package that both find in the same place", async () => {
     const files = { "../node_modules/dep/index.d.ts": a, "user.ts": uses("dep") };
     expect(await copied(files)).toMatchObject({ codes: [], checked: 0 });

@@ -2,7 +2,7 @@
 //!
 //! An import can name the checkout's directory or find a package above it, so the whole program is resolved again.
 
-use super::state::{File, IS_PENDING};
+use super::state::File;
 use super::{index_by_path, map_in_parallel};
 use crate::host::is_bundled;
 use bun_core::strings;
@@ -41,7 +41,7 @@ pub(super) fn moved_files<'a>(
     let former_path = |path: &[u8]| {
         let rest = path
             .strip_prefix(to)
-            .filter(|it| matches!(it, [] | [b'/', ..]))?;
+            .filter(|it| !path.is_empty() && matches!(it, [] | [b'/', ..]))?;
         let former = [from, rest].concat();
         let has_stayed = !by_path.contains_key(&former[..]) && by_path.contains_key(path);
         (!has_stayed).then_some(former)
@@ -54,16 +54,18 @@ pub(super) fn moved_files<'a>(
             // Any other file that has stayed may be named by a relative path in a saved declaration file.
             None => by_path
                 .get(path)
-                .filter(|_| is_bundled(path) || is_in_package(path))?,
+                .filter(|_| loaded.module(id).is_lib || is_bundled(path) || is_in_package(path))?,
         } as usize;
         let (mut facts, now) = (old[index].facts, loaded.resolution(id));
         let then = loaded.resolution_with_paths(id, &former_path);
         if facts.format == then.format {
             facts.format = now.format;
         }
-        if facts.links == then.links {
-            facts.links = now.links;
-        }
+        // Other `links` make the file itself affected. Messages contain absolute paths.
+        facts.links = match facts.links == then.links && !old[index].has_diagnostics() {
+            true => now.links,
+            false => !now.links,
+        };
         Some((index, path, facts))
     });
     let without_path = |it: &'a File| File {
@@ -78,8 +80,6 @@ pub(super) fn moved_files<'a>(
             return None;
         }
         (file.path, file.facts) = (path.to_vec().into(), facts);
-        // Messages contain absolute paths.
-        file.set(IS_PENDING, file.has_diagnostics());
     }
     Some(files)
 }

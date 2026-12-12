@@ -5570,20 +5570,82 @@ export { n, area, u };
       ["{ [K in keyof S]: Entry<S[K]> }", "{ n: ENTRY }"],
       ["{ queries?: { [K in keyof S]: Entry<S[K]> } }", "{ queries: { n: ENTRY } }"],
       ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "{ m: { n: ENTRY } }"],
+      ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "[{ n: ENTRY }]"],
     ])("a later overload infers through %s from a function that returns a literal", async (parameter, argument) => {
       using dir = project({
         "a.ts": `type Args<R> = R extends { a: infer A } ? A : never;
-type Entry<Q> = { query: Q; args: () => Args<Q> };
-declare const query: { a: { id: number } };
+declare const q: { a: { id: number } };
 declare function f<T>(o: { other: T }): T;
-declare function f<S>(o: ${parameter}): S;
-f(${argument.replace("ENTRY", "{ query, args: () => ({ id: 1 }) }")});
-f(${argument.replace("ENTRY", `{ query, args: () => ({ id: "" }) }`)});`,
+declare function f<S>(o: ${parameter.replace(/Entry<(.*)>/, "{ query: $1; args: () => Args<$1> }")}): S;
+f(${argument.replace("ENTRY", "{ query: q, args: () => ({ id: 1 }) }")});
+f(${argument.replace("ENTRY", `{ query: q, args: () => ({ id: "" }) }`)});`,
       });
       const { stdout, exitCode } = await check(dir);
-      expect(stdout.match(/^a\.ts\(\d+/gm)).toEqual(["a.ts(7"]);
+      expect(stdout.match(/^a\.ts\(\d+/gm)).toEqual(["a.ts(6"]);
       expect(stdout).toContain("Type 'string' is not assignable to type 'number'.");
       expect(exitCode).toBe(1);
+    });
+
+    test.each(withAndWithoutSecondFile)(
+      "infers through an alias of a recursive intersection, %s",
+      async (_, second) => {
+        using dir = project({
+          ...second,
+          "a.ts": `type Schema = Record<string, { type: string }>;
+type One<C extends { type: string }> = { type?: C["type"] };
+type All<B extends Schema> = { [K in keyof B]: One<B[K]> };
+type Inner<B extends Schema> = All<B>[keyof All<B>] & Partial<{ children: Inner<B>[] }>;
+type Outer<B extends Schema> = Inner<B>;
+declare function u<B extends Schema>(b: Outer<B>): [B];
+declare const r: Inner<any>;
+u(r) satisfies never;`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout.trim()).toBe("a.ts(8,6): error TS1360: Type '[any]' does not satisfy the expected type 'never'.");
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test("infers from a nested return type in the base of an interface that's merged with a value", async () => {
+      using dir = project({
+        "a.ts": `export interface Box<A> { a: A }
+export interface Service<Shape> { shape: Shape; self: this }
+export interface Write extends Service<() => Box<() => Box<string>>> {}
+export declare const Write: Write;
+Write.shape().a();`,
+        "b.ts": `import { type Box, Write } from "./a";
+declare function gen<T>(t: T): Box<T>;
+declare function fn<T>(t: T): () => Box<T>;
+declare function layer<S>(service: { shape: S }, box: Box<S>): void;
+const make = <A>(use: (a: A) => void) => gen(fn(fn(null! as A)));
+layer(Write, make(a => a.length));`,
+      });
+      expect(await check(dir)).toMatchObject({ stdout: "", exitCode: 0 });
+    });
+
+    test.each(["inc() { this.n; }", "inc: (by = 1) => {}"])(
+      "infers through a mapped type from a returned literal with %s",
+      async member => {
+        using dir = project({
+          "a.ts": `type Valid<T> = { [K in keyof T]: T[K] extends number | ((...args: any[]) => any) ? T[K] : "invalid" };
+declare function create<T>(factory: () => Valid<T>): T;
+create(() => ({ n: 0, ${member} })).inc();`,
+        });
+        expect(await check(dir)).toMatchObject({ stdout: "", exitCode: 0 });
+      },
+    );
+
+    test.each([
+      ["static A = 1", []],
+      ["static A() {}", []],
+      ["private static A = 1", ["TS4081"]],
+    ])("a type of a namespace that's merged with `%s` is as visible as that", async (member, codes) => {
+      using dir = project({
+        "a.ts": `export declare namespace S { type A = 1; type T = A; }\nexport class S { ${member} }`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--declaration"]);
+      expect(stdout.match(/TS\d+/g) ?? []).toEqual(codes);
+      expect(exitCode).toBe(codes.length);
     });
 
     test("which of two mutual subtypes stays in a union doesn't depend on unrelated files", async () => {

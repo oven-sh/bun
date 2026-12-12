@@ -1203,8 +1203,8 @@ private:
 
     JSC::JSValue element(JSC::JSArray* array, unsigned i)
     {
-        if (array->canGetIndexQuickly(i)) [[likely]]
-            return array->getIndexQuickly(i);
+        if (JSC::JSValue value = array->tryGetIndexQuickly(i)) [[likely]]
+            return value;
         JSC::JSValue value = array->getDirectIndex(globalObject, i);
         RETURN_IF_EXCEPTION(scope, {});
         if (!checkStillAlive())

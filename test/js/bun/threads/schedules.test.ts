@@ -3,6 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { bunExe, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 import { badSchedules, compiled, hasLongTimeSlices, interpreted, run } from "./schedules";
 
@@ -69,6 +70,20 @@ function casesOf(file: string) {
   if (!names.length) throw new Error(`found no cases in ${file}`);
   return names;
 }
+
+// In front of the others, which take minutes without this.
+test.if("on one core" in badSchedules)("threads on one core get short time slices", async () => {
+  const script = `
+    const state = { last: -1, times: [] };
+    function spin(id) {
+      while (state.times.length < 12) if (Atomics.exchange(state, "last", id) !== id) state.times.push(performance.now());
+    }
+    for (const thread of [new Thread(spin, 0), new Thread(spin, 1)]) thread.join();
+    console.log((state.times[11] - state.times[1]) / 10);`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", script], badSchedules["on one core"]);
+  expect(result).toEqual({ stdout: expect.stringMatching(/^\d/), stderr: "", exitCode: 0 });
+  expect(Number(result.stdout), dependsOnLoad).toBeLessThan(90);
+});
 
 for (const [file, { ways = [compiled], args = [], env, prints, notRaces, tooSlow }] of Object.entries(fixtures)) {
   describe.each(ways.map(way => [way.name, way] as const))(`${file}, %s`, (_, way) => {

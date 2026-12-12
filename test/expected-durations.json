@@ -136,6 +136,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/for-in-reads-what-lies-under-its-key.test.ts": {
+    "default": 1600,
+    "asan": 6400
+  },
   "aot/function-text-that-parses.test.ts": {
     "default": 5000,
     "asan": 14000

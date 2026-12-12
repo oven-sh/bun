@@ -219,6 +219,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             lowered.callee,
             lowered.declaration,
             lowered.arguments,
+            Tail::No,
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
@@ -255,11 +256,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         callee: Callee,
         declaration: Option<FnId>,
         arguments: SmallVec<[ValueId; 4]>,
+        tail: Tail<'_>,
     ) -> ValueId {
         let arguments = Arguments::Values(arguments);
         match declaration {
             Some(declaration) => self.emit_call_of_declaration(call, declaration, arguments),
-            None => self.emit_call_expression(call, callee, arguments, Tail::No),
+            None => self.emit_call_expression(call, callee, arguments, tail),
         }
     }
 
@@ -419,13 +421,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         lowered: LoweredCall,
         fast_result: ValueId,
     ) -> ValueId {
-        self.finish_with_slow_path_of(lowered, fast_result, |_, arguments| arguments)
+        self.finish_with_slow_path_of(lowered, fast_result, Tail::No, |_, arguments| arguments)
     }
 
     pub(super) fn finish_with_slow_path_of(
         &mut self,
         lowered: LoweredCall,
         fast_result: ValueId,
+        tail: Tail<'_>,
         complete_arguments: impl FnOnce(&mut Self, SmallVec<[ValueId; 4]>) -> SmallVec<[ValueId; 4]>,
     ) -> ValueId {
         self.file.known_helpers_lowered.calls += 1;
@@ -443,7 +446,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ..
         } = lowered;
         let arguments = complete_arguments(self, arguments);
-        let returned = self.emit_slow_call(call, callee, declaration, arguments);
+        let returned = self.emit_slow_call(call, callee, declaration, arguments, tail);
         self.builder.write_variable(result, returned);
         self.jump(done);
 

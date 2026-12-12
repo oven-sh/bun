@@ -777,7 +777,7 @@ impl ServerConfig {
                 framework_router_list: Vec::new(),
                 user_routes: &mut args.static_routes,
                 global,
-                may_start_development_server: opts.may_start_development_server,
+                may_start_development_server: opts.previous_development.is_none(),
             };
             let init_ctx = &mut init_ctx_;
 
@@ -1340,7 +1340,6 @@ impl ServerConfig {
 #[derive(Clone, Copy)]
 pub(crate) struct FromJSOptions {
     pub(crate) allow_bake_config: bool,
-    pub(crate) may_start_development_server: bool,
     /// What the running server keeps answering with when a `reload()` config
     /// names no handler, as `apply_reload` applies it: `fetch` stays
     /// unless the new config replaces it, and callback routes stay as long as
@@ -1349,7 +1348,7 @@ pub(crate) struct FromJSOptions {
     /// reload, so they count for nothing here. Both are false for `Bun.serve()`.
     pub(crate) previous_fetch: bool,
     pub(crate) previous_routes: bool,
-    /// The mode of the running server, for a `reload()` config without `development`.
+    /// The mode of the running server, for a `reload()` config without `development`. `None` for `Bun.serve()`.
     pub(crate) previous_development: Option<DevelopmentOption>,
 }
 

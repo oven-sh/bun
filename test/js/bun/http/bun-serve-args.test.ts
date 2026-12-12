@@ -519,6 +519,7 @@ describe("Bun.serve development options", () => {
     [[], { NODE_ENV: "staging" }, plainError],
     [[], { NODE_ENV: "development", BUN_ENV: "staging" }, plainError],
     [[], { NODE_ENV: "development", BUN_ENV: "" }, errorPage],
+    [[], { NODE_ENV: "production", BUN_ENV: "development" }, plainError],
     [["--env-file=development.env"], {}, errorPage],
     [['--define=process.env.NODE_ENV="development"'], {}, errorPage],
     [["--hot"], {}, errorPage],

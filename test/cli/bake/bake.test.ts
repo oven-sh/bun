@@ -1503,6 +1503,64 @@ test.concurrent("bun bake leaves the server-only imports of a .jsx page out of i
   expect(bundle).not.toContain("server-only-secret");
 });
 
+for (const [how, page] of Object.entries({
+  "re-exports": `export { getServerSideProps } from "../data.ts";`,
+  "imports and exports": `import { getServerSideProps } from "../data.ts"; export { getServerSideProps };`,
+  "imports and exports under another name": `import { load } from "../data.ts"; export { load as getServerSideProps };`,
+  "reads through a namespace": `import * as data from "../data.ts"; export const getServerSideProps = () => data.load();`,
+})) {
+  for (const ext of ["jsx", "tsx"]) {
+    test.concurrent(`bun bake leaves data functions that a .${ext} page ${how} out of its browser bundle`, async () => {
+      using dir = tempDir("bake-command-page-data-reexport", {
+        "app/data.ts": `
+          import { secret } from "./secret.ts";
+          export const load = async () => ({ props: { length: secret.length } });
+          export { load as getServerSideProps };
+        `,
+        "app/secret.ts": `export const secret = "server-only-secret";`,
+        [`app/pages/index.${ext}`]: `
+          ${page}
+          export default function Home({ length }) {
+            return <h1>{"length " + length}</h1>;
+          }
+        `,
+      });
+      linkReact(String(dir));
+
+      await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+      const url = await getServerUrl(proc);
+
+      const html = await (await fetch(url)).text();
+      expect(html).toContain("<h1>length 18</h1>");
+      const bundleUrl = html.match(/<script type="module" src="([^"]+)"/)![1];
+      const bundle = await (await fetch(new URL(bundleUrl, url))).text();
+      expect(bundle).toContain(`app/pages/index.${ext}`);
+      expect(bundle).not.toContain("server-only-secret");
+    });
+  }
+}
+
+test.concurrent("bun bake keeps a namespace import of a page that only code for production reads", async () => {
+  using dir = tempDir("bake-command-page-namespace", {
+    "app/analytics.ts": `globalThis.analytics = "analytics"; export const init = () => {};`,
+    "app/pages/index.tsx": `
+      import * as analytics from "../analytics.ts";
+      if (process.env.NODE_ENV === "production") analytics.init();
+      export const getServerSideProps = async () => ({ props: {} });
+      export default () => <h1>Home</h1>;
+    `,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const html = await (await fetch(url)).text();
+  const bundleUrl = html.match(/<script type="module" src="([^"]+)"/)![1];
+  const bundle = await (await fetch(new URL(bundleUrl, url))).text();
+  expect(bundle).toContain("app/analytics.ts");
+});
+
 test.concurrent("bun bake reports a page that a route of app/server.ts hides", async () => {
   using dir = tempDir("bake-command-hidden-page", {
     "app/pages/index.ts": `export default () => "page-index";`,

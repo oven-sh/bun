@@ -181,11 +181,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // reshaped for borrowck — get_ptr borrows options; clone the
                 // small enum payload so `inject_replacement_export(&mut self, ...)` can run.
-                if let Some(entry) = p.options.features.replace_exports.get_ptr(name).cloned() {
+                //
+                // By the local name too: the declaration of an export that is deleted goes, and
+                // with it the other names under which a clause exports it.
+                let alias = items[i].alias.slice();
+                let replace_exports = &p.options.features.replace_exports;
+                if let Some(entry) = replace_exports
+                    .get_ptr(alias)
+                    .filter(|entry| alias == name || !entry.is_replace())
+                    .or_else(|| replace_exports.get_ptr(name))
+                    .cloned()
+                {
                     if !entry.is_replace() {
-                        p.ignore_usage(symbol.r#ref);
+                        p.ignore_usage(ref_);
+                        p.record_usage_by_deleted_export(ref_);
                     }
-                    let _ = p.inject_replacement_export(stmts, symbol.r#ref, stmt.loc, &entry);
+                    let _ = p.inject_replacement_export(stmts, ref_, stmt.loc, &entry);
                     any_replaced = true;
                     continue;
                 }
@@ -316,6 +327,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.record_declared_symbol(data.namespace_ref);
 
         let items = data.items.slice_mut();
+        let mut all_deleted = !items.is_empty();
 
         if p.options.features.replace_exports.count() > 0 {
             let mut j: usize = 0;
@@ -326,9 +338,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // alias is arena-owned (`ArenaStr`), valid for 'a.
                 let alias = items[i].alias.slice();
                 if let Some(entry) = p.options.features.replace_exports.get_ptr(alias).cloned() {
+                    all_deleted &= !entry.is_replace();
                     Self::replace_reexport(p, stmts, alias, &entry);
                     continue;
                 }
+                all_deleted = false;
 
                 let _name = p.load_name_from_ref(old_ref);
                 let ref_ = p.new_symbol(js_ast::symbol::Kind::Import, _name);
@@ -343,6 +357,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Truncate `data.items` to `j` by reslicing the arena view.
             data.items.truncate(j);
+
+            // The other module is not imported for its side effects, as with `import` and an export
+            // that uses the import.
+            if all_deleted {
+                p.import_records.items_mut()[data.import_record_index as usize]
+                    .flags
+                    .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
+                return Ok(());
+            }
         } else {
             // This is a re-export and the symbols created here are used to reference
             for item in items.iter_mut() {
@@ -382,6 +405,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .cloned()
                 {
                     Self::replace_reexport(p, stmts, alias_name, &entry);
+                    if !entry.is_replace() {
+                        p.import_records.items_mut()[data.import_record_index as usize]
+                            .flags
+                            .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
+                    }
                     return Ok(());
                 }
             }

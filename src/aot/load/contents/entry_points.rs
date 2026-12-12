@@ -507,7 +507,9 @@ impl Mention {
         Some(Mention {
             named: named?,
             because: match start.place {
-                PlaceOfName::Constructor | PlaceOfName::Preload => FoundBecause::StartsWorker,
+                PlaceOfName::Constructor | PlaceOfName::Preload | PlaceOfName::ForkedProcess => {
+                    FoundBecause::StartsWorker
+                }
                 PlaceOfName::Elsewhere => FoundBecause::MayStartWorker,
             },
             started_at: Some((code.file_name(file).to_vec(), start.at.0)),
@@ -862,6 +864,12 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 named_by: None,
             }));
         }
+        let (forks, starts): (Vec<_>, Vec<_>) =
+            (starts.into_iter()).partition(|it| it.1.place == PlaceOfName::ForkedProcess);
+        if self.forks_run_program() {
+            let forks = forks.into_iter();
+            mentions.extend(forks.filter_map(|(file, start)| Mention::of_start(code, file, start)));
+        }
         if names_worker_constructor {
             let is_elsewhere = |it: &(FileId, &WorkerStart)| it.1.place == PlaceOfName::Elsewhere;
             let (elsewhere, sure): (Vec<_>, Vec<_>) = starts.into_iter().partition(is_elsewhere);
@@ -911,6 +919,12 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             Named::File { .. } | Named::Url { .. } | Named::Text { .. } => true,
         });
         mentions
+    }
+
+    /// What `bun run` and `bun test` fork is Bun, which reads the file from the disk.
+    fn forks_run_program(&self) -> bool {
+        let options = self.input.options;
+        !options.load.runs_tests && !options.aot.runs_in_place
     }
 
     fn is_strict(&self) -> bool {
@@ -1812,6 +1826,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             let is_asked = |start: &&WorkerStart| match start.place {
                 PlaceOfName::Constructor => true,
                 PlaceOfName::Preload => false,
+                PlaceOfName::ForkedProcess => self.forks_run_program(),
                 PlaceOfName::Elsewhere => starts_out_of_sight,
             };
             for start in starts.filter(is_asked) {

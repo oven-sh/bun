@@ -60,6 +60,7 @@ pub(crate) struct WorkerStart {
 pub(crate) enum PlaceOfName {
     Constructor,
     Preload,
+    ForkedProcess,
     Elsewhere,
 }
 
@@ -70,6 +71,8 @@ struct WorkerBuiltins {
     own_url: Option<BuiltinId>,
     name_of_own_url: Option<BuiltinName>,
     threads: Option<RuntimeModule>,
+    child_processes: Option<RuntimeModule>,
+    cluster: Option<RuntimeModule>,
     encoders: [(Option<BuiltinId>, Encoder); 2],
     blob_constructor: Option<BuiltinId>,
     object_url_maker: Option<BuiltinId>,
@@ -101,6 +104,8 @@ fn worker_builtins() -> &'static WorkerBuiltins {
             own_url: own_url.map(table::canonical_id),
             name_of_own_url,
             threads: table::module_by_specifier(b"node:worker_threads"),
+            child_processes: table::module_by_specifier(b"node:child_process"),
+            cluster: table::module_by_specifier(b"node:cluster"),
             encoders: ENCODERS.map(|(name, encode)| (find_global(name), encode)),
             blob_constructor: find_global(b"Blob"),
             object_url_maker: object_url_maker.map(table::canonical_id),
@@ -271,6 +276,66 @@ impl ContentsScan<'_, '_> {
             }
             Some(Constructor::Url) | None => {}
         }
+    }
+
+    pub(super) fn look_at_fork(&mut self, expression: ExprId, call: CallId) {
+        let &FinishedFile {
+            hir, bound, atoms, ..
+        } = self.request;
+        let Some(argument) = hir.ids(hir[call].args).next() else {
+            return;
+        };
+        if bound.parent_of_expr(expression) == Parent::None {
+            return;
+        }
+        let callee = hir.skip_type_assertions(hir[call].callee);
+        let is_export = |module: Option<RuntimeModule>, names: &[&[u8]]| {
+            let export = module.and_then(|module| self.find_export_named(callee, module));
+            export.is_some_and(|export| names.contains(&atoms.bytes(export)))
+        };
+        let builtins = worker_builtins();
+        if is_export(builtins.child_processes, &[b"fork"]) {
+            self.add_file_forked(expression, argument);
+        } else if is_export(builtins.cluster, &[b"setupPrimary", b"setupMaster"])
+            && let ExprKind::Object(settings) = hir[self.find_value_under_name(argument)].kind
+        {
+            for setting in settings.iter().map(|setting| hir[setting]) {
+                let is_file = matches!(setting.key, PropKey::Name(name) if atoms.bytes(name) == b"exec")
+                    && matches!(setting.kind, PropKind::Init | PropKind::Shorthand);
+                if is_file {
+                    self.add_file_forked(expression, setting.value);
+                }
+            }
+        }
+    }
+
+    fn add_file_forked(&mut self, fork: ExprId, argument: ExprId) {
+        let hir = self.request.hir;
+        let mut name_node = argument;
+        let mut found = self.find_name_given_to_worker(argument);
+        if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+            && let ExprKind::Call(call) = hir[self.find_value_under_name(argument)].kind
+            && self.spells_same_file(call)
+            && let Some(url) = hir.ids(hir[call].args).next()
+        {
+            name_node = url;
+            found = self.find_name_given_to_worker(self.find_value_under_name(url));
+        }
+        if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+            && let Some((path, form)) =
+                self.find_file_named_by_value(self.find_value_under_name(argument))
+        {
+            found = (ImportSpecifier::Constant(path), form);
+        }
+        let (name, form) = found;
+        self.found.worker_starts.push(WorkerStart {
+            at: fork,
+            name_node,
+            name,
+            form,
+            place: PlaceOfName::ForkedProcess,
+            is_on_trust: false,
+        });
     }
 
     fn add_name_written_elsewhere(
@@ -899,7 +964,7 @@ impl ContentsScan<'_, '_> {
                     values.push(held);
                 }
             }
-            if let Some((name, form)) = self.find_file_preloaded(value) {
+            if let Some((name, form)) = self.find_file_named_by_value(value) {
                 self.found.worker_starts.push(WorkerStart {
                     at: construction,
                     name_node: value,
@@ -912,7 +977,7 @@ impl ContentsScan<'_, '_> {
         }
     }
 
-    fn find_file_preloaded(&self, written: ExprId) -> Option<(Atom, WorkerNameForm)> {
+    fn find_file_named_by_value(&self, written: ExprId) -> Option<(Atom, WorkerNameForm)> {
         let &FinishedFile {
             hir,
             analysis,

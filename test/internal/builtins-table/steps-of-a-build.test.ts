@@ -1,12 +1,12 @@
 // A build makes the table in steps, so that an edit to the sources does not wait for all of it: src/codegen/builtins/index.ts.
 import { expect, test } from "bun:test";
-import { bunExe, isASAN, tempDir } from "harness";
-import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { bunExe, isASAN, isDebug, tempDir } from "harness";
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { crateOf } from "../../../scripts/build/codegen.ts";
 import { parseDepfile } from "../../../scripts/build/depfile.ts";
 import { globSources } from "../../../scripts/glob-sources.ts";
-import type { SourcedDeclaration } from "../../../src/codegen/builtins/declarations.ts";
+import type { MemberDeclaration, SourcedDeclaration } from "../../../src/codegen/builtins/declarations.ts";
 import { deserialize, serialize, withLinesCounted } from "../../../src/codegen/builtins/handover.ts";
 import { engineDirectory, engineFiles as generated, generatorEnv } from "./engine-files.ts";
 
@@ -22,11 +22,14 @@ test("a value comes back as it was, with what it shares", () => {
     second: shared,
     equal: { list: [1, "number", null] },
   };
-  const back = deserialize(serialize(value)) as typeof value;
+  const text = serialize(value);
+  const back = deserialize(text) as typeof value;
   expect(back).toStrictEqual(value);
   expect(back.second).toBe(back.first);
   expect(back.equal).not.toBe(back.first);
   expect(back.map.has(back.first)).toBe(true);
+  // The text has one row for each object. A copy where one object was, or one object where two were, is another text.
+  expect(serialize(back)).toBe(text);
 });
 
 test.each([
@@ -85,17 +88,31 @@ test.skipIf(generated === undefined)(
       ]),
     ).toEqual([passed, passed]);
 
-    // After a failure it reads the sources, to say where. That they have nothing wrong does not make it pass.
+    // The step counts the lines before it hands them over, so that a line more above a declaration is the same text.
     const found = deserialize(readFileSync(at("declarations"), "utf8")) as { declarations: SourcedDeclaration[] };
-    found.declarations.push(found.declarations.find(({ declaration }) => declaration.declares === "Member")!);
+    const counted = withLinesCounted(found.declarations);
+    const uncounted = found.declarations.filter(({ source }, index) => source.line !== counted[index].source.line);
+    expect([...new Set(uncounted.map(({ source }) => source.file))]).toEqual([]);
+
+    // After a failure it reads the sources, to say where. That they have nothing wrong does not make it pass.
+    const twice = found.declarations.find(({ declaration }) => declaration.declares === "Member")!;
+    found.declarations.push(twice);
     writeFileSync(at("broken"), serialize(found));
     const [stepped, broken] = await Promise.all([
       table("steps", `--declarations=${at("declarations")}`, `--syntax-uses=${at("uses")}`),
       table("failed", `--declarations=${at("broken")}`, `--syntax-uses=${at("uses")}`),
     ]);
     expect([stepped, await alone]).toEqual([passed, passed]);
-    expect(broken.errors.at(-1)).toStartWith("The sources do not have this problem");
-    expect(broken.exitCode).toBe(1);
+    const { path } = twice.declaration as MemberDeclaration;
+    const problem = `${path} is declared in ${twice.source.file} and in ${twice.source.file}`;
+    expect(broken).toEqual({
+      errors: [
+        `error: ${twice.source.file}: ${problem}`,
+        "The sources do not have this problem, so the lines above are not theirs.",
+      ],
+      exitCode: 1,
+    });
+    expect(existsSync(at("failed"))).toBe(false);
 
     const names = readdirSync(at("alone")).sort();
     expect(readdirSync(at("steps")).sort()).toEqual(names);
@@ -106,8 +123,12 @@ test.skipIf(generated === undefined)(
       parseDepfile(readFileSync(at(`${name}.d`), "utf8"), name)
         .map(file => relative(bunRoot, file).replaceAll("\\", "/"))
         .filter(file => /^src\/(?!codegen\/|trim\/)/.test(file) || file.startsWith("src/codegen/builtins/host/"));
-    expect(edited("alone")).not.toBeEmpty();
+    // By itself it reads the sources: what declares that member as a module, and the names of src/js as a text.
+    const readAlone = edited("alone");
+    const unseen = [twice.source.file, "src/js/builtins/BunBuiltinNames.h"].filter(file => !readAlone.includes(file));
+    expect(unseen).toEqual([]);
     expect(edited("steps")).toEqual([]);
   },
-  isASAN ? 300_000 : 120_000,
+  // A debug build needs 1500 s of processor time for the five processes: 330 s with 12 processors, 440 s with 4.
+  isDebug ? 900_000 : isASAN ? 300_000 : 120_000,
 );

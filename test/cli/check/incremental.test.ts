@@ -72,6 +72,17 @@ const dependency = {
   "node_modules/dep/two.d.ts": `export const x: 2;`,
   "user.ts": prints("x", "dep"),
 };
+/** Two files that see `b.ts` as one module, but don't agree on whether it has a default. The first one decides. */
+const all = (from: string) =>
+  `import * as ns from "${from}";\nexport const shown: never = null! as { [k in keyof typeof ns]: 1 };\n`;
+const disagreeing: Files = {
+  "tsconfig.json": config({ module: "esnext", moduleResolution: "bundler" }),
+  "b.ts": `export const x = 1;\nexport default { y: 2 };`,
+  "equals.ts": `import b = require("./b");\nimport other = require("./other");\nexport = b;`,
+  "other.ts": `export const x = 1;`,
+  "user1.ts": all("./b"),
+  "user2.ts": all("./equals"),
+};
 
 describe.concurrent("an edit that changes the errors of other files", () => {
   // prettier-ignore
@@ -142,6 +153,15 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a file that a reference names", { "tsconfig.json": config({ composite: true }), "a.ts": `/// <reference path="./b.ts" />\nexport const a = 1;`, "b.ts": `export const b = 1;`, "c.ts": `export const c = 1;` }, { "a.ts": ["a = 1", "a: string = 1"] }],
     ["a file outside the list of a composite project", { "tsconfig.json": config({ composite: true }, { files: ["a.ts"] }), "a.ts": `export const a = 1;`, "b.ts": `export const b = 1;` }, { "a.ts": `import "./b";\nexport const a = 1;` }],
     ["a second copy of a package", { "node_modules/one/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/one/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/one/index.d.ts": `export { x } from "dep";`, "node_modules/two/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/two/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/two/index.d.ts": `export { x } from "dep";`, "user.ts": `import { x as a } from "one";\nimport { x as b } from "two";\nexport const shown: never = [a, b];` }, { "node_modules/one/node_modules/dep/index.d.ts": ["1", "2"] }],
+    ["another import that decides whether a module has a default", { ...disagreeing, "user1.ts": prints("x", "./b") }, { "user1.ts": all("./b") }],
+    ["an import that no longer decides whether a module has a default", disagreeing, { "user1.ts": prints("x", "./b") }],
+    ["a file that another one decides for whether a module has a default", disagreeing, { "user2.ts": ["never", "1"] }],
+    ["a file that begins to ask whether a module has a default", { ...disagreeing, "user1.ts": `import * as ns from "./b";\nns.x;` }, { "user1.ts": all("./b") }],
+    ["an `export =` of a module that other files import", { ...disagreeing, "equals.ts": disagreeing["equals.ts"].replace("= b", "= other"), "user0.ts": all("./equals") }, { "equals.ts": ["export = other", "export = b"] }],
+    ["an `export =` that becomes that of another module", { ...disagreeing, "user0.ts": all("./equals") }, { "equals.ts": ["export = b", "export = other"] }],
+    ["another file that decides whether a module has a default", disagreeing, { "user0.ts": all("./equals") }],
+    ["a deleted file that decided whether a module has a default", disagreeing, { "user1.ts": null }],
+    ["an import of a CommonJS module in another format", { ...disagreeing, "tsconfig.json": config({ module: "nodenext" }), "equals.ts": "", "package.json": `{ "type": "commonjs" }`, "user1.ts": "export {};", "user2.ts": all("./b.js"), "user0.mts": prints("x", "./b.js") }, { "user0.mts": all("./b.js") }],
     ["the last error before those of declarations", { "tsconfig.json": config({ declaration: true }), "a.ts": `export const a: 1 = 2;`, "b.ts": `export const C = class { private p = 1 };` }, { "a.ts": ["2", "1"] }],
   ];
   test.each(edits)("%s", async (_, files, edit) => {

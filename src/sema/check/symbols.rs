@@ -1901,9 +1901,7 @@ impl<'p, 's> Checker<'p, 's> {
         usage: impl crate::program::Usage,
         module: Sym,
     ) -> bool {
-        if let Some(file) = self.task.file {
-            self.note_search_of_program(file);
-        }
+        self.note_disputed_synthetic_default();
         if let Some(known) = self.p.disputed_synthetic_defaults.get(&self.task, &ty) {
             return known;
         }

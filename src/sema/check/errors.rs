@@ -740,6 +740,19 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// The first file that asks whether a disputed module has a default decides for the rest. An incremental check has to check
+    /// them together.
+    pub(super) fn note_disputed_synthetic_default(&self) {
+        if let Some(file) = self.task.file
+            && !self.discard_if_ahead()
+        {
+            let mut sharing = self.p.files_that_share_errors.lock();
+            if sharing.insert(file) {
+                sharing.extend(self.files().files_disputing_synthetic_defaults());
+            }
+        }
+    }
+
     /// An error that `is_reported_once` was reported in `file`, whether a directive suppresses it or not. An incremental check has
     /// to know where such errors go.
     pub(super) fn note_reported_once(&self, code: u32, file: FileId) {

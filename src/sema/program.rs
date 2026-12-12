@@ -1094,6 +1094,10 @@ pub struct Files<'s> {
     may_import_namespace_of_export_equals: AtomicBool,
     /// See `has_disputed_synthetic_default`. Sorted. Filled by `link`.
     disputed_synthetic_defaults: &'s [Sym],
+    /// The files that import those modules, sorted.
+    files_disputing_synthetic_defaults: &'s [FileId],
+    /// Hash of those modules and of what each import says of them, in program order. 0 if nothing is disputed.
+    pub hash_of_disputed_synthetic_defaults: u64,
     /// Some module has `ModuleSymbolLinks::asks_for_types`.
     resolves_exports_by_types: AtomicBool,
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
@@ -8045,6 +8049,8 @@ impl<'s> Files<'s> {
             has_symbols_to_combine: AtomicBool::new(false),
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],
+            files_disputing_synthetic_defaults: &[],
+            hash_of_disputed_synthetic_defaults: 0,
             resolves_exports_by_types: AtomicBool::new(false),
             memo,
             order: &[],
@@ -12004,8 +12010,7 @@ impl<'s> Files<'s> {
             })
             .collect();
         self.global_aliases_resolved_by_types = slice_in(&by_types, self.arena);
-        let disputed = self.find_disputed_synthetic_defaults();
-        self.disputed_synthetic_defaults = slice_in(&disputed, self.arena);
+        self.find_disputed_synthetic_defaults();
     }
 
     /// `module_value`, or the symbol it's a clone of.
@@ -12023,9 +12028,40 @@ impl<'s> Files<'s> {
                 .is_ok()
     }
 
-    fn find_disputed_synthetic_defaults(&self) -> Vec<Sym> {
+    pub fn files_disputing_synthetic_defaults(&self) -> &'s [FileId] {
+        self.files_disputing_synthetic_defaults
+    }
+
+    fn find_disputed_synthetic_defaults(&mut self) {
+        let mut uses = self.uses_of_synthetic_defaults();
         let mut answers: FxHashMap<Sym, bool> = FxHashMap::default();
-        let mut disputed = Vec::new();
+        let disputing = uses
+            .iter()
+            .filter(|&&(value, _, answer)| *answers.entry(value).or_insert(answer) != answer);
+        let mut disputed: Vec<Sym> = disputing.map(|it| it.0).collect();
+        if disputed.is_empty() {
+            return;
+        }
+        disputed.shared_sort_unstable();
+        disputed.dedup();
+        uses.retain(|it| disputed.binary_search(&it.0).is_ok());
+        let path = |file: FileId| self.module(file).file_name();
+        let described: Vec<_> = uses
+            .iter()
+            .map(|&(value, file, answer)| (path(value.file), path(file), answer))
+            .collect();
+        self.hash_of_disputed_synthetic_defaults = surface::hash_of(&described);
+        let mut files: Vec<FileId> = uses.iter().map(|it| it.1).collect();
+        files.shared_sort_unstable();
+        files.dedup();
+        self.files_disputing_synthetic_defaults = slice_in(&files, self.arena);
+        self.disputed_synthetic_defaults = slice_in(&disputed, self.arena);
+    }
+
+    /// The value of each module that a namespace import or an `import()` names, the file, and whether the value has a
+    /// synthetic default there. Empty if they can't disagree.
+    fn uses_of_synthetic_defaults(&self) -> Vec<(Sym, FileId, bool)> {
+        let mut found = Vec::new();
         // Most programs have nothing to dispute, so skip the walk over their imports.
         let calls_import_of_export_equals = |file: FileId| {
             let calls = self.hir(file).specifier_uses.iter();
@@ -12040,11 +12076,11 @@ impl<'s> Files<'s> {
             && !(self.may_import_namespace_of_export_equals).load(Ordering::Relaxed)
             && !(self.order.iter()).any(|&file| calls_import_of_export_equals(file))
         {
-            return disputed;
+            return found;
         }
         for has_export_equals in [true, false] {
             // Without an `export =` a module is its own value, and only in Node's formats does the answer depend on the importer.
-            if !has_export_equals && answers.is_empty() && !self.options.module.is_node() {
+            if !has_export_equals && found.is_empty() && !self.options.module.is_node() {
                 break;
             }
             for &file in self.order.iter() {
@@ -12069,15 +12105,11 @@ impl<'s> Files<'s> {
                     };
                     let value = self.module_value_before_cloning(module);
                     let answer = self.synthetic_default((file, usage), module).is_some();
-                    if *answers.entry(value).or_insert(answer) != answer {
-                        disputed.push(value);
-                    }
+                    found.push((value, file, answer));
                 }
             }
         }
-        disputed.shared_sort_unstable();
-        disputed.dedup();
-        disputed
+        found
     }
 
     fn find_aliases_from_nested_export_collisions(&self) -> Vec<(Sym, FileId)> {

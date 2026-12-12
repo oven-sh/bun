@@ -310,13 +310,14 @@ impl ViWait {
             return Ok(Some(result));
         };
         let bind = |host_fn: JSHostFn| {
-            JSFunction::create(global, "", host_fn, 1, Default::default()).bind(
+            let bound = JSFunction::create(global, "", host_fn, 1, Default::default()).bind(
                 global,
                 this_value,
                 &BunString::EMPTY,
                 1.0,
                 &[],
-            )
+            )?;
+            bun_jsc::js_threads::keep_to_this_thread(global, bound)
         };
         let reactions = [
             bind(generated::Bun__ViWait__onFulfilled)?,

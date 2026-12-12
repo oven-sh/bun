@@ -23,6 +23,9 @@
 #include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/JSModuleEnvironment.h>
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSThread.h>
+#include <JavaScriptCore/ThreadAPI.h>
+#include <wtf/Scope.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/CyclicModuleRecord.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
@@ -76,6 +79,18 @@ static void evictModulesAndTheirImporters(Zig::GlobalObject*, Vector<String>&& m
 static void clearCompiledProgramFailures(Zig::GlobalObject*, std::optional<JSC::AOT::ModuleID> patched = std::nullopt);
 #endif
 
+static uint32_t currentThreadID(JSC::VM& vm)
+{
+    return JSC::threadsEnabled() ? JSC::JSThread::currentID(vm) : 0;
+}
+
+static JSC::EncodedJSValue throwModuleMocksAreForMainThread(JSC::JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSC::throwConcurrentAccessError(globalObject, scope, "Only the main thread can manage module mocks"_s);
+    return {};
+}
+
 static bool isValidNamespaceCharacter(char16_t c)
 {
     return isASCIIAlphanumeric(c) || c == '_' || c == '-' || c == '/' || c == '@';
@@ -96,6 +111,7 @@ static bool throwForUnknownPlugin(JSC::JSGlobalObject* globalObject, JSC::ThrowS
 
 static JSC::EncodedJSValue jsFunctionAppendOnLoadPluginBody(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callframe, BunPluginTarget target, BunPlugin::Base& plugin)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (throwForUnknownPlugin(globalObject, scope))
@@ -158,6 +174,7 @@ static JSC::EncodedJSValue jsFunctionAppendOnLoadPluginBody(JSC::JSGlobalObject*
 
 static EncodedJSValue jsFunctionAppendVirtualModulePluginBody(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callframe)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (throwForUnknownPlugin(globalObject, scope))
@@ -232,6 +249,7 @@ extern "C" JSC::EncodedJSValue SYSV_ABI BunObject_getter_main(JSC::JSGlobalObjec
 
 static JSC::EncodedJSValue jsFunctionAppendOnResolvePluginBody(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callframe, BunPluginTarget target, BunPlugin::Base& plugin)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (throwForUnknownPlugin(globalObject, scope))
@@ -552,6 +570,8 @@ public:
     // Patches are undone newest first: two modules can export one variable (`export *`), and each patch saved what it found there.
     unsigned patchOrder { 0 };
     State state { State::NotCalled };
+    // The id of the thread that has called the factory.
+    uint32_t factoryThread { 0 };
     // Moments (OnLoad::moduleMockSequenceNumber) of the factory call and of the import() that led to it. Kept after the factory has settled.
     uint32_t calledAt { 0 };
     uint32_t requestedAt { 0 };
@@ -1164,6 +1184,7 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionOriginalWithoutUninitializedExports);
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionOriginalWithoutUninitializedExports, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     JSObject* original = callframe->argument(0).getObject();
     return JSValue::encode(original ? JSValue(withoutUninitializedExports(defaultGlobalObject(globalObject), original)) : callframe->argument(0));
 }
@@ -1372,6 +1393,7 @@ __attribute__((minsize)) static JSC::JSPromise* originalModuleAfter(Zig::GlobalO
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidLoadBeforeOriginal, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto [mock, original] = toModuleMockWith<JSC::JSPromise>(lexicalGlobalObject, scope, callframe->argument(1));
@@ -1387,6 +1409,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidLoadBeforeOriginal, (JSC::JSGlob
 #if ENABLE(AOT)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionOriginalTurnDidEnd, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto [mock, original] = toModuleMockWith<JSC::JSPromise>(lexicalGlobalObject, scope, callframe->argument(1));
@@ -1403,6 +1426,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionOriginalTurnDidEnd, (JSC::JSGlobalObject * le
 #if ENABLE(AOT)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockFailedBelowOriginal, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSPromise* original = toModuleMockWith<JSC::JSPromise>(lexicalGlobalObject, scope, callframe->argument(1)).second;
@@ -1424,6 +1448,7 @@ static JSC::JSPromise* originalAfterDependencies(Zig::GlobalObject* globalObject
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionOriginalImportsDidLoad, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -1450,7 +1475,7 @@ static Vector<JSObject*, 2> factoriesInAsyncContext(Zig::GlobalObject* globalObj
     auto& vm = JSC::getVM(globalObject);
     auto& names = WebCore::builtinNames(vm);
     Vector<JSObject*, 2> factories;
-    for (JSObject* frame = globalObject->m_asyncContextData.get()->getInternalField(0).getObject(); frame;) {
+    for (JSObject* frame = globalObject->asyncContextData()->getInternalField(0).getObject(); frame;) {
         JSValue storage = frame->getDirect(vm, names.storagePublicName());
         if (storage && storage.inherits<JSModuleMock>())
             factories.append(asObject(storage));
@@ -1471,7 +1496,7 @@ static JSValue asyncContextAroundFactoryOf(Zig::GlobalObject* globalObject, JSMo
 {
     auto& vm = JSC::getVM(globalObject);
     auto& names = WebCore::builtinNames(vm);
-    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue context = globalObject->asyncContextData()->getInternalField(0);
     for (JSObject* frame = context.getObject(); frame;) {
         JSValue previous = frame->getDirect(vm, names.prevPublicName());
         if (frame->getDirect(vm, names.storagePublicName()) == JSValue(mock))
@@ -2007,12 +2032,13 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockImportOriginal, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
     auto* mock = toModuleMock(lexicalGlobalObject, scope, callframe->thisValue());
     RETURN_IF_EXCEPTION(scope, {});
 #if ENABLE(AOT)
     // Compiled bodies run inside this call. In `bun test` loader jobs run them, outside the factory's frame.
-    auto* asyncContext = defaultGlobalObject(lexicalGlobalObject)->m_asyncContextData.get();
+    auto* asyncContext = defaultGlobalObject(lexicalGlobalObject)->asyncContextData();
     JSValue factoryContext = asyncContext->getInternalField(0);
     if (JSC::getVM(lexicalGlobalObject).hasCompiledCode())
         asyncContext->putInternalField(JSC::getVM(lexicalGlobalObject), 0, asyncContextAroundFactoryOf(defaultGlobalObject(lexicalGlobalObject), mock));
@@ -2201,7 +2227,7 @@ __attribute__((minsize)) JSValue JSModuleMock::callFactory(Zig::GlobalObject* gl
         // The context survives the factory's awaits, so an import() it makes later can still be traced back to it.
         Bun::beginTrackingAsyncContexts(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        auto* asyncContext = globalObject->m_asyncContextData.get();
+        auto* asyncContext = globalObject->asyncContextData();
         JSValue previous = asyncContext->getInternalField(0);
         asyncContext->putInternalField(vm, 0, Bun::createAsyncContextFrame(globalObject, this, previous));
         JSValue result = JSC::profiledCall(globalObject, ProfilingReason::API, factoryValue, JSC::getCallData(factoryValue), JSC::jsUndefined(), arguments);
@@ -2569,6 +2595,7 @@ void JSModuleMock::settleWithPromised(Zig::GlobalObject* globalObject, JSValue v
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockFactoryDidFulfill, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -2596,6 +2623,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockFactoryDidFulfill, (JSC::JSGlobalOb
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockFactoryDidReject, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto [mock, pending] = toModuleMockWith<JSC::JSPromise>(lexicalGlobalObject, scope, callframe->argument(1));
@@ -2611,6 +2639,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockFactoryDidReject, (JSC::JSGlobalObj
 #if ENABLE(AOT)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionAbandonedMockBodyDidEnd, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto [mock, pending] = toModuleMockWith<JSC::JSPromise>(lexicalGlobalObject, scope, callframe->argument(1));
@@ -2635,6 +2664,8 @@ __attribute__((minsize)) JSC::JSPromise* JSModuleMock::run(Zig::GlobalObject* gl
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    JSC::ModuleClaim claim { vm, this };
+    RETURN_IF_EXCEPTION(scope, nullptr);
     switch (state) {
     case State::Settled:
         return nullptr;
@@ -2651,6 +2682,7 @@ __attribute__((minsize)) JSC::JSPromise* JSModuleMock::run(Zig::GlobalObject* gl
     }
 
     state = State::Running;
+    factoryThread = currentThreadID(vm);
 #if ENABLE(AOT)
     // Nothing has fetched the failure of the previous call. This call replaces it.
     lateFactoryError.clear();
@@ -3059,6 +3091,7 @@ __attribute__((minsize)) static void giveTurns(Zig::GlobalObject* globalObject)
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionGiveTurnsToModuleMocks, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& plugins = globalObject->onLoadPlugins;
     if (callframe->argument(1).isUndefined())
@@ -3131,6 +3164,7 @@ static void endWaitForTurn(Zig::GlobalObject* globalObject, JSModuleMock* mock)
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionRunModuleMockLater, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -3895,11 +3929,13 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         // The wrapper of a require()d ES module isn't in its requirer's m_children, so only its parent links the two.
         addRequirer(globalObject, importersOf, requireKeys, commonJSModule->m_parent.get(), commonJSModule->parentFilename(), commonJSModule);
         RETURN_IF_EXCEPTION(scope, );
+        SharedCellLocker threadLocker { commonJSModule };
         for (auto& child : commonJSModule->m_children) {
             addRequirer(globalObject, importersOf, requireKeys, commonJSModule, commonJSModule->filename(), child.get());
             RETURN_IF_EXCEPTION(scope, );
         }
         if (auto* children = commonJSModule->m_childrenValue ? dynamicDowncast<JSC::JSArray>(commonJSModule->m_childrenValue.get()) : nullptr) {
+            SharedCellLocker childrenLocker { children };
             for (unsigned i = 0; i < children->length(); ++i) {
                 // canGetIndexQuickly() skips accessors, so no script runs here.
                 addRequirer(globalObject, importersOf, requireKeys, commonJSModule, commonJSModule->filename(), children->canGetIndexQuickly(i) ? children->getIndexQuickly(i) : JSValue());
@@ -4147,6 +4183,7 @@ static void evictModulesAndTheirImporters(Zig::GlobalObject* globalObject, Vecto
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionEvictModulesThatHaveLoaded, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame*))
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     Bun::evictModulesThatHaveLoaded(globalObject);
@@ -4276,6 +4313,7 @@ static void forEachPreloadMock(Zig::GlobalObject* globalObject, const Functor& f
 // The mock of a preload file is the original of the mocks that displace it.
 void noteOriginalUnderPreloadMock(Zig::GlobalObject* globalObject, const String& originalKey)
 {
+    JSC::ModuleLocker moduleLocker;
     String path = withoutOriginalModuleQuery(originalKey);
     bool displacesPreloadMock = false;
     auto* registered = registeredModuleMock(globalObject, path);
@@ -4887,6 +4925,7 @@ static void didEndMockOverPreload(Zig::GlobalObject* globalObject, JSModuleMock*
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionDisposeModuleMock, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -4926,6 +4965,7 @@ __attribute__((minsize)) static bool hasUnevaluatedImporter(Zig::GlobalObject* g
 // The body of the module that `mock` patched has run since, and has given a value to the exports that had none. Resolves once the factory has settled too.
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionPatchedModuleDidRun, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -5719,6 +5759,7 @@ JSC::JSPromise* fetchedCompiledMockTurn(Zig::GlobalObject*, uint32_t module, con
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionRetryCompiledMockTurn, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -5898,11 +5939,12 @@ static bool isBelowOriginal(Zig::GlobalObject* globalObject, const auto& factory
 static JSC::JSPromise* waitForPatch(Zig::GlobalObject* globalObject, JSC::JSPromise* patched)
 {
     auto& vm = JSC::getVM(globalObject);
+    JSC::CellLocker threadLocker { patched };
     bool wasHandled = patched->isHandled();
     auto* settled = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     patched->performPromiseThen(vm, globalObject, JSC::jsUndefined(), JSC::jsUndefined(), settled);
     if (!wasHandled)
-        patched->setFlags(patched->flags() & ~JSC::JSPromise::isHandledFlag);
+        patched->markAsUnhandled();
     return settled;
 }
 
@@ -6449,6 +6491,9 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
 
 __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, ModuleMockFunction function)
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -7654,6 +7699,9 @@ static std::optional<JSC::AOT::ModuleID> commonJSFileOfPreloadSetAside(Zig::Glob
 
 static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, JSValue returned)
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -7714,6 +7762,9 @@ static JSModuleMock* moduleMockForTest(Zig::GlobalObject* globalObject, const St
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -7733,7 +7784,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
         bool mayBeKept = isKeptUnderMockOfHook(globalObject, mock, specifier.key);
         // As in jsFunctionModuleMockImportOriginal(), if the mock's own factory imports by name.
         if (auto factories = factoriesInAsyncContext(globalObject); vm.hasCompiledCode() && !factories.isEmpty() && factories[0] == mock) {
-            auto* asyncContext = globalObject->m_asyncContextData.get();
+            auto* asyncContext = globalObject->asyncContextData();
             JSValue factoryContext = asyncContext->getInternalField(0);
             asyncContext->putInternalField(vm, 0, asyncContextAroundFactoryOf(globalObject, mock));
             JSC::JSPromise* original = importOriginalModule(globalObject, mock, true, callerPath(vm, callframe));
@@ -7802,6 +7853,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireActualModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -7816,6 +7870,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireActualModule, (JSC::JSGlobalObject * l
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportMockDidLoad, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -7835,6 +7890,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportMockDidLoad, (JSC::JSGlobalObject * lex
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportMockModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -7873,6 +7931,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportMockModule, (JSC::JSGlobalObject * lexi
 
 static JSC::EncodedJSValue requireMockModule(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, ASCIILiteral signature, bool fromOriginal)
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -7912,6 +7973,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateMockFromModule, (JSC::JSGlobalObject * 
 // Jest calls every mock's factory again after resetModules(), and loads packages again. Vitest keeps the exports and the packages.
 __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, bool callFactoriesAgain)
 {
+    if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
+        return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -8152,6 +8216,7 @@ static void forEachPendingModulePatch(Zig::GlobalObject* globalObject, const Fun
 
 extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasPendingModulePatches(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     bool hasPending = false;
     forEachPendingModulePatch(globalObject, [&](JSModuleMock*) { hasPending = true; });
     return hasPending;
@@ -8159,11 +8224,13 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasPendingModulePatches(Zig::Glo
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__forgetPendingModulePatches(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     forEachPendingModulePatch(globalObject, [](JSModuleMock* mock) { mock->hasPendingPatch = false; });
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__clearPendingVitestPatches(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     forEachPendingModulePatch(globalObject, [](JSModuleMock* mock) { mock->hasPendingPatch = !mock->isOfVitest(); });
 }
 
@@ -8224,6 +8291,7 @@ __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* g
 // Called after the preloads and before the load of each test file, including the first. Modules loaded before the first call belong to a preload.
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__didBeginTestFile(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     if (globalObject->vm().hasCompiledCode()) {
         Bun::clearSavedResolutions(globalObject);
         JSC::AOT::didBeginTestFile(globalObject);
@@ -8233,6 +8301,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__didBeginTestFile(Zig::GlobalObje
 
 extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoModuleMocksOfTestFile(Zig::GlobalObject* globalObject, bool nextLoadSharesModules)
 {
+    JSC::ModuleLocker moduleLocker;
 #if ENABLE(AOT)
     if (nextLoadSharesModules && globalObject->vm().hasCompiledCode())
         JSC::AOT::tellOfFilesRunAgainBehindUnmock(globalObject);
@@ -8593,6 +8662,7 @@ static void replaceModuleWithItsExports(Zig::GlobalObject* globalObject, JSC::Ab
 // So evict it too, and leave a module with the same exports in its place so that a later import doesn't evaluate the file again.
 extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::GlobalObject* globalObject, const BunString* path)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto& plugins = globalObject->onLoadPlugins;
@@ -8650,6 +8720,7 @@ extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::Gl
 // The next run of a test file whose imports are loaded begins before the read of what this run was fetching ends.
 extern "C" void JSMock__willRunTestFileAgain([[maybe_unused]] Zig::GlobalObject* globalObject, [[maybe_unused]] const BunString* path)
 {
+    JSC::ModuleLocker moduleLocker;
 #if ENABLE(AOT)
     if (auto file = globalObject->vm().hasCompiledCode() ? Bun::compiledModuleForPath(path->toWTFString()) : std::nullopt)
         JSC::AOT::willRunTestFileAgain(globalObject, *file);
@@ -8659,6 +8730,7 @@ extern "C" void JSMock__willRunTestFileAgain([[maybe_unused]] Zig::GlobalObject*
 // While this is true, the next test file would pick up this file's still-loading modules and the mocks they imported.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasModulesToEvict(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
 #if ENABLE(AOT)
     if (globalObject->vm().hasCompiledCode() && JSC::AOT::hasDeferredFetchToEvict(globalObject))
         return true;
@@ -8669,6 +8741,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasModulesToEvict(Zig::GlobalObj
 // Under --aot an import() of a mocked file waits in the runtime while `bun test` reads the file. Plain runs hold none.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasHeldImports(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     return globalObject->vm().hasCompiledCode() && JSC::AOT::hasMockImportsAwaitingSource(globalObject);
 }
 
@@ -8676,6 +8749,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasHeldImports(Zig::GlobalObject
 JSC_DECLARE_HOST_FUNCTION(jsFunctionProvideActualFile);
 JSC_DEFINE_HOST_FUNCTION(jsFunctionProvideActualFile, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     JSValue importOriginal = callFrame->argument(0);
     return JSValue::encode(JSC::call(globalObject, importOriginal, JSC::getCallData(importOriginal), JSC::jsUndefined(), ArgList()));
 }
@@ -8684,6 +8758,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionProvideActualFile, (JSC::JSGlobalObject * glo
 // `bun test` first undoes the mocks of a test file and then lets pending loads end: no factory is called for them, and they get the files themselves.
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__releaseHeldImports(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     JSC::JSFunction* providesActualFile = nullptr;
     JSC::AOT::didFinishTests(globalObject);
@@ -8739,6 +8814,7 @@ static JSValue evaluateModuleMock(Zig::GlobalObject*, JSC::AbstractModuleRecord*
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidEvaluate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto [mock, record] = toModuleMockWith<JSC::AbstractModuleRecord>(globalObject, scope, callframe->argument(1));
@@ -8754,6 +8830,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidEvaluate, (JSC::JSGlobalObject *
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidNotEvaluate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* record = toModuleMockWith<JSC::AbstractModuleRecord>(globalObject, scope, callframe->argument(1)).second;
@@ -8766,6 +8843,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockDidNotEvaluate, (JSC::JSGlobalObjec
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleMockWithDependency, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto* dependency = dynamicDowncast<JSC::JSModuleNamespaceObject>(callframe->argument(0));
     auto* record = dynamicDowncast<JSC::AbstractModuleRecord>(callframe->argument(1));
@@ -8776,6 +8854,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleMockWithDependency, (JSC::JSGlo
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateModuleMockInTurn, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto [mock, context] = toModuleMockWith<JSC::InternalFieldTuple>(globalObject, scope, callframe->argument(1));
@@ -8792,6 +8871,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateModuleMockInTurn, __a
 // `evaluate(mock, original)` in the source that sourceCodeOfModuleMock() generates.
 JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleMock, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -9073,7 +9153,10 @@ JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& match
 
 std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path, const String& from)
 {
-    ASSERT(virtualModules);
+    JSC::ModuleLocker moduleLocker;
+    // The caller has tested it without the lock.
+    if (!virtualModules) [[unlikely]]
+        return std::nullopt;
 
     if (path.isNull()) [[unlikely]]
         return std::nullopt;
@@ -9311,12 +9394,14 @@ static Vector<unsigned> collectPendingRoots(Zig::GlobalObject* globalObject)
 #if ENABLE(AOT)
 BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledFactorySettled, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     uncheckedDowncast<JSC::JSPromise>(callFrame->argument(1))->resolve(globalObject, JSC::getVM(globalObject), callFrame->argument(0));
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionDecideFailureRetention, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto* mock = Zig::toModuleMock(globalObject, scope, callFrame->argument(1));
@@ -9327,6 +9412,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionDecideFailureRetention, (JSC::JSGlobalObject 
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionSettleReplacedFactory, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto* patched = uncheckedDowncast<JSC::JSPromise>(callFrame->argument(1));
     patched->resolve(globalObject, JSC::getVM(globalObject), JSC::jsUndefined());
     return JSC::JSValue::encode(JSC::jsUndefined());
@@ -9334,6 +9420,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionSettleReplacedFactory, (JSC::JSGlobalObject *
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledFactoryFailed, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     uncheckedDowncast<JSC::JSPromise>(callFrame->argument(1))->reject(JSC::getVM(globalObject), callFrame->argument(0));
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
@@ -9341,6 +9428,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledFactoryFailed, (JSC::JSGlobalObject *
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryResolve, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -9401,6 +9489,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryResolve, (JSC::JSGlobalObjec
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryReject, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -9482,6 +9571,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryReject, (JSC::JSGlobalObject
 
 extern "C" JSC::EncodedJSValue Bun__runOnResolvePlugins(Zig::GlobalObject* globalObject, const BunString* namespaceString, const BunString* path, const BunString* from, const BunString* importerNamespace, const BunString* resolveDir, Zig::BunPlugin::OnResolve::Asker asker)
 {
+    JSC::ModuleLocker moduleLocker;
     bool engineAsks = false;
     if (std::optional<JSC::EncodedJSValue> kept = Bun::takeSavedResolution(globalObject, namespaceString, path, from, engineAsks))
         return *kept;
@@ -9495,6 +9585,7 @@ extern "C" JSC::EncodedJSValue Bun__runOnResolvePlugins(Zig::GlobalObject* globa
 
 extern "C" bool Bun__isKeyOfLoadedModule(Zig::GlobalObject* globalObject, const BunString* key)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     String string = key->toWTFString();
@@ -9530,6 +9621,7 @@ extern "C" BunString Bun__resolveVirtualModule(Zig::GlobalObject* globalObject, 
 
 extern "C" bool Bun__hasOnLoad(Zig::GlobalObject* globalObject, const BunString* namespaceString, const BunString* path)
 {
+    JSC::ModuleLocker moduleLocker;
     auto* group = globalObject->onLoadPlugins.group(namespaceString ? namespaceString->toWTFString(BunString::ZeroCopy) : String());
     if (!group)
         return false;
@@ -9685,6 +9777,9 @@ JSC::JSPromise* runModuleMock(Zig::GlobalObject* globalObject, JSC::JSObject* mo
     if (!synchronous && mock->state == Zig::JSModuleMock::State::NotCalled) {
         if (mock->importsOriginal)
             return nullptr;
+        // Turns are given by the event loop of the main thread, which can be blocked.
+        if (vm.isThreadVM()) [[unlikely]]
+            RELEASE_AND_RETURN(scope, mock->run(globalObject, false));
         // Call the factory from a microtask, not under the loader's fetch of this module: what the factory loads may import it too.
         String specifier = mock->specifier->value(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -9949,6 +10044,7 @@ bool moduleMockImportsByKey(Zig::GlobalObject* globalObject, const String& key)
 
 bool isModuleMockWaitingForFactory(Zig::GlobalObject* globalObject, const String& key)
 {
+    JSC::ModuleLocker moduleLocker;
     auto* mock = Zig::registeredModuleMock(globalObject, key);
     if (!mock)
         mock = dynamicDowncast<Zig::JSModuleMock>(globalObject->onLoadPlugins.moduleMocksBeingLoaded.get(key).get());
@@ -9958,6 +10054,7 @@ bool isModuleMockWaitingForFactory(Zig::GlobalObject* globalObject, const String
 // A module that Vitest externalizes gets the original of what vi.mock() mocked. Jest's mocks reach packages too.
 String packageImportKey(Zig::GlobalObject* globalObject, const String& key, const String& importer, bool isESM)
 {
+    JSC::ModuleLocker moduleLocker;
     if (!Zig::isInNodeModules(importer) || Zig::isBuiltinModuleKey(key))
         return key;
     auto* mock = Zig::registeredModuleMock(globalObject, key);
@@ -10018,6 +10115,7 @@ __attribute__((minsize)) static bool haveUnfinishedImporterInCommon(Zig::GlobalO
 
 __attribute__((minsize)) String keyOfImportWhileModuleMocksRun(Zig::GlobalObject* globalObject, const String& key, const String& importer, bool isESM)
 {
+    JSC::ModuleLocker moduleLocker;
     // It imports nothing, so it waits for no mock, and only its own key is served.
     if (Zig::isModuleMockEvaluatorKey(key))
         return key;
@@ -10080,6 +10178,8 @@ __attribute__((minsize)) String keyOfImportWhileModuleMocksRun(Zig::GlobalObject
     String requested;
     while (std::exchange(requested, given) != given) {
         for (auto& running : globalObject->onLoadPlugins.runningModuleMocks) {
+            if (uncheckedDowncast<Zig::JSModuleMock>(running.mock.get())->factoryThread != Zig::currentThreadID(globalObject->vm()) && !callers.contains(running.mock.get()))
+                continue;
             bool isInChain = running.importChain.contains(importer);
             String mocked = uncheckedDowncast<Zig::JSModuleMock>(running.mock.get())->specifier->tryGetValue().data;
             // Once another mock has replaced it, imports from its file are no longer attributed to the factory.
@@ -10127,6 +10227,7 @@ __attribute__((minsize)) String keyOfImportWhileModuleMocksRun(Zig::GlobalObject
 
 JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, const JSC::Identifier& name)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto resolution = moduleNamespace->moduleRecord()->resolveExport(globalObject, name);
@@ -10141,6 +10242,7 @@ JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject* globalObject
 #if ENABLE(AOT)
 JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::JSObject* moduleNamespace, const JSC::Identifier& name)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     // A namespace object that was created under a mock keeps reading its names from that mock. The record is the module's current one.
@@ -10177,6 +10279,7 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::ModuleLocker moduleLocker;
     Zig::GlobalObject* global = static_cast<Zig::GlobalObject*>(globalObject);
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto& plugins = global->onLoadPlugins;

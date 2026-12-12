@@ -168,6 +168,7 @@ interface TransactionController {
   exclusive: TransactionStatements;
 }
 let controllers: WeakMap<Database, TransactionController> | undefined;
+if (USES_THREADS) controllers = new WeakMap();
 
 class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = any[]> {
   constructor(raw: CppSQLStatement<ReturnType>) {

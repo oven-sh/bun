@@ -269,6 +269,17 @@ pub(crate) fn written_name_of_prototype(hir: &File<'_>, expression: ExprId) -> O
     }
 }
 
+/// The value in the `P.prototype = value` that stands for the initializer of `P`.
+pub(crate) fn find_moved_initializer(hir: &File<'_>, statement: StmtId) -> Option<ExprId> {
+    let StmtKind::Expr(store) = hir[statement].kind else {
+        return None;
+    };
+    let ExprKind::Assign { target, value, .. } = hir[store].kind else {
+        return None;
+    };
+    written_name_of_prototype(hir, target).map(|_| value)
+}
+
 pub(crate) fn construct_objects_created_below<'s>(
     arena: &'s Arena,
     atoms: &Interner<'s>,

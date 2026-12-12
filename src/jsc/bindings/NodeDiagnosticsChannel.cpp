@@ -61,12 +61,13 @@ JSC_DEFINE_HOST_FUNCTION(jsObservePromise, (JSGlobalObject * globalObject, CallF
     if (promise->getPrototypeDirect() != globalObject->promisePrototype() && callFrame->argument(1) != promise->realm()->promisePrototype()->getDirect(vm, vm.propertyNames->then))
         return JSValue::encode(jsBoolean(false));
 
+    CellLocker threadLocker { promise };
     bool wasHandled = promise->isHandled();
     // Ahead of the call, or it tells the rejection tracker that a rejected promise has a handler now.
     promise->markAsHandled();
     promise->performPromiseThenExported(vm, globalObject, callFrame->argument(2), callFrame->argument(3), jsUndefined());
     if (!wasHandled)
-        promise->setFlags(promise->flags() & ~JSPromise::isHandledFlag);
+        promise->markAsUnhandled();
     return JSValue::encode(jsBoolean(true));
 }
 
@@ -193,7 +194,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__webSocketDiagnostics
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__currentAsyncLocalStores(JSC::JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    return JSValue::encode(asyncContextWithoutModuleGraphs(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0)));
+    return JSValue::encode(asyncContextWithoutModuleGraphs(globalObject, globalObject->asyncContextData()->getInternalField(0)));
 }
 
 // Returns the map, a new one if `maybeMap` is none.

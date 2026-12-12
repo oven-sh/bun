@@ -5,6 +5,7 @@
 #include "JavaScriptCore/LazyPropertyInlines.h"
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/GetterSetter.h>
+#include <JavaScriptCore/InternalFieldTuple.h>
 
 #include "JSNextTickQueue.h"
 #include <JavaScriptCore/JSGlobalObject.h>
@@ -66,6 +67,24 @@ JSNextTickQueue* JSNextTickQueue::create(JSC::JSGlobalObject* globalObject)
     return obj;
 }
 
+JSNextTickQueue* JSNextTickQueue::ofSpawnedThread(JSC::ThreadRealmState& state)
+{
+    JSValue queue = state.asyncContextData->getInternalField(1);
+    return queue.isCell() ? uncheckedDowncast<JSNextTickQueue>(queue.asCell()) : nullptr;
+}
+
+JSNextTickQueue* JSNextTickQueue::ensureOfSpawnedThread(JSC::JSGlobalObject* globalObject, JSC::ThreadRealmState& state)
+{
+    if (auto* queue = ofSpawnedThread(state)) [[likely]]
+        return queue;
+    auto& vm = JSC::getVM(globalObject);
+    auto* queue = create(globalObject);
+    queue->internalField(1).set(vm, queue, jsUndefined());
+    queue->discard(vm);
+    state.asyncContextData->putInternalField(vm, 1, queue);
+    return queue;
+}
+
 void JSNextTickQueue::discard(JSC::VM& vm)
 {
     internalField(0).set(vm, this, jsNumber(0));
@@ -88,7 +107,7 @@ void JSNextTickQueue::drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
     // exception as it was thrown and the tick's async context still current. It is reported here,
     // inside that context; then the async context is put back to what each tick is entered from
     // (the one current now), and the call is made again for the ticks queued after it.
-    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    auto* asyncContextData = globalObject->asyncContextData();
     JSValue asyncContextBetweenTicks = asyncContextData->getInternalField(0);
     for (;;) {
         RETURN_IF_EXCEPTION(scope, );
@@ -98,8 +117,16 @@ void JSNextTickQueue::drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
         MarkedArgumentBuffer drainArgs;
         JSC::call(globalObject, drainFn, drainArgs, "Failed to drain next tick queue"_s);
         auto* exception = scope.exception();
-        if (!exception)
-            return;
+        if (!exception) {
+            if (!JSC::threadsEnabled() || !vm.isThreadVM()) [[likely]]
+                return;
+            // The function of internal/process/thread_ticks leaves the microtasks to its caller.
+            vm.drainMicrotasks();
+            RETURN_IF_EXCEPTION(scope, );
+            if (isEmpty())
+                return;
+            continue;
+        }
         // A termination stays pending for the caller.
         if (!scope.tryClearException())
             return;

@@ -1,6 +1,6 @@
 //! https://dom.spec.whatwg.org/#interface-event
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsStructure, JsWrapper, Result, to_js};
 use crate::generated_bindgen::event::{EventInit, EventName, js_Event as js};
@@ -25,7 +25,8 @@ const STOPPED: Flags = Flags::PROPAGATION_STOPPED.union(Flags::IMMEDIATE_PROPAGA
 const AT_TARGET: u16 = 2;
 
 pub struct Event {
-    flags: Cell<Flags>,
+    /// Only the thread of the event changes them.
+    flags: AtomicU16,
 }
 
 pub(crate) type EventType<'a> = JsLocal<'a, JSAtomString>;
@@ -38,14 +39,14 @@ impl Event {
         flags.set(Flags::CANCELABLE, cancelable);
         flags.set(Flags::COMPOSED, composed);
         Self {
-            flags: Cell::new(flags),
+            flags: AtomicU16::new(flags.bits()),
         }
     }
 
     /// For one that native code fires.
     pub(super) fn trusted() -> Self {
         Self {
-            flags: Cell::new(Flags::TRUSTED),
+            flags: AtomicU16::new(Flags::TRUSTED.bits()),
         }
     }
 
@@ -61,14 +62,18 @@ impl Event {
         js::set_type(this, heap, kind);
     }
 
+    fn flags(&self) -> Flags {
+        Flags::from_bits_retain(self.flags.load(Ordering::Relaxed))
+    }
+
     fn has(&self, any_of: Flags) -> bool {
-        self.flags.get().intersects(any_of)
+        self.flags().intersects(any_of)
     }
 
     fn set(&self, flags: Flags, value: bool) {
-        let mut all = self.flags.get();
+        let mut all = self.flags();
         all.set(flags, value);
-        self.flags.set(all);
+        self.flags.store(all.bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn kind<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> EventType<'a> {

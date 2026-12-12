@@ -415,7 +415,7 @@ private:
 
 inline std::pair<JSC::JSValue, JSC::JSValue> JSStreamsRuntime::readManyResult(JSC::JSGlobalObject* globalObject, JSC::JSObject* result) const
 {
-    if (result->structureID() == m_readManyResultStructure.getInitializedOnMainThread(m_globalObject)->id()) [[likely]]
+    if (!JSC::threadsEnabled() && result->structureID() == m_readManyResultStructure.getInitializedOnMainThread(m_globalObject)->id()) [[likely]]
         return { result->getDirect(readManyResultDoneOffset), result->getDirect(readManyResultValueOffset) };
 
     auto& vm = JSC::getVM(globalObject);

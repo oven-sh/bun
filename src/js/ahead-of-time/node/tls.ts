@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 09259fd5c8a3f6c96f52f7c47fa8898f5cf28fdb21180644b243e719328e0e0e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1554,26 +1554,27 @@ function cacheBundledRootCertificates(): string[] {
 let defaultCACertificates: string[] | undefined;
 function cacheDefaultCACertificates() {
   if (defaultCACertificates) return defaultCACertificates;
-  defaultCACertificates = [];
+  const certificates: string[] = [];
 
   const types = getDefaultCACertificateTypes();
   for (let i = 0; i < types.length; ++i) {
     const certs = getCACertificates(types[i]);
     for (let j = 0; j < certs.length; ++j) {
-      ArrayPrototypePush.$call(defaultCACertificates, certs[j]);
+      ArrayPrototypePush.$call(certificates, certs[j]);
     }
   }
   // Node trusts these only with --use-openssl-ca, and then doesn't list them. Here they also come with the bundled roots.
   if (ArrayPrototypeIncludes.$call(types, "bundled")) {
     const certs = getOpenSSLDefaultCertificates();
     for (let i = 0; i < certs.length; ++i) {
-      if (!ArrayPrototypeIncludes.$call(defaultCACertificates, certs[i])) {
-        ArrayPrototypePush.$call(defaultCACertificates, certs[i]);
+      if (!ArrayPrototypeIncludes.$call(certificates, certs[i])) {
+        ArrayPrototypePush.$call(certificates, certs[i]);
       }
     }
   }
 
-  ObjectFreeze(defaultCACertificates);
+  ObjectFreeze(certificates);
+  defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 

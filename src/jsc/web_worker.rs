@@ -566,6 +566,7 @@ impl WorkerThread {
         log!("[{}] join", self.execution_context_id);
         // A panic on the worker thread has already been reported by the panic
         // hook; the join result carries nothing further.
+        let _blocking = crate::js_threads::Blocking::enter();
         let _ = handle.join();
         true
     }
@@ -1058,7 +1059,7 @@ fn entry_settled(vm: &VirtualMachine) {
     let _ = JsScope::of(vm.global(), GlobalScope::entry_settled);
 }
 
-fn on_unhandled_rejection(
+pub(crate) fn on_unhandled_rejection(
     vm: &VirtualMachine,
     _: &JSGlobalObject,
     error_instance_or_exception: JSValue,
@@ -1066,6 +1067,7 @@ fn on_unhandled_rejection(
     // Prevent recursion
     vm.on_unhandled_rejection
         .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
+    crate::js_threads::runner::take_turn_to_exit(vm);
 
     // The stop was already requested (terminate(), or the worker's own exit):
     // whatever rejects or throws from here on is a consequence of stopping —

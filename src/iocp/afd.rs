@@ -524,6 +524,7 @@ impl SocketRegistration {
             && !state.interest.replace(interest).contains(interest)
         {
             sockets.queue_update(self.token, &state);
+            self.port.notify_if_watched();
         }
     }
 

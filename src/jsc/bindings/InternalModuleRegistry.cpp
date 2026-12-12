@@ -4,6 +4,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/LazyProperty.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/Debugger.h>
@@ -91,7 +92,6 @@ static UnlinkedFunctionExecutable* createInternalModuleExecutable(JSC::VM& vm, c
     return createBuiltinExecutable(vm, source, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
 }
 
-#ifndef BUN_DYNAMIC_JS_LOAD_PATH
 static uint32_t readVarint(const uint8_t*& cursor)
 {
     uint32_t value = 0;
@@ -102,7 +102,29 @@ static uint32_t readVarint(const uint8_t*& cursor)
             return value;
     }
 }
-#endif
+
+// Empty if the text of the module is the one for this process.
+static std::span<const uint8_t> patchOfInternalModule(uint32_t id)
+{
+    if (!JSC::threadsEnabled()) [[likely]]
+        return {};
+    using namespace InternalModuleRegistryConstants;
+    return std::span { patchesForThreads }.subspan(patchesForThreadsOffsets[id], patchesForThreadsOffsets[id + 1] - patchesForThreadsOffsets[id]);
+}
+
+// src/codegen/text-patch.ts
+static String applyTextPatch(StringView base, std::span<const uint8_t> patch)
+{
+    StringBuilder text;
+    for (const uint8_t* cursor = patch.data(); cursor < patch.data() + patch.size();) {
+        uint32_t offset = readVarint(cursor);
+        text.append(base.substring(offset, readVarint(cursor)));
+        uint32_t insertedLength = readVarint(cursor);
+        text.append(byteCast<Latin1Character>(std::span { cursor, insertedLength }));
+        cursor += insertedLength;
+    }
+    return text.toString();
+}
 
 // src/codegen/lazy-function-table.ts
 static unsigned prefillSourceProviderCache(JSC::VM& vm, const SourceCode& source, uint32_t id)
@@ -195,6 +217,8 @@ static void throwModuleTextRemovedError(JSC::JSGlobalObject*, uint32_t id);
 
 static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObject* globalObject, JSC::VM& vm, uint32_t id)
 {
+    // Parsing takes long.
+    SuspendLocksScope suspendLocks;
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     const auto& m = internalModuleRecord(id);
     if (!m.codeLength) [[unlikely]] {
@@ -209,13 +233,16 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
         source = cached->source;
         executable = cached->executable.get();
     } else {
-        source = makeInternalModuleSource(internalModuleSource(id), moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
+        // Embedded bytecode and the table of lazy functions describe the text without the patch.
+        auto patch = patchOfInternalModule(id);
+        String text = patch.empty() ? internalModuleSource(id) : applyTextPatch(internalModuleSource(id), patch);
+        source = makeInternalModuleSource(text, moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
         maybeAddCodeCoverage(vm, source);
 
         const uint8_t* cachedBytes = nullptr;
         size_t cachedSize = 0;
         uint32_t cachedEntryOffset = 0;
-        if (Bun__standaloneInternalModuleBytecode(::bunVM(globalObject), id, &cachedBytes, &cachedSize, &cachedEntryOffset)) {
+        if (patch.empty() && Bun__standaloneInternalModuleBytecode(::bunVM(globalObject), id, &cachedBytes, &cachedSize, &cachedEntryOffset)) {
             executable = JSC::decodeBuiltinFunction(vm, embeddedBytecode({ const_cast<uint8_t*>(cachedBytes), cachedSize }, cachedEntryOffset), *source.provider(), bun_internal_modules_header.sourceStamp);
             if (executable)
                 s_internalModulesFromBytecode.fetch_add(1, std::memory_order_relaxed);
@@ -223,7 +250,8 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
         if (!executable) {
             JSC::BuiltinSourceMetadata metadata { static_cast<unsigned>(source.length()), static_cast<unsigned>(strlen("function (")), 0, static_cast<int>(strlen("})\n")), false, true };
             executable = createBuiltinExecutable(vm, source, metadata, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
-            prefillSourceProviderCache(vm, source, id);
+            if (patch.empty())
+                prefillSourceProviderCache(vm, source, id);
             s_internalModulesFromSource.fetch_add(1, std::memory_order_relaxed);
         }
         if (outlivesGlobal)
@@ -386,8 +414,13 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
 
     auto value = internalField(id).get();
     if (!value || value.isUndefined()) {
+        ModuleClaim claim { vm, &internalField(id) };
+        RETURN_IF_EXCEPTION(throwScope, {});
+        if (JSValue loaded = internalField(id).get(); loaded != value)
+            return loaded;
         value = createInternalModuleById(globalObject, vm, id);
         RETURN_IF_EXCEPTION(throwScope, {});
+        publicationFence();
         internalField(id).set(vm, this, value);
         if (vm.hasCompiledCode()) [[unlikely]]
             JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
@@ -473,8 +506,13 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     RETURN_IF_EXCEPTION(throwScope, {});
 
     auto registry = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->internalModuleRegistry();
+    ModuleClaim claim { vm, &registry->internalField(static_cast<Field>(id)) };
+    RETURN_IF_EXCEPTION(throwScope, {});
+    if (JSValue loaded = registry->internalField(static_cast<Field>(id)).get(); threadsEnabled() && !loaded.isUndefined())
+        return JSValue::encode(loaded);
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
+    publicationFence();
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);
     return JSValue::encode(mod);
 }

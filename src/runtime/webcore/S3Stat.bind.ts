@@ -2,6 +2,7 @@ import * as b from "../../codegen/bindgen-lib.ts";
 
 export const S3Stat = b.class({
   rustPath: "crate::webcore::s3_stat::S3Stat",
+  threads: "any",
   construct: "illegal",
   proto: {
     etag: { getter: b.string, cache: true },

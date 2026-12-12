@@ -874,10 +874,10 @@ extern "C" napi_status napi_wrap(napi_env env,
     }
 
     if (result) {
-        ref->weakValueRef = JSC::Weak<JSCell>(jsc_object, &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), ref);
+        ref->weakValueRef = JSC::Weak<JSCell>(Bun::standInOnThisThread(env->globalObject(), jsc_object), &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), ref);
         *result = toNapi(ref);
     } else {
-        ref->weakValueRef = JSC::Weak<JSCell>(jsc_object, &Napi::NapiRefSelfDeletingWeakHandleOwner::weakValueHandleOwner(), ref);
+        ref->weakValueRef = JSC::Weak<JSCell>(Bun::standInOnThisThread(env->globalObject(), jsc_object), &Napi::NapiRefSelfDeletingWeakHandleOwner::weakValueHandleOwner(), ref);
     }
 
     NAPI_RETURN_SUCCESS(env);
@@ -1160,7 +1160,7 @@ extern "C" napi_status napi_add_finalizer(napi_env env, napi_value js_object,
         *result = toNapi(ref);
     } else {
         // Otherwise, it's cheaper to just call .addFinalizer.
-        vm.heap.addFinalizer(object, [env = WTF::Ref<NapiEnv>(*env), finalize_cb, native_object, finalize_hint](JSCell* cell) -> void {
+        vm.heap.addFinalizer(Bun::standInOnThisThread(env->globalObject(), object), [env = WTF::Ref<NapiEnv>(*env), finalize_cb, native_object, finalize_hint](JSCell* cell) -> void {
             NAPI_LOG("finalizer %p", finalize_hint);
             env->doFinalizer(finalize_cb, native_object, finalize_hint);
         });
@@ -1469,7 +1469,8 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_RETURN_SUCCESS(env);
     }
 
-    bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString;
+    // With threads no external string is shared in place.
+    bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString && !JSC::threadsEnabled();
     if (isLong)
         env->charactersOfAddons->add(str);
     Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) {
@@ -2366,6 +2367,11 @@ public:
     // The contents died (GC, or the heap going away).
     void run(void* data) override
     {
+        if (m_armed && m_cb && m_env->isOnOtherThread()) [[unlikely]] {
+            ref();
+            m_env->doFinalizer([](napi_env, void* data, void* self) { adoptRef(*static_cast<NapiExternalBufferDestructor*>(self))->run(data); }, data, this);
+            return;
+        }
         if (!m_armed || m_finalized)
             return;
         m_finalized = true;

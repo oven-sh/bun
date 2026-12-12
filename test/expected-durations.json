@@ -16,6 +16,22 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/stored-programs-with-everything-shared.test.ts": {
+    "default": 20000,
+    "asan": 80000
+  },
+  "aot/collection-pacing.test.ts": {
+    "default": 13000,
+    "asan": 52000
+  },
+  "aot/names-imported-from-the-library-stay-known.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/solo-marking.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/a-commonjs-module-that-ran-before-it-was-mocked.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -107,6 +123,38 @@
   "aot/an-import-of-a-data-file-that-had-begun-before-its-mock.test.ts": {
     "default": 5000,
     "asan": 14000
+  },
+  "aot/what-threads-share-beside-the-library.test.ts": {
+    "default": 24000,
+    "asan": 96000
+  },
+  "aot/what-threads-share-through-host-objects.test.ts": {
+    "default": 35000,
+    "asan": 140000
+  },
+  "aot/what-threads-share-through-modules.test.ts": {
+    "default": 26000,
+    "asan": 104000
+  },
+  "aot/what-threads-share-through-prototypes.test.ts": {
+    "default": 14000,
+    "asan": 56000
+  },
+  "aot/what-threads-share-through-the-language.test.ts": {
+    "default": 37000,
+    "asan": 148000
+  },
+  "aot/sharing-check.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-program-has-threads-if-it-uses-them.test.ts": {
+    "default": 9000,
+    "asan": 36000
+  },
+  "aot/what-threads-share.test.ts": {
+    "default": 34000,
+    "asan": 136000
   },
   "aot/an-object-created-below-the-prototype-of-a-constructor-function-is-as-in-plain-bun.test.ts": {
     "default": 5000,

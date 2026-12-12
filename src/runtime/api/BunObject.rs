@@ -521,7 +521,7 @@ fn enable_ansi_colors(_global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
 pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
     let vm = global_this.bun_vm();
     // If JS has set it to a custom value, use that one
-    if let Some(overridden_main) = vm.overridden_main.get().get() {
+    if let Some(overridden_main) = vm.overridden_main() {
         return overridden_main;
     }
     // No entry module (`bun bake`): an empty string, as `Bun.main` is always a string.
@@ -597,7 +597,7 @@ pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
 
 // HOST_EXPORT(BunObject_setter_main, jsc)
 pub(crate) fn set_main(global_this: &JSGlobalObject, new_value: JSValue) -> bool {
-    (global_this.bun_vm().overridden_main).with_mut(|main| main.set(global_this, new_value));
+    global_this.bun_vm().override_main(Some(new_value));
     true
 }
 
@@ -683,7 +683,12 @@ pub(crate) fn sleep_sync<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::R
             format_args!("argument to sleepSync must not be negative, got {milliseconds}"),
         ));
     };
+    if bun_core::js_threads::enabled() && VirtualMachine::get().is_js_thread() {
+        bun_jsc::js_threads::runner::sleep(VirtualMachine::get(), milliseconds.into())?;
+        return Ok(());
+    }
 
+    let _blocking = bun_core::js_threads::Blocking::enter();
     // mimalloc's scavenger sweeps this thread's heaps while it sleeps, as it does across the event loop's poll.
     // SAFETY: nothing allocates or frees on this thread until `mi_on_thread_idle_end` below.
     let handed_off = unsafe { bun_alloc::mimalloc::mi_on_thread_idle_start() };
@@ -972,6 +977,9 @@ pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
 
 pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
     let global_object = cx.global();
+    if global_object.bun_vm().is_js_thread() {
+        bun_alloc::mimalloc::mi_thread_stop_sharing_slabs();
+    }
     // The server is the calling script's.
     let context = global_object.bun_vm().context_of_caller();
     let mut config = crate::server::ServerConfig::from_js(
@@ -1016,7 +1024,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                 config.id = config.compute_id().into();
             }
 
-            if let Some(entry) = hot.get_entry(&config.id) {
+            if let Some(entry) = hot.get_entry(&vm.hot_map_key(&config.id)) {
                 macro_rules! reload {
                     ($T:ty) => {{
                         // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
@@ -1053,6 +1061,9 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             let Some((server, route_list_object)) = <$ServerType>::listen(server) else {
                 return Ok(JSValue::ZERO);
             };
+            if bun_core::js_threads::enabled() {
+                server.share_location();
+            }
             let server = crate::generated_bindgen::server::$js::wrap(server, global_object);
             let server_ref: &$ServerType = &server;
             let obj = server.to_js();
@@ -1108,7 +1119,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().allow_hot {
                 if let Some(hot) = vm.hot_map() {
                     hot.insert_raw(
-                        &server_ref.config.get().id,
+                        &vm.hot_map_key(&server_ref.config.get().id),
                         HotMapEntry {
                             tag: $tag as u8,
                             ptr: server.as_ptr().cast::<()>(),
@@ -1317,12 +1328,28 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
 }
 
 fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
-    use crate::valkey_jsc::JSValkeyClient;
-
     if bun_removable_features::is_removed(bun_removable_features::Feature::Valkey) {
         let constructor = crate::valkey_jsc::js_valkey::js::get_constructor(global_this);
         return crate::removed_feature::stand_in_for_removed_instance(global_this, constructor);
     }
+
+    let client = create_valkey_default_client(global_this);
+    if bun_core::js_threads::enabled() && !client.is_empty() {
+        // SAFETY: it is an object, and the function makes more of its class.
+        unsafe { Bun__Bindgen__didCreateDefaultRedisClient(client, create_valkey_default_client) };
+    }
+    client
+}
+
+unsafe extern "C" {
+    fn Bun__Bindgen__didCreateDefaultRedisClient(
+        client: JSValue,
+        create_stand_in: extern "C" fn(&JSGlobalObject) -> JSValue,
+    );
+}
+
+extern "C" fn create_valkey_default_client(global_this: &JSGlobalObject) -> JSValue {
+    use crate::valkey_jsc::JSValkeyClient;
 
     // `Bun.redis` is the realm's: not owned (and closed at dispose()) by whichever
     // Bun.ModuleGraph reads the property first.
@@ -1475,6 +1502,10 @@ pub(crate) mod environment_variables {
         value: &BunString,
     ) {
         let vm = global_object.bun_vm();
+        vm.change_realm_settings(|| set_proxy_env_value(vm, name, value));
+    }
+
+    fn set_proxy_env_value(vm: &VirtualMachine, name: &BunString, value: &BunString) {
         let name_slice = name.to_utf8();
 
         // Synchronize the slot swap + env.map.put against a concurrently
@@ -1635,23 +1666,25 @@ pub(crate) mod JSZlib {
 
         let mut out = OutputScratch::for_decoder(compressed);
         let max_output = ArrayBuffer::MAX_SIZE;
-        let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
-            .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
-            .and_then(|mut inflater| {
-                let mut rest = compressed;
-                loop {
-                    let room = max_output - out.0.len();
-                    let status = inflater.inflate_to_vec(&mut rest, &mut out.0, room)?;
-                    if status != inflate::Status::StreamEnd
-                        || inflater.container() != inflate::Container::Gzip
-                        || !rest.starts_with(&GZIP_ID)
-                    {
-                        break Ok(status);
+        let status = bun_jsc::js_threads::blocking_on([compressed], |[compressed]| {
+            inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
+                .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
+                .and_then(|mut inflater| {
+                    let mut rest = compressed;
+                    loop {
+                        let room = max_output - out.0.len();
+                        let status = inflater.inflate_to_vec(&mut rest, &mut out.0, room)?;
+                        if status != inflate::Status::StreamEnd
+                            || inflater.container() != inflate::Container::Gzip
+                            || !rest.starts_with(&GZIP_ID)
+                        {
+                            break Ok(status);
+                        }
+                        inflater.reset();
                     }
-                    inflater.reset();
-                }
-            })
-            .map_err(|err| zlib_error(heap, err))?;
+                })
+        })
+        .map_err(|err| zlib_error(heap, err))?;
         match status {
             inflate::Status::StreamEnd => finish(heap, out),
             inflate::Status::NeedsOutput => Err(too_large_error(heap)),
@@ -1682,7 +1715,9 @@ pub(crate) mod JSZlib {
                         memory_level: options.mem_level as u8,
                         ..Default::default()
                     };
-                    deflate::compress(data, &mut out.0, container, options)
+                    bun_jsc::js_threads::blocking_on([data], |[data]| {
+                        deflate::compress(data, &mut out.0, container, options)
+                    })
                 };
                 compress().map_err(|err| zlib_error(heap, err))?;
                 finish(heap, out)
@@ -1694,7 +1729,9 @@ pub(crate) mod JSZlib {
                         Level::MAX,
                     )));
                 };
-                match compress_to_vec(data, container, level) {
+                match bun_jsc::js_threads::blocking_on([data], |[data]| {
+                    compress_to_vec(data, container, level)
+                }) {
                     Ok(list) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
                     Err(Error::Alloc(err)) => Err(err.into()),
                     Err(err) => Err(heap.error(format_args!("libdeflate error: {err}"))),
@@ -1812,8 +1849,10 @@ pub(crate) mod JSZstd {
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
         let level = level_of(heap, options)?;
         let mut out = OutputScratch::for_encoder();
-        SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
-            .map_err(|failure| failure.into_error(heap))?;
+        bun_jsc::js_threads::blocking_on([data], |[data]| {
+            SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
+        })
+        .map_err(|failure| failure.into_error(heap))?;
         out.finish(
             |out| heap.create_buffer(out),
             |out| heap.create_buffer_from_box(out),
@@ -1824,8 +1863,10 @@ pub(crate) mod JSZstd {
         heap: &JsHeap<'a>,
         data: &[u8],
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
-        let output = SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
-            .map_err(|failure| failure.into_error(heap))?;
+        let output = bun_jsc::js_threads::blocking_on([data], |[data]| {
+            SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
+        })
+        .map_err(|failure| failure.into_error(heap))?;
         heap.create_buffer_from_box(output)
     }
 

@@ -204,7 +204,7 @@ static inline int32_t getType(JSC::VM& vm, JSValue value, Zig::GlobalObject* glo
     }
     auto* structure = getStructure(globalObject);
     JSValue type;
-    if (structure->id() != object->structure()->id()) {
+    if (structure->id() != object->structure()->id() || JSC::threadsEnabled()) {
         type = object->get(globalObject, Bun::builtinNames(vm).dataPrivateName());
         if (!type) [[unlikely]] {
             return std::numeric_limits<int32_t>::max();

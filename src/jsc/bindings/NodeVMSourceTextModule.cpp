@@ -19,6 +19,7 @@
 #include "JavaScriptCore/ModuleProgramExecutable.h"
 #include "JavaScriptCore/Parser.h"
 #include "JavaScriptCore/SourceCodeKey.h"
+#include "SharedNative.h"
 
 namespace Bun {
 using namespace NodeVM;
@@ -199,12 +200,13 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
 
     const auto& requests = moduleRecord->requestedModules();
 
-    if (requests.isEmpty()) {
-        RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr, 0));
-    }
-
     JSArray* requestsArray = constructEmptyArray(globalObject, nullptr, requests.size());
     RETURN_IF_EXCEPTION(scope, {});
+
+    if (requests.isEmpty()) {
+        m_moduleRequestsArray.set(vm, this, requestsArray);
+        return requestsArray;
+    }
 
     const auto& builtinNames = WebCore::clientData(vm)->builtinNames();
     const Identifier& specifierIdentifier = builtinNames.specifierPublicName();
@@ -354,6 +356,8 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
                 Bun::ERR::INVALID_THIS(scope, globalObject, "Module"_s);
                 return {};
             }
+            if (Bun::throwIfOfAnotherThread(globalObject, moduleNative)) [[unlikely]]
+                return {};
             AbstractModuleRecord* resolvedRecord = moduleNative->moduleRecord(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
 

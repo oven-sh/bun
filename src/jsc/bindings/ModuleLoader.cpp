@@ -29,6 +29,7 @@
 #include "JSEventEmitter.h"
 
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
@@ -70,6 +71,12 @@ static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
     scope.throwException(globalObject, value);
     return promise->rejectWithCaughtException(vm, scope);
+}
+
+// A load stays on its thread, whichever thread settles the promise of a plugin.
+static JSC::JSPromise* forThisThread(JSC::JSGlobalObject* globalObject, JSC::JSPromise* promise)
+{
+    return threadsEnabled() && globalObject->vm().group()->hasThreads() ? settleOnCurrentThread(globalObject, promise) : promise;
 }
 
 static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
@@ -261,7 +268,7 @@ static void waitForOnLoad(Zig::GlobalObject* globalObject, PendingVirtualModuleR
         pendingModule->internalField(PendingVirtualModuleResult::OnLoadCallbacks).set(vm, pendingModule, callbacks);
     }
 
-    promise->performPromiseThenWithContext(vm, globalObject, globalObject->thenable(jsFunctionOnLoadObjectResultResolve), globalObject->thenable(jsFunctionOnLoadObjectResultReject), jsUndefined(), pendingModule);
+    forThisThread(globalObject, promise)->performPromiseThenWithContext(vm, globalObject, globalObject->thenable(jsFunctionOnLoadObjectResultResolve), globalObject->thenable(jsFunctionOnLoadObjectResultReject), jsUndefined(), pendingModule);
 }
 
 // Tags the slice as UTF-8, like a file's bytes. An untagged EncodedSlice is read as Latin-1.
@@ -572,7 +579,7 @@ static JSValue handleVirtualModuleResult(
             return internalPromise;
         }
         MarkedArgumentBuffer arguments;
-        arguments.append(promise);
+        arguments.append(forThisThread(globalObject, promise));
         arguments.append(globalObject->thenable(jsFunctionOnLoadObjectResultResolve));
         arguments.append(globalObject->thenable(jsFunctionOnLoadObjectResultReject));
         arguments.append(jsUndefined());
@@ -661,6 +668,7 @@ BuiltinModule fetchBuiltinModuleWithoutResolution(
     auto scope = DECLARE_THROW_SCOPE(vm);
     BunString original;
     if (globalObject->onLoadPlugins.hasVirtualModules() && isBunTest) [[unlikely]] {
+        JSC::ModuleLocker moduleLocker;
         // The file of a running factory gets this key for the builtin that it mocks.
         if (auto builtin = Bun::builtinModuleOfOriginalKey(specifier->toWTFString(BunString::ZeroCopy))) {
             original = Bun::toStringView(*builtin);
@@ -896,6 +904,7 @@ JSValue fetchCommonJSModule(
     BunString* referrer,
     BunString* typeAttribute)
 {
+    JSC::ModuleLocker moduleLocker;
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1003,6 +1012,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
             return cached;
         JSC::callRemovable<Bun::Feature::RuntimeTranspiler, JSC::RemovedFeatureStub::Abort, Bun__transpileVirtualModule>(globalObject, specifier, referrer, &pluginContents->string, pluginContents->loader, res);
     } else {
+        SuspendLocksScope suspendLocks;
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, !isExtension, forceLoaderType);
     }
     if (res->success && res->result.value.isCommonJSModule) {
@@ -1407,11 +1417,13 @@ static JSValue fetchESMSourceCode(
             RELEASE_AND_RETURN(scope, reject(Bun::createCodeGenerationFromStringsError(globalObject)));
         JSC::callRemovable<Bun::Feature::RuntimeTranspiler, JSC::RemovedFeatureStub::Abort, Bun__transpileVirtualModule>(globalObject, specifier, referrer, &pluginContents->string, pluginContents->loader, res);
     } else if constexpr (allowPromise) {
+        SuspendLocksScope suspendLocks;
         auto* pendingCtx = Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, true, false, BunLoaderTypeNone, graph ? JSValue::encode(graph->loader()) : JSC::EncodedJSValue {});
         if (pendingCtx) {
             return pendingCtx;
         }
     } else {
+        SuspendLocksScope suspendLocks;
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
     }
 
@@ -1505,6 +1517,7 @@ JSValue fetchESMSourceCodeSync(
     BunString* referrer,
     BunString* typeAttribute)
 {
+    JSC::ModuleLocker moduleLocker;
     return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
 }
 
@@ -1517,12 +1530,14 @@ JSValue fetchESMSourceCodeAsync(
     BunString* referrer,
     BunString* typeAttribute)
 {
+    JSC::ModuleLocker moduleLocker;
     return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
 }
 
 // Returns the JSSourceCode or a promise for it. Empty without an exception means it's waiting on the next onLoad callback's promise.
 static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, PendingVirtualModuleResult* pendingModule, JSValue value)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

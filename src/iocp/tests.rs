@@ -1536,3 +1536,91 @@ fn backoff_expiry_skips_dropped_or_repolled_socket() {
         assert_eq!((poll_count.get(), events.take()), (0, Vec::new()));
     }
 }
+
+fn start_watch(port: &Port) -> mpsc::Receiver<()> {
+    let (sender, receiver) = mpsc::channel();
+    assert!(port.try_watch(move || sender.send(()).unwrap()));
+    receiver
+}
+
+fn assert_ends_watch<T>(port: &Port, action: impl FnOnce() -> T) {
+    let notified = start_watch(port);
+    assert!(notified.try_recv().is_err());
+    let _result = action();
+    notified.recv_timeout(Duration::from_secs(10)).unwrap();
+    port.stop_watching();
+}
+
+#[test]
+fn watch_keeps_the_packet_that_ends_it() {
+    let port = Port::new().unwrap();
+    assert_ends_watch(&port, || port.waker().wake());
+    assert_eq!(run_iteration(&port, Duration::ZERO), 1);
+
+    let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+    let result = Rc::default();
+    let _request = start_read(&file, &result);
+    assert_ends_watch(&port, || peer.write_all(b"text").unwrap());
+    run_iteration(&port, Duration::ZERO);
+    assert_eq!(result.take().unwrap().buffer, b"text");
+}
+
+#[test]
+fn watch_submits_the_polls_of_sockets() {
+    let port = Port::new().unwrap();
+    let (ours, mut peer) = create_socket_pair();
+    let (registration, events) = register_socket(&port, &ours);
+    registration.set_interest(Readiness::RECEIVE);
+    assert_ends_watch(&port, || peer.write_all(b"x").unwrap());
+    run_iteration(&port, Duration::ZERO);
+    assert_eq!(events.take(), [Readiness::RECEIVE]);
+}
+
+#[test]
+fn watch_ends_for_changes_that_queue_no_packet() {
+    let port = Port::new().unwrap();
+    assert_ends_watch(&port, || Request::defer(&port, || ()));
+
+    let port = Port::new().unwrap();
+    let delay = Duration::from_secs(1000);
+    assert_ends_watch(&port, || Request::delay(&port, delay, || ()));
+    assert!(port.next_due_ns().is_some());
+
+    let port = Port::new().unwrap();
+    let loop_ref = LoopRef::new(&port);
+    loop_ref.set(true);
+    assert_ends_watch(&port, || drop(loop_ref));
+
+    let port = Port::new().unwrap();
+    let (ours, _peer) = create_socket_pair();
+    let (registration, _) = register_socket(&port, &ours);
+    assert_ends_watch(&port, || registration.set_interest(Readiness::SEND));
+}
+
+#[test]
+fn stopped_watch_loses_no_packet_and_does_not_notify_later() {
+    let port = Port::new().unwrap();
+    for round in 0..120 {
+        let notified = start_watch(&port);
+        (0..round % 4).for_each(|_| std::thread::yield_now());
+        let wakes = round % 3 > 0;
+        if wakes {
+            port.waker().wake();
+        }
+        port.stop_watching();
+        let _ = notified.try_recv();
+        assert_eq!(notified.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(run_iteration(&port, Duration::ZERO), usize::from(wakes));
+    }
+}
+
+#[test]
+fn port_is_in_use_until_its_last_packet_has_come() {
+    let port = Port::new().unwrap();
+    assert!(!port.is_in_use());
+    let (file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+    assert!(port.is_in_use());
+    drop((start_read(&file, &Rc::default()), file));
+    assert!(port.is_in_use());
+    run_until(&port, || !port.is_in_use());
+}

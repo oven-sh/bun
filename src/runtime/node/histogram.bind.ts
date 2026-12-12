@@ -28,6 +28,7 @@ export const HistogramJSON = b.dictionary({
 export const Histogram = b.class({
   ...nodeClass,
   rustPath: "crate::node::histogram::Histogram",
+  threads: "locked",
   final: false,
   estimatedSize: true,
   proto: {
@@ -58,7 +59,7 @@ export const RecordableHistogram = b.class({
   proto: {
     record: { args: { val: b.any }, length: 1, passThis: true, capability: "js", throws: true },
     recordDelta: grows,
-    add: { ...grows, args: { other: b.self }, expected: { other: ["RecordableHistogram"] } },
+    add: { ...grows, args: { other: b.self.withValue }, expected: { other: ["RecordableHistogram"] } },
   },
 });
 
@@ -68,9 +69,9 @@ export const ELDHistogram = b.class({
   extends: Histogram,
   proto: {
     /** Whether it was disabled. */
-    enable: { returns: b.bool },
+    enable: { returns: b.bool, threads: "owner" },
     /** Whether it was enabled. */
-    disable: { returns: b.bool },
+    disable: { returns: b.bool, threads: "owner" },
     "@@dispose": { builtin: true, length: 0 },
   },
 });

@@ -87,7 +87,7 @@ const entryPatternsRow = (pattern: string) => entryPatterns.find(([patterns]) =>
 
 const other = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
 const invalidExplain = (value: string) =>
-  `Invalid value for --explain: "${value}". Must be one of text, json, guards, guards-json, trim, allocations, forms, statistics`;
+  `Invalid value for --explain: "${value}". Must be one of text, json, guards, guards-json, trim, allocations, sharing, forms, statistics`;
 const aotCrossCompile = "--aot can't cross-compile. It only builds for the platform it runs on";
 
 const rejected: [string[], string][] = [

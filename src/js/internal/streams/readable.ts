@@ -281,6 +281,7 @@ function Readable(options): void {
     // [destroyImpl.kDestroy]: undefined,
   };
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {
@@ -330,6 +331,7 @@ Readable.prototype[SymbolAsyncDispose] = function () {
 // similar to how Writable.write() returns true if you should
 // write() some more.
 Readable.prototype.push = function (chunk, encoding) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   $debug("push", chunk);
 
   const state = this._readableState;
@@ -340,6 +342,7 @@ Readable.prototype.push = function (chunk, encoding) {
 
 // Unshift should *always* be something directly out of read().
 Readable.prototype.unshift = function (chunk, encoding) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   $debug("unshift", chunk);
   const state = this._readableState;
   return (state[kState] & kObjectMode) === 0
@@ -522,6 +525,7 @@ Readable.prototype.isPaused = function () {
 
 // Backwards compatibility.
 Readable.prototype.setEncoding = function (enc) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._readableState;
 
   const decoder = new StringDecoder(enc);
@@ -589,6 +593,7 @@ function howMuchToRead(n, state) {
 
 // You can override either this method, or the async _read(n) below.
 Readable.prototype.read = function (n) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   $debug("read", n);
   // Same as parseInt(undefined, 10), however V8 7.3 performance regressed
   // in this scenario, so we are doing it manually.
@@ -840,6 +845,7 @@ Readable.prototype._read = function (_n) {
 };
 
 Readable.prototype.pipe = function (dest, pipeOpts) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const src = this;
   const state = this._readableState;
 
@@ -930,6 +936,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
       // handler in flow(), but adding and removing repeatedly is
       // too slow.
       ondrain = pipeOnDrain(src, dest);
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
       dest.on("drain", ondrain);
     }
   }
@@ -982,9 +989,11 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
   dest.once("finish", onfinish);
 
   function unpipe() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(unpipe)) return;
     $debug("unpipe");
     src.unpipe(dest);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(unpipe);
 
   // Tell the dest that it's being piped to.
   dest.emit("pipe", src);
@@ -1003,6 +1012,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
 
 function pipeOnDrain(src, dest) {
   return function pipeOnDrainFunctionResult() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(pipeOnDrainFunctionResult)) return;
     const state = src._readableState;
 
     // `ondrain` will call directly,
@@ -1023,6 +1033,7 @@ function pipeOnDrain(src, dest) {
 }
 
 Readable.prototype.unpipe = function (dest) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._readableState;
   const unpipeInfo = { hasUnpiped: false };
 
@@ -1054,6 +1065,7 @@ Readable.prototype.unpipe = function (dest) {
 // Set up data events if they are asked for
 // Ensure readable listeners eventually get something.
 Readable.prototype.on = function (ev, fn) {
+  if (USES_THREADS && (ev === "data" || ev === "readable")) require("internal/threads").checkOwner(this, "A stream");
   const res = Stream.prototype.on.$call(this, ev, fn);
   const state = this._readableState;
 
@@ -1086,6 +1098,7 @@ Readable.prototype.on = function (ev, fn) {
 Readable.prototype.addListener = Readable.prototype.on;
 
 Readable.prototype.removeListener = function (ev, fn) {
+  if (USES_THREADS && (ev === "data" || ev === "readable")) require("internal/threads").checkOwner(this, "A stream");
   const state = this._readableState;
 
   const res = Stream.prototype.removeListener.$call(this, ev, fn);
@@ -1152,6 +1165,7 @@ function nReadingNextTick(self) {
 // pause() and resume() are remnants of the legacy readable stream API
 // If the user uses them, then switch into old mode.
 Readable.prototype.resume = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._readableState;
   // Node 26 (nodejs/node#62557) early-returns on kDestroyed. We narrow it to
   // kDestroyed && kEndEmitted: fd-slicer-style readables set `destroyed` right
@@ -1200,6 +1214,7 @@ function resume_(stream, state) {
 }
 
 Readable.prototype.pause = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._readableState;
   if ((state[kState] & kDestroyed) !== 0) {
     return this;
@@ -1295,7 +1310,7 @@ Readable.prototype.iterator = function (options) {
   let kValidatedSource;
 
   Readable.prototype[toAsyncStreamable] = function () {
-    if (createBatchedAsyncIterator === undefined) {
+    if (createBatchedAsyncIterator === undefined || USES_THREADS) {
       // Write-once CLI bit set during argument parsing - unlike
       // process.execArgv this cannot be mutated by user code.
       if (!$cpp("NodeModuleModule.cpp", "createStreamIterEnabledFlag")) {

@@ -106,7 +106,10 @@ function validatedLowercaseHeaderName(name) {
   validateHeaderName(name);
   const lowercased = name.toLowerCase();
   if (name.length <= kMaxValidatedHeaderNameLength) {
-    if (validatedHeaderNameCount === kMaxValidatedHeaderNames) {
+    if (
+      validatedHeaderNameCount === kMaxValidatedHeaderNames ||
+      (USES_THREADS && validatedHeaderNameCount > kMaxValidatedHeaderNames)
+    ) {
       validatedHeaderNames = { __proto__: null };
       validatedHeaderNameCount = 0;
     }
@@ -143,6 +146,7 @@ function isContentDispositionField(s) {
 
 function OutgoingMessage(options) {
   Stream.$call(this, options);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
   // Queue that holds all currently pending data, until the response will be
   // assigned to the socket (until it will its turn in the HTTP pipeline).
@@ -429,6 +433,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
 // any messages, before ever calling this.  In that case, just skip
 // it, since something else is destroying this connection anyway.
 OutgoingMessage.prototype.destroy = function destroy(error) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -934,6 +939,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "writableNeedDrain", {
 
 const crlf_buf = Buffer.from("\r\n");
 OutgoingMessage.prototype.write = function write(chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -1130,6 +1136,7 @@ function onFinish(outmsg, err?) {
 }
 
 OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;
@@ -1286,6 +1293,7 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(socket) {
 };
 
 OutgoingMessage.prototype.flushHeaders = function flushHeaders() {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (!this._header) {
     this._implicitHeader();
   }

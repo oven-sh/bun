@@ -39,6 +39,7 @@ static Structure* sqlErrorStructure(VM& vm, Zig::GlobalObject* realm, SQLErrorCl
     RELEASE_ASSERT(prototype.isObject());
 
     auto* structure = ErrorInstance::createStructure(vm, realm, prototype);
+    publicationFence();
     slot.set(vm, realm, structure);
     return structure;
 }

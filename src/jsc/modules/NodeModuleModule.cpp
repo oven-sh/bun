@@ -408,8 +408,8 @@ JSC_DEFINE_CUSTOM_GETTER(nodeModuleResolveFilename,
         PropertyName propertyName))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    if (globalObject->hasOverriddenModuleResolveFilenameFunction) [[unlikely]] {
-        return JSValue::encode(globalObject->m_moduleResolveFilenameOverride.get());
+    if (JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get()) [[unlikely]] {
+        return JSValue::encode(overrideHandler);
     }
     return JSValue::encode(
         globalObject->m_moduleResolveFilenameFunction.getInitializedOnMainThread(
@@ -421,6 +421,7 @@ JSC_DEFINE_CUSTOM_SETTER(setNodeModuleResolveFilename,
         EncodedJSValue thisValue, EncodedJSValue encodedValue,
         PropertyName propertyName))
 {
+    JSC::ModuleLocker moduleLocker;
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto value = JSValue::decode(encodedValue);
     bool isOriginal = false;
@@ -697,6 +698,7 @@ static JSValue getGlobalPathsObject(VM& vm, JSObject* moduleObject)
 // A wrapper that is not the default is a string compiled around every CommonJS module.
 static void setModuleWrapper(Zig::GlobalObject* global, JSC::ThrowScope& scope, String&& start, String&& end)
 {
+    JSC::ModuleLocker moduleLocker;
     bool isOverride = start != commonJSDefaultWrapperStart || end != commonJSDefaultWrapperEnd;
     // A compiled program that runs nothing but its own code compiles no module from text: the wrapper goes around nothing.
     if (isOverride && !Bun::isCodeGenerationDisallowedByCompiledProgram()) [[unlikely]] {

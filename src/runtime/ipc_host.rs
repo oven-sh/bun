@@ -3,12 +3,18 @@
 //! The VM records only a `PendingIpc { fd, advanced }` at env load; the
 //! channel itself (one per JS thread) lives here.
 
+use core::sync::atomic::Ordering;
+use std::collections::VecDeque;
+
 use crate::ipc::{
     self as IPC, DecodedIPCMessage, Handle, IsInternal, SendQueue, SerializeAndSendResult,
 };
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult};
+use bun_jsc::js_threads::SharedCell;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult, Ticket, js_threads};
 use bun_ptr::Attached;
+use bun_threading::Guarded;
 
 use crate::generated_bindgen::ipc_host::{MessageTarget, ReceivedMessage};
 use crate::socket::Listener;
@@ -62,6 +68,118 @@ fn do_send_err(
     Err(global_object.throw_value(ex))
 }
 
+struct MessageOfThread {
+    data: bun_io::StreamBuffer,
+    callback: Option<SharedCell>,
+    _main_thread: Ticket,
+}
+
+impl MessageOfThread {
+    fn send(self, ipc: Option<&SendQueue>, global: &JSGlobalObject) -> JsResult<()> {
+        let message = IPC::SendHandle {
+            data: self.data,
+            handle: None,
+            callbacks: self.callback.map_or(IPC::CallbackList::None, |it| {
+                IPC::CallbackList::Callback(it.get(global.bun_vm()).protected())
+            }),
+        };
+        SendQueue::send_serialized(ipc, global, message)
+    }
+}
+
+/// What `Thread`s have passed to `process.send()`. Only the main thread has the channel.
+static MESSAGES_OF_THREADS: Guarded<VecDeque<MessageOfThread>> = Guarded::new(VecDeque::new());
+
+#[cold]
+fn send_through_main_thread(
+    global: &JSGlobalObject,
+    message: JSValue,
+    is_internal: IsInternal,
+    callback: JSValue,
+) -> SerializeAndSendResult {
+    let mode = match global.bun_vm().realm_state().ipc_is_advanced.get() {
+        Some(true) => IPC::Mode::Advanced,
+        _ => IPC::Mode::Json,
+    };
+    let mut data = Default::default();
+    if IPC::serialize(mode, &mut data, global, message, is_internal).is_err() {
+        return SerializeAndSendResult::Failure;
+    }
+    let vm = global.bun_vm();
+    let message = MessageOfThread {
+        data,
+        callback: (callback.is_callable())
+            .then(|| SharedCell::new(vm, callback.with_async_context_if_needed(global))),
+        _main_thread: vm.ticket_of_root(),
+    };
+    MESSAGES_OF_THREADS.lock().push_back(message);
+    js_threads::post_to_root(global, JSValue::UNDEFINED, |global, _| {
+        send_messages_of_threads(global)
+    });
+    SerializeAndSendResult::Success
+}
+
+/// Before the main thread sends or disconnects too, since it can have joined the sender.
+fn send_messages_of_threads(global: &JSGlobalObject) -> JsResult<()> {
+    let vm = global.bun_vm();
+    if !js_threads::enabled() || !vm.is_main_thread.get() {
+        return Ok(());
+    }
+    let count = MESSAGES_OF_THREADS.lock().len();
+    for message in (0..count).map_while(|_| MESSAGES_OF_THREADS.lock().pop_front()) {
+        message.send(get_ipc_instance(vm).map(IPCInstance::data), global)?;
+    }
+    Ok(())
+}
+
+fn take_messages_of_threads(vm: &VirtualMachine) -> VecDeque<MessageOfThread> {
+    if !js_threads::enabled() || !vm.is_main_thread.get() {
+        return VecDeque::new();
+    }
+    core::mem::take(&mut *MESSAGES_OF_THREADS.lock())
+}
+
+/// `RuntimeHooks::send_last_messages_of_threads`
+pub(crate) fn send_last_messages_of_threads(vm: &VirtualMachine) {
+    #[inline(never)]
+    fn send_all(vm: &VirtualMachine) {
+        for mut message in take_messages_of_threads(vm) {
+            let ipc = get_ipc_instance(vm).map(IPCInstance::data);
+            if ipc.is_some_and(SendQueue::is_connected) {
+                message.callback = None;
+                crate::dispatch::fold(message.send(ipc, vm.global()));
+            }
+        }
+    }
+    bun_removable_features::call_removable!(Ipc, ReturnDefault, send_all, vm);
+}
+
+pub(crate) fn release_for_vm_teardown(vm: &VirtualMachine) {
+    drop(take_messages_of_threads(vm));
+}
+
+fn note_disconnected(vm: &VirtualMachine) {
+    if js_threads::enabled() {
+        (vm.realm_state().ipc_is_disconnected).store(true, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn disconnect(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    note_disconnected(vm);
+    if vm.is_js_thread() {
+        return js_threads::post_to_root(global, JSValue::UNDEFINED, |global, _| {
+            disconnect(global);
+            Ok(())
+        });
+    }
+    crate::dispatch::fold(send_messages_of_threads(global));
+    if let Some(ipc) = get_ipc_instance(vm) {
+        ipc.data().disconnect();
+    }
+}
+
+/// A `Thread` that sends to the parent process has no `ipc`.
 pub(crate) fn do_send(
     ipc: Option<&SendQueue>,
     global_object: &JSGlobalObject,
@@ -88,7 +206,10 @@ pub(crate) fn do_send(
         }
     }
 
-    let connected = ipc.as_ref().is_some_and(|i| i.is_connected());
+    let connected = match from {
+        FromEnum::Process if js_threads::enabled() => global_object_connected_ipc(global_object),
+        _ => ipc.is_some_and(SendQueue::is_connected),
+    };
     if !connected {
         let msg = match from {
             FromEnum::Process => "Channel closed",
@@ -105,8 +226,6 @@ pub(crate) fn do_send(
             .to_js();
         return do_send_err(global_object, callback, ex, from);
     }
-
-    let ipc_data = ipc.unwrap();
 
     if message.is_undefined() {
         return Err(global_object.throw_missing_arguments_value(&["message"]));
@@ -126,6 +245,12 @@ pub(crate) fn do_send(
 
     let original_message = message;
     if !handle.is_undefined_or_null() {
+        if ipc.is_none() {
+            return Err(js_threads::throw_concurrent_access_error(
+                global_object,
+                "Only the main thread can pass a handle to process.send()",
+            ));
+        }
         let serialized_array: JSValue =
             IPC::ipc_serialize(global_object, message, handle, options_)?;
         if serialized_array.is_undefined_or_null() {
@@ -235,8 +360,12 @@ pub(crate) fn do_send(
         pause_target = JSValue::UNDEFINED;
     }
 
-    let status =
-        ipc_data.serialize_and_send(global_object, message, is_internal, callback, zig_handle);
+    let status = match ipc {
+        Some(ipc) => {
+            ipc.serialize_and_send(global_object, message, is_internal, callback, zig_handle)
+        }
+        None => send_through_main_thread(global_object, message, is_internal, callback),
+    };
 
     if status != SerializeAndSendResult::Failure {
         call_handle_method(global_object, pause_target, "pause")?;
@@ -321,6 +450,7 @@ pub(crate) fn send<'a>(
     bun_jsc::mark_binding!();
     let global = cx.global();
     let vm = global.bun_vm();
+    send_messages_of_threads(global)?;
     let ipc = get_ipc_instance(vm).map(IPCInstance::data);
     #[cfg(windows)]
     let peer_pid = ipc.map_or(0, SendQueue::parent_pid);
@@ -365,7 +495,7 @@ impl IPCInstance {
 
     /// Dispatches a decoded IPC message (and optional handle) to the JS `process` listeners.
     pub(crate) fn handle_ipc_message(message: &DecodedIPCMessage, handle: JSValue) -> JsResult<()> {
-        let vm = bun_jsc::virtual_machine::VirtualMachine::get();
+        let vm = VirtualMachine::get();
         let global_this = vm.global();
 
         match *message {
@@ -393,7 +523,8 @@ impl IPCInstance {
     /// Tears down the IPC channel and emits the disconnect events on `process`.
     pub(crate) fn handle_ipc_close() {
         bun_core::scoped_log!(IPC, "IPCInstance#handleIPCClose");
-        let vm = bun_jsc::virtual_machine::VirtualMachine::get();
+        let vm = VirtualMachine::get();
+        note_disconnected(vm);
         crate::jsc_hooks::ipc_child_singleton_deinit();
         {
             let _entered = vm.enter_event_loop_scope();
@@ -417,9 +548,7 @@ impl IPCInstance {
 
 /// Returns the initialized IPC instance, lazily creating it from the VM's
 /// recorded `PendingIpc`.
-pub(crate) fn get_ipc_instance(
-    vm: &bun_jsc::virtual_machine::VirtualMachine,
-) -> Option<&'static IPCInstance> {
+pub(crate) fn get_ipc_instance(vm: &VirtualMachine) -> Option<&'static IPCInstance> {
     if let Some(inst) = CHANNEL.get() {
         return Some(inst);
     }
@@ -473,16 +602,23 @@ pub(crate) fn get_ipc_instance(
 
 // HOST_EXPORT(Bun__GlobalObject__connectedIPC, c)
 pub(crate) fn global_object_connected_ipc(global: &JSGlobalObject) -> bool {
-    if let Some(inst) = CHANNEL.get() {
-        return inst.data().is_connected();
+    let realm = global.bun_vm().realm_state();
+    if realm.ipc_is_disconnected.load(Ordering::SeqCst) {
+        return false;
     }
-    global.bun_vm().pending_ipc.get().is_some()
+    match CHANNEL.get() {
+        Some(inst) => inst.data().is_connected(),
+        None => global_object_has_ipc(global),
+    }
 }
 
 // HOST_EXPORT(Bun__GlobalObject__hasIPC, c)
 pub(crate) fn global_object_has_ipc(global: &JSGlobalObject) -> bool {
-    // JSGlobalObject::bun_vm contract.
-    CHANNEL.get().is_some() || global.bun_vm().pending_ipc.get().is_some()
+    let vm = global.bun_vm();
+    if vm.is_js_thread() {
+        return vm.realm_state().ipc_is_advanced.get().is_some();
+    }
+    CHANNEL.get().is_some() || vm.pending_ipc.get().is_some()
 }
 
 /// When IPC environment variables are passed, the socket is not immediately opened,

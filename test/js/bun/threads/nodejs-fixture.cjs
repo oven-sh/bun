@@ -1,0 +1,706 @@
+// `nodejs-fixture.cjs <name>` runs one case of nodejs.test.ts. Each requires its own modules, so that threads race to load them.
+const assert = require("node:assert");
+
+// Runs `fn(id)` on three threads and the main one, which start together, and resolves to what each returned.
+function race(fn) {
+  const gate = { waiting: 4 };
+  const run = id => {
+    if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+    for (let waiting; (waiting = Atomics.load(gate, "waiting")) !== 0;) Atomics.wait(gate, "waiting", waiting);
+    return fn(id);
+  };
+  const threads = [1, 2, 3].map(id => new Thread(run, id));
+  return Promise.all([run(0), ...threads.map(thread => thread.asyncJoin())]);
+}
+
+function refusesOtherThreads(...calls) {
+  new Thread(() => {
+    for (const call of calls) assert.throws(call, ConcurrentAccessError);
+  }).join();
+}
+
+const text = stream => require("node:stream/consumers").text(stream);
+const listen = server => new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+
+async function writeFromEveryThread(getStream, print) {
+  await race(async id => {
+    const stream = getStream();
+    const console = new (require("node:console").Console)(stream);
+    const long = Buffer.alloc(300_000, String(id)).toString();
+    for (let i = 0; i < 2; i++) {
+      stream.write(long + "\n");
+      print(long);
+    }
+    for (let i = 0; i < 200; i++) console.log("%d:%d", id, i);
+    await new Promise(resolve => stream.write(Buffer.from(id + ":end\n"), resolve));
+  });
+  assert.strictEqual(getStream().listenerCount("error"), 0);
+}
+
+async function serveAndAskFromEveryThread(http, tls) {
+  const ports = [0, 0, 0, 0, 0];
+  async function serve(id) {
+    const server = http.createServer(tls, (req, res) => {
+      res.sendDate = id % 2 === 0;
+      res.setHeader("X-Server-" + id, req.headers["x-list"]);
+      res.setHeader("Set-Cookie", ["a=" + id, "b=" + id]);
+      req.pipe(res);
+    });
+    server.keepAliveTimeout = (id + 1) * 100_000;
+    ports[id] = await listen(server);
+    return server;
+  }
+  async function ask(id, body) {
+    const res = await new Promise((resolve, reject) => {
+      const headers = { "X-List": ["a", body] };
+      const options = { host: "127.0.0.1", port: ports[id], ca: tls.cert, method: "POST", headers };
+      http.request(options, resolve).on("error", reject).end(body);
+    });
+    const { date, ...headers } = res.headers;
+    assert.strictEqual(date !== undefined, id % 2 === 0);
+    assert.deepStrictEqual(headers, {
+      ["x-server-" + id]: "a, " + body,
+      "set-cookie": ["a=" + id, "b=" + id],
+      "connection": "keep-alive",
+      "keep-alive": "timeout=" + (id + 1) * 100,
+      "transfer-encoding": "chunked",
+    });
+    assert.strictEqual(await text(res), body);
+    return res.req.reusedSocket;
+  }
+  const shared = await serve(4);
+  await race(async id => {
+    const server = await serve(id);
+    for (let i = 0; i < 10; i++) {
+      for (const target of [id, 4]) assert.strictEqual(await ask(target, id + ":" + i), i > 0);
+    }
+    server.close();
+  });
+  shared.close();
+}
+
+const cases = {
+  async "of the threads that call listen() on one server, one listens"() {
+    const tls = JSON.parse(process.env.TLS_OPTIONS);
+    const modules = [
+      require("node:net"),
+      require("node:tls"),
+      require("node:http"),
+      require("node:https"),
+      require("node:http2"),
+    ];
+    const attempt = (server, options) => {
+      try {
+        server.listen(options);
+        return "listens";
+      } catch (error) {
+        return error.code;
+      }
+    };
+    const close = server => new Promise(resolve => server.close(resolve));
+    const address = { host: "127.0.0.1", port: 0 };
+    for (const module of modules) {
+      const isSecure = module === require("node:tls") || module === require("node:https");
+      const server = module.createServer(isSecure ? tls : {});
+      // The other thread comes while this one is inside listen(), and has no socket yet.
+      let other;
+      const options = {
+        host: "127.0.0.1",
+        get port() {
+          other ??= new Thread(() => {
+            const outcome = attempt(server, address);
+            if (outcome === "listens") server.close();
+            return outcome;
+          }).join();
+          return 0;
+        },
+      };
+      assert.deepStrictEqual([attempt(server, options), other], ["listens", "ERR_SERVER_ALREADY_LISTEN"]);
+      await close(server);
+      assert.strictEqual(attempt(server, { port: -1 }), "ERR_SOCKET_BAD_PORT");
+      // Its SecureContext keeps it to this thread.
+      if (isSecure) continue;
+
+      const gate = { waiting: 4 };
+      const outcomes = await race(async () => {
+        const outcome = attempt(server, address);
+        if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+        for (let waiting; (waiting = Atomics.load(gate, "waiting")) !== 0;) Atomics.wait(gate, "waiting", waiting);
+        if (outcome === "listens") await close(server);
+        return outcome;
+      });
+      assert.deepStrictEqual(outcomes.sort(), [...Array(3).fill("ERR_SERVER_ALREADY_LISTEN"), "listens"]);
+    }
+  },
+
+  async "a tick runs on the thread that queued it, in Node's order, before join() returns"() {
+    const order = [];
+    process.nextTick(() => order.push("main"));
+    new Thread(() => {
+      const thread = Thread.current;
+      const log = (...words) => order.push(Thread.current === thread ? words.join("") : "wrong thread");
+      Promise.resolve().then(() => {
+        process.nextTick(log, "tick of microtask");
+        queueMicrotask(() => log("second microtask"));
+        log("microtask");
+      });
+      process.nextTick(() => process.nextTick(log, 1, 2, 3, 4, 5));
+      process.nextTick(log, "tick");
+      assert.throws(() => process.nextTick(1), { code: "ERR_INVALID_ARG_TYPE" });
+    }).join();
+    assert.deepStrictEqual(order, ["tick", "12345", "microtask", "second microtask", "tick of microtask"]);
+    await new Promise(setImmediate);
+    assert.strictEqual(order.at(-1), "main");
+  },
+
+  async "no tick is lost when every thread is the first to queue one"() {
+    await race(async () => {
+      const thread = Thread.current;
+      let next = 0;
+      const tick = n => assert(n === next++ && Thread.current === thread);
+      for (let round = 0; round < 20; round++) {
+        for (let i = 0; i < 200; i++) process.nextTick(tick, round * 200 + i);
+        await new Promise(process.nextTick);
+      }
+      assert.strictEqual(next, 4000);
+    });
+  },
+
+  async "ticks run between the timers of a thread"() {
+    const order = [];
+    new Thread(() => {
+      for (const n of [1, 2]) {
+        setImmediate(() => {
+          order.push(n);
+          process.nextTick(() => order.push(-n));
+        });
+      }
+    }).join();
+    assert.deepStrictEqual(order, [1, -1, 2, -2]);
+  },
+
+  async "the ticks behind one that throws still run"() {
+    const order = [];
+    const { promise, resolve } = Promise.withResolvers();
+    process.once("uncaughtException", resolve);
+    await new Thread(() => {
+      process.nextTick(() => {
+        throw new Error("of a tick");
+      });
+      process.nextTick(() => order.push("behind"));
+    }).asyncJoin();
+    assert.deepStrictEqual([(await promise).message, ...order], ["of a tick", "behind"]);
+  },
+
+  async "an init hook sees the ticks of every thread, each with an id of its own"() {
+    const { createHook } = require("node:async_hooks");
+    const ids = new Set();
+    const callback = () => {};
+    const hook = createHook({ init: (id, type, trigger, tick) => tick.callback === callback && ids.add(id) }).enable();
+    await race(() => {
+      const other = createHook({ init() {} });
+      for (let i = 0; i < 500; i++) {
+        other.enable();
+        process.nextTick(callback);
+        other.disable();
+      }
+    });
+    hook.disable();
+    assert.strictEqual(ids.size, 2000);
+  },
+
+  async "each thread has its own current store"() {
+    const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+    await race(async id => {
+      for (let i = 0; i < 5000; i++) storage.run(id, () => assert.strictEqual(storage.getStore(), id));
+      await storage.run(id, async () => {
+        const stat = callback => require("node:fs").stat(".", callback);
+        for (const later of [queueMicrotask, process.nextTick, setImmediate, setTimeout, stat]) {
+          assert.strictEqual(await new Promise(resolve => later(() => resolve(storage.getStore()))), id);
+          assert.strictEqual(storage.getStore(), id);
+        }
+      });
+      assert.strictEqual(storage.getStore(), undefined);
+    });
+  },
+
+  async "a reaction keeps its store on the thread that settles the promise"() {
+    const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+    const { promise, resolve } = Promise.withResolvers();
+    const seen = [];
+    const look = () => seen.push([storage.getStore(), Thread.current.id]);
+    storage.run("then", () => promise.then(look));
+    storage.run("await", async () => {
+      assert.strictEqual(storage.getStore(), "await");
+      await promise;
+      assert.strictEqual(storage.getStore(), "await");
+      look();
+      process.nextTick(look);
+    });
+    const thread = new Thread(() =>
+      storage.run("settler", () => {
+        resolve();
+        queueMicrotask(look);
+      }),
+    );
+    thread.join();
+    assert.deepStrictEqual(
+      seen,
+      ["then", "await", "settler", "await"].map(store => [store, thread.id]),
+    );
+  },
+
+  async "a thread starts in the store of its creator and leaves nothing behind"() {
+    const { AsyncLocalStorage } = require("node:async_hooks");
+    const storage = new AsyncLocalStorage();
+    const snapshot = storage.run("creator", () => {
+      const result = new Thread(() => {
+        assert.strictEqual(storage.getStore(), "creator");
+        storage.enterWith("thread");
+        return AsyncLocalStorage.snapshot();
+      }).join();
+      assert.strictEqual(storage.getStore(), "creator");
+      return result;
+    });
+    assert.strictEqual(
+      snapshot(() => storage.getStore()),
+      "thread",
+    );
+    for (let i = 0; i < 4; i++) assert.strictEqual(new Thread(() => storage.getStore()).join(), undefined);
+  },
+
+  async "asyncJoin, asyncHold and waitAsync keep the store of their caller"() {
+    const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+    const lock = new Lock();
+    await race(id =>
+      storage.run(id, async () => {
+        const flag = { value: 0 };
+        const { value: notified } = Atomics.waitAsync(flag, "value", 0);
+        const notifier = storage.run("other", () => new Thread(() => Atomics.notify(flag, "value")));
+        for (const promise of [notified, notifier.asyncJoin()]) {
+          await promise;
+          assert.strictEqual(storage.getStore(), id);
+        }
+        for (let i = 0; i < 20; i++) assert.strictEqual(await lock.asyncHold(() => storage.getStore()), id);
+      }),
+    );
+  },
+
+  async "writes to stdout"() {
+    await writeFromEveryThread(
+      () => process.stdout,
+      line => console.log(line),
+    );
+  },
+
+  async "writes to stderr"() {
+    await writeFromEveryThread(
+      () => process.stderr,
+      line => console.warn(line),
+    );
+  },
+
+  async "writes to a full stdout"() {
+    const queued = { count: 0 };
+    async function write(id) {
+      const thread = Thread.current;
+      const order = [];
+      assert.strictEqual(
+        process.stdout.write(Buffer.alloc(2_000_000, String(id)) + "\n", () => order.push(0)),
+        false,
+      );
+      for (let i = 1; i < 100; i++) process.stdout.write(id + "\n", () => order.push(i));
+      assert.strictEqual(console.write("\n", "\n"), 2);
+      if (Atomics.add(queued, "count", 1) === 2) require("node:fs").writeSync(2, "queued");
+      await new Promise(resolve => process.stdout.write("", resolve));
+      assert.deepStrictEqual(
+        order,
+        Array.from({ length: 100 }, (_, i) => i),
+      );
+      assert.strictEqual(Thread.current, thread);
+    }
+    // The bytes of the main thread are the first, and its event loop does not turn until the rest have been written.
+    await Promise.all([write(0), ...[1, 2].map(id => new Thread(write, id)).map(thread => thread.join())]);
+  },
+
+  async "pipes into a full stdout"() {
+    const { Duplex, Readable, Stream, promises } = require("node:stream");
+    const chunk = Buffer.alloc(500_000, "a");
+    const source = Readable.from(Array(8).fill(chunk));
+    async function* copy(chunks) {
+      yield* chunks;
+    }
+    ({
+      pipe: () => source.pipe(process.stdout),
+      generator: () => promises.pipeline(source, copy, process.stdout, { end: false }),
+      legacy: () => Stream.prototype.pipe.call(source, process.stdout, { end: false }),
+      duplex: () => source.pipe(Duplex.from({ writable: process.stdout }), { end: false }),
+    })[process.argv[3]]();
+    // The first chunk has been written by then, and nobody reads yet.
+    await new Promise(setImmediate);
+    await new Thread(async () => {
+      const write = () => new Promise(resolve => process.stdout.write(chunk, resolve));
+      const first = write();
+      require("node:fs").writeSync(2, "queued");
+      await first;
+      for (let i = 1; i < 8; i++) await write();
+    }).asyncJoin();
+  },
+
+  async "stdout outlives the thread that made it"() {
+    new Thread(() => {
+      console.write("a");
+      require("node:stream").Readable.from(["b", "c"]).pipe(process.stdout);
+    }).join();
+    process.stdout.cork();
+    process.stdout.write("d");
+    process.stdout.uncork();
+    console.write("e");
+  },
+
+  async "an error of the standard output ends the pipelines of every thread"() {
+    const error = new Error("of stdout");
+    const started = { count: 0 };
+    process.stdout.setMaxListeners(0);
+    await race(async () => {
+      const thread = Thread.current;
+      const keepAlive = setInterval(() => {}, 1e6);
+      const source = new (require("node:stream").PassThrough)();
+      const piped = require("node:stream/promises").pipeline(source, process.stdout);
+      if (Atomics.add(started, "count", 1) === 3) process.stdout.emit("error", error);
+      await assert.rejects(piped, error);
+      assert(source.destroyed && Thread.current === thread);
+      clearInterval(keepAlive);
+    });
+  },
+
+  async "a thread that only looks at stdin does not take it"() {
+    new Thread(() => process.stdin.isTTY).join();
+    assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a thread reads stdin"() {
+    assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+  },
+
+  async "an emitter loses no listener"() {
+    const emitter = new (require("node:events"))().setMaxListeners(0);
+    await race(id => {
+      let heard = 0;
+      const listener = sender => sender === id && heard++;
+      for (let i = 0; i < 1000; i++) {
+        for (const type of ["shared", "own" + id]) {
+          i % 2 ? emitter.on(type, listener) : emitter.prependListener(type, listener);
+          emitter.emit(type, id);
+        }
+        emitter.off("shared", listener).removeAllListeners("own" + id);
+      }
+      assert.strictEqual(heard, 2000);
+      for (let i = 0; i < 100; i++) emitter.on("kept", listener);
+    });
+    assert.deepStrictEqual(emitter.eventNames(), ["kept"]);
+    assert.strictEqual(emitter.listenerCount("kept"), 400);
+  },
+
+  async "a once() listener is called once"() {
+    const EventEmitter = require("node:events");
+    const count = { calls: 0 };
+    const emitters = Array.from({ length: 2000 }, () =>
+      new EventEmitter().once("event", () => Atomics.add(count, "calls", 1)),
+    );
+    await race(() => emitters.forEach(emitter => emitter.emit("event")));
+    assert.strictEqual(count.calls, 2000);
+  },
+
+  async "events.on() loses no event"() {
+    const events = require("node:events");
+    const emitter = new events.EventEmitter();
+    const next = [0, 0, 0, 0];
+    const consumed = (async () => {
+      for await (const [id, i] of events.on(emitter, "item", { close: ["end"] })) assert.strictEqual(i, next[id]++);
+    })();
+    await race(async id => {
+      for (let i = 0; i < 1000; i++) await emitter.emit("item", id, i);
+    });
+    emitter.emit("end");
+    await consumed;
+    assert.deepStrictEqual(next, [1000, 1000, 1000, 1000]);
+  },
+
+  async "a stream refuses other threads and stays usable"() {
+    const { PassThrough, Writable } = require("node:stream");
+    const stream = new PassThrough();
+    const written = [];
+    const writable = new Writable({ write: (chunk, encoding, callback) => written.push(callback) });
+    const finished = new Promise(resolve => writable.end("chunk", resolve));
+    stream.write("a");
+    refusesOtherThreads(
+      () => stream.write("x"),
+      () => stream.end(),
+      () => stream.cork(),
+      () => stream.push("x"),
+      () => stream.read(),
+      () => stream.resume(),
+      () => stream.on("data", () => {}),
+      () => stream.pipe(new PassThrough()),
+      () => stream.destroy(),
+      () => written[0](),
+    );
+    written[0]();
+    await finished;
+    assert.strictEqual(await text(stream.end("b")), "ab");
+  },
+
+  async "an HTTP exchange refuses other threads and stays usable"() {
+    const http = require("node:http");
+    const server = http.createServer(async (req, res) => {
+      refusesOtherThreads(
+        () => req.resume(),
+        () => req.socket.write("x"),
+        () => res.flushHeaders(),
+        () => res.write("x"),
+        () => res.end("x"),
+        () => res.destroy(),
+      );
+      res.end(await new Thread(body => body.toUpperCase(), await text(req)).asyncJoin());
+    });
+    const request = http.request({ host: "127.0.0.1", port: await listen(server), method: "POST" });
+    refusesOtherThreads(
+      () => request.write("x"),
+      () => request.end(),
+      () => request.destroy(),
+    );
+    const [response] = await require("node:events").once(request.end("body"), "response");
+    assert.strictEqual(await text(response), "BODY");
+    server.close();
+  },
+
+  async "node:http servers and the global agent"() {
+    await serveAndAskFromEveryThread(require("node:http"), {});
+  },
+
+  async "pskCallback runs on the thread of its socket"() {
+    const https = require("node:https");
+    const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+    const keyOf = identity => Buffer.alloc(16, identity);
+    await race(async id => {
+      const thread = Thread.current;
+      const calls = [];
+      function keyFor(peerName, identity) {
+        calls.push([peerName, Thread.current === thread]);
+        // Other threads run, and collect, in the middle of the handshake.
+        return new Thread(() => (Bun.gc(false), keyOf(identity))).join();
+      }
+      const server = https.createServer(
+        { ...suites, pskIdentityHint: "hint" + id, pskCallback: (_, identity) => keyFor(identity, identity) },
+        (_, res) => res.end("server" + id),
+      );
+      const options = { ...suites, host: "127.0.0.1", port: await listen(server), checkServerIdentity() {} };
+      const ask = pskCallback =>
+        new Promise((resolve, reject) => https.get({ ...options, pskCallback }, resolve).on("error", reject));
+      for (const identity of ["a" + id, "b" + id]) {
+        assert.strictEqual(await text(await ask(hint => ({ identity, psk: keyFor(hint, identity) }))), "server" + id);
+        assert.deepStrictEqual(calls.splice(0), [
+          ["hint" + id, true],
+          [identity, true],
+        ]);
+      }
+      const wrongKey = () => ({ identity: "a", psk: keyOf("b") });
+      await assert.rejects(ask(wrongKey), { message: /BAD_RECORD_MAC/ });
+      server.close();
+    });
+  },
+
+  async "a session skips pskCallback only with a sessionIdContext, and for its server name"() {
+    const https = require("node:https");
+    const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+    const psk = Buffer.alloc(16, 1);
+    const results = await race(async id => {
+      const asked = [];
+      const pskCallback = socket => (asked.push(socket.servername), psk);
+      const server = https.createServer(
+        { ...suites, pskCallback, sessionIdContext: id % 2 ? "name" : undefined },
+        (req, res) => res.end(req.socket.isSessionReused() ? "resumed" : "full"),
+      );
+      const agent = new https.Agent({
+        ...suites,
+        pskCallback: () => ({ identity: "a", psk }),
+        checkServerIdentity() {},
+      });
+      agent.getName = () => "one cache entry";
+      const options = { agent, host: "127.0.0.1", port: await listen(server) };
+      const handshakes = [];
+      for (const servername of ["a", "a", "b"]) {
+        handshakes.push(await text(await new Promise(resolve => https.get({ ...options, servername }, resolve))));
+      }
+      server.close();
+      return `${handshakes} ${asked}`;
+    });
+    const unnamed = "full,full,full a,a,b";
+    const named = "full,resumed,full a,b";
+    assert.deepStrictEqual(results, [unnamed, named, unnamed, named]);
+  },
+
+  async "no two requests with a pskCallback have the same name in an agent"() {
+    const https = require("node:https");
+    const pskCallback = () => {};
+    const nameOf = options => https.globalAgent.getName(options);
+    // Gives the callback its number.
+    nameOf({ pskCallback });
+    const names = await race(() => {
+      const names = [];
+      const agent = { protocol: "https:", addRequest: (_, options) => names.push(nameOf(options)) };
+      for (let i = 0; i < 500; i++) https.request({ agent, pskCallback });
+      return names;
+    });
+    assert.strictEqual(new Set(names.flat()).size, 2000);
+  },
+
+  async "node:https servers and the global agent"() {
+    await serveAndAskFromEveryThread(require("node:https"), JSON.parse(process.env.TLS_OPTIONS));
+  },
+
+  async "node:zlib"() {
+    const zlib = require("node:zlib");
+    const input = Buffer.from(Array.from({ length: 200 }, (_, i) => i * i).join());
+    const compress = id => [
+      zlib.gzipSync(input, { level: id * 3 }),
+      zlib.brotliCompressSync(input, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: id } }),
+      zlib.zstdCompressSync(input, { params: { [zlib.constants.ZSTD_c_checksumFlag]: id & 1 } }),
+    ];
+    const expected = [0, 1, 2, 3].map(compress);
+    await race(async id => {
+      for (let i = 0; i < 50; i++) assert.deepStrictEqual(compress(id), expected[id]);
+      assert.deepStrictEqual(await require("node:util").promisify(zlib.gunzip)(expected[id][0]), input);
+    });
+  },
+
+  async "node:util, node:path, node:url and node:readline"() {
+    await race(async id => {
+      const util = require("node:util");
+      const url = require("node:url");
+      const word = Buffer.alloc(id + 1, "x").toString();
+      const styled = "\x1b[107m" + word + "\x1b[49m";
+      for (let i = 0; i < 200; i++) {
+        assert.strictEqual(util.styleText("bgWhiteBright", word, { validateStream: false }), styled);
+        assert.strictEqual(util.stripVTControlCharacters(styled), word);
+        assert.strictEqual(util.inspect(new Set([word + "\n"])), "Set(1) { '" + word + "\\n' }");
+        assert.strictEqual(url.format({ protocol: "http:", host: "h", auth: "\xff" + id }), `http://%C3%BF${id}@h`);
+        assert.strictEqual(url.pathToFileURL(`/${word}#?#`, { windows: false }).href, `file:///${word}%23%3F%23`);
+        assert(require("node:path").matchesGlob("a." + word, "*." + word));
+      }
+      const input = new (require("node:stream").PassThrough)().end(Buffer.alloc(2000 * (id + 2), word + "\n"));
+      const lines = await Array.fromAsync(require("node:readline").createInterface({ input }));
+      assert.deepStrictEqual(lines, Array(2000).fill(word));
+    });
+  },
+
+  async "no built-in module changes the stack traces of other threads"() {
+    const { stackTraceLimit, prepareStackTrace } = Error;
+    await race(function caller() {
+      for (let i = 0; i < 100; i++) {
+        assert.throws(() => assert.deepStrictEqual([i], []), assert.AssertionError);
+        assert.strictEqual(require("node:util").getCallSites(1)[0].functionName, "caller");
+        assert.strictEqual(Error.stackTraceLimit, stackTraceLimit);
+        assert.strictEqual(Error.prepareStackTrace, prepareStackTrace);
+      }
+    });
+  },
+
+  async "node:fs streams and file handles"() {
+    await race(async id => {
+      const fs = require("node:fs");
+      await require("node:stream/promises").pipeline([id + "a", id + "b"], fs.createWriteStream(id + ".txt"));
+      const handle = await fs.promises.open(id + ".txt");
+      assert.strictEqual(await text(handle.createReadStream()), id + "a" + id + "b");
+    });
+  },
+
+  async "every thread is the first to call a native function"() {
+    const predicates = Object.values(require("node:util/types")).filter(value => typeof value === "function");
+    const arrived = new Int32Array(new SharedArrayBuffer(4));
+    await race(id => {
+      predicates.forEach((predicate, i) => {
+        Atomics.add(arrived, 0, 1);
+        for (let spins = 0; spins < 100_000 && Atomics.load(arrived, 0) < (i + 1) * 4; spins++);
+        assert.strictEqual(predicate(id), false);
+      });
+    });
+  },
+
+  async "threads share a FileHandle"() {
+    const handle = await require("node:fs/promises").open("shared.txt", "w+");
+    let closes = 0;
+    handle.on("close", () => closes++);
+    await race(id => Promise.all(Array.from({ length: 500 }, (_, i) => handle.write(String(id), i * 4 + id))));
+    // By its name: on Windows, concurrent writes at positions move the handle's own.
+    assert.strictEqual(require("node:fs").readFileSync("shared.txt", "utf8"), Buffer.alloc(2000, "0123").toString());
+    await race(() => handle.close());
+    assert.deepStrictEqual([handle.fd, closes], [-1, 1]);
+  },
+
+  async "node:diagnostics_channel"() {
+    const channels = await race(id => {
+      const dc = require("node:diagnostics_channel");
+      const made = Array.from({ length: 200 }, (_, i) => dc.channel("name" + i));
+      let heard = 0;
+      const listener = message => message === id && heard++;
+      for (let i = 0; i < 200; i++) {
+        dc.subscribe("shared", listener);
+        dc.channel("shared").publish(id);
+        assert(dc.unsubscribe("shared", listener));
+      }
+      assert.strictEqual(heard, 200);
+      return made;
+    });
+    assert.strictEqual(new Set(channels.flat()).size, 200);
+    assert(!require("node:diagnostics_channel").hasSubscribers("shared"));
+    const { subscribe, unsubscribe, bindStore } = require("node:diagnostics_channel").Channel.prototype;
+    assert.deepStrictEqual([subscribe.length, bindStore.length, unsubscribe.call(undefined)], [1, 2, false]);
+    const heard = [];
+    const proxied = require("node:diagnostics_channel").channel("proxied");
+    proxied.subscribe(() => heard.push(1));
+    new Proxy(proxied, {}).subscribe(() => heard.push(2));
+    proxied.publish();
+    assert.deepStrictEqual(heard, [1, 2]);
+  },
+
+  async "node:domain"() {
+    await race(() => {
+      const domain = require("node:domain");
+      const own = domain.create();
+      for (let i = 0; i < 500; i++) assert(own.run(() => domain.active === own && process.domain === own));
+      assert.strictEqual(domain.active, null);
+    });
+  },
+
+  async "a transaction whose callback ends on another thread is committed"() {
+    const sql = new Bun.SQL(":memory:");
+    const { promise, resolve } = Promise.withResolvers();
+    const id = await sql.begin(async transaction => {
+      await transaction`CREATE TABLE made AS SELECT 1 AS one`;
+      setImmediate(() => new Thread(resolve));
+      await promise;
+      return Thread.current.id;
+    });
+    assert.notStrictEqual(id, 0);
+    assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 1 }]);
+  },
+
+  async "an SQL client refuses other threads, and each has its own Bun.sql"() {
+    const sql = new Bun.SQL(":memory:");
+    refusesOtherThreads(
+      () => sql`SELECT 1`.execute(),
+      () => sql.begin(() => {}),
+    );
+    assert.deepStrictEqual([...(await sql`SELECT 1 AS one`)], [{ one: 1 }]);
+    await race(async id => {
+      await Bun.sql`CREATE TABLE own AS SELECT ${id} AS id`;
+      assert.deepStrictEqual([...(await Bun.sql`SELECT id FROM own`)], [{ id }]);
+    });
+  },
+};
+
+// A case that never ends fails too.
+process.exitCode = 1;
+cases[process.argv[2]]().then(() => (process.exitCode = 0));

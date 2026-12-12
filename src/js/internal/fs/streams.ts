@@ -238,6 +238,9 @@ function ReadStream(this: FSStream, path, options): void {
   // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
   if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
 
+  // That would take a tick of this thread, and another may be the one that reads process.stdin.
+  if (USES_THREADS && this.fd === 0 && this._construct === streamConstruct) this._construct = undefined;
+
   Readable.$call(this, options);
   return this as unknown as void;
 }
@@ -500,7 +503,10 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
   let fastWriter;
   if (fastPath && fd != null) {
     try {
-      fastWriter = Bun.file(fd).writer();
+      fastWriter =
+        USES_THREADS && (fd === 1 || fd === 2)
+          ? require("internal/process/shared_stdio").createSink(fd)
+          : Bun.file(fd).writer();
     } catch {
       fastPath = false;
     }

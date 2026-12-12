@@ -37,9 +37,15 @@ inline JSC::JSObject* getDOMConstructor(JSC::VM& vm, const Zig::GlobalObject& gl
     // No locking is necessary unless we need to add a new constructor to Zig::GlobalObject::constructors().
     if (JSC::JSObject* constructor = globalObject.constructors().array()[static_cast<unsigned>(constructorID)].get())
         return constructor;
+    JSC::EngineLocker locker { JSC::EngineLock::Code };
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (JSC::JSObject* constructor = globalObject.constructors().array()[static_cast<unsigned>(constructorID)].get())
+            return constructor;
+    }
     JSC::JSObject* constructor = ConstructorClass::create(vm, ConstructorClass::createStructure(vm, const_cast<Zig::GlobalObject&>(globalObject), ConstructorClass::prototypeForStructure(vm, globalObject)), const_cast<Zig::GlobalObject&>(globalObject));
     ASSERT(!globalObject.constructors().array()[static_cast<unsigned>(constructorID)].get());
     Zig::GlobalObject& mutableGlobalObject = const_cast<Zig::GlobalObject&>(globalObject);
+    JSC::publicationFence();
     mutableGlobalObject.constructors().array()[static_cast<unsigned>(constructorID)].set(vm, &globalObject, constructor);
     if (vm.hasCompiledCode()) [[unlikely]]
         mutableGlobalObject.didCreateDOMConstructor(constructor);

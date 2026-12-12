@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5b0c2f37290edfd282dfdb14b8ca7c54ae21abd98783d3f9125009d2cc37a228.
+// Written against that file with the SHA-256 224127a526d74254805d6fcb4ee8cf134c7d89b7626014f798dd10f33b11db6f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -121,7 +121,10 @@ function validatedLowercaseHeaderName(name: string) {
   validateHeaderName(name);
   const lowercased = name.toLowerCase();
   if (name.length <= kMaxValidatedHeaderNameLength) {
-    if (validatedHeaderNameCount === kMaxValidatedHeaderNames) {
+    if (
+      validatedHeaderNameCount === kMaxValidatedHeaderNames ||
+      (USES_THREADS && validatedHeaderNameCount > kMaxValidatedHeaderNames)
+    ) {
       validatedHeaderNames = { __proto__: null } as $Node.Dictionary<string | undefined>;
       validatedHeaderNameCount = 0;
     }
@@ -282,6 +285,7 @@ function OutgoingMessage(this: $Node.OutgoingMessage, options?: $Node.OutgoingMe
   const kept = this.$exchange;
   if (kept !== undefined) http.responseRoad.spillStateReachedThrough!(this);
   Stream.$call(this, options);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
   // Queue that holds all currently pending data, until the response will be
   // assigned to the socket (until it will its turn in the HTTP pipeline).
@@ -585,6 +589,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(
 // any messages, before ever calling this.  In that case, just skip
 // it, since something else is destroying this connection anyway.
 OutgoingMessage.prototype.destroy = function destroy(this: $Node.OutgoingMessage, error?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -1178,7 +1183,7 @@ function shapedValue(exchange: Exchange, index: number): $Node.HttpHeaderValue {
 
 function namesOf(shape: HeaderShape): string[] {
   let names = shape.names;
-  if (names === null) {
+  if (names === null || (USES_THREADS && shape.keys === null)) {
     names = [];
     const keys: string[] = [];
     for (let index = 0; index < shape.count; index++) {
@@ -1239,7 +1244,7 @@ function removeShapedHeader(exchange: Exchange, name: string, key: string): void
   const index = indexOfShapedHeader(shape, name);
   if (index < 0) return;
   let without: HeaderShape | null = null;
-  if (exchange.oddMask === 0) {
+  if (exchange.oddMask === 0 && !(USES_THREADS && require("internal/threads").onSpawnedThread())) {
     if (shape.withoutIndex === index) {
       without = shape.without;
     } else {
@@ -1484,6 +1489,8 @@ function storeUnexpectedHeader(
 function storeShapedHeader(exchange: Exchange, name: string, value: $Node.HttpHeaderValue): void {
   if (
     !IS_COMPILED_AHEAD_OF_TIME ||
+    // What a shape remembers is the main thread's.
+    (USES_THREADS && require("internal/threads").onSpawnedThread()) ||
     exchange.response._isLenientHeaderValidation !== outgoingIsLenientHeaderValidation
   ) {
     storeSpilledHeader(exchange, name, value);
@@ -1554,6 +1561,8 @@ function findUnexpectedHeader(shape: HeaderShape, name: string): number {
 }
 
 function indexOfShapedHeader(shape: HeaderShape, name: string): number {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return indexInShape(shape, lowercaseHeaderName(name));
   if (shape.foundName0 === name) return shape.foundIndex0;
   if (shape.foundName1 === name) return shape.foundIndex1;
   if (shape.foundName2 === name) return shape.foundIndex2;
@@ -2018,6 +2027,7 @@ OutgoingMessage.prototype.write = function write(
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -2234,6 +2244,7 @@ OutgoingMessage.prototype.end = function end(
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;
@@ -2390,6 +2401,7 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(this: $Node.Outgo
 };
 
 OutgoingMessage.prototype.flushHeaders = function flushHeaders(this: $Node.OutgoingMessage) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (!this._header) {
     this._implicitHeader();
   }

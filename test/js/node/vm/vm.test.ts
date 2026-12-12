@@ -3102,6 +3102,19 @@ test("node:vm native Module prototype methods reject non-module receivers", asyn
   expect(exitCode).toBe(0);
 });
 
+test("a linked module without imports keeps its record when the native createModuleRecord() is called again", async () => {
+  const fixture = `
+    const mod = new (require("node:vm").SourceTextModule)("export const a = 1;");
+    await mod.link(() => {});
+    mod[Object.getOwnPropertySymbols(mod).find(s => s.description === "kNative")].createModuleRecord();
+    await mod.evaluate();
+    console.log(mod.namespace.a);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+});
+
 test("node:vm SourceTextModule.link() rejects non-module entries in the moduleNatives array", async () => {
   // The native link(specifiers, moduleNatives, scriptFetcher) entry point validates
   // that the two arguments are arrays but must also validate every element of

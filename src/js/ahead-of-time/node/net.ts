@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 54ab6b8ebfa69c0f97994a7283cce37d4b3af9af22e33b543cf2345b8ed55bd5.
+// Written against that file with the SHA-256 0515ed075b15ef3c120e79e85705b615e7dec0895495016ad41a4b3dcf10f3b7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -66,6 +66,11 @@ const kUpgradeClientTLS: typeof netSymbols.kUpgradeClientTLS = netSymbols.kUpgra
 const kVerifyError: typeof netSymbols.kVerifyError = netSymbols.kVerifyError;
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
 const AsyncContextFrame = require("internal/async_context_frame");
+if (USES_THREADS) {
+  const nothing = () => undefined;
+  Object.$defineProperty(readInProgress, "socket", require("internal/threads").perThread(nothing));
+  Object.$defineProperty(readInProgress, "chunk", require("internal/threads").perThread(nothing));
+}
 
 type SocketHandle = $Node.SocketHandle<$Node.Socket>;
 type ListenerHandle = $Node.ListenerHandle;
@@ -2396,6 +2401,7 @@ function startReadingNT(self) {
 }
 
 Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -3857,6 +3863,7 @@ Server.prototype.unref = function unref(this: $Node.NetServer) {
 };
 
 Server.prototype.close = function close(this: $Node.NetServer, callback?: (err?: Error) => void) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
   this[kClusterListeningId] = (this[kClusterListeningId] || 0) + 1;
   if (typeof callback === "function") {
     if (!this._handle) {
@@ -3978,6 +3985,7 @@ Server.prototype.listen = function listen(this: $Node.NetServer, port, hostname,
   }
   return this;
 };
+if (USES_THREADS) require("internal/threads").guardListen(Server.prototype);
 
 function listenWithOptions(server: $Node.NetServer, options, backlog, onListen) {
   addServerAbortSignalOption(server, options);

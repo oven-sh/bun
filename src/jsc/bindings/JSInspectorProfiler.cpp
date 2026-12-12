@@ -102,9 +102,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_collectPreciseCoverage, (JSGlobalObject * gl
     // script source (v8-to-istanbul) can remap.
     Vector<Ref<JSC::SourceProvider>> providers;
     HashSet<SourceID> seenSourceIDs;
-    {
-        HeapIterationScope iterationScope(vm.heap);
-        vm.heap.forEachScriptExecutableSpace([&](auto& spaceAndSet) {
+    vm.heap.forEachHeapOfGroup([&](JSC::Heap& heap) {
+        HeapIterationScope iterationScope(heap);
+        heap.forEachScriptExecutableSpace([&](auto& spaceAndSet) {
             spaceAndSet.space.forEachLiveCell([&](HeapCell* cell, HeapCell::Kind) {
                 auto* executable = static_cast<ScriptExecutable*>(cell);
                 auto* provider = executable->source().provider();
@@ -115,7 +115,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_collectPreciseCoverage, (JSGlobalObject * gl
                 providers.append(*provider);
             });
         });
-    }
+    });
 
     auto scripts = JSON::Array::create();
     for (auto& provider : providers) {

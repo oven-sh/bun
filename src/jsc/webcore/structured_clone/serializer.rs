@@ -22,6 +22,7 @@ use crate::js_array::Elements;
 use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
+use crate::js_threads::Locker;
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{
@@ -818,6 +819,7 @@ pub(super) fn write_short_array<'a>(
     to: &mut [u8],
 ) -> bool {
     let ([tag, length @ ..], to): (&mut [u8; 5], _) = to.split_first_chunk_mut().unwrap();
+    let _locker = Locker::cell(array.to_js());
     *length = array.length().to_le_bytes();
     let write = |elements: Elements<'_>| match elements {
         Elements::Int32(all) if all.len() <= to.len() / 4 => {
@@ -1605,6 +1607,7 @@ impl<'a> Serializer<'_, 'a> {
         if !self.enter(array.upcast())? {
             return Ok(());
         }
+        let locker = Locker::cell(array.to_js());
         let length = array.length();
         let (writer, dialect) = (&mut self.out.writer, self.out.dialect);
         if length == 0 && !may_have_names {
@@ -1637,7 +1640,9 @@ impl<'a> Serializer<'_, 'a> {
                 Some(Members::DenseElements(0..length))
             }
         };
-        match array.with_elements(self.world.heap(), start) {
+        let started = array.with_elements(self.world.heap(), start);
+        drop(locker);
+        match started {
             Some(None) => Ok(()),
             Some(Some(Members::Elements(left))) if left.is_empty() && !may_have_names => {
                 writer.u32(TERMINATOR);

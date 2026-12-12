@@ -23,6 +23,7 @@ export const stylizeWithColorCell = "GlobalObject.utilInspectStylizeColorFunctio
 export const stylizeWithNoColorCell = "GlobalObject.utilInspectStylizeNoColorFunction";
 export const inspectOptionsCell = "GlobalObject.utilInspectOptions";
 export const nextTickQueueCell = "GlobalObject.nextTickQueue";
+export const tickQueueOfThreadCell = "Thread.nextTickQueue";
 export const drainMicrotasksCell = "Process.drainMicrotasks";
 export const tickShownToHooksCell = "Process.pushWithInitHooks";
 export const onWarningCell = "Process.onWarning";

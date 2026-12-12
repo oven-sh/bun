@@ -3,6 +3,7 @@
 
 #include "helpers.h"
 #include "JSEnvironmentVariableMap.h"
+#include <JavaScriptCore/VMGroup.h>
 
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/JSObject.h>
@@ -64,6 +65,8 @@ void resetDateCachesAfterTimeZoneChange(JSC::VM& vm)
     // The shared DateCache reset and the per-instance gregorian-cache
     // invalidation must always travel together; callers use this pair.
     WTF::timeZoneDidChange();
+    if (vm.group() && vm.group()->hasThreads()) [[unlikely]]
+        return vm.clearForTimeZoneChange();
     vm.dateCache.clearForTimeZoneChange();
     invalidateLiveDateInstanceCaches(vm);
 }
@@ -206,6 +209,7 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     // PutById: a dictionary after 512 properties, not 128.
     PutPropertySlot ownSlot(cell, slot.isStrictMode(), PutPropertySlot::PutById);
     auto* thisObject = static_cast<JSEnvironmentVariableMap*>(cell);
+    JSC::CellLocker locker { cell };
 
     // Node's RealEnvStore::Set name-matches TZ on every write, so delete-then-set still
     // updates Date caches. putDirect bypasses the accessor so the side effect fires once.
@@ -295,6 +299,7 @@ static bool isHandedBackByCompiledObjects(JSObject* environment, JSGlobalObject*
 
 bool JSEnvironmentVariableMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, const PropertyDescriptor& descriptor, bool shouldThrow)
 {
+    JSC::CellLocker locker { object };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -378,6 +383,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsTimeZoneEnvironmentVariableSetter, (JSGlobalObject * 
 
 bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
 {
+    JSC::CellLocker locker { cell };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -1000,6 +1006,7 @@ static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* g
         store->set(String(key.impl()), str);
     }
 
+    JSC::CellLocker locker { globalObject };
     // Enumerating or reading process.env can run user JS (an accessor, or Windows'
     // Proxy traps) that spawns a SHARE_ENV worker and founds the tree first. Defer
     // to it instead of overwriting its store and re-swapping process.env.

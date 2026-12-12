@@ -22,7 +22,11 @@ use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell,
     JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
+    js_threads,
 };
+
+#[path = "abort_across_threads.rs"]
+pub(super) mod across_threads;
 
 /// Native code can have one that has no JS object, not yet or no longer.
 pub struct AbortSignal {
@@ -45,6 +49,7 @@ pub struct AbortSignal {
     pending: Cell<u32>,
     followers: AbortFollowers,
     links: OnceCell<Box<Links>>,
+    across_threads: across_threads::State,
 }
 
 /// What most signals do without. No borrow is held while a cell is allocated: what is swept then comes here.
@@ -202,6 +207,7 @@ impl AbortSignal {
             pending: Cell::new(0),
             followers: AbortFollowers::default(),
             links: OnceCell::new(),
+            across_threads: across_threads::State::default(),
         }))
     }
 
@@ -214,11 +220,12 @@ impl AbortSignal {
     }
 
     pub fn from_js(value: &JSValue) -> Option<WrapperGuard<'_, AbortSignal, true>> {
-        Some(WrapperGuard::map(js::from_js(value)?, |it| &**it))
+        let guard = value.payload_of_replacement::<AbortSignalRef>(across_threads::to_follow)?;
+        Some(WrapperGuard::map(guard, |it| &**it))
     }
 
     pub fn ref_from_js(value: JSValue) -> Option<AbortSignalRef> {
-        js::from_js(&value).map(|it| AbortSignalRef::clone(&it))
+        js::from_js(&across_threads::to_follow(value)).map(|it| AbortSignalRef::clone(&it))
     }
 
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
@@ -256,12 +263,17 @@ impl AbortSignal {
         if let Some(reason) = reason {
             js::set_reason(object, heap, reason);
         }
+        if js_threads::enabled() && self.aborted() {
+            across_threads::publish(heap, object, self.reason(heap));
+        }
         self.did_gain_observer();
         object
     }
 
     fn has_listener(&self) -> bool {
-        self.has_js_listener.get() || !self.followers.is_empty()
+        self.has_js_listener.get()
+            || !self.followers.is_empty()
+            || self.across_threads.has_stand_ins()
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -456,6 +468,19 @@ impl AbortSignal {
         self.abort_after(cx, reason, Ok(()))
     }
 
+    /// The reason that counts, since another thread can have come first.
+    #[inline]
+    fn publish<'a>(&self, heap: &JsHeap<'a>, reason: JsLocal<'a>) -> JsLocal<'a> {
+        if js_threads::enabled()
+            && let Some(object) = self.object(heap)
+            && let Some(earlier) = across_threads::publish(heap, object, reason)
+        {
+            self.common_reason.set(None);
+            return earlier;
+        }
+        reason
+    }
+
     /// https://dom.spec.whatwg.org/#abortsignal-signal-abort
     fn abort_after<'a>(
         &self,
@@ -466,12 +491,16 @@ impl AbortSignal {
         if self.aborted() {
             return so_far;
         }
+        let reason = self.publish(&cx.heap, reason);
         MarkedList::scope(|objects| {
             let this = Aborting::start(self.ref_(), &cx.heap, reason, objects);
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
-                .map(|it| Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects))
+                .map(|it| {
+                    it.publish(&cx.heap, reason);
+                    Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
+                })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
             for dependent in dependents {
@@ -685,10 +714,16 @@ impl AbortSignalRef {
     }
 
     pub(crate) fn get_aborted(&self) -> bool {
+        if js_threads::enabled() {
+            return self.across_threads.is_published();
+        }
         self.aborted()
     }
 
-    pub(crate) fn get_reason<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+    pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {
+        if js_threads::enabled() {
+            return across_threads::published_reason(heap, this).unwrap_or(JsLocal::UNDEFINED);
+        }
         self.reason(heap)
     }
 
@@ -710,9 +745,13 @@ impl AbortSignalRef {
         EventTarget::set_event_handler(this.base(), heap, EventName::Abort, value)
     }
 
-    pub(crate) fn throw_if_aborted<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, ()> {
-        if self.aborted() {
-            return Err(Error::from_value(self.reason(heap)));
+    pub(crate) fn throw_if_aborted<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, ()> {
+        if self.get_aborted() {
+            return Err(Error::from_value(self.get_reason(this, heap)));
         }
         Ok(())
     }
@@ -746,7 +785,8 @@ impl AbortSignalRef {
         }
         MarkedList::<Object<'a>>::scope(|sources| {
             signals.try_for_each(cx, |cx, item| {
-                let source = item.as_wrapper();
+                let source =
+                    JsLocal::new(&cx.heap, across_threads::to_follow(item.to_js())).as_wrapper();
                 sources.push(source.ok_or_else(|| not_a_signal(cx, sources.len(), item))?);
                 JsResult::Ok(())
             })?;

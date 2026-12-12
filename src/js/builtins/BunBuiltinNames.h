@@ -41,6 +41,7 @@ using namespace JSC;
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
+    macro(asyncContextOfThisThread) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
@@ -202,6 +203,7 @@ using namespace JSC;
     macro(type) \
     macro(updateRef) \
     macro(url) \
+    macro(usesThreads) \
     macro(vmErrorDecorated) \
     macro(warning) \
     macro(webStreamClosedPromise) \

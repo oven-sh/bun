@@ -1,0 +1,198 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
+import { join } from "node:path";
+
+// LeakSanitizer takes what a live VM owns for leaked.
+const withoutLeakCheck = { ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
+
+const env = {
+  ...Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/_proxy$/i.test(name))),
+  NODE_NO_WARNINGS: "1",
+  TEST_BUN: bunExe(),
+  TEST_TLS: JSON.stringify(tls),
+};
+
+const fixture = join(import.meta.dir, "io-fixture.ts");
+const success = (result: unknown) => ({ stdout: JSON.stringify(result) + "\n", stderr: "", exitCode: 0 });
+const perThread = <T>(result: (index: number) => T) => [0, 1, 2, 3].map(result);
+
+describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode => {
+  let command = [bunExe(), "--useJSThreads", fixture];
+
+  if (mode === "compiled") {
+    let dir: ReturnType<typeof tempDir>;
+    afterAll(() => dir[Symbol.dispose]());
+    beforeAll(async () => {
+      dir = tempDir("threads-io-compiled", {});
+      command = [join(String(dir), isWindows ? "io.exe" : "io")];
+      const cmd = [bunExe(), "compile", fixture, "--outfile", command[0]];
+      await using proc = Bun.spawn({ cmd, env: bunEnv, stdout: "ignore", stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+  }
+
+  function spawn(scenario: string, options?: object) {
+    return Bun.spawn({
+      cmd: [...command, scenario],
+      env,
+      stdin: "pipe",
+      stderr: "pipe",
+      ...options,
+    });
+  }
+
+  async function run(scenario: string, options?: object) {
+    using dir = tempDir("threads-io", {});
+    await using proc = spawn(scenario, { cwd: String(dir), ...options });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  async function expectResult(scenario: string, result: unknown) {
+    expect(await run(scenario)).toEqual(success(result));
+  }
+
+  async function runWithChannel(scenario: string, serialization = "json", options?: object) {
+    const messages: unknown[] = [];
+    const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
+    const ipc = (it: unknown) => messages.push(it);
+    const result = await run(scenario, { serialization, ipc, onDisconnect, ...options });
+    await disconnected;
+    return { messages, ...result };
+  }
+
+  test.each(
+    Object.entries({
+      "synchronous fs": perThread(i => `${i},xy ${i}xy 3 b,file ${i}/missing`),
+      "asynchronous fs": perThread(i => `${i}${i}${i}${i}`),
+      "fs.watch": perThread(i => `file${i}`),
+      "path changes after it is validated": "whole",
+      "readSync into WebAssembly memory": [0, 97, 98, 99, 0, 97, 98, 0],
+      "collects during spawnSync": [7, 7],
+      "compression and key derivation": perThread(() => "true,true,true,true,fdbabe1c"),
+      "fetch": perThread(i => `${i}0,${i}1,${i}2`),
+      "location of another thread's server": perThread(() => "http://127.0.0.1:PORT/ 127.0.0.1 PORT"),
+      "a server on each thread, over shared state": [perThread(() => "true"), 40],
+      "handler that resumes on another thread": [false, "elsewhere", "thrown true store"],
+      "handler that races with the thread that settles it": 100,
+      "WebSocket": perThread(String),
+      "TCP and UDP": perThread(i => `${i}${i}`),
+      "node:http": perThread(String),
+      "handles of another thread": [Array(4).fill("ConcurrentAccessError"), "still open"],
+      "spawn and shell": perThread(i => `${i}\n0f${i}\n`),
+      "dns": perThread(i => `127.0.0.1 10.0.0.${i}`),
+      "TLS defaults": ["refused refused", "trusted trusted", "refused refused", "trusted trusted", "refused refused"],
+      "proxy variables": ["direct direct", "proxied proxied", "direct direct"],
+      "settings that a joined thread has changed": "proxied",
+      "TLS over a duplex of another thread": "ConcurrentAccessError",
+      "CSRF secret": perThread(() => true),
+      "Postgres": [3, 3, 3, 3, 3],
+    }),
+  )("%s", expectResult);
+
+  // These block on a FIFO.
+  test.skipIf(isWindows).each(
+    Object.entries({
+      "buffer is transferred during readSync": [0, 0, 0],
+      "collects during readFileSync": "abc",
+    }),
+  )("%s", expectResult);
+
+  test("an error in the handler of a thread's server does not end the process", async () => {
+    expect(await run("error in the handler of a thread's server")).toEqual({
+      ...success([500, "still serving"]),
+      stderr: expect.stringContaining("error: not handled"),
+    });
+  });
+
+  test.each(["json", "advanced"])("process.send with %s serialization", async serialization => {
+    expect(await runWithChannel("process.send", serialization)).toEqual({
+      messages: [{ connected: true }, "after join", "with callback", "last"],
+      ...success([null, "ConcurrentAccessError", false, false]),
+    });
+  });
+
+  test("the callback of process.send runs on the main thread", async () => {
+    expect(await runWithChannel("callback of process.send")).toEqual({ messages: ["sent"], ...success(0) });
+  });
+
+  test("process.channel.unref lets the process end", async () => {
+    const result = await runWithChannel("process.channel.unref");
+    expect(result).toEqual({ messages: [], stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("process.send is the last thing that the process does", async () => {
+    const result = await runWithChannel("process.send is the last thing that the process does");
+    expect(result).toEqual({ messages: ["last"], stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  describe.each(["0", "1"])("BUN_DESTRUCT_VM_ON_EXIT=%s", BUN_DESTRUCT_VM_ON_EXIT => {
+    test.each([
+      ["process.send, then the main thread exits", ["last"]],
+      ["process.send, then the sender exits", ["last"]],
+      ["process.send while the main thread exits", expect.arrayContaining(["more"])],
+    ])("%s", async (scenario, messages) => {
+      const result = await runWithChannel(scenario, "json", {
+        env: { ...env, BUN_DESTRUCT_VM_ON_EXIT, ...(BUN_DESTRUCT_VM_ON_EXIT === "0" && withoutLeakCheck) },
+      });
+      expect(result).toEqual({ messages, stdout: "", stderr: "", exitCode: 0 });
+    });
+  });
+
+  test("Bun.redis has a connection for each thread", async () => {
+    using server = Bun.listen<string>({
+      hostname: "127.0.0.1",
+      port: 0,
+      data: "",
+      socket: {
+        data(socket, data) {
+          socket.data = (socket.data + data).replace(/\*2\r\n\$\d\r\n(\w+)\r\n(.*\r\n.*\r\n)/g, (_, name, argument) => {
+            socket.write(name === "HELLO" ? "%1\r\n+proto\r\n:3\r\n" : argument);
+            return "";
+          });
+        },
+      },
+    });
+    const result = await run("Redis", { env: { ...env, REDIS_URL: `redis://127.0.0.1:${server.port}` } });
+    expect(result).toEqual(success(["first,second,main,0,1,2,3", 1, "ConcurrentAccessError"]));
+  });
+
+  test("collects during calls that do not end", async () => {
+    // Destroying the VM would wait for them.
+    const options = { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT: undefined, ...withoutLeakCheck } };
+    expect(await run("collects during calls that do not end", options)).toEqual(success(true));
+  });
+
+  test("collects during prompt", async () => {
+    await using proc = spawn("collects during prompt");
+    await proc.stderr.getReader().read();
+    proc.stdin.write("answer\n");
+    await proc.stdin.end();
+    expect((await proc.stdout.text()).trim()).toBe('"answer"');
+    expect(await proc.exited).toBe(0);
+  });
+
+  test("console messages do not interleave", async () => {
+    const { stdout, ...rest } = await run("console lines");
+    const messages = stdout.replace(/(\d)\1{4999}/g, "<$1>").replace(/\s/g, "");
+    expect(messages.split(/(?<=\])/).sort()).toEqual(perThread(i => Array(25).fill(`${i}<${i}>["<${i}>"]`)).flat());
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test("console counters, timers and groups are the realm's", async () => {
+    expect(await run("console state")).toEqual({
+      stdout: "c: 1\nc: 2\n  indented\nc: 3\n",
+      stderr: expect.stringMatching(/^\[[\d.]+m?s\] t 1\n\[[\d.]+m?s\] t\n$/),
+      exitCode: 0,
+    });
+  });
+
+  test("formatting a message can wait for a thread that prints", async () => {
+    expect(await run("console waits for a thread that prints")).toEqual({
+      stdout: "inner\nouter end\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});

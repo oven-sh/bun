@@ -48,6 +48,7 @@ pub mod task_tag {
         (@count $n:expr,) => { $n };
     }
     tags! {
+        AbortCatchUp,
         AbortSteps,
         AnyTaskJob,               // bun_jsc::Job<C> (typed pool job, one erased tag)
         BakePendingReloadEvent,   // bake::dev_server::PendingReloadEvent

@@ -384,6 +384,36 @@ pub fn derive_cell_ref_counted(input: TokenStream) -> TokenStream {
     expanded.into()
 }
 
+/// `#[derive(SharedRefCounted)]` — `AnyRefCounted` for a boxed struct with a `ref_count: SharedRefCount`.
+#[proc_macro_derive(SharedRefCounted)]
+pub fn derive_shared_ref_counted(input: TokenStream) -> TokenStream {
+    let name = parse_macro_input!(input as DeriveInput).ident;
+    let expanded = quote! {
+        impl ::bun_ptr::AnyRefCounted for #name {
+            #[inline]
+            unsafe fn rc_ref(this: *mut Self) {
+                // SAFETY: caller contract — `this` points to a live Self.
+                ::bun_ptr::SharedRefCount::increment(unsafe { &(*this).ref_count })
+            }
+            #[inline]
+            unsafe fn rc_deref(this: *mut Self) {
+                // SAFETY: caller contract — it owns a ref. `RefPtr::new` has boxed it.
+                unsafe {
+                    if ::bun_ptr::SharedRefCount::decrement(&(*this).ref_count) {
+                        drop(::std::boxed::Box::from_raw(this));
+                    }
+                }
+            }
+            #[inline]
+            unsafe fn rc_has_one_ref(this: *const Self) -> bool {
+                // SAFETY: caller contract — `this` points to a live Self.
+                ::bun_ptr::SharedRefCount::has_one_ref(unsafe { &(*this).ref_count })
+            }
+        }
+    };
+    expanded.into()
+}
+
 /// `#[derive(ThreadSafeRefCounted)]` — locates the embedded
 /// `ThreadSafeRefCount<Self>` field and emits the trait impl plus the
 /// `AnyRefCounted` bridge. Custom destructor via `#[ref_count(destroy = …)]`.

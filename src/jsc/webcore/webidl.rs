@@ -12,6 +12,7 @@ use bun_sort::{SortByText as _, TextPart};
 use crate::bindgen::{Callable, DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements, Result};
 use crate::js_final_object::{OtherProperties, OwnProperty};
 use crate::js_object::{Identifier, Writable};
+use crate::js_threads::Locker;
 use crate::{
     ErrorCode, JSArray, JSCompiledObject, JSFinalObject, JSObject, JSString, JsResult, MarkedList,
 };
@@ -207,6 +208,7 @@ pub fn convert_record<'a>(
         each((converted, value)).map_err(|AllocError| throw_type_error(cx))
     };
 
+    let _locker = Locker::shared_cell(record.to_js());
     if let Some(object) = record.downcast::<JSFinalObject>()
         && object.has_only_enumerable_slots()
     {

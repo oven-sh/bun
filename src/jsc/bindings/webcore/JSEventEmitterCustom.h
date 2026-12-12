@@ -26,6 +26,7 @@ public:
             return throwThisTypeError(lexicalGlobalObject, throwScope, "EventEmitter", operationName);
         }
 
+        Bun::NativeLocker locker { thisObject->wrapped() };
         RELEASE_AND_RETURN(throwScope, (operation(&lexicalGlobalObject, &callFrame, thisObject)));
     }
 };

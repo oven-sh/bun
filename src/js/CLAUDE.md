@@ -80,6 +80,15 @@ function myAPI(callback) {
 }
 ```
 
+## Threads
+
+With `--useJSThreads`, and in a compiled program that uses `Thread`, every thread runs the same instance of a module at the same time. `USES_THREADS` is true then. Use `internal/threads` only behind it. It is a constant in a module (each is bundled both ways), so what is behind it costs nothing without threads: leave the other arm as it was. In `builtins/` it is tested at run time.
+
+- Fill a lazily made table in a local variable, then store it.
+- Scratch state, a pool, a native handle or a `/g` RegExp used with `exec()` at module scope: one for each thread (`ofThread`, `perThread`).
+- Never change a global for the duration of a call (`Error.stackTraceLimit`), and never keep `$asyncContext` in a constant.
+- An object that works from an event loop calls `takeOwnership` in its constructor, and `checkOwner` before it changes any state.
+
 ## Build Process
 
 `Source TS/JS → Preprocessor → Bundler → C++ Headers`

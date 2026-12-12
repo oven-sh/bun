@@ -97,6 +97,10 @@ impl SecureContext {
         let Some(value) = options.get_truthy(global, "secureContext")? else {
             return Ok(None);
         };
+        value.refuse_if_of_another_thread(
+            global,
+            crate::generated_bindgen::secure_context::js_SecureContext::is_instance,
+        )?;
         match value.as_class_ref::<SecureContext>() {
             Some(context) => Ok(Some(context.ctx.clone())),
             None => Err(global.throw_invalid_argument_type_value(

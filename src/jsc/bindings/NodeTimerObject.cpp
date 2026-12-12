@@ -17,9 +17,8 @@
 namespace Bun {
 using namespace JSC;
 
-static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue callbackValue, JSValue argumentsValue, EncodedJSValue* thrown)
+static bool call(VM& vm, JSGlobalObject* globalObject, JSValue timerObject, JSValue callbackValue, JSValue argumentsValue, EncodedJSValue* thrown)
 {
-    auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     JSValue restoreAsyncContext {};
@@ -27,7 +26,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
 
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(callbackValue)) {
         callbackValue = wrapper->callback.get();
-        asyncContextData = globalObject->m_asyncContextData.get();
+        asyncContextData = globalObject->asyncContextData();
         restoreAsyncContext = asyncContextData->getInternalField(0);
         asyncContextData->putInternalField(vm, 0, wrapper->context.get());
     }
@@ -91,7 +90,7 @@ extern "C" bool Bun__JSTimeout__call(JSGlobalObject* globalObject, EncodedJSValu
         return true;
     }
 
-    return call(globalObject, JSValue::decode(timerObject), JSValue::decode(callbackValue), JSValue::decode(argumentsValue), thrown);
+    return call(vm, globalObject, JSValue::decode(timerObject), JSValue::decode(callbackValue), JSValue::decode(argumentsValue), thrown);
 }
 
 }

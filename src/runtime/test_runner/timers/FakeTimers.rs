@@ -1451,6 +1451,17 @@ fn rethrow(
     Ok(chainable_this(global, this_value))
 }
 
+/// The fake clock is the VM's, and would take the timers of its other Threads too.
+fn error_if_on_spawned_thread(global: &JSGlobalObject) -> JsResult<()> {
+    if global.bun_vm().is_js_thread() {
+        return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+            global,
+            "Fake timers can only be used on the main thread",
+        ));
+    }
+    Ok(())
+}
+
 fn use_fake_timers(
     global: &JSGlobalObject,
     this_value: JsLocal<'_>,
@@ -1507,6 +1518,7 @@ fn use_fake_timers_with_default(
     faked: ApiSet,
     is_of_vitest: bool,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(global)?;
     let mut options = Options::from_js(global, options.to_js(), flavor, faked)?;
     options.fakes_abort_signal_timeout = !is_of_vitest;
     if is_of_vitest && options.faked.contains(Api::Performance) {
@@ -1529,6 +1541,7 @@ fn use_fake_timers_with_default(
 }
 
 pub(crate) fn use_real_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_if_reading_globals(global)?;
     AsyncDrive::settle_all(global, FakeTimers::uninstall(global, Restore::Always))?;
@@ -1562,6 +1575,7 @@ pub(crate) fn advance_timers_to_next_timer(
     this_value: JsLocal<'_>,
     steps: Option<f64>,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let steps = steps_argument(global, steps, "advanceTimersToNextTimer")?;
@@ -1574,6 +1588,7 @@ pub(crate) fn advance_timers_by_time(
     this_value: JsLocal<'_>,
     milliseconds: f64,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let ms = milliseconds_argument(global, milliseconds, "advanceTimersByTime")?;
@@ -1614,6 +1629,7 @@ pub(crate) fn advance_timers_to_next_frame(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let now_ms = timer_all().fake_timers.now().ms_unsigned();
@@ -1625,18 +1641,21 @@ pub(crate) fn run_only_pending_timers(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     rethrow(global, this_value, FakeTimers::run_only_pending(global))
 }
 
 pub(crate) fn run_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     rethrow(global, this_value, FakeTimers::run_all(global))
 }
 
 pub(crate) fn run_all_ticks(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let ran = FakeTimers::run_ticks(global).map(|()| JSValue::ZERO);
@@ -1648,6 +1667,7 @@ pub(crate) fn run_all_immediates(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let ran = FakeTimers::run_all_immediates(global).map_err(Stop::Vm);
@@ -1743,6 +1763,7 @@ pub(crate) fn set_timer_tick_mode(
     mode: JsLocal<'_>,
     interval: JsLocal<'_>,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     let (mut mode, mut interval) = (mode.to_js(), interval.to_js());
     if mode.is_object() {
@@ -1783,6 +1804,7 @@ pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usiz
 }
 
 pub(crate) fn clear_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     // As in Jest and Vitest: a shared `afterEach` also calls this after a test that faked no timers.
     if is_active() {
         timer_all().fake_timers.clear();

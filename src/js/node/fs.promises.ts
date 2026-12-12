@@ -212,6 +212,64 @@ async function opendir(dir: string, options?) {
 // ERR_INVALID_STATE (DEP0137 end-of-life) when collected without close().
 // Mirror that with a FinalizationRegistry so dropped handles don't leak fds.
 let fileHandleRegistry: FinalizationRegistry<{ fd: number; path: string | undefined }> | undefined;
+if (USES_THREADS) fileHandleRegistry = new FinalizationRegistry(onFileHandleCollected);
+
+// close(), [kRef]() and [kUnref]() of a FileHandle that threads may share.
+const kClosedBy = USES_THREADS ? Symbol("kClosedBy") : undefined!;
+function closeSharedHandle(handle: any): Promise<void> | undefined {
+  const { lock, unlock } = require("internal/threads");
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const closing = PromisePrototypeFinally.$call(promise, () => {
+    handle[kClosePromise] = handle[kCloseReject] = handle[kCloseResolve] = undefined;
+  }) as Promise<void>;
+  lock(handle);
+  try {
+    if (handle[kFd] === -1) return undefined;
+    if (handle[kClosePromise]) return handle[kClosePromise];
+    handle[kCloseResolve] = resolve;
+    handle[kCloseReject] = reject;
+    handle[kClosePromise] = closing;
+  } finally {
+    unlock(handle);
+  }
+  fileHandleRegistry!.unregister(handle);
+  handle[kUnref]();
+  handle.emit("close");
+  return closing;
+}
+
+function newCloser() {
+  return {};
+}
+
+function refSharedHandle(handle: any): void {
+  const { lock, unlock, ofThread } = require("internal/threads");
+  lock(handle);
+  try {
+    handle[kRefs]++;
+  } finally {
+    unlock(handle);
+  }
+  // The caller may have read the descriptor before that.
+  const closedBy = handle[kClosedBy];
+  if (closedBy !== undefined && closedBy !== ofThread(newCloser)) throwEBADFIfNecessary("close", -1);
+}
+
+function unrefSharedHandle(handle: any, close: (fd: number) => Promise<void>): void {
+  const { lock, unlock, ofThread } = require("internal/threads");
+  let fd: number;
+  lock(handle);
+  try {
+    if (--handle[kRefs] !== 0 || handle[kClosedBy] !== undefined) return;
+    fd = handle[kFd];
+    handle[kFd] = -1;
+    Object.$defineProperty(handle, kClosedBy, { __proto__: null, value: ofThread(newCloser) } as PropertyDescriptor);
+  } finally {
+    unlock(handle);
+  }
+  (fd !== -1 ? close(fd) : Promise.$resolve()).$then(handle[kCloseResolve], handle[kCloseReject]);
+}
+
 function onFileHandleCollected(held: { fd: number; path: string | undefined }) {
   try {
     fs.closeSync(held.fd);
@@ -793,6 +851,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
 
     async close() {
+      if (USES_THREADS) return closeSharedHandle(this);
       const fd = this[kFd];
       if (fd === -1) {
         return Promise.$resolve();
@@ -1624,10 +1683,12 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
 
     [kRef]() {
+      if (USES_THREADS) return refSharedHandle(this);
       this[kRefs]++;
     }
 
     [kUnref]() {
+      if (USES_THREADS) return unrefSharedHandle(this, close);
       if (--this[kRefs] === 0) {
         // Close the captured fd directly: this.close() would see kFd === -1
         // and short-circuit without ever closing the descriptor, leaking it

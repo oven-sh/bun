@@ -62,13 +62,13 @@ pub struct SpawnSyncEventLoop {
 impl SpawnSyncEventLoop {
     /// `None` if the isolated loop cannot be created.
     ///
-    /// SAFETY: `vm` is this thread's `VirtualMachine`, and the result is dropped only with it.
-    pub(crate) unsafe fn init(vm: &VirtualMachine) -> Option<Box<Self>> {
+    /// SAFETY: `vm` is this thread's `VirtualMachine`, and the result is dropped at the latest with it.
+    pub(crate) unsafe fn init(vm: &VirtualMachine) -> Option<std::rc::Rc<Self>> {
         let uws_loop = uws::Loop::create()?;
-        // SAFETY: freed with the VM, and a call takes what it put on the loop off again.
+        // SAFETY: freed with `Self`, which a call holds, and a call takes what it put on the loop off again.
         let loop_ = unsafe { uws_loop.as_ref() };
 
-        let this = Box::new(Self {
+        let this = std::rc::Rc::new(Self {
             uws_loop,
             event_loop: Box::new(EventLoop::with_uws_loop(vm, loop_)),
         });
@@ -79,7 +79,15 @@ impl SpawnSyncEventLoop {
             .set(IsolatedPoster::new(event_loop));
         // Set up the loop's internal data to point to this isolated event loop
         event_loop.as_handle().set_as_parent_of(loop_);
-        loop_.internal_loop_data.jsc_vm.set(core::ptr::null());
+        // A loop that knows the VM gives up the heap while it waits, which other threads need in order to collect.
+        loop_
+            .internal_loop_data
+            .jsc_vm
+            .set(if bun_core::js_threads::enabled() {
+                core::ptr::from_ref(vm.jsc_vm()).cast()
+            } else {
+                core::ptr::null()
+            });
         Some(this)
     }
 

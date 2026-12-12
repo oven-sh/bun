@@ -7,6 +7,7 @@
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/Structure.h>
+#include <JavaScriptCore/ThreadRestriction.h>
 #include <optional>
 #include <wtf/HashMap.h>
 #include <wtf/Vector.h>
@@ -53,6 +54,7 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         };
         return PropertyWalk::forEachOwnPropertyAsCreated(vm, object, visit) == PropertyWalk::Result::Completed;
     }
+    JSC::SharedCellLocker locker { object };
     JSC::Structure* structure = object->structure();
     if (!listsOwnProperties(structure))
         return false;
@@ -110,6 +112,9 @@ using CompareCompiledObjects = bool (*)(JSC::JSGlobalObject*, JSC::ThrowScope&, 
 template<bool isStrict, CompareCompiledObjects compareWhatIsNotListed, typename CompareValues>
 std::optional<bool> compareCompiledObjectProperties(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* o1, JSC::JSObject* o2, bool sameIsEqual, const CompareValues& compareValues)
 {
+    if (JSC::isRestrictedToThread(o1) || JSC::isRestrictedToThread(o2)) [[unlikely]]
+        return std::nullopt;
+
     JSC::VM& vm = globalObject->vm();
     JSC::MarkedArgumentBuffer pairs;
     namespace PropertyWalk = JSC::AOT::PropertyWalk;

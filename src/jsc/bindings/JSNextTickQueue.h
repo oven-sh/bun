@@ -1,9 +1,13 @@
+#pragma once
+
 #include "root.h"
 #include "headers-handwritten.h"
 
 #include "JavaScriptCore/JSCInlines.h"
 #include "BunClientData.h"
 #include <JavaScriptCore/JSInternalFieldObjectImpl.h>
+
+#include "ZigGlobalObject.h"
 
 namespace Bun {
 using namespace JSC;
@@ -17,6 +21,16 @@ public:
     JS_EXPORT_PRIVATE static JSNextTickQueue* create(VM&, Structure*);
     static JSNextTickQueue* create(JSC::JSGlobalObject* globalObject);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
+
+    // Null before the first use. A thread that `new Thread` started keeps its own next to its async context, and ends with it.
+    static JSNextTickQueue* ofCurrentThread(Zig::GlobalObject* globalObject)
+    {
+        if (auto* state = globalObject->threadRealmState()) [[unlikely]]
+            return ofSpawnedThread(*state);
+        return globalObject->m_nextTickQueue.get();
+    }
+    static JSNextTickQueue* ofSpawnedThread(JSC::ThreadRealmState&);
+    static JSNextTickQueue* ensureOfSpawnedThread(JSC::JSGlobalObject*, JSC::ThreadRealmState&);
 
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;

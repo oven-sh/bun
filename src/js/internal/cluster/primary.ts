@@ -155,6 +155,7 @@ function removeHandlesForWorker(worker: ClusterWorker, channelGone: boolean) {
 }
 
 cluster.fork = function (env) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("cluster.fork()");
   cluster.setupPrimary();
   const id = ++ids;
   const workerProcess = createWorkerProcess(id, env);
@@ -220,6 +221,7 @@ function emitForkNT(worker: ClusterWorker) {
 }
 
 cluster.disconnect = function (cb) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("cluster.disconnect()");
   const workers = ObjectKeys(cluster.workers);
 
   if (workers.length === 0) {

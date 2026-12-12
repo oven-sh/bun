@@ -52,7 +52,8 @@ const channels = new $Map<ChannelName, WeakRef<AnyChannel>>();
 const activeChannels = new $Map<AnyChannel, true>();
 const finalizers = new FinalizationRegistry<ChannelName>(name => {
   // This runs some time after the collection: the name may have a new channel.
-  if (findChannel(name) === undefined) channels.$delete(name);
+  if (USES_THREADS) require("internal/threads").exclusively(() => findChannel(name) ?? channels.$delete(name));
+  else if (findChannel(name) === undefined) channels.$delete(name);
 });
 
 function findChannel(name: ChannelName): AnyChannel | undefined {
@@ -293,6 +294,35 @@ class Channel {
   }
 }
 
+// Another thread may change the class of a channel between the lookup of a method and its call.
+function serializeChanges(method: "subscribe" | "unsubscribe" | "bindStore" | "unbindStore") {
+  const whileInactive: Traced = Channel.prototype[method];
+  const whileActive: Traced = ActiveChannel.prototype[method];
+  function inPlaceOf(original: Traced): any {
+    const serialized = {
+      [method](this: AnyChannel, ...args: unknown[]) {
+        // What link() loads.
+        if (typeof this?.name === "string" && this.name.startsWith("undici:")) require("internal/undici_channels");
+        return require("internal/threads").exclusively(() =>
+          (this?._subscribers !== undefined ? whileActive : whileInactive).$apply(this, args),
+        );
+      },
+    }[method];
+    return ObjectDefineProperty(serialized, "length", {
+      __proto__: null,
+      value: original.length,
+    } as PropertyDescriptor);
+  }
+  Channel.prototype[method] = inPlaceOf(whileInactive);
+  ActiveChannel.prototype[method] = inPlaceOf(whileActive);
+}
+if (USES_THREADS) {
+  serializeChanges("subscribe");
+  serializeChanges("unsubscribe");
+  serializeChanges("bindStore");
+  serializeChanges("unbindStore");
+}
+
 function channel(name: ChannelName): AnyChannel {
   const channel = findChannel(name);
   if (channel) return channel;
@@ -301,6 +331,7 @@ function channel(name: ChannelName): AnyChannel {
     throw $ERR_INVALID_ARG_TYPE("channel", ["string", "symbol"], name);
   }
 
+  if (USES_THREADS) return require("internal/threads").exclusively(() => findChannel(name) ?? new Channel(name));
   return new Channel(name);
 }
 

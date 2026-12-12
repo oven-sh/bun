@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a9f9ccd0cfaf81782df6459ad6008ac841ffaee51f529be397f4f19becaddadb.
+// Written against that file with the SHA-256 5bafa74e2ec582c24509e8052a1fab4661a3cfa0dd9cc683a50231c2c366ae0f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -559,8 +559,30 @@ function storeEmitWithRejectionCapture(emitter: $Node.EventEmitter) {
   }
 }
 
+function keepsKeys(emitter: $Node.EventEmitter) {
+  return emitter[kShapeMode];
+}
+
+function addListenerAmongThreads(
+  target: $Node.EventEmitter,
+  type: $Node.EventName,
+  fn: $Node.Listener,
+  prepend: boolean,
+): void {
+  const { add } = require("internal/shared_events");
+  let handlers = add(target, type, fn, prepend, false);
+  if (handlers === false) {
+    target.emit("newListener", type, fn.listener ?? fn);
+    handlers = add(target, type, fn, prepend, true);
+  }
+  if (!handlers) return;
+  const m = _getMaxListeners(target);
+  if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
+}
+
 function _addListener(target: $Node.EventEmitter, type: $Node.EventName, fn: $Node.Listener, prepend: boolean) {
   checkListener(fn);
+  if (USES_THREADS) return addListenerAmongThreads(target, type, fn, prepend);
   var events = target._events;
   if (!events) {
     events = target._events = Object.create(null) as $Node.Events;
@@ -671,6 +693,14 @@ function _onceWrap(
   // Named `onceWrapper` so inspect/rawListeners() output tracks node's.
   const wrapped = function onceWrapper() {
     if (!fired) {
+      if (USES_THREADS) {
+        const { lock, unlock } = require("internal/threads");
+        lock(wrapped);
+        const hasFiredMeanwhile = fired;
+        fired = true;
+        unlock(wrapped);
+        if (hasFiredMeanwhile) return;
+      }
       fired = true;
       // Drop closure refs so anything that retains the fired wrapper (a cached
       // rawListeners() result, the COW array emit() is iterating) does not
@@ -750,6 +780,12 @@ const removeListener = function removeListener(
     return this;
   }
 
+  if (USES_THREADS) {
+    const removed = require("internal/shared_events").remove(this, type, listener, keepsKeys);
+    if (removed !== undefined) this.emit("removeListener", type, removed);
+    return this;
+  }
+
   const events = this._events;
   if (events === undefined) return this;
 
@@ -809,11 +845,17 @@ EventEmitterPrototype.removeListener = removeListener;
 EventEmitterPrototype.off = removeListener;
 
 const removeAllListeners = function removeAllListeners(this: $Node.EventEmitter, type?: $Node.EventName) {
-  const events = this._events;
+  const events = USES_THREADS
+    ? (require("internal/shared_events").removeAllUnheard(this, arguments.length === 0, type) as typeof this._events)
+    : this._events;
   if (events === undefined) return this;
+  if (USES_THREADS && events === null) {
+    this[kShapeMode] = false;
+    return this;
+  }
 
   // Not listening for removeListener, no need to emit
-  if (events.removeListener === undefined) {
+  if (!USES_THREADS && events.removeListener === undefined) {
     if (arguments.length === 0) {
       this._events = Object.create(null);
       this._eventsCount = 0;
@@ -832,8 +874,12 @@ const removeAllListeners = function removeAllListeners(this: $Node.EventEmitter,
       this.removeAllListeners(key);
     }
     this.removeAllListeners("removeListener");
-    this._events = Object.create(null);
-    this._eventsCount = 0;
+    if (USES_THREADS) {
+      require("internal/shared_events").clear(this);
+    } else {
+      this._events = Object.create(null);
+      this._eventsCount = 0;
+    }
     this[kShapeMode] = false;
     return this;
   }
@@ -1005,10 +1051,13 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   let error: unknown = null;
   let finished = false;
   let size = 0;
+  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)() : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
       next() {
+        if (USES_THREADS) return sharedQueue.next(emitter, lowWatermark);
+
         // First, we consume all unread events
         if (size) {
           const value = unconsumedEvents.shift();
@@ -1054,7 +1103,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
       },
       [kWatermarkData]: {
         get size() {
-          return size;
+          return USES_THREADS ? sharedQueue.size : size;
         },
         get low() {
           return lowWatermark;
@@ -1063,7 +1112,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
           return highWatermark;
         },
         get isPaused() {
-          return paused;
+          return USES_THREADS ? sharedQueue.paused : paused;
         },
       },
     },
@@ -1102,7 +1151,8 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   }
 
   function eventHandler(value: unknown) {
-    if (unconsumedPromises.isEmpty()) {
+    if (USES_THREADS) sharedQueue.push(value, emitter, highWatermark);
+    else if (unconsumedPromises.isEmpty()) {
       size++;
       if (!paused && size > highWatermark) {
         paused = true;
@@ -1113,7 +1163,8 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   }
 
   function errorHandler(err: unknown) {
-    if (unconsumedPromises.isEmpty()) error = err;
+    if (USES_THREADS) sharedQueue.fail(err);
+    else if (unconsumedPromises.isEmpty()) error = err;
     else unconsumedPromises.shift()!.reject(err);
 
     closeHandler();
@@ -1125,6 +1176,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
     finished = true;
     paused = false;
     const doneResult = createIterResult(undefined, true);
+    if (USES_THREADS) sharedQueue.close(doneResult);
     while (!unconsumedPromises.isEmpty()) {
       unconsumedPromises.shift()!.resolve(doneResult);
     }
@@ -1283,7 +1335,7 @@ let EventEmitterReferencingAsyncResource:
     ) => ReferencingAsyncResource)
   | undefined;
 function lazyLoadAsyncResource() {
-  if (!AsyncResource) {
+  if (!AsyncResource || (USES_THREADS && !EventEmitterReferencingAsyncResource)) {
     AsyncResource = require("node:async_hooks").AsyncResource;
     EventEmitterReferencingAsyncResource = class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter: EventEmitterAsyncResource;

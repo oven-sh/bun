@@ -11,12 +11,13 @@ use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
 use bun_http_types::date::write_utc_string;
 use bun_jsc::bindgen::{
     Error, IntoError, JsHeap, JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper, Result,
-    StringOrJsBytes,
+    StringOrJsBytes, threads,
 };
 use bun_jsc::fetch_headers::is_valid_header_value;
+use bun_jsc::js_threads::SharedStateLock;
 use bun_jsc::webcore::webidl::{Pair, StringType};
 use bun_jsc::{ErrorCode, JSGlobalObject, JSObject, JSString, JsResult};
-use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
+use bun_ptr::{CellExt as _, RefPtr, SharedRefCount, SharedRefCounted};
 use bun_url::uri_component::{self, URI_COMPONENT};
 
 use crate::generated_bindgen::cookie::{
@@ -158,7 +159,8 @@ fn convert_expires<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, O
         None => value.to_js().get_unix_timestamp(),
     };
     if time.is_nan() {
-        return parse_expires(cx, value).map(Some);
+        // Its error prints `value`, which locks other objects.
+        return threads::without_locks(|| parse_expires(cx, value)).map(Some);
     }
     Ok(Some(time as i64))
 }
@@ -258,9 +260,11 @@ type Create<'c> = &'c mut dyn FnMut(
 ) -> core::result::Result<(), AllocError>;
 
 /// To release a string can run the finalizer of an addon, so none is during `read()`, which leaves a cell empty.
-#[derive(CellRefCounted)]
+#[derive(SharedRefCounted)]
 pub(super) struct CookieData {
-    ref_count: Cell<u32>,
+    ref_count: SharedRefCount,
+    /// Of the cells below. What a `CookieMap` calls takes it, and a member of `Cookie` is called with it.
+    lock: SharedStateLock,
     pub(super) name: WTFString,
     value: Cell<Option<WTFString>>,
     domain: Cell<Option<WTFString>>,
@@ -294,7 +298,8 @@ impl CookieData {
         scope.path.as_ref().map_or(Ok(()), validate_path)?;
         scope.domain.as_ref().map_or(Ok(()), validate_domain)?;
         Ok(RefPtr::new(Self {
-            ref_count: Cell::new(1),
+            ref_count: SharedRefCount::init(),
+            lock: SharedStateLock::new(),
             name,
             value: Cell::new(Some(value)),
             domain: Cell::new(scope.domain),
@@ -403,6 +408,7 @@ impl CookieData {
 
     #[inline]
     pub(super) fn with_value<R>(&self, f: impl FnOnce(&WTFString) -> R) -> R {
+        let _locker = self.lock.lock();
         (self.value).read(|it| f(it.as_ref().expect("no script runs meanwhile")))
     }
 
@@ -413,12 +419,14 @@ impl CookieData {
 
     /// `create` gets the length of the value of `Set-Cookie`, and what writes it.
     pub(super) fn serialize(&self, create: Create<'_>) -> core::result::Result<(), AllocError> {
-        let (domain, path) = (self.domain.take(), self.path.take());
-        let scope = Scope { domain, path };
-        let result = self.with_value(|value| self.serialize_with(value, &scope, create));
-        self.domain.put_back(scope.domain);
-        self.path.put_back(scope.path);
-        result
+        self.with_value(|value| {
+            let (domain, path) = (self.domain.take(), self.path.take());
+            let scope = Scope { domain, path };
+            let result = self.serialize_with(value, &scope, create);
+            self.domain.put_back(scope.domain);
+            self.path.put_back(scope.path);
+            result
+        })
     }
 
     #[inline]
@@ -505,6 +513,10 @@ pub(crate) struct Cookie {
 }
 
 impl Cookie {
+    pub(crate) fn own_lock(&self) -> &SharedStateLock {
+        &self.data.lock
+    }
+
     fn change_flags(&self, change: impl FnOnce(&mut Flags)) {
         let mut flags = self.data.flags.get();
         change(&mut flags);

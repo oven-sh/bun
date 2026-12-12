@@ -1,4 +1,5 @@
 // A map of headers stored before the first header.
+// Under: --aot-testing=Threads --aot-testing=ShareEverything: a shared store under a key has a stub of its own
 const http = require("node:http");
 const net = require("node:net");
 const { kOutHeaders } = require("node:_http_outgoing");

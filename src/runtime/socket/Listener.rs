@@ -998,7 +998,12 @@ pub(crate) fn set_secure_context(listener: TLSListener<'_>, context: &SecureCont
 
 /// The address's key in `VirtualMachine::hot_map()`. `None` without `--hot`, for a `net.Server`, or if two listeners can hold the address at once.
 fn hot_reload_key(config: &SocketConfig) -> Option<Box<[u8]>> {
-    VirtualMachine::get().hot_map()?;
+    let vm = VirtualMachine::get();
+    vm.hot_map()?;
+    // A reload does not run a Thread again, so it would only find what other Threads of its VM own.
+    if vm.is_js_thread() {
+        return None;
+    }
     let is_net_server = !config.default_timeout;
     if is_net_server || config.reuse_port || config.fd.is_some() || config.port == Some(0) {
         return None;

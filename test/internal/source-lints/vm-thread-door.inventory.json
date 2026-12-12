@@ -58,6 +58,32 @@
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
   },
+  "src/jsc/js_threads/loader.rs": {
+    "unsafe impl Send": [
+      "Options"
+    ]
+  },
+  "src/jsc/js_threads/runner.rs": {
+    "unsafe impl Send": [
+      "Root"
+    ],
+    "unsafe impl Sync": [
+      "Root"
+    ]
+  },
+  "src/jsc/js_threads/seats.rs": {
+    "unsafe impl Send": [
+      "InboxState"
+    ]
+  },
+  "src/jsc/js_threads/shared_cell.rs": {
+    "unsafe impl Send": [
+      "SharedCell"
+    ],
+    "unsafe impl Sync": [
+      "SharedCell"
+    ]
+  },
   "src/jsc/thread_isolated.rs": {
     "unsafe impl Send": [
       "ThreadIsolated<T>"

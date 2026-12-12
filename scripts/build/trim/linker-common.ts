@@ -27,6 +27,7 @@ export function createSectionOrder(partition: Partition): SectionOrder {
     groupsOutsidePrograms: partition.groupsOutsidePrograms,
     nodes: [],
     unnamed: new Map(),
+    blocks: [],
   };
 }
 

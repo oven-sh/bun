@@ -1,5 +1,6 @@
 // STATISTIC: GeneratorFramesBuilt >= 12
 // A generator that goes on behind a hidden override makes lists with holes that nobody reads.
+// Under: --aot-testing=Threads --aot-testing=ShareEverything: only the straight form resumes such a generator, so it must take a shared list with holes
 const pick = name => (process.argv.length < 0 ? "" : name);
 const engines = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()));
 function override() {

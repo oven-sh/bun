@@ -1096,9 +1096,18 @@ function initializeWellKnownPrototypes() {
   // wellKnownPrototypes.set(TypedArray.prototype, { name: "TypedArray", constructor: TypedArray });
 }
 
+let hasAllWellKnownPrototypes = false;
+function initializeWellKnownPrototypesOnce() {
+  if (!wellKnownPrototypes) initializeWellKnownPrototypes();
+  hasAllWellKnownPrototypes = true;
+}
+
 function getConstructorName(obj, ctx: Context, recurseTimes: number, protoProps?: string[]): string | null {
   let firstProto;
   const tmp = obj;
+  if (USES_THREADS && !hasAllWellKnownPrototypes) {
+    require("internal/threads").exclusively(initializeWellKnownPrototypesOnce);
+  }
   if (!wellKnownPrototypes) initializeWellKnownPrototypes();
   while (obj || isUndetectableObject(obj)) {
     const wellKnownPrototypeNameAndConstructor = wellKnownPrototypes!.get(obj);
@@ -1392,7 +1401,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
   // Otherwise it would not possible to identify all types properly.
   if (SymbolIterator in value || constructor === null) {
     noIterator = false;
-    if ($isJSArray(value)) {
+    if (USES_THREADS ? $isArray(value) : $isJSArray(value)) {
       // Only set the constructor for non ordinary ("Array [...]") arrays.
       const prefix =
         constructor !== "Array" || tag !== "" ? getPrefix(constructor, tag, "Array", `(${value.length})`) : "";
@@ -1898,10 +1907,11 @@ function removeDuplicateErrorKeys(ctx: Context, keys: Key[], err: Error, stack: 
 }
 
 function markNodeModules(ctx: Context, line: string) {
+  const pattern = USES_THREADS ? new RegExp(nodeModulesRegExp) : nodeModulesRegExp;
   let tempLine = "";
   let nodeModule: RegExpExecArray | null;
   let pos = 0;
-  while ((nodeModule = nodeModulesRegExp.exec(line)) !== null) {
+  while ((nodeModule = pattern.exec(line)) !== null) {
     // '/node_modules/'.length === 14
     tempLine += StringPrototypeSlice.$call(line, pos, nodeModule.index + 14);
     tempLine += ctx.stylize(nodeModule[1], "module");

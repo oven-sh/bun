@@ -4684,7 +4684,7 @@
         },
         {
           "name": "explain",
-          "description": "With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations",
+          "description": "With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations, sharing",
           "hasValue": true,
           "valueType": "val",
           "required": false,
@@ -5097,6 +5097,13 @@
     {
       "name": "sql-preconnect",
       "description": "Preconnect to PostgreSQL at startup",
+      "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
+      "name": "useJSThreads",
+      "description": "(Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal. Disables the JIT",
       "hasValue": false,
       "required": false,
       "multiple": false

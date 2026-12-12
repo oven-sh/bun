@@ -190,34 +190,37 @@ function getArrayType(typeNameOrID: number | ArrayType | undefined): ArrayType |
   return undefined;
 }
 
-initPostgres(
-  function onResolvePostgresQuery(query, result, commandTag, count, is_last, statement) {
-    if (is_last) {
-      query.resolve(query[_results]);
-      return;
-    }
-    $assert(result instanceof SQLResultArray, "Invalid result array");
-    // prepare for next query
-    query[_handle].setPendingValue(new SQLResultArray());
-
-    count ||= 0;
-    if (typeof commandTag === "string") {
-      if (commandTag.length > 0) {
-        result.command = commandTag;
+function setNativeCallbacks() {
+  initPostgres(
+    function onResolvePostgresQuery(query, result, commandTag, count, is_last, statement) {
+      if (is_last) {
+        query.resolve(query[_results]);
+        return;
       }
-      result.affectedRows = 0;
-    } else {
-      result.command = cmds[commandTag];
-      result.affectedRows = commandTag >= 1 && commandTag <= 4 ? count : 0;
-    }
+      $assert(result instanceof SQLResultArray, "Invalid result array");
+      // prepare for next query
+      query[_handle].setPendingValue(new SQLResultArray());
 
-    result.count = count;
-    SQLResultArray.describe(result, query[_handle], statement);
-    addResult(query, result);
-  },
-  onRejectQuery,
-  arrayLiteral,
-);
+      count ||= 0;
+      if (typeof commandTag === "string") {
+        if (commandTag.length > 0) {
+          result.command = commandTag;
+        }
+        result.affectedRows = 0;
+      } else {
+        result.command = cmds[commandTag];
+        result.affectedRows = commandTag >= 1 && commandTag <= 4 ? count : 0;
+      }
+
+      result.count = count;
+      SQLResultArray.describe(result, query[_handle], statement);
+      addResult(query, result);
+    },
+    onRejectQuery,
+    arrayLiteral,
+  );
+}
+setNativeCallbacks();
 
 interface PostgresDotZig {
   init: (
@@ -238,6 +241,7 @@ interface PostgresDotZig {
 
 class PostgresAdapter extends BaseSQLAdapter<$Bindgen.PostgresSQLConnection, $Bindgen.PostgresSQLQuery> {
   readonly createNativeConnection = createPostgresConnection;
+  readonly setNativeCallbacks = setNativeCallbacks;
   protected readonly createNativeQuery = createPostgresQuery;
   readonly ErrorClass = PostgresError;
   readonly codePrefix = "ERR_POSTGRES_";

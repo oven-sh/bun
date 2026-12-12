@@ -37,7 +37,7 @@ DOMGuardedObject::DOMGuardedObject(JSDOMGlobalObject& globalObject, JSCell& guar
     , m_guarded(&guarded)
     , m_globalObject(&globalObject)
 {
-    if (globalObject.vm().heap.mutatorShouldBeFenced()) {
+    if (globalObject.vm().heap.mutatorShouldBeFenced() || JSC::threadsEnabled()) {
         Locker locker { globalObject.gcLock() };
         globalObject.guardedObjects().add(this);
     } else
@@ -62,7 +62,7 @@ void DOMGuardedObject::removeFromGlobalObject()
     if (!m_globalObject)
         return;
 
-    if (m_globalObject->vm().heap.mutatorShouldBeFenced()) {
+    if (m_globalObject->vm().heap.mutatorShouldBeFenced() || JSC::threadsEnabled()) {
         Locker locker { m_globalObject->gcLock() };
         m_globalObject->guardedObjects().remove(this);
     } else

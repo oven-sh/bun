@@ -120,6 +120,8 @@ fn can_stay(value: Kind<'_>) -> bool {
 #[inline]
 fn try_copy_flat<'a>(heap: &JsHeap<'a>, value: Kind<'a>) -> Option<JsLocal<'a>> {
     match value {
+        // Another thread could store an object between the test and the copy.
+        _ if bun_core::js_threads::enabled() => None,
         Kind::FinalObject(source) => {
             let slots = InlineSlots::of(source);
             if !slots.are_all() || !slots.range().all(|it| can_stay(Kind::of(slots.get(it)))) {

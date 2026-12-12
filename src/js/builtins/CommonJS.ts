@@ -47,7 +47,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
     return $requireNativeModule(id);
   } else {
-    const existing = requireMap.$get(id);
+    const existing = USES_THREADS ? $requireCommonJS(id, requireMap.$get(id)) : requireMap.$get(id);
     if (existing) {
       // Scenario where this is necessary:
       //
@@ -93,6 +93,16 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // To handle import/export cycles, we need to create a module object and put
   // it into the map before we import it.
   const mod = $createCommonJSModule(id, {}, false, this);
+  if (USES_THREADS) {
+    // Other threads wait for this call to end, so it does all of the rest: see requireCommonJSWithThreads().
+    const loaded = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
+    if (loaded === -1) return mod.exports;
+    const c = $evaluateCommonJSModule(loaded, this);
+    if (c && c.indexOf(loaded) === -1) {
+      c.push(loaded);
+    }
+    return loaded.exports;
+  }
   requireMap.$set(id, mod);
 
   var out: JSCommonJSModule | RequiredESMNamespace | -1;
@@ -278,6 +288,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
       if (!isBuiltinKey(key)) {
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
+          // Another thread has just imported it, and it is a CommonJS module.
+          if (USES_THREADS && requireMap.$has(key)) return requireMap.$get(key);
           const mod = $createCommonJSModule(key, namespace, true, owner);
           requireMap.$set(key, mod);
           return mod;
@@ -296,8 +308,12 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
     },
 
     deleteProperty(_target, key: string) {
-      requireMap.$delete(key);
-      $esmRegistryDelete(key, owner);
+      if (USES_THREADS) {
+        $esmRegistryDelete(key, owner, requireMap);
+      } else {
+        requireMap.$delete(key);
+        $esmRegistryDelete(key, owner);
+      }
       $evictIsolationSourceProviderCache(key);
       return true;
     },
@@ -309,6 +325,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
           $arrayPush(array, key);
         }
       }
+      // Another thread can have deleted a key and added it again.
+      if (USES_THREADS) array = [...new Set(array)];
       return array;
     },
 

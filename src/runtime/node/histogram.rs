@@ -2,12 +2,12 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use bun_core::fmt::{NodeNumber, OutOfRangeOptions, double, out_of_range};
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, to_js};
+use bun_jsc::js_threads::Locker;
 use bun_jsc::{ErrorCode, JSBigInt, JSGlobalObject, JSMap, JSValue, JsResult, MAX_SAFE_INTEGER};
 use bun_threading::Guarded;
 
@@ -22,7 +22,7 @@ pub(crate) struct Histogram {
     counts: RefCell<Counts>,
     size: Arc<Size>,
     /// Of an `ELDHistogram`, with whether it is enabled.
-    interval: Option<(Rc<Interval>, Cell<bool>)>,
+    interval: Option<(Arc<Interval>, Cell<bool>)>,
 }
 
 /// The bytes of the counts. An atomic because a marking thread reads it. It is only a hint to the GC, and nothing is
@@ -165,7 +165,7 @@ pub(crate) fn create_interval<'a>(heap: &JsHeap<'a>, resolution: f64) -> JsWrapp
     let histogram = bun_histogram::Histogram::new(1000, i64::MAX as u64, 3);
     let (state, size) = new_state(histogram.expect("a valid range"));
     let state = Arc::new(Guarded::new(state));
-    let interval = Rc::new(Interval {
+    let interval = Arc::new(Interval {
         state: Arc::clone(&state),
         size: Arc::clone(&size),
         // `as` saturates.
@@ -334,7 +334,7 @@ impl Histogram {
         &self,
         this_value: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
-        other: &Histogram,
+        (other, other_value): (&Histogram, JsLocal<'a>),
     ) {
         let add = |into: &mut State, other: &State| {
             into.add(other);
@@ -343,6 +343,7 @@ impl Histogram {
         let grown = if core::ptr::eq(self, other) {
             self.with(State::add_to_itself).1
         } else {
+            let _locker = Locker::cell(other_value.to_js());
             match (&mut *self.counts.borrow_mut(), &*other.counts.borrow()) {
                 (Counts::Own(this), Counts::Own(other)) => add(this, other),
                 (Counts::Own(this), Counts::Shared(other)) => add(this, &other.lock()),

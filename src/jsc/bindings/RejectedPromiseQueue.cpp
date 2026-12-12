@@ -10,7 +10,9 @@ namespace Bun {
 
 NEVER_INLINE bool RejectedPromiseQueue::wasReported(JSC::JSPromise* promise)
 {
-    return m_reported->has(promise);
+    JSC::JSWeakSet* reported = m_reported.get();
+    JSC::SharedCellLocker locker { reported };
+    return reported && reported->has(promise);
 }
 
 // Vector full, cell lock held. Handled promises go first, or a turn that never handles its newest rejection keeps them all until the drain.
@@ -23,16 +25,22 @@ NEVER_INLINE void RejectedPromiseQueue::makeRoom()
         m_entries.reserveCapacity(std::max<size_t>(16, capacity * 2));
 }
 
-void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise)
+bool RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise)
 {
     JSC::VM& vm = owner->vm();
+    JSC::CellLocker ownerLocker { owner };
     JSC::JSWeakSet* reported = m_reported.get();
     if (!reported) {
         reported = JSC::JSWeakSet::create(vm, owner->weakSetStructure());
         WTF::Locker locker { owner->cellLock() };
         m_reported.set(vm, owner, reported);
     }
+    JSC::CellLocker setLocker { reported };
+    JSC::SharedCellLocker promiseLocker { promise };
+    if (promise->isHandled())
+        return false;
     reported->add(vm, promise);
+    return true;
 }
 
 void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners)
@@ -58,6 +66,7 @@ size_t RejectedPromiseQueue::hold(JSC::JSCell* owner)
 void RejectedPromiseQueue::release(JSC::JSCell* owner, size_t mark)
 {
     WTF::Locker locker { owner->cellLock() };
+    RELEASE_ASSERT(mark <= m_held.size());
     WTF::Vector<Entry> entries;
     for (size_t i = mark; i < m_held.size(); i++) {
         if (!isHandled(m_held[i]))
@@ -66,6 +75,14 @@ void RejectedPromiseQueue::release(JSC::JSCell* owner, size_t mark)
     entries.appendVector(m_entries);
     m_entries = WTF::move(entries);
     m_held.shrink(mark);
+}
+
+auto RejectedPromiseQueue::exchangeHeld(JSC::VM& vm, JSC::JSCell* owner, WTF::Vector<Entry>&& held) -> WTF::Vector<Entry>
+{
+    WTF::Locker locker { owner->cellLock() };
+    auto previous = std::exchange(m_held, WTF::move(held));
+    vm.writeBarrier(owner);
+    return previous;
 }
 
 template<typename Visitor>

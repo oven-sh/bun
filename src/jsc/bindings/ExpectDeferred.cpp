@@ -70,6 +70,7 @@ extern "C" EncodedJSValue ExpectDeferred__captureCallSite(JSGlobalObject* global
 extern "C" void ExpectDeferred__continueStackAt(JSGlobalObject* globalObject, EncodedJSValue encodedError, EncodedJSValue callSite)
 {
     auto* error = dynamicDowncast<ErrorInstance>(JSValue::decode(encodedError));
+    JSC::CellLocker locker { error };
     if (!error || error->hasMaterializedErrorInfo())
         return;
     Vector<StackFrame> frames;

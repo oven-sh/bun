@@ -5,8 +5,9 @@
 //! borrows — the only `&mut` is the `&mut Interpreter` borrowed per step by
 //! `run`.
 
-use core::cell::Cell;
 use std::rc::Rc;
+
+use bun_jsc::js_threads::DEBUG_SHELL_DEPTH;
 
 use crate::shell::builtin::Builtin;
 use crate::shell::interpreter::{Interpreter, NodeId, ShellInterpreter, StateKind, log};
@@ -71,11 +72,6 @@ impl Yield {
     }
 }
 
-thread_local! {
-    /// Debug-only re-entrancy guard.
-    static DBG_CATCH_EXEC_WITHIN_EXEC: Cell<usize> = const { Cell::new(0) };
-}
-
 /// RAII re-entrancy depth guard: increments the thread-local depth counter on
 /// construction, decrements on `Drop`. Debug-only (no-op in release).
 struct DbgDepthGuard;
@@ -88,10 +84,10 @@ impl DbgDepthGuard {
     #[inline]
     fn enter(tag: &'static str) -> Self {
         if cfg!(debug_assertions) {
-            let n = DBG_CATCH_EXEC_WITHIN_EXEC.get();
+            let n = DEBUG_SHELL_DEPTH.get();
             log!("Yield({}) depth = {} + 1", tag, n);
             debug_assert!(n <= Self::MAX_DEPTH);
-            DBG_CATCH_EXEC_WITHIN_EXEC.set(n + 1);
+            DEBUG_SHELL_DEPTH.set(n + 1);
         }
         Self
     }
@@ -101,7 +97,7 @@ impl Drop for DbgDepthGuard {
     #[inline]
     fn drop(&mut self) {
         if cfg!(debug_assertions) {
-            DBG_CATCH_EXEC_WITHIN_EXEC.set(DBG_CATCH_EXEC_WITHIN_EXEC.get() - 1);
+            DEBUG_SHELL_DEPTH.set(DEBUG_SHELL_DEPTH.get() - 1);
         }
     }
 }

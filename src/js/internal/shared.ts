@@ -196,20 +196,24 @@ function returnStackFrames(_err: unknown, frames: unknown[]) {
 function isInsideNodeModules(frameLimit: number): boolean {
   let prevLimit: unknown, prevPrepare: unknown;
   let frames: { getFileName(): string | null }[] | undefined;
-  try {
-    prevLimit = Error.stackTraceLimit;
-    prevPrepare = Error.prepareStackTrace;
-    Error.stackTraceLimit = frameLimit;
-    Error.prepareStackTrace = returnStackFrames;
-    const target: { stack?: unknown } = {};
-    ErrorCaptureStackTrace(target, isInsideNodeModules);
-    frames = target.stack as typeof frames;
-  } catch {
-  } finally {
+  if (USES_THREADS) {
+    frames = require("internal/threads").captureCallSites(frameLimit ?? 10, isInsideNodeModules);
+  } else {
     try {
-      Error.stackTraceLimit = prevLimit as typeof Error.stackTraceLimit;
-      Error.prepareStackTrace = prevPrepare as typeof Error.prepareStackTrace;
-    } catch {}
+      prevLimit = Error.stackTraceLimit;
+      prevPrepare = Error.prepareStackTrace;
+      Error.stackTraceLimit = frameLimit;
+      Error.prepareStackTrace = returnStackFrames;
+      const target: { stack?: unknown } = {};
+      ErrorCaptureStackTrace(target, isInsideNodeModules);
+      frames = target.stack as typeof frames;
+    } catch {
+    } finally {
+      try {
+        Error.stackTraceLimit = prevLimit as typeof Error.stackTraceLimit;
+        Error.prepareStackTrace = prevPrepare as typeof Error.prepareStackTrace;
+      } catch {}
+    }
   }
   if (!$isJSArray(frames)) return false;
   try {
@@ -273,11 +277,20 @@ function getLazy<T>(initializer: () => T) {
 const observerCounts = new Map<string, number>();
 const kObservers = new Set<NodeEntryObserver>();
 
+// An observer is told of the entries of its own thread.
+function newObservers() {
+  return { counts: new Map<string, number>(), all: new Set<NodeEntryObserver>() };
+}
+
+function observersOfThread() {
+  return require("internal/threads").ofThread(newObservers);
+}
+
 /** Entry types routed through this JS-side registry instead of the native observer. */
 const kNodeEntryTypes = new Set(["net", "dns", "http", "http2", "function", "quic"]);
 
 function hasObserver(type: string) {
-  return (observerCounts.get(type) ?? 0) > 0;
+  return ((USES_THREADS ? observersOfThread().counts : observerCounts).get(type) ?? 0) > 0;
 }
 
 /**
@@ -286,7 +299,7 @@ function hasObserver(type: string) {
  * startPerf/stopPerf pair.
  */
 function enqueueNodeEntry(entry: PerformanceNodeEntry) {
-  for (const observer of kObservers) {
+  for (const observer of USES_THREADS ? observersOfThread().all : kObservers) {
     observer.bufferEntry(entry);
   }
 }
@@ -383,23 +396,25 @@ class NodeEntryObserver {
   }
 
   observe(types: Iterable<string>) {
+    const counts = USES_THREADS ? observersOfThread().counts : observerCounts;
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 1) - 1);
+      counts.set(type, (counts.get(type) ?? 1) - 1);
     }
     this.types = new Set(types);
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 0) + 1);
+      counts.set(type, (counts.get(type) ?? 0) + 1);
     }
-    kObservers.add(this);
+    (USES_THREADS ? observersOfThread().all : kObservers).add(this);
   }
 
   disconnect() {
+    const counts = USES_THREADS ? observersOfThread().counts : observerCounts;
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 1) - 1);
+      counts.set(type, (counts.get(type) ?? 1) - 1);
     }
     this.types.clear();
     this.buffer = [];
-    kObservers.delete(this);
+    (USES_THREADS ? observersOfThread().all : kObservers).delete(this);
   }
 
   bufferEntry(entry: PerformanceNodeEntry) {
@@ -521,7 +536,9 @@ export default {
   NodeEntryObserver,
   PerformanceNodeEntry,
 
-  builtinChannel,
+  builtinChannel: USES_THREADS
+    ? (name: string): BuiltinChannel => require("internal/threads").exclusively(() => builtinChannel(name))
+    : builtinChannel,
   builtinChannels,
 
   kHandle,

@@ -137,6 +137,7 @@ pub struct BindInput<'a, 's> {
     pub runs_in_several_realms: bool,
     pub files_are_named_out_of_sight: bool,
     pub helpers_of_tests_name_files: bool,
+    pub may_use_threads: bool,
     pub(crate) run: &'a crate::test_runs::RunContents,
     pub in_parallel: InParallel<'a>,
     pub beside: Beside<'a>,
@@ -940,6 +941,9 @@ fn bind_scanned_modules(
         }
         if input.runs_tests {
             plan.set_runs_tests();
+        }
+        if input.may_use_threads {
+            plan.set_may_use_threads();
         }
         for module in run_again {
             let is_es_module = modules.interop(module).kind == ModuleKind::SourceText;

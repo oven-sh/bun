@@ -4,6 +4,7 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 
+use bun_core::js_threads::SeatId;
 use bun_ptr::{Attached, RefCount, RefPtr};
 
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
@@ -107,7 +108,8 @@ pub struct Subprocess<'a> {
     /// The context of the script that spawned the child: its exit is reported there.
     pub(crate) context: bun_jsc::ContextId,
 
-    pub(crate) event_loop_timer_refd: Cell<bool>,
+    /// The event loop that the timer keeps alive.
+    pub(crate) event_loop_timer_refd: Cell<Option<SeatId>>,
     /// Intrusive timer node; `dispatch.rs` recovers the container from it.
     pub(crate) event_loop_timer: EventLoopTimer,
     pub(crate) kill_signal: SignalCode,
@@ -447,13 +449,15 @@ impl Subprocess<'_> {
     }
 
     pub(crate) fn set_event_loop_timer_refd(&self, refd: bool) {
-        if self.event_loop_timer_refd.get() == refd {
+        let held = self.event_loop_timer_refd.get();
+        if held.is_some() == refd {
             return;
         }
-        self.event_loop_timer_refd.set(refd);
-        let uws_loop = self.global_this().bun_vm().uws_loop();
+        let seat = held.unwrap_or_else(SeatId::current);
+        self.event_loop_timer_refd.set(refd.then_some(seat));
+        let vm = self.global_this().bun_vm();
         let delta: i32 = if refd { 1 } else { -1 };
-        crate::jsc_hooks::timer_all().increment_timer_ref(delta, uws_loop);
+        seat.visit(|| crate::jsc_hooks::timer_all().increment_timer_ref(delta, vm.uws_loop()));
     }
 
     pub(crate) fn timeout_callback(&self) {

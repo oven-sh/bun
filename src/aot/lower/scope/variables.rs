@@ -125,6 +125,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 Variable {
                     declared,
                     initialization: VariableInitialization::Uninitialized,
+                    flags: match key {
+                        VariableKey::RequiredAnswer(_) => VariableFlags::default(),
+                        _ => self.flags_of_variable_filled_at_first_use(),
+                    },
                     ..self.create_untyped_variable(known::default)
                 }
             }
@@ -272,12 +276,20 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    pub(in crate::lower) fn flags_of_variable_filled_at_first_use(&self) -> VariableFlags {
+        match self.inputs.options.uses_threads {
+            true => VariableFlags::KEEPS_FIRST_OBJECT,
+            false => VariableFlags::default(),
+        }
+    }
+
     fn compute_flags(&self, binding: BindingRef) -> VariableFlags {
         match (self.scopes.placement(binding), binding) {
             (Some(placement), _) if placement.is_immutable => VariableFlags::IS_IMMUTABLE,
             (_, BindingRef::Symbol(symbol)) if self.is_replaceable(symbol) => {
                 VariableFlags::IS_REPLACEABLE
             }
+            _ if self.keeps_first_object(binding) => VariableFlags::KEEPS_FIRST_OBJECT,
             _ => VariableFlags::default(),
         }
     }

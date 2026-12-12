@@ -215,6 +215,7 @@ impl<'a> ReachWhileLoading<'a> {
             holds_what_unseen_code_finds: false,
             uses_of_kept_code: None,
             can_load_code_at_run_time: false,
+            rereads_files_with_threads: false,
         };
         let mut state = self.state.lock();
         let State { known, told } = &mut *state;

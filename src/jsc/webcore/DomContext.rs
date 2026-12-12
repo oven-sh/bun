@@ -131,6 +131,10 @@ impl DomContext {
     }
 
     pub(crate) fn is_main_thread(&self) -> bool {
+        let vm = VirtualMachine::get();
+        if vm.is_js_thread() {
+            return (vm.js_thread_group()).is_some_and(|group| group.root_is_main_thread());
+        }
         self.graph().map_or(self, |it| &it.realm).identifier() == MAIN_THREAD
     }
 
@@ -161,6 +165,11 @@ impl DomContext {
         self.keep_alive_until_stopped.set_active(false);
     }
 
+    /// A `Thread` ends. The next one on its native thread has the same context.
+    pub(crate) fn stop_active_objects_of_thread(&self) {
+        self.active_objects.stop_those_so_far();
+    }
+
     // ── tasks of C++ ──
 
     pub(crate) fn generate_identifier() -> u32 {
@@ -186,7 +195,7 @@ impl DomContext {
         let Some(target) = REALMS.lock().get(&identifier).map(|it| it.vm.clone()) else {
             return false;
         };
-        match VirtualMachine::get_or_null().filter(|vm| *vm.handle_ref() == target) {
+        match VirtualMachine::get_or_null().filter(|vm| target.is_of_current_thread(vm)) {
             Some(vm) => task.run_for_cpp(vm.global()),
             None => drop(target.post::<CppTask>(task)),
         }
@@ -242,7 +251,9 @@ impl DomContext {
     /// Before the VM is torn down, and when a VM that goes on retires the realm.
     pub(crate) fn prepare_for_destruction(&self, heap: &JsHeap<'_>) {
         self.stop_active_objects();
-        if let Some(realm) = self.realm(heap) {
+        if !VirtualMachine::get().is_js_thread()
+            && let Some(realm) = self.realm(heap)
+        {
             GlobalScope::remove_all_event_listeners(realm);
         }
     }

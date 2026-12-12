@@ -8,7 +8,7 @@ feature NodeHttp2 "node:http2"
 feature NodeAssert "the diffs in node:assert errors"
 
 feature NodeVm "node:vm"
-  minimum 15000
+  minimum 7000
 
 feature NodeZlib "node:zlib"
 

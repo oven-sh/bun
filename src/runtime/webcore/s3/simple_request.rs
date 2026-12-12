@@ -492,11 +492,14 @@ impl<'a> Default for Options<'a> {
 pub(crate) fn resolve_proxy(proxy_url: Option<&[u8]>, url: &[u8]) -> Box<[u8]> {
     match proxy_url {
         Some(href) => Box::from(href),
-        None => VirtualMachine::get()
-            .env_loader()
-            .get_http_proxy_for(&URL::parse(url))
-            .map(|proxy| Box::from(proxy.href))
-            .unwrap_or_default(),
+        None => {
+            let vm = VirtualMachine::get();
+            vm.take_realm_settings();
+            vm.env_loader()
+                .get_http_proxy_for(&URL::parse(url))
+                .map(|proxy| Box::from(proxy.href))
+                .unwrap_or_default()
+        }
     }
 }
 

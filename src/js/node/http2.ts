@@ -4955,6 +4955,11 @@ let sessionHasPendingWrite = false;
 function checkStreamWritePending(stream: Http2Stream) {
   if (stream.writableLength > 0) sessionHasPendingWrite = true;
 }
+function hasPendingWrite(parser: { forEachStream(callback: (stream: Http2Stream) => void): void }) {
+  let found = false;
+  parser.forEachStream(stream => void (found ||= stream.writableLength > 0));
+  return found;
+}
 // node setStreamTimeout (lib/internal/stream_base_commons.js): a session or stream owns an unref'd idle
 // timer stored under kTimeout; activity (inbound frames, writes) refreshes it.
 function setIdleTimeout(this: any, msecs, callback, session, onExpired) {
@@ -5028,13 +5033,19 @@ function sessionTimerExpired(session: Http2Session) {
       session[kTimeout]?.refresh();
       return;
     }
-    sessionHasPendingWrite = false;
-    parser.forEachStream(checkStreamWritePending);
+    if (!USES_THREADS) {
+      sessionHasPendingWrite = false;
+      parser.forEachStream(checkStreamWritePending);
+    }
     // Bytes still queued natively (flow-control or socket backpressure). A change since the
     // previous expiry means the pending writes are draining (or growing) — not an idle session.
     const nativeBuffered = parser.bufferSize();
     const previousBuffered = session[kTimeoutBytesSnapshot] ?? 0;
-    if (sessionHasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
+    if (
+      (USES_THREADS ? hasPendingWrite(parser) : sessionHasPendingWrite) ||
+      nativeBuffered > 0 ||
+      previousBuffered > 0
+    ) {
       if (nativeBuffered !== previousBuffered) {
         session[kTimeoutBytesSnapshot] = nativeBuffered;
         session[kTimeout]?.refresh();
@@ -5749,6 +5760,7 @@ class ClientHttp2Session extends Http2Session {
 
   constructor(url: string | URL, options?: Http2ConnectOptions, listener?: (...args: any[]) => void) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
     if (typeof options === "function") {
       listener = options;
@@ -6108,6 +6120,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     // Set once a stream id was allocated.
     let allocated = false;
     try {

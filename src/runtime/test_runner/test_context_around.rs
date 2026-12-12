@@ -163,6 +163,7 @@ impl AroundHook {
             0,
             generated::Bun__AroundHook__run,
         )?;
+        let run = bun_jsc::js_threads::keep_to_this_thread(global, run)?;
         let returned = hook.call(global, JSValue::UNDEFINED, &[run, context, suite])?;
         match if returned.is_object() {
             returned
@@ -172,21 +173,13 @@ impl AroundHook {
             None
         } {
             Some(then) => {
+                let reaction = |function| {
+                    let bound = bound(global, this_value, "", 1, function)?;
+                    bun_jsc::js_threads::keep_to_this_thread(global, bound)
+                };
                 let reactions = [
-                    bound(
-                        global,
-                        this_value,
-                        "",
-                        1,
-                        generated::Bun__AroundHook__onFulfilled,
-                    )?,
-                    bound(
-                        global,
-                        this_value,
-                        "",
-                        1,
-                        generated::Bun__AroundHook__onRejected,
-                    )?,
+                    reaction(generated::Bun__AroundHook__onFulfilled)?,
+                    reaction(generated::Bun__AroundHook__onRejected)?,
                 ];
                 then.call(global, returned, &reactions)?;
                 Ok(())

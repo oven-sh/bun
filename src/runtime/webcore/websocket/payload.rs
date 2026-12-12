@@ -51,7 +51,7 @@ impl<'a> Payload<'a> {
                 "Argument 1 ('data') to WebSocket.{function} must be an instance of {expected}"
             )));
         }
-        if !is_shared {
+        if !is_shared && !bun_core::js_threads::enabled() {
             return Ok(Self::Buffer(buffer));
         }
         let length = buffer.with_racy_bytes(&cx.heap, |it| it.len());

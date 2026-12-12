@@ -2,6 +2,7 @@
 #include "root.h"
 
 #include <JavaScriptCore/BunFFI.h>
+#include <JavaScriptCore/FFICallHost.h>
 #include <JavaScriptCore/FFIConversions.h>
 #include <JavaScriptCore/FFISignature.h>
 #include <JavaScriptCore/FFIType.h>
@@ -192,6 +193,13 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 }
 
 #endif // defined(BUN_DISABLE_FFI)
+
+extern "C" void Bun__FFI__callWithThreads([[maybe_unused]] JSC::CallFrame* callFrame, [[maybe_unused]] void (*invoke)(void*), [[maybe_unused]] void* call)
+{
+#if !defined(BUN_DISABLE_FFI)
+    JSC::FFI::callWithThreads(callFrame, [&] { invoke(call); });
+#endif
+}
 
 extern "C" void Bun__FFI__throwIfDisabled(JSC::JSGlobalObject* globalObject)
 {

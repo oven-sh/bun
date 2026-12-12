@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0601ed46ce3973ebec520c64eadd595b04843541b17771c1f1978fe95759caac.
+// Written against that file with the SHA-256 2ad024c093cf85a072cd3a26462ac960941c051e1358db30b6b96f853c8eec03.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -247,6 +247,7 @@ function IncomingMessage(
   nativeSocket: $Node.HttpServerSocket | undefined = undefined,
   nativeHighWaterMark: number | undefined = undefined,
 ) {
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   const isFromNativeServer = socket === kMadeOverHandle;
   const isUnreadFromNativeServer =
     isFromNativeServer &&
@@ -950,6 +951,37 @@ function matchKnownFields(field: string, lowercased?: boolean): string {
   return matchKnownFields(field.toLowerCase(), true);
 }
 
+// What matchKnownFields() leaves in `matchedFieldFlag` when it answers `field`, which another thread may have overwritten.
+function flagOfField(field: string) {
+  switch (field) {
+    case "age":
+    case "host":
+    case "from":
+    case "etag":
+    case "server":
+    case "referer":
+    case "expires":
+    case "location":
+    case "user-agent":
+    case "retry-after":
+    case "content-type":
+    case "max-forwards":
+    case "authorization":
+    case "last-modified":
+    case "content-length":
+    case "if-modified-since":
+    case "proxy-authorization":
+    case "if-unmodified-since":
+      return kFieldUnique;
+    case "cookie":
+      return kFieldCookie;
+    case "set-cookie":
+      return kFieldSetCookie;
+    default:
+      return kFieldList;
+  }
+}
+
 // Add the given (field, value) pair to the message
 //
 // Per RFC2616, section 4.2 it is acceptable to join multiple instances of the
@@ -966,7 +998,7 @@ function matchKnownFields(field: string, lowercased?: boolean): string {
 IncomingMessage.prototype._addHeaderLine = _addHeaderLine;
 function _addHeaderLine(this: $Node.IncomingMessage, field: string, value: string, dest: $Node.IncomingHttpHeaders) {
   field = matchKnownFields(field);
-  const flag = matchedFieldFlag;
+  const flag = USES_THREADS ? flagOfField(field) : matchedFieldFlag;
   if (flag === kFieldList || flag === kFieldCookie) {
     // Make a delimited list
     if (typeof dest[field] === "string") {

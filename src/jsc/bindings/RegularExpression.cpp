@@ -131,7 +131,7 @@ extern "C" bool JSC__RegExp__test(JSC::EncodedJSValue cell, JSC::JSGlobalObject*
 // Null without a match. Otherwise the start and the end of each of `count` groups, until the next match.
 extern "C" const int* JSC__RegExp__exec(JSC::EncodedJSValue cell, JSC::JSGlobalObject* globalObject, const EncodedSlice* input, uint32_t* count)
 {
-    auto* regExp = uncheckedDowncast<JSC::RegExp>(JSC::JSValue::decode(cell).asCell());
+    auto* regExp = uncheckedDowncast<JSC::RegExp>(JSC::JSValue::decode(cell).asCell())->forCurrentThread();
     auto offsets = regExp->ovectorSpan();
     if (regExp->match(globalObject, Zig::toStringView(*input), 0, offsets) < 0)
         return nullptr;
@@ -150,7 +150,7 @@ extern "C" size_t JSC__RegExpObject__flags(JSC::RegExpObject* object, std::array
 
 extern "C" JSC::RegExpObject* JSC__RegExpObject__copy(JSC::RegExpObject* object, JSC::JSGlobalObject* globalObject)
 {
-    return JSC::RegExpObject::create(JSC::getVM(globalObject), globalObject->regExpStructure(), object->regExp());
+    return JSC::RegExpObject::create(JSC::getVM(globalObject), globalObject->regExpStructure(), object->regExp())->markAsSharedByThreads();
 }
 
 extern "C" JSC::RegExpObject* JSC__RegExpObject__tryCreate(JSC::JSGlobalObject* globalObject, JSC::JSString* pattern, JSC::JSString* flags)
@@ -160,5 +160,5 @@ extern "C" JSC::RegExpObject* JSC__RegExpObject__tryCreate(JSC::JSGlobalObject* 
     if (!parsedFlags)
         return nullptr;
     auto* regExp = JSC::RegExp::create(vm, pattern->tryGetValue().data, *parsedFlags);
-    return regExp->isValid() ? JSC::RegExpObject::create(vm, globalObject->regExpStructure(), regExp) : nullptr;
+    return regExp->isValid() ? JSC::RegExpObject::create(vm, globalObject->regExpStructure(), regExp)->markAsSharedByThreads() : nullptr;
 }

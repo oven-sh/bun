@@ -958,14 +958,23 @@ impl BunTest {
         this_value: JsLocal<'_>,
         error: JsLocal<'_>,
     ) -> JsResult<()> {
+        let global = cx.global();
+        if !global.bun_vm().is_js_thread() {
+            return Self::on_done(global, this_value.to_js(), error.to_js());
+        }
+        let call = JSValue::create_array_from_slice(global, &[this_value.to_js(), error.to_js()])?;
+        bun_jsc::js_threads::post_to_root(global, call, |global, call| {
+            Self::on_done(global, call.get_index(global, 0)?, call.get_index(global, 1)?)
+        });
+        Ok(())
+    }
+
+    fn on_done(global_this: &JSGlobalObject, this_value: JSValue, value: JSValue) -> JsResult<()> {
         let _g = group_begin!();
 
-        let global_this = cx.global();
         let Some(this) = this_value.as_class_ref::<DoneCallback>() else {
             return Err(global_this.throw(format_args!("Expected callee to be DoneCallback")));
         };
-
-        let value = error.to_js();
 
         let was_error = !value.is_empty_or_undefined_or_null();
         if this.called.get() {

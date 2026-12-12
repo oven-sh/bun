@@ -6,7 +6,7 @@ use bstr::BStr;
 use bun_core::strings;
 use bun_http_types::ETag::{Header, Headers};
 use bun_http_types::Method::Method;
-use bun_ptr::{RefCount, RefPtr};
+use bun_ptr::{RefPtr, ThreadSafeRefCount};
 
 use super::acl::ACL;
 use super::storage_class::StorageClass;
@@ -144,9 +144,9 @@ fn aws_cache_set(day: u64, key: &[u8], digest: [u8; DIGESTED_HMAC_256_LEN]) {
 // S3Credentials
 // ──────────────────────────────────────────────────────────────────────────
 
-#[derive(bun_ptr::RefCounted)]
+#[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct S3Credentials {
-    ref_count: RefCount<S3Credentials>,
+    ref_count: ThreadSafeRefCount<S3Credentials>,
     pub access_key_id: Box<[u8]>,
     pub secret_access_key: Box<[u8]>,
     pub region: Box<[u8]>,
@@ -167,7 +167,7 @@ pub struct S3Credentials {
 impl Clone for S3Credentials {
     fn clone(&self) -> Self {
         Self {
-            ref_count: RefCount::init(),
+            ref_count: ThreadSafeRefCount::init(),
             access_key_id: self.access_key_id.clone(),
             secret_access_key: self.secret_access_key.clone(),
             region: self.region.clone(),
@@ -184,7 +184,7 @@ impl Clone for S3Credentials {
 impl Default for S3Credentials {
     fn default() -> Self {
         Self {
-            ref_count: RefCount::init(),
+            ref_count: ThreadSafeRefCount::init(),
             access_key_id: Box::default(),
             secret_access_key: Box::default(),
             region: Box::default(),
@@ -213,7 +213,7 @@ impl S3Credentials {
         insecure_http: bool,
     ) -> Self {
         Self {
-            ref_count: RefCount::init(),
+            ref_count: ThreadSafeRefCount::init(),
             access_key_id,
             secret_access_key,
             region,
@@ -237,7 +237,7 @@ impl S3Credentials {
 
     pub fn dupe(&self) -> RefPtr<S3Credentials> {
         RefPtr::new(S3Credentials {
-            ref_count: RefCount::init(),
+            ref_count: ThreadSafeRefCount::init(),
             access_key_id: self.access_key_id.clone(),
             secret_access_key: self.secret_access_key.clone(),
             region: self.region.clone(),

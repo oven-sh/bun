@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 666cd503a1ca0d3ec0e2acfd00c8861aa4d026d815da69e6a265da31e79b1b49.
+// Written against that file with the SHA-256 4784329fc7ac9f4f897c23db296bc710e369c37013154250e2e09b682e23c854.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -86,7 +86,7 @@ function areControllersAsBuilt(): boolean {
     isAbortedOfSignalsAsBuilt()
   ))
     return false;
-  if (Controller === undefined) {
+  if (Controller === undefined || (USES_THREADS && (!signalOfController || !abortController))) {
     Controller = AbortController;
     signalOfController = ObjectGetOwnPropertyDescriptor(Controller.prototype, "signal")!.get;
     abortController = Controller.prototype.abort;
@@ -153,6 +153,7 @@ async function pumpToNode(
   let onresolve: (() => void) | null = null;
 
   const resume = (err?: Error | null) => {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(resume, err)) return;
     if (err) {
       error = err;
     }
@@ -163,6 +164,7 @@ async function pumpToNode(
       callback();
     }
   };
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(resume);
 
   const wait = () =>
     new Promise<void>((resolve, reject) => {
@@ -293,12 +295,16 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
   let finishCount = 0;
 
   function finish(err?: Error | null) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
     finishImpl(err, --finishCount === 0);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 
   function finishOnlyHandleError(err?: Error | null) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finishOnlyHandleError, err)) return;
     finishImpl(err, false);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finishOnlyHandleError);
 
   function finishImpl(err?: Error | null, final?: boolean) {
     if (err && (!error || error.code === "ERR_STREAM_PREMATURE_CLOSE" || error.name === "AbortError")) {

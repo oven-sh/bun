@@ -49,7 +49,14 @@ const heldByNoExecutable = new Set<string>([
   "internal:streams/iter/transform",
 ]);
 
-test("every module of the library runs with each read of a variable that is stored first asked", async () => {
+const heldOnlyWithThreads = [
+  "internal:process/shared_stdio",
+  "internal:process/thread_ticks",
+  "internal:shared_events",
+  "internal:threads",
+];
+
+async function runsEveryModule(flags: string[], notHeld: string[]) {
   const table = modulesOfLibrary();
   // Under the names that a program writes. A package of the library has its own.
   const packages = { "thirdparty:vercel_fetch": "@vercel/fetch" };
@@ -77,6 +84,7 @@ for (const line of aotRunEveryLibraryModule()) console.log(line);
       "--aot",
       "--aot-testing=CheckProofsAtRunTime",
       "--aot-check=Validate",
+      ...flags,
       "app.js",
       "--outfile",
       executable,
@@ -95,7 +103,12 @@ for (const line of aotRunEveryLibraryModule()) console.log(line);
   expect(ran.filter(line => line.includes(" "))).toEqual([]);
   const hasRun = (name: string) =>
     ran.includes(name) || ran.includes(packages[name] ?? name.replace(/^thirdparty:/, ""));
-  expect(table.filter(name => !hasRun(name) && !heldByNoExecutable.has(name))).toEqual([]);
+  expect(table.filter(name => !hasRun(name) && !heldByNoExecutable.has(name))).toEqual(notHeld);
   // Whoever gives one of them a name that a program can write takes it off the list.
   expect([...heldByNoExecutable].filter(hasRun)).toEqual([]);
-});
+}
+
+test("every module of the library runs with each read of a variable that is stored first asked", () =>
+  runsEveryModule([], heldOnlyWithThreads));
+
+test("so does every module in a program with threads", () => runsEveryModule(["--aot-testing=Threads"], []));

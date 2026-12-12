@@ -37,6 +37,7 @@ function Duplex(options): void {
     // [destroyImpl.kDestroy]: undefined,
   };
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this._readableState = new Readable.ReadableState(options, this, true);
   this._writableState = new Writable.WritableState(options, this, true);
 

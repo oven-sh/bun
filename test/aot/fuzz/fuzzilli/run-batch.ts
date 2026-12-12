@@ -609,7 +609,7 @@ function linesDerivedFromDetails(text: string) {
   const variablesOf = lines.map(line => line.match(/(?<![.\w$"])[A-Za-z_$]+\d+\b/g) ?? []);
   const derived = new Set<string>();
   const isDerived = lines.map(line => namesOfDetails.some(name => line.includes(name)));
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     lines.forEach((line, index) => {
       if (!isDerived[index] && !variablesOf[index].some(variable => derived.has(variable))) return;
@@ -1185,6 +1185,7 @@ async function drawPrograms(extension: string) {
       "." + drawn.extension !== extension ||
       drawn.flags?.length ||
       drawn.files ||
+      drawn.plainEnvironment ||
       (drawn.needsOwnBuild && count > 1)
     ) {
       if (options.family && ++drawnInVain > 10_000)
@@ -1506,7 +1507,7 @@ async function askAmongNeighbors(text: string, extension: string, add: (kind: st
   } else add(difference ? "among-neighbors" : "prints something else only beside a program that does too");
   if (difference) {
     // What runs behind the program seldom counts, and of what runs before it one half is often enough.
-    for (let shrank = true; shrank && before.length + behind.length > 0; ) {
+    for (let shrank = true; shrank && before.length + behind.length > 0;) {
       shrank = false;
       const fewer: [string[], string[]][] = [
         [before, []],

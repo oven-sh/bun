@@ -54,6 +54,33 @@ libc.symbols.execv(ptr(words[0]), ptr(argv));
 throw new Error("execv failed");
 `;
 
+const failsWithEPERM = "0x50001";
+const launcherWithoutRemap = launcher.replace("killProcess]", `${failsWithEPERM}]`);
+const memfdCreate = process.arch === "arm64" ? 279 : 319;
+const launcherWithNeither = launcherWithoutRemap.replace("[jumpIfEqual,", `[jumpIfEqual, 1, 0, ${memfdCreate}], $&`);
+
+const threads = `import { closeSync, openSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+writeFileSync(process.argv[2], "");
+if (process.argv[3] === "reuses the descriptor") {
+  const target = (fd: string) => { try { return readlinkSync("/proc/self/fd/" + fd); } catch { return ""; } };
+  const fd = Number(readdirSync("/proc/self/fd").find(fd => target(fd).includes("JSC instance")));
+  closeSync(fd);
+  while (openSync(process.argv[2], "r+") < fd);
+}
+const mappings = () => readFileSync("/proc/self/maps", "utf8").split("\\n").length;
+const before = mappings();
+let shared = 0, refusals = 0;
+while (shared + refusals < 500) {
+  try {
+    new Thread(() => shared++).join();
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    refusals++;
+  }
+}
+console.log(shared, refusals, mappings() - before < 400);
+`;
+
 let directory: ReturnType<typeof tempDir>;
 let executable: string;
 let runs = 0;
@@ -95,6 +122,9 @@ describe.skipIf(!isLinux)("an executable", () => {
       "worker.ts": worker,
       "callbacks.ts": callbacks,
       "launcher.ts": launcher,
+      "threads.ts": threads,
+      "without-remap.ts": launcherWithoutRemap,
+      "neither.ts": launcherWithNeither,
     });
     executable = join(String(directory), "program");
     const sources = ["program.ts", "worker.ts"].map(name => join(String(directory), name));
@@ -141,6 +171,18 @@ describe.skipIf(!isLinux)("an executable", () => {
       called,
     );
   }, 120_000);
+
+  test("starts a Thread where mremap() fails, and throws if it has no file in memory either", async () => {
+    const inDirectory = (name: string) => join(String(directory), name);
+    const withThreads = inDirectory("threads");
+    const build = [bunExe(), "build", "--compile", "--aot", inDirectory("threads.ts"), "--outfile", withThreads];
+    expect(await start(() => build)).toMatchObject({ exitCode: 0 });
+    const under = (name: string, ...rest: string[]) =>
+      start(mark => [bunExe(), inDirectory(name), withThreads, mark, ...rest]);
+    expect(await under("without-remap.ts")).toEqual({ ...started, stdout: "500 0 true\n" });
+    expect(await under("without-remap.ts", "reuses the descriptor")).toEqual({ ...started, stdout: "0 500 true\n" });
+    expect(await under("neither.ts")).toEqual({ ...started, stdout: "0 500 true\n" });
+  });
 
   describe.skipIf(!refusesExecuteOnlyStart || readsEveryFile)("of a build with --execute-only-start=off", () => {
     test("that may be run but not read exits before its first statement", async () => {

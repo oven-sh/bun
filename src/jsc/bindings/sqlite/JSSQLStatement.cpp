@@ -15,6 +15,7 @@
 
 #include "JSSQLStatement.h"
 #include "GeneratedDomContext.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/MathCommon.h>
 #include <limits>
@@ -48,6 +49,8 @@
 #include "wtf/LazyRef.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include "BunString.h"
+#include "BunJSThreads.h"
+#include <JavaScriptCore/ThreadScheduler.h>
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
 static constexpr int32_t kStrictFlag = 1 << 2;
@@ -110,8 +113,173 @@ public:
     }
 };
 
+using Bun::numberOfHeldSqliteMutexes;
 using Bun::outPtr;
 using Bun::SqlitePtr;
+
+static bool tryLetOtherThreadsOfVMRun(Seconds);
+
+[[maybe_unused]] static void willOpenSharedCache()
+{
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    if (auto* state = vm ? Bun::threadState(*vm) : nullptr) {
+        state->mayHaveSharedCacheOfSQLite = true;
+        // For those that have been preempted in a transaction.
+        tryLetOtherThreadsOfVMRun(0_s);
+    }
+}
+
+static void countHeldSqliteMutexes()
+{
+#if !LAZY_LOAD_SQLITE
+    // This installs the default methods, and does not yet end the configuration.
+    sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_MAIN);
+    static sqlite3_mutex_methods plain;
+    sqlite3_config(SQLITE_CONFIG_GETMUTEX, &plain);
+    // The low bit marks a recursive one, as that of a connection is. It does not keep out this native thread.
+    static constexpr auto counts = [](sqlite3_mutex* mutex) { return !(std::bit_cast<uintptr_t>(mutex) & 1); };
+    static constexpr auto unmarked = [](sqlite3_mutex* mutex) { return std::bit_cast<sqlite3_mutex*>(std::bit_cast<uintptr_t>(mutex) & ~uintptr_t { 1 }); };
+    sqlite3_mutex_methods counting {
+        .xMutexInit = plain.xMutexInit,
+        .xMutexEnd = plain.xMutexEnd,
+        .xMutexAlloc = [](int type) {
+            // SQLite has no other use for this one.
+            if (type == SQLITE_MUTEX_STATIC_OPEN)
+                willOpenSharedCache();
+            auto bits = std::bit_cast<uintptr_t>(plain.xMutexAlloc(type));
+            return std::bit_cast<sqlite3_mutex*>(bits | (bits && type == SQLITE_MUTEX_RECURSIVE)); },
+        .xMutexFree = [](sqlite3_mutex* mutex) { plain.xMutexFree(unmarked(mutex)); },
+        .xMutexEnter = [](sqlite3_mutex* mutex) {
+            if (plain.xMutexTry(unmarked(mutex)) != SQLITE_OK) {
+                JSC::VM* vm = JSC::VMGroup::currentVM();
+                bool isOnThread = vm && vm->isThreadVM() && vm->entryScope;
+                if (isOnThread)
+                    JSC::ThreadScheduler::setWaitsForForeignMutex(*vm, true);
+                plain.xMutexEnter(unmarked(mutex));
+                if (isOnThread)
+                    JSC::ThreadScheduler::setWaitsForForeignMutex(*vm, false);
+            }
+            numberOfHeldSqliteMutexes += counts(mutex); },
+        .xMutexTry = [](sqlite3_mutex* mutex) {
+            int result = plain.xMutexTry(unmarked(mutex));
+            numberOfHeldSqliteMutexes += result == SQLITE_OK && counts(mutex);
+            return result; },
+        .xMutexLeave = [](sqlite3_mutex* mutex) {
+            numberOfHeldSqliteMutexes -= counts(mutex);
+            plain.xMutexLeave(unmarked(mutex)); },
+        .xMutexHeld = nullptr,
+        .xMutexNotheld = nullptr,
+    };
+    sqlite3_config(SQLITE_CONFIG_MUTEX, &counting);
+#endif
+}
+
+static bool mayParkInSqlite(JSC::VM* vm)
+{
+    return vm && vm->isThreadVM() && vm->entryScope && !Bun::sqliteScriptIsForbidden
+        && !vm->exceptionForInspection() && vm->heap.mutatorState() == JSC::MutatorState::Running && !vm->heap.isDeferred();
+}
+
+#if LAZY_LOAD_SQLITE
+static thread_local bool assumesSharedCache;
+
+static void assumeSharedCache()
+{
+    assumesSharedCache = true;
+    // Those that are parked may have locks, for which this Thread could now only wait without parking.
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    while (Bun::numberOfThreadsParkedInSqlite && mayParkInSqlite(vm) && !vm->hasPendingTermination() && JSC::ThreadScheduler::waitForEvents(*vm, -1, 1_ms)) {
+    }
+}
+
+// The name of the file is an expression there, so it may be any URI.
+static bool mayAttachDatabase(const char* sql)
+{
+    if (!sql)
+        return false;
+    bool hasVacuum = false;
+    while (*sql) {
+        size_t length = 0;
+        while (isASCIIAlphanumeric(sql[length]) || sql[length] == '_')
+            ++length;
+        StringView word { std::span { sql, length } };
+        if (equalLettersIgnoringASCIICase(word, "attach"_s) || (hasVacuum && equalLettersIgnoringASCIICase(word, "into"_s)))
+            return true;
+        hasVacuum |= equalLettersIgnoringASCIICase(word, "vacuum"_s);
+        sql += std::max<size_t>(length, 1);
+    }
+    return false;
+}
+
+// The system's library may be in use already, which is too late to replace its mutexes. Only that of a shared cache is held
+// around a busy or progress handler, so those park until a Thread of the VM makes a call that may open such a cache.
+static void watchForSharedCaches()
+{
+    static auto* open = lazy_sqlite3_open_v2;
+    lazy_sqlite3_open_v2 = [](const char* path, sqlite3** db, int flags, const char* vfs) {
+        const char* parameters = path ? strchr(path, '?') : nullptr;
+        if ((flags & SQLITE_OPEN_SHAREDCACHE) || (parameters && (strstr(parameters, "cache=shared") || strchr(parameters, '%'))))
+            assumeSharedCache();
+        return open(path, db, flags, vfs);
+    };
+    static auto* exec = lazy_sqlite3_exec;
+    lazy_sqlite3_exec = [](sqlite3* db, const char* sql, auto... rest) {
+        if (mayAttachDatabase(sql))
+            assumeSharedCache();
+        return exec(db, sql, rest...);
+    };
+    // Not the text that is passed, which is all the rest of a script.
+    static constexpr auto didPrepare = [](int result, sqlite3_stmt** statement) {
+        if (result == SQLITE_OK && *statement && mayAttachDatabase(sqlite3_sql(*statement)))
+            assumeSharedCache();
+        return result;
+    };
+    static auto* prepareV2 = lazy_sqlite3_prepare_v2;
+    lazy_sqlite3_prepare_v2 = [](sqlite3* db, const char* sql, int size, sqlite3_stmt** statement, const char** tail) {
+        return didPrepare(prepareV2(db, sql, size, statement, tail), statement);
+    };
+    static auto* prepareV3 = lazy_sqlite3_prepare_v3;
+    lazy_sqlite3_prepare_v3 = [](sqlite3* db, const char* sql, int size, unsigned flags, sqlite3_stmt** statement, const char** tail) {
+        return didPrepare(prepareV3(db, sql, size, flags, statement, tail), statement);
+    };
+    static auto* loadExtension = lazy_sqlite3_load_extension;
+    if (!loadExtension)
+        return;
+    lazy_sqlite3_load_extension = [](auto... arguments) {
+        assumeSharedCache();
+        return loadExtension(arguments...);
+    };
+}
+#else
+static constexpr bool assumesSharedCache = false;
+static void watchForSharedCaches() {}
+#endif
+
+static bool tryLetOtherThreadsOfVMRun(Seconds duration)
+{
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    if (assumesSharedCache || numberOfHeldSqliteMutexes || !mayParkInSqlite(vm))
+
+        return false;
+    ++Bun::numberOfThreadsParkedInSqlite;
+    // An event ends the wait early, and the busy handler adds up what it has asked for.
+    MonotonicTime deadline = MonotonicTime::now() + duration;
+    while (JSC::ThreadScheduler::waitForEvents(*vm, -1, duration) && !vm->hasPendingTermination() && (duration = deadline - MonotonicTime::now()) > 0_s) {
+    }
+    --Bun::numberOfThreadsParkedInSqlite;
+    return true;
+}
+
+int Bun::pollDuringSqliteQuery(void*)
+{
+    static thread_local MonotonicTime endOfTimeSlice;
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    auto* state = vm ? Bun::threadState(*vm) : nullptr;
+    if (state && (LAZY_LOAD_SQLITE || !state->mayHaveSharedCacheOfSQLite) && MonotonicTime::now() >= endOfTimeSlice && tryLetOtherThreadsOfVMRun(0_s))
+        endOfTimeSlice = MonotonicTime::now() + Seconds::fromMicroseconds(JSC::Options::jsThreadTimeSlice());
+    JSC::BlockingScope blocking;
+    return state && vm->entryScope && vm->groupMember()->isTerminated.load();
+}
 
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
@@ -125,6 +293,20 @@ extern "C" void Bun__initializeSQLite()
         // A connection is only used by the thread that opened it, so it gets a mutex only with SQLITE_OPEN_FULLMUTEX.
         sqlite3_config(SQLITE_CONFIG_MULTITHREAD);
         enableFastMallocForSQLite();
+        if (JSC::threadsEnabled()) {
+            countHeldSqliteMutexes();
+            watchForSharedCaches();
+
+            // The thread whose transaction a busy handler waits for may need this VM or a collection to finish it.
+            sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
+            static auto* sleep = vfs->xSleep;
+            vfs->xSleep = [](sqlite3_vfs* vfs, int microseconds) {
+                if (tryLetOtherThreadsOfVMRun(Seconds::fromMicroseconds(microseconds)))
+                    return microseconds;
+                JSC::BlockingScope blocking;
+                return sleep(vfs, microseconds);
+            };
+        }
     });
 }
 
@@ -138,6 +320,8 @@ static constexpr unsigned int DEFAULT_SQLITE_PREPARE_FLAGS = SQLITE_PREPARE_PERS
 static constexpr int MAX_SQLITE_PREPARE_FLAG = SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_NORMALIZE | SQLITE_PREPARE_NO_VTAB;
 
 #define CHECK_THIS                                                                                               \
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, castedThis)) [[unlikely]]                               \
+        return {};                                                                                               \
     if (!castedThis) [[unlikely]] {                                                                              \
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected SQLStatement"_s)); \
         return {};                                                                                               \
@@ -174,6 +358,7 @@ public:
     ~VersionSqlite3();
 
     SqlitePtr<sqlite3> db;
+    const uint32_t seat { Bun__JSThreads__currentSeat() };
     // The VM (main thread or worker) that opened this connection. Its sqliteDatabases()[liveIndex] is this record.
     JSC::VM* const vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
@@ -192,8 +377,11 @@ public:
     // SQLite is calling script of the user from inside a statement of this connection. To reset or finalize that
     // statement now, or to close the connection, frees what SQLite returns to. So every call on the connection throws.
     bool inCallback = false;
+    bool hasSharedCache = false;
     // True if the connection has ever had an update hook.
     bool hasUpdateHook = false;
+    // That, or it is a Thread's.
+    bool mayOrphanStatements = false;
 
     sqlite3* handle() const { return closed ? nullptr : db.get(); }
 
@@ -228,8 +416,19 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
     static std::atomic<uint64_t> nextHandleNumber { 0 };
     auto& vm = JSC::getVM(globalObject);
     auto& live = WebCore::clientData(vm)->sqliteDatabases();
+    Bun::letOtherThreadsRunDuringQueries(handle.get());
     Ref record = adoptRef(*new VersionSqlite3(WTF::move(handle), &vm, WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject), nextHandleNumber++, deserializedSize, live.size()));
     live.append(record.ptr());
+    if (Bun::isSpawnedThread(vm)) [[unlikely]] {
+        Bun__JSThreads__willUseEventLoop();
+        record->mayOrphanStatements = true;
+        Bun::threadState(vm)->mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
+        Bun::threadState(vm)->isInTransactionOfBunSQLite = [](JSC::VM& vm) {
+            return WebCore::clientData(vm)->sqliteDatabases().containsIf([](auto* record) {
+                return record->seat == Bun__JSThreads__currentSeat() && record->db && !sqlite3_get_autocommit(record->db.get());
+            });
+        };
+    }
     return record;
 }
 
@@ -262,6 +461,8 @@ extern "C" void Bun__sqliteCheckpointForTermination(sqlite3* db)
 extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSGlobalObject* globalObject)
 {
     for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {
+        if (!Bun__JSThreads__isClosingSeat(record->seat))
+            continue;
         if (record->inCallback)
             record->abandonStatements();
         else if (record->db) {
@@ -525,6 +726,8 @@ static VersionSqlite3* databaseForHandle(JSC::JSGlobalObject* lexicalGlobalObjec
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Invalid database handle"_s));
         return nullptr;
     }
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, database)) [[unlikely]]
+        return nullptr;
     CHECK_NOT_BUSY(&database->record())
     return &database->record();
 }
@@ -1000,8 +1203,8 @@ private:
 
     JSC::JSValue element(JSC::JSArray* array, unsigned i)
     {
-        if (array->canGetIndexQuickly(i)) [[likely]]
-            return array->getIndexQuickly(i);
+        if (JSC::JSValue value = array->tryGetIndexQuickly(i)) [[likely]]
+            return value;
         JSC::JSValue value = array->getDirectIndex(globalObject, i);
         RETURN_IF_EXCEPTION(scope, {});
         if (!checkStillAlive())
@@ -1019,7 +1222,7 @@ private:
 
         // Only a read off the fast path can run script, which can mutate `target`.
         Structure* structure = target->structure();
-        bool canUseFastPath = target->canUseFastGetOwnProperty(*structure);
+        bool canUseFastPath = !JSC::threadsEnabled() && target->canUseFastGetOwnProperty(*structure);
 
         // The own property `name`, or `index` when `name` is null. Empty when there is none.
         const auto& ownProperty = [&](const Identifier& name, uint32_t index) -> JSC::JSValue {
@@ -1042,7 +1245,7 @@ private:
             if (!checkStillAlive())
                 return {};
             structure = target->structure();
-            canUseFastPath = target->canUseFastGetOwnProperty(*structure);
+            canUseFastPath = !JSC::threadsEnabled() && target->canUseFastGetOwnProperty(*structure);
             return value;
         };
 
@@ -1638,7 +1841,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
 
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db))));
+    auto* database = JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db));
+    database->record().hasSharedCache = Bun::opensSharedSqliteCache(path.legacyCStringPointer(), openFlags);
+    RELEASE_AND_RETURN(scope, JSValue::encode(database));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -1694,6 +1899,7 @@ struct SQLiteCallbacks {
         {
         }
     };
+    bool hasSharedCache() const { return connection->hasSharedCache; }
     static constexpr bool undefinedKeepsAccumulator = true;
     static JSValue thisOfStartAndResult() { return jsUndefined(); }
 };
@@ -1794,6 +2000,7 @@ static void callUpdateHook(void* cell, int operation, const char* schema, const 
     arguments.append(jsString(vm, Bun::sqliteText(schema)));
 
     WTF::SetForScope inCallback { database->record().inCallback, true };
+    Bun::SqliteSharedCacheScope sharedCacheScope { vm, database->record().hasSharedCache };
     if (!scope.exception()) [[likely]]
         JSC::call(globalObject, hook, JSC::getCallData(hook), wrapper, arguments);
     // SQLite goes on with the statement whatever happens here.
@@ -1860,6 +2067,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetUpdateHookFunction, (JSC::JSGlobalObje
     database->m_safeIntegers = callFrame->argument(4).isInt32() && (callFrame->argument(4).asInt32() & kSafeIntegersFlag);
     sqlite3_update_hook(db, hasHook ? callUpdateHook : nullptr, database);
     database->record().hasUpdateHook |= hasHook;
+    database->record().mayOrphanStatements |= hasHook;
     return JSValue::encode(jsUndefined());
 }
 
@@ -2592,7 +2800,7 @@ JSSQLStatement::~JSSQLStatement()
 {
     if (this->version_db) {
         this->version_db->statements.remove(this);
-        if (this->version_db->hasUpdateHook && Bun::sqliteCommitsWhenFinalized(stmt.get())) {
+        if (this->version_db->mayOrphanStatements && stmt && (Bun::numberOfThreadsParkedInSqlite || (this->version_db->hasUpdateHook && Bun::sqliteCommitsWhenFinalized(stmt.get())))) {
             this->version_db->orphans.append(WTF::move(stmt));
             this->version_db->closeIfDrained();
             return;

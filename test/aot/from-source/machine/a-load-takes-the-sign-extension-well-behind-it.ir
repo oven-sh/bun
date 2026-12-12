@@ -1,0 +1,8 @@
+# an element that is extended several operations behind its load is loaded with its sign. f1 = add
+# -- source: main.js
+# function add(row, i, a, b) { const element = row[i & 7] | 0; const mixed = Math.imul((a ^ 5) & (b | 9), a >> 3) ^ (b << 2); return mixed + element; }
+# for (let n = 0; n < 40; n++) console.log(add(new Int32Array(8), n, n * n | 0, ~n), add(new Int32Array(8), n + 1, ~n, n));
+# -- end of source
+# REQUIRES: x86_64
+# RUN: allocate f1 mechanisms=all
+# CHECK: SExt32 Load [

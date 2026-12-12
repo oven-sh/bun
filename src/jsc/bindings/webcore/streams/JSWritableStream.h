@@ -32,6 +32,7 @@ namespace WebCore {
 class JSWritableStream final : public JSC::JSDestructibleObject {
 public:
     using Base = JSC::JSDestructibleObject;
+    static constexpr bool ownerTakesTasks = true;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
     static constexpr JSC::DestructionMode needsDestruction = JSC::NeedsDestruction;
 

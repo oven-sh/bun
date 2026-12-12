@@ -91,6 +91,7 @@ JSC_DEFINE_HOST_FUNCTION(functionS3File_presign, (JSGlobalObject * globalObject,
         return {};
     }
 
+    JSC::CellLocker threadLocker { thisObject };
     // `presign(undefined)` signs with the `acl` and `storageClass` of the store, `presign()` without.
     return JSS3File__presign(thisObject->wrapped(), globalObject, JSValue::encode(callframe->argumentCount() ? callframe->uncheckedArgument(0) : JSValue()));
 }
@@ -104,6 +105,7 @@ JSC_DEFINE_HOST_FUNCTION(functionS3File_stat, (JSGlobalObject * globalObject, Ca
         Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, "Expected a S3File instance"_s);
         return {};
     }
+    JSC::CellLocker threadLocker { thisObject };
     return JSS3File__stat(thisObject->wrapped(), globalObject);
 }
 

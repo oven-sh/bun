@@ -6,6 +6,7 @@
 
 use crate::ipc::{IsInternal, SerializeAndSendResult};
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope};
+use bun_jsc::js_threads::post_to_root;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSObject, JSValue, JsResult, StrongOptional};
 
@@ -296,6 +297,12 @@ pub(crate) fn handle_internal_message_primary(
 
 pub(crate) fn set_ref(enabled: bool) {
     let vm = VirtualMachine::get();
+    if vm.is_js_thread() {
+        return post_to_root(vm.global(), JSValue::from(enabled), |_, enabled| {
+            set_ref(enabled.to_boolean());
+            Ok(())
+        });
+    }
     vm.channel_ref_overridden.set(true);
     if enabled {
         vm.channel_ref.ref_(vm.loop_ctx());

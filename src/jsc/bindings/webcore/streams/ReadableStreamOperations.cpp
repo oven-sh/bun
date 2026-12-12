@@ -28,6 +28,7 @@
 #include "ObjectBindings.h"
 #include "VectorSizeLimit.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/IteratorOperations.h>
@@ -104,7 +105,7 @@ static JSReadableStreamReaderBase* teeReader(JSStreamTeeState* teeState)
 // carrying the current async context, without allocating a promise.
 static void queueReactionJob(JSC::VM& vm, JSGlobalObject* globalObject, JSFunction* handler, JSValue value, JSValue context)
 {
-    JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0);
     if (asyncContext.isEmpty())
         asyncContext = jsUndefined();
     QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, handler, asyncContext, value, context };
@@ -1074,12 +1075,12 @@ void textDecodeReadRequestChunkSteps(JSGlobalObject* globalObject, JSReadableStr
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(chunk)) {
         if (!view->isDetached()) {
             bytes = view->span();
-            isShared = view->isShared();
+            isShared = Bun::hasRacyBytes(view);
         }
     } else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(chunk)) {
         if (buffer->impl() && !buffer->impl()->isDetached()) {
             bytes = buffer->impl()->span();
-            isShared = buffer->impl()->isShared();
+            isShared = Bun::hasRacyBytes(buffer->impl());
         }
     } else {
         auto* error = createTypeError(globalObject, "Body.textStream() received a chunk that is not a BufferSource"_s);

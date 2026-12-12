@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use super::lexical_owners::find_container_binding;
 use super::{BindingForm, BindingRef, DeadZone, ScopeSlot, Storage, environments};
 use crate::ir::generated::{ECMAMode, RuntimeErrorKind};
-use crate::ir::{FunctionKey, LocalVariable, ValueId};
+use crate::ir::{FunctionKey, LocalVariable, TypeId, TypeTable, ValueId};
 use crate::lower::captures::Capture;
 use crate::lower::member::PropertyName;
 use crate::lower::{FileLowering, FunctionLowering, convert, function};
@@ -364,6 +364,27 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    /// `kept` is read back behind the store of `made` to a place that keeps its first object. Only its type admits `empty`.
+    pub(in crate::lower) fn emit_first_object(
+        &mut self,
+        kept: ValueId,
+        empty: TypeId,
+        made: ValueId,
+    ) -> ValueId {
+        let join = self.create_block();
+        let first = self.builder.add_parameter(join, None);
+        let split = self.split_on_type(kept, empty);
+        for (block, object) in [
+            (split.taken, made),
+            (split.not_taken, split.not_taken_value),
+        ] {
+            self.builder.switch_to(block);
+            self.jump_with(join, &[object]);
+        }
+        self.continue_in(join);
+        first
+    }
+
     fn get_function_made_at_first_read(
         &mut self,
         symbol: SymbolId,
@@ -384,7 +405,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let id = function::declare_source_function(lowering.file, function, None);
             let closure = lowering.emit_closure(id, None);
             lowering.write_symbol(symbol, name, closure, BindingStore::Assign, None);
-            closure
+            if !lowering.file.keeps_first_object(BindingRef::Symbol(symbol)) {
+                return closure;
+            }
+            let kept = lowering.get_checked(symbol, name);
+            lowering.emit_first_object(kept, TypeTable::UNDEFINED, closure)
         };
         if self.builder.is_undefined_or_null(held) {
             return create(self);

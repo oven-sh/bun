@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/path.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 03984179ed1b60c8aaa162b928af21eb47feff5157782c9efb2f597fb4284cfb.
+// Written against that file with the SHA-256 d4aae164bfad2b700d80fb01e9919c07405e89eaebbd8dc2422df8bffc8cba39.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:path"
@@ -109,7 +109,10 @@ function matchesGlob(isWindows: boolean, path: string, pattern: string) {
   validateString(path, "path");
   if (isWindows) path = path.replaceAll("\\", "/");
 
-  if (prevGlob) {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) {
+    validateString(pattern, "pattern");
+    glob = new Bun.Glob(isWindows ? pattern.replaceAll("\\", "/") : pattern);
+  } else if (prevGlob) {
     $assert(prevPattern !== undefined);
     if (prevPattern === pattern) {
       glob = prevGlob;

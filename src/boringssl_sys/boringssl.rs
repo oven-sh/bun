@@ -153,6 +153,12 @@ pub struct EVP_MD_CTX {
 // SAFETY: `#[repr(C)]` POD — a byte-array union plus three raw pointers.
 // All-zero is exactly the state `EVP_MD_CTX_init` writes (S021).
 unsafe impl bun_core::ffi::Zeroable for EVP_MD_CTX {}
+// SAFETY: it points at constant tables and at what it owns, none of which is tied to a thread.
+unsafe impl Send for EVP_MD_CTX {}
+// SAFETY: as above.
+unsafe impl Send for HMAC_CTX {}
+// SAFETY: a constant table.
+unsafe impl Sync for EVP_MD {}
 
 /// The first field of `struct ssl_early_callback_ctx`, valid only inside a `select_certificate_cb`.
 #[repr(C)]

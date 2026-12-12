@@ -139,6 +139,10 @@ impl WTFTimer {
             (*state)
                 .timer
                 .wtf_arm(&raw const (*this).event_loop_timer, &interval);
+            // The collector starts the sweeper of a thread that may have nothing else to wake it.
+            if bun_jsc::js_threads::enabled() {
+                bun_jsc::js_threads::runner::wake_if_elsewhere(self.vm);
+            }
         }
     }
 

@@ -33,6 +33,9 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireNativeModule);
 JSC_DECLARE_HOST_FUNCTION(functionJSCommonJSModule_compile);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireTestModule);
 
+// Returns the namespace object. In ZigGlobalObject.cpp.
+JSC::EncodedJSValue loadESModuleSync(Zig::GlobalObject*, JSC::JSValue key, JSC::JSValue requirer);
+
 void populateESMExports(
     JSC::JSGlobalObject* globalObject,
     JSC::JSValue result,
@@ -173,6 +176,8 @@ public:
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
     void addChild(JSC::VM&, JSCommonJSModule* child);
     void createChildrenArray(JSC::JSGlobalObject*);
+    // With threads: searches and appends as one step. False if script has made `children` anything but an ordinary array.
+    static bool tryAddToChildrenArray(JSC::JSGlobalObject*, JSC::JSValue children, JSC::JSObject* child);
 
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;

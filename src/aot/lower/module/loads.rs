@@ -1210,8 +1210,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.builder.switch_to(split.taken);
         let constructor = self.emit_builtin_itself(BuiltinId::WeakSet);
-        let first = self.emit_construct(constructor, Arguments::Values(smallvec![]), None);
+        let mut first = self.emit_construct(constructor, Arguments::Values(smallvec![]), None);
         self.builder.put_module_variable(variable, first);
+        if self.file.inputs.options.uses_threads {
+            let kept = self.builder.get_module_variable(variable);
+            first = self.emit_first_object(kept, TypeTable::ABSENT, first);
+        }
         self.builder.write_variable(requires, first);
         self.jump(adding);
 

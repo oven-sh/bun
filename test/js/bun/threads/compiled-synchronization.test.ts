@@ -1,0 +1,169 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
+import { availableParallelism } from "node:os";
+import { join } from "node:path";
+
+async function run(cmd: string[], env = {}) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+const printing = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
+
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("%s", (_, flags) => {
+  function compiled(fixture: string) {
+    let dir: ReturnType<typeof tempDir>;
+    const executable = () => join(String(dir), isWindows ? "program.exe" : "program");
+    beforeAll(async () => {
+      dir = tempDir("threads-compiled-synchronization", {});
+      const cmd = [bunExe(), "compile", ...flags, join(import.meta.dir, fixture), "--outfile", executable()];
+      expect(await run(cmd)).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+    afterAll(() => dir[Symbol.dispose]());
+    return executable;
+  }
+
+  describe("Lock, Condition and Atomics", () => {
+    const executable = compiled("compiled-synchronization-fixture.ts");
+    test.each([
+      "holdExcludes",
+      "holdEndsWhenItThrows",
+      "holdEndsWhenStackOverflows",
+      "refusedHoldLeavesLockAsItIs",
+      "holdIsCompiled",
+      "holdsOfCoroutines",
+      "asyncWaitEndsHold",
+      "onlyReleaseWakesSleeper",
+      "longHoldWakesWaiters",
+      "oldLocksKeepTheirWaiters",
+      "waitersGetTheirTurn",
+      "queueDeliversEachItemOnce",
+      "notifyAllCountsAndWakes",
+      "eachIsSynchronizationPointOfLastIndex",
+      "conversionUnderLockSeesNewMethod",
+      "threadLocalsAreApart",
+      "atomicsAgreeWithRuntime",
+      "atomicsLoseNoUpdate",
+      "atomicsOnNeighboringBytes",
+      "atomicsKeepWhatTheyStore",
+      "atomicsSeeFrozenAndDeletedFields",
+    ])("%s", async name => {
+      expect(await run([executable(), name])).toEqual(printing(name + "\n"));
+    });
+
+    test("sleeperIsHandedTheLock", async () => {
+      const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+      expect(await run([executable(), "sleeperIsHandedTheLock"], env)).toEqual(printing("sleeperIsHandedTheLock\n"));
+    });
+  });
+
+  describe("a time limit", () => {
+    const executable = compiled("compiled-hold-time-limit-fixture.js");
+    test("ends the holds that were begun under it", async () => {
+      const expected = "ERR_SCRIPT_EXECUTION_TIMEOUT held free free free 0\nfree\n";
+      expect(await run([executable()])).toEqual(printing(expected + expected));
+    });
+  });
+
+  describe("striped tables", () => {
+    const executable = compiled("compiled-striped-tables-fixture.js");
+    test.each([
+      "codeForOneThreadSeesTheEntries",
+      "keysOfEveryKind",
+      "shortStrings",
+      "settledAgainAndAgain",
+      "largeTablesAreSettledInOrder",
+      "iterationsBesideWriter",
+      "overwritesSurviveSplitsAndSettling",
+      "slotsAreReused",
+      "slotIsReusedDuringComparison",
+      "oneThreadWinsEachKey",
+      "orderFollowsWhatThreadsHaveSeen",
+      "sizeIsOfOneMoment",
+      "iterationsGoOn",
+      "everyOtherUseSeesTheEntries",
+      "stripedInsideOfCallback",
+      "oldSegmentsKeepNewKeys",
+      "oldSegmentsKeepNewEntries",
+      "segmentsOfNumbersKeepNewValues",
+      "deletedEntriesAreCollected",
+      "keysThatDoNotSpread",
+      "sparseDirectoryIsGivenUp",
+    ])("%s", async name => {
+      expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
+    });
+
+    test.skipIf(availableParallelism() < 2)("come of contention", async () => {
+      expect(await run([executable(), "contentionStripes"])).toEqual(printing("contentionStripes\n"));
+    });
+
+    test.each(["contentionOutlastsEdenCollections", "deadTablesLeaveNoContention", "deadTablesLeaveNoSoughtStrings"])(
+      "%s",
+      async name => {
+        expect(await run([executable(), name])).toEqual(printing(name + "\n"));
+      },
+    );
+
+    test("come of many lookups of short strings, at the next write", async () => {
+      const name = "soughtStringsStripeAtNextWrite";
+      expect(await run([executable(), name], { BUN_JSC_useJSThreadMigration: "0" })).toEqual(printing(name + "\n"));
+    });
+
+    test.each(["iterationsBesideWriter", "iterationsBesideDeletions"])("%s without stripes", async name => {
+      const env = { BUN_JSC_contendedWritesToStripeMap: "0" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+
+    test.each([
+      ["insertionThrows", eagerly],
+      ["stripedMapsAreSettled", eagerly],
+      ["fullMapCanBeRead", {}],
+    ])("in a small cage: %s", async (name, options) => {
+      const env = { ...options, BUN_JSC_markedBlockCageSizeInMB: "128" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+
+    test("keep their order without a clock", async () => {
+      const name = "orderFollowsWhatThreadsHaveSeen";
+      const env = { ...eagerly, BUN_JSC_useClockToOrderMapEntries: "0" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+  });
+
+  describe("settling", () => {
+    const executable = compiled("compiled-settling-fixture.js");
+    test.each(["holderHasCalledJavaScript", "holderHasWaitedForAnotherThread"])("%s", async name => {
+      expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
+    });
+
+    test.each(["tableFillsTheHeap", "othersFillTheHeap", "deadTablesGiveTheirRoomBack"])("%s", async name => {
+      const env = { ...eagerly, BUN_JSC_markedBlockCageSizeInMB: isASAN ? "256" : "128" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+  });
+
+  describe("tables with owners, and of Threads that move", () => {
+    const executable = compiled("compiled-moving-tables-fixture.js");
+    const moving = {
+      BUN_JSC_useJSThreadMigration: "1",
+      BUN_JSC_jsThreadsMoveAtEveryWait: "1",
+      BUN_JSC_jsThreadCarriers: "4",
+    };
+    test.each([
+      ["ownerGrowsTableUnderSteps", "staying", {}],
+      ["substringsAreFoundUnderTags", "staying", {}],
+      ["substringsAreFoundUnderTags", "moving", moving],
+      ["ownTablesAreNotStriped", "moving", moving],
+      ["ownTablesKeepTheirEntries", "moving and striped", { ...moving, BUN_JSC_contendedWritesToStripeMap: "1" }],
+      ["iterationsGoOnAfterWaits", "moving", moving],
+      ["iterationsGoOnAfterWaits", "moving and striped", { ...moving, ...eagerly }],
+    ])("%s, %s", async (name, _, env) => {
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+  });
+});

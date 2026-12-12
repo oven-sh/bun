@@ -35,6 +35,7 @@ const optionThatNeeds: Record<string, string> = {
   InternalForTesting: "--expose-internals",
   Profilers: "--cpu-prof",
   Sql: "--sql-preconnect",
+  Threads: "--useJSThreads",
   Tools: "--help",
   Valkey: "--redis-preconnect",
 };

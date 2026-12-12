@@ -119,11 +119,15 @@ type ConsoleWriteInput = string | ArrayBufferView | ArrayBuffer | SharedArrayBuf
 
 export function write(this: Console & { $writer: $Node.FileSink | undefined }, input: ConsoleWriteInput) {
   if (!$isObject(this)) throw $ERR_INVALID_THIS("Console");
+  if (USES_THREADS && $argumentCount() === 1)
+    return require("internal/process/shared_stdio").writeForConsole(input) as number;
 
   var writer: $Node.FileSink | undefined = $getByIdDirectPrivate(this, "writer");
   if (!writer) {
     var length = $toLength((input as string | Uint8Array)?.length ?? 0);
-    writer = Bun.stdout.writer({ highWaterMark: length > 65536 ? length : 65536 }) as $Node.FileSink;
+    writer = USES_THREADS
+      ? (require("internal/process/shared_stdio").createSinkOfConsole() as $Node.FileSink)
+      : (Bun.stdout.writer({ highWaterMark: length > 65536 ? length : 65536 }) as $Node.FileSink);
     $putByIdDirectPrivate(this, "writer", writer);
   }
 

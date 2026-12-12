@@ -295,7 +295,7 @@ impl HTTPRequestBody {
             )));
         }
         if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
-            return match Blob::from_dom_form_data(cx.global(), &form_data) {
+            return match Blob::from_dom_form_data(cx.global(), form_data) {
                 Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
                 Err(err) => Err(cx
                     .global()
@@ -360,7 +360,13 @@ jsc::impl_abort_handle_owner!(FetchTasklet, abort_handle, |this, cause| {
                 drop((*this).detach_native_request_body_sink());
             }
             // The VM keeps running, so the final progress update cancels the request body sink.
-            jsc::AbortCause::ContextStopped(_) => (*this).abort_task(),
+            jsc::AbortCause::ContextStopped(_) => {
+                (*this).abort_task();
+                // No other Thread can use its streams.
+                if VirtualMachine::get().is_ending_js_thread.get() {
+                    (*this).poll_ref.ref_(bun_io::js_vm_ctx());
+                }
+            }
         }
     }
 });
@@ -982,7 +988,7 @@ impl FetchTasklet {
         // The HTTP layer will not drain the request body again.
         if is_done {
             self.cancel_request_body_sink(JSValue::UNDEFINED);
-            self.poll_ref.unref(bun_io::js_vm_ctx());
+            self.poll_ref.disable();
         } else if left_transport {
             self.release_request_body();
         }
@@ -1994,6 +2000,9 @@ impl FetchTasklet {
         }
         let global_this = self.global_this;
         let wrapper = response.clone().wrap(&global_this);
+        if jsc::js_threads::enabled() {
+            crate::dispatch::fold(Response::cache_head(&wrapper, &global_this));
+        }
         let response_js = wrapper.to_js();
         response_js.ensure_still_alive();
         self.response = jsc::Weak::<FetchTasklet>::create(

@@ -14,7 +14,7 @@ use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::shard::Shard;
 use crate::spares::Spares;
-use crate::{arena, map, orphans, os, sample, scavenger, slab, stats, sweep};
+use crate::{arena, commons, map, orphans, os, sample, scavenger, slab, stats, sweep};
 
 #[repr(C)]
 pub(crate) struct Thread {
@@ -32,6 +32,7 @@ pub(crate) struct Thread {
     pub(crate) heavy_classes: AtomicU64,
     /// Shards of heaps in which this was not the first thread to allocate. They may have been reused since.
     pub(crate) recent: [Link<Shard>; RECENT],
+    pub(crate) allowance: commons::Allowance,
     pub(crate) spare_heap: Link<Heap>,
     /// Guards `shards`. Without it, the thread only touches a shard on behalf of a call that uses its heap.
     pub(crate) lock: Lock,
@@ -173,10 +174,22 @@ impl Thread {
         }
         self.spares.release_all();
         self.homes.iter().for_each(arena::Home::leave);
+        self.stop_sharing_slabs();
         sweep::forget(self);
         stats::THREADS.sub(1);
         os::tls::set(&ENDED);
         THREADS.put(self);
+    }
+
+    /// See `mi_thread_share_slabs`.
+    pub(crate) fn share_slabs(&self) {
+        self.main.share_slabs();
+        self.allowance.set(commons::BLOCKS_PER_HEAP);
+    }
+
+    pub(crate) fn stop_sharing_slabs(&self) {
+        self.main.stop_sharing_slabs();
+        self.allowance.set(0);
     }
 
     fn any_shard(&self) -> Option<(&'static Shard, &'static Heap)> {
@@ -296,7 +309,9 @@ mod fork {
 
     pub(super) extern "C" fn prepare() {
         // Another library's handler may allocate next, and only a thread with a record can enter its own locks.
-        _ = Thread::current();
+        let me = Thread::current();
+        // Nor can it wait for a turn at the commons.
+        (me.filter(|_| commons::ENABLED)).inspect(|it| it.stop_sharing_slabs());
         // `fork` takes it next, and whoever has it may be waiting for a stream whose holder allocates.
         // Otherwise it stays free, since a later handler may wait for a thread that opens a stream.
         #[cfg(target_env = "gnu")]
@@ -321,6 +336,9 @@ mod fork {
 
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
+        if commons::ENABLED {
+            commons::did_fork();
+        }
         inner().chain(OUTER).for_each(Lock::unlock);
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]

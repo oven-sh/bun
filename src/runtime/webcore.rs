@@ -41,6 +41,13 @@ pub(crate) use dom_form_data::{DOMFormData, FormDataIterator};
 pub(crate) use s3_client::S3Client;
 pub(crate) use text_encoder::TextEncoder;
 
+// SAFETY: its data has a `SharedRefCount` and its own lock.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for Cookie {}
+// SAFETY: as above, and so has each of its cookies.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for CookieMap {}
+// SAFETY: nothing else has a ref on one of its files.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for DOMFormData {}
+
 #[path = "webcore/ObjectURLRegistry.rs"]
 pub(crate) mod object_url_registry;
 pub(crate) use object_url_registry::ObjectURLRegistry;

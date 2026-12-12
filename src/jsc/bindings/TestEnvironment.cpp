@@ -98,6 +98,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionShapesOfObjects, __attribute_
     JSC::MarkedArgumentBuffer shapes;
     for (unsigned i = 0, length = objects->length(); i < length; ++i) {
         auto* object = asObject(objects->getIndexQuickly(i));
+        JSC::SharedCellLocker locker { object };
         auto* structure = object->structure();
         if (!showsChangesInSlots(vm, object, structure)) {
             shapes.append(JSC::jsNull());
@@ -122,6 +123,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionIndexesOfChangedObjects, __at
             continue;
         }
         auto* object = asObject(objects->getIndexQuickly(i));
+        JSC::SharedCellLocker locker { object };
         auto* structure = uncheckedDowncast<JSC::Structure>(shape.asCell());
         unsigned slot = next;
         next += structure->inlineSize() + structure->outOfLineSize();

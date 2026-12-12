@@ -7,6 +7,7 @@ use core::ptr::{null, null_mut};
 use std::rc::Rc;
 
 use bun_collections::smallvec::SmallVec;
+use bun_core::js_threads::SeatId;
 use bun_io::KeepAlive;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
@@ -328,8 +329,15 @@ extern "C" fn on_recv_error(
 thread_local! {
     /// A server may advertise another local endpoint's address as its
     /// preferred_address (RFC 9000 sec 9.6).
-    static ENDPOINT_REGISTRY: core::cell::RefCell<Vec<*mut QuicEndpoint>> =
+    static ENDPOINT_REGISTRY: core::cell::RefCell<Vec<(*mut QuicEndpoint, SeatId)>> =
         const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Without those of the VM's other Threads, whose callbacks this one must not run.
+fn own_endpoints(all: &[(*mut QuicEndpoint, SeatId)]) -> impl Iterator<Item = *mut QuicEndpoint> {
+    let current = SeatId::current();
+    all.iter()
+        .filter_map(move |&(endpoint, seat)| (seat == current).then_some(endpoint))
 }
 
 const ENDPOINT_REGISTRY_INLINE_CAP: usize = 4;
@@ -418,8 +426,7 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
         let owner_engine = dcid.and_then(|cid| this.engine_with_cid(cid));
         if let (None, Some(cid), true) = (owner_engine, dcid, payload[0] & HEADER_FORM_LONG == 0) {
             let sibling = ENDPOINT_REGISTRY.with_borrow(|v| {
-                v.iter()
-                    .copied()
+                own_endpoints(v)
                     .filter(|&other| !core::ptr::eq(other, this))
                     // SAFETY: registered endpoints outlive their registry entry.
                     .find_map(|other| Some((other, unsafe { &*other }.engine_with_cid(cid)?)))
@@ -438,14 +445,14 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
             if payload.len() >= STATELESS_RESET_MIN_LEN {
                 let others: SmallVec<[*mut QuicEndpoint; ENDPOINT_REGISTRY_INLINE_CAP]> =
                     ENDPOINT_REGISTRY.with_borrow(|v| {
-                        v.iter()
-                            .copied()
+                        own_endpoints(v)
                             .filter(|&other| !core::ptr::eq(other, this))
                             .collect()
                     });
                 for other_ptr in others {
                     // A listed pointer is live: `teardown` unregisters before it drops the reference that keeps the wrapper alive.
-                    if !ENDPOINT_REGISTRY.with_borrow(|v| v.contains(&other_ptr)) {
+                    if !ENDPOINT_REGISTRY.with_borrow(|v| own_endpoints(v).any(|e| e == other_ptr))
+                    {
                         continue;
                     }
                     // SAFETY: registered as of the check above, so its
@@ -1025,7 +1032,7 @@ impl QuicEndpoint {
         });
         this_value.set_js_ref_strong(global);
         self.update_keepalive();
-        let me = core::ptr::from_ref(self).cast_mut();
+        let me = (core::ptr::from_ref(self).cast_mut(), SeatId::current());
         ENDPOINT_REGISTRY.with_borrow_mut(|v| {
             if !v.contains(&me) {
                 v.push(me);
@@ -1479,7 +1486,7 @@ impl QuicEndpoint {
             unsafe { self.driver().close() };
         }
         let me = core::ptr::from_ref(self).cast_mut();
-        ENDPOINT_REGISTRY.with_borrow_mut(|v| v.retain(|&e| e != me));
+        ENDPOINT_REGISTRY.with_borrow_mut(|v| v.retain(|&(e, _)| e != me));
         true
     }
 

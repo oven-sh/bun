@@ -21,6 +21,7 @@ import type { SectionGraph } from "./graph.ts";
 import { namedBytesOfElf } from "./icu-data.ts";
 import { createSectionOrder, findCompiledObjects, groupOfNode, writeTableIntoSection } from "./linker-common.ts";
 import type { Linker, LinkerFormat, SectionOrder } from "./linker.ts";
+import { findOrderBlocks, splitOrderFile, type OrderedData } from "./order-blocks.ts";
 import type { Partition } from "./partition.ts";
 
 export const unnamedSectionPrefix = "bun_unnamed_";
@@ -34,7 +35,7 @@ const roomSource = (room: number) => `.section ${trimTableSection},"aR",@progbit
 
 const copyPath = (folder: string, path: string) => join(folder, isAbsolute(path) ? path.slice(1) : path);
 
-function orderOf(graph: SectionGraph, partition: Partition): SectionOrder {
+function orderOf(graph: SectionGraph, partition: Partition, listed: string[][]): SectionOrder {
   const groupOf = (node: number) => groupOfNode(graph, partition, isMovable, node);
   const namesOf = (node: number) => [...graph.names[node]!, ...(graph.aliases.get(node) ?? []).map(([, name]) => name)];
   const groupOfName = new Map<string, number>();
@@ -58,7 +59,26 @@ function orderOf(graph: SectionGraph, partition: Partition): SectionOrder {
     if (sections === undefined) order.unnamed.set(graph.object[node]!, new Map([[graph.section[node]!, group]]));
     else sections.set(graph.section[node]!, group);
   }
+  order.blocks = findOrderBlocks(graph, listed, namesOf, groupOf);
   return order;
+}
+
+function linesOf({ groups, blocks }: SectionOrder): string[] {
+  const grouped = groups.flatMap(({ names }, group) => names.map(name => ({ name, group })));
+  const groupOfName = new Map(grouped.map(({ name, group }) => [name, group]));
+  const groupsFirst = (sections: Pick<OrderedData, "name" | "group">[]) => {
+    const ofGroups = sections.filter(({ group }) => group >= 0).sort((a, b) => a.group - b.group);
+    return [...ofGroups, ...sections.filter(({ group }) => group < 0)].flatMap(({ name }) => name ?? []);
+  };
+  const lines = [
+    ...blocks.flatMap(({ functions }) =>
+      groupsFirst(functions.map(name => ({ name, group: groupOfName.get(name) ?? -1 }))),
+    ),
+    ...blocks.slice(0, -1).flatMap(({ data }) => groupsFirst(data)),
+    // An executable has room for few cuts, so the data of the last and largest block stays with its group.
+    ...groupsFirst([...(blocks.at(-1)?.data ?? []), ...grouped]),
+  ];
+  return [...new Set(lines)];
 }
 
 export function elf(linker: Linker): LinkerFormat {
@@ -134,24 +154,25 @@ export function elf(linker: Linker): LinkerFormat {
       without: debuggerOnlyFlags,
     }),
     secondLinkArguments(order) {
-      // What the command's file lists lies together: first of every group, then of no group.
-      const names = order.groups.flatMap(group => group.names);
-      const listed = new Set(commandOrder.split("\n"));
-      const isListed = (name: string) => listed.has(name);
-      const lines = [...names.filter(isListed), commandOrder, ...names.filter(name => !isListed(name))];
-      writeFileSync(orderFile, lines.join("\n") + "\n", "latin1");
+      writeFileSync(orderFile, linesOf(order).join("\n") + "\n", "latin1");
       if (orderAt >= 0) return { last: [...commonFlags], replaced: new Map([[orderAt, orderFlag + orderFile]]) };
       return { last: [...commonFlags, orderFlag + orderFile, "-Wl,--no-warn-symbol-ordering"], replaced: new Map() };
     },
     read: link => readElfGraph(link.executable, link.map, link.log),
     namedBytes: link => namedBytesOfElf(link.executable),
-    orderOf,
+    orderOf: (graph, partition) => orderOf(graph, partition, splitOrderFile(commandOrder)),
     nameUnnamedSections(order, writable) {
       const editedInPlace = new Set([...writable, ...splitCopies.values()]);
       const copies = new Map<string, string>();
       let ordinal = 0;
-      for (const [object, sections] of order.unnamed) {
+      const unnamedData = Map.groupBy(
+        order.blocks.flatMap(({ data }) => data.filter(({ name }) => name === undefined)),
+        ({ object }) => object,
+      );
+      for (const object of new Set([...order.unnamed.keys(), ...unnamedData.keys()])) {
         if (!existsSync(object)) continue;
+        const groupOfSection = order.unnamed.get(object) ?? new Map<string, number>();
+        const dataOfSection = new Map(unnamedData.get(object)?.map(data => [data.section, data]));
         let path = object;
         if (!editedInPlace.has(object)) {
           path = copyPath(join(work, "named"), object);
@@ -159,8 +180,10 @@ export function elf(linker: Linker): LinkerFormat {
           copyFileSync(object, path);
           copies.set(object, path);
         }
-        for (const [section, name] of nameSections(path, new Set(sections.keys()), unnamedSectionPrefix + ordinal++)) {
-          order.groups[sections.get(section)!]!.names.push(name);
+        const sections = new Set([...groupOfSection.keys(), ...dataOfSection.keys()]);
+        for (const [section, name] of nameSections(path, sections, unnamedSectionPrefix + ordinal++)) {
+          if (groupOfSection.has(section)) order.groups[groupOfSection.get(section)!]!.names.push(name);
+          if (dataOfSection.has(section)) dataOfSection.get(section)!.name = name;
         }
       }
       return copies;

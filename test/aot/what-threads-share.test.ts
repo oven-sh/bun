@@ -1,0 +1,531 @@
+// The sharing analysis. harness/sharing.ts says how the programs are checked.
+import { expect } from "bun:test";
+import { analyze, apart, inBothModes, passed, type Program } from "./harness/sharing";
+import { describe, test } from "./supported";
+
+describe.concurrent("nothing else is shared", () => {
+  const programs: Record<string, Program> = {
+    "a parallel map": `
+      class Result {
+        constructor(item) {
+          this.item = item;
+          this.parts = [];
+        }
+        add(part) {
+          this.parts.push({ part });
+        }
+      }
+      function transform(item) {
+        const result = new Result(item);
+        item.tags.forEach(tag => result.add(tag));
+        return result;
+      }
+      const items = [];
+      for (let i = 0; i < 1000; i++) items.push({ i, tags: ["a", "b"] });
+      const results = new Array(items.length);
+      const next = { i: 0 };
+      const workers = Array.from({ length: 4 }, () => new Thread(() => {
+        for (;;) {
+          const i = Atomics.add(next, "i", 1); // shared
+          if (i >= items.length) return;
+          const result = transform(items[i]);
+          results[i] = result; // shared
+        }
+      }));
+      workers.forEach(thread => thread.join());
+      console.log(results.every((result, i) => // shared
+        result.item.i === i && result.parts.length === 2));`,
+    "a cache under a lock": `
+      const cache = new Map();
+      const lock = new Lock();
+      function memoized(key) {
+        let hit;
+        lock.hold(() => {
+          const found = cache.get(key); // shared
+          hit = found;
+        });
+        if (hit) return hit;
+        const value = new Map();
+        value.set(key, [key]);
+        lock.hold(() => { cache.set(key, value); }); // shared
+        return value;
+      }
+      function work() {
+        const seen = [];
+        for (let i = 0; i < 100; i++) seen.push(memoized(i % 10).get(i % 10)[0]);
+        return seen;
+      }
+      const threads = [new Thread(work), new Thread(work)];
+      console.log(threads.every(thread => thread.join().join() === work().join()));`,
+    "one field of an object": `
+      const control = { stop: false, step: 2 };
+      const thread = new Thread(() => {
+        let sum = 0;
+        while (!control.stop) // shared
+          sum += control.step;
+        return sum;
+      });
+      control.stop = true; // shared
+      console.log(thread.join() % 2 === 0);`,
+    "an element of a view that a loop waits for": `
+      const flags = new Int32Array(2);
+      const thread = new Thread(() => {
+        Atomics.store(flags, 0, 1); // either
+        let turns = 0;
+        while (!flags[1]) turns++; // either
+        return turns;
+      });
+      while (!Atomics.load(flags, 0)); // either
+      flags[1] = 1; // either
+      console.log(thread.join() >= 0);`,
+    "one variable of a scope": `
+      function run() {
+        let done = false;
+        let limit = 1;
+        let turns = 0;
+        limit++;
+        const count = () => turns++;
+        const thread = new Thread(() => {
+          while (!done); // shared
+          return limit;
+        });
+        count();
+        done = true; // shared
+        return thread.join() + turns;
+      }
+      console.log(run() === 3);`,
+    "what is built for a thread and what it hands back": `
+      function chunk(n) {
+        const words = [];
+        for (let i = 0; i < 100; i++) words.push("w" + ((i * n) % 7) + " x");
+        return { words };
+      }
+      function count({ words }) {
+        const counts = new Map();
+        for (const text of words) for (const word of text.split(/ /)) counts.set(word, (counts.get(word) ?? 0) + 1);
+        return [...counts].sort((a, b) => b[1] - a[1]);
+      }
+      const threads = [];
+      for (let n = 1; n < 4; n++) threads.push(new Thread(count, chunk(n)));
+      const lists = await Promise.all(threads.map(thread => thread.asyncJoin()));
+      console.log(lists.every(list => list.shift()[1] === 100));`,
+    "what the main thread hands to the library": `
+      import { EventEmitter } from "node:events";
+      const emitter = new EventEmitter();
+      const log = [];
+      emitter.on("result", list => log.push(list.pop()));
+      const thread = new Thread(n => {
+        const list = [];
+        for (let i = 0; i < n; i++) list.push({ i });
+        return list;
+      }, 10);
+      emitter.emit("result", [0]);
+      emitter.emit("result", thread.join());
+      console.log(log[1].i === 9);`,
+    "a class whose instances the main thread hands to the library": `
+      import { EventEmitter } from "node:events";
+      class Counter {
+        counts = {};
+        add(word) { this.last = word; this.counts[word.length] = 1; }
+        *[Symbol.iterator]() { yield (strings => strings[0])\`a\`; }
+      }
+      process.on("uncaughtException", () => {});
+      new EventEmitter().on("event", counter => counter.add("a")).emit("event", new Counter());
+      console.log(new Thread(() => {
+        const counter = new Counter();
+        for (const word of counter) counter.add.call(counter, word);
+        return counter.last;
+      }).join() === "a");`,
+    "what a thread fails with and the main thread hands to the library": `
+      import { EventEmitter } from "node:events";
+      const thread = new Thread(async () => {
+        await Bun.sleep(0);
+        throw new Error("", { cause: { line: 1 } });
+      });
+      const error = await thread.asyncJoin().catch(error => error);
+      new EventEmitter().on("failed", error => console.log(error.cause.line === 1)).emit("failed", error);`,
+    "tables of other modules": {
+      "table.mjs": `
+        export const squares = [];
+        for (let i = 0; i < 10; i++) squares.push(i * i);`,
+      "names.cjs": `
+        const names = new Map();
+        names.set(9, "nine");
+        exports.nameOf = n => names.get(n);`,
+      "data.json": `{ "list": [{ "at": 3 }] }`,
+      "main.mjs": `
+        import { squares } from "./table.mjs";
+        import { nameOf } from "./names.cjs";
+        import data from "./data.json";
+        console.log(new Thread(() => nameOf(squares[data.list[0].at])).join() === "nine");`,
+    },
+    "what is loaded before the first thread": `
+      const index = new Map();
+      async function main() {
+        const rows = JSON.parse(await new Blob(['[{"id":1},{"id":2}]']).text());
+        await Bun.sleep(0);
+        for (const row of rows) index.set(row.id, row);
+        console.log(await new Thread(() => index.get(2).id).asyncJoin() === 2);
+      }
+      main();`,
+    "promises, timers and generators inside a thread": `
+      function* numbers() {
+        for (let i = 0; i < 3; i++) yield { i };
+      }
+      async function* later() {
+        for (const number of numbers()) yield await new Promise(resolve => setImmediate(resolve, number));
+      }
+      const thread = new Thread(async () => {
+        const list = [];
+        for await (const number of later()) list.push(number.i++);
+        await Bun.sleep(0);
+        queueMicrotask(() => list.push(3));
+        try {
+          await Promise.reject(new RangeError("4"));
+        } catch (error) {
+          list.push(+error.message);
+        }
+        return list;
+      });
+      console.log((await thread.asyncJoin()).join() === "0,1,2,3,4");`,
+    "ThreadLocal": `
+      const scratch = new ThreadLocal();
+      function work() {
+        scratch.value ??= [];
+        return scratch.value.push({});
+      }
+      const thread = new Thread(work);
+      console.log(work() + thread.join() === 2);`,
+    "typed arrays, dictionaries and the host": `
+      const encoder = new TextEncoder();
+      const sums = new Float64Array(4);
+      function work(part) {
+        const start = performance.now() + Date.now() + Math.random();
+        const counts = {};
+        for (const word of "a b a".split(" ")) counts[word] = (counts[word] ?? 0) + 1;
+        const text = JSON.stringify(counts).replace(/\\d/g, digit => digit.repeat(2));
+        const bytes = encoder.encode(text); // either
+        part[0] = bytes.length + Buffer.from(text).toString("hex").length;
+        if (start < 0) console.log("never", counts, Bun.hash(bytes));
+      }
+      [0, 2].map(i => new Thread(work, sums.subarray(i))).forEach(thread => thread.join());
+      console.log(sums.join() === "45,0,45,0");`,
+    "beside evaluated text, which cannot start a thread unseen": `
+      const log = [];
+      const lists = Array.from({ length: 2 }, (_, i) => new Array(2).fill(i));
+      log.push(new Thread(() => lists[1][1]).join());
+      try {
+        new Function("f", "new " + (process.argv[2] ?? "T") + "hread(f).join()")(() => log.push("started"));
+      } catch (error) {
+        log.push(error.name);
+      }
+      console.log(log.join() === "1,TypeError");`,
+    "reads that fill caches, by many threads at once": `
+      class Point {
+        #hidden = [1];
+        static origin = { x: 0 };
+        constructor(x) { this.x = x; this.y = x + 0.5; }
+        get sum() { return this.x + this.y + this.#hidden[0]; }
+      }
+      function make(n) {
+        const ints = [], doubles = [], holes = new Array(8), byName = {}, byNumber = new Map(), byText = new Map(), byObject = new Map();
+        for (let i = 0; i < 3 + (n % 40); i++) {
+          ints.push(i);
+          doubles.push(i / 2);
+          byName["k" + i] = i;
+          byNumber.set(i * 3, i);
+          byText.set("a rather long key, number " + i, i);
+          byObject.set(new Point(i), i);
+        }
+        holes[3] = n;
+        byNumber.delete(3);
+        delete byName.k1;
+        const key = new Point(n);
+        return { ints, doubles, holes, byName, byNumber, byText, byObject, key, set: new Set(ints), empty: new Map(), emptySet: new Set(), weak: new WeakMap([[key, n]]),
+          literal: [1, 2, 3], tree: { list: [{ a: 1 }], b: "b" }, parsed: JSON.parse('{"p":[1,{"q":2}]}'), date: new Date(n * 1e9), bytes: new Uint8Array(ints), add: x => x + n };
+      }
+      function scale(list) {
+        let sum = 0.5;
+        for (let i = 0; i < list.length; i++) sum += list[i] * 1.5;
+        return sum;
+      }
+      function read(it) {
+        let sum = scale(it.ints) + scale(it.doubles) + scale(it.literal) + it.add(1) + it.key.sum + Point.origin.x;
+        for (const map of [it.byNumber, it.byText, it.byObject, it.empty]) {
+          for (const key of map.keys()) sum += map.get(key);
+          map.forEach(value => (sum += value));
+          sum += [...map].length + new Map(map).size + map.has(0.5) + map.has("x") + map.has(it) + map.values().next().done;
+        }
+        for (const set of [it.set, it.emptySet]) for (const value of set.union(set)) sum += value + set.has(value) + Array.from(set).length;
+        for (const list of [it.ints, it.doubles, it.holes, it.literal])
+          sum += list.slice().push({}) + [...list].push(0.5) + list.concat(list).length + list.toSorted().indexOf(2) + list.join().length + list.map(x => x).length + (Math.max(...list) || 0);
+        for (const object of [it.byName, it.tree, it.parsed, it.key]) {
+          for (const name in object) sum += name.length + Object.hasOwn(object, name);
+          sum += Object.keys({ ...object }).length + Object.entries(object).length + JSON.stringify(object).length + ("x" in Object.create(object));
+        }
+        return sum + it.byName["k" + 2] + it.weak.get(it.key) + it.date.getUTCMonth() + it.date.getDay() + it.bytes.subarray(1).buffer.byteLength + new WeakSet([it]).has(it);
+      }
+      const count = 500;
+      const items = Array.from({ length: count }, (_, n) => make(n));
+      const arrived = new Int32Array(count);
+      const threads = [0, 1, 2].map(() => new Thread(() => items.map((item, n) => {
+        Atomics.add(arrived, n, 1);
+        for (let spins = 0; spins < 20000 && Atomics.load(arrived, n) < 3; spins++);
+        return read(item);
+      }).join()));
+      const expected = Array.from({ length: count }, (_, n) => read(make(n))).join();
+      console.log(threads.every(thread => thread.join() === expected) && !expected.includes("NaN"));`,
+    "writes behind the store that publishes": `
+      const box = { list: null };
+      function publish(list) {
+        box.list = list; // shared
+      }
+      new Thread(() => {
+        const inner = [];
+        const outer = { inner };
+        const other = [];
+        inner.push(1);
+        publish(outer);
+        other.push(1);
+        inner.push(2); // shared
+        const again = [];
+        for (let i = 0; i < 2; i++) {
+          const fresh = [];
+          fresh.push(i);
+          again.push(i); // shared
+          publish([again, fresh]);
+        }
+      }).join();
+      console.log(box.list.length === 2); // shared`,
+    "a continuation on the thread that settles": `
+      const { promise, resolve } = Promise.withResolvers();
+      const log = [];
+      const own = [];
+      async function wait() {
+        const local = [];
+        await promise; // shared
+        local.push(1); // either
+        log.push(Thread.current.id); // shared
+      }
+      async function waitAtHome() {
+        await null;
+        own.push(1);
+      }
+      wait().then(() => // shared
+        log.push(Thread.current.id)); // shared
+      waitAtHome();
+      const thread = new Thread(() =>
+        resolve()); // shared
+      log.push(0); // shared
+      thread.join();
+      console.log(log.filter(id => id === thread.id).length === 2); // shared`,
+  };
+  test.each(Object.keys(programs))("%s", async name => {
+    expect(await analyze(programs[name])).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+});
+
+test.concurrent("a result that gets to untracked code is not shared while its thread fills it", async () => {
+  const program = `
+    import tracked from "node:path";
+    const path = new CustomEvent("", { detail: tracked }).detail; // either
+    function count(name) {
+      const counts = new Map(), early = [], inner = [];
+      const outer = { inner };
+      for (const part of path.normalize(name).split("/")) // either
+        counts.set(part, [counts.size]);
+      path.format({ early, outer }); // either
+      early.push(1); // shared
+      inner.push(1); // shared
+      return { counts, early, outer };
+    }
+    const threads = path.normalize("a/b c").split(" ").map(name => new Thread(count, name)); // either
+    const { counts } = new Thread(count, "d").join(); // either
+    path.format(counts); // either
+    counts.clear(); // shared
+    console.log(threads[0].join().counts.size === 2); // shared`;
+  expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: passed });
+});
+
+inBothModes("native code on a thread", flags => {
+  // With an object stored in a module, the library is not told apart from untracked code.
+  const patchesModule = `import path from "node:path"; path.kept = {};`;
+  const onThread = (expression: string, before = "") =>
+    analyze(`${before} new Thread(() => console.log(${expression})).join();`, ...flags);
+
+  test.each([
+    `{ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" }`,
+    `Object.prototype.hasOwnProperty.call(process, "nextTick")`,
+    `Object.getOwnPropertyDescriptor(process, "nextTick").enumerable`,
+    `Object.defineProperty(process, "nextTick", { enumerable: false }) === process`,
+    `delete process.finalization`,
+    `typeof Atomics.load(process, "nextTick") === "function"`,
+    `Object.values(console).length > 0`,
+    `Reflect.set({}, "Console", 1, console)`,
+  ])("is known to run the library for %s", async expression => {
+    // The check at run time aborts if the library is compiled for the main thread.
+    expect(await onThread(expression)).toMatchObject({ run: passed });
+  });
+
+  test("runs untracked code if it runs the library of a program that patches it", async () => {
+    const { untracked } = await onThread(`Object.values(console).length > 0`, patchesModule);
+    expect(untracked).toContainEqual(expect.stringContaining("a thread may run untracked code"));
+  });
+
+  test.each([`({ ...console }).log`, `Object.values(console).find(f => f === console.log)`])(
+    "is followed through %s",
+    async log => {
+      const { run } = await analyze(
+        `
+        const custom = { [Symbol.for("nodejs.util.inspect.custom")]: () => "true" };
+        new Thread(() => ${log}(custom)).join();`,
+        ...flags,
+      );
+      expect(run).toEqual(passed);
+    },
+  );
+
+  test.each([
+    `Bun.inspect({ [Symbol("data")]: [1] }).length > 0`,
+    `Bun.inspect({ toJSON: () => 1 }).length > 0`,
+    `process.cwd().length > 0`,
+    `Object.getOwnPropertyDescriptor({ a: console.log }, "a").enumerable`,
+    `Object.keys(Math).length === 0`,
+  ])("runs no untracked code for %s", async expression => {
+    expect(await onThread(expression, patchesModule)).toMatchObject({ untracked: [], run: passed });
+  });
+});
+
+test.concurrent("a function whose first operation is in a handler can be checked at run time", async () => {
+  const { run } = await analyze(`
+    globalThis.first = function (list) {
+      try {
+        throw list;
+      } catch ([value]) {
+        return value;
+      }
+    };
+    new Thread(() => {}).join();
+    console.log(globalThis.first([true]));`);
+  expect(run).toEqual(passed);
+});
+
+inBothModes("an error that nothing handles is printed", flags => {
+  const programs: Record<string, Program> = {
+    "with its getters": `
+      const log = [];
+      class Failure extends Error { get message() {
+        return log.push(1); // shared
+      } }
+      new Thread(() => void Promise.reject(new Failure())).join();`,
+    "with its getters on the main thread": `
+      const log = [];
+      new Thread(() =>
+        log.length).join(); // shared
+      throw { get message() { return log.push(1); } };`,
+    "with the iterator of a map": `
+      const log = [];
+      class Table extends Map { *[Symbol.iterator]() {
+        log.push(1); // shared
+      } }
+      new Thread(() => void Promise.reject(new Table([[1, 2]]))).join();`,
+    "with what it leads to": `
+      const list = [], box = { list };
+      const thread = new Thread(() => queueMicrotask(() => { throw { box }; }));
+      list.push(1); // shared
+      thread.join();`,
+    "if it is untracked": `
+      const list = [];
+      const thread = new Thread(reason => void Promise.reject(reason), new CustomEvent("", { detail: { list } }).detail);
+      list.push(1); // shared
+      thread.join();`,
+    "by the thread that made the promise": `
+      const box = { reject: null, isRejected: false };
+      const thread = new Thread(() => {
+        box.reject = Promise.withResolvers().reject;
+        while (!box.isRejected);
+      });
+      while (!box.reject);
+      const list = [];
+      box.reject({ inner: { list } });
+      list.push(1); // shared
+      box.isRejected = true;
+      thread.join();`,
+    "with what a thread has added to an error of the engine": `
+      new Thread(() => {
+        try {
+          null.x;
+        } catch (error) {
+          const list = (error.list = []);
+          setImmediate(() =>
+            list.push(1)); // shared
+          throw error;
+        }
+      });`,
+  };
+  test.each(Object.keys(programs))("%s", async name => {
+    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: { exitCode: 1 } });
+  });
+
+  // The second program is too much for the second attempt, so the switch changes nothing about it.
+  test.each([
+    ["the library", ``, flags.includes(apart)],
+    ["untracked code", `globalThis.kept = list; globalThis.kept.push(1);`, false],
+  ])("after the thread has ended only if the analysis needs that: beside %s", async (_, use, endsFirst) => {
+    const program = `
+      new Thread(() => {
+        const list = [];
+        ${use}
+        setInterval(() => list.push(1), 1);
+        const reason = {
+          get message() {
+            const length = list.length;
+            for (let i = 0; i < ${endsFirst ? 50 : 10_000} && list.length === length; i++) Bun.sleepSync(1);
+            return list.length === length ? "unchanged" : "changed";
+          },
+        };
+        AbortSignal.abort(reason).throwIfAborted();
+      });`;
+    expect((await analyze(program, ...flags)).run).toMatchObject({
+      stderr: expect.stringContaining(endsFirst ? "error: unchanged" : "error: changed"),
+      exitCode: 1,
+    });
+  });
+
+  test("by the library under --unhandled-rejections", async () => {
+    const program = `new Thread(() => void Promise.reject(1)).join();`;
+    // The check at run time fails if the library was compiled for the main thread alone.
+    const { run } = await analyze(program, "--compile-exec-argv=--unhandled-rejections=warn", ...flags);
+    expect(run).toMatchObject({ stderr: expect.stringContaining("UnhandledPromiseRejectionWarning"), exitCode: 0 });
+  });
+});
+
+test.concurrent("no object hides among the elements of a typed array or a built-in prototype", async () => {
+  const program = `
+    const missing = [][Date.now()];
+    const stores = [
+      (view, value) => (view.null = value),
+      (view, value) => (view[missing] = value),
+      (view, value) => (view[!missing] = value),
+      (view, value) => (view["FALSE".toLowerCase()] = value),
+      (view, value) => Object.assign(view, { null: value }),
+      (view, value) => Reflect.set({}, null, value, view),
+      (view, value) => Object.defineProperty(view, missing, { value, writable: true }),
+      (view, value) => value.length === 0 && view.__defineGetter__(null, () => value),
+      (view, value) => new (class extends Uint8Array { null = value; })(),
+      (view, value) => value.length === 0 && (Array.prototype[missing] = value),
+      (view, value) => value.length === 0 && (Uint8Array.prototype[missing] = value),
+    ];
+    const succeeds = (store, isReplaced) => {
+      const view = new Uint8Array(1);
+      for (let i = 0; i < 100; i++) store(isReplaced ? view : new Uint8Array(1), i);
+      try {
+        store(view, []);
+        return true;
+      } catch (error) {
+        return !(error instanceof TypeError);
+      }
+    };
+    console.log(new Thread(() => stores.findIndex(store => succeeds(store, false) || succeeds(store, true))).join());`;
+  expect((await analyze(program)).run).toEqual({ ...passed, stdout: "-1\n" });
+});

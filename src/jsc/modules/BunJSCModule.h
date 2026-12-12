@@ -2,6 +2,7 @@
 #include "_NativeModule.h"
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
+#include <JavaScriptCore/VMGroup.h>
 
 #include "ExceptionOr.h"
 #include "JavaScriptCore/CallData.h"
@@ -148,6 +149,7 @@ JSC_DEFINE_HOST_FUNCTION(functionStartRemoteDebugger,
 JSC_DECLARE_HOST_FUNCTION(functionDescribe);
 JSC_DEFINE_HOST_FUNCTION(functionDescribe, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    JSC::SharedCellLocker locker { JSC::objectToLock(callFrame->argument(0)) };
     VM& vm = globalObject->vm();
     if (callFrame->argumentCount() < 1)
         return JSValue::encode(jsUndefined());
@@ -163,6 +165,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDescribeArray, (JSGlobalObject * globalObject, 
     JSObject* object = dynamicDowncast<JSObject>(callFrame->argument(0));
     if (!object)
         return JSValue::encode(jsNontrivialString(vm, "<not object>"_s));
+    JSC::SharedCellLocker locker { object };
     return JSValue::encode(jsNontrivialString(
         vm, toString("<Butterfly: ", RawPointer(object->butterfly()), "; public length: ", object->getArrayLength(), "; vector length: ", object->getVectorLength(), ">")));
 }
@@ -707,6 +710,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSetTimeZone, (JSGlobalObject * globalObject, Ca
     return JSValue::encode(jsString(vm, timeZoneString));
 }
 
+extern "C" EncodedJSValue Bun__JSThreads__keepToThisThread(JSGlobalObject*, EncodedJSValue function);
+
 JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -812,7 +817,12 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
                 throwException(globalObject, scope, error.value());
                 return JSValue::encode({});
             });
-        promise->performPromiseThen(vm, globalObject, resolve, reject, afterOngoingPromiseCapability);
+        // Each thread has its own profiler.
+        JSValue onFulfilled = JSValue::decode(Bun__JSThreads__keepToThisThread(globalObject, JSValue::encode(resolve)));
+        RETURN_IF_EXCEPTION(throwScope, {});
+        JSValue onRejected = JSValue::decode(Bun__JSThreads__keepToThisThread(globalObject, JSValue::encode(reject)));
+        RETURN_IF_EXCEPTION(throwScope, {});
+        promise->performPromiseThen(vm, globalObject, onFulfilled, onRejected, afterOngoingPromiseCapability);
         RETURN_IF_EXCEPTION(throwScope, {});
         return JSValue::encode(afterOngoingPromiseCapability);
     }
@@ -883,6 +893,8 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
 
 JSC_DEFINE_HOST_FUNCTION(functionEstimateDirectMemoryUsageOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    // As for a heap snapshot: the native state of most classes is not under the lock of the cell.
+    JSC::StopOtherThreadsScope stopOtherThreads { globalObject->vm() };
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSValue value = callFrame->argument(0);
     if (value.isCell()) {

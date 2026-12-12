@@ -268,6 +268,7 @@ const nativeFiles = [
   "EventTarget.bind.ts",
   "InternalForTesting.cpp",
   "InternalModuleRegistry.cpp",
+  "InternalThreads.cpp",
   "IsolatedModuleCache.cpp",
   "JSCTestingHelpers.cpp",
   "JSInspectorProfiler.cpp",

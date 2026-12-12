@@ -9,11 +9,13 @@ function enabledHooksExist() {
 }
 
 function markHookEnabled() {
-  activeHooks += 1;
+  if (USES_THREADS) require("internal/threads").exclusively(() => activeHooks++);
+  else activeHooks += 1;
 }
 
 function markHookDisabled() {
-  if (activeHooks > 0) activeHooks -= 1;
+  if (USES_THREADS) require("internal/threads").exclusively(() => activeHooks > 0 && activeHooks--);
+  else if (activeHooks > 0) activeHooks -= 1;
 }
 
 // Node keeps owner_symbol here; net.ts writes it onto a server handle and

@@ -119,8 +119,9 @@ function set(frame: Frame | undefined) {
   $assert(assertValidFrame(frame));
   $debug("set", debugFormatContextValue(frame));
   if (IS_COMPILED_AHEAD_OF_TIME && !isTrackingEnabled && frame !== undefined) {
-    isTrackingEnabled = true;
+    // In this order: another thread that sees the variable goes on at once.
     setAsyncHooksEnabled(true);
+    isTrackingEnabled = true;
   }
   return $putInternalField($asyncContext, 0, frame);
 }
@@ -199,6 +200,11 @@ function mergeMasks(a: AsyncLocalStorage[] | undefined, b: AsyncLocalStorage[]):
   for (var i = 0, n = a.length; i < n; i++) $arrayPush(merged, a[i]);
   for (var i = 0, n = b.length; i < n; i++) $arrayPush(merged, b[i]);
   return merged;
+}
+
+function mask(frame: Frame, storage: AsyncLocalStorage) {
+  frame.masked = mergeMasks(frame.masked, [storage]);
+  frameMutations++;
 }
 
 // Node parity: dispose() is enterWith(previousStore), which on a fresh ALS
@@ -340,6 +346,7 @@ class AsyncLocalStorage<T = any> {
     // nodes; see Frame.masked.
     var top = get();
     if (top !== undefined && lookup(top, this) !== undefined) {
+      if (USES_THREADS) return require("internal/threads").exclusively(() => mask(top!, this));
       top.masked = mergeMasks(top.masked, [this]);
       frameMutations++;
     }
@@ -530,6 +537,11 @@ interface HookCallbacks {
   promiseResolve?(asyncId: number): void;
 }
 
+function removeTickInitHook(hooks: unknown[], hook: unknown) {
+  const idx = hooks.indexOf(hook);
+  if (idx !== -1) hooks.splice(idx, 1);
+}
+
 function createHook(hook: HookCallbacks) {
   validateObject(hook, "hook");
   const { init, before, after, destroy, promiseResolve } = hook;
@@ -557,6 +569,10 @@ function createHook(hook: HookCallbacks) {
           require("internal/process/next_tick_queue").whileHooked.push =
             require("internal/process/tick_ring").pushInsideNextTick;
         }
+        if (USES_THREADS) {
+          require("internal/process/thread_ticks").whileHooked.run =
+            require("internal/process/thread_ticks").runInitHooks;
+        }
         require("internal/async_hooks_tick").tickInitHooks.push(enabledInit);
       }
       if (before !== undefined || after !== undefined || destroy !== undefined || promiseResolve !== undefined) {
@@ -573,8 +589,11 @@ function createHook(hook: HookCallbacks) {
     disable() {
       if (enabledInit !== undefined) {
         const hooks = require("internal/async_hooks_tick").tickInitHooks;
-        const idx = hooks.indexOf(enabledInit);
-        if (idx !== -1) hooks.splice(idx, 1);
+        if (USES_THREADS) require("internal/threads").exclusively(() => removeTickInitHook(hooks, enabledInit));
+        else {
+          const idx = hooks.indexOf(enabledInit);
+          if (idx !== -1) hooks.splice(idx, 1);
+        }
         enabledInit = undefined;
       }
       if (this[kHookEnabled]) {

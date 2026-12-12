@@ -340,6 +340,58 @@ impl<T: ThreadSafeRefCounted> ThreadSafeRefCount<T> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
+// SharedRefCount
+// ──────────────────────────────────────────────────────────────────────────
+
+/// The count of `#[derive(SharedRefCounted)]`, for what JavaScript threads share. Without them it is
+/// not atomic, so like a `Cell` it is not for any other thread.
+pub struct SharedRefCount(Cell<u32>);
+
+impl SharedRefCount {
+    #[inline]
+    pub const fn init() -> Self {
+        Self(Cell::new(1))
+    }
+
+    #[inline]
+    fn if_atomic(&self) -> Option<&AtomicU32> {
+        if !bun_core::js_threads::enabled() {
+            return None;
+        }
+        core::hint::cold_path();
+        // SAFETY: threads are enabled before any is started, and from then on every access comes by here.
+        Some(unsafe { AtomicU32::from_ptr(self.0.as_ptr()) })
+    }
+
+    #[inline]
+    pub fn has_one_ref(&self) -> bool {
+        (self.if_atomic()).map_or_else(|| self.0.get(), |it| it.load(Ordering::Acquire)) == 1
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn increment(&self) {
+        match self.if_atomic() {
+            Some(count) => _ = count.fetch_add(1, Ordering::Relaxed),
+            None => self.0.update(|it| it + 1),
+        }
+    }
+
+    /// Whether it was the last ref.
+    ///
+    /// # Safety
+    /// The caller owns one.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn decrement(&self) -> bool {
+        match self.if_atomic() {
+            Some(count) => count.fetch_sub(1, Ordering::AcqRel) == 1,
+            None => self.0.replace(self.0.get() - 1) == 1,
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
 // CellRefCounted — lightweight intrusive refcount over a raw `Cell<u32>`
 // ──────────────────────────────────────────────────────────────────────────
 

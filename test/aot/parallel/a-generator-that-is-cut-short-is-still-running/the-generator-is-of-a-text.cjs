@@ -1,4 +1,5 @@
 // A generator of a text, and one of the program, whose run the time limit of a script cuts short: both count as running from then on, whoever has resumed them.
+// Under: --aot-testing=Threads: native code resumes the generator of a text
 const vm = require("node:vm"); const part = process.argv.length > 99 ? "x" : "";
 globalThis.spin = new Function("return function* spin() { globalThis.entered = true; for (let n = 0; n < 1e12; n++) if (n === -1) yield n; }" + part)();
 function* own() { globalThis.entered = true; for (let n = 0; n < 1e12; n++) if (n === -1) yield n; }

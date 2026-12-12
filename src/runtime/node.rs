@@ -123,6 +123,8 @@ pub(crate) mod node_http_parser;
 
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;
+// SAFETY: it only shares strings.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for mime_type::MIMEType {}
 
 #[path = "node/node_url_binding.rs"]
 pub(crate) mod node_url_binding;

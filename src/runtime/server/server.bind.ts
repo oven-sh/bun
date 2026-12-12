@@ -56,11 +56,17 @@ function server(name: string) {
         throws: true,
         length: 1,
       },
-      hostname: { getter: b.any.returning("string", "undefined"), cache: true, capability: "js", throws: true },
+      hostname: {
+        getter: b.any.returning("string", "undefined"),
+        cache: true,
+        capability: "js",
+        throws: true,
+        threads: "any",
+      },
       id: { getter: b.string.utf8, cache: true },
       pendingRequests: { getter: b.i32, pure: true },
       pendingWebSockets: { getter: b.i32, pure: true },
-      port: { getter: b.u16.optional },
+      port: { getter: b.u16.optional, threads: "any" },
       protocol: { getter: ServerProtocol },
       /** `publish(topic)` throws. `publish(topic, undefined)` sends the text "undefined". */
       publish: {
@@ -111,7 +117,7 @@ function server(name: string) {
         throws: true,
         length: 1,
       },
-      url: { getter: b.any.returning("URL"), cache: true, capability: "js", throws: true },
+      url: { getter: b.any.returning("URL"), cache: true, capability: "js", throws: true, threads: "any" },
       "@@dispose": { capability: "js" },
     },
   });

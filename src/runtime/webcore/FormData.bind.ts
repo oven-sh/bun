@@ -4,7 +4,7 @@ import { BlobOrBuildArtifact } from "./Blob.bind.ts";
 export default b.module({ rustPath: "crate::webcore::form_data" });
 
 const from_ = ["string", "buffer"] as const;
-const boundary = b.bytes({ from: from_ }).nullable;
+const boundary = b.bytes({ from: from_, shared: "copied" }).nullable;
 const parse = { returns: b.any, capability: "heap", throws: true } as const;
 
 /** Without a boundary, or with an empty one, the input is URL-encoded. A `Blob` that is a file is empty. */
@@ -35,6 +35,8 @@ const locked = { configurable: false, writable: false } as const;
 
 export const FormData = b.class({
   rustPath: "crate::webcore::DOMFormData",
+  threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSDOMWrapperType",
   outlivesFeature: true,
@@ -60,6 +62,8 @@ export const FormData = b.class({
 
 export const FormDataIterator = b.class({
   rustPath: "crate::webcore::FormDataIterator",
+  threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   className: "FormData Iterator",
   prototypeBase: "Iterator",

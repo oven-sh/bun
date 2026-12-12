@@ -47,6 +47,11 @@ there on has to be harmless to any page, and `orphans::hold` can fail for any or
 A page that a thread fills in one go becomes an orphan, so that it can be released while that thread sleeps. The thread
 takes it back if it frees in it.
 
+After `mi_thread_share_slabs`, a thread adopts an orphan for each of its first blocks and leaves it again at once. So a
+thousand threads with a few blocks of each size fill the same slabs. Hardened builds take those blocks, and the first ones in
+each permanent heap, from one thread record that all use in turn (`commons.rs`). It has a shard in each heap like any other
+thread, so heaps share nothing.
+
 ## Giving memory back
 
 The scavenger's thread purges slices that stay free, within `purge_delay`. A thread that is about to block calls
@@ -63,6 +68,15 @@ Mapping over part of an arena is no substitute: the old pages stay in their VM o
 
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
+
+## Huge pages
+
+On Linux, while an exclusive arena (the heap of a compiled program) grows beyond `huge_pages_from`, the scavenger faults in
+4 to 32 MiB of huge pages in front of it. They count as dirty slices, and are purged a second after the growth stops. The option is
+off (0) until the program starts a `Thread`.
+
+Only the page that is being faulted in has `MADV_HUGEPAGE`. So a thread that allocates never waits for the system to compact
+memory (it takes small pages if the scavenger is behind), and `khugepaged` does not fill purged holes again.
 
 ## Running out of address space
 
@@ -96,7 +110,8 @@ divided into groups of 4 MiB, and a group belongs to one heap and size for good.
 
 ## Locks
 
-No fast path takes one. `thread::fork` has all of them in the order in which they nest. The first allocation of
+No fast path takes one. `thread::fork` has all of them in the order in which they nest, but for that of the
+commons, which a child starts anew. The first allocation of
 the process registers its handlers, so no other thread may `fork` during that one.
 
 ## `unsafe`

@@ -94,6 +94,14 @@ impl HotMap {
         });
     }
 
+    pub fn remove_entry_of(&self, ptr: *const ()) {
+        self._map.with_mut(|map| {
+            if let Some(i) = (map.values().iter()).position(|entry| core::ptr::eq(entry.ptr, ptr)) {
+                map.swap_remove_at(i);
+            }
+        });
+    }
+
     pub fn remove(&self, key: &[u8]) {
         // The map owns the Box<[u8]> key and `swap_remove` drops it. The
         // aliasing assert below means the caller must not pass the map's own
@@ -238,7 +246,6 @@ pub struct RareData {
     pub s3_default_client: JsCell<Strong>,
     /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
     pub node_quic_callbacks: JsCell<Strong>,
-    default_csrf_secret: OnceCell<[u8; 16]>,
 
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
     pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
@@ -248,7 +255,7 @@ pub struct RareData {
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
-    spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
+    pub(crate) spawn_sync_event_loop_: JsCell<Option<std::rc::Rc<SpawnSyncEventLoop>>>,
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
@@ -285,10 +292,9 @@ impl RareData {
             websocket_inflate_scratch: JsCell::new(None),
             s3_default_client: JsCell::new(Strong::empty()),
             node_quic_callbacks: JsCell::new(Strong::empty()),
-            default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
-            spawn_sync_event_loop_: OnceCell::new(),
+            spawn_sync_event_loop_: JsCell::new(None),
             path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
             last_base_url: Default::default(),
@@ -454,8 +460,10 @@ impl ProxyEnvSlots {
     /// the `ProxyEnvStorage` lock, like the setter.
     pub(crate) fn restore(&mut self, map: &mut bun_dotenv::Map, snapshot: &ProxyEnvSnapshot) {
         self.0 = Default::default();
-        for (key, value) in &snapshot.entries {
+        for (key, value) in snapshot.entries.iter() {
             match value {
+                // Threads share the map until they write to it.
+                _ if map.get(key) == value.as_deref() => {}
                 Some(value) => bun_core::handle_oom(map.put(key, value)),
                 None => map.remove(key),
             }
@@ -468,13 +476,15 @@ impl ProxyEnvSlots {
 /// per-VM env map, which seeds every later global's `process.env`, so
 /// `--isolate` restores them from this between files.
 pub struct ProxyEnvSnapshot {
-    entries: [(&'static [u8], Option<Box<[u8]>>); PROXY_ENV_KEYS.len()],
+    entries: Box<[(&'static [u8], Option<Box<[u8]>>); PROXY_ENV_KEYS.len()]>,
 }
 
 impl ProxyEnvSnapshot {
+    // In the test runner's frame, the unused word of a `None` would keep the first global alive.
+    #[inline(never)]
     pub fn capture(map: &bun_dotenv::Map) -> Self {
         Self {
-            entries: PROXY_ENV_KEYS.map(|key| (key, map.get(key).map(Box::from))),
+            entries: Box::new(PROXY_ENV_KEYS.map(|key| (key, map.get(key).map(Box::from)))),
         }
     }
 }
@@ -761,14 +771,6 @@ impl RareData {
         }
     }
 
-    pub fn default_csrf_secret(&self) -> &[u8] {
-        self.default_csrf_secret.get_or_init(|| {
-            let mut secret = [0u8; 16];
-            bun_boringssl::rand_bytes(&mut secret);
-            secret
-        })
-    }
-
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
         self.tls_default_ciphers.get().as_deref()
     }
@@ -820,13 +822,17 @@ impl RareData {
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.
-    pub fn spawn_sync_event_loop(&self, vm: &VirtualMachine) -> Option<&SpawnSyncEventLoop> {
+    /// Another Thread of the VM can replace the cached one during a call.
+    pub fn spawn_sync_event_loop(
+        &self,
+        vm: &VirtualMachine,
+    ) -> Option<std::rc::Rc<SpawnSyncEventLoop>> {
         if self.spawn_sync_event_loop_.get().is_none() {
-            // SAFETY: `self` keeps it, and is dropped with the VM.
+            // SAFETY: only `self`, which is dropped with the VM, and a running call keep it.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
-            let _ = self.spawn_sync_event_loop_.set(el);
+            self.spawn_sync_event_loop_.set(Some(el));
         }
-        self.spawn_sync_event_loop_.get().map(|el| &**el)
+        self.spawn_sync_event_loop_.get().clone()
     }
 
     // ── watch-mode listen sockets ─────────────────────────────────────────
@@ -842,8 +848,12 @@ impl RareData {
     }
 
     // ── socket groups: lazy init ──────────────────────────────────────────
+    pub(crate) fn current_ipc_group(&self) -> &uws::SocketGroup {
+        let of_thread = crate::js_threads::seats::socket_groups();
+        of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1)
+    }
     pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
-        lazy_group(&self.spawn_ipc_group, loop_, None, core::ptr::null_mut())
+        lazy_group(self.current_ipc_group(), loop_, None, core::ptr::null_mut())
     }
     pub fn test_parallel_ipc_group(
         &self,
@@ -972,15 +982,14 @@ extern "C" fn Bun__Process__getStdinFdType(vm: &VirtualMachine, fd: i32) -> Stdi
 pub(crate) fn set_tls_default_ciphers(heap: &JsHeap<'_>, ciphers: &[u8]) {
     // SAFETY: only the VM is taken from it.
     let global_this = unsafe { heap.global() };
-    global_this
-        .bun_vm()
-        .rare_data()
-        .set_tls_default_ciphers(ciphers);
+    let vm = global_this.bun_vm();
+    vm.change_realm_settings(|| vm.rare_data().set_tls_default_ciphers(ciphers));
 }
 
 pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
     // SAFETY: only the VM is taken from it.
     let global_this = unsafe { heap.global() };
+    global_this.bun_vm().take_realm_settings();
     let rare = global_this.bun_vm().rare_data();
     match rare.tls_default_ciphers() {
         Some(c) => c,
@@ -989,16 +998,15 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 }
 
 pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
-    VirtualMachine::get().tls_default_ca()
+    let vm = VirtualMachine::get();
+    vm.take_realm_settings();
+    vm.tls_default_ca()
 }
 
 pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
-    VirtualMachine::get().rare_data().set_tls_default_ca(
-        certs
-            .into_iter()
-            .map(|cert| cert.into_vec().into())
-            .collect(),
-    );
+    let certs = certs.into_iter().map(|it| it.into_vec().into()).collect();
+    let vm = VirtualMachine::get();
+    vm.change_realm_settings(|| vm.rare_data().set_tls_default_ca(certs));
 }
 
 // ──────────────────────────────────────────────────────────────────────────

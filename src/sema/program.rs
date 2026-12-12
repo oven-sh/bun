@@ -21,6 +21,7 @@ mod late_parse;
 mod projects;
 mod retire;
 pub mod surface;
+mod thread_declarations;
 mod trim;
 
 use self::ambient_patterns::{AmbientPattern, PatternAugmentation};
@@ -32,6 +33,7 @@ pub use self::code_load::CompileInputs;
 pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
+pub use self::thread_declarations::THREAD_DECLARATIONS_PATH;
 pub use self::trim::Reparser;
 
 use self::code_load::{
@@ -1105,6 +1107,8 @@ pub struct Files<'s> {
     pub arrays_have_numeric_members: bool,
     /// `note_types_that_program_leads_to`
     leads_to_bun_types: bool,
+    /// `merge_thread_declarations`
+    has_thread_declarations: bool,
     /// See `declarations_of_first_clone`.
     declarations_of_first_clone: ArenaHashMap<'s, Sym, usize>,
     /// What the content mappers' failures and responses add to `GetProgramDiagnostics`.
@@ -8073,6 +8077,7 @@ impl<'s> Files<'s> {
             global_types: &[],
             arrays_have_numeric_members: false,
             leads_to_bun_types: false,
+            has_thread_declarations: false,
             program_errors: session.keep(program_errors),
             content_mapper_errors: session.keep(closed_mapping),
             include_errors: session.keep(include_errors),
@@ -9521,8 +9526,9 @@ impl<'s> Files<'s> {
         // modules are globally visible; then the global augmentations of modules.
         let passes =
             (declaring.iter().map(|&id| (id, false))).chain(declaring.iter().map(|&id| (id, true)));
+        let of_threads = self.by_path.get(THREAD_DECLARATIONS_PATH);
         for (id, augmentations) in passes {
-            if Some(id) == last_resort {
+            if Some(id) == last_resort || Some(id) == of_threads {
                 continue;
             }
             let file = id.idx();
@@ -9600,6 +9606,9 @@ impl<'s> Files<'s> {
                 };
                 self.globals.insert(name, merged);
             }
+        }
+        if let Some(id) = of_threads {
+            self.merge_thread_declarations(id);
         }
         if let Some(id) = last_resort {
             let bound = self.bound(id);

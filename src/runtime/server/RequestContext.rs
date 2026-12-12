@@ -296,9 +296,9 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 }
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
-/// Worker prints it like the main thread does. Its own handler ends the Worker.
+/// Worker or a `Thread` prints it like the main thread does. Its own handler would end it.
 fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
-    if vm.worker_ref().is_some() {
+    if vm.worker_ref().is_some() || vm.is_js_thread() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
         (vm.on_unhandled_rejection.get())(vm, global, value);
@@ -519,6 +519,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
+    #[inline]
+    pub(crate) fn take_cookies(&self) -> Option<CookieMapRef> {
+        let request = jsc::js_threads::enabled().then(|| self.request()).flatten();
+        let _locker = request.map(|it| it.head_lock.lock());
+        self.cookies.replace(None)
+    }
+
     pub(crate) fn set_cookies(&self, cookie_map: CookieMapRef) {
         drop(self.cookies.replace(Some(cookie_map)));
     }
@@ -620,6 +627,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     fn render_missing_invalid_response(&self, value: JSValue) {
+        if let Some(server) = self.try_server()
+            && let global = server.global_this()
+            && let Err(error) = crate::webcore::body::refuse_if_of_another_thread(global, value)
+        {
+            return self.run_error_handler(global.take_error(error));
+        }
         let inspect_error = self
             .try_server()
             .and_then(|server| print_invalid_response_error(server.global_this(), value));
@@ -1389,7 +1402,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if let Some(request) = this.request() {
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             this.request_weakref.set(request::WeakRef::EMPTY);
         }
         // if signal is not aborted, abort the signal
@@ -1471,12 +1484,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // The stream ref itself is errored and released by `end_request_streaming()` below.
         self.detach_request_body_producer();
 
-        drop(self.cookies.replace(None));
-
         if let Some(request) = self.request() {
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             self.request_weakref.set(request::WeakRef::EMPTY);
         }
+
+        drop(self.cookies.replace(None));
 
         // if signal is not aborted, abort the signal
         if let Some(signal) = self.signal.take()
@@ -3459,13 +3472,18 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let blob = self.blob.get();
         let mut needs_content_range = self.flags.needs_content_range();
 
-        let (content_type, needs_content_type) =
-            get_content_type(response.get_init_headers(), blob);
-        let mut has_content_disposition = false;
+        let headers = response.get_init_headers();
+        let given_type = headers.and_then(|it| it.fast_get(jsc::HTTPHeaderName::ContentType));
+        let inferred_type = given_type.is_none().then(|| infer_content_type(blob));
+        let needs_file_name = matches!(blob, AnyBlob::Blob(_))
+            && !headers.is_some_and(|it| it.fast_has(jsc::HTTPHeaderName::ContentDisposition))
+            && (given_type.map(|it| MimeType::init(it.slice()).category))
+                .or_else(|| inferred_type.as_ref().map(|it| it.category))
+                .is_some_and(|it| it.autoset_filename());
         let mut has_content_range = false;
         if let Some(headers_) = response.swap_init_headers() {
-            has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
-            has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
+            has_content_range =
+                needs_content_range && headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
             // For .slice()-driven ranges, only promote to 206 if the user
             // also set Content-Range (preserves the old contract). For an
             // incoming Range: header (sendfile.total > 0) we always 206.
@@ -3483,7 +3501,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             self.do_write_status(status);
         }
 
-        if let Some(cookies) = self.cookies.replace(None) {
+        if let Some(cookies) = self.take_cookies() {
             let server = self.server();
             let global_this = server.global_this();
             let resp = self.resp.get().expect("infallible: resp bound");
@@ -3497,7 +3515,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
         let blob = self.blob.get();
 
-        if needs_content_type
+        if let Some(content_type) = inferred_type
             // do not insert the content type if it is the fallback value
             // we may not know the content-type when streaming
             // `OTHER` is a `const` with no stable address, so compare the bytes.
@@ -3520,7 +3538,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // automatically include the filename when:
         // 1. Bun.file("foo")
         // 2. The content-disposition header is not present
-        if !has_content_disposition && content_type.category.autoset_filename() {
+        if needs_file_name {
             if let Some(filename) = blob.get_file_name() {
                 let basename = bun_paths::basename(&filename);
                 if !basename.is_empty() {
@@ -4310,32 +4328,18 @@ fn is_qdtext(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
 }
 
-fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
-    let mut needs_content_type = true;
-
-    let content_type: MimeType = 'brk: {
-        if let Some(headers_) = headers {
-            if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
-                needs_content_type = false;
-
-                break 'brk MimeType::init(content.slice());
-            }
-        }
-
-        if !blob.content_type().is_empty() {
-            MimeType::init(blob.content_type())
-        } else if let Some(content) = bun_http_types::MimeType::sniff(blob.slice()) {
-            content
-        } else if blob.was_string() {
-            bun_http_types::MimeType::TEXT
-            // TODO: should we get the mime type off of the Blob.Store if it exists?
-            // A little wary of doing this right now due to causing some breaking change
-        } else {
-            bun_http_types::MimeType::OTHER
-        }
-    };
-
-    (content_type, needs_content_type)
+fn infer_content_type(blob: &AnyBlob) -> MimeType {
+    if !blob.content_type().is_empty() {
+        MimeType::init(blob.content_type())
+    } else if let Some(content) = bun_http_types::MimeType::sniff(blob.slice()) {
+        content
+    } else if blob.was_string() {
+        bun_http_types::MimeType::TEXT
+        // TODO: should we get the mime type off of the Blob.Store if it exists?
+        // A little wary of doing this right now due to causing some breaking change
+    } else {
+        bun_http_types::MimeType::OTHER
+    }
 }
 
 static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");

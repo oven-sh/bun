@@ -123,9 +123,9 @@ function printEnvTrace(kind: EnvOpKind, key: string | null): void {
       // proxy trap, and the Error line); widen the limit so the user still
       // sees `Error.stackTraceLimit` real frames.
       const limit = Error.stackTraceLimit;
-      Error.stackTraceLimit = limit + 3;
+      if (!USES_THREADS) Error.stackTraceLimit = limit + 3;
       const stack = new Error().stack!.split("\n");
-      Error.stackTraceLimit = limit;
+      if (!USES_THREADS) Error.stackTraceLimit = limit;
       // stack[0] = "Error", [1] = printEnvTrace, [2] = the proxy trap.
       let corrected = false;
       for (let i = 3; i < stack.length; i++) {

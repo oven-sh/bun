@@ -6,6 +6,7 @@
 #include "../V8HandleScope.h"
 #include "../V8Data.h"
 #include "../V8Name.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/GetterSetter.h>
@@ -55,6 +56,8 @@ static JSC::JSValue invokeAccessor(
     AccessorNameSetterCallback setter,
     JSC::JSValue newValue)
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "A native addon"_s)) [[unlikely]]
+        return {};
     auto* zigGlobal = uncheckedDowncast<Zig::GlobalObject>(globalObject);
     auto* isolate = zigGlobal->V8GlobalInternals()->isolate();
     auto& vm = JSC::getVM(globalObject);

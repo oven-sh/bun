@@ -71,7 +71,9 @@ pub fn is_message_report(kind: ExplainSet) -> bool {
 }
 
 pub(super) fn has_line_label(kind: ExplainSet) -> bool {
-    kind.intersects(ExplainSet::RUNTIME_USE | ExplainSet::ALLOCATIONS | ExplainSet::FORMS)
+    kind.intersects(
+        ExplainSet::RUNTIME_USE | ExplainSet::ALLOCATIONS | ExplainSet::SHARING | ExplainSet::FORMS,
+    )
 }
 
 pub fn write_lines<'m>(

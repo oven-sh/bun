@@ -37,6 +37,14 @@ if (what === "limit") {
   let cells = 0;
   for (let cell = head; cell; cell = cell.next) cells++;
   console.log("kept", cells);
+} else if (what === "idle") {
+  const { promise, resolve } = Promise.withResolvers<string>();
+  const registry = new FinalizationRegistry<string>(resolve);
+  for (let i = 0; i < 100; i++) registry.register({}, "finalized");
+  const keepsAlive = setTimeout(() => registry.unregister(promise), 1_000_000);
+  Bun.gc(false);
+  console.log(await promise);
+  clearTimeout(keepsAlive);
 } else if (what === "worker") {
   try {
     new Worker(new URL(import.meta.url));
@@ -60,9 +68,10 @@ const underLimit = (executable: string) => [
   executable,
 ];
 
-const folder = tempDir("aot-no-thread", { "program.ts": program });
-const executable = join(String(folder), "program");
-const ask = async (what: string) => {
+const startsThread = `try { new Thread(() => {}); } catch (error) { console.log((error as Error).name); }\n`;
+const folder = tempDir("aot-no-thread", { "program.ts": program, "threads.ts": startsThread + program });
+const ask = async (what: string, name = "program") => {
+  const executable = join(String(folder), name);
   const { stdout, stderr, exitCode } = await runCommand(withoutCoreDump(underLimit(executable)), String(folder), {
     ...bunEnv,
     ...(!locksEnvironment && { BUN_CRASH_REPORT_URL: "" }),
@@ -124,6 +133,15 @@ describe.skipIf(!canAsk)("a compiled program that can start no thread", () => {
     },
     120_000,
   );
+
+  test.skipIf(!isBound)("new Thread() throws, and the program goes on to collect by itself", async () => {
+    const build = [bunExe(), "build", "--compile", "--aot", "threads.ts", "--outfile", "threads"];
+    expect(await runCommand(build, String(folder), bunEnv)).toMatchObject({ exitCode: 0 });
+    const prints = (line: string) => ({ stdout: `RangeError\n${line}\nthe end\n`, exitCode: 0, lines: [] });
+    expect(await ask("collections", "threads")).toEqual(prints("made and collected 7999999 64000"));
+    expect(await ask("awaited collections of many objects", "threads")).toEqual(prints("kept 4000000"));
+    expect(await ask("idle", "threads")).toEqual(prints("finalized"));
+  });
 
   test.skipIf(!isBound)(
     "new Worker() throws",

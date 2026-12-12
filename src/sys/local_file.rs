@@ -1,0 +1,75 @@
+//! Tells whether a file can be used without waiting for anything but a disk. `stat()` does not do:
+//! it waits for the server of a FUSE or network file system, and `/proc/kmsg` is a regular file.
+
+use core::mem::MaybeUninit;
+
+use bun_core::ZStr;
+use rustix::fs::{AtFlags, FileType, ResolveFlags, Statx, StatxFlags};
+
+use crate::{Fd, File, O, linux_syscall};
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Mount(u64, u32, u32);
+
+/// An `O_PATH` descriptor, if the kernel need not ask the file system.
+pub fn find_in_cache(path: &ZStr) -> Option<File> {
+    let flags = O::PATH | O::CLOEXEC;
+    let fd = linux_syscall::openat2(Fd::cwd(), path, flags, 0, ResolveFlags::CACHED).ok()?;
+    Some(File::from_fd(fd))
+}
+
+/// Does not ask the file system either.
+pub fn mount_and_size_if_regular(fd: Fd) -> Option<(Mount, u64)> {
+    // rustix leaves this bit out.
+    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+    if linux_syscall::is_android_kernel() {
+        return None;
+    }
+    let flags = (AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC).bits();
+    let mask = (StatxFlags::TYPE | StatxFlags::SIZE).bits() | STATX_MNT_ID_UNIQUE;
+    let mut status = MaybeUninit::<Statx>::zeroed();
+    // SAFETY: a C string, and the kernel's struct, which only has integers.
+    let status = unsafe {
+        if libc::syscall(
+            libc::SYS_statx,
+            fd.native(),
+            c"".as_ptr(),
+            flags,
+            mask,
+            status.as_mut_ptr(),
+        ) != 0
+        {
+            return None;
+        }
+        status.assume_init()
+    };
+    let mount = Mount(
+        status.stx_mnt_id,
+        status.stx_dev_major,
+        status.stx_dev_minor,
+    );
+    (FileType::from_raw_mode(status.stx_mode.into()) == FileType::RegularFile)
+        .then_some((mount, status.stx_size))
+}
+
+/// This one asks. The answer holds for the whole [`Mount`].
+pub fn is_on_local_file_system(fd: Fd) -> bool {
+    const BTRFS: u32 = 0x9123_683e;
+    const EXT: u32 = 0xef53;
+    const F2FS: u32 = 0xf2f5_2010;
+    const OVERLAY: u32 = 0x794c_7630;
+    const TMPFS: u32 = 0x0102_1994;
+    const XFS: u32 = 0x5846_5342;
+    const ZFS: u32 = 0x2fc1_2fc1;
+    rustix::fs::fstatfs(fd.as_borrowed_fd())
+        .is_ok_and(|it| [BTRFS, EXT, F2FS, OVERLAY, TMPFS, XFS, ZFS].contains(&(it.f_type as u32)))
+}
+
+/// The same file, whatever has its name by now. Fails instead of waiting for the holder of a lease.
+pub fn reopen_for_reading(found: &File) -> Option<File> {
+    let path = format!("/proc/self/fd/{}\0", found.fd().native());
+    let path = ZStr::from_slice_with_nul(path.as_bytes());
+    let fd =
+        linux_syscall::openat(Fd::cwd(), path, O::RDONLY | O::NONBLOCK | O::CLOEXEC, 0).ok()?;
+    Some(File::from_fd(fd))
+}

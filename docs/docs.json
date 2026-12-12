@@ -132,7 +132,7 @@
           {
             "group": "Concurrency",
             "icon": "split",
-            "pages": ["/runtime/workers", "/runtime/module-graph"]
+            "pages": ["/runtime/workers", "/runtime/threads", "/runtime/module-graph"]
           },
           {
             "group": "Process & System",

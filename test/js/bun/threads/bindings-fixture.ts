@@ -1,0 +1,570 @@
+import { cc } from "bun:ffi";
+import { estimateShallowMemoryUsageOf, profile } from "bun:jsc";
+import { Database } from "bun:sqlite";
+import { mock, vi } from "bun:test";
+import assert from "node:assert/strict";
+import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { openSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { StringDecoder } from "node:string_decoder";
+import { ReadStream } from "node:tty";
+import { MIMEType, isDeepStrictEqual } from "node:util";
+import vm from "node:vm";
+
+const THREADS = 4;
+const STEPS = Number(process.env.STEPS ?? 300);
+
+/** Runs `fn` on several threads, which all start at the same moment. */
+function race<T>(fn: (thread: number) => T): T[] {
+  const gate = { arrived: 0 };
+  return Array.from(
+    { length: THREADS },
+    (_, thread) =>
+      new Thread(() => {
+        Atomics.add(gate, "arrived", 1);
+        Atomics.notify(gate, "arrived");
+        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS;) Atomics.wait(gate, "arrived", seen);
+        return fn(thread);
+      }),
+  ).map(it => it.join());
+}
+
+function repeat(fn: (thread: number, step: number) => unknown) {
+  race(thread => {
+    for (let step = 0; step < STEPS; step++) fn(thread, step);
+  });
+}
+
+/** One thread calls `change` for as long as the others call `read`. */
+function whileChanging(change: (step: number) => unknown, read: () => unknown) {
+  const readers = { left: THREADS - 1 };
+  race(thread => {
+    if (thread === 0) {
+      for (let step = 0; Atomics.load(readers, "left"); step++) change(step);
+      return;
+    }
+    try {
+      for (let step = 0; step < STEPS; step++) read();
+    } finally {
+      Atomics.sub(readers, "left", 1);
+    }
+  });
+}
+
+function refusedElsewhere(...uses: (() => unknown)[]) {
+  new Thread(() => {
+    for (const use of uses) assert.throws(use, ConcurrentAccessError, String(use));
+  }).join();
+}
+
+async function collectUntil(isDone: () => boolean) {
+  for (let collections = 0; !isDone(); collections++) {
+    assert.ok(collections < 1000, String(isDone));
+    Bun.gc(true);
+    await new Promise(setImmediate);
+  }
+}
+
+/** An object and an array whose storage `change` keeps replacing. Every property holds its own name. */
+function shifting() {
+  const object: Record<string, string> = {};
+  const array: unknown[] = [];
+  function change(step: number) {
+    const name = "k" + (step % 40);
+    if (step % 80 < 40) object[name] = name;
+    else delete object[name];
+    if (step % 50 === 49) array.length = 0;
+    else if (step % 7 === 6) array.shift();
+    else array.push(step % 50 < 20 ? 1 : step % 50 < 35 ? 1.5 : "s");
+  }
+  return { object, array, change };
+}
+
+const cases: Record<string, () => unknown> = {
+  "classes are made once"() {
+    const seen = race(() =>
+      [new URL("a:b"), new Headers().keys(), new FormData(), new URLSearchParams().keys()].map(Object.getPrototypeOf),
+    );
+    for (const prototypes of seen) prototypes.forEach((it, i) => assert.equal(it, seen[0][i]));
+  },
+
+  "URL and its searchParams"() {
+    const url = new URL("https://example.com/");
+    repeat((thread, step) => {
+      url.searchParams.append("t" + thread, String(step));
+      if (step % 20 === 0) url.pathname = "/p" + thread;
+      if (step % 20 === 0) assert.match(url.href, /^https:\/\/example\.com\/p\d\?t\d=/);
+    });
+    assert.equal(new URL(url.href).searchParams.size, THREADS * STEPS);
+  },
+
+  "Headers"() {
+    const headers = new Headers({ "content-type": "text/0" });
+    repeat((thread, step) => {
+      headers.append("x-all", "v");
+      headers.set("content-type", "text/" + step);
+      headers[step % 2 ? "delete" : "set"]("x-" + thread, "v");
+      assert.match(new Response("", { headers }).headers.get("content-type")!, /^text\/\d+$/);
+      for (const [name] of headers) assert.match(name, /^(x-|content-type)/);
+    });
+    assert.equal(headers.get("x-all")!.split(", ").length, THREADS * STEPS);
+  },
+
+  async "Headers that change while they are sent"() {
+    using server = Bun.serve({ port: 0, fetch: request => new Response(request.headers.get("x-a")) });
+    const headers = new Headers({ "x-a": "a" });
+    const control = { stop: false };
+    const writer = new Thread(() => {
+      for (let step = 0; !Atomics.load(control, "stop"); step++) {
+        headers.set("x-a", Buffer.alloc(1 + (step % 500), "a").toString());
+        headers[step % 16 < 8 ? "set" : "delete"]("x-" + (step % 8), "v");
+      }
+    });
+    try {
+      for (let step = 0; step < STEPS / 10; step++)
+        assert.match(await (await fetch(server.url, { headers })).text(), /^a+$/);
+    } finally {
+      Atomics.store(control, "stop", true);
+    }
+    await writer.asyncJoin();
+  },
+
+  "one iterator gives each entry once"() {
+    const entries = Array.from({ length: STEPS * 5 }, (_, i): [string, string] => ["k" + i, "v"]);
+    for (const Collection of [URLSearchParams, Headers, Bun.CookieMap]) {
+      const iterator = new Collection(entries).keys();
+      const keys = race(() => [...iterator]).flat();
+      assert.deepEqual([keys.length, new Set(keys).size], [entries.length, entries.length]);
+    }
+  },
+
+  "FormData and cookies"() {
+    const form = new FormData();
+    const cookies = new Bun.CookieMap();
+    const cookie = new Bun.Cookie("shared", "v0");
+    cookies.set(cookie);
+    repeat((thread, step) => {
+      form.append("k", "v");
+      cookie.value = "v" + step;
+      cookies.set("t" + thread, "v" + step);
+      for (const header of cookies.toSetCookieHeaders()) assert.match(header, /^\w+=v\d+;/);
+    });
+    assert.deepEqual([form.getAll("k").length, cookies.size], [THREADS * STEPS, THREADS + 1]);
+  },
+
+  async "FormData that changes while it is encoded"() {
+    const form = new FormData();
+    const parsed: ReturnType<Response["formData"]>[] = [];
+    whileChanging(
+      step => {
+        const name = "k" + (step % 5);
+        if (step % 10 < 5) form.set(name, step % 2 ? name : new Blob([name]));
+        else form.delete(name);
+      },
+      () => parsed.push(new Response(form).formData()),
+    );
+    for (const copy of await Promise.all(parsed))
+      for (const [name, value] of copy.entries()) assert.equal(await new Response(value).text(), name);
+  },
+
+  "hashes and ciphers"() {
+    const key = Buffer.alloc(16);
+    const [hash, hmac, cipher] = [createHash("sha1"), createHmac("sha1", key), createCipheriv("aes-128-cbc", key, key)];
+    repeat(() => [hash, hmac, cipher].map(it => it.update("aaaaaaa")) && hash.copy().digest());
+    const all = Buffer.alloc(THREADS * STEPS * 7, "a");
+    const serial = createCipheriv("aes-128-cbc", key, key);
+    serial.update(all);
+    assert.deepEqual(
+      [hash.digest(), hmac.digest(), cipher.final()],
+      [createHash("sha1").update(all).digest(), createHmac("sha1", key).update(all).digest(), serial.final()],
+    );
+  },
+
+  async "crypto.subtle"() {
+    const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sign = async () => Buffer.from(await crypto.subtle.sign("HMAC", key, new Uint8Array(1000))).toString("hex");
+    const expected = await sign();
+    for (let round = 0; round < 2; round++) {
+      const results = await Promise.all(race(() => Promise.all(Array.from({ length: 10 }, sign))));
+      assert.deepEqual(new Set(results.flat()), new Set([expected]));
+    }
+  },
+
+  "StringDecoder and MIMEType"() {
+    const decoder = new StringDecoder();
+    const type = new MIMEType("a/b");
+    repeat((thread, step) => {
+      decoder.write(Buffer.from("😀😀").subarray(step % 4, 4 + thread));
+      type.subtype = "s" + step;
+      type.params.set("t" + thread, "v");
+      assert.match(String(type), /^a\/s\d+(;t\d=v)+$/);
+    });
+  },
+
+  "bytes that change while they are decoded"() {
+    const bytes = Buffer.alloc(3000, "a");
+    whileChanging(
+      step => bytes.fill(step % 2 ? "€" : "a"),
+      () => {
+        for (const text of [bytes.toString(), new StringDecoder().end(bytes), new TextDecoder().decode(bytes)])
+          assert.match(text, /^[a€�]+$/);
+      },
+    );
+  },
+
+  "structuredClone of what is changing"() {
+    const { object, array, change } = shifting();
+    whileChanging(change, () => {
+      // An Error takes the clone through the serializer.
+      for (const copy of [structuredClone({ object, array }), structuredClone({ object, array, e: new Error() })]) {
+        for (const name in copy.object) assert.equal(copy.object[name], name);
+        copy.array.forEach(it => assert.ok(it === 1 || it === 1.5 || it === "s"));
+      }
+    });
+  },
+
+  "inspect, deepEquals and conversions of what is changing"() {
+    const { object, array, change } = shifting();
+    whileChanging(change, () => {
+      for (const [, name, value] of Bun.inspect(object).matchAll(/(k\d+): "(.*?)"/g)) assert.equal(value, name);
+      for (const [name, value] of new URLSearchParams(object)) assert.ok(value === name || value === "undefined");
+      Bun.inspect(array);
+      Bun.deepEquals([object, array], [{ ...object }, [...array]]);
+      isDeepStrictEqual([{ ...object }, [...array]], [object, array]);
+      new Blob(array as string[]);
+    });
+  },
+
+  "process.env"() {
+    repeat((thread, step) => {
+      process.env[`THREAD_${thread}_${step % 30}`] = step as never;
+      assert.equal(process.env[`THREAD_${thread}_${step % 30}`], String(step));
+      if (step % 2) delete process.env[`THREAD_${thread}_${step % 30}`];
+    });
+    assert.equal(Object.keys(process.env).filter(it => it.startsWith("THREAD_")).length, THREADS * 15);
+  },
+
+  "process.env.TZ is every thread's"() {
+    process.env.TZ = "UTC";
+    const date = new Date(0);
+    assert.equal(date.getHours(), 0);
+    new Thread(() => (process.env.TZ = "Asia/Tokyo")).join();
+    assert.deepEqual([date.getHours(), ...race(() => new Date(0).getHours())], [9, 9, 9, 9, 9]);
+  },
+
+  "events of process"() {
+    const count = { always: 0, once: 0 };
+    process.on("custom", () => Atomics.add(count, "always", 1));
+    repeat(() => {
+      process.once("custom", () => Atomics.add(count, "once", 1));
+      process.emit("custom" as never);
+    });
+    assert.deepEqual(count, { always: THREADS * STEPS, once: THREADS * STEPS });
+    assert.equal(process.listenerCount("custom"), 1);
+  },
+
+  async "a thread listens for a signal"() {
+    const { promise, resolve } = Promise.withResolvers();
+    const keepAlive = setInterval(() => {}, 1 << 30);
+    new Thread(() => {
+      process.on("SIGUSR2", () => resolve(Thread.current.id));
+      process.kill(process.pid, "SIGUSR2");
+    }).join();
+    assert.equal(await promise, 0);
+    clearInterval(keepAlive);
+  },
+
+  "what only the main thread does"() {
+    refusedElsewhere(
+      () => process.chdir("."),
+      () => process.dlopen({ exports: {} }, "addon.node"),
+      () => new Bun.WebView({ width: 1, height: 1 }),
+      () => vi.stubEnv("A", "a"),
+    );
+    assert.deepEqual(new Set(race(() => process.cwd())), new Set([process.cwd()]));
+  },
+
+  "stack traces"() {
+    const errors = Array.from({ length: STEPS }, function made() {
+      const error = new Error();
+      Error.captureStackTrace(error);
+      return error;
+    });
+    repeat((thread, step) => assert.match(thread % 2 ? errors[step].stack! : Bun.inspect(errors[step]), /made/));
+    Error.prepareStackTrace = () => "prepared";
+    repeat(() => assert.equal(new Error().stack, "prepared"));
+  },
+
+  "mocks"() {
+    const double = mock((it: number) => it * 2);
+    repeat((_, step) => assert.equal(double(step), step * 2));
+    assert.equal(new Set(double.mock.invocationCallOrder).size, THREADS * STEPS);
+    assert.deepEqual(
+      double.mock.results.map(it => it.value),
+      double.mock.calls.map(([it]) => it * 2),
+    );
+  },
+
+  "SQLite connections belong to their thread"() {
+    for (const Connection of [Database, DatabaseSync]) {
+      const db = new Connection(":memory:");
+      const statement = db.prepare("select 1 as one");
+      refusedElsewhere(
+        () => db.exec("select 1"),
+        () => db.prepare("select 1"),
+        () => statement.get(),
+        () => [...statement.iterate()],
+        () => db.close(),
+      );
+      assert.deepEqual({ ...statement.get()! }, { one: 1 });
+      const rows = race(thread => {
+        using own = new Connection(":memory:");
+        return (own.prepare("select ? as thread").get(thread) as any).thread;
+      });
+      assert.deepEqual(rows, [0, 1, 2, 3]);
+    }
+  },
+
+  "a thread collects while another waits for its transaction"() {
+    for (const Connection of [Database, DatabaseSync]) {
+      const file = Connection.name + ".db";
+      using db = new Connection(file);
+      db.exec("create table t (n); insert into t values (0)");
+      race(() => {
+        using own = new Connection(file);
+        own.exec("pragma busy_timeout = 1000000; pragma synchronous = off; begin immediate");
+        Bun.gc(true);
+        own.exec("update t set n = n + 1; commit");
+      });
+      assert.deepEqual({ ...db.prepare("select n from t").get()! }, { n: THREADS });
+    }
+  },
+
+  "the connections of a thread are closed when it ends"() {
+    for (const Connection of [Database, DatabaseSync]) {
+      const file = Connection.name + ".db";
+      const left = new Thread(() => {
+        const own = new Connection(file);
+        own.exec("begin exclusive");
+        return own;
+      }).join();
+      using db = new Connection(file);
+      db.exec("create table t (n)");
+      assert.throws(() => left.exec("commit"), ConcurrentAccessError);
+    }
+  },
+
+  async "Node-API stays on the main thread"() {
+    const compile = () =>
+      cc({
+        source: "addon.c",
+        symbols: {
+          make_counter: { args: ["napi_env"], returns: "napi_value" },
+          make_external: { args: ["napi_env"], returns: "napi_value" },
+          watch: { args: ["napi_env", "napi_value"], returns: "napi_value" },
+        },
+      });
+    const { make_counter, make_external, watch } = compile().symbols as any;
+    const counter = make_counter();
+    refusedElsewhere(compile, make_counter, counter);
+
+    const objects = race(() => Array.from({ length: 25 }, () => ({}))).flatMap(it => it.splice(0));
+    for (const object of objects) assert.equal(watch(null, object), object);
+    Bun.gc(true);
+    await new Promise(setImmediate);
+    assert.equal(counter(), 0);
+    objects.fill(0);
+    await collectUntil(() => counter() >= objects.length);
+
+    // The last reference to the contents goes on another thread.
+    const externals: ArrayBuffer[] = Array.from({ length: 4 * objects.length }, () => make_external());
+    new Thread(() => externals.forEach(it => it.transfer(0))).join();
+    externals.length = 0;
+    await collectUntil(() => counter() >= 4 * objects.length);
+  },
+
+  async "a bundler plugin's promise is settled by another thread"() {
+    const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
+    const { outputs } = await Bun.build({
+      entrypoints: ["virtual"],
+      plugins: [
+        {
+          name: "elsewhere",
+          setup(build) {
+            build.onResolve({ filter: /virtual/ }, ({ path }) => elsewhere({ path, namespace: "virtual" }));
+            build.onLoad({ filter: /./, namespace: "virtual" }, () => elsewhere({ contents: "use(42)", loader: "js" }));
+          },
+        },
+      ],
+    });
+    assert.match(await outputs[0].text(), /use\(42\)/);
+  },
+
+  "restricted objects are not cloned or compared elsewhere"() {
+    for (const make of [() => ({ a: 1 }), () => [1], () => new Map([[1, 1]]), () => new Set([1])]) {
+      const restricted = Thread.restrict(make());
+      refusedElsewhere(
+        () => structuredClone(restricted),
+        () => structuredClone({ restricted }),
+        () => isDeepStrictEqual(make(), restricted),
+      );
+      // The entries of a Map or a Set are not properties.
+      if (!("size" in restricted)) refusedElsewhere(() => Bun.deepEquals(restricted, make()));
+      assert.deepEqual(structuredClone(restricted), make());
+      assert.deepEqual(restricted, make());
+      assert.equal(Bun.inspect(restricted), Bun.inspect(make()));
+    }
+  },
+
+  async "streams belong to their thread"() {
+    let controller!: ReadableStreamDefaultController;
+    const readable = new ReadableStream({ start: it => void (controller = it) });
+    const writable = new WritableStream();
+    const transform = new TransformStream();
+    refusedElsewhere(
+      () => controller.enqueue("lost"),
+      () => readable.getReader(),
+      () => readable.tee(),
+      () => new ReadableStreamDefaultReader(readable),
+      () => new Response(readable),
+      () => Bun.readableStreamToText(readable),
+      () => writable.getWriter(),
+      () => new ReadableStream().pipeTo(writable),
+      () => new ReadableStream().pipeThrough(transform),
+    );
+    controller.enqueue("kept");
+    controller.close();
+    assert.equal(await readable.text(), "kept");
+
+    const texts = race(thread =>
+      new Blob(["thread " + thread])
+        .stream()
+        .pipeThrough(new CompressionStream("gzip"))
+        .pipeThrough(new DecompressionStream("gzip"))
+        .text(),
+    );
+    assert.deepEqual(await Promise.all(texts), ["thread 0", "thread 1", "thread 2", "thread 3"]);
+  },
+
+  async "a stream goes on on its own thread when another settles its promise"() {
+    const writtenOn: number[] = [];
+    const threads: Promise<unknown>[] = [];
+    const writer = new WritableStream({
+      write() {
+        writtenOn.push(Thread.current.id);
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setImmediate(() => threads.push(new Thread(resolve).asyncJoin()));
+        return promise;
+      },
+    }).getWriter();
+    await Promise.all([writer.write(1), writer.write(2), writer.write(3), writer.close()]);
+    await Promise.all(threads);
+    assert.deepEqual(writtenOn, [0, 0, 0]);
+  },
+
+  "require() of a Node-API addon"() {
+    writeFileSync("addon.node", "");
+    race(() => assert.throws(() => createRequire(resolve("a.js"))("./addon.node"), ConcurrentAccessError));
+  },
+
+  "require.resolve() of a file that has just been written"() {
+    const require = createRequire(resolve("a.js"));
+    const gate = { arrived: 0, notFound: 0 };
+    repeat((thread, step) => {
+      if (!thread) writeFileSync(`${step}.js`, "");
+      Atomics.add(gate, "arrived", 1);
+      Atomics.notify(gate, "arrived");
+      for (let seen, spins = 0; (seen = Atomics.load(gate, "arrived")) < THREADS * (step + 1);) {
+        if (++spins > 2000) Atomics.wait(gate, "arrived", seen);
+      }
+      try {
+        require.resolve(`./${step}.js`);
+      } catch {
+        Atomics.add(gate, "notFound", 1);
+      }
+    });
+    assert.equal(gate.notFound, 0);
+  },
+
+  "FormData.from() of bytes that change"() {
+    const bytes = Buffer.alloc(1 << 14, "a");
+    whileChanging(
+      step => bytes.fill(step % 2 ? "\u20aca" : "\u00e9aa"),
+      () => assert.equal([...(FormData as any).from(bytes)].length, 1),
+    );
+  },
+
+  "new Blob() of parts that change"() {
+    const parts: any[] = [new Uint8Array(1 << 16), "a"];
+    const detaching = { toString: () => (parts[0].buffer.detached || parts[0].buffer.transfer(0), "a") };
+    whileChanging(
+      step => (step % 2 ? (parts[1] = step % 4 === 1 ? "a" : new Blob(["a"])) : (parts[0] = new Uint8Array(1 << 16))),
+      () => assert.equal(new Blob(parts).size, (1 << 16) + 1),
+    );
+    parts[1] = detaching;
+    assert.equal(new Blob(parts).size, (1 << 16) + 1);
+    assert.equal(new Blob(["a", , "b"] as any).size, 2);
+  },
+
+  "estimateShallowMemoryUsageOf() of what another thread uses"() {
+    const [timeline, state] = [performance, { isDone: false }];
+    const thread = new Thread(() => {
+      for (let step = 0; step < STEPS * 10; step++) estimateShallowMemoryUsageOf(timeline);
+      Atomics.store(state, "isDone", true);
+    });
+    for (let step = 0; !Atomics.load(state, "isDone"); step++) {
+      step % 30 ? timeline.mark("mark " + step) : timeline.clearMarks();
+    }
+    thread.join();
+  },
+
+  async "profile() of a promise that another thread settles"() {
+    const [good, bad] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const results = Promise.allSettled([profile(() => good.promise), profile(() => bad.promise)]);
+    new Thread(() => (good.resolve(), bad.reject("reason"))).join();
+    const [fulfilled, rejected] = (await results) as any[];
+    assert.deepEqual([typeof fulfilled.value.functions, rejected.reason], ["string", "reason"]);
+  },
+
+  "setRawMode() of a pty"() {
+    const fd = openSync("/dev/ptmx", "r+");
+    const settings = () => Bun.spawnSync(["stty", "-g"], { stdin: fd }).stdout.toString();
+    const [stream, before] = [new ReadStream(fd), settings()];
+    stream.setRawMode(true);
+    assert.notEqual(settings(), before);
+    repeat(() => stream.setRawMode(true).setRawMode(false));
+    assert.equal(settings(), before);
+  },
+
+  "the console of a node:vm context"() {
+    const context = vm.createContext({});
+    race(() => vm.runInContext("console.log(1), console.count()", context));
+  },
+
+  "node:vm"() {
+    const script = new vm.Script("Atomics.add(count, 'n', 1), thread");
+    const count = { n: 0 };
+    const shared = vm.createContext({ count, thread: -1 });
+    const results = race(thread => {
+      for (let step = 0; step < 20; step++) assert.equal(script.runInContext(shared), -1);
+      script.createCachedData();
+      return script.runInNewContext({ count, thread });
+    });
+    assert.deepEqual([results, count.n], [[0, 1, 2, 3], THREADS * 21]);
+
+    const withQueue = vm.createContext({}, { microtaskMode: "afterEvaluate" });
+    refusedElsewhere(() => script.runInContext(withQueue));
+    race(() =>
+      assert.throws(() => vm.runInThisContext("for (;;);", { timeout: 5 }), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" }),
+    );
+  },
+};
+
+export const names = Object.keys(cases);
+
+if (import.meta.main) {
+  await cases[process.argv[2]]();
+  console.log("done");
+}

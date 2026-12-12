@@ -19,6 +19,8 @@ export const GlobScanArgument = b.union({
 
 export const Glob = b.class({
   rustPath: "crate::api::glob::Glob",
+  threads: "any",
+  ownerMayMove: true,
   construct: {
     args: { pattern: b.string.utf8.owned },
   },

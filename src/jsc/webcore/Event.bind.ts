@@ -30,6 +30,7 @@ const construct = (options: ReturnType<typeof init>, expected?: string | string[
   passStructure: true,
   fresh: true,
 });
+const readAnywhere = { pure: true, threads: "any" } as const;
 const initArguments = { type: b.string.atom, bubbles: flag, cancelable: flag };
 const phases = {
   NONE: { constant: 0 },
@@ -48,18 +49,18 @@ export const Event = b.class({
   outlivesFeature: true,
   construct: construct(EventInit, ["object"]),
   internalFields: { type: b.string.atom, target: b.any, currentTarget: b.any },
-  own: { isTrusted: { getter: b.bool, pure: true } },
+  own: { isTrusted: { getter: b.bool, ...readAnywhere } },
   proto: {
     type: { internalField: "type" },
     target: { internalField: "target", ifEmpty: null },
     currentTarget: { internalField: "currentTarget", ifEmpty: null },
-    eventPhase: { getter: b.u16, pure: true },
+    eventPhase: { getter: b.u16, ...readAnywhere },
     cancelBubble: { getter: b.bool.loose, setter: true },
-    bubbles: { getter: b.bool, pure: true },
-    cancelable: { getter: b.bool, pure: true },
-    defaultPrevented: { getter: b.bool, pure: true },
-    composed: { getter: b.bool, pure: true },
-    timeStamp: { getter: b.f64, pure: true },
+    bubbles: { getter: b.bool, ...readAnywhere },
+    cancelable: { getter: b.bool, ...readAnywhere },
+    defaultPrevented: { getter: b.bool, ...readAnywhere },
+    composed: { getter: b.bool, ...readAnywhere },
+    timeStamp: { getter: b.f64, ...readAnywhere },
     srcElement: { internalField: "target", ifEmpty: null },
     returnValue: { getter: b.bool.loose, setter: true },
     composedPath: { returns: b.jsArray, capability: "heap", throws: true, passThis: true },
@@ -109,8 +110,8 @@ export const ErrorEvent = b.class({
   proto: {
     message: { internalField: "message" },
     filename: { internalField: "filename" },
-    lineno: { getter: b.u32, pure: true },
-    colno: { getter: b.u32, pure: true },
+    lineno: { getter: b.u32, ...readAnywhere },
+    colno: { getter: b.u32, ...readAnywhere },
     error: { internalField: "error" },
   },
 });
@@ -128,8 +129,8 @@ export const CloseEvent = b.class({
   construct: construct(CloseEventInit),
   internalFields: { reason: b.string.local },
   proto: {
-    wasClean: { getter: b.bool, pure: true },
-    code: { getter: b.u16, pure: true },
+    wasClean: { getter: b.bool, ...readAnywhere },
+    code: { getter: b.u16, ...readAnywhere },
     reason: { internalField: "reason" },
   },
 });

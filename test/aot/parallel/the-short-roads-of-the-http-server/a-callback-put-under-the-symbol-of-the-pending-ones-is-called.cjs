@@ -1,4 +1,5 @@
 // A program finds the list of pending callbacks among the keys of a response and puts one in: each response has a list of its own, and end() calls what is in it.
+// Under: --aot-testing=Threads --aot-testing=ShareEverything: a shared read under a key has an operation of its own
 const http = require("node:http");
 const net = require("node:net");
 const lists = [];

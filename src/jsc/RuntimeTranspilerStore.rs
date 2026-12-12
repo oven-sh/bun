@@ -169,7 +169,7 @@ pub fn set_break_point_on_first_line() -> bool {
 pub struct RuntimeTranspilerStore {
     pub(crate) generation_number: AtomicU32,
     /// Boxed: 22 KB that `VirtualMachine::init` would otherwise copy.
-    pub(crate) store: Box<TranspilerJobStore>,
+    pub store: Box<TranspilerJobStore>,
     pub enabled: Cell<bool>,
     pub(crate) queue: Queue,
     /// JS thread only.
@@ -338,7 +338,7 @@ impl RuntimeTranspilerStore {
 
 const TRANSPILER_JOB_HIVE_CAP: usize = 64;
 
-pub(crate) type TranspilerJobStore = HiveArrayFallback<TranspilerJob, TRANSPILER_JOB_HIVE_CAP>;
+pub type TranspilerJobStore = HiveArrayFallback<TranspilerJob, TRANSPILER_JOB_HIVE_CAP>;
 
 pub struct TranspilerJob {
     pub(crate) path_text: Box<[u8]>,

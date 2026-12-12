@@ -201,22 +201,24 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
         throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
         return nullptr;
     }
+    RefPtr<JSC::ArrayBuffer> copy;
     if (buffer.isResizableNonShared()) [[unlikely]] {
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
         // fixed-length block, then detach the original.
-        RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
+        copy = JSC::ArrayBuffer::tryCreate(buffer.span());
         if (!copy) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return nullptr;
         }
-        JSC::ArrayBufferContents droppedContents;
-        bool detached = buffer.transferTo(vm, droppedContents);
-        ASSERT_UNUSED(detached, detached);
-        return copy;
     }
     JSC::ArrayBufferContents contents;
-    bool transferred = buffer.transferTo(vm, contents);
-    ASSERT_UNUSED(transferred, transferred);
+    if (!buffer.transferTo(vm, contents)) [[unlikely]] {
+        ASSERT(threadsEnabled());
+        throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that another thread has detached"_s);
+        return nullptr;
+    }
+    if (copy) [[unlikely]]
+        return copy;
     return JSC::ArrayBuffer::create(WTF::move(contents));
 }
 

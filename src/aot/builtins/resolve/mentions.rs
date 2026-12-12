@@ -98,6 +98,14 @@ fn finds_method_that_hands_out_global_object(holder: BuiltinId, name: Option<Bui
     }
 }
 
+/// Link hands the global object out if it reaches a store to one of these.
+fn is_event_handler_of_global_object(id: BuiltinId) -> bool {
+    matches!(
+        table::canonical_id(id),
+        BuiltinId::Onerror | BuiltinId::Onmessage
+    )
+}
+
 fn adds_listener(id: BuiltinId) -> bool {
     matches!(
         table::canonical_id(id),
@@ -666,7 +674,8 @@ impl Resolver<'_, '_> {
             self.output.mentioned.push(id);
         }
         if let Some(global) = self.find_global_handed_out(expr, id) {
-            self.output.method_that_hands_out_global_object_may_come_out = true;
+            self.output.method_that_hands_out_global_object_may_come_out |=
+                !is_event_handler_of_global_object(id);
             self.mention(global);
             self.expose(global);
         }
@@ -1349,6 +1358,7 @@ impl Resolver<'_, '_> {
                 if self.is_inherited_object_prototype_member(Some(holder.path.id), name) {
                     self.expose(holder.path.id);
                 }
+                self.note_thread_global_in_pattern(holder.path.id, name);
                 let Some(member) = self.find_named_member(holder, name) else {
                     self.note_name_that_tests_may_lay_above(holder.path.id, name);
                     continue;

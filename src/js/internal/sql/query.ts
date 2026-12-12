@@ -124,6 +124,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
       return;
     }
 
+    if (USES_THREADS) require("internal/threads").checkOwner(this[_adapter], "An SQL client");
+
     if (flags & SQLQueryFlags.notTagged) {
       this.reject(this[_adapter].notTaggedCallError());
       return;
@@ -205,6 +207,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   cancel() {
+    if (USES_THREADS) require("internal/threads").checkOwner(this[_adapter], "An SQL client");
     const status = this[_queryStatus];
     if (status & SQLQueryStatus.cancelled) {
       return this;

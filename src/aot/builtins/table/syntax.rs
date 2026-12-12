@@ -105,6 +105,7 @@ pub enum Intrinsic {
     Argument,
     PrivateGlobal,
     ReplaceablePrivateGlobal,
+    UsesThreads,
     PrivateName,
     ModulePrivateName,
     LinkedFunction(RuntimeFunction),

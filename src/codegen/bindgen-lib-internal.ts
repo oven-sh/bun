@@ -3117,6 +3117,7 @@ export class Signature {
       "answersThis",
       "invalidThis",
       "standInForThis",
+      "threads",
       "privateSymbol",
       "rustName",
       "enumerable",
@@ -3445,6 +3446,8 @@ export interface FunctionField extends Omit<SignatureOptions, "rustPath" | "cppS
   /** Before that, this Rust function is asked for an instance to take the place of `this`: `fn(&JsHeap<'a>, JsLocal<'a>) -> Option<JsWrapper<'a, Self>>`. */
   standInForThis?: string;
   /** Defaults to the class's. */
+  threads?: MemberThreads;
+  /** Defaults to the class's. */
   enumerable?: boolean;
   /** Defaults to the class's. */
   configurable?: boolean;
@@ -3476,6 +3479,8 @@ export interface CalledFromCppField {
   static?: boolean;
   /** The Rust function. Defaults to its name in snake_case. */
   rustName?: string;
+  /** Defaults to the class's. */
+  threads?: MemberThreads;
 }
 
 /** A member function of the generated C++ class that is defined in hand-written C++. */
@@ -3536,6 +3541,8 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   invalidThis?: "throwAsFunction" | "undefined";
   /** Without a setter: assigning does nothing in strict mode either. */
   ignoresAssignment?: true;
+  /** Defaults to the class's. */
+  threads?: MemberThreads;
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3586,14 +3593,32 @@ export type Field =
   | BuiltinField
   | ConstantField
   | AliasField;
+/** Who may use the struct of an instance: "Threads" in docs/project/bindgen.mdx. */
+export type ClassThreads = "owner" | "locked" | "any" | "claimed";
+export type MemberThreads = "owner" | "locked" | "any" | "forwarded";
+
+function checkedThreads<T extends string>(threads: T | undefined, ...more: T[]): T | undefined {
+  const allowed = ["owner", "locked", "any", ...more];
+  assert(threads === undefined || allowed.includes(threads), `threads is one of ${allowed.join(", ")}`);
+  return threads;
+}
+
 type StaticFunctionField = Omit<
   FunctionField,
-  "mutates" | "passThis" | "answersThis" | "invalidThis" | "standInForThis" | "privateSymbol" | "name" | "calledFromCpp"
+  | "mutates"
+  | "passThis"
+  | "answersThis"
+  | "invalidThis"
+  | "standInForThis"
+  | "threads"
+  | "privateSymbol"
+  | "name"
+  | "calledFromCpp"
 >;
 export type StaticField =
   | StaticFunctionField
   | readonly StaticFunctionField[]
-  | Omit<GetterField, "cache" | "writable" | "passThis" | "invalidThis">
+  | Omit<GetterField, "cache" | "writable" | "passThis" | "invalidThis" | "threads">
   | ConstantField
   | ImportedFunctionField;
 
@@ -3650,6 +3675,14 @@ export interface ClassOptions extends ClassTableColumns {
   forBind?: boolean;
   /** The struct's method that calls every native function of `proto`. It receives a pointer to the function. */
   protoCaller?: string;
+  /** Defaults to `"owner"`. */
+  threads?: ClassThreads;
+  /** With `"locked"`, for state that is also reached without the object: the lock is `fn own_lock(&self) -> &SharedStateLock`. */
+  ownLock?: boolean;
+  /** Other threads post tasks to the owner of an instance, so a Thread that makes one gets an event loop. */
+  ownerTakesTasks?: boolean;
+  /** The maker of an instance can do nothing with it that other threads cannot, so it need not stay on its VM. */
+  ownerMayMove?: boolean;
   /** Traits to bring into scope, for members that are trait methods. */
   rustTraits?: readonly string[];
   /** The `Deref` target of the struct, whose methods implement the members. */
@@ -3737,6 +3770,7 @@ export class Method extends Signature {
   readonly answersThis: boolean;
   readonly invalidThis: "throw" | "throwAsNode" | "undefined" | "accept";
   readonly standInForThis: string | undefined;
+  readonly threads: MemberThreads | undefined;
   readonly enumerable: boolean | undefined;
   readonly configurable: boolean | undefined;
   readonly writable: boolean | undefined;
@@ -3790,6 +3824,8 @@ export class Method extends Signature {
     );
     this.invalidThis = options.invalidThis ?? "throw";
     this.standInForThis = options.standInForThis === undefined ? undefined : memberRustName(options.standInForThis);
+    this.threads = checkedThreads(options.threads, "forwarded");
+    assert(this.threads !== "forwarded" || this.args.length === 0, `${name}: a "forwarded" method takes no arguments`);
     this.enumerable = options.enumerable;
     this.configurable = options.configurable;
     this.writable = options.writable;
@@ -3867,6 +3903,7 @@ export class Getter {
   readonly looksLikeData: boolean;
   readonly invalidThis: "throwAsFunction" | "undefined" | undefined;
   readonly ignoresAssignment: boolean;
+  readonly threads: MemberThreads | undefined;
   readonly columns: SignatureColumns & EntryColumns;
   readonly enumerable: boolean | undefined;
   constructor(name: string, options: GetterField, isStatic = false, sharedThis = false) {
@@ -3885,7 +3922,9 @@ export class Getter {
       "looksLikeData",
       "invalidThis",
       "ignoresAssignment",
+      "threads",
     ]);
+    this.threads = checkedThreads(options.threads);
     this.name = name;
     this.isStatic = isStatic;
     this.looksLikeData = options.looksLikeData ?? false;
@@ -4033,7 +4072,7 @@ class SelfType extends Type {
   }
   toCpp(): string {
     throw new TypeError(
-      "b.self is an argument, a result or a getter of the class's own members, used directly or as .optional / .nullable: not in an array",
+      "b.self is an argument, a result or a getter of the class's own members, used directly or as .optional / .nullable / .withValue: not in an array",
     );
   }
   layout(): Layout {
@@ -4084,6 +4123,10 @@ export class ClassType extends NamedType {
   readonly rustTarget: string;
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
+  readonly threads: ClassThreads;
+  readonly ownLock: boolean;
+  readonly ownerTakesTasks: boolean;
+  readonly ownerMayMove: boolean;
   readonly illegalConstructor: boolean;
   /** The native functions of the prototype. The signatures of each are `Method`s. */
   readonly functions: readonly FunctionDefinition[];
@@ -4133,6 +4176,10 @@ export class ClassType extends NamedType {
       "overridesToJS",
       "forBind",
       "protoCaller",
+      "threads",
+      "ownLock",
+      "ownerTakesTasks",
+      "ownerMayMove",
       "rustTraits",
       "rustTarget",
       "prototypeBase",
@@ -4156,6 +4203,16 @@ export class ClassType extends NamedType {
     this.base = options.extends;
     this.webIDL = options.webIDL ?? false;
     this.hasOwnStruct = options.rustPath !== undefined;
+    assert(!this.base || options.threads === undefined, "threads: a class with extends has what its base has");
+    this.threads = this.base?.threads ?? checkedThreads(options.threads, "claimed") ?? "owner";
+    this.ownLock = options.ownLock ?? false;
+    assert(
+      !this.ownLock || (options.threads === "locked" && options.final !== false),
+      'ownLock: the class is "locked" and final',
+    );
+    this.ownerTakesTasks = options.ownerTakesTasks ?? this.base?.ownerTakesTasks ?? false;
+    this.ownerMayMove = options.ownerMayMove ?? false;
+    assert(options.threads !== "claimed" || options.refCounted, 'threads: a "claimed" class is refCounted');
     if (this.base) {
       assert(!this.base.final, "extends: the base has final: false");
       assert(!this.base.forBind, "extends: the base is not forBind");
@@ -4245,6 +4302,7 @@ export class ClassType extends NamedType {
     );
     const own = (type: Type): Type => {
       if (type === selfType) return this;
+      if (type instanceof WithValueType && type.inner === selfType) return this.withValue;
       return type instanceof OptionalType && type.inner === selfType ? new OptionalType(this, type.modifier) : type;
     };
     const resolve = <T extends SignatureOptions>(signature: T, isConstruction = false): T => ({
@@ -4327,6 +4385,7 @@ export class ClassType extends NamedType {
           "privateSymbol",
           "invalidThis",
           "standInForThis",
+          "threads",
           "name",
           "enumerable",
           "configurable",
@@ -4582,7 +4641,7 @@ export class ClassType extends NamedType {
     return this.refCounted;
   }
   get tryConvertThrows(): boolean {
-    return false;
+    return this.threads === "owner" || this.threads === "claimed";
   }
   get nullRepresentation() {
     return "pointer" as const;

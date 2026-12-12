@@ -350,6 +350,7 @@ impl AnyRoute {
         init_ctx: &mut ServerInitContext,
     ) -> JsResult<Option<AnyRoute>> {
         use bun_collections::zig_hash_map::MapEntry as StdEntry;
+        argument.refuse_if_of_another_thread(init_ctx.global, js_HTMLBundle::is_instance)?;
         if let Some(html_bundle) = js_HTMLBundle::ref_from_js(argument) {
             return Ok(Some(removable_body_behind_value!(Bundler, {
                 let entry = init_ctx
@@ -1311,7 +1312,7 @@ impl<const SSL: bool> NewServer<SSL> {
             return Ok(false);
         }
 
-        let cookies_to_write = upgrader.cookies.replace(None);
+        let cookies_to_write = upgrader.take_cookies();
 
         let mut upgraded: JsResult<bool> = Ok(false);
         // Cork once for the whole 101 response. `upgrade()` releases the cork.
@@ -1340,7 +1341,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 request.url.set(BunString::EMPTY);
             }
 
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             upgrader.request_weakref.set(request::WeakRef::EMPTY);
 
             options.data.ensure_still_alive();
@@ -1771,7 +1772,25 @@ impl<const SSL: bool> NewServer<SSL> {
         }
     }
 
+    /// Lets every thread read `url`, `hostname` and `port`.
+    pub(crate) fn share_location(&self) {
+        let _ = self.shared_location.set(Box::new(Location {
+            url: self.get_url_as_string().to_owned_slice(),
+            hostname: self.hostname(),
+            port: self.get_port(),
+        }));
+    }
+
+    fn location_if_of_another_thread(&self) -> Option<&Location> {
+        let location = self.shared_location.get()?;
+        (!core::ptr::eq(self.vm(), bun_jsc::virtual_machine::VirtualMachine::get()))
+            .then_some(location)
+    }
+
     pub(crate) fn get_port(&self) -> Option<u16> {
+        if let Some(location) = self.location_if_of_another_thread() {
+            return location.port;
+        }
         let config_port = match &self.config.get().address {
             server_config::Address::Unix(_) => return None,
             server_config::Address::Tcp { port, .. } => *port,
@@ -1849,29 +1868,41 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let url = DOMURL::create(&cx.heap, self.get_url_as_string());
+        let url = match self.location_if_of_another_thread() {
+            Some(location) => BunString::clone_utf8(&location.url),
+            None => self.get_url_as_string(),
+        };
+        let url = DOMURL::create(&cx.heap, url);
         (url.map(JsWrapper::to_js)).map_err(|error| error.into_js_error(cx.global()))
     }
 
     pub(crate) fn get_hostname(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
+        let hostname = match self.location_if_of_another_thread() {
+            Some(location) => location.hostname.clone(),
+            None => self.hostname(),
+        };
+        hostname.map_or(Ok(JSValue::UNDEFINED), |hostname| {
+            bun_string_jsc::create_utf8_for_js(cx.global(), &hostname)
+        })
+    }
+
+    fn hostname(&self) -> Option<Vec<u8>> {
         let hostname = match &self.config.get().address {
-            server_config::Address::Unix(_) => return Ok(JSValue::UNDEFINED),
+            server_config::Address::Unix(_) => return None,
             server_config::Address::Tcp { hostname, .. } => hostname,
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
             if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
-                    return bun_string_jsc::create_utf8_for_js(global, addr);
+                    return Some(addr.to_vec());
                 }
             }
         }
-        if let Some(hostname) = hostname {
-            bun_string_jsc::create_utf8_for_js(global, hostname.as_bytes())
-        } else {
-            BunString::static_("localhost").to_js(global)
-        }
+        Some(match hostname {
+            Some(hostname) => hostname.as_bytes().to_vec(),
+            None => b"localhost".to_vec(),
+        })
     }
 
     pub(crate) fn get_protocol(&self) -> ServerProtocol {
@@ -2160,9 +2191,14 @@ impl<const SSL: bool> NewServer<SSL> {
                 .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         }
 
-        self.vm()
-            .jsc_vm()
-            .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
+        let size = core::mem::size_of::<ServerRequestContext<SSL, MUX>>();
+        let jsc_vm = self.vm().jsc_vm();
+        if bun_jsc::js_threads::enabled() {
+            // The other counts as old until a full collection, so it causes those, and they pause every thread.
+            jsc_vm.report_extra_memory_allocated(JSValue::UNDEFINED, size);
+        } else {
+            jsc_vm.deprecated_report_extra_memory(size);
+        }
 
         let global = self.global_this();
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
@@ -2381,4 +2417,11 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         socket_handlers: *const c_void,
     ) -> JSValue;
+}
+
+/// Where a server began to listen.
+pub(super) struct Location {
+    url: Vec<u8>,
+    hostname: Option<Vec<u8>>,
+    port: Option<u16>,
 }

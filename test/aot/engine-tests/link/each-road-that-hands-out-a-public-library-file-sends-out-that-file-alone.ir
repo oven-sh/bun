@@ -2,6 +2,7 @@
 # Four public files in one program, each reached by written requests alone. Three of the roads hand out more than the flow follows, and each sends its own file out and no other:
 # m1: the namespace object is handed on . m2: a call of import answers with the namespace object . m3: the variable of an export may be replaced from outside. m4: a require is a value in the flow: it stays.
 # Since an import statement no longer sends its target out by itself, m1 and m2 hang on what the scan lists as handed out.
+# A realm may begin with other.js, so code of the program may run before the loader fills the variables of these imports.
 # LIBRARY: own
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: link variables modules mechanisms=all
@@ -25,7 +26,9 @@ module m1 path="node:path" displayPath="node:path" kind=RuntimeSource exportRule
 module m2 path="node:url" displayPath="node:url" kind=RuntimeSource exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=NodeUrl body=f3 syntheticExports=[{name="parse" variable=g1 isKnownMember=true}]
 module m3 path="node:util" displayPath="node:util" kind=RuntimeSource exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=NodeUtil body=f5 syntheticExports=[{name="format" variable=g2 isKnownMember=true isReplaceable=true}]
 module m4 path="node:os" displayPath="node:os" kind=RuntimeSource exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=NodeOs body=f7
+module m5 path="other.js" displayPath="other.js" body=f9
 entry module=m0
+entry module=m5
 function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
   b0():
     v0 = String string="a"
@@ -87,5 +90,10 @@ function f7 module=m4 kind=Module role=Library thisType={type=anything} results=
 }
 function f8 name="hostname" module=m4 role=Library length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
   b0(v0: anything):
+    Return v0
+}
+function f9 module=m5 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Undefined
     Return v0
 }

@@ -26,6 +26,8 @@
 #include "ErrorStackTrace.h"
 #include "ObjectBindings.h"
 #include "headers-handwritten.h"
+#include "SharedNative.h"
+#include "BindingsOfThread.h"
 
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
@@ -254,6 +256,7 @@ WTF::String formatStackTrace(
 
     if (errorInstance) {
         if (JSC::ErrorInstance* err = dynamicDowncast<JSC::ErrorInstance>(errorInstance)) {
+            JSC::CellLocker locker { err };
             if (err->errorType() == ErrorType::SyntaxError && (stackTrace.isEmpty() || stackTrace.at(0).sourceURL(vm) != err->sourceURL())) {
                 // There appears to be an off-by-one error.
                 // The following reproduces the issue:
@@ -508,7 +511,7 @@ static String computeErrorInfoWithoutPrepareStackTrace(
     RELEASE_AND_RETURN(scope, Bun::formatStackTrace(vm, globalObject, lexicalGlobalObject, name, message, line, column, sourceURL, stackTrace, errorInstance));
 }
 
-static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, Vector<StackFrame>& stackFrames, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorObject, JSObject* prepareStackTrace)
+static JSArray* createRemappedCallSites(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, Vector<StackFrame>& stackFrames)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -593,7 +596,13 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
         }
     }
 
-    JSArray* callSitesArray = JSC::constructArray(globalObject, globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites);
+    RELEASE_AND_RETURN(scope, JSC::constructArray(globalObject, globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites));
+}
+
+static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, Vector<StackFrame>& stackFrames, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorObject, JSObject* prepareStackTrace)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSArray* callSitesArray = createRemappedCallSites(vm, globalObject, lexicalGlobalObject, stackFrames);
     RETURN_IF_EXCEPTION(scope, {});
 
     RELEASE_AND_RETURN(scope, formatStackTraceToJSValue(vm, globalObject, lexicalGlobalObject, errorObject, callSitesArray, prepareStackTrace));
@@ -608,26 +617,30 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
     globalObject = dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    auto isInsideCallback = [&]() -> bool& {
+        return Bun::isInHeapOfAnotherVM(globalObject) ? Bun::BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback : globalObject->isInsideErrorPrepareStackTraceCallback;
+    };
+
     // Error.prepareStackTrace - https://v8.dev/docs/stack-trace-api#customizing-stack-traces
     if (!globalObject) {
         // node:vm will use a different JSGlobalObject
         globalObject = defaultGlobalObject(vm);
-        if (!globalObject->isInsideErrorPrepareStackTraceCallback) {
+        if (!isInsideCallback()) {
             auto* errorConstructor = lexicalGlobalObject->m_errorStructure.constructor(lexicalGlobalObject);
             auto prepareStackTrace = errorConstructor->getIfPropertyExists(lexicalGlobalObject, Identifier::fromString(vm, "prepareStackTrace"_s));
             RETURN_IF_EXCEPTION(scope, {});
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCell() && prepareStackTrace.isObject() && prepareStackTrace.isCallable()) {
-                    SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
+                    SetForScope insideCallback(isInsideCallback(), true);
                     RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
                 }
             }
         }
-    } else if (!globalObject->isInsideErrorPrepareStackTraceCallback) {
+    } else if (!isInsideCallback()) {
         if (JSValue prepareStackTrace = globalObject->m_errorConstructorPrepareStackTraceValue.get()) {
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCallable()) {
-                    SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
+                    SetForScope insideCallback(isInsideCallback(), true);
                     RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
                 }
             }
@@ -767,6 +780,9 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncAppendStackTrace, (JSC::JSGlobalObj
         return JSC::JSValue::encode(jsUndefined());
     }
 
+    JSC::CellLocker sourceLocker { source };
+    JSC::CellLocker destinationLocker { destination };
+
     // A destination that is materialized, or is being formatted right now, never renders frames again.
     if (destination->hasMaterializedErrorInfo()) {
         return JSC::JSValue::encode(jsUndefined());
@@ -778,7 +794,9 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncAppendStackTrace, (JSC::JSGlobalObj
 
     if (source->stackTrace()) {
         destination->stackTrace()->appendVector(*source->stackTrace());
-        source->stackTrace()->clear();
+        // Frames that a materialized error still has are being formatted, maybe by another thread.
+        if (!JSC::threadsEnabled() || !source->hasMaterializedErrorInfo())
+            source->stackTrace()->clear();
     }
 
     return JSC::JSValue::encode(jsUndefined());
@@ -821,6 +839,13 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
     OrdinalNumber line;
     OrdinalNumber column;
     String sourceURL;
+    JSC::CellLocker locker { errorObject };
+    // Another thread can have replaced this getter with its result, and taken the frames.
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        unsigned attributes = 0;
+        if (JSValue stack = errorObject->getDirect(vm, vm.propertyNames->stack, attributes); stack && !(attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue))
+            return JSValue::encode(stack);
+    }
     auto stackTrace = errorObject->stackTrace();
 
     JSValue result;
@@ -861,6 +886,22 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
 
 bool isImportMetaEnvForTests(JSC::JSObject*);
 
+// (limit, below): what Error.prepareStackTrace is handed, without a change to it or to Error.stackTraceLimit that other threads would see.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCaptureCallSites, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    uint32_t limit = callFrame->argument(0).toUInt32(lexicalGlobalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    WTF::Vector<JSC::StackFrame> stackTrace;
+    JSCStackTrace::getFramesForCaller(vm, callFrame, callFrame->jsCallee(), callFrame->argument(1), stackTrace, limit);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSC::MarkedArgumentBuffer cells;
+    protectFrameCells(cells, stackTrace);
+    RELEASE_AND_RETURN(scope, JSValue::encode(createRemappedCallSites(vm, defaultGlobalObject(lexicalGlobalObject), lexicalGlobalObject, stackTrace)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(lexicalGlobalObject);
@@ -887,6 +928,12 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     RETURN_IF_EXCEPTION(scope, {});
 
     if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
+        JSC::CellLocker locker { instance };
+        if (JSC::threadsEnabled() && instance->hasMaterializedErrorInfo()) [[unlikely]] {
+            // Waits for a thread that is formatting the old frames, which would store its result over the new one.
+            instance->materializeErrorInfoIfNeeded(vm);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         if (instance->hasMaterializedErrorInfo()) {
             // Error info was already materialized (e.g. .stack was previously accessed).
             // Don't call setStackFrames — it would leave m_errorInfoMaterialized=true with
@@ -910,6 +957,10 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
                 JSObject::deleteProperty(instance, globalObject, propertyName, slot);
             }
             RETURN_IF_EXCEPTION(scope, {});
+
+            // Deleting from a prototype can let go of the lock. Then the stack that another thread has stored is the later one.
+            if (JSC::threadsEnabled() && instance->getDirect(vm, vm.propertyNames->stack)) [[unlikely]]
+                return JSC::JSValue::encode(JSC::jsUndefined());
 
             instance->putDirectCustomAccessor(vm, vm.propertyNames->stack, globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
         }

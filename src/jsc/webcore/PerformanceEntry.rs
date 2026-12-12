@@ -153,6 +153,7 @@ impl PerformanceEntry {
     }
 
     fn detail<'a>(this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
+        let _locker = crate::js_threads::Locker::cell(this.to_js());
         if let Some(detail) = js::detail(this, heap) {
             return Ok(detail);
         }

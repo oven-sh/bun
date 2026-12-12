@@ -50,6 +50,8 @@ BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
         m_publicNames[i] = JSC::Identifier::fromString(vm, builtinNameStrings[i]);
         m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
     }
+    if (vm.isThreadVM())
+        return;
     for (size_t i = 0; i < count; ++i)
         m_vm.propertyNames->appendExternalName(m_publicNames[i], m_privateNames[i]);
 }

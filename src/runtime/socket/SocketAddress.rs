@@ -28,6 +28,8 @@ pub(crate) struct SocketAddress {
     /// - `.Empty` is used for default ipv4 and ipv6 addresses (`127.0.0.1` and `::`, respectively).
     ///
     /// @internal
+    ///
+    /// Once there is a wrapper, only `"locked"` members use it.
     _presentation: JsCell<BunString>,
 }
 
@@ -444,7 +446,7 @@ impl SocketAddress {
     /// ### TODO
     /// - replace `addressToString` in the dns module with this
     /// - use this impl in the server module
-    pub(crate) fn address(&self) -> &BunString {
+    fn address(&self) -> &BunString {
         if self._presentation.get().tag() == bun_core::Tag::Dead {
             self._presentation.set(self.fmt_presentation());
         }

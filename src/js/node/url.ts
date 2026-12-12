@@ -504,8 +504,9 @@ const noEscapeAuth = new Int8Array([
 let hexTable: string[] | undefined;
 function getHexTable() {
   if (hexTable === undefined) {
-    hexTable = new Array(256);
-    for (let i = 0; i < 256; ++i) hexTable[i] = "%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase();
+    const table: string[] = new Array(256);
+    for (let i = 0; i < 256; ++i) table[i] = "%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase();
+    hexTable = table;
   }
   return hexTable;
 }

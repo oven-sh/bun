@@ -4,6 +4,8 @@
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
 #include "ErrorCode.h"
+#include "SharedNative.h"
+#include <JavaScriptCore/ConsoleClient.h>
 #include <JavaScriptCore/SourceOrigin.h>
 #include <JavaScriptCore/SourceProvider.h>
 
@@ -1028,6 +1030,10 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
 
+    // It is the inspector's, which is for one thread, and no inspector connects to a context.
+    if (JSC::threadsEnabled())
+        setConsoleClient(nullptr);
+
     // microtaskMode: "afterEvaluate" — give this context its own microtask
     // queue, like Node's contextify own_microtask_queue. Microtasks enqueued
     // for this global no longer land on the VM's default queue (which the
@@ -1140,6 +1146,8 @@ void NodeVMGlobalObject::drainOwnMicrotasks()
         return;
 
     VM& vm = this->vm();
+    if (Bun::belongsToAnotherThread(this)) [[unlikely]]
+        return;
     // Same drain mode as VM::drainMicrotasks so process.nextTick interop
     // (the microtask tick callback) keeps working inside the checkpoint.
     microtaskQueue().performMicrotaskCheckpoint</* useCallOnEachMicrotask */ true>(vm, [](JSGlobalObject*, JSGlobalObject*) {});
@@ -1223,9 +1231,9 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
     }
 
     while (true) {
-        if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
+        auto* proxy = dynamicDowncast<ProxyObject>(object);
+        if (JSObject* handler = proxy ? proxy->handler().getObject() : nullptr; handler && !propertyName.isPrivateName()) {
             JSObject* target = proxy->target();
-            JSObject* handler = asObject(proxy->handler());
             CallData callData;
             JSObject* getTrap = proxy->getHandlerTrap(globalObject, handler, callData, vm.propertyNames->get, ProxyObject::HandlerTrap::Get);
             RETURN_IF_EXCEPTION(scope, false);

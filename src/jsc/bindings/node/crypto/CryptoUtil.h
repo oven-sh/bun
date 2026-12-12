@@ -4,10 +4,19 @@
 #include "ncrypto.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ThrowScope.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "CryptoAlgorithmRegistry.h"
 #include "JSBufferEncodingType.h"
 
 namespace Bun {
+
+// For work that can take seconds and uses nothing of JavaScript, so that other threads can collect in the meantime.
+template<typename Work>
+auto withoutHeapAccess(const Work& work)
+{
+    JSC::BlockingScope blocking;
+    return work();
+}
 
 using namespace JSC;
 

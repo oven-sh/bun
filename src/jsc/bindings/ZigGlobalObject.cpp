@@ -44,11 +44,13 @@
 #include "JavaScriptCore/JSMicrotask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/JSModuleLoader.h"
+#include "JavaScriptCore/VMGroup.h"
 #include "JavaScriptCore/CyclicModuleRecord.h"
 #include "JavaScriptCore/ModuleRegistryEntry.h"
 #include "JavaScriptCore/JSModuleNamespaceObject.h"
 #include "JavaScriptCore/JSModuleNamespaceObjectInlines.h"
 #include "JavaScriptCore/JSModuleRecord.h"
+#include "SharedNative.h"
 #include <wtf/BitVector.h>
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/JSIteratorPrototype.h"
@@ -70,6 +72,8 @@
 #include "JavaScriptCore/VM.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "BunJSThreads.h"
+#include <JavaScriptCore/ThreadScheduler.h>
 #include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
@@ -124,6 +128,7 @@
 #include "GeneratedFetchHeaders.h"
 #include "JSFFIFunction.h"
 #include "JSFFICString.h"
+#include "InternalThreads.h"
 #include "JSNextTickQueue.h"
 #include "JSSocketHandlers.h"
 #include "streams/JSReadableByteStreamController.h"
@@ -308,13 +313,21 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "heapGrowthMaxIncrease"_s,
         "heapGrowthSteepnessFactor"_s,
         "jitMemoryReservationSize"_s,
+        "jsThreadCarriers"_s,
+        "jsThreadSpareCarriers"_s,
+        "jsThreadsKeptApart"_s,
+        "jsThreadStacksPerCarrier"_s,
+        "jsThreadStealDelay"_s,
+        "jsThreadTimeSlice"_s,
         "largeHeapSize"_s,
+        "logJSThreadScheduler"_s,
         "mediumHeapSize"_s,
         "numberOfGCMarkers"_s,
         "smallHeapSize"_s,
         "structureHeapSizeInKB"_s,
         "useConcurrentGC"_s,
         "useConcurrentJIT"_s,
+        "useJSThreadInlineJoin"_s,
         "useWasm"_s,
     };
     return std::ranges::any_of(names, [&](ASCIILiteral name) {
@@ -329,7 +342,12 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
+extern "C" bool Bun__AOT__programUsesThreads();
+
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
+
+extern "C" bool Bun__JSThreads__areRequested();
+extern "C" bool Bun__JSThreads__areRefused();
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
@@ -390,12 +408,15 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::heapGrowthMaxIncrease() = 2.0;
             // JSC's allocation-budgeted pacing is now the primary eden driver; engage it sooner (GarbageCollectionController.rs).
             JSC::Options::largeHeapSize() = 8 * 1024 * 1024;
+            // Keeps Threads below the memory of as many Workers.
+            JSC::Options::maxEdenSizePerJSThread() = 10 * 1024 * 1024;
             JSC::Options::useAsyncStackTrace() = true;
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
             JSC::Options::useImportDefer() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
+            JSC::Options::useJSThreads() = Bun__JSThreads__areRequested();
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
             // it off in Bun while upstream stabilises it.
             // BUN_JSC_useWasmMemory64=1 re-enables it for opt-in testing.
@@ -452,6 +473,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                     if (runsCompiledCode && !isOptionThatCompiledCodeTakesFromEnvironment(env + 8)) [[unlikely]]
                         onCrash({ env, strcspn(env, "=") });
 #endif
+                    // Skipped and not set back afterwards, because setting it turns the JIT off.
+                    if (Bun__JSThreads__areRefused() && StringView::fromLatin1(env + 8).startsWithIgnoringASCIICase("useJSThreads="_s))
+                        continue;
                     if (!JSC::Options::setOption(env + 8)) [[unlikely]] {
                         onCrash({ env, strlen(env) });
                     }
@@ -461,6 +485,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                 s_samplingProfilerDirectory = directory;
                 JSC::Options::samplingProfilerPath() = nullptr;
             }
+            // After the loop: compiled code runs the way it was compiled, whatever the environment says.
+            if (runsCompiledCode)
+                JSC::Options::useJSThreads() = Bun__AOT__programUsesThreads();
             // After the loop: the environment does not change the code a release build of Bun compiles ahead of time.
             if (isCompiler)
                 Bun::discardBackEndOptionsOfEnvironment();
@@ -595,7 +622,7 @@ static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
         vm.requestMicrotaskTickCallback();
     if (!drainsNextTickQueue)
         return;
-    if (auto queue = globalObject->m_nextTickQueue.get())
+    if (auto queue = JSNextTickQueue::ofCurrentThread(globalObject))
         queue->drain(vm, globalObject);
 }
 
@@ -873,8 +900,11 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
 
     // The plugin registries hold Strong<> roots into the old realm; owned by the global itself,
     // they would keep it (and everything it loaded) alive for the rest of the run.
-    oldGlobal->onLoadPlugins.clear();
-    oldGlobal->onResolvePlugins.clear();
+    {
+        JSC::ModuleLocker moduleLocker;
+        oldGlobal->onLoadPlugins.clear();
+        oldGlobal->onResolvePlugins.clear();
+    }
     // If JSC's CodeCache holds fewer entries than a file loads modules, each file evicts what the next one needs.
     // Capped because an entry keeps 20 to 100 KB of unlinked and Baseline code alive.
     size_t loadedModules = oldGlobal->moduleLoader()->moduleMap().size() + oldGlobal->requireMap()->size();
@@ -945,6 +975,7 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
 // Lets the next importer load them again. Returns "\nnote: " lines naming the modules the others were stuck on.
 extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evictUnfinishedModules(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto* loader = Bun::testFileModuleLoader(globalObject);
 
@@ -1039,6 +1070,7 @@ static bool seesCompiledModules(JSC::JSGlobalObject* globalObject, JSValue requi
 // A key that is not an atom already names no module, and does not become one.
 static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* globalObject, JSValue keyValue, JSValue requirer)
 {
+    JSC::ModuleLocker moduleLocker;
     if (!keyValue.isString())
         return nullptr;
     auto atom = asString(keyValue)->toExistingAtomString(globalObject);
@@ -1053,6 +1085,7 @@ static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* glo
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
@@ -1073,6 +1106,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * glob
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
@@ -1087,9 +1121,19 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject *
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue keyValue = callFrame->argument(0);
+    JSC::ModuleClaim claim;
+    if (auto* requireMap = JSC::threadsEnabled() ? dynamicDowncast<JSC::JSMap>(callFrame->argument(2)) : nullptr) [[unlikely]] {
+        auto path = keyValue.toPropertyKey(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        claim.acquire(vm, path);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(keyValue));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     if (!keyValue.isString())
         return JSValue::encode(jsBoolean(false));
     auto key = JSC::Identifier::fromString(vm, asString(keyValue)->value(globalObject));
@@ -1168,6 +1212,7 @@ JSC_DEFINE_HOST_FUNCTION(functionIsHiddenFromRequireCache, (JSC::JSGlobalObject 
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::MarkedArgumentBuffer keys;
@@ -1196,18 +1241,22 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
     return JSValue::encode(array);
 }
 
-JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    return Bun::loadESModuleSync(uncheckedDowncast<Zig::GlobalObject>(globalObject), callFrame->argument(0), callFrame->argument(1));
+}
+
+JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSValue keyValue, JSValue requirerValue)
+{
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue keyValue = callFrame->argument(0);
     auto keyString = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto key = JSC::Identifier::fromString(vm, keyString);
 
     // The loader the requirer's require() binds ES modules to (CommonJS.ts requireESM).
-    auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
+    auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(requirerValue);
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, requirer ? requirer->moduleGraph() : nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     if (loader == globalObject->moduleLoader()) {
@@ -1218,6 +1267,10 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     }
     auto* entryBefore = loader->registryEntry(key);
     if (auto* entry = entryBefore) {
+        if (JSC::threadsEnabled() && entry->record()) [[unlikely]] {
+            JSC::waitForEvaluationByOtherThreads(globalObject, entry->record());
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
             // A mock answers for a module of native code that compiled code has imported: the entry is the image's, and so is its namespace object.
             if (Bun::isRecordOfCompiledModule(entry->record())) [[unlikely]]
@@ -1230,6 +1283,14 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // reach loadModuleSync: Link() and Evaluate() reject that status.
         if (isModuleEvaluating(entry->record()))
             return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
+    }
+
+    if (JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm)) [[unlikely]] {
+        auto* record = JSC::requireModuleDirectly(globalObject, loader, key);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!record)
+            return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
+        RELEASE_AND_RETURN(scope, JSValue::encode(record->getModuleNamespace(globalObject, false)));
     }
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
@@ -1531,11 +1592,24 @@ void GlobalObject::destroy(JSCell* cell)
 
 WebCore::ScriptExecutionContext* GlobalObject::scriptExecutionContext() const
 {
+    if (JSC::threadsEnabled() && &vm() != &owningVM()) [[unlikely]] {
+        if (auto* state = Bun::threadState(vm()))
+            return state->context.get();
+        return defaultGlobalObject(vm())->scriptExecutionContext();
+    }
     return m_scriptExecutionContext.ptr();
+}
+
+void* GlobalObject::bunVMOfCurrentThread() const
+{
+    return WebCore::clientData(vm())->bunVM;
 }
 
 WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
 {
+    // The context of a module graph belongs to the thread that made the realm.
+    if (JSC::threadsEnabled() && &vm() != &owningVM()) [[unlikely]]
+        return scriptExecutionContext();
     if (m_moduleGraphs) [[unlikely]] {
         if (auto* graph = Bun::currentModuleGraph(this))
             return &graph->context();
@@ -1551,6 +1625,43 @@ void GlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObje
 
 extern "C" void Bun__handleHandledPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise);
 
+// A rejection waits in the queue of the thread that rejected, then in that of the thread that made the promise, which reports it.
+// What has been reported is known to the realm's queue.
+static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedPromisesOfThread(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm)
+{
+    if (auto* state = Bun::threadState(globalObject->vm())) [[unlikely]]
+        return { state->rejectedPromises, state->ownerOfRejectedPromises };
+    return { queueOfRealm, globalObject };
+}
+
+// When another thread rejects a promise, the one that made it can be just about to add a handler.
+static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
+{
+    VM& vm = globalObject->vm();
+    if (!Bun::isInHeapOfAnotherVM(promise)) {
+        if (ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
+            return true;
+        Bun::markAsOfThisThread(globalObject, promise);
+        return false;
+    }
+    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner)] {
+        auto [queue, owner] = rejectedPromisesOfThread(realm.get(), queueOfRealm);
+        queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get());
+    });
+    return true;
+}
+
+// On the thread that has reported it, so that the two events come in order.
+static NEVER_INLINE void didHandleReportedRejection(GlobalObject* globalObject, JSPromise* promise)
+{
+    VM& vm = globalObject->vm();
+    if (!Bun::belongsToAnotherThread(promise))
+        return Bun__handleHandledPromise(globalObject, promise);
+    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), promise = Strong<JSPromise>(vm, promise)] {
+        Bun__handleHandledPromise(realm.get(), promise.get());
+    });
+}
+
 void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* promise,
     JSC::JSPromiseRejectionOperation operation)
 {
@@ -1559,16 +1670,18 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     if (!globalObj->isThreadLocalDefaultGlobalObject && !Bun::isRetiredTestIsolationRealm(globalObj)) [[unlikely]]
         globalObj = defaultGlobalObject(obj->vm());
 
+    auto& queueOfRealm = globalObj->m_aboutToBeNotifiedRejectedPromises;
+    auto [queue, owner] = rejectedPromisesOfThread(globalObj, queueOfRealm);
     switch (operation) {
     case JSPromiseRejectionOperation::Reject:
         // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
         // decided now, in the context it is rejected in, and travels with it.
-        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj));
+        queue.append(obj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj));
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
-        if (globalObj->m_aboutToBeNotifiedRejectedPromises.didHandle(globalObj, promise))
-            Bun__handleHandledPromise(globalObj, promise);
+        if (queue.didHandle(owner, promise) || (&queue != &queueOfRealm && queueOfRealm.wasReported(promise)))
+            didHandleReportedRejection(globalObj, promise);
         break;
     }
 }
@@ -1578,9 +1691,8 @@ JSC_DEFINE_CUSTOM_GETTER(errorConstructorPrepareStackTraceGetter,
         JSC::PropertyName))
 {
     Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    if (thisObject->m_errorConstructorPrepareStackTraceValue) {
-        return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceValue.get());
-    }
+    if (JSValue value = thisObject->m_errorConstructorPrepareStackTraceValue.get())
+        return JSValue::encode(value);
 
     return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceInternalValue.get(thisObject));
 }
@@ -1648,6 +1760,7 @@ extern "C" EncodedJSValue Zig__GlobalObject__globalScope(JSGlobalObject* globalO
 extern "C" void Zig__GlobalObject__setGlobalScope(JSGlobalObject* lexicalGlobalObject, JSObject* globalScope)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    JSC::publicationFence();
     globalObject->m_globalScope.set(globalObject->vm(), globalObject, globalScope);
 }
 
@@ -1748,7 +1861,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueueMicrotask,
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    JSC::JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSC::JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0);
 #if ASSERT_ENABLED
     ASSERT_WITH_MESSAGE(!callback.isEmpty(), "Invalid microtask callback");
 #endif
@@ -1759,7 +1872,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueueMicrotask,
 
     // BunPerformMicrotaskJob: callback, asyncContext
     JSC::QueuedTask task { nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, callback, asyncContext };
-    globalObject->vm().queueMicrotask(WTF::move(task));
+    vm.queueMicrotask(WTF::move(task));
 
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
@@ -2198,6 +2311,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPeekPromiseStatus, (JSGlobalObject*, CallFrame* ca
     auto* promise = peekPromiseArgument(callFrame);
     if (!promise) [[unlikely]]
         return JSValue::encode(jsNumber(0));
+    if (JSC::threadsEnabled()) [[unlikely]]
+        promise->vm().didReachSynchronizationPoint();
     return JSValue::encode(jsNumber(static_cast<unsigned>(promise->status())));
 }
 
@@ -2221,6 +2336,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPokePromiseAsHandled, (JSGlobalObject*, CallFrame*
 // isReadableStream()/isWritableStream() first, so the argument is always one of the two.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     JSValue streamValue = callFrame->argument(0);
     if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(streamValue))
         return JSValue::encode(Bun::WebStreams::webStreamClosedPromise(globalObject, readable));
@@ -2236,6 +2353,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObjec
 // never sets kControllerErrorFunction on one), so the throw below is reachable, not dead code.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamControllerError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue streamValue = callFrame->argument(0);
     JSValue error = callFrame->argument(1);
@@ -2265,6 +2384,7 @@ extern "C" JSC::EncodedJSValue Bun__Jest__testModuleObject(Zig::GlobalObject* gl
 extern "C" JSC::EncodedJSValue Bun__Jest__createVitestModuleObject(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__Jest__vitestModuleObject(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& cached = globalObject->nativeModuleDefaultObject(NativeModuleDefaultSlot::BunTestVitest);
@@ -2419,7 +2539,8 @@ void GlobalObject::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    setConsoleClient(WebCore::clientData(vm)->consoleClient());
+    // Every thread of the realm uses it, and it outlives them.
+    setConsoleClient(WeakPtr<JSC::ConsoleClient> { WebCore::clientData(vm)->consoleClient(), EnableWeakPtrThreadingAssertions::No });
 
     if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
         setEvalEnabled(false, Bun::codeGenerationFromStringsDisallowedMessage());
@@ -2807,6 +2928,8 @@ void GlobalObject::finishCreation(VM& vm)
              // Node defines `subtle` on Crypto.prototype with a brand check, not on
              // the instance; the getter above enforces the brand.
              JSObject* prototype = crypto->getPrototypeDirect().getObject();
+             // Other threads can reach it through `Crypto` (lock rule 7). Both readers of this property allow for losing their locks.
+             SuspendLocksScope suspendLocks;
              // A program compiled ahead of time counts `subtle` among what the prototype has, and may have made it immutable before this first read of `crypto`.
              AllowLazyMaterializationOfImmutableProperties allowMaterialization(init.vm);
              prototype->putDirectCustomAccessor(
@@ -3299,6 +3422,7 @@ JSC::JSObject* GlobalObject::processEnvObject()
     JSObject* env = Bun::createEnvironmentVariablesMap(this);
     RETURN_IF_EXCEPTION(scope, nullptr);
     // The Windows builtin can run user code that reads process.env and builds it first.
+    JSC::CellLocker locker { this };
     if (JSObject* existing = m_processEnvObject.get())
         return existing;
     m_processEnvObject.set(vm, this, env);
@@ -3399,6 +3523,9 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.usesThreadsPrivateName(), jsBoolean(JSC::threadsEnabled()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    if (JSC::threadsEnabled())
+        staticGlobals.append(GlobalPropertyInfo(builtinNames.asyncContextOfThisThreadPrivateName(), JSFunction::create(vm, this, 0, String(), Bun::jsFunctionAsyncContextOfThisThread, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
     // TODO: most/all of these private properties can be made as static globals.
@@ -3525,7 +3652,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 
 // ====================== end conditional builtin globals ======================
 
-uint8_t GlobalObject::drainMicrotasks()
+ALWAYS_INLINE uint8_t GlobalObject::drainMicrotasksImpl()
 {
     auto& vm = this->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -3562,7 +3689,7 @@ uint8_t GlobalObject::drainMicrotasks()
     // AsyncLocalStorage frame it installed with enterWith() must not leak into
     // the next one (everything queued runs under the frame it captured).
     if (!vm.entryScope)
-        m_asyncContextData.get()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
+        asyncContextData()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
 
     // The result of the checkpoint when an exception ends it.
     auto endedByException = [&]() -> std::optional<uint8_t> {
@@ -3579,7 +3706,7 @@ uint8_t GlobalObject::drainMicrotasks()
     };
 
     // Scheduled ticks run first, and processTicksAndRejections runs the microtasks after them.
-    auto* nextTickQueue = this->m_nextTickQueue.get();
+    auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3591,7 +3718,7 @@ uint8_t GlobalObject::drainMicrotasks()
         return *result;
 
     // A microtask can schedule a tick, and it can create the queue.
-    nextTickQueue = this->m_nextTickQueue.get();
+    nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3599,6 +3726,11 @@ uint8_t GlobalObject::drainMicrotasks()
     }
 
     return 0;
+}
+
+uint8_t GlobalObject::drainMicrotasks()
+{
+    return JSC_CALL_MEMBER_WITH_COPY_FOR_THREADS(drainMicrotasksImpl);
 }
 
 // The Rust event loop's entry to drainMicrotasks() (`EventLoop::exit()` and the
@@ -3773,9 +3905,22 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
 
+size_t GlobalObject::holdRejectedPromises()
+{
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    return queue.hold(owner);
+}
+
+void GlobalObject::releaseRejectedPromises(size_t mark)
+{
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    queue.release(owner, mark);
+}
+
 void GlobalObject::handleRejectedPromises()
 {
-    if (m_aboutToBeNotifiedRejectedPromises.isEmpty()) [[likely]]
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    if (queue.isEmpty()) [[likely]]
         return;
 
     JSC::VM& virtual_machine = vm();
@@ -3786,14 +3931,17 @@ void GlobalObject::handleRejectedPromises()
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
         JSC::MarkedArgumentBuffer rejectionOwners;
-        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners);
+        queue.drainTo(owner, promises, rejectionOwners);
         RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
+            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject())) [[unlikely]]
+                continue;
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
-            m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
+            if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
+                continue;
 
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (auto ex = scope.exception()) {
@@ -3805,7 +3953,7 @@ void GlobalObject::handleRejectedPromises()
         }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
-    } while (!m_aboutToBeNotifiedRejectedPromises.isEmpty());
+    } while (!queue.isEmpty());
 }
 
 DEFINE_VISIT_CHILDREN(GlobalObject);
@@ -3990,6 +4138,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         BunString referrerZ = Bun::toString(referrerString);
         Bun::OwnedString queryZ;
         SetForScope importStatement(globalObject->onResolvePlugins.isResolvingImportStatement, isImportStatement);
+        JSC::SuspendLocksScope suspendLocks;
         Zig__GlobalObject__resolve(&res, globalObject, &keyZ, &referrerZ, &queryZ);
         RETURN_IF_EXCEPTION(scope, {});
         if (!res.success) {
@@ -4012,7 +4161,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         RETURN_IF_EXCEPTION(scope, {});
     }
     // Only module mocks need these, and only the end of a test file is sure to clear them.
-    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized() && !vm.isThreadVM()) [[unlikely]] {
         globalObject->onLoadPlugins.keyOfImportCall = resolved;
         if (globalObject->onLoadPlugins.loadRoots.add(resolved).isNewEntry)
             globalObject->onLoadPlugins.hasNewLoad = true;
@@ -4064,6 +4213,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     RefPtr<JSC::ScriptFetchParameters>&& parameters,
     const SourceOrigin& sourceOrigin)
 {
+    JSC::ModuleLocker moduleLocker;
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -4118,7 +4268,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 #if ENABLE(AOT)
-        if (imported && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+        if (imported && globalObject->m_lazyTestModuleObject.isInitialized() && !vm.isThreadVM()) [[unlikely]] {
             Bun::didStartDynamicImport(globalObject, imported, std::exchange(globalObject->onLoadPlugins.keyOfImportCall, {}));
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
@@ -4133,7 +4283,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     }
 
     ASSERT(result);
-    if (globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+    if (globalObject->m_lazyTestModuleObject.isInitialized() && !vm.isThreadVM()) [[unlikely]] {
         Bun::didStartDynamicImport(globalObject, result, std::exchange(globalObject->onLoadPlugins.keyOfImportCall, {}));
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
@@ -4241,7 +4391,9 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSC treats a New entry as never requested, so mark it Fetching first.
     auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
     bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
-    JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
+    // The entry's promises are for the loads of the main thread.
+    bool loadsDirectly = JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm);
+    JSC::ModuleRegistryEntry* entry = loadsDirectly ? nullptr : loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
     if (isFirstFetch && runsScript)
         entry->setStatus(EntryStatus::Fetching);
@@ -4311,7 +4463,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     ASSERT(result);
     if (auto* promise = dynamicDowncast<JSC::JSPromise>(result)) {
         // JSC doesn't add a registry entry for the module passed to import() until this settles.
-        if (!entry && plugins.loadRoots.contains(moduleKey) && !plugins.moduleMocksBeingLoaded.contains(moduleKey))
+        if (!entry && !loadsDirectly && plugins.loadRoots.contains(moduleKey) && !plugins.moduleMocksBeingLoaded.contains(moduleKey))
             plugins.loadRootFetches.set(moduleKey, JSC::Strong<JSC::JSObject> { vm, promise });
         return unlessFetchedMeanwhile(promise);
     }
@@ -4695,7 +4847,9 @@ JSC::JSPromise* StandaloneGlobalObject::moduleLoaderFetch(JSGlobalObject* jsGlob
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     bool plainJS = !parameters || parameters->type() == ScriptFetchParameters::Type::JavaScript;
-    if (!plainJS || globalObject->onLoadPlugins.hasVirtualModules() || Bun__hasPlugins(globalObject))
+    // Other threads could register parts of the closure while this one collects it.
+    bool hasThreads = JSC::threadsEnabled() && vm.group()->hasThreads();
+    if (!plainJS || hasThreads || globalObject->onLoadPlugins.hasVirtualModules() || Bun__hasPlugins(globalObject))
         RELEASE_AND_RETURN(scope, GlobalObject::moduleLoaderFetch(jsGlobalObject, loader, key, referrer, WTF::move(parameters), WTF::move(fetcher)));
 
     JSString* keyJS = key.toString(globalObject);
@@ -4946,6 +5100,8 @@ JSFunction* GlobalObject::thenable(Zig::FFIFunction handler)
         JSFunction* function = slot.get();
         if (!function) {
             function = JSC::JSFunction::create(vm, this, 2, String(), handler, ImplementationVisibility::Public);
+            // Two threads can fill the same slot. The function that loses it is made again.
+            JSC::publicationFence();
             slot.set(vm, this, function);
             return function;
         }
@@ -5003,13 +5159,13 @@ extern "C" void Bun__InspectorConnection__disconnectAllOnExit(Zig::GlobalObject*
 void GlobalObject::prepareForDestruction()
 {
     auto& vm = this->vm();
-    auto* context = m_scriptExecutionContext.ptr();
+    auto* context = scriptExecutionContext();
 
     // Whatever was queued before exit began does not resurrect during teardown: process.exit()
     // runs 'exit' handlers and nothing after them (Node), and a worker's stop phase dispatches
     // close events, not stale microtasks. Anything the stop phase itself queues drains with it.
     vm.defaultMicrotaskQueue().clear();
-    if (auto* nextTickQueue = m_nextTickQueue.get())
+    if (auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this))
         nextTickQueue->discard(vm);
 
     // Tell cross-thread posters not to bother from here (what still lands is queued and released
@@ -5041,7 +5197,7 @@ void GlobalObject::forbidExecution()
 
     // Drop the module registry and require() cache so module-level bindings become unreachable
     // for the final collection (their ExternalStringImpl deallocators must run before ~VM).
-    {
+    if (!vm.isThreadVM()) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         this->clearModuleRegistry();
         scope.clearException();
@@ -5099,6 +5255,7 @@ void GlobalObject::addDerivedRealm(JSC::JSGlobalObject* realm)
 {
     if (!isBunTest)
         return;
+    JSC::CellLocker locker { this };
     if (m_derivedRealms.size() == m_derivedRealms.capacity())
         m_derivedRealms.removeAllMatching([](auto& derived) { return !derived; });
     m_derivedRealms.append(JSC::Weak<JSC::JSGlobalObject>(realm));

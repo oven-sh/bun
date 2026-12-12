@@ -165,7 +165,10 @@ impl FileLowering<'_, '_, '_, '_> {
         let layout = instance_layout(self);
         let types = &mut self.fragment.types;
         let ty = types.union(TypeTable::ANYTHING, TypeTable::ABSENT);
-        let field = self.create_hidden_field(self.count_instance_fields(), ty);
+        let mut field = self.create_hidden_field(self.count_instance_fields(), ty);
+        if self.inputs.options.uses_threads {
+            field.flags |= FieldFlags::KEEPS_FIRST_OBJECT;
+        }
         let field = self.fragment.add_layout_field(layout, field);
         self.resolved_fields.import_meta = Some(field);
         field
@@ -295,6 +298,13 @@ impl FileLowering<'_, '_, '_, '_> {
         has_simple_parameter_list(self.hir, function)
     }
 
+    /// Two threads may find the place of a declared function empty, and make one each.
+    pub(super) fn keeps_first_object(&self, binding: BindingRef) -> bool {
+        self.inputs.options.uses_threads
+            && matches!(binding, BindingRef::Symbol(it) if self.scopes.function_made_at_first_read(it).is_some())
+            && (self.scopes.placement(binding)).is_some_and(|it| it.storage != Storage::Local)
+    }
+
     fn create_environment_field(&mut self, binding: BindingRef, index: usize) -> Field {
         let label = format!("{index}");
         let label = self.intern_bytes(label.as_bytes());
@@ -307,6 +317,9 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         if placement.is_some_and(|placement| placement.is_immutable) {
             flags |= FieldFlags::IS_IMMUTABLE;
+        }
+        if self.keeps_first_object(binding) {
+            flags |= FieldFlags::KEEPS_FIRST_OBJECT;
         }
         let declared = self.location_position(binding);
         Field {

@@ -17,6 +17,7 @@ use crate::generated_bindgen::form_data::js_FormDataIterator;
 
 type Text<'a> = JsLocal<'a, JSString>;
 
+/// It is in one `FormData`, under whose lock all other refs are taken and dropped.
 #[derive(CellRefCounted)]
 pub(crate) struct File {
     ref_count: Cell<u32>,
@@ -135,6 +136,18 @@ pub(crate) struct DOMFormData {
 impl DOMFormData {
     pub(crate) fn entry_list(&self) -> Ref<'_, [Entry]> {
         Ref::map(self.entries.borrow(), BabyVec::as_slice)
+    }
+
+    /// It shares nothing that another thread can change.
+    #[cold]
+    pub(crate) fn snapshot(&self) -> Self {
+        let copy = |(name, value): &Entry| match value {
+            Value::String(_) => (name.clone(), value.clone()),
+            Value::File(it) => (name.clone(), Value::file(it.blob.dupe(), it.name.clone())),
+        };
+        let entries: Box<[_]> = self.entries.borrow().iter().map(copy).collect();
+        let entries = RefCell::new(entries.into());
+        Self { entries }
     }
 
     #[inline]

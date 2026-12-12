@@ -1,6 +1,7 @@
 //! Lines stored in one buffer, separated by `\n`.
 
 use super::markers::list_marker;
+use super::tag_formatters::starts_with_fence;
 use bun_core::strings;
 
 #[derive(Default)]
@@ -64,7 +65,7 @@ impl LineBuffer {
             }
         };
         list_marker(last).is_some()
-            || strings::trim_unicode_whitespace_start(last).starts_with(b"```")
+            || starts_with_fence(strings::trim_unicode_whitespace_start(last))
             || last.starts_with(b"    ")
     }
 

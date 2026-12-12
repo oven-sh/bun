@@ -164,6 +164,11 @@ fn is_inline_tag(token: &[u8]) -> bool {
         && strings::contains_char(token, b'}')
 }
 
+/// True if `word` would be a tag at the start of a line: `@scope/package`.
+fn is_tag(word: &[u8]) -> bool {
+    word.len() > 1 && word.starts_with(b"@")
+}
+
 /// Wraps a paragraph into lines of at most `max_width` columns. The first line gets `first_line_offset` fewer columns,
 /// and the others are indented by `continuation_indent`.
 pub(super) fn wrap_paragraph(
@@ -202,6 +207,7 @@ pub(super) fn wrap_paragraph(
             current_line_tag_count = tag_count;
         } else if current_width + 1 + word_width <= capacity + current_line_tag_count + tag_count
             || is_block_marker_token(word)
+            || is_tag(word)
         {
             current_line.push(b' ');
             current_line.extend_from_slice(word);
@@ -224,6 +230,7 @@ pub(super) fn wrap_paragraph(
         && current_width == effective_max
         && let Some(last_space) = find_last_breakable_space(&current_line)
         && !is_block_marker_token(&current_line[last_space + 1..])
+        && !is_tag(&current_line[last_space + 1..])
     {
         push_line(&current_line[..last_space], false);
         push_line(&current_line[last_space + 1..], false);

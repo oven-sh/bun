@@ -806,6 +806,12 @@ impl<'a> Formatter<'a> {
 
     // ───────────────────────────── inspecting written elements ─────────────────────────────
 
+    /// The columns that a line that starts here is indented by, if that's known already.
+    pub(crate) fn indentation(&self) -> Option<u32> {
+        self.tracker
+            .indentation(self.options().indent_width.value())
+    }
+
     /// Everything written so far. Save its length to inspect what's written after that point with
     /// `f.elements_from(start)`.
     #[inline]

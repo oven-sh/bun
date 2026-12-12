@@ -184,6 +184,7 @@ struct WorkerVmInit {
     env_loader: bun_dotenv::Loader,
     proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
     process_env: ProcessEnv,
+    coverage: Option<&'static bun_code_coverage::Collector>,
 }
 
 /// What the worker thread is handed: the parent's snapshot, and a ticket on the parent VM.
@@ -397,6 +398,7 @@ impl WebWorker {
             env_loader,
             proxy_env_slots,
             process_env: plan.env,
+            coverage: parent.coverage.get(),
         };
 
         let worker = Arc::new(WebWorker {
@@ -725,6 +727,7 @@ impl WebWorker {
         let dot_slash = OnceCell::new();
         let exit_code = VirtualMachine::run_worker(self, init.env_loader, options, |vm| {
             self.start_vm(vm, init.proxy_env_slots, init.process_env);
+            vm.coverage.set(init.coverage);
             self.spin(vm, &dot_slash);
             self.shutdown();
         });

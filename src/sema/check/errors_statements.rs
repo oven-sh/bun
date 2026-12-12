@@ -697,6 +697,7 @@ impl Checker<'_, '_> {
         {
             match hir[p].kind {
                 StmtKind::Labeled { .. } => parent = bound.parent_of_stmt(p),
+                _ if hir.body_without_counters(p) != p => parent = bound.parent_of_stmt(p),
                 StmtKind::If { .. }
                 | StmtKind::While { .. }
                 | StmtKind::DoWhile { .. }

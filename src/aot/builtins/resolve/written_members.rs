@@ -1272,7 +1272,7 @@ impl Resolver<'_, '_> {
             return true;
         }
         let written = key;
-        let key = input.hir.skip_type_assertions(key);
+        let key = input.hir.skip_counters_and_type_assertions(key);
         let constant;
         let known;
         let values: &[Constant] = match input.decisions.constant(input.hir, key) {
@@ -1370,7 +1370,7 @@ impl Resolver<'_, '_> {
 
     fn step_to_keys_of_object(&self, object: ExprId, walk: &mut WalkOverKeys) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let object = hir.skip_type_assertions(object);
+        let object = hir.skip_counters_and_type_assertions(object);
         if !walk.objects_seen.insert(object) {
             return true;
         }

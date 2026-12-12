@@ -380,6 +380,7 @@ impl Checker<'_, '_> {
             return false;
         };
         let hir = self.hir(file);
+        let expression = hir.without_counters(expression);
         matches!(
             hir[expression].kind,
             ExprKind::Binary {

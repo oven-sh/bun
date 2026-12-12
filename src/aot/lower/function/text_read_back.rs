@@ -296,6 +296,8 @@ fn find_parts<'t>(file: &File<'_>, atoms: &'t Interner<'_>, texts: &Stretches) -
                 continue;
             }
             NodeData::Expr(expression) if asks_for_type_of_name(file, expression) => continue,
+            NodeData::Expr(expression) if file.is_count(expression) => continue,
+            NodeData::Stmt(body) if file.body_without_counters(body) != body => (None, None),
             NodeData::Expr(expression)
                 if matches!(file[expression].kind, ExprKind::Cond { .. }) =>
             {

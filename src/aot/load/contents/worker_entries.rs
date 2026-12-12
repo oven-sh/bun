@@ -889,7 +889,9 @@ impl ContentsScan<'_, '_> {
                 ExprKind::Spread(held) => vec![held],
                 ExprKind::Cond { branches, .. } => {
                     let branches = hir.branches(branches);
-                    vec![branches.yes, branches.no]
+                    [branches.yes, branches.no]
+                        .map(|it| hir.without_counters(it))
+                        .into()
                 }
                 _ => Vec::new(),
             };

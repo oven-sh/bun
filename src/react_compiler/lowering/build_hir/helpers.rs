@@ -1000,6 +1000,7 @@ pub(super) fn lower_assignment_pattern_default(
     let continuation_block = builder.reserve(builder.current_block_kind());
 
     let consequent = builder.try_enter(BlockKind::Value, |builder, _| {
+        let default = &super::expr::lower_counters(builder, default)?;
         let default_value = lower_reorderable_expression(builder, default)?;
         lower_value_to_temporary(
             builder,

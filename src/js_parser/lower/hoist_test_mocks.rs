@@ -187,7 +187,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     && local.decls.slice().iter().any(|decl| {
                         decl.value.is_some_and(|value| {
                             matches!(
-                                self.unvisited_top_level_mock_call(value),
+                                self.unvisited_top_level_mock_call(value.without_counters()),
                                 Some((MockApi::Vi, b"hoisted"))
                             )
                         })
@@ -227,9 +227,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         matches!(local.kind, S::Kind::KConst | S::Kind::KLet)
             && local.decls.slice().iter().all(|decl| {
                 matches!(decl.binding.data, js_ast::binding::Data::BIdentifier(_))
-                    && decl
-                        .value
-                        .is_some_and(|value| self.is_unvisited_primitive_literal(value))
+                    && decl.value.is_some_and(|value| {
+                        self.is_unvisited_primitive_literal(value.without_counters())
+                    })
             })
     }
 

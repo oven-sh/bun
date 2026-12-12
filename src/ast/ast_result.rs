@@ -33,6 +33,8 @@ pub struct Ast<'a> {
     pub uses_exports_ref: bool,
     pub uses_module_ref: bool,
     pub uses_require_ref: bool,
+    /// How many the file has. `None` if they could not be found.
+    pub coverage_counters: Option<u32>,
     pub commonjs_module_exports_assigned_deoptimized: bool,
 
     pub force_cjs_to_esm: bool,
@@ -122,6 +124,7 @@ impl<'a> Ast<'a> {
             uses_exports_ref: false,
             uses_module_ref: false,
             uses_require_ref: false,
+            coverage_counters: None,
             commonjs_module_exports_assigned_deoptimized: false,
             force_cjs_to_esm: false,
             commonjs_lifted_to_esm: false,

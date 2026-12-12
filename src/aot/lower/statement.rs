@@ -28,7 +28,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.enter_suspending_rest(statement);
             self.move_environments_put_off(statements.start + index);
             if self.file.decisions().is_dead_stmt(statement) {
-                self.count_statement(statement);
                 continue;
             }
             if self.lower_store_at_birth(statement) {
@@ -72,9 +71,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     pub(crate) fn lower_file_statements(&mut self) {
         let hir = self.file.hir;
-        self.count_file_body();
-        for statement in hir.ids(hir.body) {
-            if module::is_moved_to_file_start(self.file, statement)
+        self.count(None);
+        for (index, statement) in hir.ids(hir.body).enumerate() {
+            if self.is_moved_to_file_start(statement, statements_behind(hir.body, index as u32))
                 && !self.file.decisions().is_dead_stmt(statement)
             {
                 self.lower_statement_in_place(statement, IdList::EMPTY);
@@ -92,9 +91,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         statement: StmtId,
         behind: IdList<StmtId>,
     ) {
-        if !module::is_moved_to_file_start(self.file, statement) {
+        if !self.is_moved_to_file_start(statement, behind) {
             self.lower_statement_in_place(statement, behind);
         }
+    }
+
+    fn is_moved_to_file_start(&self, statement: StmtId, behind: IdList<StmtId>) -> bool {
+        let hir = self.file.hir;
+        let counted = (hir.ids(behind).next()).filter(|_| hir.is_count_statement(statement));
+        module::is_moved_to_file_start(self.file, counted.unwrap_or(statement))
     }
 
     fn lower_checks_of_left_out_store(&mut self, statement: StmtId) {
@@ -136,11 +141,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_statement_in_place(&mut self, statement: StmtId, behind: IdList<StmtId>) {
+        if let StmtKind::Expr(it) = self.file.hir[statement].kind
+            && self.file.hir.is_count(it)
+        {
+            return self.lower_count(it);
+        }
         if self.file.hir.is_in_jsdoc(self.file.hir[statement].start) {
             return;
-        }
-        if self.file.counted_places.is_some() {
-            self.count_statement(statement);
         }
         if commonjs::is_erased(self.file, statement) {
             self.lower_read_of_unmade_callee(statement);

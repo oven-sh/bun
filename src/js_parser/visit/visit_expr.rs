@@ -913,8 +913,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         let mut e_ = expr.data.e_index().expect("infallible: variant checked");
 
-        // "a['b']" => "a.b"
-        if p.options.features.minify_syntax && !p.options.features.is_library {
+        let features = &p.options.features;
+        let prefers_dot =
+            (features.minify_syntax || features.would_minify_syntax) && !features.is_library;
+
+        // "a['b']" => "a.b", which can be a define
+        if prefers_dot {
             if let Some(mut s) = e_.index.data.e_string() {
                 if !s.is_utf16 && s.is_identifier(p.arena) {
                     let dot = p.new_expr(
@@ -1033,10 +1037,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         // "a['b' + '']" => "a.b"
                         // "enum A { B = 'b' }; a[A.B]" => "a.b"
-                        if p.options.features.minify_syntax
-                            && !p.options.features.is_library
-                            && s.is_identifier(p.arena)
-                        {
+                        if prefers_dot && s.is_identifier(p.arena) {
                             let dot = p.new_expr(
                                 E::Dot {
                                     name: s.data,
@@ -1594,13 +1595,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         let was_anonymous_named_expr = e2.right.is_anonymous_named();
                         // Propagate name for anonymous decorated class expressions
                         if was_anonymous_named_expr
-                            && matches!(e2.right.data, Data::EClass(..))
-                            && e2
-                                .right
-                                .data
-                                .e_class()
-                                .expect("infallible: variant checked")
-                                .should_lower_standard_decorators
+                            && (e2.right.without_counters().data.e_class())
+                                .is_some_and(|it| it.should_lower_standard_decorators)
                             && matches!(e2.left.data.tag(), Tag::EIdentifier)
                         {
                             p.decorator_class_name = Some(
@@ -1742,14 +1738,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if property.initializer.is_some() {
                 let was_anonymous_named_expr = property.initializer.unwrap().is_anonymous_named();
                 if was_anonymous_named_expr
-                    && matches!(property.initializer.unwrap().data, Data::EClass(..))
-                    && property
+                    && (property
                         .initializer
                         .unwrap()
+                        .without_counters()
                         .data
-                        .e_class()
-                        .unwrap()
-                        .should_lower_standard_decorators
+                        .e_class())
+                    .is_some_and(|it| it.should_lower_standard_decorators)
                 {
                     if let Some(val) = property.value {
                         if matches!(val.data.tag(), Tag::EIdentifier) {
@@ -2178,7 +2173,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require(first, &state);
                         return;
                     }
-                    Data::EIf(..) => {
+                    _ if matches!(first.without_counters().data, Data::EIf(..)) => {
                         // require(FOO  ? '123' : '456') => FOO ? require('123') : require('456')
                         // This makes static analysis later easier
                         if let Some(transposed) = p.maybe_transpose_if_require(first, &state) {
@@ -2236,7 +2231,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require_resolve_known_string(first, expr.loc);
                         return;
                     }
-                    Data::EIf(..) => {
+                    _ if matches!(first.without_counters().data, Data::EIf(..)) => {
                         // require.resolve(FOO  ? '123' : '456')
                         //  =>
                         // FOO ? require.resolve('123') : require.resolve('456')

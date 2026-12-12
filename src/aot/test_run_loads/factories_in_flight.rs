@@ -25,7 +25,7 @@ fn settles_at_once(hir: &File<'_>, factory: ExprId) -> bool {
     }
     match function.body {
         FnBody::None => false,
-        FnBody::Expr(value) => is_object_literal(hir, value),
+        FnBody::Expr(value) => is_object_literal(hir, hir.without_counters(value)),
         FnBody::Block(statements) => {
             let statements: Vec<StmtId> = hir.ids(statements).collect();
             let Some((&last, before)) = statements.split_last() else {

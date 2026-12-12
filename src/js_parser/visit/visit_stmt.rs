@@ -69,6 +69,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(*stmt);
                 Ok(())
             }
+            StmtData::SExpr(it) if it.value.as_count().is_some() => {
+                p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
+                stmts.push(*stmt);
+                Ok(())
+            }
             StmtData::STypeScript(_) => {
                 p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
                 Ok(())
@@ -1674,8 +1679,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.visit_expr(val);
 
             // "return undefined;" can safely just always be "return;"
-            if let Some(v) = data.value {
-                if matches!(v.data, js_ast::ExprData::EUndefined(_)) {
+            if let Some(mut v) = data.value {
+                if matches!(v.without_counters().data, js_ast::ExprData::EUndefined(_)) {
+                    while let Some(counted) = v.as_counted() {
+                        stmts.extend(counted.left.as_count().map(|it| p.count_stmt(it)));
+                        v = counted.right;
+                    }
                     // Returning undefined is implicit
                     data.value = None;
                 }

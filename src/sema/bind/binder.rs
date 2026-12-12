@@ -1466,7 +1466,7 @@ impl<'f, 's> Binder<'f, 's> {
             (self.f[expr].kind, sense),
             (ExprKind::True, false) | (ExprKind::False, true)
         ) && !is_parenthesized(self.f, expr)
-            && !matches!(self.b.parent_of_expr(expr), Parent::Expr(p)
+            && !matches!(self.b.parent_of_expr(self.with_counters(expr)), Parent::Expr(p)
                 if matches!(self.f[p].kind, ExprKind::Binary { op: BinOp::Nullish, .. })
                     || self.chain_of(p).is_some_and(|(inner, is_root)| is_root && inner == expr))
         {
@@ -1526,14 +1526,24 @@ impl<'f, 's> Binder<'f, 's> {
                 ExprKind::Unary {
                     op: UnOp::Not,
                     operand,
-                } => e = operand,
+                } => e = self.f.without_counters(operand),
                 ExprKind::Binary {
                     op: BinOp::And | BinOp::Or | BinOp::Nullish,
                     ..
                 } => return true,
-                _ => return false,
+                // `counted` handles the conditions.
+                _ => return self.f.without_counters(e) != e,
             }
         }
+    }
+
+    fn with_counters(&self, mut e: ExprId) -> ExprId {
+        while let Parent::Expr(parent) = self.b.parent_of_expr(e)
+            && self.f.without_counters(parent) != parent
+        {
+            e = parent;
+        }
+        e
     }
 
     fn condition(&mut self, e: ExprId, parent: Parent, on_true: FlowId, on_false: FlowId) {
@@ -1547,6 +1557,15 @@ impl<'f, 's> Binder<'f, 's> {
         // An optional chain handles its own conditions.
         if e.is_none() || !self.is_logical(e) && self.chain_of(e).is_none() {
             self.flow_conditions(e, on_true, on_false);
+        }
+    }
+
+    #[inline(never)]
+    fn counted(&mut self, count: ExprId, e: ExprId, parent: Parent, targets: (FlowId, FlowId)) {
+        self.expr(count, parent);
+        match targets.0.is_some() {
+            true => self.condition(e, parent, targets.0, targets.1),
+            false => self.expr(e, parent),
         }
     }
 
@@ -5312,6 +5331,11 @@ impl<'f, 's> Binder<'f, 's> {
                 left,
                 right,
             } => self.logical(id, left, right, targets, false),
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                left,
+                right,
+            } if self.f.is_count(left) => self.counted(left, right, me, targets),
             ExprKind::Assign {
                 op: Some(BinOp::And | BinOp::Or | BinOp::Nullish),
                 target,
@@ -5624,7 +5648,8 @@ impl<'f, 's> Binder<'f, 's> {
     /// `isTopLevelLogicalExpression`. `enter_expr` records the parents.
     fn is_top_level_logical_expression(&self, mut node: ExprId) -> bool {
         while let Parent::Expr(parent) = self.b.parent_of_expr(node)
-            && matches!(self.f[parent].kind, ExprKind::Unary { op: UnOp::Not, .. })
+            && (matches!(self.f[parent].kind, ExprKind::Unary { op: UnOp::Not, .. })
+                || self.f.without_counters(parent) != parent)
         {
             node = parent;
         }
@@ -5745,7 +5770,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.call_flow_of_comma_operand(left);
             }
             self.expr(right, me);
-            if op == BinOp::Comma {
+            if op == BinOp::Comma && !self.f.is_count(left) {
                 self.call_flow_of_comma_operand(right);
             }
             match self.b.parent_of_expr(node) {

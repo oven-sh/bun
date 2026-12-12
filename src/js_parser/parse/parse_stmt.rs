@@ -213,6 +213,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut current_if: Option<js_ast::StoreRef<S::If>> = None;
 
         loop {
+            let counter = p.take_counter();
             p.lexer.next()?;
             p.lexer.expect(T::TOpenParen)?;
             let test = p.parse_expr(Level::Lowest)?;
@@ -221,7 +222,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 lexical_decl: LexicalDecl::AllowFnInsideIf,
                 ..Default::default()
             };
-            let yes = p.parse_stmt(&mut stmt_opts)?;
+            let yes = p.parse_body(&mut stmt_opts)?;
 
             // Create the if node
             let if_stmt = p.s(
@@ -242,7 +243,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Link to previous if statement's else branch
             if let Some(mut prev_if) = current_if {
                 // `StoreRef` `DerefMut` — arena-allocated S::If from prior iteration.
-                prev_if.no = Some(if_stmt);
+                prev_if.no = Some(counter.map_or(if_stmt, |it| p.counted_stmt(it, Some(if_stmt))));
             }
 
             // Set current if for next iteration. The S::If was just allocated via Stmt::alloc;
@@ -253,6 +254,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
 
             if p.lexer.token != T::TElse {
+                if let Some(coverage) = &p.coverage {
+                    let skipped = js_ast::coverage::Event::Skipped;
+                    let counter = coverage.counter_at(current_loc.start as u32, skipped);
+                    current_if.unwrap().no = counter.map(|it| p.counted_stmt(it, None));
+                }
                 return Ok(root_if.unwrap());
             }
 
@@ -266,7 +272,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ..Default::default()
                 };
                 // current_if was set just above in this iteration; `StoreRef` `DerefMut`.
-                let no = p.parse_stmt(&mut stmt_opts)?;
+                let no = p.parse_body(&mut stmt_opts)?;
                 let mut cur = current_if.unwrap();
                 cur.no = Some(no);
                 return Ok(root_if.unwrap());
@@ -282,7 +288,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn t_do(p: &mut Self, _: &mut ParseStatementOptions, loc: bun_ast::Loc) -> Result<Stmt> {
         p.lexer.next()?;
         let mut stmt_opts = ParseStatementOptions::default();
-        let body = p.parse_stmt(&mut stmt_opts)?;
+        let body = p.parse_body(&mut stmt_opts)?;
         p.lexer.expect(T::TWhile)?;
         p.lexer.expect(T::TOpenParen)?;
         let test = p.parse_expr(Level::Lowest)?;
@@ -305,7 +311,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.expect(T::TCloseParen)?;
 
         let mut stmt_opts = ParseStatementOptions::default();
-        let body = p.parse_stmt(&mut stmt_opts)?;
+        let body = p.parse_body(&mut stmt_opts)?;
 
         Ok(p.s(S::While { body, test }, loc))
     }
@@ -324,7 +330,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // semantics of the code.
         p.push_scope_for_parse_pass(js_ast::scope::Kind::With, body_loc)?;
         let mut stmt_opts = ParseStatementOptions::default();
-        let body = p.parse_stmt(&mut stmt_opts)?;
+        let body = p.parse_body(&mut stmt_opts)?;
         p.pop_scope();
 
         Ok(p.s(
@@ -379,6 +385,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 'case_body: loop {
+                    if let Some(counter) = p.take_counter() {
+                        body.push(p.count_stmt(counter));
+                    }
                     match p.lexer.token {
                         T::TCloseBrace | T::TCase | T::TDefault => {
                             break 'case_body;
@@ -601,6 +610,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         ..Default::default()
                     };
 
+                    let counter = p.take_counter();
                     let res = p.parse_expr_or_let_stmt(&mut stmt_opts)?;
                     match res.stmt_or_expr {
                         js_ast::StmtOrExpr::Stmt(stmt) => {
@@ -615,6 +625,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             if !matches!(expr.data, js_ast::ExprData::EIdentifier(_)) {
                                 bad_async_range = None;
                             }
+                            let expr = p.counted_expr(counter, expr);
                             init_ = Some(p.s(
                                 S::SExpr {
                                     value: expr,
@@ -668,7 +679,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let value = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseParen)?;
                 let mut stmt_opts = ParseStatementOptions::default();
-                let body = p.parse_stmt(&mut stmt_opts)?;
+                let body = p.parse_body(&mut stmt_opts)?;
                 return Ok(p.s(
                     S::ForOf {
                         is_await: is_for_await,
@@ -687,7 +698,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let value = p.parse_expr(Level::Lowest)?;
                 p.lexer.expect(T::TCloseParen)?;
                 let mut stmt_opts = ParseStatementOptions::default();
-                let body = p.parse_stmt(&mut stmt_opts)?;
+                let body = p.parse_body(&mut stmt_opts)?;
                 return Ok(p.s(
                     S::ForIn {
                         init: init_.unwrap(),
@@ -723,7 +734,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             p.lexer.expect(T::TCloseParen)?;
             let mut stmt_opts = ParseStatementOptions::default();
-            let body = p.parse_stmt(&mut stmt_opts)?;
+            let body = p.parse_body(&mut stmt_opts)?;
             Ok(p.s(
                 S::For {
                     init: init_,
@@ -1000,6 +1011,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 if p.lexer.is_contextual_keyword(b"async") {
                     let async_range = p.lexer.range();
+                    let counter = p.take_counter();
                     p.lexer.next()?;
                     if p.lexer.token == T::TFunction && !p.lexer.has_newline_before {
                         p.lexer.next()?;
@@ -1044,7 +1056,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         p.parse_async_prefix_expr(async_range, Level::Comma, EFlags::None)?;
                     p.parse_suffix(&mut expr, Level::Comma, None, EFlags::None)?;
                     p.lexer.expect_or_insert_semicolon()?;
-                    let value = js_ast::StmtOrExpr::Expr(expr);
+                    let value = js_ast::StmtOrExpr::Expr(p.counted_expr(counter, expr));
                     return Ok(p.s(
                         S::ExportDefault {
                             default_name,
@@ -1709,7 +1721,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             _ => {}
         }
-        let stmt_result = p.parse_stmt(&mut nested_opts);
+        let stmt_result = p.parse_body(&mut nested_opts);
         p.pop_scope();
         let stmt = stmt_result?;
         Ok(p.s(S::Label { name: _name, stmt }, loc))

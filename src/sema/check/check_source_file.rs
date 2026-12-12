@@ -1897,6 +1897,7 @@ impl<'s> Checker<'_, 's> {
                     let fallthrough = bound.case_fallthrough[c.idx()];
                     if self.module_options(file).no_fallthrough_cases_in_switch
                         && fallthrough.is_some()
+                        && (hir.ids(hir[c].body)).any(|it| !hir.is_count_statement(it))
                         && self.is_reachable(file, fallthrough)
                     {
                         self.error(file, c, 7029, &[]);
@@ -2147,6 +2148,7 @@ impl<'s> Checker<'_, 's> {
                     check_template_spans(self, file, exprs);
                 }
             }
+            ExprKind::Call(c) if hir[c].close_pos == crate::hir::COUNTS_COVERAGE => {}
             // `resolveCall`: the type arguments of `super<T>()` are those of the `extends` clause.
             ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) => {
                 let serialization_level = self.serialization_level;

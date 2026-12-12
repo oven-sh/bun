@@ -781,6 +781,18 @@ fn in_a_test_run_a_file_notes_the_names_that_a_named_object_is_asked_for_and_doe
 }
 
 #[test]
+fn function_behind_a_counter_exposes_its_receiver() {
+    let covered = Setup {
+        is_covered: true,
+        ..TEST_RUN
+    };
+    let source = "const a = 0, g = function () { return this; }; Reflect.set(process, 'exit', g);";
+    with_case(covered, source, |case| {
+        assert!(case.hir.has_counters && case.exposes(BuiltinId::Process))
+    });
+}
+
+#[test]
 fn replaced_member_receivers_are_exposed() {
     const IMPORTS: &str =
         "import { afterEach, beforeEach, expect, jest, mock, spyOn, vi } from 'bun:test'; ";

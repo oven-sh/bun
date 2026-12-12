@@ -43,7 +43,8 @@ plugin({
         });
 
         return {
-          contents: result.js.code,
+          // The source map is for `bun test --coverage`
+          contents: `${result.js.code}\n//# sourceMappingURL=${result.js.map.toUrl()}`,
           loader: "js",
         };
       } catch (err) {

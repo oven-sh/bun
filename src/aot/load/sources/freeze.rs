@@ -292,6 +292,7 @@ fn freeze_file(
         loader,
         byte_count: payload.map_or(0, |payload| payload.byte_count as u64),
         depends_on_more_than_source: payload.is_some_and(|it| it.depends_on_more_than_source),
+        counted: payload.and_then(|it| it.counted.clone()),
         is_second_form: context.maps.is_second_form(file, module.path.text),
         public_path,
         display_path,

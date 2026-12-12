@@ -63,7 +63,6 @@ impl FileLowering<'_, '_, '_, '_> {
         let plan = self.class_plan(class);
         let is_derived = is_derived_class(self.hir, class);
         let mut lowering = FunctionLowering::begin(self, function);
-        lowering.count_function(source);
         if is_derived {
             lowering.lower_parameters(source);
             if plan.injection_point == InjectionPoint::Start && has_injected_steps(&plan) {
@@ -96,7 +95,6 @@ impl FileLowering<'_, '_, '_, '_> {
         let plan = self.class_plan(class);
         let is_derived = is_derived_class(self.hir, class);
         let mut lowering = FunctionLowering::begin(self, function);
-        lowering.count_made_constructor(class);
         let this = match is_derived {
             true => lowering.emit_implicit_super_call(class),
             false => lowering.emit_allocation(class),
@@ -321,7 +319,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .file
             .scopes
             .placement(BindingRef::Slot(scope, ScopeSlot::This));
-        if holds_itself || placement.is_some_and(|it| it.storage != Storage::Local) {
+        // In a counted build the values that are evaluated first can name it.
+        if holds_itself
+            || self.file.counts_executions()
+            || placement.is_some_and(|it| it.storage != Storage::Local)
+        {
             return ObjectAtBirth::Allocated(self.emit_allocation(class));
         }
         let prototype = self.emit_construct_prototype(class);
@@ -412,7 +414,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let Some((class, object, store)) = next.filter(|next| next.2.statement == statement) else {
             return false;
         };
-        self.count_statement(statement);
         let value = self.lower_value_of_store(class, &store, object);
         let is_last = self.birth.as_mut().is_some_and(|birth| {
             birth.values.push(value);
@@ -472,7 +473,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let parameter_properties = parameter_properties.collect();
         let mut values = SmallVec::new();
         for store in &stores {
-            self.count_statement(store.statement);
             values.push(self.lower_value_of_store(class, store, ObjectAtBirth::Allocated(this)));
         }
         self.set_position(caller_position);

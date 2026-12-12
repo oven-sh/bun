@@ -30,7 +30,6 @@ struct Bytes {
 }
 
 type PathCallback<'a> = dyn FnMut(&[u8]) -> bool + 'a;
-type CountedFileCallback<'a> = dyn FnMut(&[u8], &[u64]) + 'a;
 type FirstLoadCallback<'a> = dyn FnMut(&[u8], bool) + 'a;
 
 #[repr(C)]
@@ -69,12 +68,6 @@ unsafe extern "C" {
         start: FfiSlice<'_>,
         context: &mut &mut PathCallback<'_>,
         each: extern "C" fn(&mut &mut PathCallback<'_>, FfiSlice<'_>) -> bool,
-    );
-    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
-    fn Bun__AOT__forEachCountedFile(
-        vm: &crate::VM,
-        context: &mut &mut CountedFileCallback<'_>,
-        each: extern "C" fn(&mut &mut CountedFileCallback<'_>, FfiSlice<'_>, FfiSlice<'_, u64>),
     );
     #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachFirstLoad(
@@ -485,23 +478,6 @@ fn for_each_module_path_starting_with(start: &[u8], mut each: &mut PathCallback<
     }
     // SAFETY: the call stores neither `start` nor `each`.
     unsafe { Bun__AOT__forEachFilePathStartingWith(FfiSlice::new(start), &mut each, call) };
-}
-
-/// The files that have run in a program built for `bun test --aot --coverage`: what the build said of each, and how often its places ran, by
-/// the build's numbers. A place past the end has not run.
-pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut CountedFileCallback<'_>) {
-    extern "C" fn call(
-        each: &mut &mut CountedFileCallback<'_>,
-        description: FfiSlice<'_>,
-        counts: FfiSlice<'_, u64>,
-    ) {
-        each(description.as_slice(), counts.as_slice())
-    }
-    if compiled_program().is_none() {
-        return;
-    }
-    // SAFETY: the VM is that of this thread, and the call does not store `each`.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm(), &mut each, call) };
 }
 
 /// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that

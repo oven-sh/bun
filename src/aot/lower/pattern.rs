@@ -179,7 +179,11 @@ pub(super) fn apply_default_with(
     lowering.jump(join);
     lowering.continue_in(use_default);
     let name = match lowering.file.node_shape(target) {
-        NodeShape::Leaf => lowering.file.default_function_name(target, default, holder),
+        NodeShape::Leaf => (lowering.file).default_function_name(
+            target,
+            lowering.file.hir.without_counters(default),
+            holder,
+        ),
         NodeShape::Object | NodeShape::Array | NodeShape::Hole => None,
     };
     let default_value = match name {
@@ -216,7 +220,6 @@ mod tests {
             minifies_identifiers: false,
             minifies_whitespace: false,
             obfuscates: false,
-            counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
         };

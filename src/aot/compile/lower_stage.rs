@@ -819,6 +819,8 @@ impl Build<'_> {
         is_seen_otherwise_by_project: impl Fn(&BuildDiagnostic) -> bool,
     ) {
         let read_texts_of_build = views.read_texts_of_build;
+        // To the checker a counted value is the end of a comma expression, which can have another type.
+        let has_counters = self.options.aot.covered_files.is_some();
         let is_asked = |it: &BuildDiagnostic| {
             let is_about_types = match it.diagnostic.class {
                 DiagnosticClass::Semantic
@@ -832,7 +834,7 @@ impl Build<'_> {
             is_about_types
                 && matches!(it.effect, Effect::StopsBuild | Effect::Warns)
                 && !it.diagnostic.path.is_empty()
-                && is_seen_otherwise_by_project(it)
+                && (has_counters || is_seen_otherwise_by_project(it))
         };
         let asked = diagnostics.iter().filter(|it| is_asked(it));
         let mut paths: Vec<Vec<u8>> = asked.map(|it| it.diagnostic.path.clone()).collect();
@@ -949,7 +951,7 @@ impl Build<'_> {
         diagnostics.retain(|it| {
             let found = &it.diagnostic;
             let is_kept = !is_asked(it)
-                || unasked.contains(&found.path)
+                || unasked.contains(&found.path) && !has_counters
                 || reported.contains(&place_of(found))
                 || place_of(found).2 && is_held(found);
             // A name that the build doesn't find and the project does is one that only the DOM declares. The build knows nothing
@@ -1083,7 +1085,6 @@ impl Build<'_> {
             minifies_identifiers: self.options.minifies_identifiers,
             minifies_whitespace: self.options.minifies_whitespace,
             obfuscates: self.options.aot.hides_names(),
-            counts_executions: self.options.aot.counts_executions,
             runs_tests: self.options.load.runs_tests,
             divides_small_files: self.options.aot.lowers_small_files_in_parts,
         }

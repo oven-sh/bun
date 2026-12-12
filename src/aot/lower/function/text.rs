@@ -177,7 +177,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     FnBody::Block(statements) => hir
                         .ids(statements)
                         .take_while(|&it| it != id)
-                        .filter(|&it| !hir.is_erased_statement(it))
+                        .filter(|&it| !hir.is_erased_statement(it) && !hir.is_count_statement(it))
                         .last(),
                     _ => None,
                 },

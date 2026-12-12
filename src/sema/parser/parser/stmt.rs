@@ -190,6 +190,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.is_too_deep() {
             return StmtId::NONE;
         }
+        if let Some(count) = self.take_count() {
+            return self.counted_statement(count);
+        }
         if self.token() == T::Let && (self.is_ecmascript || self.options.dialect.oxc) {
             let is_declaration = self.look_ahead(|p| {
                 p.next();
@@ -772,12 +775,77 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.s.ids.push(statement.0);
         if self.is_ecmascript
             && self.options.compiles
+            && !self.options.keeps_comma_statements
             && let Some(StmtKind::Expr(expression)) =
                 self.f.stmts.get(statement.idx()).map(|it| it.kind)
             && self.is_comma(expression)
         {
             self.split_comma_statement(statement, expression);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn count_statement(&mut self, count: ExprId) -> StmtId {
+        let pos = self.f.exprs[count.idx()].pos;
+        self.f.stmts.push(Stmt {
+            kind: StmtKind::Expr(count),
+            start: pos,
+            loc: TextRange { pos, end: pos },
+        });
+        StmtId(self.f.stmts.len() as u32 - 1)
+    }
+
+    #[inline(always)]
+    fn push_count_statement(&mut self) {
+        if let Some(count) = self.take_count() {
+            let statement = self.count_statement(count);
+            self.s.ids.push(statement.0);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn counted_statement(&mut self, count: ExprId) -> StmtId {
+        let (start, base) = (self.start(), self.s.ids.len());
+        let both = [self.count_statement(count), self.embedded_statement()];
+        self.s.ids.extend(both.map(|it| it.0));
+        let list = self.take_ids(base);
+        self.add_stmt(StmtKind::Block(list), start, Span::EMPTY)
+    }
+
+    /// `a = 1, {} = count, b = 2` leaves the initializer of `b` as it is written.
+    #[cold]
+    #[inline(never)]
+    fn initializer_behind_count(&mut self, name: PatId, kind: VarKind, flags: Flags) -> ExprId {
+        self.next();
+        let takes_pattern = match kind {
+            // The object is asked for the name first, and can throw.
+            VarKind::Var => !self.has_context(ctx::IN_WITH),
+            VarKind::Let | VarKind::Const => true,
+            VarKind::Using | VarKind::AwaitUsing => false,
+        };
+        if takes_pattern
+            && let Some(&Pat { pos, .. }) = self.f.pats.get(name.idx())
+            && let Some(init) = self.take_count_to(pos)
+        {
+            self.s.var_decls.push(VarDecl {
+                pat: self.f.pat(PatKind::Object(Span::EMPTY), pos, pos),
+                ty: TypeNodeId::NONE,
+                init,
+                kind,
+                flags: flags - Flags::DEFINITE,
+                loc: TextRange { pos, end: pos },
+            });
+        }
+        self.assignment_expression()
+    }
+
+    fn else_for_coverage(&mut self, start_of_if: u32) -> Option<StmtId> {
+        let skipped = bun_ast::coverage::Event::Skipped;
+        let counter = self.coverage?.counter_at(start_of_if, skipped)?;
+        let count = self.f.add_count(counter, self.prev_end());
+        Some(self.count_statement(count))
     }
 
     fn is_comma(&self, expression: ExprId) -> bool {
@@ -1022,6 +1090,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let is_name = |it: &Pat| matches!(it.kind, PatKind::Ident(_));
             let init = loop {
                 let token = match self.token() {
+                    T::Equals if self.coverage.is_some() && self.s.var_decls.len() > base => {
+                        break self.initializer_behind_count(pat, kind, flags);
+                    }
                     T::Equals => break self.initializer(),
                     // oxc reports the `?` and continues.
                     T::Question if ty.is_none() && self.reports_like_oxc() => {
@@ -1405,6 +1476,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 continue;
             }
+            self.push_count_statement();
             let statement = self.statement();
             if is_in_prologue {
                 is_in_prologue = self.take_directive(statement);
@@ -1416,6 +1488,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             self.push_statement(statement);
         }
+        self.push_count_statement();
         self.leave_list(lists);
         self.take_ids(base)
     }
@@ -1469,7 +1542,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let yes = self.embedded_statement();
         let no = match self.eat(T::Else) {
             true => self.embedded_statement(),
-            false => StmtId::NONE,
+            false => self.else_for_coverage(start.pos).unwrap_or(StmtId::NONE),
         };
         self.add_stmt(StmtKind::If { test, yes, no }, start, Span::EMPTY)
     }
@@ -1511,7 +1584,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let object = self.expression_allowing_in();
         let close = self.pos();
         self.expect_matching((T::OpenParen, T::CloseParen), open);
+        let saved = self.enter_context(ctx::IN_WITH, 0);
         let body = self.embedded_statement();
+        self.context = saved;
         let end = self.f.stmts.get(body.idx()).map_or(0, |it| it.loc.end);
         self.f.with_bodies.push((close + 1, end));
         self.add_stmt(StmtKind::With { object, body }, start, Span::EMPTY)
@@ -1785,6 +1860,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             while !matches!(self.token(), T::Case | T::Default | T::CloseBrace | T::Eof)
                 && self.is_at_element(ListKind::SwitchClauseStatements)
             {
+                self.push_count_statement();
                 let statement = self.statement();
                 if self.reads_jsdoc() {
                     self.statement_jsdoc(statement);
@@ -1792,6 +1868,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 self.s.ids.push(statement.0);
             }
+            self.push_count_statement();
             self.leave_list(lists);
             let body = self.take_ids(ids);
             if self.reads_jsdoc() {

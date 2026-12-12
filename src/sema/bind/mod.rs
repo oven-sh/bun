@@ -2007,6 +2007,9 @@ impl<S: Storage> BoundIn<S> {
                 left,
                 right,
             } => self.is_context_sensitive(left) || self.is_context_sensitive(right),
+            ExprKind::Binary { left, right, .. } => {
+                hir.is_count(left) && self.is_context_sensitive(right)
+            }
             _ => false,
         }
     }

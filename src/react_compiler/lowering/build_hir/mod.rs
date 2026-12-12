@@ -264,6 +264,7 @@ pub(super) fn lower_inner<'h>(
     match expr_body {
         Some(expr) => {
             let fallthrough = builder.reserve(BlockKind::Block);
+            let expr = &expr::lower_counters(&mut builder, expr)?;
             let value = lower_expression_to_temporary(&mut builder, expr)?;
             builder.terminate_with_continuation(
                 Terminal::Return {

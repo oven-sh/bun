@@ -1,6 +1,6 @@
 // Programs whose positions are known, for source-positions.test.ts.
 //
-// Before each line is how often `bun test --coverage` says it ran, or `-` if there is nothing on it to run.
+// Before each line is how often `bun test --coverage` says it ran, or `-` if no statement starts on it.
 // `at()` reports where the runtime says it was called from and counts its calls. `caught(e, "text")` reports where the
 // runtime says `e` was thrown, which has to be the first "text" of the file. Neither position is written down anywhere:
 // the test looks for the call in the text. A call in tail position has no caller to report, so `at()` is never returned.
@@ -13,16 +13,15 @@ export type Case = {
 };
 
 export const cases: Record<string, Case> = {
-  // A function that never ran has the lines its code is on, up to the last.
   "uncalled.ts": {
     functions: "1/2",
     lines: `
- 1|export function called() {
+ -|export function called() {
  1|  return 1;
  -|}
  -|
  -|// a comment
- 0|export function uncalled(a: number) {
+ -|export function uncalled(a: number) {
  -|  // a comment
  -|
  0|  const b = a + 1;
@@ -49,46 +48,46 @@ export const cases: Record<string, Case> = {
     functions: "1/1",
     lines: `
  1|let total = 0;
- 4|function add(n: number) {
+ -|function add(n: number) {
  4|  total += n;
  -|}
- 4|for (let i = 0; i < 3; i++) {
+ 1|for (let i = 0; i < 3; i++) {
  3|  add(i);
  -|}
  1|add(1);
- 1|export { total };
+ -|export { total };
 `,
   },
   "branches.ts": {
     functions: "4/5",
     lines: `
- 2|export function f(x: boolean) {
+ -|export function f(x: boolean) {
  2|  if (x) {
  2|    return 1;
- 0|  } else {
+ -|  } else {
  0|    return 2;
  -|  }
  -|}
- 1|export function g(x: number) {
+ -|export function g(x: number) {
  1|  switch (x) {
- 0|    case 1:
+ -|    case 1:
  0|      return "one";
- 1|    case 2:
+ -|    case 2:
  1|      return "two";
- 0|    default:
+ -|    default:
  0|      return "many";
  -|  }
  -|}
- 1|export function h() {
+ -|export function h() {
  1|  try {
  1|    throw new Error("x");
- 1|  } catch (e) {
+ -|  } catch (e) {
  1|    return 1;
- 1|  } finally {
+ -|  } finally {
  1|    f(true);
  -|  }
  -|}
- 1|export function k(x: boolean) {
+ -|export function k(x: boolean) {
  1|  if (x) {
  0|    const inner = () => true;
  0|    f(inner());
@@ -105,11 +104,11 @@ export const cases: Record<string, Case> = {
   "else.ts": {
     functions: "2/2",
     lines: `
- 6|function a() {}
- 2|function f(x: boolean) {
+ -|function a() {}
+ -|function f(x: boolean) {
  2|  if (x) {
  0|    a();
- 2|  } else {
+ -|  } else {
  2|    a();
  -|  }
  2|  if (x) {
@@ -137,9 +136,9 @@ export const cases: Record<string, Case> = {
  -|};
  -|declare const d: number;
  1|export const e: B = {
- 1|  a: 1,
- 1|};
- 0|export function f(x: C): A | undefined {
+ -|  a: 1,
+ -|};
+ -|export function f(x: C): A | undefined {
  0|  return undefined;
  -|}
 `,
@@ -147,93 +146,91 @@ export const cases: Record<string, Case> = {
   "multiline.ts": {
     functions: "2/3",
     lines: `
- 1|function id<T>(x: T): T {
+ -|function id<T>(x: T): T {
  1|  return x;
  -|}
  1|export const a = id(
- 1|  1 +
+ -|  1 +
  -|    2,
- 1|);
+ -|);
  1|export const b = \`one
- 1|two \${a}
+ -|two \${a}
  -|three\`;
  1|export const c = [
- 1|  1,
- 1|  2,
- 2|].map(x =>
+ -|  1,
+ -|  2,
+ -|].map(x =>
  2|  x * 2,
- 1|);
+ -|);
  1|export const never = () => [
- 0|  1,
- 0|  2,
- 0|];
+ -|  1,
+ -|  2,
+ -|];
 `,
   },
-  // Both braces of an object literal are code, and of a pattern that is assigned to, which a `var` in a block becomes.
-  // Those of a block, a body, a class and a binding are not.
   "braces.ts": {
     functions: "5/7",
     lines: `
- 2|const twice = (
- 2|  n: number,
+ 1|const twice = (
+ -|  n: number,
  2|): { x: number } => ({
- 2|  x: n,
- 2|});
- 1|const typed: {
+ -|  x: n,
+ -|});
+ -|const typed: {
  -|  v: number;
  1|} = {
- 1|  v: 1,
- 1|};
- 3|const thrice = () =>
+ -|  v: 1,
+ -|};
+ 1|const thrice = () =>
  3|  ({
- 3|    y: typed.v,
- 3|  });
+ -|    y: typed.v,
+ -|  });
  1|export const never = () =>
  0|  ({
- 0|    z: 1,
- 0|  });
+ -|    z: 1,
+ -|  });
  1|const list = [
- 1|  {
- 1|    one: 1,
- 1|  },
- 1|  {
- 1|    two: 2,
- 1|  },
- 1|];
+ -|  {
+ -|    one: 1,
+ -|  },
+ -|  {
+ -|    two: 2,
+ -|  },
+ -|];
  1|export const chosen = !typed.v
- 0|  ? {
- 0|      yes: 1,
- 0|    }
- 1|  : {
- 1|      no: 1,
- 1|    };
+ -|  ? {
+ -|      yes: 1,
+ -|    }
+ -|  : {
+ -|      no: 1,
+ -|    };
  1|export const neither = !typed.v &&
- 0|  {
- 0|    and: 1,
- 0|  };
+ -|  {
+ -|    and: 1,
+ -|  };
  1|export const empty = {
- 1|};
+ -|};
  1|const withMethod = {
- 1|  method() {
+ -|  method() {
  1|    return 1;
  -|  },
- 1|};
+ -|};
  1|withMethod.method();
- 1|function pattern(
+ -|function pattern(
  -|  {
- 1|    one,
+ -|    one,
  -|  }: { one?: number },
  -|) {
  1|  return one;
  -|}
  1|pattern({ one: 1 });
  2|for (const item of list) ({
- 2|  two: item.two,
- 2|}).two;
- 2|for (const item of list) {
+ -|  two: item.two,
+ -|}).two;
+ 1|for (const item of list) {
  2|  twice(item.one ?? 0);
  -|}
- 1|function early() {
+ -|function early() {
  1|  if (typed.v) {
  1|    return 1;
  -|  }
@@ -244,7 +241,7 @@ export const cases: Record<string, Case> = {
  -|{
  1|  thrice();
  -|}
- 0|else
+ -|else
  -|{
  0|  Object(0);
  -|}
@@ -252,12 +249,12 @@ export const cases: Record<string, Case> = {
  -|{
  0|  Object(0);
  -|}
- 1|else
+ -|else
  -|{
  1|  Object(1);
  -|}
  1|switch (typed.v) {
- 1|  case 1:
+ -|  case 1:
  -|  {
  1|    thrice();
  -|  }
@@ -268,23 +265,23 @@ export const cases: Record<string, Case> = {
  1|export class Empty
  -|{
  -|}
- 1|let first: any;
+ -|let first: any;
  1|[
- 1|  {
- 1|    a: first,
- 1|  },
- 1|] = [{ a: 1 }];
+ -|  {
+ -|    a: first,
+ -|  },
+ -|] = [{ a: 1 }];
  1|if (typed.v) {
  -|  var
- 1|  {
- 1|    v: hoisted,
- 1|  }
+ -|  {
+ -|    v: hoisted,
+ -|  }
  1|  = typed;
  -|}
  1|export const spaced = {
- 0|  async am
- 0|  () {},
- 1|};
+ -|  async am
+ -|  () {},
+ -|};
 `,
   },
   // Where a constant is inlined, its value has the position of its declaration.
@@ -295,10 +292,10 @@ export const cases: Record<string, Case> = {
  1|const B = 2;
  1|const C = 3;
  -|
- 0|export function unused(x: number): number {
+ -|export function unused(x: number): number {
  0|  return x + B;
  -|}
- 1|export function used(x: number): number {
+ -|export function used(x: number): number {
  1|  return x + C;
  -|}
  1|used(A);
@@ -308,10 +305,10 @@ export const cases: Record<string, Case> = {
   "latin1.ts": {
     functions: "1/2",
     lines: `
- 1|export function café() {
+ -|export function café() {
  1|  return "éééééééé";
  -|}
- 0|export function uncalled() {
+ -|export function uncalled() {
  0|  return "é";
  -|}
  1|café();
@@ -320,10 +317,10 @@ export const cases: Record<string, Case> = {
   "utf16.ts": {
     functions: "1/2",
     lines: `
- 1|export function a() {
+ -|export function a() {
  1|  return "漢字🎉漢字🎉";
  -|}
- 0|export function uncalled() {
+ -|export function uncalled() {
  0|  return "🎉";
  -|}
  1|a();
@@ -333,7 +330,7 @@ export const cases: Record<string, Case> = {
   "wrapper.cjs": {
     functions: "1/1",
     lines: `
- 1|function a() {
+ -|function a() {
  1|  return 1;
  -|}
  1|module.exports = a();
@@ -343,30 +340,30 @@ export const cases: Record<string, Case> = {
   "classes.ts": {
     functions: "2/3",
     lines: `
- 4|function v() {
+ -|function v() {
  4|  return 1;
  -|}
  1|export class Implicit {}
  1|export class Fields {
  2|  a = v();
  1|  static b = v();
- 1|  c: number;
+ -|  c: number;
  -|  static {
  1|    v();
  -|  }
  -|}
  1|export class NeverConstructed {
  0|  a = v();
- 0|  m() {
+ -|  m() {
  0|    return 1;
  -|  }
  -|}
  1|export class Returns extends Implicit {
- 1|  constructor(x: object) {
+ -|  constructor(x: object) {
  1|    super();
  1|    try {
  1|      return x;
- 0|    } catch {
+ -|    } catch {
  0|      v();
  -|    }
  0|    v();
@@ -380,8 +377,8 @@ export const cases: Record<string, Case> = {
   "loops.ts": {
     functions: "1/1",
     lines: `
- 3|function f() {}
- 4|for (let i = 0; i < 3; i++) {
+ -|function f() {}
+ 1|for (let i = 0; i < 3; i++) {
  3|  if (i > 5)
  0|    break;
  3|  if (i === 1)
@@ -391,15 +388,15 @@ export const cases: Record<string, Case> = {
  1|let n = 0;
  1|do {
  3|  n++;
- 3|} while (n < 3);
+ -|} while (n < 3);
  1|if (n === 0)
  0|  do {
  0|    n++;
- 0|  } while (n < 3);
+ -|  } while (n < 3);
  1|if (n === 3)
  1|  do {
  2|    n++;
- 2|  } while (n < 5);
+ -|  } while (n < 5);
  1|out: {
  1|  if (n)
  1|    break out;
@@ -412,9 +409,9 @@ export const cases: Record<string, Case> = {
   "iteration.ts": {
     functions: "2/2",
     lines: `
- 9|function g() {}
+ -|function g() {}
  1|let n = 0;
- 3|for (const key in { a: 1, b: 2, c: 3 }) {
+ 1|for (const key in { a: 1, b: 2, c: 3 }) {
  3|  n++;
  -|}
  1|g();
@@ -422,11 +419,11 @@ export const cases: Record<string, Case> = {
  0|  n++;
  -|}
  1|g();
- 2|for (const value of [1, 2]) {
+ 1|for (const value of [1, 2]) {
  2|  n++;
  -|}
  1|g();
- 3|while (n > 3) {
+ 1|while (n > 3) {
  2|  n--;
  -|}
  1|g();
@@ -434,8 +431,8 @@ export const cases: Record<string, Case> = {
  0|  n--;
  -|}
  1|g();
- 3|outer: for (let i = 0; i < 2; i++) {
- 4|  for (let j = 0; j < 3; j++) {
+ 1|outer: for (let i = 0; i < 2; i++) {
+ 2|  for (let j = 0; j < 3; j++) {
  4|    if (j === 1) {
  2|      continue outer;
  -|    }
@@ -444,7 +441,7 @@ export const cases: Record<string, Case> = {
  0|  g();
  -|}
  1|g();
- 3|function first(list: number[]) {
+ -|function first(list: number[]) {
  3|  for (const value of list) {
  2|    return value;
  -|  }
@@ -459,8 +456,8 @@ export const cases: Record<string, Case> = {
   "leaves.ts": {
     functions: "7/7",
     lines: `
-18|function g() {}
- 3|function afterIf(x: boolean) {
+ -|function g() {}
+ -|function afterIf(x: boolean) {
  3|  if (x) {
  2|    return 1;
  -|  }
@@ -470,7 +467,7 @@ export const cases: Record<string, Case> = {
  1|afterIf(true);
  1|afterIf(true);
  1|afterIf(false);
- 3|function nested(x: boolean, y: boolean) {
+ -|function nested(x: boolean, y: boolean) {
  3|  if (x) {
  2|    if (y) {
  1|      return;
@@ -482,7 +479,7 @@ export const cases: Record<string, Case> = {
  1|nested(true, true);
  1|nested(true, false);
  1|nested(false, false);
- 3|function block(x: boolean) {
+ -|function block(x: boolean) {
  -|  {
  3|    if (x) {
  2|      return;
@@ -494,16 +491,16 @@ export const cases: Record<string, Case> = {
  1|block(true);
  1|block(true);
  1|block(false);
- 4|function pick(x: number) {
+ -|function pick(x: number) {
  4|  switch (x) {
- 1|    case 1:
+ -|    case 1:
  1|      return 1;
- 1|    case 2:
+ -|    case 2:
  1|      g();
- 3|    case 3:
+ -|    case 3:
  3|      g();
  3|      break;
- 0|    default:
+ -|    default:
  0|      return 4;
  -|  }
  3|  g();
@@ -512,13 +509,13 @@ export const cases: Record<string, Case> = {
  1|pick(2);
  1|pick(3);
  1|pick(3);
- 3|function cleanup(x: boolean) {
+ -|function cleanup(x: boolean) {
  3|  try {
  3|    if (x) {
  2|      return 1;
  -|    }
  1|    g();
- 3|  } finally {
+ -|  } finally {
  3|    g();
  -|  }
  1|  g();
@@ -526,54 +523,53 @@ export const cases: Record<string, Case> = {
  1|cleanup(true);
  1|cleanup(true);
  1|cleanup(false);
- 1|function rethrows() {
+ -|function rethrows() {
  1|  try {
  1|    throw new Error();
- 1|  } catch (e) {
+ -|  } catch (e) {
  1|    throw e;
  -|  }
  0|  g();
  -|}
  1|try {
  1|  rethrows();
- 1|} catch {}
+ -|} catch {}
 `,
   },
-  // `case` and `default` ran as often as what follows them, not as often as a `case` was compared.
   "switch.ts": {
     functions: "6/7",
     lines: `
- 3|function defaultLast(x: number) {
+ -|function defaultLast(x: number) {
  3|  switch (x) {
- 1|    case
- 1|      1:
+ -|    case
+ -|      1:
  1|      at();
  1|      break;
- 2|    default:
+ -|    default:
  2|      at();
  -|  }
  -|}
  1|defaultLast(1);
  1|defaultLast(2);
  1|defaultLast(2);
- 3|function defaultFirst(x: number) {
+ -|function defaultFirst(x: number) {
  3|  switch (x) {
- 2|    default:
+ -|    default:
  2|      at();
- 3|    case 1:
+ -|    case 1:
  3|      at();
  -|  }
  -|}
  1|defaultFirst(1);
  1|defaultFirst(2);
  1|defaultFirst(2);
- 3|function blocks(x: number) {
+ -|function blocks(x: number) {
  3|  switch (x) {
- 1|    case 1: {
+ -|    case 1: {
  1|      at();
  1|      break;
  -|    }
- 2|    default: {
+ -|    default: {
  2|      at();
  -|    }
  -|  }
@@ -581,25 +577,25 @@ export const cases: Record<string, Case> = {
  1|blocks(1);
  1|blocks(2);
  1|blocks(2);
- 1|function empty(x: number) {
+ -|function empty(x: number) {
  1|  switch (x) {
- 1|    case 1:
- 1|    default:
+ -|    case 1:
+ -|    default:
  -|  }
  -|}
  1|empty(1);
- 2|function uncalledArrow(x: unknown) {
+ -|function uncalledArrow(x: unknown) {
  2|  switch (x) {
- 2|    case 1:
- 2|    case () => 1:
+ -|    case 1:
+ 0|    case () => 1:
  2|      at();
  -|  }
  -|}
  1|uncalledArrow(1);
  1|uncalledArrow(1);
- 3|function sameLine(x: number) {
+ -|function sameLine(x: number) {
  3|  switch (x) {
- 2|    case 1: return; default:
+ 1|    case 1: return; default:
  2|      at();
  -|  }
  -|}
@@ -608,124 +604,124 @@ export const cases: Record<string, Case> = {
  1|sameLine(2);
 `,
   },
-  // `finally` ran as often as its block, however the `try` was left.
+  // The block of `finally` runs however the `try` was left.
   "finally.ts": {
     functions: "11/12",
     lines: `
- 2|function completes() {
+ -|function completes() {
  2|  try {
  2|    at();
- 2|  } finally {
+ -|  } finally {
  2|    at();
  -|  }
  -|}
  1|completes();
  1|completes();
- 1|function handles() {
+ -|function handles() {
  1|  try {
  1|    throw new Error();
- 1|  } catch {
+ -|  } catch {
  1|    at();
- 1|  } finally {
+ -|  } finally {
  1|    at();
  -|  }
  -|}
  1|handles();
- 1|function neverCatches() {
+ -|function neverCatches() {
  1|  try {
  1|    at();
- 0|  } catch {
+ -|  } catch {
  0|    at();
- 1|  } finally {
+ -|  } finally {
  1|    at();
  -|  }
  -|}
  1|neverCatches();
- 1|function throws() {
+ -|function throws() {
  1|  try {
  1|    throw new Error();
- 1|  } finally {
+ -|  } finally {
  1|    at();
  -|  }
  -|}
  1|try {
  1|  throws();
- 1|} catch {}
- 1|function continues() {
- 4|  for (let i = 0; i < 3; i++) {
+ -|} catch {}
+ -|function continues() {
+ 1|  for (let i = 0; i < 3; i++) {
  3|    try {
  3|      continue;
- 3|    } finally {
+ -|    } finally {
  3|      at();
  -|    }
  -|  }
  -|}
  1|continues();
- 1|function* closed() {
+ -|function* closed() {
  1|  try {
  1|    yield 1;
- 1|  } finally {
+ -|  } finally {
  1|    at();
  -|  }
  -|}
  1|const returned = closed();
  1|returned.next();
  1|returned.return();
- 1|async function stuck() {
+ -|async function stuck() {
  1|  try {
  1|    await new Promise(() => {});
- 0|  } finally {
+ -|  } finally {
  0|    at();
  -|  }
  -|}
  1|stuck();
- 0|export function uncalled() {
+ -|export function uncalled() {
  0|  try {
  0|    at();
- 0|  } finally {
+ -|  } finally {
  0|    at();
  -|  }
  -|}
- 1|function multiline() {
+ -|function multiline() {
  1|  try
  -|  {
  1|    at();
  -|  }
- 1|  finally
+ -|  finally
  -|  {
  1|    at();
  -|  }
  -|}
  1|multiline();
- 3|function sameLine(x: boolean) {
+ -|function sameLine(x: boolean) {
  3|  try {
  3|    if (x) return 1;
- 3|    at(); } finally {
+ 1|    at(); } finally {
  3|    at();
  -|  }
  -|}
  1|sameLine(true);
  1|sameLine(true);
  1|sameLine(false);
- 1|function sameLineAsCatch() {
+ -|function sameLineAsCatch() {
  1|  try {
  1|    at();
- 1|  } catch { at(); } finally {
+ 0|  } catch { at(); } finally {
  1|    at();
  -|  }
  -|}
  1|sameLineAsCatch();
 `,
   },
-  // What is after a statement that the function was left at, and did not come back to.
+  // What is after a statement that the function was left at, and did not come back to. A function ran if its body did.
   "generators.ts": {
-    functions: "7/7",
+    functions: "6/7",
     lines: `
- 1|function* never() {
+ -|function* never() {
  0|  yield 1;
  -|}
  1|never();
- 2|function* generator() {
+ -|function* generator() {
  2|  at();
  2|  yield 1;
  1|  at();
@@ -736,11 +732,11 @@ export const cases: Record<string, Case> = {
  1|resumed.next();
  1|resumed.next();
  1|generator().next();
- 2|function* left() {
+ -|function* left() {
  2|  try {
  2|    yield 1;
  0|    at();
- 1|  } catch {
+ -|  } catch {
  1|    at();
  -|  }
  1|  at();
@@ -751,22 +747,22 @@ export const cases: Record<string, Case> = {
  1|const thrown = left();
  1|thrown.next();
  1|thrown.throw(new Error());
- 1|function* delegates() {
+ -|function* delegates() {
  1|  yield* [1, 2];
  0|  at();
  -|}
  1|delegates().next();
- 1|async function stuck() {
+ -|async function stuck() {
  1|  at();
  1|  await new Promise(() => {});
  0|  at();
  -|}
  1|stuck();
- 1|async function rejected() {
+ -|async function rejected() {
  1|  try {
  1|    await Promise.reject(new Error());
  0|    at();
- 1|  } catch {
+ -|  } catch {
  1|    at();
  -|  }
  1|  at();
@@ -778,52 +774,52 @@ export const cases: Record<string, Case> = {
   "skipped.ts": {
     functions: "8/8",
     lines: `
- 4|function one() {
+ -|function one() {
  4|  at();
  4|  return 1;
  -|}
- 2|function chain(o?: { a(n: number): void }) {
+ -|function chain(o?: { a(n: number): void }) {
  2|  o
- 1|    ?.a(
- 1|      one(),
- 1|    );
+ -|    ?.a(
+ -|      one(),
+ -|    );
  -|}
  1|chain();
  1|chain({ a() {} });
- 2|function call(f?: (n: number) => void) {
+ -|function call(f?: (n: number) => void) {
  2|  f?.(
- 1|    one(),
- 1|  );
+ -|    one(),
+ -|  );
  -|}
  1|call();
  1|call(() => {});
- 2|function assign(o: Record<string, number | null>) {
+ -|function assign(o: Record<string, number | null>) {
  2|  o.a ||=
- 1|    one();
+ -|    one();
  2|  o.b &&=
- 0|    one();
+ -|    one();
  2|  o.c ??=
- 0|    one();
+ -|    one();
  -|}
  1|assign({ a: 1, b: 0, c: 0 });
  1|assign({ a: 0, b: 0, c: 0 });
- 2|function parameter(
- 2|  v =
- 1|    one(),
+ -|function parameter(
+ -|  v =
+ -|    one(),
  -|) {
  2|  at();
  -|}
  1|parameter();
  1|parameter(1);
- 1|function pattern({
- 1|  v =
- 0|    one(),
+ -|function pattern({
+ -|  v =
+ -|    one(),
  -|}: { v?: number }) {
  1|  at();
  -|}
  1|pattern({ v: 1 });
  1|let node: any = { next: { next: {} } };
- 3|while (node?.next) {
+ 1|while (node?.next) {
  2|  node = node.next;
  -|}
  1|switch (2 as number) {
@@ -835,13 +831,13 @@ export const cases: Record<string, Case> = {
   "engine-functions.ts": {
     functions: "5/6",
     lines: `
- 1|function* branches(x: boolean) {
+ -|function* branches(x: boolean) {
  1|  if (x) {
  1|    yield 1;
  -|  }
  1|  yield 2;
  -|}
- 1|function thrower(): number {
+ -|function thrower(): number {
  1|  throw new Error();
  -|}
  1|try {
@@ -851,10 +847,10 @@ export const cases: Record<string, Case> = {
  0|      ran();
  -|    }
  -|  }
- 1|} catch {}
+ -|} catch {}
  1|const key = "k";
  1|class B {
- 1|  [key] =
+ -|  [key] =
  3|    () => { at(); };
  -|}
  1|const b: any = new B();
@@ -876,30 +872,30 @@ export const cases: Record<string, Case> = {
     lines: `
  3|const t = () => true;
  1|const never = () => 1;
- 1|export const a =
+ -|export const a =
  1|  t() ||
- 0|  never();
- 1|export const b =
+ -|  never();
+ -|export const b =
  1|  !t() &&
- 0|  never();
- 1|export const c =
+ -|  never();
+ -|export const c =
  1|  1 ??
- 0|  never();
- 1|export const d =
+ -|  never();
+ -|export const d =
  1|  t()
- 1|    ? 1
- 0|    : never();
+ -|    ? 1
+ -|    : never();
 `,
   },
   "calls.ts": {
     functions: "2/2",
     lines: `
- 1|function outer() {
+ -|function outer() {
  1|  at();
  1|  const list = [at(), at()];
  1|  return inner(at(), list);
  -|}
- 1|function inner(...args: unknown[]) {
+ -|function inner(...args: unknown[]) {
  1|  at();
  -|}
  1|outer();
@@ -921,19 +917,19 @@ export const cases: Record<string, Case> = {
  1|at();
 `,
   },
-  // An enum and a namespace are compiled to a function each.
+  // An enum and a namespace are compiled to a function each, which is not in the file.
   "lowered.ts": {
-    functions: "3/3",
+    functions: "1/1",
     lines: `
  1|enum Color {
- 1|  Red = 1,
- 1|  Green = (at(), 2),
+ -|  Red = 1,
+ -|  Green = (at(), 2),
  -|}
  1|namespace Space {
  1|  export const value = at();
  -|}
  1|class Point {
- 1|  constructor(public x = at(), private y = at()) {
+ -|  constructor(public x = at(), private y = at()) {
  1|    at();
  -|  }
  -|}
@@ -967,7 +963,7 @@ export const cases: Record<string, Case> = {
     functions: "0/0",
     lines: `
  1|const text = \`one
- 1|two \${at()} three
+ -|two \${at()} three
  1|four\`; at();
  -|/* a comment
  1|   on two lines */ at();
@@ -1004,30 +1000,30 @@ export const cases: Record<string, Case> = {
  -|/** @jsx h */
  -|/** @jsxFrag Fragment */
  1|const Fragment = "fragment";
- 3|function h(tag: any, props: any, ...children: any[]) {
+ -|function h(tag: any, props: any, ...children: any[]) {
  3|  return typeof tag === "function" ? tag({ ...props, children }) : tag;
  -|}
- 1|function Component(props: any) {
+ -|function Component(props: any) {
  1|  at();
  -|}
- 1|const tree = (
+ -|const tree = (
  1|  <div id={at()}>
- 1|    text {at()}
- 1|    <Component value={at()}>
- 1|      {at()}
- 1|    </Component>
- 1|    <>
- 1|      {at()}
- 1|    </>
- 1|  </div>
+ -|    text {at()}
+ -|    <Component value={at()}>
+ -|      {at()}
+ -|    </Component>
+ -|    <>
+ -|      {at()}
+ -|    </>
+ -|  </div>
  -|);
  1|try {
- -|  (
- 1|    <Missing>
+ 1|  (
+ -|    <Missing>
  -|      text
- 1|    </Missing>
+ -|    </Missing>
  -|  );
- 1|} catch (e) {
+ -|} catch (e) {
  1|  caught(e, "Missing>");
  -|}
  1|void tree;
@@ -1051,7 +1047,7 @@ export const cases: Record<string, Case> = {
     functions: "1/1",
     lines: `
  1|exports.value = at();
- 1|function common() {
+ -|function common() {
  1|  at();
  -|}
  1|common();
@@ -1061,13 +1057,13 @@ export const cases: Record<string, Case> = {
     functions: "2/3",
     lines: `
  1|export const value = at();
- 0|export default function never() {
+ -|export default function never() {
  0|  at();
  -|}
- 1|export function called() {
+ -|export function called() {
  1|  at();
  -|}
- 1|export async function awaited() {
+ -|export async function awaited() {
  1|  at();
  -|}
  1|called();
@@ -1078,7 +1074,7 @@ export const cases: Record<string, Case> = {
   "function.ts": {
     functions: "1/1",
     lines: `
- 1|export default function imported() {
+ -|export default function imported() {
  1|  at();
  -|}
 `,
@@ -1087,7 +1083,7 @@ export const cases: Record<string, Case> = {
     functions: "1/1",
     lines: `
  1|export default class Imported {
- 1|  method() {
+ -|  method() {
  1|    at();
  -|  }
  -|}
@@ -1096,7 +1092,7 @@ export const cases: Record<string, Case> = {
   "async.ts": {
     functions: "1/1",
     lines: `
- 1|export default async function awaited() {
+ -|export default async function awaited() {
  1|  at();
  -|}
 `,
@@ -1105,7 +1101,7 @@ export const cases: Record<string, Case> = {
     functions: "1/1",
     lines: `
  1|abstract class Plain {
- 1|  method() {
+ -|  method() {
  1|    at();
  -|  }
  -|}
@@ -1115,10 +1111,10 @@ export const cases: Record<string, Case> = {
   "importer.ts": {
     functions: "0/0",
     lines: `
- 1|import Base from "./abstract.ts";
- 1|import awaited from "./async.ts";
- 1|import Imported from "./class.ts";
- 1|import imported from "./function.ts";
+ -|import Base from "./abstract.ts";
+ -|import awaited from "./async.ts";
+ -|import Imported from "./class.ts";
+ -|import imported from "./function.ts";
  1|imported();
  1|awaited();
  1|new Imported().method();
@@ -1131,7 +1127,7 @@ export const cases: Record<string, Case> = {
     lines: `
  1|try {
  1|  const list = [1, require("../throws.cjs")];
- 1|} catch (e) {
+ -|} catch (e) {
  1|  caught(e, "require(");
  -|}
  1|require.resolve("node:fs");
@@ -1151,7 +1147,7 @@ export const cases: Record<string, Case> = {
     functions: "0/0",
     lines: `
  1|const text = "é汉🎉"; at(); import("./lazy.mjs"); at();
- 1|export { text };
+ -|export { text };
 `,
   },
   // Columns far from the start of the line.

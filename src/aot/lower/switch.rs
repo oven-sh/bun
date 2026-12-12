@@ -108,7 +108,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         for (index, group) in groups.iter().enumerate() {
             self.continue_in(group.body);
-            self.count_case(cases.at(group.end as usize - 1));
             self.lower_statements(hir[cases.at(group.end as usize - 1)].body);
             let next = groups.get(index + 1).map_or(after, |next| next.body);
             self.jump(next);

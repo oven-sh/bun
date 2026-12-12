@@ -5,7 +5,8 @@
 mod compile;
 
 pub use compile::{
-    CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
+    CompileParseOptions, parse_appended_expressions, parse_counted_for_compile, parse_for_compile,
+    parse_for_compile_in, with_file_as_written,
 };
 
 use crate::parser::FirstParseStage;
@@ -106,6 +107,8 @@ struct ParseSettings<'a> {
     accepts_legacy_octal: bool,
     /// `Options::ignores_pure_comments`
     ignores_pure_comments: bool,
+    /// `Options::keeps_comma_statements`
+    keeps_comma_statements: bool,
     /// `Options::skips_function_blocks`
     skips_function_blocks: bool,
     /// `Options::reads_module_statements_alone`
@@ -297,6 +300,7 @@ fn parse_file_as(
             && !is_json
             && (how.accepts_legacy_octal || ScriptKind::from_file_name(path).is_none()),
         ignores_pure_comments: how.ignores_pure_comments,
+        keeps_comma_statements: how.keeps_comma_statements,
         skips_function_blocks: how.skips_function_blocks,
         reads_module_statements_alone: how.reads_module_statements_alone,
         end_of_head: how.end_of_head,
@@ -633,6 +637,7 @@ fn summarize_for_checker<'s>(
         reads_as_bun_run,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
+        keeps_comma_statements: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head,
@@ -669,6 +674,7 @@ pub fn summarize_top_level<'s>(
         reads_as_bun_run,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
+        keeps_comma_statements: false,
         skips_function_blocks: true,
         reads_module_statements_alone: true,
         end_of_head: None,
@@ -730,6 +736,7 @@ pub fn summarize_in<'s>(
         reads_as_bun_run: false,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
+        keeps_comma_statements: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head: None,
@@ -829,6 +836,7 @@ pub fn with_summary_in_place<'s, R>(
         reads_as_bun_run: false,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
+        keeps_comma_statements: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head: None,
@@ -858,14 +866,26 @@ fn summarize_in_place<'s>(
         return_scratch(scratch);
         return then(Summary::InArena(Box::new(file)), atoms);
     }
+    with_own_atoms(scratch, how, text, |file, atoms| {
+        then(Summary::InPlace(file), atoms)
+    })
+}
+
+fn with_own_atoms<R>(
+    mut scratch: Box<Scratch>,
+    how: ParseSettings<'_>,
+    text: &[u8],
+    then: impl FnOnce(&mut FileBuilder, &dyn Intern) -> R,
+) -> R {
     let mut file = parse_file(&mut scratch, how, text, None);
-    then(Summary::InPlace(&mut file), &scratch.atoms(text));
+    let result = then(&mut file, &scratch.atoms(text));
     // Don't keep a very large file's capacity around for every later file.
     if text.len() >= 4 << 20 {
         *file = FileBuilder::default();
     }
     scratch.recycle(file);
     return_scratch(scratch);
+    result
 }
 
 /// Why a part can't be parsed.

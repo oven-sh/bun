@@ -1,7 +1,8 @@
-use super::{JsDoc, ParseSettings, SCRATCH, parse_into_arena};
+use super::{JsDoc, ParseSettings, SCRATCH, parse_into_arena, take_scratch, with_own_atoms};
 use crate::{AppendedExpression, AppendedExpressionFilter};
 use bun_alloc::Arena;
-use bun_sema::atom::Interner;
+use bun_ast::coverage::PlacesInFile;
+use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{DiagnosticClass, ExprId, File, FileBuilder};
 use bun_sema::resolve::{Dialect, ScriptKind};
 use bun_sema::session::Session;
@@ -55,6 +56,52 @@ pub fn parse_for_compile_in<'s>(
     text: &[u8],
     atoms: &Interner<'_>,
 ) -> File<'s> {
+    let how = settings_for_compile(options);
+    SCRATCH.with_borrow_mut(|all| {
+        let scratch = all[0].get_or_insert_default();
+        parse_into_arena(scratch, how, memory, text, atoms)
+    })
+}
+
+/// With the counters of `bun test --coverage` in the tree. `places` stays as it is.
+pub fn parse_counted_for_compile<'s>(
+    arena: &'s Arena,
+    options: &CompileParseOptions<'_>,
+    text: &[u8],
+    atoms: &Interner<'s>,
+    places: &mut Option<PlacesInFile>,
+) -> File<'s> {
+    let (how, memory) = (settings_for_compile(options), (arena, atoms.session()));
+    SCRATCH.with_borrow_mut(|all| {
+        let scratch = all[0].get_or_insert_default();
+        scratch.coverage = places.take();
+        let file = parse_into_arena(scratch, how, memory, text, atoms);
+        *places = scratch.coverage.take();
+        file
+    })
+}
+
+/// Accepts what `bun run` accepts. The tree depends on nothing but `script_kind` and `text`.
+pub fn with_file_as_written<R>(
+    script_kind: ScriptKind,
+    text: &[u8],
+    then: impl FnOnce(&mut FileBuilder, &dyn Intern) -> R,
+) -> R {
+    let mut how = settings_for_compile(&CompileParseOptions {
+        path: b"",
+        script_kind: Some(script_kind),
+        experimental_decorators: false,
+        every_file_is_a_module: true,
+        reads_jsdoc: false,
+        accepts_legacy_octal: true,
+        ignores_pure_comments: true,
+    });
+    how.dialect.module_or_script = true;
+    how.keeps_comma_statements = true;
+    with_own_atoms(take_scratch(), how, text, then)
+}
+
+fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<'a> {
     let script_kind = (options.script_kind).or_else(|| ScriptKind::from_file_name(options.path));
     let dialect = match script_kind.is_some_and(ScriptKind::is_javascript) {
         true => Dialect {
@@ -63,7 +110,7 @@ pub fn parse_for_compile_in<'s>(
         },
         false => Dialect::default(),
     };
-    let how = ParseSettings {
+    ParseSettings {
         dialect,
         path: options.path,
         script_kind: options.script_kind,
@@ -79,14 +126,11 @@ pub fn parse_for_compile_in<'s>(
         reads_as_bun_run: true,
         accepts_legacy_octal: options.accepts_legacy_octal,
         ignores_pure_comments: options.ignores_pure_comments,
+        keeps_comma_statements: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
-    };
-    SCRATCH.with_borrow_mut(|all| {
-        let scratch = all[0].get_or_insert_default();
-        parse_into_arena(scratch, how, memory, text, atoms)
-    })
+    }
 }

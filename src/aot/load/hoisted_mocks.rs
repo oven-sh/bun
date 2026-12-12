@@ -118,7 +118,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
     }
 
     fn without_type_syntax(&self, expression: ExprId) -> ExprId {
-        self.hir.skip_type_assertions(expression)
+        self.hir.skip_counters_and_type_assertions(expression)
     }
 
     fn find_mock_call(&self, expression: ExprId) -> Option<(MockApi, Atom)> {
@@ -211,8 +211,8 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
         let StmtKind::Var(declarations) = self.hir[statement].kind else {
             return false;
         };
-        let mut declarations = declarations.iter().map(|it| self.hir[it]);
-        declarations.all(|it| {
+        let declarations = self.hir.declarations_without_counters(declarations);
+        declarations.map(|it| self.hir[it]).all(|it| {
             matches!(it.kind, VarKind::Const | VarKind::Let)
                 && matches!(self.hir[it.pat].kind, PatKind::Ident(_))
                 && it.init != ExprId::NONE
@@ -427,6 +427,11 @@ pub(crate) fn plan<'s>(
             (statement, place)
         })
         .collect();
+    for next in 1..places.len() {
+        if hir.is_count_statement(places[next - 1].0) {
+            places[next - 1].1 = places[next].1;
+        }
+    }
     let import_of = |statement: StmtId| match hir[statement].kind {
         StmtKind::Import(import) => Some(import),
         _ => None,

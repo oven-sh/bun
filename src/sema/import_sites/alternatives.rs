@@ -5157,10 +5157,12 @@ impl Follower<'_, '_, '_> {
             let constant = match member.kind {
                 MemberKind::Method if !is_asked_for => continue,
                 MemberKind::Property if member.init.is_none() => Constant::Undefined,
-                MemberKind::Property => match decisions.constant(hir, member.init) {
-                    FoldedValue::Constant(constant) => constant,
-                    _ => return None,
-                },
+                MemberKind::Property => {
+                    match decisions.constant(hir, hir.without_counters(member.init)) {
+                        FoldedValue::Constant(constant) => constant,
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             };
             if is_asked_for {

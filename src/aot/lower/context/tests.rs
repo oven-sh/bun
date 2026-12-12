@@ -56,7 +56,6 @@ fn lowering_options(embeds_function_source: bool) -> LoweringOptions {
         minifies_identifiers: false,
         minifies_whitespace: false,
         obfuscates: false,
-        counts_executions: false,
         runs_tests: false,
         divides_small_files: false,
     }

@@ -109,12 +109,13 @@ impl KnownHelpers {
 
     #[cfg(test)]
     pub(crate) fn compute(files: &Files<'_>, in_parallel: InParallel<'_>) -> KnownHelpers {
-        KnownHelpers::compute_below_added_names(files, &[], in_parallel)
+        KnownHelpers::compute_below_added_names(files, &[], &|_| false, in_parallel)
     }
 
     pub fn compute_below_added_names(
         files: &Files<'_>,
         names_added_to_builtins: &[(BuiltinId, Atom)],
+        runs_as_written: &dyn Fn(FileId) -> bool,
         in_parallel: InParallel<'_>,
     ) -> KnownHelpers {
         let file_count = files.modules.len();
@@ -123,6 +124,7 @@ impl KnownHelpers {
         let mut found: Vec<(FileId, Vec<FnId>, FileHelpers)> = files
             .compiled_files()
             .iter()
+            .filter(|&&file| !runs_as_written(file))
             .map(|&file| (file, Vec::new(), FileHelpers::default()))
             .collect();
         let signatures = Signatures::of_published_functions();

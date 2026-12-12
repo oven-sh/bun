@@ -298,6 +298,10 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.minifies_syntax
     }
 
+    fn keeps_branches(&self) -> bool {
+        self.file.counts_executions()
+    }
+
     fn brace_would_open_block(&self) -> bool {
         self.text.len() == self.start_of_statement || self.text.len() == self.start_of_arrow_body
     }
@@ -364,7 +368,12 @@ impl Printer<'_, '_, '_, '_, '_> {
     #[inline]
     fn constant_of(&self, expression: ExprId) -> Option<Constant> {
         let (hir, decisions) = (self.file.hir, self.file.decisions());
-        if !decisions.is_constant_in_bun_run(hir, expression) {
+        let chooses = || match hir[expression].kind {
+            ExprKind::Binary { op, .. } => matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish),
+            kind => matches!(kind, ExprKind::Cond { .. }),
+        };
+        if !decisions.is_constant_in_bun_run(hir, expression) || self.keeps_branches() && chooses()
+        {
             return None;
         }
         self.constant_unless_template(expression)
@@ -752,7 +761,7 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     /// Finds the constant on the left of `&&`, `||` or `??`, and whether the operand on the right is all that is printed.
     fn find_left_constant(&self, op: BinOp, left: ExprId) -> Option<(Constant, bool)> {
-        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) || self.keeps_branches() {
             return None;
         }
         let constant = self.constant_of(self.file.skip_type_syntax(left))?;
@@ -767,6 +776,9 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     /// `true ? a : b` and `true && a` are printed as `a`.
     fn skip_to_printed_operand(&self, mut expression: ExprId) -> ExprId {
+        if self.keeps_branches() {
+            return self.file.skip_what_is_not_printed(expression);
+        }
         let hir = self.file.hir;
         let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
         loop {
@@ -794,7 +806,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         let hir = self.file.hir;
         let mut open: SmallVec<[OpenOperator; 2]> = SmallVec::new();
         loop {
-            expression = self.file.skip_type_syntax(expression);
+            expression = self.file.skip_what_is_not_printed(expression);
             let ExprKind::Binary {
                 op,
                 mut left,
@@ -843,13 +855,15 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let names_callee = || {
                 matches!(
-                    hir[self.file.skip_type_syntax(right)].kind,
+                    hir[self.file.skip_what_is_not_printed(right)].kind,
                     ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::Ident(_)
                 )
             };
             if op == BinOp::Comma
                 && self.minifies_syntax()
-                && self.constant_of(self.file.skip_type_syntax(left)).is_some()
+                && self
+                    .constant_of(self.file.skip_what_is_not_printed(left))
+                    .is_some()
                 && !names_callee()
             {
                 expression = right;
@@ -858,7 +872,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let own = level_and_text_of(op).0;
             let begins_with_literal = self.brace_would_open_block()
                 && matches!(
-                    hir[self.file.skip_type_syntax(left)].kind,
+                    hir[self.file.skip_what_is_not_printed(left)].kind,
                     ExprKind::Object(_)
                 );
             let wraps =
@@ -1117,7 +1131,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let wraps = self.begin_link(chain, &mut around);
                 let start = around.start_of_new.unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
-                let name = match self.constant_of(self.file.skip_type_syntax(index)) {
+                let name = match self.constant_of(self.file.skip_what_is_not_printed(index)) {
                     Some(Constant::String(text)) => Some(self.file.queries.atom_bytes(text)),
                     _ => None,
                 };
@@ -1200,6 +1214,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             ExprKind::Cond { test, branches }
                 if let Some(is_truthy) = self
                     .constant_of(self.file.skip_type_syntax(test))
+                    .filter(|_| !self.keeps_branches())
                     .and_then(|known| {
                         is_truthy(known, |text| self.file.queries.atom_bytes(text).is_empty())
                     }) =>
@@ -1328,7 +1343,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let start = self.text.len();
                 match hir[function].body {
                     FnBody::Expr(body) => self.arrow(function, body),
-                    FnBody::Block(statements) if statements.is_empty() => {
+                    FnBody::Block(all) if hir.ids(all).all(|it| hir.is_count_statement(it)) => {
                         self.function_without_statements(function)
                     }
                     FnBody::None | FnBody::Block(_) => self.gaps += 1,
@@ -1436,9 +1451,19 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         end <= line.1
     }
 
+    fn skip_what_is_not_printed(&self, mut expression: ExprId) -> ExprId {
+        loop {
+            let typed = self.skip_type_syntax(expression);
+            expression = self.hir.without_counters(typed);
+            if expression == typed {
+                return expression;
+            }
+        }
+    }
+
     #[inline]
     fn skip_to_written_expression(&self, expression: ExprId) -> ExprId {
-        let written = self.skip_type_syntax(expression);
+        let written = self.skip_what_is_not_printed(expression);
         match self.hir[written].kind {
             ExprKind::Cond { .. } => {
                 skip_to_written_use(self.hir, |name| self.queries.atom_bytes(name), written)
@@ -1495,7 +1520,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             }
             ExprKind::Fn(function) => match self.hir[function].body {
                 FnBody::Expr(_) => true,
-                FnBody::Block(statements) => statements.is_empty(),
+                FnBody::Block(all) => (self.hir.ids(all)).all(|it| self.hir.is_count_statement(it)),
                 FnBody::None => false,
             },
             ExprKind::Class(_)

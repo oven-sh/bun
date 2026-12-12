@@ -457,6 +457,7 @@ fn ask_parser(
         mode: ReactCompilerMode::Disabled,
         settings: request.settings,
         is_entry_point: request.import_meta_main != Some(false),
+        coverage: None,
     })
 }
 

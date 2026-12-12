@@ -30,7 +30,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         match site.chain {
             Chain::Start => {
                 let exit = exit.expect("an optional call has the exit of its chain");
-                self.branch_if_expression_nullish(site.callee, function, exit)
+                self.branch_if_nullish(function, exit)
             }
             Chain::No | Chain::Continue => function,
         }

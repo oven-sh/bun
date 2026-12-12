@@ -27,6 +27,7 @@ use crate::parser::{
     StmtList, TypeParameterFlag,
 };
 use bun_ast as js_ast;
+use bun_ast::coverage::Event;
 use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
 use bun_ast::{ArrayBinding, StrictModeKind};
@@ -71,6 +72,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::StackOverflow);
         }
 
+        if let Some(counter) = self.take_counter() {
+            return self.parse_counted_expr(counter, level, errors, flags, expr);
+        }
+
         let had_pure_comment_before =
             self.lexer.has_pure_comment_before && !self.options.ignore_dce_annotations;
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
@@ -96,6 +101,78 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.parse_suffix(expr, level, errors, flags)?;
         Ok(())
+    }
+
+    /// The one before the current token.
+    #[inline]
+    pub(crate) fn take_counter(&mut self) -> Option<u32> {
+        self.coverage.as_ref()?;
+        self.take_counter_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_counter_slow(&mut self) -> Option<u32> {
+        let start = self.lexer.start;
+        let counter = (self.coverage.as_ref()?).counter_at(start as u32, Event::Reached)?;
+        (core::mem::replace(&mut self.counted_token, start) != start).then_some(counter)
+    }
+
+    pub(crate) fn counted_expr(&mut self, counter: Option<u32>, right: Expr) -> Expr {
+        let Some(left) = counter.map(Expr::count) else {
+            return right;
+        };
+        let op = js_ast::OpCode::BinComma;
+        self.new_expr(E::Binary { op, left, right }, right.loc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_counted_expr(
+        &mut self,
+        counter: u32,
+        level: Level,
+        errors: Option<&mut DeferredErrors>,
+        flags: EFlags,
+        expr: &mut Expr,
+    ) -> Result<(), Error> {
+        self.parse_expr_common(level, errors, flags, expr)?;
+        *expr = self.counted_expr(Some(counter), *expr);
+        Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn count_stmt(&mut self, counter: u32) -> Stmt {
+        let value = Expr::count(counter);
+        let stmt = S::SExpr {
+            value,
+            ..Default::default()
+        };
+        self.s(stmt, value.loc)
+    }
+
+    #[cold]
+    pub(crate) fn counted_stmt(&mut self, counter: u32, body: Option<Stmt>) -> Stmt {
+        let mut stmts = StmtList::new_in(self.arena);
+        stmts.push(self.count_stmt(counter));
+        stmts.extend(body);
+        let block = S::Block {
+            stmts: bun_ast::StoreSlice::from_bump(stmts),
+            close_brace_loc: js_ast::coverage::NO_BRACES,
+        };
+        self.s(block, body.map_or(bun_ast::Loc::EMPTY, |it| it.loc))
+    }
+
+    /// A statement that is a part of another.
+    #[inline(always)]
+    pub(crate) fn parse_body(
+        &mut self,
+        opts: &mut ParseStatementOptions<'a>,
+    ) -> Result<Stmt, Error> {
+        match self.take_counter() {
+            Some(counter) => (self.parse_stmt(opts)).map(|it| self.counted_stmt(counter, Some(it))),
+            None => self.parse_stmt(opts),
+        }
     }
 
     pub(crate) fn parse_yield_expr(&mut self, loc: bun_ast::Loc) -> Result<Expr, Error> {
@@ -1525,6 +1602,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(p.s(S::Comment { text: comment.text }, loc));
             }
             p.lexer.comments_to_preserve_before.clear();
+
+            if let Some(counter) = p.take_counter() {
+                stmts.push(p.count_stmt(counter));
+            }
 
             if p.lexer.token == eend {
                 break;

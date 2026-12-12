@@ -106,7 +106,7 @@ impl Finder<'_, '_> {
             let StmtKind::If { yes, no, .. } = hir[statement].kind else {
                 continue;
             };
-            if decisions.is_dead_stmt(statement) {
+            if decisions.is_dead_stmt(statement) || hir.is_count_statement(branch) {
                 continue;
             }
             let names = declared.get(&branch);
@@ -119,7 +119,7 @@ impl Finder<'_, '_> {
                 [b"var ", &names.join(&b", "[..])[..]].concat()
             });
             let (start, end) = (hir[branch].start, hir[branch].loc.end);
-            match hir[branch].kind {
+            match hir[hir.body_without_counters(branch)].kind {
                 StmtKind::Block(_) => {
                     if !declaration.is_empty() {
                         let declaration = [b" ", &declaration[..], b"; "].concat();
@@ -197,7 +197,8 @@ impl Finder<'_, '_> {
     fn can_lose_else(&self, mut statement: StmtId, yes: StmtId) -> bool {
         let hir = self.hir;
         while let Parent::Stmt(parent) = self.bound.parent_of_stmt(statement)
-            && matches!(hir[parent].kind, StmtKind::If { no, .. } if no == statement)
+            && (matches!(hir[parent].kind, StmtKind::If { no, .. } if no == statement)
+                || hir.body_without_counters(parent) == statement)
         {
             statement = parent;
         }
@@ -207,8 +208,9 @@ impl Finder<'_, '_> {
     fn is_ended(&self, mut statement: StmtId) -> bool {
         let hir = self.hir;
         loop {
+            statement = hir.body_without_counters(statement);
             statement = match hir[statement].kind {
-                StmtKind::If { yes, no, .. } => no.some().unwrap_or(yes),
+                StmtKind::If { yes, no, .. } => hir.body_without_counters(no).some().unwrap_or(yes),
                 StmtKind::For { body, .. }
                 | StmtKind::ForIn { body, .. }
                 | StmtKind::ForOf { body, .. }
@@ -229,6 +231,7 @@ impl Finder<'_, '_> {
         let hir = self.hir;
         match self.bound.parent_of_stmt(statement) {
             Parent::Stmt(parent) => match hir[parent].kind {
+                StmtKind::Block(_) if hir.body_without_counters(parent) == statement => None,
                 StmtKind::Block(statements) => Some(statements),
                 StmtKind::Switch { cases, .. } => (cases.iter().map(|case| hir[case].body))
                     .find(|&body| hir.ids(body).any(|it| it == statement)),
@@ -333,7 +336,8 @@ impl Finder<'_, '_> {
         };
         let is_joined = match self.find_first_byte(head) {
             Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/') => {
-                let in_front = hir.ids(statements).take_while(|&it| it != statement);
+                let in_front =
+                    (hir.statements_without_counters(statements)).take_while(|&it| it != statement);
                 let in_front = in_front.filter(|&it| !hir.is_erased_statement(it)).last();
                 in_front.is_some_and(|it| !self.is_ended(it))
             }
@@ -351,7 +355,7 @@ impl Finder<'_, '_> {
             let FnBody::Block(statements) = function.body else {
                 continue;
             };
-            let behind_prologue = hir.ids(statements).find(|&it| {
+            let behind_prologue = hir.statements_without_counters(statements).find(|&it| {
                 !hir.is_erased_statement(it) && !matches!(hir[it].kind, StmtKind::Directive { .. })
             });
             let Some(StmtKind::Expr(head)) = behind_prologue.map(|it| hir[it].kind) else {
@@ -762,6 +766,7 @@ impl Finder<'_, '_> {
 
 fn find_first_operand(hir: &File<'_>, expression: ExprId) -> Option<ExprId> {
     match hir[expression].kind {
+        ExprKind::Binary { left, right, .. } if hir.is_count(left) => Some(right),
         ExprKind::Dot { obj: first, .. }
         | ExprKind::Index { obj: first, .. }
         | ExprKind::Binary { left: first, .. }

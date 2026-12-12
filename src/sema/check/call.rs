@@ -539,7 +539,9 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
-        if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call)) {
+        if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call))
+            || self.hir(file).is_count(call)
+        {
             cold_path();
             return self.any_signature_while_arguments_are_checked();
         }

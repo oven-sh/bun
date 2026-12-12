@@ -74,6 +74,7 @@ fn scope_statement_lists(hir: &File<'_>, bound: &Bound<'_>, statement: StmtId) -
 
 fn ends_const_local_prefix(hir: &File<'_>, bound: &Bound<'_>, statement: StmtId) -> bool {
     match hir[statement].kind {
+        StmtKind::Expr(it) if hir.is_count(it) => false,
         StmtKind::Empty
         | StmtKind::Debugger
         | StmtKind::Directive { .. }

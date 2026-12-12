@@ -324,7 +324,6 @@ _Counter_x = new WeakMap(), _Counter_instances = new WeakSet(), _Counter_step = 
             minifies_identifiers: false,
             minifies_whitespace: false,
             obfuscates: false,
-            counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
         };

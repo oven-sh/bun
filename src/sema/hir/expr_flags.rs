@@ -161,6 +161,76 @@ impl<S: Storage> FileIn<S> {
     }
 
     #[inline]
+    pub fn is_count(&self, e: ExprId) -> bool {
+        self.has_counters
+            && matches!(self.exprs.item(e.idx()).map(|it| it.kind), Some(ExprKind::Call(it)) if self[it].close_pos == super::COUNTS_COVERAGE)
+    }
+
+    #[inline]
+    pub fn is_count_statement(&self, s: super::StmtId) -> bool {
+        self.has_counters
+            && matches!(self.stmts.item(s.idx()).map(|it| it.kind), Some(super::StmtKind::Expr(it)) if self.is_count(it))
+    }
+
+    /// What is written where a counter and one statement stand for the body `s`. `NONE` for an `else` that is not written.
+    pub fn body_without_counters(&self, s: super::StmtId) -> super::StmtId {
+        if !self.has_counters {
+            return s;
+        }
+        match self.stmts.item(s.idx()).map(|it| it.kind) {
+            Some(super::StmtKind::Expr(it)) if self.is_count(it) => super::StmtId::NONE,
+            Some(super::StmtKind::Block(list)) if list.len() == 2 => {
+                let first: super::StmtId = self.id_at(list, 0);
+                match self[first].start == self[s].start && self.is_count_statement(first) {
+                    true => self.id_at(list, 1),
+                    false => s,
+                }
+            }
+            _ => s,
+        }
+    }
+
+    /// To look at, not to lower in the place of `list`.
+    pub fn statements_without_counters(
+        &self,
+        list: super::IdList<super::StmtId>,
+    ) -> impl Iterator<Item = super::StmtId> {
+        self.ids(list).filter(|&it| !self.is_count_statement(it))
+    }
+
+    /// To look at, not to lower in the place of `list`.
+    pub fn declarations_without_counters(
+        &self,
+        list: super::Span<super::VarDeclId>,
+    ) -> impl Iterator<Item = super::VarDeclId> {
+        list.iter().filter(|&it| !self.is_count(self[it].init))
+    }
+
+    /// To look at, not to lower in the place of `e`.
+    #[inline]
+    pub fn without_counters(&self, mut e: ExprId) -> ExprId {
+        while self.has_counters
+            && let Some(ExprKind::Binary { op, left, right }) =
+                self.exprs.item(e.idx()).map(|it| it.kind)
+            && op == super::BinOp::Comma
+            && self.is_count(left)
+        {
+            e = right;
+        }
+        e
+    }
+
+    /// To look at, not to lower in the place of `e`.
+    #[inline]
+    pub fn skip_counters_and_type_assertions(&self, e: ExprId) -> ExprId {
+        let mut e = self.without_counters(e);
+        while let Some(operand) = self.type_assertion_operand(e) {
+            e = self.without_counters(operand);
+        }
+        e
+    }
+
+    #[inline]
     pub fn skip_type_assertions(&self, mut e: ExprId) -> ExprId {
         while let Some(operand) = self.type_assertion_operand(e) {
             e = operand;

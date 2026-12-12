@@ -107,7 +107,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         }
         self.set_position(position);
-        let counted = self.enter_counted_expression(expression);
         match self.file.decisions().decision(expression) {
             Decision::Constant(_) | Decision::Data(_) | Decision::DeferredData => {}
             Decision::GlobalPath(_) => {
@@ -121,7 +120,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             Decision::Unknown => self.lower_for_effect_by_kind(expression, usage),
         }
-        self.leave_counted_expression(counted);
         self.leave_nesting();
     }
 
@@ -284,10 +282,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return self.builder.undefined();
         }
         self.set_position(position);
-        let counted = match self.file.counted_places.is_some() {
-            true => self.enter_counted_expression(expression),
-            false => self.counted_expression,
-        };
         let value = self.lower_by_decision(expression, evaluation);
         let is_read = matches!(
             self.file.hir[expression].kind,
@@ -301,7 +295,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             true => self.state_int32_of_read(expression, value),
             false => value,
         };
-        self.leave_counted_expression(counted);
         self.leave_nesting();
         value
     }
@@ -466,6 +459,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 };
                 member::lower_member(self, expression, exit)
             }
+            ExprKind::Call(_) if hir.is_count(expression) => {
+                self.lower_count(expression);
+                self.builder.undefined()
+            }
             ExprKind::Call(site) => match hir[site].chain {
                 Chain::No => match self.file.find_emitted_enum(expression) {
                     Some(found) => self.lower_call_of_emitted_enum(&found),
@@ -486,6 +483,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         Some(operand) => self.lower_expression_in(operand, evaluation),
                         None => self.lower_logical(expression, ResultUsage::Value, evaluation.tail),
                     }
+                }
+                BinOp::Comma if hir.without_counters(expression) != expression => {
+                    let value = self.lower_counters(expression);
+                    self.lower_expression_in(value, evaluation)
                 }
                 BinOp::Comma => {
                     if let Some(copied) = self.file.hir.copied_factory_of(expression) {

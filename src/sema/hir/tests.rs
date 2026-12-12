@@ -483,6 +483,21 @@ fn file_without_nodes_owns_no_block() {
 }
 
 #[test]
+fn looking_for_counters_parses_no_trimmed_file_again() {
+    let mut file = FileBuilder::default();
+    let expression = add_ident(&mut file);
+    let statement = file.stmt(StmtKind::Expr(expression), 0);
+    with_file(file, |hir| {
+        let arena = hir.arena();
+        hir.exprs.trim(&[], || unreachable!(), arena);
+        hir.stmts.trim(&[], || unreachable!(), arena);
+        assert!(!hir.is_count(expression) && !hir.is_count_statement(statement));
+        assert_eq!(hir.without_counters(expression), expression);
+        assert_eq!(hir.body_without_counters(statement), statement);
+    });
+}
+
+#[test]
 fn imported_require_is_found_by_its_names() {
     const ENTRIES: u32 = if cfg!(miri) { 100 } else { 1000 };
     let entry = |specifier: u32, export: u32, path: u32| ImportedRequire {

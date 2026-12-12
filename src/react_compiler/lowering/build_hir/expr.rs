@@ -350,6 +350,10 @@ pub(crate) fn lower_expression(
                     loc,
                 })
             }
+            E::Special::Count(counter) => Ok(InstructionValue::Debugger {
+                counter: Some(*counter),
+                loc,
+            }),
             E::Special::HotEnabled
             | E::Special::HotDisabled
             | E::Special::HotData
@@ -385,6 +389,12 @@ fn lower_binary(
     let loc = convert_loc(bun_loc);
 
     match bin.op {
+        BinComma
+            if bin.left.as_count().is_some()
+                && let Some(moved) = move_counter_to_test(bin.left, bin.right) =>
+        {
+            lower_expression(builder, &moved)
+        }
         BinComma => lower_sequence(builder, bin, loc),
         BinLogicalOr | BinLogicalAnd | BinNullishCoalescing => lower_logical(builder, bin, loc),
         BinAssign => lower_simple_assignment(builder, bin, loc),
@@ -425,6 +435,45 @@ fn lower_binary(
     }
 }
 
+/// For where no value waits for its use: at the start of a statement or a block.
+pub(super) fn lower_counters(builder: &mut HirBuilder, e: &Expr) -> Result<Expr, CompilerError> {
+    let mut e = *e;
+    while let Some(counted) = e.as_counted() {
+        lower_expression_to_temporary(builder, &counted.left)?;
+        e = counted.right;
+    }
+    Ok(e)
+}
+
+/// `(count, a || b)` => `(count, a) || b`
+fn move_counter_to_test(count: Expr, value: Expr) -> Option<Expr> {
+    if let Some(counted) = value.as_counted() {
+        return move_counter_to_test(count, move_counter_to_test(counted.left, counted.right)?);
+    }
+    match value.data {
+        Data::EIf(it) => {
+            let test = Expr {
+                loc: it.test.loc,
+                ..count.join_with_comma(it.test)
+            };
+            Some(Expr::init(E::If { test, ..*it }, value.loc))
+        }
+        Data::EBinary(it)
+            if matches!(
+                it.op,
+                OpCode::BinLogicalAnd | OpCode::BinLogicalOr | OpCode::BinNullishCoalescing
+            ) =>
+        {
+            let left = Expr {
+                loc: it.left.loc,
+                ..count.join_with_comma(it.left)
+            };
+            Some(Expr::init(E::Binary { left, ..*it }, value.loc))
+        }
+        _ => None,
+    }
+}
+
 fn lower_logical(
     builder: &mut HirBuilder,
     bin: &E::Binary,
@@ -462,7 +511,8 @@ fn lower_logical(
     });
 
     let alternate_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-        let right = lower_expression_to_temporary(builder, &bin.right)?;
+        let right = lower_counters(builder, &bin.right)?;
+        let right = lower_expression_to_temporary(builder, &right)?;
         let right_loc = right.loc;
         lower_value_to_temporary(
             builder,
@@ -502,7 +552,8 @@ fn lower_logical(
         test_block,
     );
 
-    let left_value = lower_expression_to_temporary(builder, &bin.left)?;
+    let left = lower_counters(builder, &bin.left)?;
+    let left_value = lower_expression_to_temporary(builder, &left)?;
     builder.push(Instruction {
         id: EvaluationOrder(0),
         lvalue: left_place.clone(),
@@ -545,7 +596,8 @@ fn lower_conditional(
 
     let consequent_ast_loc = convert_loc(cond.yes.loc);
     let consequent_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-        let consequent = lower_expression_to_temporary(builder, &cond.yes)?;
+        let yes = lower_counters(builder, &cond.yes)?;
+        let consequent = lower_expression_to_temporary(builder, &yes)?;
         lower_value_to_temporary(
             builder,
             InstructionValue::StoreLocal {
@@ -568,7 +620,8 @@ fn lower_conditional(
 
     let alternate_ast_loc = convert_loc(cond.no.loc);
     let alternate_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-        let alternate = lower_expression_to_temporary(builder, &cond.no)?;
+        let no = lower_counters(builder, &cond.no)?;
+        let alternate = lower_expression_to_temporary(builder, &no)?;
         lower_value_to_temporary(
             builder,
             InstructionValue::StoreLocal {
@@ -599,7 +652,8 @@ fn lower_conditional(
         test_block,
     );
 
-    let test_place = lower_expression_to_temporary(builder, &cond.test)?;
+    let test = lower_counters(builder, &cond.test)?;
+    let test_place = lower_expression_to_temporary(builder, &test)?;
     builder.terminate_with_continuation(
         Terminal::Branch {
             test: test_place,
@@ -1378,7 +1432,7 @@ fn is_reorderable_expression(
     if !builder.environment().has_stack() {
         return false;
     }
-    match &expr.data {
+    match &expr.without_counters().data {
         Data::EIdentifier(ident) => {
             if is_module_level_or_global(builder, ident.ref_) {
                 true
@@ -1451,7 +1505,7 @@ fn is_reorderable_expression(
                 matches!(
                     stmt.data,
                     ast::stmt::Data::SDirective(_) | ast::stmt::Data::SComment(_)
-                )
+                ) || stmt.as_count().is_some()
             })
         }
         Data::ECall(call)

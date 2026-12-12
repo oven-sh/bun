@@ -189,6 +189,9 @@ impl TreeWriter<'_, '_> {
             ExprData::ERequireMain => {
                 return Ok(self.write_member_of_global(known::require, b"main", range));
             }
+            ExprData::ESpecial(E::Special::Count(counter)) => {
+                return Ok(self.file.add_count(*counter, range.0));
+            }
             ExprData::ESpecial(E::Special::ModuleExports) => {
                 return Ok(self.write_member_of_global(known::module, b"exports", range));
             }

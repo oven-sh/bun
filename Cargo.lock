@@ -2134,6 +2134,7 @@ dependencies = [
  "bun_deflate",
  "bun_highway",
  "bun_zlib",
+ "bun_zstd_decoder",
  "itoa",
  "thiserror",
 ]

@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "path";
@@ -813,6 +814,14 @@ describe("Bun.Archive", () => {
       expect(await extract(16384, Buffer.of())).toBe(0);
       expect(await extract(16384 + 1, Buffer.of())).toBe("The archive has too many directories");
       expect(await extract(16384 + 1, Buffer.alloc(66_000))).toBe(0);
+
+      // The same for a layer of Zstandard, in which less than 4 bytes stand for a directory.
+      const zstd = (count: number) =>
+        new Bun.Archive(Bun.zstdCompressSync(Buffer.concat([...headers.slice(0, count), Buffer.alloc(1024)])))
+          .extract(String(dir), { glob: "none" })
+          .catch(error => error.message);
+      expect(await zstd(16384)).toBe(0);
+      expect(await zstd(16384 + 1)).toBe("The archive has too many directories");
     });
 
     // `tar --acls` stores these. GNU tar and node-tar take the permissions from the header.
@@ -3310,6 +3319,591 @@ describe("Bun.Archive", () => {
     });
   });
 
+  describe.concurrent("zstd", () => {
+    const MiB = 2 ** 20;
+    const zst = { compress: "zstd" } as const;
+    const zstd = (bytes: Uint8Array) => Buffer.from(Bun.zstdCompressSync(bytes));
+    const unzstd = (bytes: Uint8Array) => Buffer.from(Bun.zstdDecompressSync(bytes));
+    const gzip = (bytes: Uint8Array) => Buffer.from(Bun.gzipSync(bytes));
+    const numbers = Array.from({ length: 5000 }, (_, index) => index).join(" ");
+    const contents = { "hello.txt": "Hello, World!", "dir/numbers.txt": numbers };
+    const texts = async (archive: Bun.Archive) =>
+      Object.fromEntries(
+        await Promise.all([...(await archive.files())].map(async ([name, file]) => [name, await file.text()])),
+      );
+    const message = (promise: Promise<unknown>) =>
+      promise.then(
+        () => "resolved",
+        e => e.message,
+      );
+    const tarball = () => Buffer.from(buildTarball([{ name: "file", data: "in the tarball" }]));
+    const keys = (bytes: Uint8Array) =>
+      new Bun.Archive(bytes).files().then(
+        files => [...files.keys()],
+        e => e.message,
+      );
+
+    // What the zstd frames that `bytes` consist of say in their headers. Throws for anything else.
+    function frames(bytes: Uint8Array) {
+      const buffer = Buffer.from(bytes);
+      const found: { contentSize: number | undefined; hasChecksum: boolean }[] = [];
+      let at = 0;
+      while (at < buffer.length) {
+        if (buffer.readUInt32LE(at) !== 0xfd2fb528) throw new Error(`no zstd frame at ${at}`);
+        const descriptor = buffer[at + 4];
+        const [sizeFlag, isSingleSegment, hasChecksum] = [descriptor >> 6, (descriptor & 0x20) !== 0, descriptor & 4];
+        if (descriptor & 3) throw new Error("frame has a dictionary");
+        at += isSingleSegment ? 5 : 6;
+        const sizeLength = [isSingleSegment ? 1 : 0, 2, 4, 8][sizeFlag];
+        const contentSize = {
+          0: () => undefined,
+          1: () => buffer[at],
+          2: () => buffer.readUInt16LE(at) + 256,
+          4: () => buffer.readUInt32LE(at),
+          8: () => Number(buffer.readBigUInt64LE(at)),
+        }[sizeLength]!();
+        at += sizeLength;
+        for (let isLast = false; !isLast;) {
+          const header = buffer.readUIntLE(at, 3);
+          isLast = (header & 1) === 1;
+          // A block of one repeated byte holds that byte only.
+          at += 3 + (((header >> 1) & 3) === 1 ? 1 : header >> 3);
+        }
+        at += hasChecksum ? 4 : 0;
+        found.push({ contentSize, hasChecksum: hasChecksum !== 0 });
+      }
+      if (at !== buffer.length) throw new Error("the last frame is cut short");
+      return found;
+    }
+
+    // A zstd frame that holds `bytes` as they are, and asks for a window of 2 ** windowLog bytes.
+    function storedFrame(bytes: Uint8Array, windowLog = 17, blockType = 0) {
+      const parts = [Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, (windowLog - 10) << 3])];
+      for (let at = 0; at === 0 || at < bytes.length; at += 2 ** 17) {
+        const block = bytes.subarray(at, at + 2 ** 17);
+        const header = (block.length << 3) | (blockType << 1) | Number(at + 2 ** 17 >= bytes.length);
+        parts.push(Buffer.from([header & 0xff, (header >> 8) & 0xff, header >> 16]), Buffer.from(block));
+      }
+      return Buffer.concat(parts);
+    }
+
+    function skippableFrame(length: number) {
+      const frame = Buffer.alloc(8 + length, "s");
+      frame.writeUInt32LE(0x184d2a50, 0);
+      frame.writeUInt32LE(length, 4);
+      return frame;
+    }
+
+    describe("written with compress", () => {
+      type Way = (dir: string) => Promise<Uint8Array>;
+      const out = (dir: string) => join(dir, "out.tar.zst");
+      const onDisk = (dir: string) =>
+        Object.fromEntries(Object.keys(contents).map(name => [name, Bun.file(join(dir, "in", name))]));
+      const read = (dir: string) => readFileSync(out(dir));
+      const ways: [string, number | undefined | "tarball", Way][] = [
+        ["bytes()", "tarball", () => new Bun.Archive(contents, zst).bytes()],
+        ["blob()", "tarball", async () => (await new Bun.Archive(contents, zst).blob()).bytes()],
+        ["bytes() with files", undefined, dir => new Bun.Archive(onDisk(dir), zst).bytes()],
+        ["Archive.write()", "tarball", async dir => (await Bun.Archive.write(out(dir), contents, zst), read(dir))],
+        [
+          "Archive.write() with files",
+          undefined,
+          async dir => (await Bun.Archive.write(out(dir), onDisk(dir), zst), read(dir)),
+        ],
+        [
+          "Archive.write() of an Archive",
+          "tarball",
+          async dir => (await Bun.Archive.write(out(dir), new Bun.Archive(contents), zst), read(dir)),
+        ],
+        [
+          "Archive.write() of an Archive with files",
+          undefined,
+          async dir => (await Bun.Archive.write(out(dir), new Bun.Archive(onDisk(dir)), zst), read(dir)),
+        ],
+        [
+          "Archive.write() of a gzipped Archive",
+          "tarball",
+          async dir => (
+            await Bun.Archive.write(out(dir), new Bun.Archive(contents, { compress: "gzip" }), zst),
+            read(dir)
+          ),
+        ],
+        [
+          "Archive.write() over a file",
+          "tarball",
+          async dir => (
+            writeFileSync(out(dir), "what was there"),
+            await Bun.Archive.write(out(dir), contents, zst),
+            read(dir)
+          ),
+        ],
+        ["Bun.write()", "tarball", async dir => (await Bun.write(out(dir), new Bun.Archive(contents, zst)), read(dir))],
+        [
+          "Bun.write() with files",
+          undefined,
+          async dir => (await Bun.write(out(dir), new Bun.Archive(onDisk(dir), zst)), read(dir)),
+        ],
+        [
+          "bytes() of a tarball",
+          "tarball",
+          async () => new Bun.Archive(await new Bun.Archive(contents).bytes(), zst).bytes(),
+        ],
+        [
+          "bytes() of a tarball in a file",
+          "tarball",
+          dir => new Bun.Archive(Bun.file(join(dir, "in.tar")), { format: "tar", ...zst }).bytes(),
+        ],
+        [
+          "Archive.write() of a tarball in a file",
+          "tarball",
+          async dir => (await Bun.Archive.write(out(dir), Bun.file(join(dir, "in.tar")), zst), read(dir)),
+        ],
+      ];
+
+      test.each(ways)("%s is one frame around the tarball", async (_, size, write) => {
+        using dir = tempDir("archive-zstd-write", { in: contents });
+        await Bun.write(join(String(dir), "in.tar"), new Bun.Archive(contents));
+        const written = await write(String(dir));
+        const inside = unzstd(written);
+        // With the tarball at hand, the frame says how long it is.
+        const contentSize = size === "tarball" ? inside.length : size;
+        expect({
+          frames: frames(written),
+          inside: await texts(new Bun.Archive(inside)),
+          isPlain: inside.subarray(257, 262).toString(),
+          readBack: await texts(new Bun.Archive(written)),
+        }).toEqual({
+          frames: [{ contentSize, hasChecksum: true }],
+          inside: contents,
+          isPlain: "ustar",
+          readBack: contents,
+        });
+      });
+
+      test("is the same bytes each time", async () => {
+        using dir = tempDir("archive-zstd-same", { in: contents });
+        const inMemory = new Bun.Archive(contents, zst);
+        const withFiles = new Bun.Archive({ numbers: Bun.file(join(String(dir), "in", "dir/numbers.txt")) }, zst);
+        for (const archive of [inMemory, withFiles]) {
+          const [first, second] = [await archive.bytes(), await archive.bytes()];
+          expect(Buffer.from(first).equals(second)).toBe(true);
+        }
+      });
+
+      test("takes a level from 1 to 22, and 3 without one", async () => {
+        const text = Array.from({ length: 40_000 }, (_, index) => (index * 7919) % 10_007).join(",");
+        const sized = async (options: Bun.ArchiveOptions) => {
+          const bytes = await new Bun.Archive({ text }, options).bytes();
+          expect(await texts(new Bun.Archive(bytes))).toEqual({ text });
+          return bytes.length;
+        };
+        const [fast, usual, third, small, smallest] = await Promise.all([
+          sized({ ...zst, level: 1 }),
+          sized(zst),
+          sized({ ...zst, level: 3 }),
+          sized({ ...zst, level: 19 }),
+          sized({ ...zst, level: 22 }),
+        ]);
+        expect(usual).toBe(third);
+        expect(usual).not.toBe(fast);
+        expect(small).toBeLessThan(Math.min(usual, fast));
+        expect(smallest).toBeLessThanOrEqual(small);
+        for (const level of [0, -1, 23, 1e10]) {
+          expect(() => new Bun.Archive(contents, { ...zst, level })).toThrow("Archive: level must be between 1 and 22");
+        }
+        expect(() => new Bun.Archive(contents, { ...zst, level: "3" as any })).toThrow(
+          "Archive: level must be a number",
+        );
+        // The levels of gzip end at 12.
+        expect(() => new Bun.Archive(contents, { compress: "gzip", level: 13 })).toThrow(
+          "Archive: level must be between 1 and 12",
+        );
+      });
+
+      test("a tarball of several MiB goes through in parts", async () => {
+        const large = Buffer.concat([randomBytes(2 * MiB), Buffer.alloc(MiB + 123, "some text that repeats. ")]);
+        using dir = tempDir("archive-zstd-large", { large });
+        const file = Bun.file(join(String(dir), "large"));
+        const [packed, out] = [join(String(dir), "packed.tar.zst"), join(String(dir), "loose.tar.zst")];
+        await Bun.Archive.write(packed, { large }, zst);
+        await Bun.Archive.write(out, { large: file }, zst);
+        for (const path of [packed, out]) {
+          const files = await new Bun.Archive(Bun.file(path)).files();
+          expect([...files.keys()]).toEqual(["large"]);
+          expect(large.equals(await files.get("large")!.bytes())).toBe(true);
+        }
+        expect(frames(readFileSync(packed)).length).toBe(1);
+        expect(frames(readFileSync(out)).length).toBe(1);
+      });
+
+      test("wraps existing data as it is", async () => {
+        const gzipped = await new Bun.Archive(contents, { compress: "gzip" }).bytes();
+        const both = await new Bun.Archive(gzipped, zst).bytes();
+        expect(unzstd(both).equals(gzipped)).toBe(true);
+        expect(await texts(new Bun.Archive(both))).toEqual(contents);
+        const zipped = await new Bun.Archive(contents, { format: "zip" }).bytes();
+        expect(() => new Bun.Archive(zipped, { format: "zip", ...zst })).toThrow(
+          "Archive: compress option does not apply to an existing zip archive",
+        );
+      });
+    });
+
+    describe("read", () => {
+      test("by every method", async () => {
+        using dir = tempDir("archive-zstd-read", {});
+        const compressed = zstd(await new Bun.Archive(contents).bytes());
+        const archive = new Bun.Archive(compressed);
+        const claimed = new Bun.Archive(compressed, { format: "tar" });
+        expect({
+          files: await texts(archive),
+          glob: [...(await archive.files("dir/**")).keys()],
+          extract: await archive.extract(join(String(dir), "all")),
+          extracted: readFileSync(join(String(dir), "all", "dir/numbers.txt"), "utf8"),
+          inspect: Bun.inspect(archive),
+          bytes: compressed.equals(await archive.bytes()),
+          blob: compressed.equals(await (await claimed.blob()).bytes()),
+          claimed: await texts(claimed),
+          asZip: await message(new Bun.Archive(compressed, { format: "zip" }).files()),
+        }).toEqual({
+          files: contents,
+          glob: ["dir/numbers.txt"],
+          extract: 2,
+          extracted: numbers,
+          inspect: expect.stringMatching(/^Archive \(.+\) \{\n  files: 2\n\}$/),
+          bytes: true,
+          blob: true,
+          claimed: contents,
+          asZip: "invalid ZIP archive: no end of central directory record found",
+        });
+      });
+
+      test("from a file whose first block is longer than what the format is told by", async () => {
+        const noise = randomBytes(300_000);
+        using dir = tempDir("archive-zstd-read-file", {});
+        const path = join(String(dir), "in.tar.zst");
+        await Bun.write(path, zstd(await new Bun.Archive({ noise, ...contents }).bytes()));
+        for (const archive of [new Bun.Archive(Bun.file(path)), new Bun.Archive(Bun.file(path), { format: "tar" })]) {
+          const files = await archive.files();
+          expect([...files.keys()]).toEqual(["noise", ...Object.keys(contents)]);
+          expect(noise.equals(await files.get("noise")!.bytes())).toBe(true);
+          expect(await archive.extract(join(String(dir), "out"))).toBe(3);
+          expect(noise.equals(readFileSync(join(String(dir), "out", "noise")))).toBe(true);
+        }
+      });
+
+      test("as one stream, when frames follow each other", async () => {
+        const tar = Buffer.from(await new Bun.Archive(contents).bytes());
+        const [first, second] = [zstd(tar.subarray(0, 700)), zstd(tar.subarray(700))];
+        // `pzstd` puts a skippable frame with the length of the next frame in front of each.
+        const pzstd = [first, second].flatMap(frame => {
+          const length = skippableFrame(4);
+          length.writeUInt32LE(frame.length, 8);
+          return [length, frame];
+        });
+        for (const parts of [
+          [first, second],
+          [first, skippableFrame(20), second],
+          [first, second, skippableFrame(0)],
+          [first, storedFrame(tar.subarray(700, 701)), storedFrame(tar.subarray(701))],
+          [skippableFrame(4), zstd(tar)],
+          [skippableFrame(0), skippableFrame(400), zstd(tar)],
+          pzstd,
+        ]) {
+          const archive = new Bun.Archive(Buffer.concat(parts));
+          expect(await texts(archive)).toEqual(contents);
+          expect(await texts(new Bun.Archive(gzip(Buffer.concat(parts))))).toEqual(contents);
+          expect(Bun.inspect(archive)).toContain("files: 2");
+        }
+      });
+
+      // The first frame ends `before` bytes ahead of where the layer around it hands over a block of 64 KiB.
+      test.each([0, 1, 2, 3, 5, 9])("when a frame starts %d bytes before the end of a block", async before => {
+        const noise = randomBytes(100_000);
+        const tar = Buffer.from(await new Bun.Archive({ noise }).bytes());
+        const cut = 65536 - before - storedFrame(Buffer.alloc(1)).length + 1;
+        const first = storedFrame(tar.subarray(0, cut));
+        expect(first.length).toBe(65536 - before);
+        for (const between of [[], [skippableFrame(20)]]) {
+          const frames = Buffer.concat([first, ...between, storedFrame(tar.subarray(cut))]);
+          for (const bytes of [gzip(frames), storedFrame(frames)]) {
+            const files = await new Bun.Archive(bytes).files();
+            expect([...files.keys()]).toEqual(["noise"]);
+            expect(noise.equals(await files.get("noise")!.bytes())).toBe(true);
+          }
+        }
+      });
+
+      test.each([
+        ["zstd around gzip", (tar: Buffer) => zstd(gzip(tar))],
+        ["gzip around zstd", (tar: Buffer) => gzip(zstd(tar))],
+        ["zstd around zstd", (tar: Buffer) => zstd(zstd(tar))],
+        ["three layers", (tar: Buffer) => zstd(gzip(storedFrame(tar)))],
+        ["frames that end in the middle of a block of the layer around them", (tar: Buffer) => storedFrame(zstd(tar))],
+      ])("%s", async (_, wrap) => {
+        using dir = tempDir("archive-zstd-layers", {});
+        const archive = new Bun.Archive(wrap(Buffer.from(await new Bun.Archive(contents).bytes())));
+        expect(await texts(archive)).toEqual(contents);
+        expect(await archive.extract(String(dir))).toBe(2);
+      });
+
+      test("what Bun writes with both kinds of compression", async () => {
+        const once = await new Bun.Archive(contents, zst).bytes();
+        const smallest = await new Bun.Archive(contents, { ...zst, level: 22 }).bytes();
+        for (const bytes of [
+          await new Bun.Archive(once, { compress: "gzip" }).bytes(),
+          await new Bun.Archive(once, zst).bytes(),
+          await new Bun.Archive(smallest, { ...zst, level: 22 }).bytes(),
+          await new Bun.Archive(await new Bun.Archive(contents, { compress: "gzip" }).bytes(), zst).bytes(),
+        ]) {
+          expect(await texts(new Bun.Archive(bytes))).toEqual(contents);
+        }
+      });
+
+      test("not what only starts like a frame", async () => {
+        const compressed = zstd(tarball());
+        for (const bytes of [
+          compressed.subarray(1),
+          zstd(Buffer.from("not a tarball")),
+          Buffer.concat([skippableFrame(4), tarball()]),
+          Buffer.concat([skippableFrame(4).subarray(0, 7), compressed]),
+          // Past the 512 bytes in which the first frame is looked for.
+          Buffer.concat([skippableFrame(501), compressed]),
+        ]) {
+          expect(await keys(bytes)).toBe("Unrecognized archive format");
+        }
+      });
+
+      test("a frame that is cut short or damaged is an error", async () => {
+        using dir = tempDir("archive-zstd-damaged", {});
+        const compressed = zstd(Buffer.from(await new Bun.Archive({ noise: randomBytes(5000) }).bytes()));
+        expect(await keys(compressed.subarray(0, compressed.length - 10))).toBe("truncated zstd input");
+        expect(await keys(compressed.subarray(0, 6))).toBe("truncated zstd input");
+        const reservedBlock = storedFrame(tarball(), 17, 3);
+        expect(await keys(reservedBlock)).toBe("zstd decompression failed");
+        expect(await keys(gzip(reservedBlock))).toBe("zstd decompression failed");
+        expect(await message(new Bun.Archive(reservedBlock).extract(String(dir)))).toBe("ReadError");
+      });
+
+      // Unlike gzip, as `zstd -d`, GNU tar and libarchive have it.
+      test("what follows the last frame is an error, and so is a later frame that does not start like one", async () => {
+        using dir = tempDir("archive-zstd-trailing", {});
+        const tar = Buffer.concat([ustarEntry("a", Buffer.from("a")), ustarEntry("b", Buffer.from("b"))]);
+        const [a, b] = [zstd(tar.subarray(0, 1024)), zstd(Buffer.concat([tar.subarray(1024), Buffer.alloc(1024)]))];
+        expect(await keys(Buffer.concat([a, b]))).toEqual(["a", "b"]);
+        const failed = "zstd decompression failed";
+        for (const [bytes, expected] of [
+          [Buffer.concat([a, b.with(0, 0x29)]), failed],
+          [Buffer.concat([a, b, Buffer.from("what follows is not a frame")]), failed],
+          [Buffer.concat([a, b, Buffer.alloc(512)]), failed],
+          [Buffer.concat([a, b, Buffer.from("x")]), failed],
+          [Buffer.concat([a, b, Buffer.from([0x28, 0xb5])]), "truncated zstd input"],
+          [Buffer.concat([a, b, skippableFrame(20).subarray(0, 10)]), "truncated zstd input"],
+        ] as const) {
+          expect(await keys(bytes)).toBe(expected);
+          expect(await keys(gzip(bytes))).toBe(expected);
+          expect(await message(new Bun.Archive(bytes).extract(String(dir)))).toBe("ReadError");
+        }
+      });
+
+      test("a layer that is cut short or damaged is an error, whatever is inside it", async () => {
+        const inner = gzip(Buffer.from(await new Bun.Archive({ noise: randomBytes(200_000) }).bytes()));
+        const outer = storedFrame(inner);
+        expect(await keys(outer)).toEqual(["noise"]);
+        expect(await keys(outer.subarray(0, outer.length - 10))).toBe("truncated zstd input");
+        expect(await keys(gzip(outer.subarray(0, outer.length - 10)))).toBe("truncated zstd input");
+        expect(await keys(storedFrame(inner, 17, 3))).toBe("zstd decompression failed");
+      });
+
+      test("the checksum that Bun writes is checked", async () => {
+        const noise = randomBytes(300_000);
+        using dir = tempDir("archive-zstd-checksum", { noise });
+        for (const files of [{ noise }, { noise: Bun.file(join(String(dir), "noise")) }]) {
+          const written = Buffer.from(await new Bun.Archive(files, zst).bytes());
+          expect(await keys(written)).toEqual(["noise"]);
+          for (const at of [1000, 150_000, written.length - 1]) {
+            const damaged = written.with(at, written[at] ^ 1);
+            expect(await keys(damaged)).toBe("zstd frame mismatch: bad checksum");
+            expect(await keys(gzip(damaged))).toBe("zstd frame mismatch: bad checksum");
+            expect(await message(new Bun.Archive(damaged).extract(join(String(dir), "out")))).toBe("ReadError");
+          }
+        }
+      });
+
+      test("a frame that needs a window of more than 128 MiB is refused by name", async () => {
+        using dir = tempDir("archive-zstd-window", {});
+        const tooLarge =
+          "zstd frame needs a window of more than 128 MiB, the most that is decompressed (zstd --long above 27)";
+        expect(await keys(storedFrame(tarball(), 27))).toEqual(["file"]);
+        for (const bytes of [storedFrame(tarball(), 28), storedFrame(tarball(), 31)]) {
+          const archive = new Bun.Archive(bytes);
+          expect(await message(archive.files())).toBe(tooLarge);
+          expect(await message(archive.extract(String(dir)))).toBe(tooLarge);
+        }
+        expect(readdirSync(String(dir))).toEqual([]);
+      });
+
+      // Each layer holds a window of its own, and Bun writes none that is longer.
+      test("inside another layer, the most is a window of 8 MiB", async () => {
+        using dir = tempDir("archive-zstd-inner-window", {});
+        const tooLarge =
+          "zstd frame inside another layer needs a window of more than 8 MiB, the most that is decompressed there";
+        for (const wrap of [gzip, zstd, (bytes: Buffer) => storedFrame(gzip(bytes), 27)]) {
+          expect(await keys(wrap(storedFrame(tarball(), 23)))).toEqual(["file"]);
+          const archive = new Bun.Archive(wrap(storedFrame(tarball(), 24)));
+          expect(await message(archive.files())).toBe(tooLarge);
+          expect(await message(archive.extract(String(dir)))).toBe(tooLarge);
+        }
+        expect(readdirSync(String(dir))).toEqual([]);
+      });
+    });
+
+    // VmHWM, because maxRSS starts at the peak of the parent.
+    describe.skipIf(!isLinux)("memory", () => {
+      async function peakOf(dir: string, call: string) {
+        const script = `
+          const fs = require("fs");
+          const peak = () => /VmHWM:\\s*(\\d+)/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1] / 1024;
+          const zst = { compress: "zstd" };
+          const before = peak();
+          ${call}
+          console.log(peak() - before);
+        `;
+        await using child = Bun.spawn({
+          cmd: [bunExe(), "-e", script],
+          env: bunEnv,
+          cwd: dir,
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        const [megabytes, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+        expect(exitCode).toBe(0);
+        return parseFloat(megabytes);
+      }
+
+      // 32 MiB that do not compress: to hold the tarball or the archive is to hold 32 MiB more.
+      // What is held is a part of 1 MiB, a window of 2 MiB and what is on its way to the file: 21 MiB in a debug build.
+      test.each([
+        ["from a file", `await Bun.Archive.write("out", { noise: Bun.file("noise") }, zst);`],
+        ["around a tarball in a file", `await Bun.Archive.write("out", Bun.file("tar"), zst);`],
+      ])("neither the tarball nor the archive is held when it is written %s", async (_, call) => {
+        using dir = tempDir("archive-zstd-memory", { noise: randomBytes(32 * MiB) });
+        await Bun.Archive.write(join(String(dir), "tar"), { noise: Bun.file(join(String(dir), "noise")) });
+        expect(await peakOf(String(dir), call)).toBeLessThan(40);
+        expect(statSync(join(String(dir), "out")).size).toBeGreaterThan(32 * MiB);
+      });
+
+      // 60 MiB of zeros in an archive of a few KiB, which is held, with a window of 2 MiB and a block of 64 KiB.
+      test("the tarball inside is not held when the archive is extracted", async () => {
+        using dir = tempDir("archive-zstd-memory", { zeros: "" });
+        truncateSync(join(String(dir), "zeros"), 60 * MiB);
+        await Bun.Archive.write(join(String(dir), "tar.zst"), { zeros: Bun.file(join(String(dir), "zeros")) }, zst);
+        expect(statSync(join(String(dir), "tar.zst")).size).toBeLessThan(MiB);
+        expect(await peakOf(String(dir), `await new Bun.Archive(Bun.file("tar.zst")).extract("out");`)).toBeLessThan(
+          32,
+        );
+        expect(statSync(join(String(dir), "out", "zeros")).size).toBe(60 * MiB);
+      });
+    });
+
+    // 1,032 times the size of the archive, which is as far as gzip goes, but not less than 64 MiB. zstd goes 32 times further.
+    describe("output limits", () => {
+      const floor = 64 * MiB;
+      const outerTooLarge = (limit: number) =>
+        `The zstd layer decompresses to more than ${limit} bytes, the most that is read from an archive of this size`;
+      const innerTooLarge = (limit: number, layers = "gzip and zstd") =>
+        `The ${layers} layers inside the first one decompress to more than ${limit} bytes, the most that is read from an archive of this size`;
+      // A file, then zeros up to `length`. One frame to a MiB, as compressing them all takes long.
+      function layered(length: number, compress: (bytes: Uint8Array) => Buffer) {
+        const file = ustarEntry("file", Buffer.from("x"));
+        const [zeros, rest] = [compress(Buffer.alloc(MiB)), length - file.length];
+        const last = compress(Buffer.alloc(rest % MiB));
+        return Buffer.concat([compress(file), ...Array(Math.floor(rest / MiB)).fill(zeros), last]);
+      }
+      // A skippable frame behind the outer layer holds no data, but it is part of the archive.
+      const size = 160 * 512;
+      const padded = (bytes: Buffer) => Buffer.concat([bytes, skippableFrame(size - bytes.length - 8)]);
+
+      test("one layer is read up to 64 MiB", async () => {
+        expect(await Promise.all([floor, floor + 1].map(length => keys(layered(length, zstd))))).toEqual([
+          ["file"],
+          outerTooLarge(floor),
+        ]);
+      });
+
+      test("one layer is read further in a longer archive", async () => {
+        const lengths = [size * 1032, size * 1032 + 1];
+        expect(await Promise.all(lengths.map(length => keys(padded(layered(length, zstd)))))).toEqual([
+          ["file"],
+          outerTooLarge(size * 1032),
+        ]);
+      });
+
+      // A tarball has no list of its entries, so all of it is read for any of them.
+      test("all of the tarball counts, whatever is selected", async () => {
+        const archive = new Bun.Archive(layered(floor + 1, zstd));
+        expect(await message(archive.files("file"))).toBe(outerTooLarge(floor));
+        expect(await message(archive.files("none"))).toBe(outerTooLarge(floor));
+      });
+
+      test("a file that is too long is not left behind", async () => {
+        using dir = tempDir("archive-zstd-limit", { zeros: "" });
+        const at = (name: string) => join(String(dir), name);
+        truncateSync(at("zeros"), 3 * floor);
+        await Bun.Archive.write(at("in.tar.zst"), { zeros: Bun.file(at("zeros")) }, zst);
+        expect(statSync(at("in.tar.zst")).size).toBeLessThan(floor / 1032);
+        for (const archive of [
+          new Bun.Archive(Bun.file(at("in.tar.zst"))),
+          new Bun.Archive(readFileSync(at("in.tar.zst"))),
+        ]) {
+          expect(await message(archive.files())).toBe(outerTooLarge(floor));
+          expect(await message(archive.extract(at("out")))).toBe(outerTooLarge(floor));
+          expect(await message(archive.extract(at("out"), { glob: "none" }))).toBe(outerTooLarge(floor));
+          expect(readdirSync(at("out"))).toEqual([]);
+        }
+        // What Bun writes stays a tarball for other tools, and for a limit that the caller chooses.
+        const tar = Bun.zstdDecompressSync(readFileSync(at("in.tar.zst")));
+        expect(tar.length).toBeGreaterThan(3 * floor);
+      });
+
+      test("the layers inside the first are read up to 64 MiB together", async () => {
+        expect(await Promise.all([floor, floor + 1].map(length => keys(zstd(layered(length, zstd)))))).toEqual([
+          ["file"],
+          innerTooLarge(floor),
+        ]);
+      });
+
+      test("the layers inside the first are read further in a longer archive", async () => {
+        const lengths = [size * 1032, size * 1032 + 1];
+        expect(await Promise.all(lengths.map(length => keys(padded(zstd(layered(length, zstd))))))).toEqual([
+          ["file"],
+          innerTooLarge(size * 1032),
+        ]);
+      });
+
+      test.each([
+        ["gzip in zstd", (length: number) => zstd(layered(length, gzip)), "gzip"],
+        ["gzip in gzip in zstd", (length: number) => zstd(gzip(layered(length, gzip))), "gzip"],
+        ["zstd in gzip", (length: number) => gzip(layered(length, zstd)), "gzip and zstd"],
+        ["zstd in gzip in zstd", (length: number) => zstd(gzip(layered(length, zstd))), "gzip and zstd"],
+        ["zstd in gzip in gzip", (length: number) => gzip(gzip(layered(length, zstd))), "gzip and zstd"],
+        ["gzip in zstd in gzip", (length: number) => gzip(zstd(layered(length, gzip))), "gzip and zstd"],
+      ])("the limit is that of gzip for any layers: %s", async (_, wrap, layers) => {
+        const [short, long] = [wrap(floor + MiB), wrap(size * 1032 + MiB)];
+        expect(
+          await Promise.all([keys(wrap(floor - MiB)), keys(short), keys(padded(short)), keys(padded(long))]),
+        ).toEqual([["file"], innerTooLarge(floor, layers), ["file"], innerTooLarge(size * 1032, layers)]);
+      });
+
+      test("extract() stops there too", async () => {
+        using dir = tempDir("archive-zstd-inner-layers", {});
+        const inner = new Bun.Archive(zstd(layered(floor + 512, zstd)));
+        expect(await message(inner.extract(String(dir)))).toBe("ReadError");
+        const outer = new Bun.Archive(layered(floor + 512, zstd));
+        expect(await message(outer.extract(String(dir)))).toBe(outerTooLarge(floor));
+      });
+    });
+  });
+
   describe("TypeScript types", () => {
     test("valid archive options", () => {
       const files = { "hello.txt": "Hello, World!" };
@@ -3325,16 +3919,20 @@ describe("Bun.Archive", () => {
 
       // Valid: gzip with level
       new Bun.Archive(files, { compress: "gzip", level: 9 });
+
+      // Valid: Zstandard, with and without a level
+      new Bun.Archive(files, { compress: "zstd" });
+      new Bun.Archive(files, { compress: "zstd", level: 19 });
     });
 
     test("invalid archive options throw TypeScript errors", () => {
       // This test verifies that invalid options produce TypeScript errors
       // The @ts-expect-error directives are checked at compile time
-      // We use a never-executed function to avoid runtime errors for "zstd"
+      // We use a never-executed function to avoid runtime errors for "brotli"
       const _typeCheck = () => {
         const files = { "hello.txt": "Hello, World!" };
         // @ts-expect-error - invalid compression type (this throws at runtime)
-        new Bun.Archive(files, { compress: "zstd", level: 9 });
+        new Bun.Archive(files, { compress: "brotli", level: 9 });
       };
       // Just verify the type checks pass - don't actually run the code
       expect(_typeCheck).toBeDefined();

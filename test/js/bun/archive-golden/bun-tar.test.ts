@@ -95,6 +95,22 @@ describe("the tar reader", () => {
     expect(readTar(archive, { npm: true })).toBe(a + "end\n");
   });
 
+  test("takes off a zstd layer only where it is asked to, which is in Bun.Archive", () => {
+    const archive = Buffer.concat([file("a"), end]);
+    const a = `file perm=644 size=1 mtime=0 path="a"\n${x}end\n`;
+    const refused = "refused: Unrecognized archive format\n";
+    for (const wrapped of [Bun.zstdCompressSync(archive), Bun.gzipSync(Bun.zstdCompressSync(archive))]) {
+      expect(readTar(wrapped, { zstd: true })).toBe(a);
+      expect(readTar(wrapped)).toBe(refused);
+      expect(readTar(wrapped, { npm: true })).toBe(refused);
+    }
+    // As `bun install` reads a download: the frame is taken for a tar header.
+    expect(readTar(Bun.zstdCompressSync(archive), { stream: true, npm: true, zstd: true })).toBe(
+      "error: Truncated tar archive detected while reading next header\n",
+    );
+    expect(readTar(Bun.gzipSync(archive), { zstd: true })).toBe(a);
+  });
+
   test("takes a ._ file for metadata of the entry after it on macOS", () => {
     const archive = Buffer.concat([file("._a", "metadata"), file("a"), end]);
     const a = `file perm=644 size=1 mtime=0 path="a"\n${x}end\n`;

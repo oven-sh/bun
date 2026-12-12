@@ -30,6 +30,8 @@ pub struct Options {
     pub charset: Charset,
     /// macOS: an entry named `._name` is the AppleDouble metadata of the entry behind it, and dropped. Not for npm.
     pub mac_metadata: bool,
+    /// [`MemoryDecoder`](crate::MemoryDecoder) takes off zstd layers as it does gzip layers. Not for npm.
+    pub zstd: bool,
 }
 
 impl Options {
@@ -43,6 +45,7 @@ impl Options {
                 Charset::Ascii
             },
             mac_metadata: cfg!(target_os = "macos"),
+            zstd: false,
         }
     }
 }

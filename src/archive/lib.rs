@@ -59,6 +59,15 @@ pub fn open_memory(bytes: &[u8], dialect: Dialect) -> bun_tar::Result<MemoryDeco
     MemoryDecoder::new(bytes, Options::for_host(dialect))
 }
 
+/// [`open_memory`] for `Bun.Archive`, which reads zstd layers too.
+pub fn open_archive(bytes: &[u8]) -> bun_tar::Result<MemoryDecoder<'_>> {
+    let options = Options {
+        zstd: true,
+        ..Options::for_host(Dialect::General)
+    };
+    MemoryDecoder::new(bytes, options)
+}
+
 /// Writes the contents of the current entry to `file`.
 fn read_data_into(
     reader: &mut MemoryDecoder<'_>,

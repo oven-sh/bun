@@ -4,14 +4,14 @@ use bun_collections::hashbrown::HashMap;
 use bun_collections::index_sort::try_sort_slice_unstable_by as sort_by;
 use bun_paths::{OSPath, OSPathChar, Path, SEP};
 use bun_sys::{E, FileKind, Mode, S, Stat, Tag};
-use bun_tar::{Dialect, MemoryDecoder};
+use bun_tar::MemoryDecoder;
 
 use super::{
     DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity, is_excluded,
     most_contents_of, path_for, selects, with_path,
 };
 use crate::input::Result;
-use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_memory, read_data_into};
+use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_archive, read_data_into};
 
 #[derive(Clone, Copy)]
 enum State {
@@ -187,7 +187,7 @@ pub fn tarball(
     filter: Option<Filter<'_>>,
     restores_times: bool,
 ) -> Result<u32> {
-    let mut reader = open_memory(data, Dialect::General)?;
+    let mut reader = open_archive(data)?;
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let was_empty = cfg!(windows) || disk.is_empty();
     let (mut directories, mut detours) = (Directories::new(data.len()), Detours::default());

@@ -70,10 +70,16 @@ fn run(ctx: Context<'_>, origin: RequestOrigin) -> Result<(), crate::Error> {
     }
 
     let configuration = configuration::configure(&mut *ctx)?;
+    let omits_runtime = ctx
+        .bundler_options
+        .aot
+        .as_ref()
+        .is_some_and(|aot| aot.omits_runtime);
     let location = configuration::output_location(
         &ctx.bundler_options.compile_target,
         &configuration.outfile,
         configuration.was_renamed_from_index,
+        omits_runtime,
     );
     let metafile_path = ctx.bundler_options.metafile.clone();
     let metafile_markdown_path = ctx.bundler_options.metafile_md.clone();

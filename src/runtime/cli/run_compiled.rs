@@ -11,7 +11,7 @@ use bun_options_types::aot_options::ReadListener;
 use bun_options_types::context::{HotReload, TestGlobals};
 use bun_options_types::schema::api::DotEnvBehavior;
 use bun_standalone_graph::Graph;
-use bun_sys::{Fd, File, Maybe, O};
+use bun_sys::{Fd, FdExt as _, File, Maybe, O};
 use bun_threading::Guarded;
 use bun_watcher::{Evictions, OwnedWatcher, WatchEvent, WatchList, Watcher, WatcherContext};
 
@@ -1012,8 +1012,47 @@ pub(crate) fn writes_program_alone() -> bool {
     false
 }
 
+/// Prefix of the shell launcher written by `write_program_alone`.
+const LAUNCHER_PREFIX: &[u8] = b"#!/bin/sh\ncase \"$0\" in";
+
 /// The program begins behind it, at the head of a page of any machine.
 const ROOM_OF_LAUNCHER: usize = 64 * 1024;
+
+/// Writes a compiled program file with its 16-byte build ID trailer atomically via a temporary file.
+pub(crate) fn write_program_file(
+    directory: Fd,
+    path: &[u8],
+    program: &[u8],
+    build_id: &[u8; 16],
+) -> Maybe<()> {
+    let temp_name = format!(".bun-aot-{:016x}.tmp", bun_core::fast_random());
+    let temp_bytes = match bun_paths::dirname_or_root(path) {
+        b"" => temp_name.into_bytes(),
+        dir => bun_paths::Path::from_parts(&[dir, temp_name.as_bytes()]).to_vec(),
+    };
+    let temp_path = ZBox::from_bytes(&temp_bytes);
+    let dest_path = ZBox::from_bytes(path);
+
+    let write_temp = || -> Maybe<()> {
+        let flags = O::WRONLY | O::CREAT | O::EXCL | O::CLOEXEC;
+        #[cfg(unix)]
+        let file = bun_sys::close_on_fork::File::openat(directory, &temp_path, flags, 0o644)?;
+        #[cfg(not(unix))]
+        let file = File::openat(directory, &temp_path, flags, 0o644)?;
+        file.write_all(program)?;
+        file.write_all(build_id)
+    };
+
+    if let Err(err) = write_temp() {
+        let _ = bun_sys::unlinkat(directory, &temp_path);
+        return Err(err);
+    }
+    if let Err(err) = bun_sys::renameat(directory, &temp_path, directory, &dest_path) {
+        let _ = bun_sys::unlinkat(directory, &temp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// The file can be started as the executable could: a shell script at its head starts this Bun with the file.
 #[cfg(unix)]
@@ -1029,7 +1068,8 @@ pub(crate) fn write_program_alone(
     let parts: Vec<&[u8]> = bun_core::strings::split(bun.as_bytes(), b"'").collect();
     let quoted = parts.join(&b"'\\''"[..]);
     let mut launcher = [
-        &b"#!/bin/sh\ncase \"$0\" in /*) file=\"$0\";; *) file=\"$PWD/$0\";; esac\n"[..],
+        LAUNCHER_PREFIX,
+        b" /*) file=\"$0\";; *) file=\"$PWD/$0\";; esac\n",
         b"export BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=\"${BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING-launcher}\"\n",
         b"exec '",
         &quoted,
@@ -1055,23 +1095,49 @@ pub(crate) fn write_program_alone(
     File::write_file(directory, &ZBox::from_bytes(path), program)
 }
 
-/// The first word of the command line, with the path of the file. Behind it may stand `--aot-program-argv0=` with what was typed to start the file.
-#[cfg(not(bun_locked_environment))]
-pub(crate) const PROGRAM_FILE_FLAG: &[u8] = b"--aot-program-file=";
+/// The first word of the command line, naming a compiled program file. Behind it may stand `--aot-program-argv0=` with what was typed to start the file.
+const PROGRAM_FILE_FLAG_NAME: &[u8] = b"--aot-program-file";
 
-/// The caller has seen `PROGRAM_FILE_FLAG`.
-#[cfg(not(bun_locked_environment))]
+/// Whether `argv[1 + bun_options_argc()]` is `--aot-program-file` or `--aot-program-file=<path>`.
+#[inline]
+pub(crate) fn has_program_file_flag() -> bool {
+    let Some(first) = bun_core::argv().get(1 + bun_core::bun_options_argc()) else {
+        return false;
+    };
+    let bytes = first.as_bytes();
+    bytes == PROGRAM_FILE_FLAG_NAME
+        || (bytes.starts_with(PROGRAM_FILE_FLAG_NAME)
+            && bytes.get(PROGRAM_FILE_FLAG_NAME.len()) == Some(&b'='))
+}
+
+/// The caller has seen `--aot-program-file`.
 #[cold]
 #[inline(never)]
-pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'static Graph>> {
+pub(crate) fn load_program_file() -> Option<&'static Graph> {
     use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable};
 
-    if bun_core::getenv_z(bun_core::zstr!("BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING")).is_none() {
-        return Ok(None);
+    if cfg!(bun_hardened) {
+        Output::err_generic(
+            "can't run this executable's compiled code: this build of Bun only runs compiled code that is part of the executable itself",
+            (),
+        );
+        Global::exit(1);
     }
+
     let mut argv = bun_core::argv().to_vec();
     let place = 1 + bun_core::bun_options_argc();
-    let path = &argv.remove(place).as_bytes()[PROGRAM_FILE_FLAG.len()..];
+    let flag = argv.remove(place).as_bytes();
+    let path: &[u8] = if let Some(rest) = flag.strip_prefix(b"--aot-program-file=") {
+        rest
+    } else if place < argv.len() {
+        argv.remove(place).as_bytes()
+    } else {
+        b""
+    };
+    if path.is_empty() {
+        Output::err_generic("--aot-program-file requires a path", ());
+        Global::exit(1);
+    }
     let typed =
         (argv.get(place)).and_then(|next| next.as_bytes().strip_prefix(b"--aot-program-argv0="));
     if typed.is_some() {
@@ -1085,36 +1151,58 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'stati
         );
         Global::exit(1)
     };
-    let mut head = [0u8; 2];
-    let has_launcher = matches!(bun_sys::pread(descriptor, &mut head, 0), Ok(2)) && head == *b"#!";
+    let mut head = [0u8; LAUNCHER_PREFIX.len()];
+    let has_launcher = matches!(bun_sys::pread(descriptor, &mut head, 0), Ok(n) if n == head.len())
+        && head == *LAUNCHER_PREFIX;
     let offset = if has_launcher { ROOM_OF_LAUNCHER } else { 0 };
     // As an executable is Bun there.
     let graph = match env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-        true => None,
-        false => match Graph::from_descriptor_at(descriptor, offset)? {
-            Some(graph) => Some(graph),
-            None => Graph::exit_without_program(),
+        true => {
+            descriptor.close();
+            None
+        }
+        false => match Graph::from_descriptor_at(descriptor, offset) {
+            Ok(Some(graph)) if graph.compiled_program.is_some() => Some(graph),
+            Ok(Some(_)) | Ok(None) | Err(_) => {
+                descriptor.close();
+                Output::err_generic(
+                    "--aot-program-file: {} is not a valid compiled program",
+                    (bun_core::fmt::quote(path),),
+                );
+                Global::exit(1)
+            }
         },
     };
 
-    let mut build_id = [0u8; 16];
-    let place = (ROOM_OF_LAUNCHER - build_id.len()) as i64;
-    if has_launcher
-        && graph.is_some()
-        && matches!(bun_sys::pread(descriptor, &mut build_id, place), Ok(16))
-    {
-        bun_crash_handler::build_id::set_name_of_program_file(&build_id);
+    if graph.is_some() {
+        let mut build_id = [0u8; 16];
+        let build_id_offset = if has_launcher {
+            Some((ROOM_OF_LAUNCHER - build_id.len()) as i64)
+        } else {
+            let mut len_bytes = [0u8; 8];
+            (matches!(bun_sys::pread(descriptor, &mut len_bytes, 0), Ok(8)))
+                .then(|| i64::try_from(8u64.saturating_add(u64::from_le_bytes(len_bytes))).ok())
+                .flatten()
+        };
+        if let Some(place) = build_id_offset
+            && matches!(bun_sys::pread(descriptor, &mut build_id, place), Ok(16))
+            && build_id != [0; 16]
+        {
+            bun_crash_handler::build_id::set_name_of_program_file(&build_id);
+        }
     }
 
     let file = match bun_sys::getcwd_alloc() {
         Ok(cwd) => bun_paths::Path::resolve(&[cwd.as_bytes(), path]).to_vec(),
         Err(_) => path.to_vec(),
     };
-    argv[0] = Box::leak(Box::new(ZBox::from_bytes(typed.unwrap_or(&file)))).as_zstr();
+    if has_launcher || typed.is_some() {
+        argv[0] = Box::leak(Box::new(ZBox::from_bytes(typed.unwrap_or(&file)))).as_zstr();
+    }
     static ARGV: bun_core::Once<&[&bun_core::ZStr]> = bun_core::Once::new();
     bun_core::set_argv(ARGV.get_or_init(|| argv.leak()));
     // The program finds the environment that the launcher found.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(bun_locked_environment)))]
     if has_launcher {
         let is_of_launcher =
             |variable: &[u8]| variable == b"BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=launcher";
@@ -1136,7 +1224,7 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'stati
         path: file.into_boxed_slice(),
         can_be_started: has_launcher,
     });
-    Ok(graph)
+    graph
 }
 
 pub(crate) fn graph() -> Option<&'static Graph> {

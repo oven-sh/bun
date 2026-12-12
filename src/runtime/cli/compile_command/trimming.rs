@@ -153,10 +153,17 @@ pub(super) fn decide_trimming(
 ) -> Result<Trimming, CompileFailure> {
     let options = request.options;
     let trim = &options.trim;
+    if options.omits_runtime && !options.explain.contains(ExplainSet::RUNTIME_USE) {
+        return Ok(Trimming::NotAsked {
+            without_tools: None,
+        });
+    }
     let (settings, template) = find_settings_and_template(request)?;
 
     let plan = match request.product {
-        CompileProduct::Executable { .. } => plan_trimming(used, &settings, trim, &template)?,
+        CompileProduct::Executable { .. } if !options.omits_runtime => {
+            plan_trimming(used, &settings, trim, &template)?
+        }
         _ => None,
     };
     match plan {

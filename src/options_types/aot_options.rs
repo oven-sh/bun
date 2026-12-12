@@ -59,6 +59,8 @@ impl fmt::Debug for Preload {
 pub struct AotOptions {
     pub heap: HeapSize,
     pub embeds_function_source: bool,
+    /// `--no-compile-runtime`: write only the compiled program file, without embedding the Bun runtime.
+    pub omits_runtime: bool,
     pub explain: ExplainSet,
     pub trim: TrimRequest,
     pub erases_types: bool,
@@ -172,6 +174,7 @@ impl Default for AotOptions {
         AotOptions {
             heap: HeapSize::Standard,
             embeds_function_source: true,
+            omits_runtime: false,
             explain: ExplainSet::empty(),
             trim: TrimRequest::default(),
             erases_types: false,
@@ -241,6 +244,7 @@ mod tests {
         let AotOptions {
             heap,
             embeds_function_source,
+            omits_runtime,
             explain,
             trim,
             erases_types,
@@ -296,6 +300,7 @@ mod tests {
         assert_eq!(heap, HeapSize::Standard);
         assert_eq!(heap, HeapSize::default());
         assert!(embeds_function_source);
+        assert!(!omits_runtime);
         assert!(explain.is_empty());
         assert!(!trim.is_enabled());
         assert!(trim.allow.is_empty());

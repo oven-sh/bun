@@ -88,6 +88,17 @@ pub fn build_id() -> Option<[u8; 16]> {
     (id != [0; 16]).then_some(id)
 }
 
+/// Writes the 16-byte build ID into `out` and returns `true`, or returns `false` when none is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Bun__buildId(out: *mut [u8; 16]) -> bool {
+    let Some(id) = build_id() else {
+        return false;
+    };
+    // SAFETY: caller provides a writable 16-byte buffer.
+    unsafe { out.write(id) };
+    true
+}
+
 /// The build ID as a UUID: the debug ID that ties an external source map to this executable.
 pub fn write_uuid(id: &[u8; 16]) -> [u8; 36] {
     let digits = write_hexadecimal(id);

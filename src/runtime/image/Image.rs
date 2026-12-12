@@ -1844,7 +1844,7 @@ impl PipelineTask {
         if let Some(r) = p.resize {
             let t = resolve_resize(r, d.width, d.height);
             // Guard the output canvas AND the H-then-V intermediate (always
-            // dst_w × src_h — image_resize.cpp pass order is fixed). A 1×N
+            // dst_w × src_h — image_resize.cpp pass order is fixed, at 8 bytes per pixel with alpha). A 1×N
             // source → resize(W,1) has tiny input AND output canvases yet a
             // W×N intermediate; with W=262143, N=16383 that's a 17 GiB alloc
             // from a ~200-byte PNG. The src_w×dst_h cross-product is bounded
@@ -1855,7 +1855,16 @@ impl PipelineTask {
                 return Err(codecs::Error::TooManyPixels);
             }
             if t.0 != d.width || t.1 != d.height {
-                let next = codecs::resize(&d.rgba, d.width, d.height, t.0, t.1, r.filter)?;
+                // JPEG has no alpha.
+                let keeps_alpha = !matches!(
+                    self.kind,
+                    Kind::Encode(Some(codecs::EncodeOptions {
+                        format: codecs::Format::Jpeg,
+                        ..
+                    }))
+                );
+                let next =
+                    codecs::resize(&d.rgba, d.width, d.height, t.0, t.1, r.filter, keeps_alpha)?;
                 d.rgba = next;
                 d.width = t.0;
                 d.height = t.1;
@@ -1889,7 +1898,15 @@ fn make_placeholder(rgba: &[u8], sw: u32, sh: u32) -> Result<TaskResult, codecs:
             h = MAX_IN;
             w = 1u32.max(((MAX_IN as f32) * r).round() as u32);
         }
-        owned = Some(codecs::resize(rgba, sw, sh, w, h, codecs::Filter::Box)?);
+        owned = Some(codecs::resize(
+            rgba,
+            sw,
+            sh,
+            w,
+            h,
+            codecs::Filter::Box,
+            true,
+        )?);
         pixels = owned.as_deref().unwrap();
     }
     let mut buf = [0u8; thumbhash::MAX_LEN];

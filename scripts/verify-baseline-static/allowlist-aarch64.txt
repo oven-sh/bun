@@ -356,10 +356,12 @@ _ZN3bun11N_NEON_BF16L14CopyAndAdler32EjPKhPhm  [DotProd]
 # Bun.Image highway kernels (image_resize.cpp). Gate: BUN_HWY_DISPATCH ->
 # hwy::SupportedTargets() via getauxval(AT_HWCAP). Same gate as the
 # highway_strings.cpp block above.
-# (5 symbols)
+# (7 symbols)
 # ----------------------------------------------------------------------------
 _ZN9bun_image10N_SVE2_128L12ModulateImplEPhmff                                [SVE]
 _ZN9bun_image10N_SVE2_128L13Rotate180ImplEPKhmmPh                             [SVE]
+_ZN9bun_image10N_SVE2_128L17VertPassWithAlphaEPKsmPhmPKNS_4SpanES2_mPi            [SVE]
+_ZN9bun_image10N_SVE2_128L18HorizPassWithAlphaEPKhmmPsmPKNS_4SpanEPKsmS3_  [SVE]
 _ZN9bun_image10N_SVE2_128L8VertPassEPKhmmPhmPKNS_4SpanEPKsm                   [SVE]
 _ZN9bun_image10N_SVE2_128L9FlipHImplEPKhmmPh                                  [SVE]
 _ZN9bun_image10N_SVE2_128L9HorizPassEPKhmmPhmPKNS_4SpanEPKsm                  [SVE]

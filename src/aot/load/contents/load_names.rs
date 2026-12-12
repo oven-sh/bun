@@ -11,8 +11,8 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue, MadeByCall};
 use bun_sema::hir::{
-    BinOp, Branches, CallId, ExprId, ExprKind, File, FnId, FnKind, ImportId, PatKind, PropId,
-    PropKey, PropKind, Span, StmtKind,
+    BinOp, Branches, CallId, ExprId, ExprKind, File, FnId, FnKind, ImportId, MemberKey, PatKind,
+    PropId, PropKey, PropKind, Span, StmtKind,
 };
 use bun_sema::import_sites::{
     ExportedNames, ImportSite, ImportSiteKind, ImportSpecifier,
@@ -1007,11 +1007,13 @@ fn is_made_with_own_require(request: &FinishedFile<'_, '_>, callee: ExprId) -> b
     let ExprKind::Call(call) = hir[made].kind else {
         return false;
     };
-    hir.ids(hir[call].args).any(|it| {
-        let it = hir.skip_type_assertions(it);
-        matches!(hir[it].kind, ExprKind::Ident(_))
-            && bound.binding(it) == Binding::CommonJs(CommonJsVariable::Require)
-    })
+    let mut arguments = hir.ids(hir[call].args);
+    arguments.any(|it| is_own_require(hir, bound, hir.skip_type_assertions(it)))
+}
+
+fn is_own_require(hir: &File<'_>, bound: &Bound<'_>, expression: ExprId) -> bool {
+    matches!(hir[expression].kind, ExprKind::Ident(_))
+        && bound.binding(expression) == Binding::CommonJs(CommonJsVariable::Require)
 }
 
 fn add_names_in(
@@ -1398,8 +1400,63 @@ impl ContentsScan<'_, '_> {
         }
     }
 
+    /// `held.load("./a.js")` in a file that writes `held.load = require`, and calls of a parameter that gets `require`.
+    fn look_at_calls_of_held_require(&mut self) {
+        let request = self.request;
+        let (hir, bound, atoms) = (request.hir, request.bound, request.atoms);
+        let decisions = &request.analysis.decisions;
+        let mut properties: SmallVec<[Atom; 2]> = SmallVec::new();
+        let mut is_handed_on = false;
+        for mention in (0..hir.exprs.len() as u32).map(ExprId) {
+            if !is_own_require(hir, bound, mention) || decisions.is_dead_expr(mention) {
+                continue;
+            }
+            push_properties_that_hold(hir, bound, mention, &mut properties);
+            is_handed_on |= match bound.parent_of_expr(mention) {
+                Parent::Expr(above) => {
+                    matches!(hir[above].kind, ExprKind::Call(call) if hir[call].callee != mention)
+                }
+                _ => false,
+            };
+        }
+        if properties.is_empty() && !is_handed_on {
+            return;
+        }
+        for expression in (0..hir.exprs.len() as u32).map(ExprId) {
+            let ExprKind::Call(call) = hir[expression].kind else {
+                continue;
+            };
+            let Some(argument) = hir.ids(hir[call].args).next() else {
+                continue;
+            };
+            let Some(text) = constant_text(request, hir.skip_type_assertions(argument)) else {
+                continue;
+            };
+            if !is_relative_path(atoms.bytes(text)) || decisions.is_dead_expr(expression) {
+                continue;
+            }
+            let callee = hir.skip_type_assertions(hir[call].callee);
+            let calls_require = match hir.member_key(callee) {
+                Some((_, MemberKey::Name(name))) => properties.contains(&name),
+                Some(_) => false,
+                None => {
+                    is_handed_on
+                        && matches!(hir[callee].kind, ExprKind::Ident(_))
+                        && find_values_of_parameter(hir, bound, decisions, callee).is_some_and(
+                            |values| values.iter().any(|&it| is_own_require(hir, bound, it)),
+                        )
+                }
+            };
+            let guessed = &mut self.found.names.guessed_arms;
+            if calls_require && !guessed.contains(&text) {
+                guessed.push(text);
+            }
+        }
+    }
+
     pub(super) fn finish_names(&mut self) {
         self.look_at_mentions_of_functions_that_load();
+        self.look_at_calls_of_held_require();
         let (request, builtins, input) = (self.request, self.builtins, self.input);
         let atoms = request.atoms;
         let names = &mut self.found.names;

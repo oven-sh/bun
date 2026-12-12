@@ -1171,9 +1171,9 @@ export { b as c, b as "c-d", default, type B, /** @deprecated */ own } from "old
 export interface own {}
 export * as all from "old";
 export * from "./gone";
-export type Imported = [import("./gone").A.B, typeof import("old"), Array<import("old").C>];
+export type Imported = [import("./gone").A.B, typeof import("old"), Array<import("old").C<1>>];
 export type Used = [whole, renamed<string>, types, required, typeof wasm];
-declare module "./gone" {
+/** Augments it. */ declare module "./gone" {
   interface A {}
 }
 `,
@@ -1194,6 +1194,7 @@ export { untyped as all } from "./_untyped.js";
 export {} from "./_untyped.js";
 export type Imported = [any, any, Array<any>];
 export type Used = [whole, renamed<string>, types, required, typeof wasm];
+/** Augments it. */ // @ts-ignore
 declare module "./gone" {
   interface A {}
 }
@@ -1236,12 +1237,16 @@ import "./augments.js";
 export { untypedValue as augmented } from "./_untyped.js";
 interface local {}
 interface required {}
-export type Tests<T> = [T extends tested ? 1 : 2, T extends import("./gone").A ? 1 : 2, typeof local];
-export type Infers<T> = T extends [import("./gone").A<infer U>] ? U : never;
+// @ts-ignore
+export type Tests<T> = [T extends tested ? 1 : 2, T extends import("./_untyped.js").A ? 1 : 2, typeof local];
+// @ts-ignore
+export type Infers<T> = T extends [import("./_untyped.js").A<infer U>] ? U : never;
 export type Minified = any extends 1 ? 1 : 2;
 // @ts-expect-error
 export type Expected = import("./gone").A;
+// @ts-ignore
 export * from "peer" with { type: import("./gone") };
+// @ts-ignore
 @decorator(import("./augments.js"), import("./gone")) export { decorated } from "./_untyped.js";
 `,
       },
@@ -1268,15 +1273,33 @@ export * from "peer" with { type: import("./gone") };
       `"index.d.cts" has no types for "old"`,
     ],
     [
-      "an import without types stays in a block, which can't import a file",
+      "an import without types is ignored in a block, which can't import a file",
       ["src/index.ts"],
       {
         ...withoutTypes,
         "src/index.ts": `/// <reference path="./env.d.ts" preserve="true" />\nexport const a = 1;\n`,
-        "src/env.d.ts": `declare module "old";\ndeclare module "virtual" {\n  export { a } from "old";\n}\n`,
+        "src/old.d.ts": `declare module "old";\n`,
+        "src/env.d.ts": `declare module "virtual" {
+  export { a } from "old"; export * from "old";
+  // @ts-ignore It has no types.
+  export { b } from "old";
+  /* A comment
+   */ export { c } from "old";
+}
+`,
       },
       {
-        "env.d.ts": `declare module "old";\ndeclare module "virtual" {\n  export { a } from "old";\n}\n// Written by bun build for shapes from ../src/env.d.ts\n`,
+        "env.d.ts": `declare module "virtual" {
+  // @ts-ignore
+  export { a } from "old"; export * from "old";
+  // @ts-ignore It has no types.
+  export { b } from "old";
+  /* A comment
+   */ export { c } from // @ts-ignore
+"old";
+}
+// Written by bun build for shapes from ../src/env.d.ts
+`,
         "index.d.ts": `/// <reference path="./env.d.ts" preserve="true" />\nexport declare const a = 1;\n`,
       },
       "",

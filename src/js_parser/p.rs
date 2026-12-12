@@ -484,8 +484,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     // folding, substitutes compile-time variable definitions, and lowers certain
     // syntactic constructs as appropriate.
     pub(crate) stmt_expr_value: js_ast::ExprData,
-    /// The call that is the last expression statement of the file.
-    pub(crate) last_call: Option<js_ast::StoreRef<E::Call>>,
+    /// The offsets of the last top-level expression statement.
+    pub(crate) last_expr_stmt: core::ops::Range<i32>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
     classes_may_throw: bool,
@@ -5385,9 +5385,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// A script that ends in "(() => { return a })()" gives "a" to what evaluates it. esbuild takes that for unused.
-    pub(crate) fn returns_result_of_script(&self, call: js_ast::StoreRef<E::Call>) -> bool {
+    pub(crate) fn returns_result_of_script(&self, call: &E::Call) -> bool {
+        let start = call.target.loc.start;
+        let is_nested = self.is_inside_single_stmt_body
+            || self.current_scope.kind == js_ast::scope::Kind::Block;
+        if !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            || start < self.last_expr_stmt.start
+            || (start >= self.last_expr_stmt.end && !is_nested)
+        {
+            return false;
+        }
         let body = match call.target.data {
-            _ if self.last_call != Some(call) => return false,
+            js_ast::ExprData::EDot(_) => return true,
             js_ast::ExprData::EArrow(arrow) => arrow.body.stmts,
             js_ast::ExprData::EFunction(function) => function.func.body.stmts,
             _ => return false,
@@ -8358,7 +8367,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_in: true,
 
             stmt_expr_value: null_expr_data(),
-            last_call: None,
+            last_expr_stmt: 0..0,
             loop_body: null_stmt_data(),
             define,
             import_records: ImportRecordList::Owned(BumpVec::new_in(arena)), // a scan overwrites it

@@ -1895,7 +1895,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && e_.can_be_unwrapped_if_unused == E::CallUnwrap::Never
             && !p.may_be_feature_test()
             && p.is_known_pure_call(&e_)
-            && !p.returns_result_of_script(e_)
+            && !p.returns_result_of_script(&e_)
         {
             e_.can_be_unwrapped_if_unused = E::CallUnwrap::IfUnused;
         }

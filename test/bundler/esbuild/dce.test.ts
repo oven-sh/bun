@@ -2409,6 +2409,30 @@ describe("bundler", () => {
       },
       run: { file: "/test.js", stdout: '{"links":1,"title":2}\ntrue\n"function"' },
     });
+    const scripts = [
+      `{ IIFE }`,
+      `page(), IIFE`,
+      `page && IIFE`,
+      `page ? IIFE : 0`,
+      `page(); if (page) IIFE`,
+      `switch (page) { default: IIFE }`,
+      `label: { IIFE } var unused = (() => "REMOVE")()`,
+    ].map((code, i) => [`/${i}.js`, code.replace("IIFE", "(() => { return typeof page })()")]);
+    itBundled(`dce/NestedIIFEIsTheResultOfAScript${minifySyntax ? "Minified" : ""}`, {
+      files: Object.fromEntries(scripts),
+      entryPoints: scripts.map(([name]) => name),
+      outdir: "/out",
+      minifySyntax,
+      dce: true,
+      runtimeFiles: {
+        "/test.js": /* js */ `
+          globalThis.page = () => {}
+          for (let i = 0; i < ${scripts.length}; i++)
+            console.log((0, eval)(await Bun.file(import.meta.dir + "/out/" + i + ".js").text()))
+        `,
+      },
+      run: { file: "/test.js", stdout: scripts.map(() => "function").join("\n") },
+    });
   }
   itBundled("dce/DCEOfDestructuring", {
     files: {

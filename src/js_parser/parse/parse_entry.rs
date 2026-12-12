@@ -1024,8 +1024,9 @@ impl<'a, 'log> Parser<'a, 'log> {
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
         }
-        if let Some(last) = stmts.iter().rev().find_map(|it| it.data.s_expr()) {
-            p.last_call = last.value.data.e_call();
+        if let Some(i) = stmts.iter().rposition(|it| it.data.s_expr().is_some()) {
+            p.last_expr_stmt =
+                stmts[i].loc.start..stmts.get(i + 1).map_or(i32::MAX, |next| next.loc.start);
         }
 
         if p.options.features.react_compiler.is_enabled() {

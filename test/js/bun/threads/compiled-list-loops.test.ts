@@ -73,6 +73,37 @@ describe.each([
   });
 });
 
+test("the code for reads that may be of one element does not grow with the number of their pairs", async () => {
+  async function sizeWith(numberOfTerms: number) {
+    const terms = Array.from({ length: numberOfTerms }, (_, k) => `sum += x[${k}] * y[at + ${k}] * word[i];`);
+    using dir = tempDir("threads-many-aliases", {
+      "main.ts": `
+        const word = new Int32Array(new SharedArrayBuffer(4096)), list: number[] = [];
+        for (let i = 0; i < 1000; i++) list.push(0.5);
+        function kernel(x: number[], y: number[], count: number, at: number) {
+          let sum = 0;
+          for (let i = 0; i < count; i++) { ${terms.join(" ")} }
+          return sum;
+        }
+        const thread = new Thread(() => { if (word[1000]) list[word[0]] = 1; });
+        word[1] = 1;
+        let sum = 0;
+        for (let round = 0; round < 100; round++) sum += kernel(list, [list, list][word[0]], 20 + (word[0] & 1), word[1] & 7);
+        console.log(sum);
+        thread.join();
+        export {};`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    expect(await run(bunExe(), "compile", join(String(dir), "main.ts"), "--outfile", executable)).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await run(executable)).toEqual({ stdout: `${25 * numberOfTerms}\n`, stderr: "", exitCode: 0 });
+    return Bun.file(executable).size;
+  }
+  const [few, many] = await Promise.all([sizeWith(2), sizeWith(300)]);
+  expect(many - few).toBeLessThan(2_000_000);
+}, 120_000);
+
 describe("a preempted loop", () => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;

@@ -27,6 +27,10 @@ TypeScript also has `.js.map` and `.sourcemap.txt` baselines. They aren't in the
 One test is skipped. `deprecatedReferenceInEnumComputedNameNoFlake` expects TS6385, "'oldValue' is deprecated". That's a
 suggestion for editors, which `tsc` doesn't print, and `bun check` makes no suggestions about deprecated declarations.
 
+One is compared with another baseline. `clonedTypeParameterUnionOrder(checkorder=default).types` has what
+`tsc --singleThreaded` prints, where one checker checks both files of the test. By default `tsc` checks each with a
+checker of its own and prints what `bun check` prints, which is the baseline of `checkorder=reverse`.
+
 A test can list the orders in which TypeScript's runner asks the checker, with `// @checkOrder: default, reverse`. Each
 order is a configuration with baselines of its own, `<test>(checkorder=reverse).errors.txt`, because what TypeScript
 answers can depend on what it was asked before:

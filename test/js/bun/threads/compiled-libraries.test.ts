@@ -203,9 +203,15 @@ test.each([
   120_000,
 );
 
-test("only a redefinition that replaces more than a value of a prototype stops the threads that use it", async () => {
-  using dir = tempDir("threads-compiled-prototypes", {
-    "main.js": `
+// Under names that the compiler knows, the guards of the class answer and nothing looks at the prototype.
+test.each([
+  ["unknown", `JSON.parse('["m", "g", "s"]')`, 10],
+  ["known", `["m", "g", "s"]`, 0],
+])(
+  "only a redefinition that replaces more than a value of a prototype stops the threads that use it, %s names",
+  async (_, names, getter) => {
+    using dir = tempDir("threads-compiled-prototypes", {
+      "main.js": `
       class B { m() {} get g() { return 1; } static s() {} static t() {} }
       class C extends B {}
       const o = new C();
@@ -214,9 +220,10 @@ test("only a redefinition that replaces more than a value of a prototype stops t
       define(globalThis, "context", newGetter(0));
       const state = { step: 0 };
       const thread = new Thread(() => {
-        for (let i = 0; i < 100; i++) for (const name of ["m", "g", "s"]) state.last = [o[name], C[name], globalThis.context, typeof window];
+        for (let i = 0; i < 100; i++) for (const name of ${names}) state.last = [o[name], C[name], globalThis.context, typeof window];
         Atomics.store(state, "step", 1);
         Atomics.wait(state, "step", 1);
+        return o.g;
       });
       while (!Atomics.load(state, "step")) await new Promise(setImmediate);
       const change = {
@@ -230,13 +237,15 @@ test("only a redefinition that replaces more than a value of a prototype stops t
       for (let i = 0; i < 10; i++) change(i);
       Atomics.store(state, "step", 2);
       Atomics.notify(state, "step");
-      thread.join();`,
-  });
-  const executable = join(String(dir), isWindows ? "main.exe" : "main");
-  const source = join(String(dir), "main.js");
-  expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
-  const expected = Object.entries({ assign: 0, define: 0, sameGetter: 0, freeze: 0, global: 0, getter: 10 });
-  expect(await Promise.all(expected.map(async ([name]) => [name, await runAndCountStops(executable, name)]))).toEqual(
-    expected.map(([name, stops]) => [name, { stdout: "", error: undefined, stops, exitCode: 0 }]),
-  );
-}, 120_000);
+      if (thread.join() !== (process.argv[2] === "getter" ? 9 : 1)) console.log("the thread has an old getter");`,
+    });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const source = join(String(dir), "main.js");
+    expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    const expected = Object.entries({ assign: 0, define: 0, sameGetter: 0, freeze: 0, global: 0, getter });
+    expect(await Promise.all(expected.map(async ([name]) => [name, await runAndCountStops(executable, name)]))).toEqual(
+      expected.map(([name, stops]) => [name, { stdout: "", error: undefined, stops, exitCode: 0 }]),
+    );
+  },
+  120_000,
+);

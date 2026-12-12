@@ -886,10 +886,8 @@ fn width_before(line: &[u8], units: usize) -> usize {
 }
 
 fn write_n_bytes(to: &mut impl fmt::Write, b: u8, n: usize) -> fmt::Result {
-    for _ in 0..n {
-        to.write_char(b as char)?;
-    }
-    Ok(())
+    // `to` can be unbuffered
+    to.write_str(&char::from(b).encode_utf8(&mut [0; 4]).repeat(n))
 }
 
 // ───────────────────────────────────────────────────────────────────────────

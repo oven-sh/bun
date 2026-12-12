@@ -1420,13 +1420,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     fn warn_about_duplicate_properties(&self, properties: &[G::Property]) {
         use G::PropertyKind::{Get, Normal, Set};
-        let mut keys = bun_collections::HashMap::<&[u8], _>::default();
+        let mut keys = bun_collections::HashMap::<&[u8], _>::with_capacity(properties.len());
         for property in properties {
             if let Some(key) = &property.key
                 && let Data::EString(name) = &key.data
                 && name.is_utf8()
                 && name.slice8() != b"__proto__"
                 && let Some((kind, original)) = keys.insert(name.slice8(), (property.kind, key.loc))
+                && self.warns_about_weird_code()
             {
                 if matches!((kind, property.kind), (Get, Set) | (Set, Get)) {
                     keys.insert(name.slice8(), (Normal, key.loc));

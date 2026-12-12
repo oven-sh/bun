@@ -5495,6 +5495,10 @@ describe.concurrent("bundler", () => {
       "/entry.js": ["a", "b", "c"].map(key => `Duplicate key "${key}" in object literal`),
     },
   });
+  itBundled("default/DuplicatePropertyWarningsAreLimited", {
+    files: { "/entry.js": `x = {${"a: 1,\n".repeat(150)}}` },
+    bundleWarnings: { "/entry.js": Array(100).fill('Duplicate key "a" in object literal') },
+  });
   itBundled("default/DuplicatePropertyWarning", {
     files: {
       "/entry.js": /* js */ `

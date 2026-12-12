@@ -529,7 +529,7 @@ pub mod bv2_impl {
             pub(crate) client_page_dirs: Vec<ClientPageDir>,
         }
         pub struct ClientPageDir {
-            /// Absolute.
+            /// Absolute. Also the path of a page that is not in the folder of its router.
             pub dir: Box<[u8]>,
             pub server_exports: Vec<Box<[u8]>>,
         }
@@ -557,13 +557,29 @@ pub mod bv2_impl {
             pub(crate) fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
                 self.client_page_dirs
                     .iter()
-                    .filter(|cp| {
-                        path.len() > cp.dir.len()
-                            && path.starts_with(&cp.dir)
-                            && bun_paths::is_sep(path[cp.dir.len()])
-                    })
+                    .filter(|cp| bun_paths::strip_prefix(path, &cp.dir).is_some())
                     .max_by_key(|cp| cp.dir.len())
                     .map(|cp| &*cp.server_exports)
+            }
+
+            /// Makes `path` a page of the `clientPages` router with the folder `dir`, when the
+            /// folder does not hold it. Returns whether it did.
+            pub fn add_client_page(&mut self, dir: &[u8], path: &[u8]) -> bool {
+                let Some(router) = self.client_page_dirs.iter().find(|cp| *cp.dir == *dir) else {
+                    return false;
+                };
+                if bun_paths::strip_prefix(path, dir).is_some() {
+                    return false;
+                }
+                // A file that is a page of several routers has one browser copy.
+                let mut server_exports = router.server_exports.clone();
+                server_exports
+                    .extend_from_slice(self.client_page_server_exports(path).unwrap_or_default());
+                self.client_page_dirs.push(ClientPageDir {
+                    dir: path.into(),
+                    server_exports,
+                });
+                true
             }
         }
         /// `Framework.ServerComponents` — full string

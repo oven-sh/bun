@@ -148,9 +148,10 @@ long syscall(long number, ...) {
   va_end(ap);
   if (!real_syscall) {
     real_syscall = (long (*)(long, long, long, long, long, long, long))dlsym(RTLD_NEXT, "syscall");
-    init_modes();
   }
   if (number == SYS_epoll_ctl) {
+    // Not at the first call: a hardened Bun makes one from .preinit_array, where getenv() finds nothing yet.
+    init_modes();
     int op = (int)b;
     int target = (int)c;
     struct epoll_event *ev = (struct epoll_event *)d;

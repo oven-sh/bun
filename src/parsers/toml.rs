@@ -28,7 +28,7 @@ use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
 use bun_ast::{self, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
-use bun_core::{self, StackCheck};
+use bun_core::{self, StackCheck, handle_oom};
 
 /// Tracks how a table or array came to exist, which decides whether later
 /// syntax may extend it. See "Table" and "Array of Tables" in the spec.
@@ -240,6 +240,7 @@ impl TOML {
             bump,
             stack_check: StackCheck::init(),
             meta: HashMap::default(),
+            key_index: HashMap::default(),
             block: 0,
         };
         match parser.parse_root() {
@@ -1690,6 +1691,9 @@ impl<'a> Tokenizer<'a, '_> {
     }
 }
 
+/// A table with more keys than this is searched through its entry in `Parser::key_index`.
+const MAX_SCANNED_KEYS: usize = 64;
+
 /// Consumes tokens from the scanner and builds the `Expr` tree. Has no
 /// access to source bytes; every decision is made on a typed token.
 struct Parser<'a, 'log> {
@@ -1698,6 +1702,8 @@ struct Parser<'a, 'log> {
     stack_check: StackCheck,
     /// Keyed by `E::Object::as_ptr()` / `E::Array::as_ptr()` addresses.
     meta: HashMap<usize, Meta>,
+    /// The keys of each table that has more than `MAX_SCANNED_KEYS`, by the same address.
+    key_index: HashMap<usize, HashMap<&'a [u8], Expr>>,
     /// Current definition block: bumped per table header and per inline table.
     block: u32,
 }
@@ -1767,8 +1773,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         let mut cur: StoreRef<E::Object> = root;
         for (i, seg) in path.iter().enumerate() {
             let last = i + 1 == path.len();
-            let existing = cur.as_property(seg.text).map(|q| q.expr);
-            match existing {
+            match self.find_key(cur, seg.text) {
                 None => {
                     if last && is_aot {
                         let array = self.new_array(seg.pos, Kind::AotArray);
@@ -1907,7 +1912,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     ) -> PResult<()> {
         let mut cur = table;
         for seg in &path[..path.len() - 1] {
-            match cur.as_property(seg.text).map(|q| q.expr) {
+            match self.find_key(cur, seg.text) {
                 None => {
                     let (expr, ptr) = self.new_table(seg.pos, Kind::Dotted);
                     self.insert_key(cur, *seg, expr)?;
@@ -2082,9 +2087,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         seg: KeySeg<'a>,
         value: Expr,
     ) -> PResult<()> {
-        // The duplicate check must use the UTF-8 key bytes: `as_property`
-        // compares correctly against both 8-bit and UTF-16 stored keys.
-        if obj.as_property(seg.text).is_some() {
+        if self.find_key(obj, seg.text).is_some() {
             return Err(self
                 .scanner
                 .err_keyed(seg.pos, "Cannot redefine key", seg.text, ""));
@@ -2096,6 +2099,39 @@ impl<'a, 'log> Parser<'a, 'log> {
             Expr::init(E::String::init_re_encode_utf8(seg.text, self.bump), key_loc)
         };
         obj.append_property(key_expr, value);
+        if obj.properties.len() > MAX_SCANNED_KEYS {
+            self.index_key(obj, seg.text, value);
+        }
         Ok(())
+    }
+
+    /// The value that `table` has for `key` (UTF-8).
+    fn find_key(&self, table: StoreRef<E::Object>, key: &'a [u8]) -> Option<Expr> {
+        if table.properties.len() <= MAX_SCANNED_KEYS {
+            // Compares correctly against both 8-bit and UTF-16 stored keys.
+            return table.as_property(key).map(|q| q.expr);
+        }
+        self.key_index
+            .get(&(table.as_ptr() as usize))
+            .and_then(|keys| keys.get(key).copied())
+    }
+
+    /// Adds the key that `table` just got. The first one past the limit brings those before it along.
+    #[cold]
+    fn index_key(&mut self, table: StoreRef<E::Object>, key: &'a [u8], value: Expr) {
+        let address = table.as_ptr() as usize;
+        if let Some(keys) = self.key_index.get_mut(&address) {
+            keys.insert(key, value);
+            return;
+        }
+        let mut keys = HashMap::default();
+        for property in table.properties.iter() {
+            let (Some(key), Some(value)) = (&property.key, property.value) else {
+                continue;
+            };
+            let text = key.data.e_string().expect("a TOML key is a string");
+            keys.insert(handle_oom(text.string(self.bump)), value);
+        }
+        self.key_index.insert(address, keys);
     }
 }

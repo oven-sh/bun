@@ -1845,6 +1845,9 @@ impl VirtualMachine {
         if self.is_shutting_down() || !self.script_allowed() || err.is_termination_exception() {
             return true;
         }
+        if self.is_js_thread_being_ended() {
+            return true;
+        }
 
         // An exception thrown by a Bun.ModuleGraph's module code is that graph's to
         // handle, ahead of the test runner and the thread-wide path. (A rejection
@@ -1879,7 +1882,7 @@ impl VirtualMachine {
                 // code 7). Report it to the parent + arm termination via the
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
-                self.exit_handler.exit_code.set(1);
+                self.set_exit_code_unless_another_thread_exits(1);
                 (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
@@ -1919,7 +1922,7 @@ impl VirtualMachine {
             }
             // TODO maybe we want a separate code path for uncaught exceptions
             self.unhandled_error_counter.update(|n| n + 1);
-            self.exit_handler.exit_code.set(1);
+            self.set_exit_code_unless_another_thread_exits(1);
             (self.on_unhandled_rejection.get())(self, global_object, err);
         }
         handled
@@ -4092,6 +4095,9 @@ impl VirtualMachine {
     ) {
         use bun_options_types::schema::api::UnhandledRejections as Mode;
 
+        if self.is_js_thread_being_ended() {
+            return;
+        }
         if self.is_shutting_down() || !self.script_allowed() || reason.is_termination_exception() {
             bun_core::debug_warn!("unhandledRejection during shutdown.");
             return;
@@ -4158,7 +4164,7 @@ impl VirtualMachine {
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
-                    self.exit_handler.exit_code.set(1);
+                    self.set_exit_code_unless_another_thread_exits(1);
                 }
                 drain(self);
                 if handled {

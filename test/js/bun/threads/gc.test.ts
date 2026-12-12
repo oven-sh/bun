@@ -141,3 +141,68 @@ test("threads run while a full collection that their allocations have started is
   }
   expect(pauses).toContain("...]");
 }, 60_000);
+
+describe.each(["bun --useJSThreads", "bun compile"])("marking between pauses in %s", mode => {
+  const fixture = join(import.meta.dir, "gc-marking-fixture.ts");
+  const isCompiled = mode === "bun compile";
+  let dir: ReturnType<typeof tempDir>;
+  let cmd = [bunExe(), "--useJSThreads", fixture];
+
+  beforeAll(async () => {
+    dir = tempDir("threads-gc-marking", {});
+    if (!isCompiled) return;
+    cmd = [join(String(dir), isWindows ? "marking.exe" : "marking")];
+    expect(await run(bunExe(), "compile", fixture, "--outfile", cmd[0])).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  async function runOnCores(name: string, cores: number, options: Record<string, string>) {
+    await using proc = Bun.spawn({
+      cmd: [...cmd, name, isCompiled ? "4000" : "1200"],
+      env: {
+        ...bunEnv,
+        WTF_numberOfProcessorCores: `${cores}`,
+        BUN_JSC_numberOfGCMarkers: "4",
+        BUN_JSC_gcMaxHeapSize: "8000000",
+        BUN_JSC_concurrentGCMaxHeadroom: "8",
+        BUN_JSC_minimumGCPauseMS: "0.01",
+        BUN_JSC_scribbleFreeCells: "1",
+        ...options,
+      },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  const names = [
+    "cells of other threads on a stack",
+    "cells in one that another thread has remembered",
+    "cells in storage that grows",
+    "keys that were joined before",
+  ];
+  describe.each([
+    [2, "verifyGC"],
+    [4, "verifyGC"],
+    [4, "collectContinuously"],
+    [16, "verifyGC"],
+  ])("on %d cores with %s", (cores, option) => {
+    test.concurrent.each(names)("%s stay alive", async name => {
+      const result = await runOnCores(name, cores, { ["BUN_JSC_" + option]: "1" });
+      expect(result).toEqual({ stdout: "[0,0,0,0]\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  test.concurrent.each([
+    [2, "mark as they allocate", /assists=[0.]*[1-9]/],
+    [16, "hand over their roots without marking", /rounds=[1-9]\d* assists=[0.]+ms/],
+  ])("on %d cores, four threads %s", async (cores, _, pattern) => {
+    // With this little room, eden does not get so far past its limit that the threads mark for that reason.
+    const options = { BUN_JSC_logGC: "1", BUN_JSC_concurrentGCMaxHeadroom: "2" };
+    const { stdout, stderr, exitCode } = await runOnCores(names[1], cores, options);
+    expect(stdout).toBe("[0,0,0,0]\n");
+    expect(stderr.match(/rounds=\d+ assists=[\d.]+ms/g) ?? []).toContainEqual(expect.stringMatching(pattern));
+    expect(exitCode).toBe(0);
+  });
+});

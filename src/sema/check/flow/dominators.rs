@@ -80,7 +80,7 @@ impl NarrowingSubjects for TestRoots {
         }
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self) -> bool {
         self.concerns_anything = true;
         true
     }
@@ -219,6 +219,16 @@ impl Checker<'_, '_> {
 
     pub fn count_kept_walks(&self) -> usize {
         self.flow_memo.evolved_arrays.len()
+    }
+
+    /// `is_never_narrowed` answers false from here on.
+    pub fn walk_every_reference(&mut self) {
+        self.flow_memo.walks_every_reference = true;
+    }
+
+    /// How many times `getFlowTypeOfReference` has walked.
+    pub fn count_walks(&self) -> u64 {
+        self.flow_invocation_count
     }
 
     pub fn count_cached_loop_types(&self) -> usize {

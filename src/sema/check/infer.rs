@@ -1,12 +1,13 @@
 //! Infers type arguments for type parameters from a source type and a target type that mentions
 //! them.
 //!
-//! Follows TypeScript 7.0.2's `internal/checker/inference.go` function by function. A name in
+//! Follows TypeScript 7.1's `internal/checker/inference.go` function by function. A name in
 //! `backticks` at the top of a function's doc comment is its name there. Not ported: what the
 //! language service blocks, and the arity a spread argument implies for `[...T, ...U]`.
 
 use super::*;
 use crate::bind::{Decl, ScopeKind};
+use crate::util::SharedSort;
 use smallvec::{SmallVec, smallvec};
 
 #[path = "infer_traces.rs"]
@@ -23,47 +24,15 @@ type Unmatched<'a> = std::borrow::Cow<'a, [TypeId]>;
 /// From this many pairs on, `Inference::visited` is searched through `Inference::visited_index`.
 const VISITED_INDEX_FROM: usize = 16;
 
-/// A walk that has made this many `infer_types` calls starts to remember its walks between type arguments. See
-/// `Checker::infer_from_type_arguments_once`. The number only decides which walks pay for the bookkeeping, never a
-/// result.
-const REPEATED_ARGUMENT_WALKS_FROM: u32 = 256;
-
-/// A walk between the type arguments of two types, with everything it reads from the `Inference` apart from `visited`
-/// and the infos.
+/// `InferenceKey`
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-struct ArgumentWalk {
+struct InferenceKey {
     source: TypeId,
     target: TypeId,
-    of: ArgumentsOf,
     priority: u32,
-    depth: u32,
-    propagated: Option<TypeId>,
-    contra: bool,
+    contravariant: bool,
     bivariant: bool,
 }
-
-/// Whose type arguments a walk is between. `inferFromTypes` looks for a common alias first, and it may reduce the
-/// source and the target before it gets to the other two. So one pair of types can arrive as two of these.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-enum ArgumentsOf {
-    Alias,
-    Reference,
-    Tuple,
-}
-
-/// See `Checker::infer_from_type_arguments_once`.
-#[derive(Clone, Default)]
-struct RepeatedArgumentWalks {
-    /// The walks that changed nothing, each with the `inference_priority` it produced.
-    priorities: FxHashMap<ArgumentWalk, i32>,
-    /// `Checker::inference_disturbances` when they ran. A lookup that misses without starting an evaluation can get
-    /// another answer after a cycle or a limit (`infer_traces`).
-    disturbances: traces::Disturbances,
-}
-
-/// The priority in `Inference::visited` of a pair whose action hasn't returned. `invoke_once` reads it as
-/// `PRIORITY_CIRCULARITY`.
-const PRIORITY_IN_PROGRESS: i32 = i32::MIN;
 
 // InferencePriority. The lower the better.
 pub(super) const PRIORITY_NAKED: u32 = 1;
@@ -90,8 +59,6 @@ const PRIORITY_IMPLIES_COMBINATION: u32 =
 #[derive(Clone, Default)]
 pub(super) struct Candidate {
     pub covariant: SmallVec<[TypeId; 4]>,
-    /// Type argument nesting depth at which each of `covariant` was found. The deepest come first.
-    depths: SmallVec<[u32; 4]>,
     pub contravariant: SmallVec<[TypeId; 4]>,
     /// Candidates of a worse priority are dropped.
     pub priority: u32,
@@ -118,23 +85,13 @@ pub(super) struct Inference {
     priority: u32,
     /// The best priority anything was inferred at since it was last reset.
     inference_priority: i32,
-    visited: SmallVec<[(TypeId, TypeId, i32); 8]>,
-    /// The index of each pair in `visited`, once there are `VISITED_INDEX_FROM` of them.
-    visited_index: FxHashMap<(TypeId, TypeId), u32>,
-    /// Number of `invoke_once` calls that found their pair in progress.
-    unfinished_hits: u32,
-    /// `None` outside a walk and in a short one.
-    repeated_argument_walks: Option<Box<RepeatedArgumentWalks>>,
+    visited: SmallVec<[(InferenceKey, i32); 4]>,
+    /// The index of each key in `visited`, once there are `VISITED_INDEX_FROM` of them.
+    visited_index: FxHashMap<InferenceKey, u32>,
     /// Each type with its push number. See `is_at_least_as_new`.
     source_stack: SmallVec<[(TypeId, u32); 8]>,
     target_stack: SmallVec<[(TypeId, u32); 8]>,
     expanding: u8,
-    depth: u32,
-    /// How many times `infer_types` was called for the walk. See `REPEATED_ARGUMENT_WALKS_FROM`. It
-    /// never ends a walk, because tsgo has no such limit.
-    calls: u32,
-    /// The walk has reached a signature for which `is_sig_of_context_sensitive_function` is true.
-    has_reached_contextual_function: bool,
     /// The parameter type an inference started from.
     original_target: TypeId,
     /// `InferenceFlagsAnyDefault`: the call is in a JavaScript file, where a parameter without
@@ -158,10 +115,18 @@ pub(super) struct Inference {
     pub(super) no_default: bool,
     /// `InferenceFlagsSkippedGenericFunction`
     pub(super) skipped_generic_function: bool,
+    /// `InferenceFlagsNoConstraintChecks`
+    pub(super) no_constraint_checks: bool,
     /// `inferredTypeParameters`
     pub(super) inferred_type_params: Vec<TypeId>,
     /// `intraExpressionInferenceSites`
     pub(super) intra_expression_inference_sites: Vec<(FileId, ExprId, TypeId)>,
+    /// The context's index in `Checker::inference_contexts`. Valid while it has sites.
+    pub(super) level: usize,
+    /// It's only the `InferenceState` of the context at `level`, which has the candidates. See `with_candidates`.
+    is_state_only: bool,
+    /// It infers the type arguments of a call (`inferTypeArguments`). See `note_member_type_asked`.
+    pub(super) is_of_call: bool,
 }
 
 impl Inference {
@@ -176,14 +141,9 @@ impl Inference {
             inference_priority: PRIORITY_MAX,
             visited: SmallVec::new(),
             visited_index: FxHashMap::default(),
-            unfinished_hits: 0,
-            repeated_argument_walks: None,
             source_stack: SmallVec::new(),
             target_stack: SmallVec::new(),
             expanding: 0,
-            depth: 0,
-            calls: 0,
-            has_reached_contextual_function: false,
             original_target: TypeId::NEVER,
             any_default: false,
             source_outer_mapper: MapperId::IDENTITY,
@@ -193,8 +153,12 @@ impl Inference {
             outer_return_context: None,
             no_default: false,
             skipped_generic_function: false,
+            no_constraint_checks: false,
             inferred_type_params: Vec::new(),
             intra_expression_inference_sites: Vec::new(),
+            level: 0,
+            is_state_only: false,
+            is_of_call: false,
         };
         // Built in place, because a list of two candidates is 232 bytes.
         (inference.candidates).extend(params.iter().map(|_| Candidate {
@@ -218,14 +182,9 @@ impl Inference {
             inference_priority,
             visited,
             visited_index,
-            unfinished_hits,
-            repeated_argument_walks,
             source_stack,
             target_stack,
             expanding,
-            depth,
-            calls,
-            has_reached_contextual_function,
             original_target,
             any_default,
             source_outer_mapper,
@@ -235,24 +194,28 @@ impl Inference {
             outer_return_context,
             no_default,
             skipped_generic_function,
+            no_constraint_checks,
             inferred_type_params,
             intra_expression_inference_sites,
+            level,
+            is_state_only,
+            is_of_call,
         } = self;
         params.clear();
         candidates.clear();
         visited.clear();
         visited_index.clear();
-        *repeated_argument_walks = None;
-        *unfinished_hits = 0;
         source_stack.clear();
         target_stack.clear();
         inferred_type_params.clear();
         intra_expression_inference_sites.clear();
         (*sig, *propagated, *return_context, *outer_return_context) = (None, None, None, None);
-        (*contra, *bivariant, *has_reached_contextual_function) = (false, false, false);
+        (*contra, *bivariant) = (false, false);
         (*any_default, *no_default, *skipped_generic_function) = (false, false, false);
+        (*no_constraint_checks, *is_state_only, *is_of_call) = (false, false, false);
+        *level = 0;
         (*priority, *inference_priority) = (0, PRIORITY_MAX);
-        (*expanding, *depth, *calls) = (0, 0, 0);
+        *expanding = 0;
         *original_target = TypeId::NEVER;
         (*source_outer_mapper, *conditional_outer_mapper) =
             (MapperId::IDENTITY, MapperId::IDENTITY);
@@ -265,7 +228,7 @@ impl Inference {
         }
     }
 
-    /// `getInferenceInfoForType`
+    /// `getInferenceInfoForType` for a type that isn't a distributed type parameter.
     #[inline]
     fn index_of(&self, ty: TypeId) -> Option<usize> {
         self.params.iter().position(|&p| p == ty)
@@ -273,6 +236,15 @@ impl Inference {
 }
 
 impl<'p, 's> Checker<'p, 's> {
+    /// `getInferenceInfoForType`
+    #[inline]
+    fn inference_info_for_type(&self, n: &Inference, ty: TypeId) -> Option<usize> {
+        n.index_of(ty).or_else(|| match *self.data(ty) {
+            TypeData::Marker(Marker::Distributed(of)) => n.index_of(of),
+            _ => None,
+        })
+    }
+
     /// Infers `params` from `source` to `target`. For `infer` in conditional types.
     pub fn infer_from_types(
         &mut self,
@@ -339,14 +311,9 @@ impl<'p, 's> Checker<'p, 's> {
         if !n.visited_index.is_empty() {
             n.visited_index.clear();
         }
-        n.unfinished_hits = 0;
-        n.repeated_argument_walks = None;
         n.source_stack.clear();
         n.target_stack.clear();
         n.expanding = 0;
-        n.depth = 0;
-        n.calls = 0;
-        n.has_reached_contextual_function = false;
         n.original_target = target;
         // Fast path: `n.priority` only grows during inference and a candidate with a worse priority than the existing inference is
         // discarded, so nothing can be recorded. Limited to `InferencePriorityReturnType`: at other priorities inference can still
@@ -359,8 +326,6 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         self.infer_types(n, source, target);
-        // Otherwise every clone of the context would copy it.
-        n.repeated_argument_walks = None;
     }
 
     /// `inferFromTypes`
@@ -372,6 +337,7 @@ impl<'p, 's> Checker<'p, 's> {
         let stores_target_alias = self.stored_alias(target).is_some();
         // The wildcard is inferred for every type parameter in `target`.
         if source == TypeId::WILDCARD {
+            cold_path();
             let saved = n.propagated.replace(source);
             self.infer_types(n, target, target);
             n.propagated = saved;
@@ -384,7 +350,6 @@ impl<'p, 's> Checker<'p, 's> {
         if source == TypeId::UNRESOLVED && n.priority & PRIORITY_RETURN != 0 {
             return;
         }
-        n.calls = n.calls.saturating_add(1);
         if self.is_stack_low() {
             return;
         }
@@ -394,17 +359,9 @@ impl<'p, 's> Checker<'p, 's> {
             || (self.type_node_of_data(source_data))
                 .is_some_and(|node| self.type_node_of_data(target_data) == Some(node));
         // Two instantiations of one alias: infer between the type arguments only. Without type arguments there is nothing to infer.
-        if may_have_same_alias
-            && let Some((alias, sources, targets, _)) = self.same_alias(source, target)
-        {
+        if may_have_same_alias && let Some((_, sources, ..)) = self.same_alias(source, target) {
             if !sources.is_empty() {
-                self.infer_from_type_arguments_once(
-                    n,
-                    source,
-                    target,
-                    ArgumentsOf::Alias,
-                    |c, n| c.infer_from_type_arguments_of(n, alias, &sources, &targets),
-                );
+                self.invoke_once(n, source, target, Self::infer_from_alias_type_arguments);
             }
             return;
         }
@@ -484,6 +441,7 @@ impl<'p, 's> Checker<'p, 's> {
         if source != given_source {
             source_data = self.data(source);
         }
+        // A distributed type parameter stays as it is for `isTypeParameterAtTopLevel`.
         if matches!(
             target_data,
             TypeData::Substitution { .. } | TypeData::IndexedAccess { .. }
@@ -498,7 +456,7 @@ impl<'p, 's> Checker<'p, 's> {
                 | TypeData::Marker(_)
                 | TypeData::IndexedAccess { .. }
         ) {
-            if let Some(index) = n.index_of(target) {
+            if let Some(index) = self.inference_info_for_type(n, target) {
                 // `ObjectFlagsNonInferrableType`: a type with omitted parts isn't a candidate.
                 // Neither is `nonInferrableAnyType`. It lacks the flag, so a type that contains it
                 // is still a candidate.
@@ -536,17 +494,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if (st == tt || self.is_array(source) && self.is_array(target))
                     && !are_both_deferred(self) =>
             {
-                let st = *st;
-                self.infer_from_type_arguments_once(
-                    n,
-                    source,
-                    target,
-                    ArgumentsOf::Reference,
-                    |c, n| {
-                        let (sa, ta) = (c.type_arguments(source), c.type_arguments(target));
-                        c.infer_from_type_arguments_of(n, st, sa, ta)
-                    },
-                );
+                self.invoke_once(n, source, target, Self::infer_from_reference_type_arguments);
             }
             (
                 TypeData::Tuple {
@@ -560,16 +508,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ..
                 },
             ) if sf == tf && sr == tr && !are_both_deferred(self) => {
-                self.infer_from_type_arguments_once(
-                    n,
-                    source,
-                    target,
-                    ArgumentsOf::Tuple,
-                    |c, n| {
-                        let (se, te) = (c.type_arguments(source), c.type_arguments(target));
-                        c.infer_from_type_arguments(n, se, te, &[])
-                    },
-                );
+                self.invoke_once(n, source, target, Self::infer_from_reference_type_arguments);
             }
             (TypeData::Keyof(s), TypeData::Keyof(t)) => {
                 self.infer_from_contravariant_types(n, *s, *t)
@@ -605,6 +544,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             (&TypeData::Substitution { base, constraint }, _) => {
+                cold_path();
                 self.infer_types(n, base, target);
                 let both = self.substitution_intersection(base, constraint);
                 self.infer_with_priority(n, both, target, PRIORITY_SUBSTITUTE_SOURCE);
@@ -619,11 +559,13 @@ impl<'p, 's> Checker<'p, 's> {
                 self.infer_to_multiple_types(n, source, parts, Multiple::Intersection)
             }
             (TypeData::Union(_), _) => {
+                cold_path();
                 for &s in self.parts(source) {
                     self.infer_types(n, s, target);
                 }
             }
             (_, TypeData::Template { texts, types }) => {
+                cold_path();
                 self.infer_to_template_literal_type(n, source, texts, types)
             }
             _ => {
@@ -688,15 +630,24 @@ impl<'p, 's> Checker<'p, 's> {
         candidate: TypeId,
         target: TypeId,
     ) {
+        self.with_candidates(n, |c, n| c.add_candidate_to(n, index, candidate, target));
+    }
+
+    fn add_candidate_to(
+        &mut self,
+        n: &mut Inference,
+        index: usize,
+        candidate: TypeId,
+        target: TypeId,
+    ) {
         let original_target = n.original_target;
-        let (priority, contra, depth) = (n.priority, n.contra && !n.bivariant, n.depth);
+        let (priority, contra) = (n.priority, n.contra && !n.bivariant);
         let candidates: &mut [Candidate] = &mut n.candidates;
         let c = &mut candidates[index];
         if c.fixed.is_none() {
             let mut has_changed = false;
             if priority < c.priority {
                 c.covariant.clear();
-                c.depths.clear();
                 c.contravariant.clear();
                 c.top_level = true;
                 c.priority = priority;
@@ -708,23 +659,9 @@ impl<'p, 's> Checker<'p, 's> {
                         c.contravariant.push(candidate);
                         has_changed = true;
                     }
-                } else {
-                    let found = c.covariant.iter().position(|&t| t == candidate);
-                    let depths: &[u32] = &c.depths;
-                    if found.is_none_or(|i| depths[i] < depth) {
-                        if let Some(i) = found {
-                            c.covariant.remove(i);
-                            c.depths.remove(i);
-                        }
-                        let at = c
-                            .depths
-                            .iter()
-                            .position(|&d| d < depth)
-                            .unwrap_or(c.depths.len());
-                        c.covariant.insert(at, candidate);
-                        c.depths.insert(at, depth);
-                        has_changed = true;
-                    }
+                } else if !c.covariant.contains(&candidate) {
+                    c.covariant.push(candidate);
+                    has_changed = true;
                 }
             }
             if priority & PRIORITY_RETURN == 0
@@ -745,89 +682,31 @@ impl<'p, 's> Checker<'p, 's> {
         n.inference_priority = n.inference_priority.min(n.priority as i32);
     }
 
-    /// Runs `walk`, which infers between the type arguments of `source` and `target`, unless it would only repeat an
-    /// earlier walk of this `inferTypes` call.
-    ///
-    /// `invokeOnce` stops a second walk between the members of two object types, but nothing stops a second walk between
-    /// the type arguments of two references or aliases. In `B<[...S, E<Id, C<X<S>, Y<S>>>]>` each level mentions the
-    /// level below it several times, so tsgo walks every path: 2.7 times as many for each call added to a chain of calls
-    /// on such a builder.
-    ///
-    /// A walk is remembered if it added no pair to `visited`, found none in progress and left no trace in the checker
-    /// (`marks_of_argument_walk`). Such a walk only read types, read the stored priority of each pair, and offered
-    /// candidates. Run again, it reads the same types and the same priorities, so it follows the same path. Offering a
-    /// candidate again changes nothing: either it's in the list at that depth or a greater one, or a better priority
-    /// has replaced the list and the offer is dropped. `top_level` depends only on the type parameter. So the walk's
-    /// only other effect is on `inference_priority`, and that's stored and applied again.
-    #[inline]
-    fn infer_from_type_arguments_once(
+    /// `inferFromAliasTypeArguments`
+    fn infer_from_alias_type_arguments(
         &mut self,
         n: &mut Inference,
         source: TypeId,
         target: TypeId,
-        of: ArgumentsOf,
-        walk: impl FnOnce(&mut Self, &mut Inference),
     ) {
-        if n.calls < REPEATED_ARGUMENT_WALKS_FROM {
-            return walk(self, n);
+        if let Some((alias, sources, targets, _)) = self.same_alias(source, target) {
+            self.infer_from_type_arguments_of(n, alias, &sources, &targets);
         }
-        self.infer_from_type_arguments_in_long_walk(n, source, target, of, walk)
     }
 
-    /// Returns the walk's key, or `None` if an identical walk is remembered. Its priority has been applied in that
-    /// case.
-    fn begin_argument_walk(
-        &self,
-        n: &mut Inference,
-        source: TypeId,
-        target: TypeId,
-        of: ArgumentsOf,
-    ) -> Option<ArgumentWalk> {
-        let key = ArgumentWalk {
-            source,
-            target,
-            of,
-            priority: n.priority,
-            depth: n.depth,
-            propagated: n.propagated,
-            contra: n.contra,
-            bivariant: n.bivariant,
-        };
-        let disturbances = self.inference_disturbances();
-        let repeated = n.repeated_argument_walks.get_or_insert_default();
-        if repeated.disturbances != disturbances {
-            repeated.priorities.clear();
-            repeated.disturbances = disturbances;
-        }
-        if let Some(&priority) = repeated.priorities.get(&key) {
-            n.inference_priority = n.inference_priority.min(priority);
-            return None;
-        }
-        Some(key)
-    }
-
-    #[inline(never)]
-    fn infer_from_type_arguments_in_long_walk(
+    /// `inferFromReferenceTypeArguments`. Tuples of the same shape are references to the same generic type.
+    fn infer_from_reference_type_arguments(
         &mut self,
         n: &mut Inference,
         source: TypeId,
         target: TypeId,
-        of: ArgumentsOf,
-        walk: impl FnOnce(&mut Self, &mut Inference),
     ) {
-        let Some(key) = self.begin_argument_walk(n, source, target, of) else {
-            return;
-        };
-        let before = self.marks_of_argument_walk(n);
-        let outer = std::mem::replace(&mut n.inference_priority, PRIORITY_MAX);
-        walk(self, n);
-        let priority = n.inference_priority;
-        n.inference_priority = priority.min(outer);
-        // The marks include the disturbances, so `repeated.disturbances` is still current.
-        if self.marks_of_argument_walk(n) == before
-            && let Some(repeated) = &mut n.repeated_argument_walks
-        {
-            repeated.priorities.insert(key, priority);
+        let (sources, targets) = (self.type_arguments(source), self.type_arguments(target));
+        match *self.data(source) {
+            TypeData::Ref { target: symbol, .. } => {
+                self.infer_from_type_arguments_of(n, symbol, sources, targets)
+            }
+            _ => self.infer_from_type_arguments(n, sources, targets, &[]),
         }
     }
 
@@ -858,7 +737,6 @@ impl<'p, 's> Checker<'p, 's> {
         targets: &[TypeId],
         variances: &[u8],
     ) {
-        n.depth += 1;
         for i in 0..sources.len().min(targets.len()) {
             if variances.get(i).is_some_and(|v| v & 7 == 2) {
                 self.infer_from_contravariant_types(n, sources[i], targets[i]);
@@ -866,7 +744,6 @@ impl<'p, 's> Checker<'p, 's> {
                 self.infer_types(n, sources[i], targets[i]);
             }
         }
-        n.depth -= 1;
     }
 
     /// `inferWithPriority`
@@ -904,60 +781,64 @@ impl<'p, 's> Checker<'p, 's> {
         target: TypeId,
         action: fn(&mut Self, &mut Inference, TypeId, TypeId),
     ) {
+        let key = InferenceKey {
+            source,
+            target,
+            priority: n.priority,
+            contravariant: n.contra,
+            bivariant: n.bivariant,
+        };
         let seen = if n.visited.len() < VISITED_INDEX_FROM {
-            n.visited
-                .iter()
-                .position(|v| v.0 == source && v.1 == target)
+            n.visited.iter().position(|v| v.0 == key)
         } else {
-            n.visited_index
-                .get(&(source, target))
-                .map(|&slot| slot as usize)
+            n.visited_index.get(&key).map(|&slot| slot as usize)
         };
         if let Some(seen) = seen {
-            let visited: &[(TypeId, TypeId, i32)] = &n.visited;
-            let mut priority = visited[seen].2;
-            if priority == PRIORITY_IN_PROGRESS {
-                n.unfinished_hits += 1;
-                priority = PRIORITY_CIRCULARITY;
-            }
-            n.inference_priority = n.inference_priority.min(priority);
+            let visited: &[(InferenceKey, i32)] = &n.visited;
+            n.inference_priority = n.inference_priority.min(visited[seen].1);
             return;
         }
         let slot = n.visited.len();
-        n.visited.push((source, target, PRIORITY_IN_PROGRESS));
+        n.visited.push((key, PRIORITY_CIRCULARITY));
         if n.visited.len() == VISITED_INDEX_FROM {
-            n.visited_index.extend(
-                n.visited
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| ((v.0, v.1), i as u32)),
-            );
+            cold_path();
+            let visited = n.visited.iter().enumerate();
+            (n.visited_index).extend(visited.map(|(i, v)| (v.0, i as u32)));
         } else if n.visited.len() > VISITED_INDEX_FROM {
-            n.visited_index.insert((source, target), slot as u32);
+            n.visited_index.insert(key, slot as u32);
         }
         let saved_priority = std::mem::replace(&mut n.inference_priority, PRIORITY_MAX);
         let saved_expanding = n.expanding;
         let push = 2 * n.source_stack.len() as u32;
         n.source_stack.push((source, push + 1));
         n.target_stack.push((target, push));
+        let by_request = n.sig.filter(|_| n.is_of_call);
+        // The target first, as with the push numbers.
+        if by_request.is_some() {
+            self.note_member_type_asked(target);
+            self.note_member_type_asked(source);
+        }
         if push != 0 {
-            if self.is_deeply_nested_type(source, [&n.source_stack, &n.target_stack], true, 2) {
+            let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
+            if self.is_deeply_nested_type(source, stacks, true, 2, by_request) {
                 n.expanding |= 1;
             }
-            if self.is_deeply_nested_type(target, [&n.source_stack, &n.target_stack], false, 2) {
+            if self.is_deeply_nested_type(target, stacks, false, 2, by_request) {
+                cold_path();
                 n.expanding |= 2;
             }
         }
         if n.expanding != 3 {
             action(self, n, source, target);
         } else {
+            cold_path();
             n.inference_priority = PRIORITY_CIRCULARITY;
         }
         n.target_stack.pop();
         n.source_stack.pop();
         n.expanding = saved_expanding;
-        let visited: &mut [(TypeId, TypeId, i32)] = &mut n.visited;
-        visited[slot].2 = n.inference_priority;
+        let visited: &mut [(InferenceKey, i32)] = &mut n.visited;
+        visited[slot].1 = n.inference_priority;
         n.inference_priority = n.inference_priority.min(saved_priority);
     }
 
@@ -1051,6 +932,8 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let mut source_symbols: SmallVec<[_; 8]> = SmallVec::new();
         let mut matched = Matched::default();
+        // The index of a target and of a source that matches it.
+        let mut pairs: SmallVec<[(usize, usize); 8]> = SmallVec::new();
         for (j, &t) in targets.iter().enumerate() {
             let (symbol, alias) = symbols_of(self, t);
             if symbol.is_none() && alias.is_none() {
@@ -1071,12 +954,61 @@ impl<'p, 's> Checker<'p, 's> {
                         && (self.same_alias(s, t))
                             .is_some_and(|(.., has_type_arguments)| has_type_arguments)
                 {
-                    self.infer_types(n, s, t);
+                    pairs.push((j, i));
                     matched.add(i, j, (sources.len(), targets.len()));
                 }
             }
         }
+        // The targets with the deepest generic instantiations come first. From `string[] | string[][]` to
+        // `T[] | T[][]`, the `string` inferred from `string[][]` to `T[][]` is better than the `string[]` inferred
+        // from `string[][]` to `T[]`.
+        if pairs.first().map(|pair| pair.0) != pairs.last().map(|pair| pair.0) {
+            let mut depths: SmallVec<[Option<u32>; 8]> = smallvec![None; targets.len()];
+            // The sources are in the order in which they were first matched.
+            let mut ranks: SmallVec<[usize; 8]> = smallvec![usize::MAX; sources.len()];
+            for (rank, &(j, i)) in pairs.iter().enumerate() {
+                if depths[j].is_none() {
+                    depths[j] = Some(self.type_depth(targets[j], 3));
+                }
+                ranks[i] = ranks[i].min(rank);
+            }
+            pairs.shared_sort_by(|a, b| match a.0 == b.0 {
+                true => ranks[a.1].cmp(&ranks[b.1]),
+                false => (depths[b.0].cmp(&depths[a.0]))
+                    .then_with(|| self.compare_types(targets[a.0], targets[b.0])),
+            });
+        }
+        for (j, i) in pairs {
+            self.infer_types(n, sources[i], targets[j]);
+        }
         matched.remove_from(sources, targets);
+    }
+
+    /// `getTypeDepth`
+    fn type_depth(&mut self, ty: TypeId, max_depth: u32) -> u32 {
+        if max_depth == 0 {
+            return 0;
+        }
+        if let Some((_, arguments)) = self.alias_of_type(ty)
+            && !arguments.is_empty()
+        {
+            return self.type_list_depth(&arguments, max_depth - 1) + 1;
+        }
+        match self.data(ty) {
+            TypeData::Ref { .. } | TypeData::Tuple { .. } => match self.type_arguments(ty) {
+                [] => 0,
+                arguments => self.type_list_depth(arguments, max_depth - 1) + 1,
+            },
+            TypeData::Union(_) => self.type_list_depth(self.parts(ty), max_depth),
+            TypeData::Intersection(parts) => self.type_list_depth(parts, max_depth),
+            _ => 0,
+        }
+    }
+
+    /// `getTypeListDepth`
+    fn type_list_depth(&mut self, types: &[TypeId], max_depth: u32) -> u32 {
+        let depths = types.iter().map(|&ty| self.type_depth(ty, max_depth));
+        depths.max().unwrap_or(0)
     }
 
     /// `inferToMultipleTypes`
@@ -1110,7 +1042,7 @@ impl<'p, 's> Checker<'p, 's> {
             // from which an inference was made at a priority as good as a naked type parameter
             // would get.
             for &t in targets {
-                if n.index_of(t).is_some() {
+                if self.inference_info_for_type(n, t).is_some() {
                     naked = t;
                     type_variable_count += 1;
                     continue;
@@ -1154,7 +1086,10 @@ impl<'p, 's> Checker<'p, 's> {
                     let TypeData::Intersection(parts) = self.data(t) else {
                         return;
                     };
-                    let Some(&v) = parts.iter().find(|&&p| n.index_of(p).is_some()) else {
+                    let Some(&v) = parts
+                        .iter()
+                        .find(|&&p| self.inference_info_for_type(n, p).is_some())
+                    else {
                         return;
                     };
                     if variable.is_some_and(|other| other != v) {
@@ -1184,7 +1119,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else {
             for &t in targets {
-                if n.index_of(t).is_some() {
+                if self.inference_info_for_type(n, t).is_some() {
                     type_variable_count += 1;
                 } else {
                     self.infer_types(n, source, t);
@@ -1200,7 +1135,7 @@ impl<'p, 's> Checker<'p, 's> {
             type_variable_count > 0
         } {
             for &t in targets {
-                if n.index_of(t).is_some() {
+                if self.inference_info_for_type(n, t).is_some() {
                     self.infer_with_priority(n, source, t, PRIORITY_NAKED);
                 }
             }
@@ -1243,6 +1178,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `inferToConditionalType`
     fn infer_to_conditional_type(&mut self, n: &mut Inference, source: TypeId, target: TypeId) {
         if matches!(self.data(source), TypeData::Cond { .. }) {
+            let source = self.non_distributed_conditional_type(source);
             for which in 0..4 {
                 let (s, t) = (
                     self.cond_piece(source, which),
@@ -1269,7 +1205,10 @@ impl<'p, 's> Checker<'p, 's> {
         texts: &[Atom],
         types: &[TypeId],
     ) {
-        let matches = self.infer_types_from_template_literal_type(source, texts, types);
+        let matches =
+            self.infer_types_from_template_literal_type(source, texts, types, &mut |c, s, t| {
+                c.is_assignable(s, t)
+            });
         // With only placeholders and no match, infer `never` for each so that the result matches
         // nothing. Their constraint, `string`, would match.
         if matches.is_none() && !texts.iter().all(|&t| self.atoms().bytes(t).is_empty()) {
@@ -1280,7 +1219,7 @@ impl<'p, 's> Checker<'p, 's> {
             // A substring inferred for a type parameter constrained to, say, `number` becomes the
             // number it spells.
             if let Some(value) = self.string_literal_value(source)
-                && let Some(index) = n.index_of(target)
+                && let Some(index) = self.inference_info_for_type(n, target)
                 && let Some(constraint) = self.base_constraint_of(n.params[index])
                 && !self.is_any(constraint)
                 && let Some(matching_type) = self.literal_matching_text(value, source, constraint)
@@ -1509,7 +1448,7 @@ impl<'p, 's> Checker<'p, 's> {
                 shape.props.push(literal_prop);
             }
         }
-        self.get_named_members(&mut shape.props, |_| true, &[]);
+        self.get_named_members(&mut shape.props);
         if ty == TypeId::STRING {
             shape
                 .index
@@ -1529,9 +1468,7 @@ impl<'p, 's> Checker<'p, 's> {
             (self.data(source), self.data(target))
             && (st == tt || self.is_array(source) && self.is_array(target))
         {
-            let (sa, ta) = (self.type_arguments(source), self.type_arguments(target));
-            self.infer_from_type_arguments_of(n, *st, sa, ta);
-            return;
+            return self.infer_from_reference_type_arguments(n, source, target);
         }
         // Tuples of the same shape are also references to the same generic type.
         if let (
@@ -1549,9 +1486,8 @@ impl<'p, 's> Checker<'p, 's> {
             && sf == tf
             && sr == tr
         {
-            let (se, te) = (self.type_arguments(source), self.type_arguments(target));
-            self.infer_from_type_arguments(n, se, te, &[]);
-            return;
+            cold_path();
+            return self.infer_from_reference_type_arguments(n, source, target);
         }
         if self.is_generic_mapped_type(source) && self.is_generic_mapped_type(target) {
             self.infer_from_generic_mapped_types(n, source, target);
@@ -1671,7 +1607,7 @@ impl<'p, 's> Checker<'p, 's> {
             let middle_length = target_arity.saturating_sub(start_length + end_length);
             let fixed_tuple_constraint =
                 |c: &mut Self, n: &Inference, t: TypeId| -> Option<usize> {
-                    let index = n.index_of(t)?;
+                    let index = c.inference_info_for_type(n, t)?;
                     let constraint = c.base_constraint_of(n.params[index])?;
                     match c.data(constraint) {
                         TypeData::Tuple { flags, .. }
@@ -1687,9 +1623,9 @@ impl<'p, 's> Checker<'p, 's> {
                 if a.contains(ElemFlags::VARIADIC) && b.contains(ElemFlags::VARIADIC) {
                     // `[...T, ...U]`: `T` takes as many source elements as there are arguments for
                     // it.
-                    if let Some(implied_arity) = n
-                        .index_of(element_types[start_length])
-                        .and_then(|i| n.candidates[i].implied_arity)
+                    if let Some(implied_arity) = self
+                        .inference_info_for_type(n, element_types[start_length])
+                        .and_then(|i| self.with_candidates(n, |_, n| n.candidates[i].implied_arity))
                     {
                         let skipped = (end_length + source_arity).saturating_sub(implied_arity);
                         let first =
@@ -1737,7 +1673,7 @@ impl<'p, 's> Checker<'p, 's> {
                             .checked_sub(implied_arity)
                             .filter(|&s| s >= start_length)
                         {
-                            let trailing = self.tuple(
+                            let trailing = self.normalized_tuple(
                                 &source_elems[start_index..end_index],
                                 &source_flags[start_index..end_index],
                                 false,
@@ -1847,6 +1783,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let (TypeData::Tuple { flags: s, .. }, TypeData::Tuple { flags: t, .. }) =
             (self.data(source), self.data(target))
         {
+            cold_path();
             let variable = ElemFlags::REST | ElemFlags::VARIADIC;
             let min_length = |f: &[ElemFlags]| Self::min_length(f);
             let fixed_length = |f: &[ElemFlags]| Self::fixed_length(f);
@@ -1871,7 +1808,8 @@ impl<'p, 's> Checker<'p, 's> {
             true => source,
             false => self.reduced_apparent_type(source),
         };
-        let sm = match self.is_union(source) {
+        // The members of a mapped type or of a reverse mapped type are also resolved by the first lookup, and not before.
+        let sm = match self.is_union(source) || self.is_mapped_or_reverse_mapped_type(source) {
             true => None,
             false => self.members(source),
         };
@@ -1903,7 +1841,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let source_prop = match source_members {
             Some(members) => self.property_in_type(source, members, tp.name),
-            None => self.get_property_of_type(source, tp.name),
+            None => {
+                cold_path();
+                self.get_property_of_type(source, tp.name)
+            }
         };
         let Some((sp, source_mapper)) = source_prop else {
             return true;
@@ -1958,6 +1899,12 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_object_type(target) {
             return;
         }
+        // A lookup of a property is all that resolves the members of a mapped source or of a reverse mapped source.
+        if self.is_mapped_or_reverse_mapped_type(source)
+            && (self.members(target)).is_some_and(|tm| tm.shape().props.is_empty())
+        {
+            return;
+        }
         let (Some(sm), Some(tm)) = (self.members(source), self.members(target)) else {
             return;
         };
@@ -1985,8 +1932,9 @@ impl<'p, 's> Checker<'p, 's> {
         construct: bool,
     ) {
         // FOR SPEED: few object types have signatures, and `signatures` stores a list for every
-        // type it's called with.
+        // type it's called with. It doesn't resolve the members of a mapped type or of a reverse mapped type.
         if self.is_object_type(source)
+            && !self.is_mapped_or_reverse_mapped_type(source)
             && self
                 .members(source)
                 .is_some_and(|members| !members.has_signatures_of_kind(construct))
@@ -2085,8 +2033,6 @@ impl<'p, 's> Checker<'p, 's> {
         target: SigId,
         return_only: bool,
     ) {
-        n.has_reached_contextual_function |= self.is_sig_of_context_sensitive_function(source)
-            || self.is_sig_of_context_sensitive_function(target);
         let is_under_strict_function_types = self.is_under_strict_function_types(source);
         let source = self.base_sig(source);
         let declared = self.declared_sig(target);
@@ -2119,23 +2065,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if `sig`'s type parameters, `this` type and parameter types come from a contextual
-    /// signature. That's `assigned_signature`, which may belong to a check in progress and differs
-    /// before and after that check.
-    fn is_sig_of_context_sensitive_function(&self, sig: SigId) -> bool {
-        self.sig_decl(sig).is_some_and(|(file, func, _)| {
-            let owner = self.takes_context(file, func);
-            owner.is_some_and(|owner| self.is_context_sensitive(file, owner))
-        })
-    }
-
     /// Returns the pairs `applyToParameterTypes` visits.
     pub(super) fn parameter_type_pairs(
         &mut self,
         source: SigId,
         target: SigId,
     ) -> SmallVec<[(TypeId, TypeId); 8]> {
-        let tp = self.sig_params(target);
+        let tp = self.sig_params_with_first(target, 0);
         // `getTypeAtPosition(source, i)`, and `getRestTypeAtPosition(source, ..)` for all remaining
         // positions.
         let requested = match tp.last() {
@@ -2162,7 +2098,7 @@ impl<'p, 's> Checker<'p, 's> {
             source_count.min(target_non_rest_count)
         };
         // `getTypeAtPosition(target, i)`
-        self.note_parameter_types_resolved(target, &tp, param_count);
+        let tp = self.sig_params_up_to(target, param_count);
         let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::with_capacity(param_count + 2);
         if let Some(this_types) = this_types {
             pairs.push(this_types);
@@ -2190,8 +2126,8 @@ impl<'p, 's> Checker<'p, 's> {
         pairs
     }
 
-    /// `isMutableArrayLikeType`
-    fn is_mutable_array_like(&mut self, ty: TypeId) -> bool {
+    /// `isMutableArrayLikeType`. Callers pass the members of a union, so `ty` is not `never`.
+    pub(super) fn is_mutable_array_like(&mut self, ty: TypeId) -> bool {
         if self.is_mutable_array_or_tuple(ty) {
             return true;
         }
@@ -2228,12 +2164,27 @@ impl<'p, 's> Checker<'p, 's> {
             true => target,
             false => self.reduced_apparent_type_as_object(target),
         };
-        let (Some(sm), Some(tm)) = (self.members(source), self.structured_members(apparent)) else {
+        let (sm, tm) = match self.is_mapped_or_reverse_mapped_type(source) {
+            false => (self.members(source), self.structured_members(apparent)),
+            // `inferFromSignatures` hasn't resolved the members of such a source. `isObjectTypeWithInferableIndex` resolves
+            // those of a mapped type, after the target's. Only an index signature of the target resolves those of a reverse
+            // mapped type.
+            true => {
+                let tm = self.structured_members(apparent);
+                let has_index_infos = tm.is_some_and(|tm| !tm.index_infos().is_empty());
+                if !has_index_infos && !self.is_mapped_type(source) {
+                    return;
+                }
+                (self.members(source), tm)
+            }
+        };
+        let (Some(sm), Some(tm)) = (sm, tm) else {
             return;
         };
         if tm.index_infos().is_empty() {
             return;
         }
+        cold_path();
         let is_mapped = |c: &Self, t: TypeId| {
             matches!(
                 c.data(t),
@@ -2317,8 +2268,8 @@ impl<'p, 's> Checker<'p, 's> {
                 // `{ [P in keyof T]: X }`: reverse the mapping to recover the type it was mapped
                 // from, and infer from that to `T`, at a lower priority than a direct inference to
                 // `T`, and lower still if it is only partial.
-                if let Some(index) = n.index_of(of)
-                    && n.candidates[index].fixed.is_none()
+                if let Some(index) = self.inference_info_for_type(n, of)
+                    && self.with_candidates(n, |_, n| n.candidates[index].fixed.is_none())
                     && let Some(inferred) = self.reverse_mapped_type(source, target, of)
                 {
                     let priority = if self.is_non_inferrable(source) {
@@ -2366,7 +2317,7 @@ impl<'p, 's> Checker<'p, 's> {
                     .shape()
                     .props
                     .iter()
-                    .map(|p| self.type_of_prop_with_missing(p, sm.mapper))
+                    .map(|p| self.type_of_prop(p, sm.mapper))
                     .collect();
                 let indexed = self.structured(sm);
                 let infos = indexed.index_infos().iter();
@@ -2536,6 +2487,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let limited = self.limited_constraint(target, of);
         for prop in &members.shape().props {
+            // `keyof` never produces a private or protected property, so it has no counterpart in
+            // the mapped type. A copy of one would be a public property of the inferred type.
+            if prop
+                .flags
+                .intersects(PropFlags::PRIVATE | PropFlags::PROTECTED)
+            {
+                continue;
+            }
             // Properties that the rest of the constraint filters out wouldn't have passed through
             // the mapping.
             if let Some(limited) = limited
@@ -2545,7 +2504,7 @@ impl<'p, 's> Checker<'p, 's> {
                 continue;
             }
             // `links.propertyType = c.getTypeOfSymbol(prop)`
-            self.type_of_prop_with_missing(prop, members.mapper);
+            self.type_of_prop(prop, members.mapper);
             // It has `prop`'s `nameType` and `Declarations`, and no `ValueDeclaration`.
             let mut flags = self.name_flag_of_copy(source, prop, true);
             if !adds_optional && prop.flags.contains(PropFlags::OPTIONAL) {
@@ -2570,6 +2529,10 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getTypeOfReverseMappedSymbol` for the property `name` of the reverse mapped type `ty`.
     pub(super) fn type_of_reverse_mapped_prop(&mut self, ty: TypeId, name: Atom) -> TypeId {
+        // `links.resolvedType`
+        if let Some(resolved) = (self.p.reverse_mapped_prop_types).get(&self.task, &(ty, name)) {
+            return resolved;
+        }
         let TypeData::ReverseMapped { source, mapped, of } = *self.data(ty) else {
             return TypeId::UNRESOLVED;
         };
@@ -2579,7 +2542,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(prop) = members.resolved.prop(name) else {
             return TypeId::UNRESOLVED;
         };
-        let property_type = self.type_of_prop_with_missing(prop, members.mapper);
+        let property_type = self.type_of_prop(prop, members.mapper);
         // `{ [P in keyof T[K]]: X }` was mapped from the same type as `{ [P in keyof T]: X }`.
         // Normalizing to that form creates fewer types.
         let (mut mapped, mut of) = (mapped, of);
@@ -2596,8 +2559,23 @@ impl<'p, 's> Checker<'p, 's> {
                 (mapped, of) = (replaced, obj);
             }
         }
-        self.infer_reverse_mapped_type(property_type, mapped, of)
-            .unwrap_or(TypeId::UNKNOWN)
+        let scope = self.begin_scope();
+        let before = self.interruptions();
+        let resolved = self
+            .infer_reverse_mapped_type(property_type, mapped, of)
+            .unwrap_or(TypeId::UNKNOWN);
+        // `links.resolvedType = ..` at every return, so the outermost call for a property assigns last. What that call
+        // infers later doesn't change a property that was read while it was in progress.
+        let is_cut_short = before != self.interruptions();
+        let stored = match self.end_scope_by_counters(scope) {
+            Ok(stored) if !self.reverse_mapped_source_stack.is_empty() => Some(stored.held_back()),
+            Ok(stored) => Some(stored),
+            Err(_) => (!is_cut_short).then(Stored::new),
+        };
+        if let Some(stored) = stored {
+            (self.p.reverse_mapped_prop_types).rewrite(&self.task, (ty, name), resolved, stored);
+        }
+        resolved
     }
 
     /// `getLimitedConstraint`. Returns the `K` in `{ [P in keyof T & K]: X }`.
@@ -2637,10 +2615,10 @@ impl<'p, 's> Checker<'p, 's> {
             std::mem::take(&mut self.reverse_mapped_source_stack),
             std::mem::take(&mut self.reverse_mapped_target_stack),
         );
-        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2) {
+        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2, None) {
             self.reverse_expanding |= 1;
         }
-        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2) {
+        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2, None) {
             self.reverse_expanding |= 2;
         }
         (
@@ -2822,15 +2800,20 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(owner) = self.takes_context(file, func) else {
             return Vec::new();
         };
-        if !self.is_context_sensitive(file, owner) {
+        // The contextual signature can be that of another function that adopts its type parameters.
+        if !self.is_context_sensitive(file, owner) || self.is_stack_low() {
             return Vec::new();
         }
         // tsc stored the type parameters when it checked the function, so a cycle through this
         // lookup isn't an error.
         self.adopting_type_params.push((file, func));
         self.eager.push(self.stack.len());
-        let contextual = self.assigned_contextual_signature(file, func);
+        let contextual = self.adopted_signature(file, func);
         self.eager.pop();
+        // The contextual signature can be the function's own signature.
+        let contextual = contextual.filter(|&contextual| {
+            !(self.sig_decl(contextual)).is_some_and(|(f, g, _)| (f, g) == (file, func))
+        });
         let params = contextual.map(|contextual| self.sig_type_params(contextual).into_vec());
         self.adopting_type_params.pop();
         let mut params = params.unwrap_or_default();
@@ -3182,7 +3165,11 @@ impl<'p, 's> Checker<'p, 's> {
         c.inferred.set(Some(provisional));
         let so_far = self.non_fixing_mapper_comparing(n, constraint, compare);
         let constraint = self.instantiate(constraint, so_far);
-        if let Some(inference) = inferred {
+        // An inference from only the contextual return type is still filtered in a recursive resolution of a call,
+        // whose result can become the type of the enclosing declaration.
+        if let Some(inference) = inferred
+            && (!n.no_constraint_checks || c.priority == PRIORITY_RETURN)
+        {
             let constraint_with_this = self.type_with_this_argument(constraint, inference);
             if !compare(self, inference, constraint_with_this)
                 && !self.satisfies_constraint_in_outer_context(n, inference, constraint, compare)
@@ -3302,13 +3289,70 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `inferFromIntraExpressionSites`
+    ///
+    /// An inference can ask for the return type of a function whose `this` this context types. That fixes type
+    /// parameters of this context, and infers from the same sites first, because the list is emptied after the loop.
+    /// So during the loop the context is back in its slot, where `with_inference_context` finds it.
     fn infer_from_intra_expression_sites(&mut self, n: &mut Inference) {
-        for (file, e, ty) in std::mem::take(&mut n.intra_expression_inference_sites) {
+        if n.intra_expression_inference_sites.is_empty() {
+            return;
+        }
+        cold_path();
+        let level = n.level;
+        let mut state = self.spare_inference();
+        state.params.clone_from(&n.params);
+        (state.candidates).resize_with(n.params.len(), Candidate::default);
+        (state.sig, state.source_outer_mapper) = (n.sig, n.source_outer_mapper);
+        (state.level, state.is_state_only) = (level, true);
+        let sites = n.intra_expression_inference_sites.clone();
+        self.swap_with_inference_context(level, n);
+        for (file, e, ty) in sites {
             if let Some(contextual_type) =
                 self.contextual_type(file, e, ContextFlags::NO_CONSTRAINTS)
             {
-                self.infer(n, ty, contextual_type, 0);
+                self.infer(&mut state, ty, contextual_type, 0);
             }
+        }
+        self.swap_with_inference_context(level, n);
+        n.intra_expression_inference_sites.clear();
+        state.reset_to_empty();
+        self.spare_inferences.push(state);
+    }
+
+    /// Swaps `n` with the context at `level` of `inference_contexts`. One of them is the placeholder of
+    /// `with_inference_context`. The `returnMapper` stays in the slot.
+    fn swap_with_inference_context(&mut self, level: usize, n: &mut Inference) {
+        if let Some(info) = self.inference_contexts.get_mut(level)
+            && let Some(context) = info.context.as_deref_mut()
+        {
+            std::mem::swap(context, n);
+            std::mem::swap(&mut context.return_context, &mut n.return_context);
+        }
+    }
+
+    /// Runs `f` with the `InferenceInfo`s in `n.candidates`. An `InferenceState` borrows them from its context.
+    #[inline]
+    fn with_candidates<R>(
+        &mut self,
+        n: &mut Inference,
+        f: impl FnOnce(&mut Self, &mut Inference) -> R,
+    ) -> R {
+        if !n.is_state_only {
+            return f(self, n);
+        }
+        cold_path();
+        self.swap_candidates_with_inference_context(n);
+        let result = f(self, n);
+        self.swap_candidates_with_inference_context(n);
+        result
+    }
+
+    fn swap_candidates_with_inference_context(&mut self, n: &mut Inference) {
+        if let Some(info) = self.inference_contexts.get_mut(n.level)
+            && let Some(context) = info.context.as_deref_mut()
+            && context.candidates.len() == n.candidates.len()
+        {
+            std::mem::swap(&mut context.candidates, &mut n.candidates);
         }
     }
 
@@ -3404,7 +3448,9 @@ impl<'p, 's> Checker<'p, 's> {
                     | Origin::EnumObject(symbol)
                     | Origin::Module(symbol)
                     | Origin::Namespace { module: symbol, .. } => {
-                        self.files().flags(symbol).intersects(generic_kinds)
+                        let files = self.files();
+                        files.flags(symbol).intersects(generic_kinds)
+                            && !files.is_module_wrapper_symbol(symbol)
                     }
                     Origin::GlobalThis => false,
                 };
@@ -3564,7 +3610,9 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::ReverseMapped { source, mapped, of } => {
                 left.extend([*source, *mapped, *of]);
             }
-            TypeData::Keyof(t) | TypeData::StringMapping { ty: t, .. } => left.push(*t),
+            TypeData::Keyof(t)
+            | TypeData::StringMapping { ty: t, .. }
+            | TypeData::Marker(Marker::Distributed(t)) => left.push(*t),
             _ => {}
         }
         while let Some(sig) = signatures.pop() {

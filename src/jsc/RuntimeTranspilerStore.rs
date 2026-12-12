@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_alloc::Arena;
 use bun_ast::ASTMemoryAllocator;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::analyze_transpiled_module;
 use bun_bundler::options::ModuleType;
@@ -625,8 +626,10 @@ impl TranspilerJob {
             replace_exports: Default::default(),
             dont_bundle_twice: true,
             allow_commonjs: true,
-            inject_jest_globals: transpiler.options.rewrite_jest_for_tests,
-            is_test_entry_point: false,
+            test_role: match transpiler.options.rewrite_jest_for_tests {
+                true => TestRunRole::Import,
+                false => TestRunRole::None,
+            },
             set_breakpoint_on_first_line: debugger()
                 .is_some_and(|d| d.set_breakpoint_on_first_line)
                 && is_main

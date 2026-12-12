@@ -196,9 +196,7 @@ pub mod Runtime {
         pub allow_runtime: bool,
         pub inlining: bool,
 
-        pub inject_jest_globals: bool,
-        /// True for a `bun test` test file or preload, but not for the modules they import.
-        pub is_test_entry_point: bool,
+        pub test_role: TestRunRole,
         /// Inject the globals from "vitest" instead of "bun:test".
         pub vitest_globals: bool,
         /// Bitset indexed like `Jest::GLOBALS`, set for the ones a script put on `globalThis` itself.
@@ -301,8 +299,7 @@ pub mod Runtime {
                 auto_import_jsx: false,
                 allow_runtime: true,
                 inlining: false,
-                inject_jest_globals: false,
-                is_test_entry_point: false,
+                test_role: TestRunRole::None,
                 vitest_globals: false,
                 own_test_globals: 0,
                 no_macros: false,
@@ -384,7 +381,7 @@ pub mod Runtime {
                 self.lower_using,
                 self.repl_mode,
                 self.ascii_only,
-                // `hash_test_features_for_runtime_transpiler` hashes `inject_jest_globals` and `vitest_globals`.
+                // `hash_test_features_for_runtime_transpiler` hashes `test_role.injects_globals()` and `vitest_globals`.
             ];
 
             // `[bool; N]` is N bytes of 0x00/0x01.
@@ -392,7 +389,7 @@ pub mod Runtime {
             hasher.update(&[self.react_compiler as u8]);
 
             // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
-            if self.is_test_entry_point {
+            if self.test_role == TestRunRole::EntryPoint {
                 hasher.update(&[b'e', u8::from(self.vitest_globals)]);
             }
 
@@ -421,7 +418,7 @@ pub mod Runtime {
         /// Only part of the cache key for a file with `P::uses_test_api`.
         pub(crate) fn hash_test_features_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
             hasher.update(&[
-                u8::from(self.inject_jest_globals),
+                u8::from(self.test_role.injects_globals()),
                 u8::from(self.vitest_globals),
             ]);
             hasher.update(&self.own_test_globals.to_le_bytes());
@@ -439,6 +436,7 @@ pub mod Runtime {
     // `bun_ast::runtime::{...}` are the same nominal types.
     pub(crate) use bun_ast::runtime::{
         Imports, ReactCompilerMode, ReplaceableExport, ReplaceableExportMap, ServerComponentsMode,
+        TestRunRole,
     };
 }
 pub type RuntimeFeatures = Runtime::Features;

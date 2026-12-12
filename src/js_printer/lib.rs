@@ -3975,7 +3975,7 @@ pub(crate) mod __gated_printer {
                 ExprData::EString(e) => {
                     // The `--no-bundle` data-loader path prints the TOML AST
                     // as-is; the bundler lowers these to a real call first.
-                    if let Some(kind) = e.toml_datetime {
+                    if let Some(kind) = e.toml_datetime() {
                         let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
                         if wrap {
                             self.print(b"(");

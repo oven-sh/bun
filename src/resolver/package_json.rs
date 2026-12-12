@@ -1079,7 +1079,7 @@ impl<'a> Visitor<'a> {
                 data: EntryData::Null,
             },
             js_ast::ExprData::EString(str) => {
-                debug_assert!(!str.is_utf16);
+                debug_assert!(!str.is_utf16());
                 Entry {
                     data: EntryData::String(Box::from(str.data.slice())),
                 }

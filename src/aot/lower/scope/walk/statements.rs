@@ -1,7 +1,7 @@
 use bun_sema::bind::{CommonJsVariable, Decl, ScopeId, SymbolId};
 use bun_sema::hir::{ExprKind, Flags, Span, StmtId, StmtKind, VarDeclId, VarKind};
 
-use super::{Access, Context, PatternRole, Task, WalkedLoop, WalkedTry, Walker};
+use super::{Access, Context, PatternRole, Runs, Task, WalkedLoop, WalkedTry, Walker};
 use crate::lower::scope::ScopeSlot;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,7 @@ impl Walker<'_, '_> {
         let outer_scope = bound.scope_of_stmt(statement);
         self.enter_scope(own_scope, context);
         if let StmtKind::Expr(expression) = hir[statement].kind
-            && !context.is_conditional
+            && context.runs == Runs::Always
             && let ExprKind::Call(call) = hir[expression].kind
             && matches!(hir[hir[call].callee].kind, ExprKind::Super)
         {
@@ -200,14 +200,14 @@ impl Walker<'_, '_> {
 
     fn push_loop_body(&mut self, body: StmtId, inner: Context) {
         self.push_statements([body], inner);
-        if let Some(index) = inner.enclosing_loop {
+        if let Runs::InLoop(index) = inner.runs {
             self.push_task(Task::EndLoop(index), inner);
         }
     }
 
     fn enter_loop(&mut self, statement: StmtId, boundary: ScopeId, outer: Context) -> Context {
         let index = self.walk.loops.len() as u32;
-        let around = outer.enclosing_loop;
+        let around = outer.runs.enclosing_loop();
         let entered_at = self.tick();
         self.walk.loops.push(WalkedLoop {
             statement,
@@ -220,9 +220,7 @@ impl Walker<'_, '_> {
             symbols_stored_within: Vec::new(),
         });
         let inner = Context {
-            enclosing_loop: Some(index),
-            is_repeated: true,
-            is_conditional: true,
+            runs: Runs::InLoop(index),
             ..outer
         };
         self.enter_scope(self.bound.own_scope(statement), inner);

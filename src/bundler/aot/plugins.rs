@@ -13,9 +13,9 @@ use crate::BundleV2;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, PluginHook, Resolve, ResolveOwner,
+    ResolveValue,
 };
-use crate::bundle_v2::bv2_impl::api::JSBundler::PluginHook;
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
 

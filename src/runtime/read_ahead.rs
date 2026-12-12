@@ -643,8 +643,7 @@ fn transpile(
         replace_exports: Default::default(),
         dont_bundle_twice: true,
         allow_commonjs: true,
-        inject_jest_globals: false,
-        is_test_entry_point: false,
+        test_role: bun_ast::runtime::TestRunRole::None,
         set_breakpoint_on_first_line: false,
         runtime_transpiler_cache: match RuntimeTranspilerCache::is_disabled() {
             true => None,

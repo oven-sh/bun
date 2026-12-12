@@ -39,14 +39,28 @@ impl WalkedFunctionId {
     }
 }
 
+/// When the closure of a function is made.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(in crate::lower) enum Made {
+    WhereDeclared,
+    AtFirstRead,
+    /// It is only called directly.
+    Never,
+}
+
+impl Made {
+    pub(in crate::lower) fn is_late(self) -> bool {
+        self != Made::WhereDeclared
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(in crate::lower) struct WalkedFunction {
     pub(in crate::lower) key: FunctionKey,
     pub(in crate::lower) creator: Option<WalkedFunctionId>,
     pub(in crate::lower) created_at: u32,
     pub(in crate::lower) hoisted_to: Option<ScopeId>,
-    pub(in crate::lower) is_made_late: bool,
-    pub(in crate::lower) is_only_called_directly: bool,
+    pub(in crate::lower) made: Made,
     pub(in crate::lower) is_laid_in_literal: bool,
 }
 
@@ -74,14 +88,30 @@ pub(super) struct EvalUse {
     pub(super) time: u32,
 }
 
+/// How often a place runs for one run of its function.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Runs {
+    Always,
+    Conditionally,
+    InLoop(u32),
+}
+
+impl Runs {
+    fn enclosing_loop(self) -> Option<u32> {
+        match self {
+            Runs::Always | Runs::Conditionally => None,
+            Runs::InLoop(index) => Some(index),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(super) struct DeclarationRead {
     pub(super) symbol: SymbolId,
     pub(super) function: FnId,
     pub(super) owner: WalkedFunctionId,
     pub(super) reader: WalkedFunctionId,
-    pub(super) enclosing_loop: Option<u32>,
-    pub(super) is_conditional: bool,
+    pub(super) runs: Runs,
     pub(super) time: u32,
 }
 
@@ -176,16 +206,18 @@ enum Task {
 struct Context {
     function: WalkedFunctionId,
     lexical_scope: ScopeId,
-    enclosing_loop: Option<u32>,
+    runs: Runs,
     enclosing_try: Option<u32>,
-    is_repeated: bool,
-    is_conditional: bool,
+    is_in_closure: bool,
 }
 
 impl Context {
     fn conditional(self) -> Context {
         Context {
-            is_conditional: true,
+            runs: match self.runs {
+                Runs::Always | Runs::Conditionally => Runs::Conditionally,
+                Runs::InLoop(index) => Runs::InLoop(index),
+            },
             ..self
         }
     }

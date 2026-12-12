@@ -4,7 +4,7 @@ use bun_sema::hir::{ExprId, Flags, FnBody, FnId, FnKind, StmtId};
 use smallvec::SmallVec;
 
 use super::{
-    Access, Context, EvalUse, Initialization, PatternRole, Task, WalkedFunctionId, Walker,
+    Access, Context, EvalUse, Initialization, PatternRole, Runs, Task, WalkedFunctionId, Walker,
 };
 use crate::ir::{ClassSlot, FunctionKey};
 use crate::lower::parameters::parameter_symbols;
@@ -245,7 +245,7 @@ impl Walker<'_, '_> {
             .evals_under_names_of_file
             .push(under_names_of_file);
         let is_repeated_or_guarded =
-            context.enclosing_try.is_some() || context.enclosing_loop.is_some();
+            context.enclosing_try.is_some() || matches!(context.runs, Runs::InLoop(_));
         if is_repeated_or_guarded && context.function == WalkedFunctionId::MODULE_BODY {
             for symbol in bound.ids(eval.names_of_file()) {
                 self.record_store(context, BindingRef::Symbol(symbol));

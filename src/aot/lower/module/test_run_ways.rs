@@ -59,7 +59,7 @@ pub(super) enum Step {
 
 /// Whether the file or one of its mocks may have the name.
 fn may_have_name(modules: &ModuleGraph, file: FileId, name: Atom) -> bool {
-    let is_dynamic = |request: &ModuleRequest| request.is_dynamic_star_export;
+    let is_dynamic = ModuleRequest::is_dynamic_star_export;
     let Some(of_mocks) = modules.names_of_mocks(file) else {
         return true;
     };
@@ -81,7 +81,7 @@ struct PlacesOfStars {
 
 impl PlacesOfStars {
     fn add(&mut self, modules: &ModuleGraph, place: u32, target: ModuleRef) {
-        let is_dynamic = |request: &ModuleRequest| request.is_dynamic_star_export;
+        let is_dynamic = ModuleRequest::is_dynamic_star_export;
         let next = match target {
             ModuleRef::File(next)
                 if (!modules.holds_mock_in_variable(next)
@@ -193,7 +193,7 @@ impl KeptBetweenWays {
     }
 
     fn stars_that_bring(&mut self, modules: &ModuleGraph, file: FileId) -> &StarsThatBring {
-        let is_dynamic = |request: &ModuleRequest| request.is_dynamic_star_export;
+        let is_dynamic = ModuleRequest::is_dynamic_star_export;
         self.stars_that_bring.entry(file).or_insert_with(|| {
             let mut stars = StarsThatBring {
                 has_dynamic_star: modules.requests(file).iter().any(is_dynamic),
@@ -215,9 +215,7 @@ impl KeptBetweenWays {
         let written = self.stars_as_written.entry(file).or_insert_with(|| {
             let requests = modules.in_order_of_stars(ModuleRef::File(file), modules.requests(file));
             let stars = requests.iter().copied();
-            let stars: Vec<ModuleRequest> = stars
-                .filter(|it| it.is_star_export || it.is_dynamic_star_export)
-                .collect();
+            let stars: Vec<ModuleRequest> = stars.filter(|it| it.is_star_export()).collect();
             let mut places = PlacesOfStars::default();
             for (place, star) in (0..).zip(&stars) {
                 places.add(modules, place, star.target);
@@ -565,7 +563,7 @@ impl<'a> WayToDeclaration<'a> {
             return (is_found || rings_met != self.rings_met).then_some(is_found);
         }
         let mut requests = self.modules.requests(file).iter();
-        if requests.any(|request| request.is_dynamic_star_export) {
+        if requests.any(ModuleRequest::is_dynamic_star_export) {
             return Some(self.ask_stars_as_written(file, name));
         }
         let rings_met = self.rings_met;
@@ -575,13 +573,11 @@ impl<'a> WayToDeclaration<'a> {
     }
 
     fn ask_stars(&mut self, file: FileId, name: Atom) -> bool {
-        self.ask_stars_that(file, name, |request| request.is_dynamic_star_export)
+        self.ask_stars_that(file, name, ModuleRequest::is_dynamic_star_export)
     }
 
     fn ask_stars_as_written(&mut self, file: FileId, name: Atom) -> bool {
-        self.ask_stars_that(file, name, |request| {
-            request.is_star_export || request.is_dynamic_star_export
-        })
+        self.ask_stars_that(file, name, ModuleRequest::is_star_export)
     }
 
     fn ask_stars_that(

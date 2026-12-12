@@ -5,7 +5,7 @@ use super::ModuleRef;
 use super::bindings::{
     AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportUse, Holder,
     ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer,
-    SpelledModule, SyntheticExport, SyntheticExportId,
+    SpelledModule, StarExport, SyntheticExport, SyntheticExportId,
 };
 use super::commonjs_exports::CommonJsExports;
 use super::compare_code_units;
@@ -16,7 +16,7 @@ use super::instances::InstanceLayout;
 use super::interop::{Interop, ModuleKind};
 use super::known_members::list_data_linked_by_names_alone;
 use super::order::SiteKey;
-use super::plan::{Member, Plan, StoredSite};
+use super::plan::{Member, Plan, PlanStage, StoredSite};
 use super::unread_exports::remove_unread_data_exports;
 use super::wrapped::WrappedModules;
 use crate::builtins::RuntimeModule;
@@ -365,7 +365,7 @@ impl ModuleGraph {
 
     pub fn holders(&self, file: FileId) -> &[Holder] {
         debug_assert!(
-            self.plan.are_holders_settled,
+            self.plan.stage != PlanStage::Open,
             "a shape has changed since the holders were settled"
         );
         &self.row(file).holders
@@ -449,7 +449,7 @@ impl ModuleGraph {
             let index = self.row_by_file[importer.idx()].expect("an importer has a row");
             let requests = &mut self.rows[index as usize].requests;
             let is_asked = |request: &ModuleRequest| {
-                request.target == target && request.kind == ModuleRequestKind::Import
+                request.target == target && request.kind() == ModuleRequestKind::Import
             };
             if !requests.iter().any(is_asked) {
                 requests.push(ModuleRequest::import(target));
@@ -486,7 +486,7 @@ impl ModuleGraph {
             };
             let imports = requests
                 .iter()
-                .filter(|it| it.kind == ModuleRequestKind::Import);
+                .filter(|it| it.kind() == ModuleRequestKind::Import);
             imported[importer as usize].extend(imports.filter_map(
                 |request| match request.target {
                     ModuleRef::File(target) => row_of(target),
@@ -533,7 +533,7 @@ impl ModuleGraph {
         };
         let imports = |file: FileId| {
             let requests = self.requests(file).iter();
-            requests.filter(|request| request.kind == ModuleRequestKind::Import)
+            requests.filter(|request| request.kind() == ModuleRequestKind::Import)
         };
         let edges: Vec<Vec<u32>> = files
             .iter()
@@ -568,8 +568,7 @@ impl ModuleGraph {
                         None => match request.target {
                             ModuleRef::External { importer, .. } if is_left_out(importer) => {}
                             _ if met.insert(request.target) => found.push(ModuleRequest {
-                                is_star_export: false,
-                                is_dynamic_star_export: false,
+                                star_export: StarExport::None,
                                 star_place: NO_STAR_PLACE,
                                 ..*request
                             }),
@@ -587,7 +586,7 @@ impl ModuleGraph {
         let is_left_out = |file: FileId| left_out_files.binary_search(&file).is_ok();
         let passed_on_by = self.find_forwarded_requests(left_out_files);
         let key_of = |request: &ModuleRequest| {
-            let kind = core::mem::discriminant(&request.kind);
+            let kind = core::mem::discriminant(&request.form);
             (request.target, kind)
         };
         let mut lists = Vec::with_capacity(self.rows.len() + self.plan.inner_requests.len());
@@ -599,7 +598,7 @@ impl ModuleGraph {
             for &request in written {
                 match request.target {
                     ModuleRef::File(target) | ModuleRef::Inner { file: target, .. }
-                        if is_left_out(target) && request.kind == ModuleRequestKind::Require =>
+                        if is_left_out(target) && request.kind() == ModuleRequestKind::Require =>
                     {
                         continue;
                     }
@@ -633,9 +632,8 @@ impl ModuleGraph {
                 match places.get(&key_of(&request)) {
                     Some(&place) => {
                         let earlier = &mut passed_on[place];
-                        earlier.is_star_export |= request.is_star_export;
+                        earlier.star_export = earlier.star_export.max(request.star_export);
                         earlier.star_place = earlier.star_place.min(request.star_place);
-                        earlier.is_dynamic_star_export |= request.is_dynamic_star_export;
                     }
                     None => {
                         places.insert(key_of(&request), passed_on.len());
@@ -806,7 +804,7 @@ impl ModuleGraph {
             let mut names = Vec::new();
             for request in &row.requests {
                 if let ModuleRef::File(star) = request.target
-                    && request.is_dynamic_star_export
+                    && request.is_dynamic_star_export()
                     && self.has_dynamic_names(star)
                     && self.row(star).interop.has_export_table()
                 {

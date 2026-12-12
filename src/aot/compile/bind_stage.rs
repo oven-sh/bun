@@ -83,7 +83,7 @@ fn finish_modules(graph: &mut ModuleGraph, reached: &ReachedModules, left_out_fi
     };
     let keeps = |referrer: ModuleRef, request: &ModuleRequest| {
         let is_needed = matches!(
-            (referrer, request.target, request.kind),
+            (referrer, request.target, request.kind()),
             (ModuleRef::File(importer), ModuleRef::File(target), ModuleRequestKind::Import)
                 if needed.contains(&(importer, target))
         );

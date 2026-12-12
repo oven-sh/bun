@@ -163,15 +163,25 @@ impl RequiredName {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum StarExport {
+    None,
+    Static,
+    Dynamic,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RequestForm {
+    Import { is_hoisted: bool },
+    Require { completes: bool },
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ModuleRequest {
     pub target: ModuleRef,
     pub phase: ImportPhase,
-    pub is_star_export: bool,
-    pub is_dynamic_star_export: bool,
-    pub kind: ModuleRequestKind,
-    pub completes: bool,
-    pub is_hoisted: bool,
+    pub star_export: StarExport,
+    pub form: RequestForm,
     pub star_place: u32,
 }
 
@@ -194,8 +204,7 @@ pub(super) fn list_in_order_of_stars(requests: &[ModuleRequest]) -> Vec<ModuleRe
         is_mentioned[rank] = true;
         if rank != next {
             listed.push(ModuleRequest {
-                is_star_export: false,
-                is_dynamic_star_export: false,
+                star_export: StarExport::None,
                 star_place: NO_STAR_PLACE,
                 ..*request
             });
@@ -214,28 +223,39 @@ impl ModuleRequest {
         ModuleRequest {
             target,
             phase: ImportPhase::Evaluation,
-            is_star_export: false,
-            is_dynamic_star_export: false,
-            kind: ModuleRequestKind::Import,
-            completes: true,
-            is_hoisted: false,
+            star_export: StarExport::None,
+            form: RequestForm::Import { is_hoisted: false },
             star_place: NO_STAR_PLACE,
         }
     }
 
     pub fn hoisted_import(target: ModuleRef) -> ModuleRequest {
         ModuleRequest {
-            is_hoisted: true,
+            form: RequestForm::Import { is_hoisted: true },
             ..ModuleRequest::import(target)
         }
     }
 
     pub fn require(target: ModuleRef, completes: bool) -> ModuleRequest {
         ModuleRequest {
-            kind: ModuleRequestKind::Require,
-            completes,
+            form: RequestForm::Require { completes },
             ..ModuleRequest::import(target)
         }
+    }
+
+    pub fn kind(&self) -> ModuleRequestKind {
+        match self.form {
+            RequestForm::Import { .. } => ModuleRequestKind::Import,
+            RequestForm::Require { .. } => ModuleRequestKind::Require,
+        }
+    }
+
+    pub fn is_star_export(&self) -> bool {
+        self.star_export != StarExport::None
+    }
+
+    pub fn is_dynamic_star_export(&self) -> bool {
+        self.star_export == StarExport::Dynamic
     }
 }
 

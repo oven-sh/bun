@@ -32,7 +32,7 @@ use bun_paths::{Path, portable};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
-use bun_zip::{CodePage, Compression, DosTime, Problem, Source as _};
+use bun_zip::{CodePage, Compression, DosTime, EntryKind, Problem, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
 
@@ -1455,7 +1455,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
         let path = bun_archive::display_path(entry)?;
         if let Some(globs) = globs {
             // All that `extract()` selects, and what is asked for by its key.
-            let destination = extract::destination_of(&path, false)?;
+            let destination = extract::destination_of(&path, EntryKind::File)?;
             let verdict = match destination.map(|it| judge(globs, &it)) {
                 None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
                 Some(verdict) => verdict,
@@ -1753,15 +1753,21 @@ impl Task {
             }
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
-            Format::Zip => match extract::destination_of(name, pack::is_directory(name)) {
-                Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
-                _ => true,
-            },
+            Format::Zip => {
+                let kind = match pack::is_directory(name) {
+                    true => EntryKind::Directory,
+                    false => EntryKind::File,
+                };
+                match extract::destination_of(name, kind) {
+                    Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
+                    _ => true,
+                }
+            }
             Format::Tar => {
                 // Any other name can read back in another form.
                 let is_plain = name.is_ascii()
                     && !strings::contains_char(name, 0)
-                    && extract::destination_of(name, false)
+                    && extract::destination_of(name, EntryKind::File)
                         .is_ok_and(|it| it.as_deref() == Some(name));
                 !is_plain || match_glob_patterns(globs, name)
             }

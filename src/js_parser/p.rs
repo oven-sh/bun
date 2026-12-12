@@ -4180,7 +4180,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let alias: &'a [u8] = item.alias.slice();
             self.check_for_non_bmp_code_point(item.alias_loc, alias);
 
-            if self.options.features.inject_jest_globals
+            if self.options.features.test_role.injects_globals()
                 && path.text == b"vitest"
                 && let Some(name) = crate::parser::ChaiImports::name(alias)
             {
@@ -4281,7 +4281,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.validate_and_set_import_type(&path, &mut stmt)?;
         }
 
-        if self.options.features.inject_jest_globals && is_test_module(path.text) {
+        if self.options.features.test_role.injects_globals() && is_test_module(path.text) {
             for item in stmt.items.iter() {
                 if let Some(api) = MockApi::from_export_name(item.alias.slice()) {
                     self.imported_mock_apis.insert(item.name.ref_, api);
@@ -4963,7 +4963,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let inner_index = self.allocated_names.len();
             debug_assert!(inner_index <= u32::MAX as usize);
             self.allocated_names.push(name);
-            Ref::init(inner_index as u32, self.source.index.0, false)
+            Ref::new(
+                inner_index as u32,
+                self.source.index.0,
+                js_ast::base::RefTag::AllocatedName,
+            )
         }
     }
 

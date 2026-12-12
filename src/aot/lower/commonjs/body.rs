@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use super::variables::{BodyForm, WRAPPER_PARAMETERS, emit_entry_value};
 use crate::builtins::resolve::reads_what_wrapper_hands_in;
-use crate::ir::generated::{ECMAMode, Function, FunctionFlags, FunctionKind, FunctionSyntax};
+use crate::ir::generated::{Function, FunctionFlags, FunctionKind, FunctionSyntax};
 use crate::ir::{
     DeclaredType, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId, VariableKey,
 };
@@ -280,17 +280,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .modules
             .wrapped()
             .module_object(self.file.file);
-        let Some((form, mark)) = form.and_then(|form| Some((form, form.mark?))) else {
+        let Some((mark, mode)) = form.and_then(|form| form.mark) else {
             return;
         };
         let Some(variable) = self.file.ensure_whole_exports_variable(module) else {
             return;
         };
         let object = self.builder.get_module_variable(variable);
-        let mode = match form.is_mark_strict {
-            true => ECMAMode::Strict,
-            false => ECMAMode::Sloppy,
-        };
         let name = PropertyName::Constant(self.file.name_key(mark));
         let value = self.builder.boolean(true);
         self.emit_set_in_mode(object, name, value, mode);

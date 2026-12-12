@@ -1,6 +1,6 @@
 use super::{
     BindInput, ExportBinding, ImportPhase, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest,
-    bind_modules,
+    RequestForm, bind_modules,
 };
 use crate::compile::testing::{
     default_settings, with_bind_input, with_bind_input_of_test_files, with_runtime_bind_input,
@@ -125,21 +125,21 @@ pub(crate) fn describe_requests_of(
 fn describe_request(input: &BindInput<'_, '_>, request: ModuleRequest) -> String {
     let target = describe_module_ref(input, request.target);
     let mut line = format!("request {target}");
-    match request.kind {
+    match request.kind() {
         ModuleRequestKind::Import => {}
         ModuleRequestKind::Require => line.push_str(" require"),
     }
-    if !request.completes {
+    if let RequestForm::Require { completes: false } = request.form {
         line.push_str(" may-be-half-done");
     }
     match request.phase {
         ImportPhase::Evaluation => {}
         ImportPhase::Defer => line.push_str(" defer"),
     }
-    if request.is_dynamic_star_export {
+    if request.is_dynamic_star_export() {
         line.push_str(" dynamic-star");
     }
-    if request.is_hoisted {
+    if let RequestForm::Import { is_hoisted: true } = request.form {
         line.push_str(" hoisted");
     }
     line

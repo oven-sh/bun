@@ -63,8 +63,8 @@ pub const fn decode_lenient_len(source_len: usize) -> usize {
 /// bytes are skipped, and decoding stops at the first `'='`. Invalid input
 /// never fails — as much data as possible is decoded.
 ///
-/// Like Node.js, strictly valid input for the requested alphabet
-/// (`is_urlsafe`) is decoded with simdutf's fastest kernel; everything else is
+/// Like Node.js, strictly valid input for the requested
+/// `alphabet` is decoded with simdutf's fastest kernel; everything else is
 /// decoded with simdutf's `base64_default_or_url_accept_garbage` mode.
 ///
 /// Returns the number of bytes written to `destination`.

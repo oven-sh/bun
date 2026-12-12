@@ -2,7 +2,8 @@ use super::bindings::{
     AccessedModule, AnswerMember, CopiedExports, Holder, ImportBinding, ShownNames,
 };
 use super::imports::{
-    FileBinder, NamedMember, PendingBinding, find_names_spied_on, may_be_stored_on_object,
+    FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on,
+    may_be_stored_on_object,
 };
 use super::interop::{ImportPhase, ModuleKind};
 use super::order::{PlannedSite, SiteKey, SitePosition};
@@ -31,17 +32,20 @@ struct Root {
     holder: Option<u32>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum CopyKind {
+    Marked,
+    Unmarked,
+    Star,
+    DefaultAlone,
+}
+
 #[derive(Copy, Clone)]
 pub(super) enum StandsFor {
     ImportedNamespace(ModuleRef),
     RequiredNamespace(ModuleRef),
     Exports(ModuleRef),
-    Copy {
-        module: ModuleRef,
-        has_marker: bool,
-        is_star: bool,
-        has_default_alone: bool,
-    },
+    Copy { module: ModuleRef, kind: CopyKind },
 }
 
 impl StandsFor {
@@ -108,11 +112,11 @@ impl FileBinder<'_, '_> {
         if getters.is_empty() {
             return;
         }
-        let (is_any_name_spied_on, names_spied_on) =
-            (context.names_spied_on).get_or_init(|| find_names_spied_on(context));
-        if *is_any_name_spied_on {
+        let SpiedNames::Listed(names_spied_on) =
+            (context.names_spied_on).get_or_init(|| find_names_spied_on(context))
+        else {
             return;
-        }
+        };
         let names = self.imports.bindings.iter();
         let imported: FxHashSet<SymbolId> = names.map(|&(symbol, _)| symbol).collect();
         for reference in (0..hir.exprs.len() as u32).map(ExprId) {
@@ -692,11 +696,18 @@ impl FileBinder<'_, '_> {
         if site.evaluates {
             self.imports.unread_sites.push((call, false));
         }
+        let kind = if copy.has_marker {
+            CopyKind::Marked
+        } else if copy.passes_marked_answer_on {
+            CopyKind::Star
+        } else if copy.wraps_unmarked_answer {
+            CopyKind::DefaultAlone
+        } else {
+            CopyKind::Unmarked
+        };
         let stands_for = StandsFor::Copy {
             module: site.target,
-            has_marker: copy.has_marker,
-            is_star: copy.passes_marked_answer_on,
-            has_default_alone: copy.wraps_unmarked_answer,
+            kind,
         };
         add_holder(roots, holders, symbol, call, view, stands_for, Some(copy));
         true
@@ -913,7 +924,7 @@ impl FileBinder<'_, '_> {
         member: ExprId,
         name: Atom,
         module: ModuleRef,
-        is_star: bool,
+        kind: CopyKind,
     ) -> Option<bool> {
         let (hir, bound) = (self.hir, self.bound);
         let Binding::Symbol(holder) = bound.binding(hir.skip_type_assertions(holder)) else {
@@ -921,7 +932,7 @@ impl FileBinder<'_, '_> {
         };
         let is_called = is_callee(hir, bound, member);
         if name == known::default {
-            if is_star || is_called {
+            if kind == CopyKind::Star || is_called {
                 return None;
             }
             let whole = AnswerMember { holder, name: None };
@@ -943,7 +954,7 @@ impl FileBinder<'_, '_> {
         if is_called {
             self.imports.copies_called_through.push(holder);
         }
-        Some(is_star || matches!(module, ModuleRef::Runtime(_)))
+        Some(kind == CopyKind::Star || matches!(module, ModuleRef::Runtime(_)))
     }
 
     fn find_holder_declared_by(&self, declaration: VarDeclId) -> Option<SymbolId> {
@@ -1073,19 +1084,21 @@ impl FileBinder<'_, '_> {
         }
         match stands_for {
             StandsFor::Copy {
-                has_default_alone: true,
+                kind: CopyKind::DefaultAlone,
                 ..
             } if name != known::default => return None,
             StandsFor::Copy {
-                has_marker: false,
-                is_star,
+                kind: kind @ (CopyKind::Unmarked | CopyKind::Star | CopyKind::DefaultAlone),
                 ..
             } => {
-                if self.bind_member_of_answer(reference, member, name, module, is_star)? {
+                if self.bind_member_of_answer(reference, member, name, module, kind)? {
                     return Some((member, None));
                 }
             }
-            StandsFor::Copy { .. } => {
+            StandsFor::Copy {
+                kind: CopyKind::Marked,
+                ..
+            } => {
                 if is_callee(hir, bound, member)
                     && let Binding::Symbol(holder) =
                         bound.binding(hir.skip_type_assertions(reference))

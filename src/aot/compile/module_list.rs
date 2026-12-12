@@ -314,7 +314,7 @@ impl Collector<'_, '_> {
             return;
         }
         for request in self.graph.requests(file) {
-            let kind = match request.kind {
+            let kind = match request.kind() {
                 ModuleRequestKind::Import => ImportKind::Stmt,
                 ModuleRequestKind::Require => ImportKind::Require,
             };

@@ -418,8 +418,7 @@ fn provider_summary(provider: Resolution) -> Summary {
 fn required(resolution: Resolution, (module, name): NodeKey) -> ResolvedName {
     ResolvedName {
         resolution,
-        required_name: Some(RequiredName::new(ModuleRef::File(module), name)),
-        is_compared_only_with_mocks: false,
+        requirement: Requirement::Name(RequiredName::new(ModuleRef::File(module), name)),
     }
 }
 
@@ -797,7 +796,7 @@ fn names_of_commonjs_file_resolve_at_run_time() {
         assert!(tables.names(legacy).is_empty());
         for name in [input.files.atoms.intern(b"x"), known::default] {
             let expected = ResolvedName::new(Resolution::Synthetic { module, name });
-            assert_eq!(expected.required_name, None);
+            assert_eq!(expected.required_name(), None);
             assert_eq!(tables.resolve(modules, legacy, name), expected);
             assert_eq!(tables.resolve_in(modules, module, name), expected);
         }
@@ -856,7 +855,7 @@ fn name_of_uncompiled_code_is_live() {
             let resolved = tables.resolve_in(modules, module, name);
             assert_eq!(resolved.resolution, Resolution::LiveName { module, name });
             assert_eq!(
-                resolved.required_name,
+                resolved.required_name(),
                 Some(RequiredName::new(module, name))
             );
             assert!(!resolved.can_be_ambiguous());
@@ -957,7 +956,7 @@ fn host_value_names_are_synthetic() {
         let name = input.files.atoms.intern(b"x");
         let resolved = tables.resolve_in(modules, module, name);
         assert_eq!(resolved.resolution, Resolution::Synthetic { module, name });
-        assert_eq!(resolved.required_name, None);
+        assert_eq!(resolved.required_name(), None);
     });
 }
 
@@ -1121,9 +1120,12 @@ fn binding_beside_provider_is_compared_at_run_time() {
         })
     };
     let joined = binding.join(of_mock, inner_key).resolve();
-    assert!(joined.is_compared_only_with_mocks);
+    assert!(matches!(joined.requirement, Requirement::NameOfMocks(_)));
     let joined = binding.join(of_mock, inner_key).join(first, outer_key);
-    assert!(!joined.resolve().is_compared_only_with_mocks);
+    assert!(!matches!(
+        joined.resolve().requirement,
+        Requirement::NameOfMocks(_)
+    ));
 }
 
 #[test]

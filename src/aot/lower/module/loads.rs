@@ -1826,8 +1826,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn emit_require_of_candidate(&mut self, module: ModuleRef, specifier: StringId) -> ValueId {
         let referrer = self.current_module();
         let mut requests = self.file.inputs.modules.requests_of(referrer).iter();
-        let is_evaluated = requests
-            .any(|request| request.kind == ModuleRequestKind::Require && request.target == module);
+        let is_evaluated = requests.any(|request| {
+            request.kind() == ModuleRequestKind::Require && request.target == module
+        });
         if !is_evaluated || self.may_load_again(module) {
             return self.emit_require_module(module, specifier);
         }

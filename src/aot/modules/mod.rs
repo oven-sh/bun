@@ -41,7 +41,8 @@ mod written_descriptor;
 pub use bindings::{
     AccessedModule, AnswerMember, Candidates, CopiedExports, ExportBinding, ExportLookup,
     ExportStatement, ExportUse, Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE,
-    RequiredName, ShownNames, SiteAnswer, SpelledModule, SyntheticExport, SyntheticExportId,
+    RequestForm, RequiredName, ShownNames, SiteAnswer, SpelledModule, StarExport, SyntheticExport,
+    SyntheticExportId,
 };
 pub use bun_core::strings::order_utf16 as compare_code_units;
 pub use commonjs_exports::CommonJsExports;

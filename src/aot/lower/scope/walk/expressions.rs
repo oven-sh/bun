@@ -13,7 +13,8 @@ use smallvec::SmallVec;
 
 use super::walker::bindings_of;
 use super::{
-    Access, ArgumentRead, Context, DeclarationRead, PatternRole, Task, WalkedFunctionId, Walker,
+    Access, ArgumentRead, Context, DeclarationRead, PatternRole, Runs, Task, WalkedFunctionId,
+    Walker,
 };
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, Scope};
@@ -122,7 +123,7 @@ impl Walker<'_, '_> {
                 self.push_operands_of_store([target, value], context);
             }
             ExprKind::Fn(function) => {
-                if !context.is_conditional {
+                if context.runs == Runs::Always {
                     self.walk
                         .makers_of_closures_in_every_run
                         .push(context.function);
@@ -233,15 +234,11 @@ impl Walker<'_, '_> {
             self.walk.last_store_times[symbol.idx()] = u32::MAX;
             self.pending_stores.push(symbol);
         }
-        self.record_binding_use(
-            context,
-            binding,
-            if is_store {
-                Access::Store
-            } else {
-                Access::Read
-            },
-        );
+        let access = match is_store {
+            true => Access::Store,
+            false => Access::Read,
+        };
+        self.record_binding_use(context, binding, access);
         if let Some(variable) = self.find_value_of_run_behind(identifier, binding) {
             self.record_binding_use(context, Binding::CommonJs(variable), Access::Read);
         }
@@ -328,12 +325,10 @@ impl Walker<'_, '_> {
                         function,
                         owner,
                         reader: context.function,
-                        enclosing_loop: context.enclosing_loop,
-                        is_conditional: context.is_conditional || context.enclosing_loop.is_some(),
+                        runs: context.runs,
                         time,
                     });
-                    let is_made_at_entry =
-                        !context.is_conditional || context.enclosing_loop.is_some();
+                    let is_made_at_entry = context.runs != Runs::Conditionally;
                     if is_made_at_entry && owner == context.function {
                         self.walk.declarations_read_by_every_run.push(symbol);
                         self.walk.makers_of_closures_in_every_run.push(owner);

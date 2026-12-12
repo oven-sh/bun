@@ -34,6 +34,7 @@ use bun_jsc::{
 
 use bun_ast::ImportKind;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_bundler::options::{self, ModuleType};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
@@ -2066,8 +2067,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
-                    inject_jest_globals: options.rewrite_jest_for_tests,
-                    is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
+                    test_role: if !options.rewrite_jest_for_tests {
+                        TestRunRole::None
+                    } else if is_main || is_preload {
+                        TestRunRole::EntryPoint
+                    } else {
+                        TestRunRole::Import
+                    },
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,

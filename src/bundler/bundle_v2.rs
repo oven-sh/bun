@@ -384,7 +384,6 @@ pub mod bv2_impl {
     use crate::Index;
     use crate::JSAst;
     use crate::bun_fs as Fs;
-    use crate::bundle_v2::bv2_impl::api::JSBundler::PluginHook;
     use crate::options_impl::TargetExt;
     use crate::transpiler::Transpiler;
 
@@ -770,7 +769,7 @@ pub mod bv2_impl {
         }
     }
     use self::api as jsc_api;
-    use self::api::JSBundler::{LoadAnswered, ResolveAnswered};
+    use self::api::JSBundler::{LoadAnswered, PluginHook, ResolveAnswered};
 
     /// CYCLEBREAK(b0) TYPE_ONLY: data-only halves of `jsc::api::JSBundler` and
     /// `jsc::api::BuildArtifact` that the bundler reads/constructs without touching

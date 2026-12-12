@@ -4,7 +4,7 @@ use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::{Capture, CaptureInput, CaptureList, CapturePlan, CapturedBinding};
-use crate::lower::scope::{BindingRef, Initialization, WalkedFunction, WalkedFunctionId};
+use crate::lower::scope::{BindingRef, Initialization, Made, WalkedFunction, WalkedFunctionId};
 
 type OwnedEnvironment = (ScopeId, WalkedFunctionId);
 
@@ -113,7 +113,7 @@ fn find_bindings_read_in_held_scopes(
     let mut sibling_functions = Vec::new();
     let mut copied_beside_scope = Vec::new();
     let lists = input.functions.iter().zip(&plan.captures);
-    for (function, list) in lists.filter(|(function, _)| !function.is_only_called_directly) {
+    for (function, list) in lists.filter(|(function, _)| function.made != Made::Never) {
         let number_of_scopes =
             list.partition_point(|capture| matches!(capture, Capture::Environment(_)));
         let (scopes, values) = list.split_at(number_of_scopes);
@@ -254,7 +254,7 @@ pub(in crate::lower) fn is_initialized_before(
         below_owner = creator;
     }
     let started = &functions[below_owner.index()];
-    if started.is_made_late && started.creator == Some(binding.owner) {
+    if started.made.is_late() && started.creator == Some(binding.owner) {
         return initialization.precedes_hoisted_functions
             || started.created_at > initialization.time;
     }
@@ -330,7 +330,7 @@ fn list_captures(
             false => captures.push(Capture::Environment(captured.scope)),
         }
     }
-    let is_made_as_closure = !input.functions[function.index()].is_only_called_directly;
+    let is_made_as_closure = input.functions[function.index()].made != Made::Never;
     let number_of_scopes = captures.len();
     for &(binding, scope) in copied.iter() {
         let is_read_in_scope = is_made_as_closure

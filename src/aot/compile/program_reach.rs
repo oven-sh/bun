@@ -1676,7 +1676,7 @@ impl<'a, 's> FileScan<'a, 's> {
         let keeps_every_file = with_kept_imports.binary_search(&self.file).is_ok()
             || graph.load_failure(self.file).is_some();
         for request in graph.requests(self.file) {
-            if request.kind == ModuleRequestKind::Require {
+            if request.kind() == ModuleRequestKind::Require {
                 continue;
             }
             if request.phase == ImportPhase::Defer {
@@ -3307,7 +3307,7 @@ impl Reacher<'_, '_, '_> {
         let mut is_led_by_statement = find_exporter(exporters, importer).is_some();
         let requests = graph.requests(importer);
         let mut reach = |request: &ModuleRequest, exporter: Exporter| {
-            is_led_by_statement |= request.kind == ModuleRequestKind::Import;
+            is_led_by_statement |= request.kind() == ModuleRequestKind::Import;
             let target = exporter.file;
             if !exporter.is_by_star
                 || !graph.has_no_side_effects(target)
@@ -3362,7 +3362,7 @@ impl Reacher<'_, '_, '_> {
     fn reach_imports_of_skipped_file(&mut self, file: FileId) {
         let graph = self.walk.input.graph;
         for request in graph.requests(file) {
-            if request.kind != ModuleRequestKind::Require
+            if request.kind() != ModuleRequestKind::Require
                 && runs_when_imported(graph, request.target)
             {
                 self.evaluate(request.target);
@@ -3704,7 +3704,7 @@ impl Reacher<'_, '_, '_> {
                     && walk.names_asked_of_stars.insert((file, name))
                 {
                     let stars = graph.requests(file).iter();
-                    for star in stars.filter(|it| it.is_dynamic_star_export) {
+                    for star in stars.filter(|it| it.is_dynamic_star_export()) {
                         self.reach_export(star.target, name);
                     }
                 }
@@ -3768,7 +3768,7 @@ impl Reacher<'_, '_, '_> {
             self.reach_export_binding(export.binding);
         }
         for request in graph.requests(file) {
-            if request.is_dynamic_star_export {
+            if request.is_dynamic_star_export() {
                 self.reach_every_export(request.target);
             }
         }
@@ -4349,7 +4349,7 @@ fn find_who_hands_on_what(
         for (taker, _) in scanned_files.filter(|(_, units)| units.is_some()) {
             for request in input.graph.requests(taker) {
                 if let ModuleRef::File(target) | ModuleRef::Facade(target) = request.target
-                    && request.is_dynamic_star_export
+                    && request.is_dynamic_star_export()
                 {
                     takers_by_star.entry(target).or_default().push(taker);
                 }
@@ -4502,7 +4502,7 @@ impl ReachedModules {
     }
 
     pub(crate) fn keeps_request(&self, referrer: ModuleRef, request: &ModuleRequest) -> bool {
-        if request.kind == ModuleRequestKind::Require {
+        if request.kind() == ModuleRequestKind::Require {
             return self.required.contains(&(referrer, request.target));
         }
         if let ModuleRef::File(importer) = referrer
@@ -4515,7 +4515,7 @@ impl ReachedModules {
         else {
             return true;
         };
-        request.is_dynamic_star_export
+        request.is_dynamic_star_export()
             || request.phase == ImportPhase::Defer
             || !self.left_to_calls.contains(&(importer, target))
     }

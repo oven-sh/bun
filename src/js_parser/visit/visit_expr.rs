@@ -826,7 +826,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(always)] // Not one more stack frame for each link of "a()()()"
     fn visit_callee(&mut self, callee: &mut Expr, used_as: UsedAs) {
         self.visit_expr_as(callee, used_as);
-        if self.options.features.inject_jest_globals
+        if self.options.features.test_role.injects_globals()
             && drop_namespace_of_lowered_callee(&self.symbols, callee)
         {
             self.did_apply_test_feature = true;
@@ -917,7 +917,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "a['b']" => "a.b"
         if p.options.features.minify_syntax && !p.options.features.is_library {
             if let Some(mut s) = e_.index.data.e_string() {
-                if !s.is_utf16 && s.is_identifier(p.arena) {
+                if !s.is_utf16() && s.is_identifier(p.arena) {
                     let dot = p.new_expr(
                         E::Dot {
                             name: s.data,
@@ -1028,7 +1028,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 let unwrapped = e_.index.unwrap_inlined();
                 if let Some(mut s) = unwrapped.data.e_string() {
-                    if !s.is_utf16 {
+                    if !s.is_utf16() {
                         // A folded `"a" + "b"` is a rope whose `data` is only "a".
                         s.resolve_rope_if_needed(p.arena);
 
@@ -1089,7 +1089,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     // "foo"[2] -> "o"
                     if let Some(str_) = target.data.as_e_string() {
-                        if !str_.is_utf16 {
+                        if !str_.is_utf16() {
                             let literal = str_.data;
                             let num: usize = index
                                 .data
@@ -1730,7 +1730,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let key_str = key.data.e_string().expect("infallible: variant checked");
                     // While E.rs has duplicate impls (E0034), reach the bytes directly
                     // — class-name keys are parser-produced (UTF-8, no rope).
-                    p.decorator_class_name = if !key_str.is_utf16 {
+                    p.decorator_class_name = if !key_str.is_utf16() {
                         Some(key_str.data.slice())
                     } else {
                         None
@@ -2111,7 +2111,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             let visited_args = usize::from(
-                p.options.features.inject_jest_globals && p.visit_import_in_mock_path(&mut e_),
+                p.options.features.test_role.injects_globals()
+                    && p.visit_import_in_mock_path(&mut e_),
             );
             let mut arg_used_as = if p.has_import_meta && is_object_keys_call(&p.symbols, &e_) {
                 UsedAs::ObjectKeysArgument
@@ -2418,7 +2419,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if e_.args.len_u32() == 1 {
             if let Some(dot) = e_.target.data.e_dot() {
                 if let Some(target_str) = dot.target.data.e_string() {
-                    if !target_str.is_utf16 && dot.name == b"charCodeAt" {
+                    if !target_str.is_utf16() && dot.name == b"charCodeAt" {
                         let str_ = target_str.data;
                         let arg1 = e_.args.at(0).unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
@@ -2510,7 +2511,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Use the underlying string data directly without allocation.
         // Feature flag names should be ASCII identifiers, so UTF-16 is unexpected.
         let flag_string = arg.data.e_string().expect("infallible: variant checked");
-        if flag_string.is_utf16 {
+        if flag_string.is_utf16() {
             p.log().add_error(
                 Some(p.source),
                 arg.loc,

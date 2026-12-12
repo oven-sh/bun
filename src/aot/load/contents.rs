@@ -713,7 +713,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
         method_that_hands_out_global_object_may_come_out: all
             .method_that_hands_out_global_object_may_come_out,
         any_module_loads_again: match is_test_run {
-            true => run.loads.is_every_file,
+            true => run.loads.is_every_file(),
             false => all.any_module_loads_again,
         },
         loads_by_unknown_name: all.loads_by_unknown.contains(LoadsByUnknown::NAME),

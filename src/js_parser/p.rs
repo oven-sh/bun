@@ -1766,6 +1766,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The parser may print a temporary or helper it generated in a deeper
         // scope than it referenced it in; not so its generated import items.
         fn generated(symbols: &[Symbol], scope: &Scope, spans: &mut Vec<ScopeUseSpan>) {
+            scope.prefetch_later_scopes();
             for ref_ in scope.generated.slice() {
                 if symbols[ref_.inner_index() as usize].kind != js_ast::symbol::Kind::Import {
                     spans.push(ScopeUseSpan::whole_file(ref_.inner_index()));
@@ -3120,6 +3121,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
+        scope.prefetch_later_scopes();
         outer.push((scope.kind, &mut scope.members));
         for child in scope.children.iter_mut().flatten() {
             self.hoist_symbols(child, outer);
@@ -3163,6 +3165,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
 
         debug_assert!(scope.visit_span[0] == u32::MAX);
+        scope.prefetch_later_scopes();
         scope.visit_span[0] = self.visit_scope_count;
         self.visit_scope_count += 1;
         self.enter_scope(scope);

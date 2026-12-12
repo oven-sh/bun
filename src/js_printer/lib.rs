@@ -2138,6 +2138,7 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_block_body(&mut self, stmts: &[Stmt]) {
+            js_ast::prefetch_after(stmts.as_ptr());
             for stmt in self.print_prologue_and_function_names(stmts) {
                 if self.can_omit_statement(stmt) {
                     continue;
@@ -3734,6 +3735,8 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::ECall(e) => {
+                    js_ast::prefetch_after(&raw const **e);
+                    js_ast::prefetch_after(e.args.as_ptr());
                     if let Some(value) = self.value_of_pure_iife(e, level) {
                         return self.print_expr(value, level, flags);
                     }
@@ -3907,6 +3910,7 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EDot(e) => {
+                    js_ast::prefetch_after(&raw const **e);
                     let is_optional_chain = e.optional_chain == Some(js_ast::OptionalChain::Start);
 
                     let mut wrap = false;
@@ -4556,6 +4560,7 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EBinary(e) => {
+                    js_ast::prefetch_after(&raw const **e);
                     // The handling of binary expressions is convoluted because we're using
                     // iteration on the heap instead of recursion on the call stack to avoid
                     // stack overflow for deeply-nested ASTs.

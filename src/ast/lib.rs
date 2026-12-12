@@ -5,6 +5,7 @@
 // macro's `LocalKey` wrapper. All are `Cell<*mut _>` (no
 // destructor, const init).
 #![feature(thread_local)]
+#![feature(hint_prefetch)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
 use core::cell::Cell;
@@ -364,6 +365,16 @@ impl fmt::Display for Ref {
             self.source_index(),
             <&'static str>::from(self.tag()),
         )
+    }
+}
+
+/// Nodes of one size lie in source order, so a pass soon reads what comes after `node`.
+/// A large file is out of the cache by then, and has too many such runs for the hardware to follow.
+#[inline(always)]
+pub fn prefetch_after<T>(node: *const T) {
+    use core::hint::{Locality, prefetch_read};
+    for line in 0..size_of::<T>().div_ceil(64) {
+        prefetch_read(node.wrapping_byte_add(512 + 64 * line), Locality::L1);
     }
 }
 

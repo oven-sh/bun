@@ -611,6 +611,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         use crate::visit::visit_binary::BinaryExpressionVisitor;
         let e_ = expr.data.e_binary().expect("infallible: variant checked");
+        js_ast::prefetch_after(&raw const *e_);
 
         // The handling of binary expressions is convoluted because we're using
         // iteration on the heap instead of recursion on the call stack to avoid
@@ -1190,6 +1191,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_dot(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         let expr = *e;
         let mut e_ = expr.data.e_dot().expect("infallible: variant checked");
+        js_ast::prefetch_after(&raw const *e_);
 
         // Check both user-specified defines and known globals
         let mut is_dropped = false;
@@ -1586,6 +1588,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
         let expr = *e;
         let mut e_ = expr.data.e_call().expect("infallible: variant checked");
+        js_ast::prefetch_after(&raw const *e_);
+        js_ast::prefetch_after(e_.args.as_ptr());
         let import_meta_glob = (p.has_import_meta && p.is_import_meta_glob_call(&e_))
             .then(|| p.read_import_meta_glob_call(&e_, expr.loc));
 

@@ -1167,6 +1167,7 @@ impl<'r> NestedRenamer<'r> {
         span: Option<(u32, u32)>,
         sorted: &mut Vec<u32>,
     ) {
+        scope.prefetch_later_scopes();
         let parent = (self.scope, self.span);
         let undo_mark = self.undo.len();
         let slots_mark = self.slots.len();

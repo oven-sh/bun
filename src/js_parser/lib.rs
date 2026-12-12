@@ -272,6 +272,7 @@ pub mod renamer {
         }
 
         // Assign slots for the symbols of child scopes
+        scope.prefetch_later_scopes();
         let mut slot_counts = slot;
         for child in scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(

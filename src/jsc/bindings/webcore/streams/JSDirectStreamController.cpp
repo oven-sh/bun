@@ -505,7 +505,7 @@ static String finishTextSink(JSC::VM& vm, JSGlobalObject* globalObject, JSDirect
         throwOutOfMemoryError(globalObject, scope);
         return String();
     }
-    Vector<uint8_t> bytes;
+    Bun::WebStreams::ChunkBytes bytes;
     if (estimatedLength > 0 && !bytes.tryReserveInitialCapacity(static_cast<size_t>(estimatedLength))) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return String();

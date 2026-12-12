@@ -131,6 +131,23 @@
 #include "stddef.h"
 #include <stdint.h>
 
+/* Memory for bytes that a peer chooses. us_free() frees it. In a build with domains it lies apart from everything that has pointers. */
+#if defined(BUN_HARDENED_MALLOC) && !defined(LIBUS_ASAN)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *Bun__allocateBytes(size_t size);
+void *Bun__reallocateBytes(void *block, size_t size);
+#ifdef __cplusplus
+}
+#endif
+#define us_malloc_bytes Bun__allocateBytes
+#define us_realloc_bytes Bun__reallocateBytes
+#else
+#define us_malloc_bytes us_malloc
+#define us_realloc_bytes us_realloc
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

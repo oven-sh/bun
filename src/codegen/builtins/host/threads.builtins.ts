@@ -122,6 +122,9 @@ export default b.declarations(
   marked("IsPrimitive", modules("os.EOL os.devNull path.delimiter path.sep")),
   marked("IsListOfStrings", "Bun.argv", "process.argv"),
 
+  // Timer.rs leaves the warning of a delay to the main thread.
+  marked("RunsNoLibraryOnThreads", "setInterval", "setTimeout"),
+
   wraps("node:fs", "promises", () => "node:fs/promises"),
   wraps("node:path", "posix win32", () => "node:path"),
   modules("path/posix path/win32").flatMap(path => b.extend(path, { effectsLike: "node:path" })),

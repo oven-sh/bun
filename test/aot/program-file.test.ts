@@ -13,7 +13,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { isHardened } from "./hardened";
+import "./hardened";
+import { without } from "./harness/capabilities";
 import { built, slot, spawned, withoutCoreDump, withoutCrashReport } from "./harness/commands";
 import { beforeAll, describe, test } from "./supported";
 
@@ -95,7 +96,7 @@ const flags = ["--no-compile-runtime", "--sourcemap=external", "--compile-exec-a
 const entryPoints = ["./main.ts", "./worker.ts", "./forked.ts"];
 
 // A hardened Bun refuses both flags: a-hardened-build-runs-no-compiled-code-out-of-another-file.test.ts
-describe.skipIf(isHardened).concurrent("a program file", () => {
+describe.skipIf(!without("hardened build")).concurrent("a program file", () => {
   const source = tempDir("program-file-source", sources);
   const elsewhere = tempDir("program-file", {
     "text.txt": "hello world\n",
@@ -334,7 +335,7 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
   });
 });
 
-describe.skipIf(isHardened).concurrent("--no-compile-runtime", () => {
+describe.skipIf(!without("hardened build")).concurrent("--no-compile-runtime", () => {
   const small = `console.log("small");\n`;
 
   test.each([

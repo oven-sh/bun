@@ -16,6 +16,13 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/program-file.test.ts": {
+    "default": 4300,
+    "asan": 21200,
+    "musl": 6000,
+    "windows": 14800,
+    "windows-aarch64": 6400
+  },
   "aot/an-import-of-a-required-module-beside-the-async-factory-of-its-mock.test.ts": {
     "default": 2300,
     "asan": 9200

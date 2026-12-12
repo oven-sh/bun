@@ -1013,6 +1013,16 @@ function f() {}
  *   ~~~
  */
 function g() {}
+
+/**
+ * @example
+ *   const a = \`
+ * ~~~
+ * b
+ * ~~~
+ * \`;
+ */
+function h() {}
 `,
       `/**
  * @example
@@ -1032,6 +1042,16 @@ function f() {}
  *   ~~~
  */
 function g() {}
+
+/**
+ * @example
+ *   const a = \`
+ * ~~~
+ * b
+ * ~~~
+ * \`;
+ */
+function h() {}
 `,
     ],
     [

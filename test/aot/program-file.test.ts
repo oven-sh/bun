@@ -246,7 +246,7 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     const result = await bun(["--aot-program-file", path]);
     expect({ ...result, stderr: result.stderr.replace(/started by .*/, "started by this one") }).toEqual(
       refused(
-        `error: ${JSON.stringify(path)} was compiled by another build of Bun\n` +
+        `error: "${path}" was compiled by another build of Bun\n` +
           "  compiled by  Bun v9.9.9+0123456789 (Linux x64) [abababab]\n" +
           "  started by this one\n" +
           "note: run it with the bun that compiled it, or compile it again\n",
@@ -266,7 +266,7 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     const path = copyOfApp(name, change);
     expect(await bun(["--aot-program-file", path])).toEqual(
       refused(
-        `error: ${JSON.stringify(path)} is not a program file, or a part of it is missing\n` +
+        `error: "${path}" is not a program file, or a part of it is missing\n` +
           "note: bun compile --no-compile-runtime writes program files\n",
       ),
     );

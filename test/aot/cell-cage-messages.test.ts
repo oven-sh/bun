@@ -86,7 +86,11 @@ await server.stop(true);
       build([], narrow),
       build(["--aot-huge-heap"], wide),
       canLimitAddressSpace && build([], join(cwd, "server"), "server.ts"),
-      canLimitAddressSpace && !isHardened && build(["--no-compile-runtime"], join(cwd, "server.aot"), "server.ts"),
+      canLimitAddressSpace &&
+        !isHardened &&
+        Bun.write(join(cwd, "large.bin"), new Uint8Array(64 * 2 ** 20)).then(() =>
+          build(["--no-compile-runtime", "--asset", "large.bin"], join(cwd, "server.aot"), "server.ts"),
+        ),
     ]);
   });
   afterAll(() => folder?.[Symbol.dispose]());

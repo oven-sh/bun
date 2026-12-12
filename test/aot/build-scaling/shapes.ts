@@ -6235,8 +6235,8 @@ console.log(typeof outmost.inner);
   {
     name: "closures that are each handed to a function with a loop, with a store into what they capture behind each",
     counted: "closures",
-    // At a quarter of this size what the shape adds is so little that a million instructions more or less moved its growth across the bound.
-    size: 8000,
+    // Size 0 holds its most memory in another stage, 9 MB above where the straight line of the larger sizes starts: 8,000 and 16,000 read 2.10 to 2.19 times, 32,000 and 64,000 2.01 to 2.03.
+    size: 32000,
     entry: "main.js",
     write: size => ({
       "main.js": rowBehindAFunctionWithALoop(size, index => `{ let c = ${index}; const f = () => c++; pick({ k: f, next: null }, 0); c += 1; }`),

@@ -1,5 +1,10 @@
 const { isTypedArray, isArrayBuffer, isArrayBufferView } = require("node:util/types");
-const { validateString, validateBuffer } = require("internal/validators");
+const {
+  validateString,
+  validateStringWithoutNullBytes,
+  validateBuffer,
+  validateFunction,
+} = require("internal/validators");
 
 const StringPrototypeSplit: (this: string, separator: string | RegExp, limit?: number) => string[] =
   String.prototype.split;
@@ -540,15 +545,104 @@ function hasStreamMethods(stream) {
   );
 }
 
+declare global {
+  namespace $Node {
+    interface PskOptions {
+      callback: (...args: unknown[]) => any;
+      identityHint: string;
+    }
+  }
+}
+
+// BoringSSL's PSK_MAX_PSK_LEN and PSK_MAX_IDENTITY_LEN.
+const kMaxPskBytes = 512;
+const kMaxPskIdentityBytes = 256;
+
+function validatePskIdentity(identity: string) {
+  validateStringWithoutNullBytes(identity, "identity");
+  if (Buffer.byteLength(identity) > kMaxPskIdentityBytes) {
+    throw $ERR_INVALID_ARG_VALUE("identity", identity, `PSK identity exceeds ${kMaxPskIdentityBytes} bytes`);
+  }
+}
+
+function isValidPskIdentityHint(hint: string) {
+  return !StringPrototypeIncludes.$call(hint, "\0") && Buffer.byteLength(hint) <= kMaxPskIdentityBytes;
+}
+
+// A type error prints a value that it has no class name for, and this one can be a key. Returns a blank of the same type.
+function maskPsk(value: unknown) {
+  switch (typeof value) {
+    case "string":
+      return "...";
+    case "number":
+      return 0;
+    case "bigint":
+      return 0n;
+    case "symbol":
+      return Symbol();
+    case "object":
+      return value === null || value.constructor ? value : { __proto__: null };
+    default:
+      return value;
+  }
+}
+
+function validatePsk(psk: ArrayBufferView) {
+  // validateBuffer() lets undefined through.
+  if (!isArrayBufferView(psk)) throw $ERR_INVALID_ARG_TYPE("psk", ["Buffer", "TypedArray", "DataView"], maskPsk(psk));
+  const { byteLength } = psk;
+  if (byteLength > kMaxPskBytes) {
+    // The length stands in for the value, so that the message holds no key bytes.
+    throw $ERR_INVALID_ARG_VALUE("psk", byteLength, `Pre-shared key exceeds ${kMaxPskBytes} bytes`);
+  }
+}
+
+function readPskOptions(options: Record<string, any>, isTLSServer: boolean): $Node.PskOptions | undefined {
+  const callback = options.pskCallback;
+  if (callback) validateFunction(maskPsk(callback), isTLSServer ? "options.pskCallback" : "pskCallback");
+  else if (!isTLSServer) return;
+  const identityHint = options.pskIdentityHint || "";
+  validateString(identityHint, "options.pskIdentityHint");
+  if (callback) return { callback, identityHint };
+}
+
+// `peerName` is the client's identity on a server and the server's hint on a client. Returns undefined to refuse the peer.
+function askPskCallback(
+  socket: { isServer?: boolean },
+  callback: $Node.PskOptions["callback"],
+  peerName: string | null,
+) {
+  if (socket.isServer) {
+    const ret = callback.$call(socket, socket, peerName);
+    if (ret == null) return;
+    if (typeof ret !== "object") {
+      throw $ERR_INVALID_ARG_TYPE("ret", ["Object", "Buffer", "TypedArray", "DataView"], maskPsk(ret));
+    }
+    const psk = isArrayBufferView(ret) ? ret : ret.psk;
+    validatePsk(psk);
+    return { psk };
+  }
+  const ret = callback.$call(socket, peerName);
+  if (ret == null) return;
+  if (typeof ret !== "object" || $isArray(ret)) throw $ERR_INVALID_ARG_TYPE("ret", "object", maskPsk(ret));
+  const { psk, identity } = ret;
+  validatePsk(psk);
+  validatePskIdentity(identity);
+  return { psk, identity };
+}
+
 export {
   SSL_OP_CIPHER_SERVER_PREFERENCE,
+  askPskCallback,
   hasStreamMethods,
   ignoredByHttpsServer,
+  isValidPskIdentityHint,
   nativeCiphersAndVersions,
   nodeClientTlsKeys,
   nodeClientTlsToNative,
   normalizePemKeyOption,
   processPfxOptions,
+  readPskOptions,
   readSecureContextOptions,
   stripTls13CipherNames,
   throwOnInvalidTLSArray,

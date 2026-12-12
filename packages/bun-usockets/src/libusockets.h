@@ -131,6 +131,23 @@
 #include "stddef.h"
 #include <stdint.h>
 
+/* Memory for bytes that a peer chooses. us_free() frees it. In a build with domains it lies apart from everything that has pointers. */
+#if defined(BUN_HARDENED_MALLOC) && !defined(LIBUS_ASAN)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *Bun__allocateBytes(size_t size);
+void *Bun__reallocateBytes(void *block, size_t size);
+#ifdef __cplusplus
+}
+#endif
+#define us_malloc_bytes Bun__allocateBytes
+#define us_realloc_bytes Bun__reallocateBytes
+#else
+#define us_malloc_bytes us_malloc
+#define us_realloc_bytes us_realloc
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -413,6 +430,8 @@ int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
 void us_socket_sni_resolve(us_socket_r s, struct ssl_ctx_st *ctx, int error);
 /* For a context that didn't get the digest of its options as session id context (create_ssl_context_with_digest). */
 void us_ssl_ctx_set_own_session_id_context(struct ssl_ctx_st *ctx);
+/* Whether the application named the sessions of `ctx`. Without a name, a server that calls us_ssl_on_psk resumes none. */
+void us_ssl_ctx_set_has_session_name(struct ssl_ctx_st *ctx, int has_name);
 /* 1 iff a client-certificate verification error has to close the connection: request_cert and reject_unauthorized. */
 int us_socket_rejects_unauthorized(us_socket_r s);
 int us_ssl_ctx_reject_unauthorized(struct ssl_ctx_st *ctx);
@@ -429,6 +448,9 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
+/* Before the handshake starts: turns on the PSK suites of the cipher list, whose key us_dispatch_psk then supplies.
+ * A server sends `identity_hint` unless it is empty. Returns 0, with nothing turned on, if that is too long. */
+int us_ssl_on_psk(struct ssl_st *ssl, const char *identity_hint);
 /* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
 struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);
 /* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificates, keys and CAs, with `sid_ctx` as its session

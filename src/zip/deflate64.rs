@@ -172,14 +172,18 @@ pub(crate) struct Deflate64 {
     is_last_block: bool,
     /// A block that uses them takes 10 bits, and to set them takes as long as thousands of those.
     has_fixed_codes: bool,
-    lengths: Code,
-    distances: Code,
+    /// Boxed, because the input chooses what is in them: they lie apart from objects (`global_allocator/sorted.rs`).
+    lengths: Box<Code>,
+    distances: Box<Code>,
 }
 
 impl Deflate64 {
     pub(crate) fn new() -> Result<Box<Self>, Problem> {
         let mut window = Vec::new();
         window.try_reserve_exact(WINDOW_LEN + ROUND_LEN + LONGEST_MATCH)?;
+        // By its alignment, which is all that `global_allocator/sorted.rs` learns of it.
+        const { assert!(align_of::<Code>() < 4) };
+        let code = || Box::try_new(Code::EMPTY).map_err(|_| bun_alloc::AllocError);
         let inflater = Box::try_new(Self {
             window,
             handed_out: 0,
@@ -187,8 +191,8 @@ impl Deflate64 {
             state: State::BlockHeader,
             is_last_block: false,
             has_fixed_codes: false,
-            lengths: Code::EMPTY,
-            distances: Code::EMPTY,
+            lengths: code()?,
+            distances: code()?,
         });
         inflater.map_err(|_| bun_alloc::AllocError.into())
     }

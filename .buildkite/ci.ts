@@ -116,7 +116,7 @@ function getBuildkiteEmoji(emoji: Emoji): string {
 type Abi = Exclude<HostAbi, "gnu">;
 type Distro = "debian" | "ubuntu" | "alpine";
 type Tier = "latest" | "previous" | "oldest" | "beta";
-type Profile = "release" | "assert" | "debug" | "asan" | "hardened";
+type Profile = "release" | "assert" | "debug" | "asan" | "hardened" | "hardened-malloc";
 
 interface Target {
   os: Os;
@@ -221,6 +221,7 @@ const buildPlatforms: Platform[] = [
   // In no release either. The build checks the layout of the file that it links and of the one that it strips
   // (scripts/build/verify-binary.ts).
   { os: "linux", arch: "x64", profile: "hardened", distro: "debian", release: "13" },
+  { os: "linux", arch: "x64", profile: "hardened-malloc", distro: "debian", release: "13" },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "debian", release: "13" },
   { os: "linux", arch: "x64", abi: "musl", distro: "debian", release: "13" },
   // Android: cross-compiled from the debian-13 aarch64 host via NDK sysroot.
@@ -262,11 +263,11 @@ const testPlatforms: Platform[] = [
   { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
-  // that are written for it. On any other build they skip themselves. The last never does.
-  {
+  // that are written for it. On any other build they skip themselves. The last two never do.
+  ...(["hardened", "hardened-malloc"] as const).map((profile): Platform => ({
     os: "linux",
     arch: "x64",
-    profile: "hardened",
+    profile,
     distro: "debian",
     release: "13",
     tier: "latest",
@@ -277,9 +278,20 @@ const testPlatforms: Platform[] = [
       "aot/compiled-code-mapping",
       "aot/executable-memory-filter",
       "aot/texts-that-tell-builds-apart",
+      "js/bun/jsc/array-buffer-heap",
+      ...(profile === "hardened-malloc"
+        ? [
+            "aot/cells-lie-apart-by-kind",
+            "aot/workers-within-address-space-limit",
+            "aot/decoded-strings-without-memory",
+            "aot/heap-limit",
+            "aot/loops-inside-a-try-that-fill-the-memory",
+            "cli/check/errors-in-a-file-that-runs-out-of-stack",
+          ]
+        : []),
       "aot/the-build-under-test",
     ],
-  },
+  })),
   { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
@@ -289,7 +301,8 @@ const testPlatforms: Platform[] = [
 ];
 
 /** Pull requests build and test the other profiles. main and release branches do not: nothing ships them. */
-const isInRelease = ({ profile }: Target) => profile !== "asan" && profile !== "hardened";
+const isInRelease = ({ profile }: Target) =>
+  profile !== "asan" && profile !== "hardened" && profile !== "hardened-malloc";
 
 function getPlatformKey(platform: Platform): string {
   const { distro, release } = platform;
@@ -563,6 +576,8 @@ function getBuildArgs(target: Target, options: PipelineOptions): string {
   if (baseline) args.push("--baseline=on");
   if (profile === "asan") args.push("--asan=on");
   if (profile === "hardened") args.push("--hardened=on");
+  // The tests that are not written for a hardened build steer Bun with its environment.
+  if (profile === "hardened-malloc") args.push("--hardened=on", "--hardened-malloc=on", "--lock-environment=off");
 
   if (canary === false) args.push("--canary=off");
 
@@ -624,8 +639,8 @@ function getTargetTriplet(platform: Target): string {
   if (baseline) {
     triplet += "-baseline";
   }
-  if (profile === "hardened") {
-    triplet += "-hardened";
+  if (profile === "hardened" || profile === "hardened-malloc") {
+    triplet += `-${profile}`;
   }
   return triplet;
 }
@@ -1641,6 +1656,58 @@ async function darwinBetaQueueIdle(): Promise<boolean> {
 
 const darwinBetaQueue = "test-darwin-beta";
 
+/**
+ * Every pull request runs a few test files with --hardened-malloc=on, on x64. One that changes the allocator or the
+ * version of WebKit, or has [hardened-malloc tests] in its commit's subject, also runs the ordinary tests, and both on arm64 too.
+ */
+function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
+  const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "scripts/build/deps/webkit.sha256"];
+  const runsEverything =
+    !isBuildManual() &&
+    (changedFiles.some(file => paths.some(path => file.startsWith(path))) ||
+      /\[hardened-malloc tests?\]/i.test(getCommitMessage() ?? ""));
+  if (!runsEverything) return { buildPlatforms, testPlatforms };
+
+  const onBoth = (platform: Platform): Platform[] =>
+    platform.profile === "hardened-malloc" ? [platform, { ...platform, arch: "aarch64" }] : [platform];
+  const everythingElse: Platform = {
+    os: "linux",
+    arch: "x64",
+    profile: "hardened-malloc",
+    distro: "ubuntu",
+    release: "25.04",
+    tier: "latest",
+    // None of test/aot runs here: this only picks the number of shards and the kind of machine.
+    shardsForPartOfAot: 12,
+    excludeTests: [
+      // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
+      "aot/",
+      "bundler/compile-aot-perf-map.test.ts",
+      "bundler/compile-aot-sourcemap.test.ts",
+      "cli/aot-builtin-modules-of-a-small-program.test.ts",
+      "cli/aot-docs.test.ts",
+      "cli/aot-huge-heap.test.ts",
+      "cli/aot-refused-changes-in-the-test-summary.test.ts",
+      "cli/compile/compile-library-aot-condition.test.ts",
+      "cli/crash-if-interpreter-is-used.test.ts",
+      "cli/run/run-aot.test.ts",
+      "cli/test/bun-jest-takes-its-path-alone.test.ts",
+      "cli/test/test-aot-coverage.test.ts",
+      "cli/test/test-aot-deep-equality.test.ts",
+      "cli/test/test-aot.test.ts",
+      // --trim leaves more of this build in an executable than these allow.
+      "bundler/compile-aot-size.test.ts",
+      "bundler/compile-trim-by-use.test.ts",
+      "bundler/compile-trim-capabilities.test.ts",
+      "bundler/compile-trim-runtime-texts.test.ts",
+    ],
+  };
+  return {
+    buildPlatforms: buildPlatforms.flatMap(onBoth),
+    testPlatforms: [...testPlatforms, everythingElse].flatMap(onBoth),
+  };
+}
+
 async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | undefined> {
   const priority = getPriority();
 
@@ -1656,7 +1723,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     return;
   }
 
-  const { buildPlatforms = [], testPlatforms = [] } = options;
+  const { buildPlatforms, testPlatforms } = getPlatformsOfBuild(options);
 
   // A build makes sure every image of the spec exists, not only the ones its
   // own steps start from: which steps a build has depends on its options (a

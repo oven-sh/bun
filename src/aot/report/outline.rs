@@ -185,7 +185,7 @@ fn last_token(hir: &File<'_>, expression: ExprId) -> u32 {
 fn load_of(tree: &Tree<'_, '_>, expression: ExprId) -> Option<Load> {
     let hir = tree.hir;
     let arguments = match hir[expression].kind {
-        ExprKind::ImportCall { args } => args,
+        ExprKind::ImportCall { args, .. } => args,
         ExprKind::Call(site) if tree.identifier(hir[site].callee) == b"require" => hir[site].args,
         _ => return None,
     };

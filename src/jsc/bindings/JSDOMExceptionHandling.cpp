@@ -25,6 +25,7 @@
 
 #include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
+#include "JSDOMOperation.h"
 #include "JSDOMPromiseDeferred.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
@@ -99,6 +100,21 @@ extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJS
     return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
 }
 
+extern "C" EncodedJSValue JSC__JSObject__call(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue result = profiledCall(globalObject, ProfilingReason::API, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result);
+}
+
+// No native code stands between this and the catch clause that the engine looks for, so it can spare the second stack trace.
+extern "C" void Bun__Bindgen__throwToCaller(JSGlobalObject* globalObject, EncodedJSValue value)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    scope.throwException(globalObject, JSValue::decode(value));
+}
+
 extern "C" EncodedJSValue JSC__JSObject__callOrReport(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments, bool& isStopped)
 {
     NakedPtr<JSC::Exception> exception;
@@ -131,7 +147,7 @@ JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionC
     return Bun::Bindgen::Generated::JSDOMException::createWithCode(lexicalGlobalObject, ec, jsString(getVM(lexicalGlobalObject), message));
 }
 
-JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message, const String& extra)
+JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     if (vm.hasPendingTerminationException()) [[unlikely]]
@@ -170,21 +186,6 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
     case ExceptionCode::InvalidThisError:
         return Bun::createInvalidThisError(lexicalGlobalObject, message.isEmpty() ? "Expected this to be of a different type"_s : message);
 
-    case ExceptionCode::InvalidURLError: {
-        // Node's ERR_INVALID_URL: plain TypeError (`${err}` has no [code]
-        // suffix), message "Invalid URL" (nodejs/node#38614), the offending
-        // input on `error.input`, and — only when a base argument was passed —
-        // the raw base string on `error.base`. `extra` carries the base; a
-        // null String means the one-arg constructor was used.
-        auto& vm = JSC::getVM(lexicalGlobalObject);
-        auto* error = JSC::createTypeError(lexicalGlobalObject, "Invalid URL"_s);
-        Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, WTF::String("ERR_INVALID_URL"_s)));
-        error->putDirect(vm, vm.propertyNames->input, JSC::jsString(vm, message));
-        if (!extra.isNull())
-            Bun::putDirectNamed(vm, error, "base"_s, JSC::jsString(vm, extra));
-        return error;
-    }
-
     case ExceptionCode::CryptoOperationFailedError:
         return Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_CRYPTO_OPERATION_FAILED, message.isEmpty() ? "Crypto operation failed"_s : message);
 
@@ -196,7 +197,7 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
 
 JSValue createDOMException(JSGlobalObject& lexicalGlobalObject, Exception&& exception)
 {
-    return createDOMException(&lexicalGlobalObject, exception.code(), exception.releaseMessage(), exception.releaseExtra());
+    return createDOMException(&lexicalGlobalObject, exception.code(), exception.releaseMessage());
 }
 
 void propagateExceptionSlowPath(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& throwScope, Exception&& exception)
@@ -275,6 +276,31 @@ String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functio
 EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, ASCIILiteral interfaceName, ASCIILiteral attributeName)
 {
     scope.throwException(&lexicalGlobalObject, Bun::createInvalidThisError(&lexicalGlobalObject, makeThisTypeErrorMessage(interfaceName, attributeName)));
+    return {};
+}
+
+NEVER_INLINE EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral interfaceName, ASCIILiteral functionName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    return throwThisTypeError(lexicalGlobalObject, scope, interfaceName, functionName);
+}
+
+NEVER_INLINE EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral message)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    return Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, message);
+}
+
+NEVER_INLINE void throwSetterTypeError(JSC::JSGlobalObject& lexicalGlobalObject, const JSC::ClassInfo* classInfo, JSC::PropertyName attributeName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    JSC::throwDOMAttributeSetterTypeError(&lexicalGlobalObject, scope, classInfo, attributeName);
+}
+
+NEVER_INLINE EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject& lexicalGlobalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    throwException(&lexicalGlobalObject, scope, createNotEnoughArgumentsErrorBun(&lexicalGlobalObject));
     return {};
 }
 

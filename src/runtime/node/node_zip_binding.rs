@@ -194,8 +194,8 @@ pub(crate) fn open_index_sync<'a>(
 #[derive(Clone)]
 enum Headers {
     Read(Arc<Archive>, usize),
-    /// Of [`NewEntry::write_header`]
-    New(Arc<[u8]>),
+    /// Of [`NewEntry::write_header`]. Not an `Arc<[u8]>`: a script chooses the bytes (`global_allocator/sorted.rs`).
+    New(Arc<Box<[u8]>>),
 }
 
 #[derive(Clone)]
@@ -218,7 +218,7 @@ impl ZipMember {
                 (entry.header, entry.local_extra())
             }
             Headers::New(bytes) => {
-                let Ok(header) = Header::take(&mut &**bytes) else {
+                let Ok(header) = Header::take(&mut &***bytes) else {
                     unreachable!("NewEntry wrote it");
                 };
                 (header, header.extra())
@@ -551,7 +551,7 @@ pub(crate) fn create_member<'a>(
     .write_header(&mut header)
     .map_err(|problem| thrown(heap, problem))?;
     let member = ZipMember {
-        headers: Headers::New(header.into()),
+        headers: Headers::New(Arc::new(header.into())),
         contents: Contents {
             method: method::STORE,
             flags: 0,

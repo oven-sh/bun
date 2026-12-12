@@ -74,3 +74,33 @@ test.each([1, 8])("each check of an argument in a loop reports, at %d threads", 
     exitCode: 1,
   });
 });
+
+// The check of the statement, after the loop, resolves each call itself. An argument had the type that the loop's own
+// check found for it last: the error was missing in the first program, and reported twice in the second.
+test.each([1, 8])("the check after a loop resolves the calls in an argument itself, at %d threads", async threads => {
+  const unread = `export function unread() {
+  let first = null;
+  while (again()) {
+    id(first);
+    first = limited(value => value, make());
+  }
+  return first;
+}
+`;
+  const read = `export function read() {
+  let first = null;
+  let second;
+  do {
+    second = first;
+    first = limited(value => value, second ?? same(make(), make()));
+  } while (again());
+  return first;
+}
+`;
+  for (const program of [unread, read]) {
+    expect(await check(declarations + program, threads)).toEqual({
+      errors: ["TS2345: Argument of type 'unknown' is not assignable to parameter of type 'string | number'."],
+      exitCode: 1,
+    });
+  }
+});

@@ -1990,7 +1990,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
   });
 
   const gypNote = (what: string) => `${what} (node-gyp can run it on install)`;
-  const gypRuns = "no install script any more, so node-gyp runs binding.gyp on install";
+  const gypRuns = "node-gyp now runs binding.gyp on install";
   const gypKept = { "a/binding.gyp": "1", "b/binding.gyp": "1" };
   test.each([
     ["added", { "b/binding.gyp": "1" }, [gypNote("binding.gyp added")]],
@@ -1998,6 +1998,12 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["removed", { "a/binding.gyp": "1" }, []],
     ["in a folder", { "b/deps/binding.gyp": "1" }, []],
     ["with another name", { "b/common.gyp": "1" }, []],
+    ["turned on", { ...gypKept, "a/package.json": `{"gypfile":false}` }, [gypRuns, "gypfile removed"]],
+    [
+      "turned off and on",
+      { ...gypKept, "a/package.json": `{"gypfile":false}`, "b/package.json": `{"gypfile":false,"gypfile":true}` },
+      ["gypfile listed more than once in package.json", gypRuns],
+    ],
     [
       "turned off",
       { ...gypKept, "a/package.json": `{${install},"gypfile":false}`, "b/package.json": `{"gypfile":false}` },

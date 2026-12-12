@@ -2794,16 +2794,17 @@ fn is_binding_gyp(path: &[u8]) -> bool {
     path.eq_ignore_ascii_case(b"binding.gyp")
 }
 
+fn last_property(of: &bun_ast::Expr, name: &[u8], bump: &Bump) -> Option<bun_ast::Expr> {
+    (of.data.e_object()?.properties.slice().iter().rev())
+        .find(|p| p.key.as_ref().and_then(|key| key.as_string(bump)) == Some(name))?
+        .value
+}
+
 /// What a tool runs that takes the first of two equal keys, and what one runs that takes the last, like npm.
 fn script_readings<'b>(json: &bun_ast::Expr, name: &[u8], bump: &'b Bump) -> [Option<&'b [u8]>; 2] {
-    let last = |of: &bun_ast::Expr, name: &[u8]| {
-        (of.data.e_object()?.properties.slice().iter().rev())
-            .find(|p| p.key.as_ref().and_then(|key| key.as_string(bump)) == Some(name))?
-            .value
-    };
     [
         json.get(b"scripts").and_then(|it| it.get(name)),
-        last(json, b"scripts").and_then(|it| last(&it, name)),
+        last_property(json, b"scripts", bump).and_then(|it| last_property(&it, name, bump)),
     ]
     .map(|script| script?.as_string(bump))
 }
@@ -2923,22 +2924,23 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         let last = last.filter(|it| first.as_ref() != Some(it));
         notes.extend(first.into_iter().chain(last));
     }
-    let wants_gyp = new.file.get(b"gypfile").and_then(|it| it.as_bool()) != Some(false);
-    if let Some(gyp) = (right.files.keys()).find(|path| wants_gyp && is_binding_gyp(path)) {
+    if let Some(gyp) = right.files.keys().find(|path| is_binding_gyp(path)) {
         let [old, new] = [&old, &new].map(|side| {
             let [install, preinstall] = [&b"install"[..], b"preinstall"]
                 .map(|name| script_readings(&side.file, name, &bump));
+            let gypfile = [
+                side.file.get(b"gypfile"),
+                last_property(&side.file, b"gypfile", &bump),
+            ];
             [0, 1].map(|i| {
-                [install[i], preinstall[i]]
-                    .iter()
-                    .flatten()
-                    .all(|it| it.is_empty())
+                gypfile[i].and_then(|it| it.as_bool()) != Some(false)
+                    && ([install[i], preinstall[i]].iter().flatten()).all(|it| it.is_empty())
             })
         });
         if old.into_iter().zip(new).any(|it| it == (false, true)) {
             notes.push(note!(
                 colors,
-                "no install script any more, so node-gyp runs <b>{}<r> on install",
+                "node-gyp now runs <b>{}<r> on install",
                 &[BStr::new(gyp).to_string()],
             ));
         }

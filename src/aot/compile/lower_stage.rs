@@ -1083,6 +1083,7 @@ impl Build<'_> {
             minifies_identifiers: self.options.minifies_identifiers,
             minifies_whitespace: self.options.minifies_whitespace,
             obfuscates: self.options.aot.hides_names(),
+            lists_names_in_map: self.options.aot.obfuscates,
             counts_executions: self.options.aot.counts_executions,
             runs_tests: self.options.load.runs_tests,
             divides_small_files: self.options.aot.lowers_small_files_in_parts,

@@ -16,7 +16,27 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-commonjs-module-that-ran-before-it-was-mocked.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-deep-chain-of-async-generators-goes-on-behind-a-yield.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-heap-snapshot-lists-each-reference-once.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-of-a-hook-that-nothing-loaded.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-over-a-preloads-mock-after-a-test-file-that-reset-the-modules.test.ts": {
     "default": 5000,
     "asan": 14000
   },
@@ -24,7 +44,19 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-mock-over-what-a-preload-loaded-under-its-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-whose-factory-settles-after-a-load-has-begun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-mocked-file-and-a-mocked-file-that-it-imports.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-native-module-imported-for-its-effects-in-a-trimmed-executable.test.ts": {
     "default": 5000,
     "asan": 14000
   },
@@ -33,6 +65,18 @@
     "asan": 14000
   },
   "aot/a-preloads-mock-of-a-data-file-after-a-test-file-that-imported-it-as-text.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-preloads-mock-of-a-package-whose-original-was-imported.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-prototype-that-a-helper-lets-out-is-changed-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-spy-of-a-module-that-an-import-has-begun-to-load.test.ts": {
     "default": 5000,
     "asan": 14000
   },
@@ -48,7 +92,27 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/accessors-defined-on-require.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/an-async-mock-of-a-package-that-was-only-required.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/an-executable-holds-a-file-that-a-held-require-loads.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/an-import-of-a-data-file-that-had-begun-before-its-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/an-object-created-below-the-prototype-of-a-constructor-function-is-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/built-in-objects-with-methods-of-the-program.test.ts": {
     "default": 5000,
     "asan": 14000
   },
@@ -56,9 +120,37 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/deep-equality-of-objects-with-keys-in-another-order-takes-linear-time.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/equality-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000
+  },
+  "aot/function-text-that-parses.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/getters-copied-behind-code-of-the-program.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/import-cycle-below-a-test-file-that-hands-vi-on.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/import-of-a-mocked-file-that-imports-a-mocked-file.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/methods-written-over-node-module-read-createrequire.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/mocked-file-that-imports-a-missing-file.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/names-of-classes-in-called-factories.test.ts": {
     "default": 2500,
@@ -131,6 +223,10 @@
   "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
     "default": 1200,
     "asan": 4800
+  },
+  "aot/what-an-await-or-a-yield-cuts-in-two-runs-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts": {
     "default": 2000,
@@ -8336,6 +8432,10 @@
     "default": 800,
     "asan": 3500
   },
+  "cli/check/namespace-imports-that-disagree-about-a-default.test.ts": {
+    "default": 8000,
+    "asan": 30000
+  },
   "cli/check/names-in-merged-namespaces.test.ts": {
     "default": 2000,
     "asan": 9000
@@ -9251,12 +9351,19 @@
     "windows": 500,
     "windows-aarch64": 700
   },
+  "cli/lint/js-plugin-api.test.ts": {
+    "default": 2422,
+    "asan": 152209,
+    "musl": 2661,
+    "windows": 3498,
+    "windows-aarch64": 4012
+  },
   "cli/lint/js-plugins.test.ts": {
-    "default": 6200,
-    "asan": 37500,
-    "musl": 6800,
-    "windows": 9800,
-    "windows-aarch64": 10400
+    "default": 1903,
+    "asan": 119592,
+    "musl": 2091,
+    "windows": 2749,
+    "windows-aarch64": 3153
   },
   "cli/lint/react-compiler.test.ts": {
     "default": 500,
@@ -51867,6 +51974,30 @@
     "asan": 14000
   },
   "aot/a-field-that-comes-back-as-undefined-or-null-is-read-as-plain-bun-reads-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-field-given-values-of-another-type-is-read-as-plain-bun-reads-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/an-objects-prototype-is-that-of-new-target-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/files-required-late-are-found-as-far-as-they-have-run-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/the-length-of-a-subclass-of-a-typed-array-is-what-plain-bun-says.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/importers-keep-what-the-hook-of-a-preload-mocked.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/flags-under-symbols-are-read-as-plain-bun-reads-them.test.ts": {
     "default": 5000,
     "asan": 14000
   },

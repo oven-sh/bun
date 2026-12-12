@@ -440,6 +440,22 @@ function collectTwiceAfterFirstCycle(survives: boolean) {
   return lists.map(list => list.length);
 }
 
+function promoteBetweenFullCollections(survives: boolean) {
+  onThreads(() => 0);
+  const kept: unknown[][] = [];
+  fullGC();
+  for (let round = 0; round < 2; round++) {
+    kept.push(Array.from({ length: 48 }, () => new Array(1000).fill(depth)));
+    edenGC();
+    // So the last eden collection has marked next to nothing.
+    edenGC();
+    if (!survives) kept[round].fill(null);
+    if (round) console.error("last round");
+    fullGC();
+  }
+  return kept.map(list => list.filter(Boolean).length);
+}
+
 function run() {
   switch (process.argv[2]) {
     case "stop":
@@ -468,6 +484,10 @@ function run() {
       return collectTwiceAfterFirstCycle(true);
     case "first cycle dies":
       return collectTwiceAfterFirstCycle(false);
+    case "promoted cells survive":
+      return promoteBetweenFullCollections(true);
+    case "promoted cells die":
+      return promoteBetweenFullCollections(false);
     case "all fill the cage":
       return fillCageTogether();
     case "fills in a row":

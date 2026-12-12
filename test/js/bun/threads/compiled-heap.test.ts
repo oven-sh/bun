@@ -99,6 +99,20 @@ test.concurrent("threads may allocate less during marking if most of their first
   expect(survives).toBeLessThan(dies / 2);
 });
 
+test.concurrent.each([
+  ["survive", "[48,48]"],
+  ["die", "[0,0]"],
+])("a full collection knows how much it will mark if promoted cells %s", async (fate, lengths) => {
+  const env = { BUN_JSC_logGC: "1", BUN_JSC_numberOfGCMarkers: "4" };
+  const { stdout, stderr, exitCode } = await run([executable, `promoted cells ${fate}`], env);
+  expect({ stdout, exitCode }).toEqual({ stdout: lengths, exitCode: 0 });
+  // Other threads log their sweeps in the same form, but with a time behind the size.
+  const last = stderr.split("last round")[1].replaceAll(/=> \d+kb, [\d.]+ms/g, "");
+  const [expected, marked] = [/expects (\d+)kb/, /=> (\d+)kb/].map(pattern => Number(last.match(pattern)?.[1]));
+  // Each round promotes 375 KB.
+  expect(Math.abs(expected - marked), stderr).toBeLessThan(150);
+});
+
 describe.concurrent("out of memory", () => {
   // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
   // of Linux for ARM64 lie in pages of 4 MB. That takes some 14 MB from a cage of any size.

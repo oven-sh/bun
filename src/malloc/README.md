@@ -48,7 +48,9 @@ A page that a thread fills in one go becomes an orphan, so that it can be releas
 takes it back if it frees in it.
 
 After `mi_thread_share_slabs`, a thread adopts an orphan for each of its first blocks and leaves it again at once. So a
-thousand threads with a few blocks of each size fill the same slabs.
+thousand threads with a few blocks of each size fill the same slabs. Hardened builds take those blocks, and the first ones in
+each permanent heap, from one thread record that all use in turn (`commons.rs`). It has a shard in each heap like any other
+thread, so heaps share nothing.
 
 ## Giving memory back
 
@@ -108,7 +110,8 @@ divided into groups of 4 MiB, and a group belongs to one heap and size for good.
 
 ## Locks
 
-No fast path takes one. `thread::fork` has all of them in the order in which they nest. The first allocation of
+No fast path takes one. `thread::fork` has all of them in the order in which they nest, but for that of the
+commons, which a child starts anew. The first allocation of
 the process registers its handlers, so no other thread may `fork` during that one.
 
 ## `unsafe`

@@ -12,7 +12,7 @@ use crate::options::{Opt, Source};
 use crate::page::Page;
 use crate::report::{Misuse, Text, misuse};
 use crate::thread;
-use crate::{os, scavenger, stats};
+use crate::{commons, os, scavenger, stats};
 
 pub use crate::arena::Arena;
 pub use crate::heap::Heap;
@@ -416,6 +416,9 @@ pub extern "C" fn mi_heap_collect(heap: &'static Heap, force: bool) {
         me.read_inbox();
         heap.find_shard(me).inspect(|shard| shard.collect(force));
         me.spares.release_all();
+        if force {
+            commons::sweep();
+        }
     }
     match force {
         true => arena::purge(true),
@@ -467,16 +470,17 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
 }
 
 /// For one of many threads that may allocate little. Its first blocks of each size go in slabs that are no thread's,
-/// which is slower, but a slab of its own takes a system page for even one block.
+/// which is slower, but a slab of its own takes a system page for even one block. So do its first blocks in each
+/// permanent heap. In hardened builds, a thread that forks stops sharing.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_thread_share_slabs() {
-    thread::Thread::current().inspect(|it| it.main.share_slabs());
+    thread::Thread::current().inspect(|it| it.share_slabs());
 }
 
 /// For a thread that will keep writing to its next blocks. A core prefetches the lines next to those that it uses, which
 /// takes them from the thread whose they are.
 pub fn mi_thread_stop_sharing_slabs() {
-    thread::Thread::current().inspect(|it| it.main.stop_sharing_slabs());
+    thread::Thread::current().inspect(|it| it.stop_sharing_slabs());
 }
 
 /// Gives the system the free memory in the calling thread's pages.

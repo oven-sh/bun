@@ -860,7 +860,7 @@ fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
 }
 
 /// Coordinator-side SIGINT/SIGTERM handling. The signal handler only sets a
-/// flag; `Coordinator::drive` checks it and tears down workers itself so we
+/// flag and wakes the loop; `Coordinator::drive` checks it and tears down workers itself so we
 /// don't do non-signal-safe work in the handler. Linux PDEATHSIG and the
 /// Windows Job Object are the safety net for when the coordinator can't run
 /// this (SIGKILL).
@@ -870,9 +870,18 @@ pub(crate) mod abort_handler {
     /// The signal that asked for the abort, or 0. Windows console events count as SIGINT.
     pub(crate) static ABORT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+    /// The loop that `Coordinator::drive` waits in.
+    static LOOP: bun_uws::LoopWaker = bun_uws::LoopWaker::unset();
+
+    /// Runs in a signal handler on POSIX, and on the console control thread on Windows.
+    fn request_abort(signal: i32) {
+        ABORT_SIGNAL.store(signal, Ordering::Release);
+        LOOP.wake();
+    }
+
     #[cfg(unix)]
     extern "C" fn posix_handler(sig: i32, _: *const libc::siginfo_t, _: *const c_void) {
-        ABORT_SIGNAL.store(sig, Ordering::Release);
+        request_abort(sig);
     }
 
     #[cfg(windows)]
@@ -882,7 +891,7 @@ pub(crate) mod abort_handler {
         use bun_sys::windows;
         match ctrl {
             windows::CTRL_C_EVENT | windows::CTRL_BREAK_EVENT | windows::CTRL_CLOSE_EVENT => {
-                ABORT_SIGNAL.store(libc::SIGINT, Ordering::Release);
+                request_abort(libc::SIGINT);
                 windows::TRUE
             }
             _ => windows::FALSE,
@@ -903,7 +912,9 @@ pub(crate) mod abort_handler {
         }
     }
 
-    pub(crate) fn install() -> Guard {
+    /// `loop_` is the loop that `Coordinator::drive` waits in: the main thread's.
+    pub(crate) fn install(loop_: &'static bun_uws::Loop) -> Guard {
+        LOOP.set(loop_);
         #[cfg(windows)]
         let _ =
             bun_sys::c::SetConsoleCtrlHandler(Some(windows_ctrl_handler), bun_sys::windows::TRUE);
@@ -914,7 +925,7 @@ pub(crate) mod abort_handler {
                 act.sa_sigaction = posix_handler as *const () as usize;
                 act.sa_flags = libc::SA_SIGINFO;
                 let mut previous = bun_core::ffi::zeroed();
-                // SAFETY: the handler has the signature that `SA_SIGINFO` asks for, and only stores to an atomic.
+                // SAFETY: the handler has the signature that `SA_SIGINFO` asks for, and is async-signal-safe.
                 unsafe {
                     libc::sigemptyset(&raw mut act.sa_mask);
                     libc::sigaction(signal, &raw const act, &raw mut previous);
@@ -936,6 +947,7 @@ pub(crate) mod abort_handler {
                 Some(windows_ctrl_handler),
                 bun_sys::windows::FALSE,
             );
+            LOOP.clear();
         }
     }
 }

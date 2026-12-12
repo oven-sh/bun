@@ -412,6 +412,38 @@ pub use c::us_wakeup_loop;
 /// For `bun:internal-for-testing` only.
 pub use c::us_internal_timer_sweep;
 
+/// The loop that a signal handler wakes. The poll of a loop retries on `EINTR`, so a handler that only sets a flag
+/// is not seen until something else turns the loop.
+pub struct LoopWaker(core::sync::atomic::AtomicPtr<Loop>);
+
+impl LoopWaker {
+    pub const fn unset() -> Self {
+        Self(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
+    }
+
+    /// `loop_` is the loop of the main thread, which lives for the rest of the process.
+    pub fn set(&self, loop_: &'static Loop) {
+        self.0.store(
+            core::ptr::from_ref(loop_).cast_mut(),
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub fn clear(&self) {
+        self.0
+            .store(core::ptr::null_mut(), core::sync::atomic::Ordering::Release);
+    }
+
+    /// Async-signal-safe, and callable from any thread. Does nothing while no loop is set.
+    pub fn wake(&self) {
+        let loop_ = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if !loop_.is_null() {
+            // SAFETY: `set` took a loop that is never freed, and `us_wakeup_loop` is the entry point for other threads.
+            unsafe { c::us_wakeup_loop(loop_) };
+        }
+    }
+}
+
 unsafe extern "C" {
     fn bun_free_loop_at_thread_exit();
 }

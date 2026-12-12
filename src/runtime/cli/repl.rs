@@ -1042,6 +1042,8 @@ impl<'a> Repl<'a> {
                 .tty_state
                 .set_mode(0, tty::Mode::Normal, tty::SetAttrWhen::Drain);
 
+            SIGINT_WAKES.set(bun_uws::Loop::get());
+
             // Install SIGINT handler
             // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; we set
             // sa_sigaction/sa_flags below. `act` is valid for the duration of the call.
@@ -2707,17 +2709,21 @@ impl<'a> Drop for Repl<'a> {
     }
 }
 
-/// The REPL is waiting on a promise and wants SIGINT to cut the wait short (async-signal-safe: atomics only).
+/// The REPL is waiting on a promise and wants SIGINT to cut the wait short.
 static SIGINT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// A SIGINT arrived during such a wait: stop waiting (the signal itself interrupts the loop's poll). Not a
-/// VM stop — the VM stays usable.
+/// A SIGINT arrived during such a wait: stop waiting. Not a VM stop — the VM stays usable.
 static SIGINT_DURING_WAIT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// The loop that the wait parks in, for `sigint_handler` to wake.
+#[cfg(unix)]
+static SIGINT_WAKES: bun_uws::LoopWaker = bun_uws::LoopWaker::unset();
 
+/// Async-signal-safe: atomics and the wakeup of the loop.
 #[cfg(unix)]
 extern "C" fn sigint_handler(_: c_int) {
     if SIGINT_ARMED.load(core::sync::atomic::Ordering::Acquire) {
         SIGINT_DURING_WAIT.store(true, core::sync::atomic::Ordering::Release);
+        SIGINT_WAKES.wake();
     }
 }
 

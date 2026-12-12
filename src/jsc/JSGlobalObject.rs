@@ -1543,6 +1543,12 @@ unsafe extern "C" {
         name: CStrRef<'static>,
         expected: CStrRef<'static>,
     );
+    safe fn Bun__throwInvalidArgInstance(
+        global: &JSGlobalObject,
+        value: JsLocal<'_>,
+        name: CStrRef<'static>,
+        expected: CStrRef<'static>,
+    );
     safe fn Bun__Process__emitWorkerEvent(global: &JSGlobalObject, worker: JsLocal<'_>);
     safe fn Bun__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
 }
@@ -1625,6 +1631,19 @@ impl<'a> JsScope<'a> {
     ) -> JsError {
         let global = self.global();
         let throw = || Bun__throwInvalidArgType(global, value, name.into(), expected.into());
+        crate::call_check_slow(global, throw).expect_err("it throws")
+    }
+
+    /// As [`throw_invalid_arg_type`](Self::throw_invalid_arg_type), with "an instance of" for "of type".
+    #[cold]
+    pub fn throw_invalid_arg_instance(
+        &mut self,
+        name: &'static CStr,
+        expected: &'static CStr,
+        value: JsLocal<'a>,
+    ) -> JsError {
+        let global = self.global();
+        let throw = || Bun__throwInvalidArgInstance(global, value, name.into(), expected.into());
         crate::call_check_slow(global, throw).expect_err("it throws")
     }
 

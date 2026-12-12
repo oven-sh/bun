@@ -18,7 +18,7 @@ use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::tree;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_install::package_manager::options::Do;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::{PackageManager, resolution};
@@ -198,33 +198,37 @@ fn split_filter(arg: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// A filter names a file exactly, a directory (prefix), a bare file name anywhere in the package, or a glob.
-struct Filter<'a> {
-    glob: bun_glob::Prepared<&'a [u8]>,
-    is_glob: bool,
+enum Filter<'a> {
+    Literal(&'a [u8]),
+    Glob(bun_glob::Prepared<&'a [u8]>),
 }
 
 impl<'a> Filter<'a> {
     fn new(filter: &'a [u8]) -> Filter<'a> {
         let filter = filter.strip_prefix(b"./").unwrap_or(filter);
         let filter = filter.strip_suffix(b"/").unwrap_or(filter);
-        Filter {
-            glob: bun_glob::Prepared::new(filter),
-            is_glob: strings::index_of_any(filter, b"*?[{").is_some()
-                || bun_glob::has_extglob_prefix(filter),
+        if strings::index_of_any(filter, b"*?[{").is_some() || bun_glob::has_extglob_prefix(filter)
+        {
+            Filter::Glob(bun_glob::Prepared::new(filter))
+        } else {
+            Filter::Literal(filter)
         }
     }
 
     fn matches(&self, path: &[u8]) -> bool {
-        let filter = self.glob.pattern();
+        let filter = match self {
+            Filter::Literal(filter) => filter,
+            Filter::Glob(glob) => glob.pattern(),
+        };
         if path == filter
             || (path.len() > filter.len() && path.starts_with(filter) && path[filter.len()] == b'/')
         {
             return true;
         }
-        if self.is_glob {
-            return self.glob.r#match(path).matches()
+        if let Filter::Glob(glob) = self {
+            return glob.r#match(path).matches()
                 || (!strings::contains_char(filter, b'/')
-                    && self.glob.r#match(bun_paths::basename(path)).matches());
+                    && glob.r#match(bun_paths::basename(path)).matches());
         }
         !strings::contains_char(filter, b'/') && bun_paths::basename(path) == filter
     }
@@ -868,7 +872,7 @@ fn fetch_registry_tree(
         b"",
         b"",
         0,
-        true,
+        ManifestFormat::Extended,
     ) {
         Ok(Some(m)) => m,
         Ok(None) => {

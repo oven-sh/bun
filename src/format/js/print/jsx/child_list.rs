@@ -148,10 +148,10 @@ pub(crate) struct Children<'a, N> {
     pub(crate) parts: SmallVec<[Part; 32]>,
     /// `<fbt>`: Facebook's translation tag, which preserves whitespace.
     is_facebook_translation_tag: bool,
-    /// See `FormatOptions::is_mdx_jsx`. Prettier then uses `line` for the whitespace, the same as between two words.
+    /// See [`MdxBlock::Jsx`]. Prettier then uses `line` for the whitespace, the same as between two words.
     /// Here both are [`Separator::JsxWhitespace`], which is printed as a line.
     is_mdx_block: bool,
-    is_oxfmt: bool,
+    flavor: Flavor,
     pub(crate) meta: ChildrenMeta,
 }
 
@@ -175,7 +175,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
 
     /// Prettier checks `word.length === 1`, which counts UTF-16 units. oxfmt also counts an emoji as one character.
     fn is_single_character(&self, word: &[u8]) -> bool {
-        single_character(word).is_some_and(|c| self.is_oxfmt || c.len_utf16() == 1)
+        single_character(word).is_some_and(|c| self.flavor == Flavor::Oxfmt || c.len_utf16() == 1)
     }
 
     /// Prettier's `separatorNoWhitespace`. `word` is the word next to the separator.
@@ -221,12 +221,13 @@ impl<'a, N: ChildNode> Children<'a, N> {
         let (leading_whitespace, mut rest) = split_leading_whitespace(text);
         if !leading_whitespace.is_empty() {
             match has_line_break(leading_whitespace) {
-                true if self.is_oxfmt && !self.is_facebook_translation_tag => self.push_line(
-                    match is_joined_to_previous_child(rest, is_before_self_closing_element) {
-                        true => Separator::SoftLine,
-                        false => Separator::HardLine,
-                    },
-                ),
+                true if self.flavor == Flavor::Oxfmt && !self.is_facebook_translation_tag => self
+                    .push_line(
+                        match is_joined_to_previous_child(rest, is_before_self_closing_element) {
+                            true => Separator::SoftLine,
+                            false => Separator::HardLine,
+                        },
+                    ),
                 true => self.push_separator_with_whitespace(
                     split_first_word(rest).0,
                     is_before_self_closing_element,
@@ -274,7 +275,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
     ) -> Self {
         let mut children = Children {
             is_mdx_block,
-            is_oxfmt: flavor.is_oxfmt(),
+            flavor,
             items: SmallVec::new(),
             parts: SmallVec::new(),
             is_facebook_translation_tag,
@@ -432,7 +433,11 @@ pub(super) fn format_children<'a>(
         result: f.take_vec(),
         disabled: forced_break,
     };
-    let mut multiline = MultilineBuilder::new(meta.contains_text, f);
+    let layout = match meta.contains_text {
+        true => MultilineLayout::Fill,
+        false => MultilineLayout::OnePerLine,
+    };
+    let mut multiline = MultilineBuilder::new(layout, f);
     // True if the last child that isn't whitespace with a line break is `{/* prettier-ignore */}`.
     let mut is_after_ignore_comment = false;
 
@@ -454,7 +459,8 @@ pub(super) fn format_children<'a>(
                     };
                     // Prettier applies it to an element or a fragment only. oxfmt also applies it to `{e}`.
                     let is_suppressed = is_after_ignore_comment
-                        && (matches!(node.0.kind(), ExprKind::Jsx(_)) || children.is_oxfmt);
+                        && (matches!(node.0.kind(), ExprKind::Jsx(_))
+                            || children.flavor == Flavor::Oxfmt);
                     is_after_ignore_comment =
                         matches!(node.0.kind(), ExprKind::Missing) && has_ignore_comment(node.0, f);
                     let format_node = format_with(|f| match is_suppressed {
@@ -539,20 +545,28 @@ pub(super) enum FormatChildrenResult<'a> {
     SingleChild(FormatSingleChild<'a>),
 }
 
+/// How children that are on their own lines are laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultilineLayout {
+    /// Without text, each child is on its own line.
+    OnePerLine,
+    /// With text, each line gets as many children as fit.
+    Fill,
+}
+
 /// The children's layout when they're on their own lines: Prettier's `multilineChildren`.
 struct MultilineBuilder {
-    /// With text, each line gets as many children as fit. Without text, each child is on its own line.
-    is_fill: bool,
+    layout: MultilineLayout,
     result: Vec<FormatElement>,
 }
 
 impl MultilineBuilder {
-    fn new(is_fill: bool, f: &mut Formatter<'_>) -> Self {
+    fn new(layout: MultilineLayout, f: &mut Formatter<'_>) -> Self {
         let mut result = f.take_vec();
-        if is_fill {
+        if layout == MultilineLayout::Fill {
             result.push(FormatElement::Tag(Tag::StartEntry));
         }
-        Self { is_fill, result }
+        Self { layout, result }
     }
 
     /// Appends to the content after the last separator.
@@ -561,14 +575,14 @@ impl MultilineBuilder {
     }
 
     fn write_separator<'a>(&mut self, separator: &dyn Format<'a>, f: &mut Formatter<'a>) {
-        if self.is_fill {
+        if self.layout == MultilineLayout::Fill {
             self.result.extend([
                 FormatElement::Tag(Tag::EndEntry),
                 FormatElement::Tag(Tag::StartEntry),
             ]);
         }
         f.write_into(&mut self.result, separator);
-        if self.is_fill {
+        if self.layout == MultilineLayout::Fill {
             self.result.extend([
                 FormatElement::Tag(Tag::EndEntry),
                 FormatElement::Tag(Tag::StartEntry),
@@ -577,13 +591,13 @@ impl MultilineBuilder {
     }
 
     fn finish(mut self, element: u32, f: &mut Formatter<'_>) -> FormatMultilineChildren {
-        if self.is_fill {
+        if self.layout == MultilineLayout::Fill {
             self.result.push(FormatElement::Tag(Tag::EndEntry));
         }
         let elements = f.intern_slice(&self.result);
         f.recycle_vec(self.result);
         FormatMultilineChildren {
-            is_fill: self.is_fill,
+            layout: self.layout,
             elements,
             element,
         }
@@ -591,7 +605,7 @@ impl MultilineBuilder {
 }
 
 pub(super) struct FormatMultilineChildren {
-    is_fill: bool,
+    layout: MultilineLayout,
     elements: Option<FormatElement>,
     /// The start of the element that owns the children.
     element: u32,
@@ -600,9 +614,9 @@ pub(super) struct FormatMultilineChildren {
 impl FormatMultilineChildren {
     /// Prettier's `content`.
     pub(super) fn fmt_content(&self, f: &mut Formatter<'_>) {
-        let (start, end) = match self.is_fill {
-            true => (Tag::StartFill, Tag::EndFill),
-            false => (
+        let (start, end) = match self.layout {
+            MultilineLayout::Fill => (Tag::StartFill, Tag::EndFill),
+            MultilineLayout::OnePerLine => (
                 Tag::StartGroup(GroupTag::new().with_mode(GroupMode::Expand)),
                 Tag::EndGroup,
             ),

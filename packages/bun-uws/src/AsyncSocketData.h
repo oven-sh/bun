@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "PeerString.h"
 
 namespace uWS {
 
@@ -127,10 +128,10 @@ private:
         char *nb;
         if (head == 0) {
             /* mi_realloc may extend in place. */
-            nb = (char *) us_realloc(buf, newCap);
+            nb = (char *) us_realloc_bytes(buf, newCap);
             if (!nb) std::abort();
         } else {
-            nb = (char *) us_malloc(newCap);
+            nb = (char *) us_malloc_bytes(newCap);
             if (!nb) std::abort();
             if (live) std::memcpy(nb, buf + head, live);
             us_free(buf);

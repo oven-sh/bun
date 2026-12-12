@@ -911,12 +911,12 @@ impl Lockfile {
         if pkg_id == invalid_package_id {
             return false;
         }
-        let is_root =
-            self.packages.items_resolution()[pkg_id as usize].tag == crate::resolution::Tag::Root;
-        let hash = self.packages.items_name_hash()[pkg_id as usize];
-        let name =
-            self.packages.items_name()[pkg_id as usize].slice(self.buffers.string_bytes.as_slice());
-        targets.iter().any(|t| t.matches(is_root, hash, name))
+        let importer = crate::package_manager::Importer::new(
+            self.packages.items_resolution()[pkg_id as usize].tag,
+            self.packages.items_name_hash()[pkg_id as usize],
+            self.packages.items_name()[pkg_id as usize].slice(self.buffers.string_bytes.as_slice()),
+        );
+        targets.iter().any(|t| t.matches(importer))
     }
 
     /// Is this a direct dependency of any workspace (including workspace root)?
@@ -1824,7 +1824,8 @@ impl Lockfile {
         let options = &manager.options;
         let manifests = &mut manager.manifests;
         let len = self.packages.len();
-        let mut added_by_extensions: Vec<(PackageID, PackageNameHash, bool)> = Vec::new();
+        let mut added_by_extensions: Vec<(PackageID, PackageNameHash, package_extensions::Kind)> =
+            Vec::new();
 
         let self::package::PackageColumnsMut {
             name: pkg_names,
@@ -1848,12 +1849,11 @@ impl Lockfile {
             }
             let pkg_name_str = pkg_name.slice(self.buffers.string_bytes.as_slice());
             let scope = options.scope_for_package_name(pkg_name_str);
-            let Some(manifest) = manifests.by_name_hash_allow_expired(
+            let Some((manifest, _)) = manifests.by_name_hash_allow_expired(
                 cache_ctx,
                 scope,
                 pkg_name_str,
                 pkg_name_hash,
-                Some(&mut false),
                 false,
             ) else {
                 continue;
@@ -1892,20 +1892,18 @@ impl Lockfile {
             // pnpm-lock.yaml mixes the dependencies that `packageExtensions` added in with the
             // package's own. Anything the manifest doesn't declare came from an extension.
             let extensions = &self.package_extensions;
-            for (name_hash, is_peer) in
-                extensions.dependencies_added_to(pkg_name_hash, npm_ver, buf)
-            {
-                let groups = if is_peer {
-                    [pkg.package.peer_dependencies; 2]
-                } else {
+            for (name_hash, kind) in extensions.dependencies_added_to(pkg_name_hash, npm_ver, buf) {
+                let groups = if kind == package_extensions::Kind::Dependency {
                     [pkg.package.dependencies, pkg.package.optional_dependencies]
+                } else {
+                    [pkg.package.peer_dependencies; 2]
                 };
                 let declares = groups.iter().any(|group| {
                     (group.name.get(&manifest.external_strings).iter())
                         .any(|name| name.hash == name_hash)
                 });
                 if !declares {
-                    added_by_extensions.push((i as PackageID, name_hash, is_peer));
+                    added_by_extensions.push((i as PackageID, name_hash, kind));
                 }
             }
 

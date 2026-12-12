@@ -175,8 +175,8 @@ static HAS_CREATED_DEBUGGER: AtomicBool = AtomicBool::new(false);
 struct DebuggerThreadInit {
     debuggee: crate::VmHandle,
     ctx_id: u32,
-    is_connect: bool,
-    is_node_inspector: bool,
+    mode: Mode,
+    protocol: Protocol,
     from_env: &'static [u8],
     path_or_port: Option<&'static [u8]>,
 }
@@ -329,8 +329,8 @@ impl Debugger {
             let init = DebuggerThreadInit {
                 debuggee: this.handle(),
                 ctx_id: dbg.script_execution_context_id.get(),
-                is_connect: dbg.mode == Mode::Connect,
-                is_node_inspector: dbg.protocol == Protocol::NodeInspector,
+                mode: dbg.mode,
+                protocol: dbg.protocol,
                 from_env: dbg.from_environment_variable,
                 path_or_port: dbg.path_or_port,
             };
@@ -382,7 +382,7 @@ impl Debugger {
         let options = crate::virtual_machine::InitOptions {
             cli_args: Some(cli_args),
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
-            is_main_thread: false,
+            thread: crate::virtual_machine::VmThread::Auxiliary,
             ..Default::default()
         };
         let vm = VirtualMachine::init(log, options)
@@ -403,8 +403,8 @@ impl Debugger {
         let DebuggerThreadInit {
             debuggee,
             ctx_id,
-            is_connect,
-            is_node_inspector,
+            mode,
+            protocol,
             from_env,
             path_or_port,
         } = init;
@@ -412,13 +412,20 @@ impl Debugger {
         if !from_env.is_empty() {
             let url = StringView::borrow_utf8(from_env);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, is_connect, false);
+            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, mode == Mode::Connect, false);
         }
 
         if let Some(path_or_port) = path_or_port {
             let url = StringView::borrow_utf8(path_or_port);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 0, is_connect, is_node_inspector);
+            Bun__startJSDebuggerThread(
+                global,
+                ctx_id,
+                &url,
+                0,
+                mode == Mode::Connect,
+                protocol == Protocol::NodeInspector,
+            );
         }
 
         let _ = this.global().handle_rejected_promises();

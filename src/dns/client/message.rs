@@ -53,10 +53,31 @@ const NXDOMAIN: u16 = 3;
 const NOTIMP: u16 = 4;
 const REFUSED: u16 = 5;
 
+/// Behind the counts of an `Rc<[u8]>` the bytes, which come from the network, would lie among Rust's objects. With domains they have a block of
+/// their own (see `bun_alloc`).
+#[cfg(bun_hardened_malloc)]
+type SharedBytes = Rc<Box<[u8]>>;
+#[cfg(not(bun_hardened_malloc))]
+type SharedBytes = Rc<[u8]>;
+
+fn collect_shared(bytes: impl Iterator<Item = u8>) -> SharedBytes {
+    #[cfg(bun_hardened_malloc)]
+    return Rc::new(bytes.collect());
+    #[cfg(not(bun_hardened_malloc))]
+    bytes.collect()
+}
+
+fn share(bytes: &[u8]) -> SharedBytes {
+    #[cfg(bun_hardened_malloc)]
+    return Rc::new(bytes.into());
+    #[cfg(not(bun_hardened_malloc))]
+    bytes.into()
+}
+
 /// The name in lower case, the type and the class, as on the wire.
 #[derive(Clone)]
 pub(crate) struct Question {
-    bytes: Rc<[u8]>,
+    bytes: SharedBytes,
     kind: RecordType,
     pub(crate) hash: u64,
 }
@@ -70,14 +91,14 @@ impl Question {
         }
         let after = [kind as u16, CLASS_IN].map(u16::to_be_bytes);
         let name = name.iter().map(u8::to_ascii_lowercase);
-        let bytes: Rc<[u8]> = name.chain(after.as_flattened().iter().copied()).collect();
+        let bytes = collect_shared(name.chain(after.as_flattened().iter().copied()));
         let hash = bun_wyhash::hash_with_seed(seed, &bytes);
         Ok(Self { bytes, kind, hash })
     }
 
     /// The same question, of which [`is`](Self::is) says that it is another one.
     pub(crate) fn detached(&self) -> Self {
-        let bytes = (*self.bytes).into();
+        let bytes = share(&self.bytes);
         Self { bytes, ..*self }
     }
 
@@ -368,7 +389,7 @@ impl<'a> Record<'a> {
 /// A reply in which what was asked for is well formed.
 #[derive(Clone)]
 pub(crate) struct Message {
-    bytes: Rc<[u8]>,
+    bytes: SharedBytes,
     asked: RecordType,
     answers_at: usize,
     answer_count: u16,
@@ -385,8 +406,12 @@ pub(crate) struct Message {
 }
 
 impl Message {
-    /// `None` if `bytes` are no reply to `question`. `is_final`: a truncated reply is all there is.
-    pub(crate) fn receive(bytes: &[u8], question: &Question, is_final: bool) -> Option<Received> {
+    /// `None` if `bytes` are no reply to `question`. Over TCP a truncated reply is all there is.
+    pub(crate) fn receive(
+        bytes: &[u8],
+        question: &Question,
+        transport: Transport,
+    ) -> Option<Received> {
         let mut reader = Reader::new(bytes, 0);
         let [_, _, a, b, c, d, e, f, g, h, _, _] = reader.array::<HEADER_LEN>()?;
         let [flags, questions, answers, authorities] =
@@ -401,7 +426,7 @@ impl Message {
         if questions != 1 {
             return Some(Received::Malformed);
         }
-        if flags & FLAG_TRUNCATED != 0 && !is_final {
+        if flags & FLAG_TRUNCATED != 0 && transport == Transport::Udp {
             return Some(Received::Truncated);
         }
         let message = Self::parse(reader, question.kind, flags, answers, authorities);
@@ -448,7 +473,7 @@ impl Message {
             lifetime = lifetime.min(negative_ttl(reader.clone(), authority_count).unwrap_or(0));
         }
         Some(Self {
-            bytes: reader.message.into(),
+            bytes: share(reader.message),
             asked,
             answers_at,
             answer_count,

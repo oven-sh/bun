@@ -24,7 +24,7 @@ impl Rule for NoFindDomNode {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint skips `a.#findDOMNode()`.
         let is_mentioned =
-            file.find_name("findDOMNode").is_some() || (!file.language().is_oxlint && file.mentions("#findDOMNode"));
+            file.find_name("findDOMNode").is_some() || (!file.language().is_oxlint() && file.mentions("#findDOMNode"));
         if is_mentioned { Self::ON } else { On::new() }
     }
 
@@ -36,7 +36,7 @@ impl Rule for NoFindDomNode {
         let Some(callee) = e.callee() else {
             return;
         };
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             if callee.is_ident("findDOMNode") || is_member_called(callee, "findDOMNode") {
                 cx.report(callee, NO_FIND_DOM_NODE).listened_on(e);
             }

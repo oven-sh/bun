@@ -22,7 +22,7 @@ use super::{Failure, Result};
 use crate::bindgen::JsLocal;
 use crate::error_instance::ErrorType;
 use crate::js_array_buffer::ViewType;
-use crate::js_string::RacyText;
+use crate::js_string::{RacyText, TextEncoding};
 use crate::{JSType, JSValue};
 
 const _: () = assert!(cfg!(target_endian = "little"));
@@ -206,25 +206,49 @@ impl Tagged {
 #[derive(Clone, Copy)]
 pub(super) struct Text<'t> {
     pub(super) bytes: &'t [u8],
-    pub(super) is_8bit: bool,
+    pub(super) encoding: TextEncoding,
 }
 
 pub(super) type Aligned = SmallVec<[u16; 64]>;
 
+#[inline]
+pub(super) fn encoding_of(string: &WTFStringImplStruct) -> TextEncoding {
+    match string.is_8bit() {
+        true => TextEncoding::Latin1,
+        false => TextEncoding::Utf16,
+    }
+}
+
+#[inline]
+pub(super) fn encoding_in_header(header: u32) -> TextEncoding {
+    match header & IS_8BIT {
+        0 => TextEncoding::Utf16,
+        _ => TextEncoding::Latin1,
+    }
+}
+
+#[inline]
+pub(super) fn encoding_of_tag(tag: u8) -> TextEncoding {
+    match tag {
+        tag::LATIN1 => TextEncoding::Latin1,
+        _ => TextEncoding::Utf16,
+    }
+}
+
 impl<'t> Text<'t> {
     #[inline]
-    pub(super) fn new(bytes: &'t [u8], is_8bit: bool) -> Self {
-        Self { bytes, is_8bit }
+    pub(super) fn new(bytes: &'t [u8], encoding: TextEncoding) -> Self {
+        Self { bytes, encoding }
     }
 
     #[inline]
     pub(super) fn of(string: &'t WTFStringImplStruct) -> Self {
-        Self::new(string.byte_slice(), string.is_8bit())
+        Self::new(string.byte_slice(), encoding_of(string))
     }
 
     #[inline]
     pub(super) fn aligned_in(self, room: &'t mut Aligned) -> EncodedSlice<'t> {
-        if self.is_8bit {
+        if self.encoding == TextEncoding::Latin1 {
             return EncodedSlice::latin1(self.bytes);
         }
         EncodedSlice::utf16(self.utf16_in(room))
@@ -243,7 +267,7 @@ impl<'t> From<Text<'t>> for RacyText<'t> {
     fn from(text: Text<'t>) -> Self {
         Self {
             bytes: text.bytes.into(),
-            is_8bit: text.is_8bit,
+            encoding: text.encoding,
         }
     }
 }
@@ -431,15 +455,14 @@ impl Writer {
         }
         let needed = length + additional;
         if self.bytes.len() < needed.min(Self::ROOM_STEP) && self.outgrown.is_empty() {
-            let is_first = needed <= Self::FIRST_ROOM;
-            (self.bytes).resize(
-                if is_first {
-                    Self::FIRST_ROOM
-                } else {
-                    Self::ROOM_STEP
-                },
-                0,
-            );
+            let room = match needed <= Self::FIRST_ROOM {
+                true => Self::FIRST_ROOM,
+                false => Self::ROOM_STEP,
+            };
+            if self.bytes.try_reserve(room - self.bytes.len()).is_err() {
+                return false;
+            }
+            self.bytes.resize(room, 0);
         }
         let capacity = self.bytes.capacity();
         if needed <= capacity {
@@ -474,6 +497,7 @@ impl Writer {
 
     /// A hint at what is to come.
     #[inline]
+    #[cfg_attr(mordant, allow(error_collapsed_to_bool))] // The write that needs the room asks again.
     pub(super) fn expect(&mut self, additional: usize) {
         if additional > Self::ROOM_STEP {
             self.try_allocate(additional);
@@ -691,10 +715,9 @@ impl Writer {
 pub(super) fn text_header(text: Text<'_>) -> u32 {
     let byte_length = text.bytes.len();
     // No string is longer than `i32::MAX` characters, and none whose length looks like a marker fits.
-    if text.is_8bit {
-        byte_length as u32 | IS_8BIT
-    } else {
-        (byte_length / 2) as u32
+    match text.encoding {
+        TextEncoding::Latin1 => byte_length as u32 | IS_8BIT,
+        TextEncoding::Utf16 => (byte_length / 2) as u32,
     }
 }
 
@@ -715,7 +738,7 @@ pub(super) fn split_text(bytes: &[u8]) -> Option<(Text<'_>, &[u8])> {
     let (&header, rest) = bytes.split_first_chunk()?;
     let header = u32::from_le_bytes(header);
     let (text, rest) = rest.split_at_checked(byte_length(header))?;
-    Some((Text::new(text, header & IS_8BIT != 0), rest))
+    Some((Text::new(text, encoding_in_header(header)), rest))
 }
 
 impl Writer {
@@ -888,7 +911,7 @@ impl<'i> Reader<'i> {
     pub(super) fn text(&mut self, header: u32) -> Result<RacyText<'i>> {
         Ok(RacyText {
             bytes: self.take(byte_length(header) as u64)?,
-            is_8bit: header & IS_8BIT != 0,
+            encoding: encoding_in_header(header),
         })
     }
 
@@ -898,7 +921,7 @@ impl<'i> Reader<'i> {
         let byte_length = self.u8()?;
         Ok(RacyText {
             bytes: self.take(byte_length.into())?,
-            is_8bit: tag == tag::LATIN1,
+            encoding: encoding_of_tag(tag),
         })
     }
 

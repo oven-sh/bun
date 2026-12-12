@@ -2,5 +2,6 @@
 
 pub(crate) mod connection;
 mod field_checks;
+pub(crate) mod inbound_fields;
 pub(crate) mod outbound_fields;
 pub(crate) mod stream;

@@ -1,6 +1,6 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Decl, ScopeId};
-use bun_sema::hir::{ClassId, MemberId, start_of};
+use bun_sema::hir::{ClassId, ClassSide, MemberId, start_of};
 use smallvec::SmallVec;
 
 use super::members::ClassHead;
@@ -106,10 +106,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_class_slot(class, ClassSlot::ClassToken, token);
         }
 
-        let own_name = node.name.is_some().then(|| {
-            if let Some(key) = self.file.find_key_shown_as_class_name(class) {
-                return PropertyName::Constant(self.file.name_key(key)).into();
-            }
+        let own_name = self.file.shows_own_class_name(class).then(|| {
             let binding = self.file.class_binding(class);
             self.file.name_given_by_binding(binding, node.name)
         });
@@ -152,7 +149,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             scope::initialize_binding(self, inner, node.name, decorated);
         }
         if !plan.static_elements.is_empty() {
-            let initializer = fields::declare_initializer(self.file, class, true);
+            let initializer = fields::declare_initializer(self.file, class, ClassSide::Static);
             self.set_position(node.text_start);
             self.emit_call_on(initializer, class_object);
             self.set_position(node.start);

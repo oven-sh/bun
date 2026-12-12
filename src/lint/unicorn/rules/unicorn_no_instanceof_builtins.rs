@@ -2,12 +2,19 @@ use bun_lint_oxlint::ast_util::get_inner_expression;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+/// The option `strategy`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strategy {
+    Loose,
+    Strict,
+}
+
 /// Disallow `instanceof` with built-in objects.
 pub struct NoInstanceofBuiltins {
     include: Vec<String>,
     exclude: Vec<String>,
     use_error_is_error: bool,
-    is_strict: bool,
+    strategy: Strategy,
 }
 
 const NO_INSTANCEOF_BUILTINS: &Message = &Message::new("", "Do not use `instanceof` with built-in constructors");
@@ -66,7 +73,7 @@ impl Rule for NoInstanceofBuiltins {
             include: strings("include"),
             exclude: strings("exclude"),
             use_error_is_error: options.bool_or("useErrorIsError", false),
-            is_strict: options.str("strategy") == Some("strict"),
+            strategy: if options.str("strategy") == Some("strict") { Strategy::Strict } else { Strategy::Loose },
         }
     }
 
@@ -99,7 +106,7 @@ impl Rule for NoInstanceofBuiltins {
                 fixer.replace(span, [before.as_bytes(), left_text, after.as_bytes()].concat())
             });
         } else if self.include.iter().any(|it| ctor_name.is(it))
-            || self.is_strict && ctor_name.is_any(&STRICT_STRATEGY_CONSTRUCTORS)
+            || self.strategy == Strategy::Strict && ctor_name.is_any(&STRICT_STRATEGY_CONSTRUCTORS)
         {
             cx.report(span, NO_INSTANCEOF_BUILTINS);
         }

@@ -26,7 +26,9 @@ use crate::check::print::to_valid_utf8;
 use crate::check::relate::{RecursionId, Relation};
 use crate::check::shared_indexes::{ReadsOfFields, SharedIndexes};
 use crate::check::{Checker, ContextFlags, Requested, WORK_TRAP_DISARMED};
-use crate::hir::{self, EnumMemberId, ExprId, ExprKind, FnId, ParamId, PatId, TypeNodeId};
+use crate::hir::{
+    self, ClassSide, EnumMemberId, ExprId, ExprKind, FnId, ParamId, PatId, TypeNodeId,
+};
 use crate::program::{FileId, FileRole, Files, Sym};
 use crate::session::Arena;
 use crate::types::{EnumValue, SigId, TypeData, TypeId, tf};
@@ -515,7 +517,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.type_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.type_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -540,7 +542,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.object_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.object_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -559,7 +561,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) {
         if self.unstable_answers == unstable_answers {
             let row = self.kept.type_row(ty);
-            self.kept.type_to_change(row).identity = Some(identity);
+            self.kept.type_at(row).identity = Some(identity);
         }
     }
 
@@ -584,7 +586,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return false;
         }
         let row = self.kept.type_row(ty);
-        self.kept.type_to_change(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
+        self.kept.type_at(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
         true
     }
 
@@ -1204,7 +1206,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             member.source,
             ClassMemberSource::ThisStore(_) | ClassMemberSource::Member(_)
         );
-        is_stored && !member.is_static && shape.declaration.file() == self.file
+        is_stored && member.side == ClassSide::Instance && shape.declaration.file() == self.file
     }
 
     pub fn uses_say_what_read_is(&mut self, pattern: PatId, is_element: bool) -> bool {
@@ -1450,7 +1452,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
             for entry in members
                 .iter()
-                .filter(|entry| !entry.is_static && is_accessor(entry.kind))
+                .filter(|entry| entry.side == ClassSide::Instance && is_accessor(entry.kind))
             {
                 has_accessor = true;
                 self.memo.names_of_accessors.insert(entry.name);
@@ -1490,7 +1492,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return Some(false);
         }
         let file = self.c.hir(shape.declaration.file());
-        let named = |entry: &&ClassMember| !entry.is_static && entry.name == name;
+        let named = |entry: &&ClassMember| entry.side == ClassSide::Instance && entry.name == name;
         for entry in shape.members.iter().filter(named) {
             match (entry.kind, entry.source) {
                 (kind, _) if is_accessor(kind) => {
@@ -1535,10 +1537,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     ..above
                 });
             let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
-            for entry in members
-                .iter()
-                .filter(|entry| !entry.is_static && entry.kind == ObjectMemberKind::Field)
-            {
+            for entry in members.iter().filter(|entry| {
+                entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field
+            }) {
                 let has_form = entry.form != MemberForm::default();
                 place.has_form |= has_form;
                 let highest = self
@@ -1573,7 +1574,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             _ => return None,
         };
         if let ClassDeclaration::Function(function) = shape.declaration {
-            let is_that_name = |entry: &&ClassMember| !entry.is_static && entry.name == name;
+            let is_that_name =
+                |entry: &&ClassMember| entry.side == ClassSide::Instance && entry.name == name;
             let own = shape.members.iter().find(is_that_name);
             if own.is_some_and(|entry| !self.passes_this_on_in_front_of(function, entry.source)) {
                 return None;
@@ -1597,7 +1599,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             if found.is_none() {
                 let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
                 let makes_that_field = |entry: &&ClassMember| {
-                    !entry.is_static
+                    entry.side == ClassSide::Instance
                         && entry.kind == ObjectMemberKind::Field
                         && entry.name == name
                         && entry.is_made_at_birth
@@ -1636,7 +1638,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             };
             let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
             let named = members.iter().find(|entry| {
-                !entry.is_static && entry.kind == ObjectMemberKind::Field && entry.name == name
+                entry.side == ClassSide::Instance
+                    && entry.kind == ObjectMemberKind::Field
+                    && entry.name == name
             });
             if let Some(entry) = named {
                 found = Some((class, entry.types));
@@ -1792,7 +1796,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.unstable_answers == unstable_answers {
             match answer {
                 Ok(known) if !has_inferred_member => {
-                    self.kept.object_to_change(row).members = Some(known);
+                    self.kept.object_at(row).members = Some(known);
                 }
                 Ok(_) | Err(_) => drop(self.memo.members.insert(object_type, answer)),
             }

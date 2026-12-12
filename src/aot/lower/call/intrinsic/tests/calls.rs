@@ -235,16 +235,16 @@ fn prepended_argument_comes_before_written_arguments() {
 #[test]
 fn native_binding_has_no_arguments() {
     let module = lower_runtime_module(
-        "export function probe() { return $cpp(\"JSMIMEParams.cpp\", \"createJSMIMEBinding\"); }",
+        "export function probe() { return $cpp(\"NodeVM.cpp\", \"Bun::createNodeVMBinding\"); }",
     );
     let probe = module.function("probe");
     let binding = probe.only(Opcode::NativeBinding);
-    let expected = Reference::Builtin(BuiltinId::NativeCppJSMIMEParamsCppCreateJSMIMEBinding);
+    let expected = Reference::Builtin(BuiltinId::NativeCppNodeVMCppBunCreateNodeVMBinding);
     assert_eq!(binding.references(), [expected], "{probe}");
     assert!(binding.operands().is_empty(), "{probe}");
     assert_eq!(probe.count(Opcode::String), 0, "{probe}");
     assert_eq!(probe.count(Opcode::Call), 0, "{probe}");
-    assert!(!probe.has_string("JSMIMEParams.cpp"), "{probe}");
+    assert!(!probe.has_string("NodeVM.cpp"), "{probe}");
 }
 
 #[test]

@@ -10,7 +10,7 @@
 # function fill(counts: Counts, word: string, value: string) { (counts as any)[word] = value; }
 # function literal(seed: string) { return { get size(): string { return seed; }, plain: seed }; }
 # fill(new Counts("1"), "total", "2");
-# fill(new Counts("2"), "other", "3");
+# fill(new Counts("2"), "other" + Math.random(), "3");
 # sink(Holder, Counts, fill, literal);
 # -- end of source
 # RUN: facts enforced mechanisms=all

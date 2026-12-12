@@ -112,7 +112,7 @@ impl NoDupeElseIf {
             }
             if list_to_check.iter().any(|operands| operands.is_empty()) {
                 // oxlint reports at the earlier test that covers the last remaining condition.
-                cx.report(if cx.language().is_oxlint { current_test } else { test }, UNEXPECTED)
+                cx.report(if cx.language().is_oxlint() { current_test } else { test }, UNEXPECTED)
                     .labels_with(|labels| labels.push(test, "this branch will never be executed"));
                 return;
             }

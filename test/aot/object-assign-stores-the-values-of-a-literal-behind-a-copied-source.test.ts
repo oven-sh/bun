@@ -67,17 +67,20 @@ function where() { try { __assign(Object.freeze({}), { b: 1 }); } catch (e) { re
 console.log(where());
 `;
 
-test.concurrent.each(["program.cjs", "program.mjs"])("literals behind a copied source of Object.assign, in %s", async file => {
-  using dir = tempDir("aot-object-assign-literals", { [file]: program });
-  const directory = String(dir);
-  const env = { ...bunEnv, NO_COLOR: "1" };
-  const build = [bunExe(), "build", "--compile", "--aot", file, "--outfile", "program"];
-  expect(await run(build, directory, env)).toMatchObject({ exitCode: 0 });
-  const [plain, compiled] = await Promise.all([
-    run([bunExe(), file], directory, env),
-    run([join(directory, isWindows ? "program.exe" : "program")], directory, env),
-  ]);
-  expect(plain).toMatchObject({ exitCode: 0 });
-  expect(compiled.stdout.split("\n")).toEqual(plain.stdout.split("\n"));
-  expect(compiled).toMatchObject({ stderr: plain.stderr, exitCode: 0 });
-});
+test.concurrent.each(["program.cjs", "program.mjs"])(
+  "literals behind a copied source of Object.assign, in %s",
+  async file => {
+    using dir = tempDir("aot-object-assign-literals", { [file]: program });
+    const directory = String(dir);
+    const env = { ...bunEnv, NO_COLOR: "1" };
+    const build = [bunExe(), "build", "--compile", "--aot", file, "--outfile", "program"];
+    expect(await run(build, directory, env)).toMatchObject({ exitCode: 0 });
+    const [plain, compiled] = await Promise.all([
+      run([bunExe(), file], directory, env),
+      run([join(directory, isWindows ? "program.exe" : "program")], directory, env),
+    ]);
+    expect(plain).toMatchObject({ exitCode: 0 });
+    expect(compiled.stdout.split("\n")).toEqual(plain.stdout.split("\n"));
+    expect(compiled).toMatchObject({ stderr: plain.stderr, exitCode: 0 });
+  },
+);

@@ -21,7 +21,10 @@ const moreForms: [what: string, text: string][] = [
   ["module.require with its module bound", `console.log(module.require.bind(module)("./part.cjs").name);`],
   ["module.require under a name", `const load = module.require.bind(module);\nconsole.log(load("./part.cjs").name);`],
   ["module.require in a property", `const held = { it: module.require };\nconsole.log(held.it("./part.cjs").name);`],
-  ["module.require taken off its module", `const { require: it } = module;\nconsole.log(it.call(module, "./part.cjs").name);`],
+  [
+    "module.require taken off its module",
+    `const { require: it } = module;\nconsole.log(it.call(module, "./part.cjs").name);`,
+  ],
   ["the module", `function f(held) { return held.require("./part.cjs").name; }\nconsole.log(f(module));`],
   ["a bound path", `console.log(require.bind(null, "./part.cjs")().name);`],
   ["an array", `const held = [require];\nconsole.log(held[0]("./part.cjs").name);`],
@@ -53,7 +56,10 @@ const formsOfModules: [what: string, text: string][] = [
   ["a static field", `class A { static it = createRequire(import.meta.url); }\nconsole.log(A.it("./part.cjs").name);`],
   ["a function for a list", `console.log(["./part.cjs"].map(createRequire(import.meta.url))[0].name);`],
   ["a parameter", `const f = load => load("./part.cjs").name;\nconsole.log(f(createRequire(import.meta.url)));`],
-  ["a bound function", `const load = createRequire(import.meta.url).bind(null);\nconsole.log(load("./part.cjs").name);`],
+  [
+    "a bound function",
+    `const load = createRequire(import.meta.url).bind(null);\nconsole.log(load("./part.cjs").name);`,
+  ],
   ["import.meta.require", `const held = { it: import.meta.require };\nconsole.log(held.it("./part.cjs").name);`],
 ];
 

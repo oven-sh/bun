@@ -6,9 +6,11 @@ import { unsupported } from "../aot/harness/compiler";
 
 const TIMEOUT = 120_000;
 
-// Every test writes a copy of Bun, which is removed before it reaches the disk unless there are more than Linux keeps in
-// memory. Then whatever writes a file waits. A CI machine with 4 processors keeps three, for three files side by side.
-if (isLinux && !isASAN) testsAtOnce(Math.ceil(availableParallelism() / 4));
+// A build keeps every processor busy, so twenty at once starve the files beside this one. It also writes a copy of Bun,
+// which is removed before it reaches the disk unless there are more than Linux keeps in memory. Then whatever writes a
+// file waits. A CI machine with 4 processors keeps three, for three files side by side.
+const processors = availableParallelism();
+testsAtOnce(isLinux && !isASAN ? Math.ceil(processors / 4) : Math.max(2, processors >> 1));
 
 const program = {
   "main.ts": `

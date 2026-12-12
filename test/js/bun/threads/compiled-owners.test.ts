@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { compiled } from "./schedules";
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -71,5 +72,14 @@ describe.each([
     expect(result).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
     const lines = (await Bun.file(counts).text()).split("\n").filter(line => line.includes("StoreSharedField"));
     expect(lines.reduce((sum, line) => sum + parseInt(line), 0)).toBeWithin(1, 8000);
+  });
+});
+
+describe("a thread that has acted for a stopped one", () => {
+  const command = compiled("compiled-ownership-stops-fixture.ts");
+
+  // It takes an assertion to find this in a second. A release build aborts only after minutes.
+  test("does not go on as the owner of its cells", async () => {
+    expect(await run(command())).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
   });
 });

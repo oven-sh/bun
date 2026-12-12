@@ -1,7 +1,7 @@
 // One program for each way in which a program can come by the path of a module. Each has a subject, seenFolder/seenSubject, whose path that way reads or finds, and a bystander,
 // quietFolder/quietBystander, whose path nobody reads. Its row stores what it prints. Built with --obfuscate the program prints the same, unless `obfuscated` says otherwise, and the
 // executable holds of the four names those that are listed. It doesn't hold the path of a module that nobody reads, so a path that is made when the program runs may find nothing.
-// What a build without the flag writes holds every one of the names that the program spells.
+// What a build without the flag writes holds every one of the names that the program spells, be it an executable or, on the lane with a sanitizer, the program alone.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { rmSync, writeFileSync } from "node:fs";
@@ -44,21 +44,23 @@ async function namesIn(path: string) {
   const overlap = Math.max(...names.map(name => name.length)) - 1;
   const piece = Buffer.allocUnsafe(pieceSize + overlap);
   const missing = new Set(names);
-  await using file = await open(path, "r");
-  const { size } = await file.stat();
-  for (let end = size; end > 0 && missing.size > 0;) {
-    const start = Math.max(0, end - pieceSize);
-    // A piece reaches into the one that was read before it, so a name that lies across both is whole in it.
-    const length = Math.min(end - start + overlap, size - start);
-    // A read may return fewer bytes than were asked for. It returns none only at the end of the file.
-    for (let filled = 0; filled < length;) {
-      const { bytesRead } = await file.read(piece, filled, length - filled, start + filled);
-      if (bytesRead === 0) throw new Error(`${path} ends at ${start + filled}, in front of its ${size} bytes`);
-      filled += bytesRead;
+  {
+    await using file = await open(path, "r");
+    const { size } = await file.stat();
+    for (let end = size; end > 0 && missing.size > 0;) {
+      const start = Math.max(0, end - pieceSize);
+      // A piece reaches into the one that was read before it, so a name that lies across both is whole in it.
+      const length = Math.min(end - start + overlap, size - start);
+      // A read may return fewer bytes than were asked for. It returns none only at the end of the file.
+      for (let filled = 0; filled < length;) {
+        const { bytesRead } = await file.read(piece, filled, length - filled, start + filled);
+        if (bytesRead === 0) throw new Error(`${path} ends at ${start + filled}, in front of its ${size} bytes`);
+        filled += bytesRead;
+      }
+      const seen = piece.subarray(0, length);
+      for (const name of missing) if (seen.includes(name)) missing.delete(name);
+      end = start;
     }
-    const seen = piece.subarray(0, length);
-    for (const name of missing) if (seen.includes(name)) missing.delete(name);
-    end = start;
   }
   if (missing.size > 0) {
     const stored = await storedStrings(path);
@@ -660,7 +662,9 @@ describe.concurrent("an obfuscated executable says nothing about its sources:", 
           "removed.toml": "port = 2",
           "app/seenFolder/seenSubject.ts": 'export const value = "subject";\n',
         });
-        const [hosts, asset, app] = ["hosts", "asset.txt", "app"].map(name => join(String(dir), name));
+        const [notes, hosts, asset, app] = ["notes.txt", "hosts", "asset.txt", "app"].map(name =>
+          join(String(dir), name),
+        );
         const paths = [
           app + "/../notes.txt",
           hosts,
@@ -686,10 +690,19 @@ console.log([notes, asset, settings].map(path => require("node:fs").readFileSync
         const executable = await compile(app, "main.cjs", "obfuscated", buildFlags.obfuscate, "--asset=../asset.txt");
         rmSync(asset);
         rmSync(join(String(dir), "removed.toml"));
-        const ran = await spawned([executable], app, env);
-        expect(asShown(ran, String(dir))).toEqual({
-          stdout:
-            "<sources>/notes.txt\n<sources>/hosts\n<image>/seenFolder/seenSubject.ts\ntrue true true\n1 2 2\nnotes,asset,port = 1\n",
+        const { stdout, ...rest } = await spawned([executable], app, env);
+        // The two paths outside the root are compared as they are printed. The third line is a path in the image.
+        const lines = stdout.split("\n").map((line, at) => (at === 2 ? shown(line, app) : line));
+        expect({ lines, ...rest }).toEqual({
+          lines: [
+            notes,
+            hosts,
+            "<image>/seenFolder/seenSubject.ts",
+            "true true true",
+            "1 2 2",
+            "notes,asset,port = 1",
+            "",
+          ],
           ...ranToItsEnd,
         });
       }),

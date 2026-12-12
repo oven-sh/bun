@@ -270,11 +270,16 @@ fn resolve_imports_in(
     let exports_implicitly =
         !has_other_module_syntax && top_level().any(|it| declares_a_name(&parsed, it));
 
+    let rewritten = checker.rewritten_specifiers(file);
     let mut list: Vec<Import> = Vec::new();
     let mut add = |start: u32, specifier: &[u8], kind: SpecifierKind, mode: ResolutionMode| {
         let Some(end) = end_of_string_literal(text, start as usize) else {
             return;
         };
+        // The emit can have rewritten it. `file` and the bundler know it as it was.
+        let first = rewritten.partition_point(|it| &it.0[..] < specifier);
+        let before_rewrite = rewritten.get(first).filter(|it| it.0 == specifier);
+        let specifier = before_rewrite.map_or(specifier, |it| &it.1[..]);
         let range = |it: StmtId| (parsed[it].start, parsed[it].loc.end);
         let holds = |it: StmtId| (range(it).0..range(it).1).contains(&start);
         let statement = (parsed.imports.iter().map(|it| it.stmt))

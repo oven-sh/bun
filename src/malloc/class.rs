@@ -11,8 +11,12 @@ pub(crate) const MAX_RUN_BLOCK: usize = 512 << 10;
 
 pub(crate) const SLAB_CLASSES: usize = 39;
 pub(crate) const RUN_CLASSES: usize = 3;
+/// In place of those, for a typed heap: pages of runs of one length.
+pub(crate) const FIXED_CLASSES: usize = if cfg!(bun_hardened_malloc) { 20 } else { 0 };
+const FIRST_FIXED: usize = SLAB_CLASSES + RUN_CLASSES;
+const FIXED_LENGTHS: [u8; 8] = [5, 6, 7, 8, 10, 12, 14, 16];
 /// The classes with a cursor. A set of them is a `u64`.
-pub(crate) const CLASSES: usize = SLAB_CLASSES + RUN_CLASSES;
+pub(crate) const CLASSES: usize = FIRST_FIXED + FIXED_CLASSES;
 /// The length of an array that the fast path indexes, with a mask in place of a bounds check.
 pub(crate) const PADDED_CLASSES: usize = 64;
 /// The class of a page that is one block.
@@ -106,7 +110,40 @@ pub(crate) fn slab_class(size: usize) -> Option<usize> {
 /// A page of this run class has up to 64 units of `1 << unit_shift` bytes.
 #[inline(always)]
 pub(crate) fn unit_shift(class: usize) -> usize {
-    12 + 2 * (class - SLAB_CLASSES)
+    let run_class = match fixed_index(class) {
+        Some(index) => index / FIXED_LENGTHS.len(),
+        None => class - SLAB_CLASSES,
+    };
+    12 + 2 * run_class
+}
+
+#[inline(always)]
+pub(crate) fn fixed_index(class: usize) -> Option<usize> {
+    (cfg!(bun_hardened_malloc) && (FIRST_FIXED..CLASSES).contains(&class))
+        .then(|| class - FIRST_FIXED)
+}
+
+/// How many units each block of the class has, if they all have the same number.
+#[inline(always)]
+pub(crate) fn fixed_length(class: usize) -> Option<usize> {
+    Some(FIXED_LENGTHS[fixed_index(class)? % FIXED_LENGTHS.len()].into())
+}
+
+/// `of`, for a heap in which no two sizes share a page.
+#[inline]
+pub(crate) fn of_typed(size: usize, align: usize) -> usize {
+    let class = of(size, align);
+    if !(SLAB_CLASSES..FIRST_FIXED).contains(&class) {
+        return class;
+    }
+    // Blocks of one length start at multiples of it, so alignment needs no larger unit.
+    let size = round_up(size, align);
+    let class = of(size, 1);
+    let length = size.div_ceil(1 << unit_shift(class));
+    let lengths = FIXED_LENGTHS
+        .iter()
+        .take_while(|&&it| usize::from(it) < length);
+    FIRST_FIXED + (class - SLAB_CLASSES) * FIXED_LENGTHS.len() + lengths.count()
 }
 
 /// The class of a multiple of `align` has blocks that are all aligned to it.

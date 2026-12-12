@@ -48,6 +48,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-mock-whose-factory-settles-after-a-load-has-begun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-mocked-file-and-a-mocked-file-that-it-imports.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -61,6 +65,10 @@
     "asan": 14000
   },
   "aot/a-preloads-mock-of-a-data-file-after-a-test-file-that-imported-it-as-text.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-preloads-mock-of-a-package-whose-original-was-imported.test.ts": {
     "default": 5000,
     "asan": 14000
   },
@@ -115,6 +123,14 @@
   "aot/equality-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000
+  },
+  "aot/function-text-that-parses.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/getters-copied-behind-code-of-the-program.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/import-cycle-below-a-test-file-that-hands-vi-on.test.ts": {
     "default": 5000,

@@ -294,13 +294,18 @@ const cases = {
     const write = hash => attempt(() => hash.write("x"));
     const [looked, written] = times(2, () => createHash("sha256"));
     await onThreads(1, () => {
-      attempt(() => looked.destroyed);
+      check(looked.destroyed, false);
+      check(looked instanceof Writable, true);
+      check(
+        attempt(() => written.end("x")),
+        "ConcurrentAccessError",
+      );
       check(write(written), "ConcurrentAccessError");
     });
     check(write(looked), true);
     check(write(written), true);
 
-    // One that a Thread has made belongs to the first that uses it as a stream.
+    // One that a Thread has made belongs to the first that needs its state.
     const [hashes] = await onThreads(1, () => times(500, () => createHash("sha256")));
     const results = await onThreads(4, () => hashes.map(write));
     hashes.forEach((_, i) => check(results.filter(each => each[i] === true).length, 1));

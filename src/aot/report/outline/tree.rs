@@ -220,7 +220,8 @@ impl<'a, 's> Tree<'a, 's> {
             StmtKind::Return(value) => value,
             _ => ExprId::NONE,
         });
-        let yielded = bound.ids(info.yields).map(|it| match hir[it].kind {
+        let yields = bound.yields_of(function);
+        let yielded = bound.ids(yields).map(|it| match hir[it].kind {
             ExprKind::Yield { value, .. } => value,
             _ => ExprId::NONE,
         });

@@ -11,8 +11,10 @@ use bun_core::strings::{
 };
 use bun_paths::{Path, path_buffer_pool, without_leading_dot_slash, without_leading_sep};
 use bun_sema::atom::Interner;
+use bun_sema::content_mapper::Processes;
+pub use bun_sema::content_mapper::{Call, CallError, Connection, Mapper, Transport};
 use bun_sema::hir;
-use bun_sema::json::Json;
+pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
@@ -64,10 +66,13 @@ fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
     is_representable.then_some(native)
 }
 
+pub(crate) fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
+    bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()
+}
+
 /// Opening a named pipe waits for a writer, and some devices never end.
 pub fn is_regular_file(path: &[u8]) -> bool {
-    let stat = to_syscall_path(path).and_then(|it| bun_sys::stat(&Path::from(it)).ok());
-    stat.is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
+    stat(path).is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
 }
 
 /// A drive's root is `/C:`. The system treats `C:` as the working directory on that drive, so it needs `/C:/`. The same
@@ -484,13 +489,18 @@ pub struct Disk {
     pub(crate) script_kinds_by_extension: Vec<(Vec<u8>, ScriptKind)>,
     /// `Provided::schema_extensions`
     pub(crate) schema_extensions: Vec<Vec<u8>>,
-    pub(crate) schema_errors: bun_threading::Guarded<Vec<crate::Diagnostic>>,
+    /// By the schema that can't be compiled, which a program may not have.
+    pub(crate) schema_errors: bun_threading::Guarded<FxHashMap<Vec<u8>, crate::Diagnostic>>,
+    /// `PlanOptions::parses_as_before_typescript_7_1`
+    pub(crate) parses_as_before_typescript_7_1: bool,
     pub before_read: Option<BeforeRead>,
     /// `Host::extended_config`. The projects of a build often extend the same file.
     extended_configs: bun_threading::Guarded<FxHashMap<Vec<u8>, CachedConfig>>,
     /// `Host::shared_paths`
     paths: bun_threading::Guarded<FxHashSet<Arc<Paths>>>,
     pub(crate) scripts_of_page: Option<ScriptsOfPage>,
+    /// `Host::content_mapper_processes`
+    pub(crate) content_mapper_processes: Option<Processes>,
 }
 
 /// The text of files that the check's caller has already read, by path in the checker's format, as UTF-8, without a
@@ -520,6 +530,10 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
+    /// `--runExternalCode`: starts the content mappers that configuration files list, and talks to them. `None`: no
+    /// content mapper runs. Only a flag that a person typed on the command line may set this, or the caller of
+    /// `Bun.build`.
+    pub content_mapper_transport: Option<Box<dyn Transport>>,
     /// `Options::build_files`
     pub build_files: BuildFiles,
 }
@@ -618,7 +632,7 @@ fn read_file(directory: Fd, name: &[u8], buffer: &mut Vec<u8>) -> Option<Vec<u8>
 
 #[cfg(unix)]
 fn stamp_on_disk(path: &[u8]) -> Option<FileStamp> {
-    let stat = bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()?;
+    let stat = stat(path)?;
     Some(FileStamp {
         device: stat.st_dev as u64,
         inode: stat.st_ino as u64,
@@ -790,8 +804,10 @@ impl Disk {
             script_kinds_by_extension: Vec::new(),
             schema_extensions: Vec::new(),
             schema_errors: Default::default(),
+            parses_as_before_typescript_7_1: false,
             before_read: None,
             scripts_of_page: None,
+            content_mapper_processes: None,
         }
     }
 
@@ -1401,7 +1417,7 @@ impl Expected {
     }
 }
 
-/// `unmarshalJSONValueV2`. Returns `None` if `strconv.ParseFloat` returns `ErrRange` for a number, or if the stack,
+/// `unmarshalJSONValueFrom`. Returns `None` if `strconv.ParseFloat` returns `ErrRange` for a number, or if the stack,
 /// which grows in Go, is exhausted.
 fn unmarshal_json_value(value: &JsonValue, has_duplicates: bool) -> Option<Json> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
@@ -1515,6 +1531,51 @@ fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
     unmarshal_fields(root.get(), log.warnings.get() > 0)
 }
 
+/// `Connection::receive` with this crate's JSON parser.
+pub fn receive_from_content_mapper(
+    connection: &Connection,
+    bytes: &[u8],
+) -> Result<Vec<u8>, CallError> {
+    connection.receive(bytes, &|text| {
+        parse_json_with(&Arena::new(), text, DuplicateNames::Rejected)
+    })
+}
+
+/// `json.AllowDuplicateNames`
+#[derive(Copy, Clone, PartialEq)]
+enum DuplicateNames {
+    Allowed,
+    Rejected,
+}
+
+/// `Host::parse_json`
+fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json> {
+    parse_json_with(arena, text, DuplicateNames::Allowed)
+}
+
+fn parse_json_with(arena: &Arena, text: &[u8], duplicate_names: DuplicateNames) -> Option<Json> {
+    use bun_parsers::json::ParsedJson;
+    if !is_valid(text) {
+        return None;
+    }
+    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
+    let _ast_scope = ast_memory_allocator.enter();
+    let source = bun_ast::Source::init_path_string(b"value.json".as_slice(), text);
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
+    let root = match parsed.root.data {
+        bun_ast::expr::Data::EObjectJSON(object) => JsonValue::Object(object),
+        bun_ast::expr::Data::EArrayJSON(array) => JsonValue::Array(array),
+        _ => return None,
+    };
+    // The only warning is about a duplicate key.
+    let has_duplicates = log.warnings.get() > 0;
+    if has_duplicates && duplicate_names == DuplicateNames::Rejected {
+        return None;
+    }
+    unmarshal_json_value(&root, has_duplicates)
+}
+
 /// Every member of a JSON object, such as a source map.
 pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
     use bun_parsers::json::ParsedJson;
@@ -1622,11 +1683,15 @@ impl Host for UncachedDisk<'_> {
             atoms,
             options.experimental_decorators,
             options.module_detection == ModuleDetection::Force,
+            false,
             options.reads_as_bun_run,
         )
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        parse_json(arena, text)
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         (0..count).for_each(work);
@@ -1667,7 +1732,7 @@ impl Disk {
             Ok(module) => Cow::Owned(module),
             Err(error) => {
                 let diagnostic = crate::diagnostic_of_schema(path, text, &error);
-                self.schema_errors.lock().push(diagnostic);
+                self.schema_errors.lock().insert(path.to_vec(), diagnostic);
                 Cow::Borrowed(b"export {};")
             }
         }
@@ -1748,6 +1813,9 @@ impl Host for Disk {
             true => self.compile_schema(path, &text),
             false => text,
         })
+    }
+    fn read_uncompiled(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        self.is_schema(path).then(|| self.read_as_written(path))?
     }
     fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
         self.read(path).unwrap_or_else(|| {
@@ -1858,6 +1926,7 @@ impl Host for Disk {
             atoms,
             options.experimental_decorators,
             options.module_detection == ModuleDetection::Force,
+            self.parses_as_before_typescript_7_1,
             options.reads_as_bun_run,
         )
     }
@@ -1901,6 +1970,12 @@ impl Host for Disk {
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        parse_json(arena, text)
+    }
+    fn content_mapper_processes(&self) -> Option<&Processes> {
+        self.content_mapper_processes.as_ref()
     }
     fn loaded(&self) {
         // With shares, the threads continue with the next program's files, so they keep the parser's caches.

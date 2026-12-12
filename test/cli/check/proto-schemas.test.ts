@@ -118,6 +118,7 @@ test.concurrent.each([
   `await import("./a.proto", { with: { type: "text" } } as const);`,
   `await import("./a.proto", { with: { type: "text" as const } satisfies ImportAttributes });`,
   `import a from "./a.proto" with { type: "text" };\nawait import("./a.proto", { with: { type: "file" } });`,
+  `import a from "./a.proto" with { type: "text" };\nawait import.source("./a.proto", { with: { type: "text" } });`,
 ])("nor is it by %s", async load => {
   const files = {
     "main.ts": `import type { User } from "./b.proto";\nexport const wrong: User["name"] = 1;\n${load}\n`,

@@ -17,7 +17,8 @@ const createSlice = `declare function createSlice<State, Reducers extends Record
 ): { actions: Reducers };
 `;
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1. Under strict, 7.0.2 reports TS7022 for `slice` and TS2502 for `payload`: the
+// annotation resolves the call again inside itself, where 7.0.2 compares `Reducers` with its constraint. 7.1 doesn't.
 test.concurrent.each<[string, boolean, string, string[]]>([
   [
     "a reducer that returns its state",
@@ -83,10 +84,7 @@ test.concurrent.each<[string, boolean, string, string[]]>([
   },
 });
 `,
-    [
-      "main.ts(4,14): error TS7022: 'slice' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-      "main.ts(7,28): error TS2502: 'payload' is referenced directly or indirectly in its own type annotation.",
-    ],
+    [],
   ],
 ])("%s", async (_, strict, text, errors) => {
   using dir = tempDir("check-callbacks-that-name-the-result", {

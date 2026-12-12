@@ -7,6 +7,7 @@ mod compile;
 pub mod declaration_imports;
 pub mod format;
 pub mod host;
+mod incremental;
 pub mod outline;
 pub mod typed_files;
 
@@ -20,6 +21,7 @@ pub use compile::{
     log_message, resolve_names_known_in_part, run_on_one_thread_while, run_on_region_thread,
     run_on_threads_while, says_that_name_is_not_found, wake_idle_region_threads,
 };
+pub use incremental::Incremental;
 
 use bstr::ByteSlice;
 use bun_core::file_steps::{self, FileStep};
@@ -33,25 +35,26 @@ use bun_sema::check::errors::Checked;
 use bun_sema::check::explain::Explained;
 use bun_sema::check::{Checker, Program, Requested, compute_ecma_line_starts};
 use bun_sema::config::{self, ConfigError};
+use bun_sema::content_mapper::{Fidelity, OptionDiagnostic, Processes};
 use bun_sema::hir::{self, FileKind};
-use bun_sema::json::Json;
+use bun_sema::json::{Json, TsConfigSourceFile};
 use bun_sema::messages;
 use bun_sema::program::{
-    COMPARE_PATHS_CASE_SENSITIVE, FileId, Files, GlobalName, Run,
-    declaration_emit_output_file_path, has_libraries, own_emit_output_file_path,
+    ContentMapped, FileId, Files, GlobalName, Run, declaration_emit_output_file_path,
+    has_libraries, own_emit_output_file_path,
 };
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, Host, ModuleDetection, Options, ParseOptions, ProjectFile, ProjectFiles,
     ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
-    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
-    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
-    typescript_path,
+    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
+    is_script_to_host_alone, join, output_declaration_file_name, parent_directory,
+    run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
-use bun_sema::verify::verify_project_references;
+use bun_sema::verify::{content_mapper_option_span, verify_project_references};
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -1372,6 +1375,8 @@ pub struct PlanOptions {
     /// project reports in it. So every root file is loaded, a page leads nowhere, and a file that the project doesn't have
     /// isn't added to it but is an error, like a directory.
     pub reports_only_requested_paths: bool,
+    /// Only for a request that `stops_like_tsc`, has no `after_file`, and provides no files.
+    pub incremental: Incremental,
     /// `Report::times_of_files`
     pub times_files: bool,
     /// Without a configuration file the defaults are `tsc`'s where `bun init` writes otherwise: the library is the default
@@ -1416,8 +1421,11 @@ pub struct PlanOptions {
     /// A program's `lib.*.d.ts` files come from the `typescript` installed for it: the first `node_modules/typescript`
     /// from the configuration file's directory upwards, if it has the files that `lib` and `target` require. Otherwise
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
-    /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_MAJOR`.
+    /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_VERSION`.
     pub prefers_project_typescript_libs: bool,
+    /// `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named `#a`. `bun lint`
+    /// reads the trees of the programs, and typescript-eslint's parser accepts all three. oxlint accepts the first two.
+    pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
     /// the same sources for a hundred programs.
@@ -1527,6 +1535,9 @@ pub struct CommandLine {
     pub project: Option<Vec<u8>>,
     /// `--build`, which need not be the first argument.
     pub build: bool,
+    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it has no effect, because only
+    /// the person who runs the command may allow a project to run programs.
+    pub runs_external_code: bool,
     /// The other `options`.
     pub compiler_options: Vec<CompilerOption>,
     /// The `errors` about response files. See `Request::errors`.
@@ -1553,6 +1564,12 @@ fn get_input_option_name(flag: &[u8]) -> &[u8] {
     let mut short_option_names = SHORT_OPTION_NAMES.iter();
     let long = short_option_names.find(|(short, _)| short[1..].eq_ignore_ascii_case(name));
     long.map_or(name, |(_, long)| &long[2..])
+}
+
+/// True if the argument `s` is `--runExternalCode`, with or without a value after `=`.
+pub fn is_run_external_code_flag(s: &[u8]) -> bool {
+    let flag = strings::split_once_char(s, b'=').map_or(s, |it| it.0);
+    flag.starts_with(b"-") && get_input_option_name(flag).eq_ignore_ascii_case(b"runExternalCode")
 }
 
 /// `commandLineParser`
@@ -1593,15 +1610,14 @@ impl CommandLineParser<'_> {
 
     /// `parseResponseFile`
     fn parse_response_file(&mut self, file_name: &[u8]) {
-        const MAX_NESTED: usize = 64;
         let file_name = join(self.cwd, file_name);
-        // `tryReadFile`. The original keeps reading a file that includes itself, or a long chain of files, until it
-        // overflows its stack.
-        let is_rejected =
-            self.response_files.len() >= MAX_NESTED || self.response_files.contains(&file_name);
-        let text = match is_rejected {
-            true => None,
-            false => host::read_at(&file_name, false),
+        if self.response_files.contains(&file_name) {
+            return;
+        }
+        // `tryReadFile`. The original's stack grows with a long chain of files.
+        let text = match bun_core::StackCheck::init().is_safe_to_recurse() {
+            true => host::read_at(&file_name, false),
+            false => None,
         };
         let Some(text) = text else {
             let cannot_read = global(5083, &[displayed_path(&file_name)]);
@@ -1652,6 +1668,16 @@ impl CommandLineParser<'_> {
             self.parsed.build = true;
             return i;
         }
+        if is_run_external_code_flag(s) {
+            let is_value = |next: &&[u8]| matches!(*next, b"true" | b"false" | b"null");
+            let next = args.get(i).copied().filter(is_value);
+            let next = next.filter(|_| inline_value.is_none());
+            if self.response_files.is_empty() {
+                self.parsed.runs_external_code =
+                    matches!(inline_value.or(next), None | Some(b"true"));
+            }
+            return i + usize::from(next.is_some());
+        }
         // A boolean only consumes the next argument if that's one of its values.
         let is_value = |next: &&[u8]| {
             !is_boolean_compiler_option(name) || matches!(*next, b"true" | b"false" | b"null")
@@ -1661,6 +1687,15 @@ impl CommandLineParser<'_> {
             None => args.get(i).copied().filter(is_value),
         };
         let consumes_next = match compiler_option_from_flag(name, inline_value.or(next)) {
+            Ok(CompilerOption(name, value))
+                if bun_sema::config_options::is_file_path(&name)
+                    && (value.as_str())
+                        .is_some_and(|path| config::is_network_path_value(path, self.cwd)) =>
+            {
+                let path = value.as_str().unwrap_or_default();
+                self.parsed.errors.push(global(5116, &[path]));
+                true
+            }
             Ok(CompilerOption(name, value)) => {
                 // An empty list means `ParseListTypeOption` saw a flag, which isn't consumed and stays the next
                 // argument.
@@ -1724,7 +1759,7 @@ fn installed_typescript(host: &dyn Host, config: &[u8]) -> Option<Vec<u8>> {
         .find(|package| host.is_dir(package))
 }
 
-/// `resolve::INSTALLED_MAJOR` for the configuration file at `config`. See
+/// `resolve::INSTALLED_VERSION` for the configuration file at `config`. See
 /// `PlanOptions::prefers_project_typescript_libs`.
 fn installed_typescript_defaults(
     host: &dyn Host,
@@ -1734,22 +1769,23 @@ fn installed_typescript_defaults(
     if !request.plan_options.prefers_project_typescript_libs {
         return None;
     }
-    installed_major(host, config)
+    installed_version(host, config)
 }
 
-/// `resolve::INSTALLED_MAJOR`
-fn installed_major(host: &dyn Host, config: &[u8]) -> Option<(Vec<u8>, Json)> {
-    major_of_typescript_at(host, &installed_typescript(host, config)?)
+/// `resolve::INSTALLED_VERSION`
+fn installed_version(host: &dyn Host, config: &[u8]) -> Option<(Vec<u8>, Json)> {
+    version_of_typescript_at(host, &installed_typescript(host, config)?)
 }
 
-fn major_of_typescript_at(host: &dyn Host, package: &[u8]) -> Option<(Vec<u8>, Json)> {
+fn version_of_typescript_at(host: &dyn Host, package: &[u8]) -> Option<(Vec<u8>, Json)> {
     let text = host.read(&inside(package, b"package.json"))?;
     let fields = host.parse_package_json(Session::new().arena(), &text)?;
     let version = fields.get(b"version")?.as_str()?;
-    let major = &version[..strings::index_of_char_usize(version, b'.')?];
-    let major: u32 = std::str::from_utf8(major).ok()?.parse().ok()?;
-    let name = bun_sema::resolve::INSTALLED_MAJOR.to_vec();
-    Some((name, Json::Number(f64::from(major))))
+    let minor = strings::index_of_char_usize(version, b'.')? + 1;
+    let end = minor + strings::index_of_char_usize(&version[minor..], b'.')?;
+    let version: f64 = std::str::from_utf8(&version[..end]).ok()?.parse().ok()?;
+    let name = bun_sema::resolve::INSTALLED_VERSION.to_vec();
+    Some((name, Json::Number(version)))
 }
 
 /// The TypeScript version that the type checker is a port of.
@@ -1864,9 +1900,39 @@ pub struct Diagnostic {
     /// The project of a build that reported it, in build order. A file that two projects include counts as a file of
     /// each, just as it's a `SourceFile` of each program.
     pub project: u32,
+    /// `Source()`: what precedes the code instead of `TS`, for an error that a content mapper wrote. Empty otherwise.
+    pub external_source: Box<[u8]>,
+    /// Set for an error in a file that a content mapper produced, if it's displayed somewhere else than where the
+    /// checker found it.
+    pub found_at: Option<Box<FoundAt>>,
     pub class: DiagnosticClass,
     pub subject: DiagnosticSubject,
     pub file: Option<FileId>,
+}
+
+/// `File().FileName()` and `Loc()` of a diagnostic, which `CompareDiagnostics` orders by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundAt {
+    pub path: Vec<u8>,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Diagnostic {
+    /// Returns the code as it's printed: `TS2322`. `None` for one of Bun's own diagnostics, which have no code.
+    pub fn code_label(&self) -> Option<Vec<u8>> {
+        let source: &[u8] = match (&self.external_source[..], self.code) {
+            (b"", 0) => return None,
+            (b"", _) => b"TS",
+            (source, _) => source,
+        };
+        Some([source, (self.code as i32).to_string().as_bytes()].concat())
+    }
+
+    /// `getDiagnosticPath`
+    pub fn found_in(&self) -> &[u8] {
+        self.found_at.as_ref().map_or(&self.path, |it| &it.path)
+    }
 }
 
 /// `taskResult.builder`: how much of a `Report` one task of a build printed.
@@ -1955,6 +2021,8 @@ pub struct Report {
     pub not_installed: Vec<NotInstalled>,
     /// The scripts of pages that checked files import, which aren't in those files' program.
     scripts_elsewhere: Vec<Vec<u8>>,
+    /// The files of the programs that the host compiles.
+    scripts_to_host_alone: Vec<Vec<u8>>,
     /// `UseCaseSensitiveFileNames`
     pub is_case_sensitive: bool,
     /// `--quiet`, which only a command line can set. No diagnostic is printed.
@@ -1972,6 +2040,8 @@ pub struct Report {
     /// `files_loaded`, and once here if both parse it the same way.
     pub shared_parses: usize,
     pub files_checked: usize,
+    /// The files among `files_checked` whose results are those of an earlier run. See `PlanOptions::incremental`.
+    pub files_reused: usize,
     /// The files that would have been checked in a program with an error in its syntax, its options or its global
     /// types. As in `tsc`, nothing else is reported for such a program.
     pub files_not_checked: usize,
@@ -2034,12 +2104,14 @@ impl Report {
         self.globals.extend(other.globals);
         self.listed_files.extend(other.listed_files);
         self.scripts_elsewhere.extend(other.scripts_elsewhere);
+        (self.scripts_to_host_alone).extend(other.scripts_to_host_alone);
         self.resolution_trace.extend(other.resolution_trace);
         self.tasks.extend(other.tasks);
         self.has_bun_types_installed |= other.has_bun_types_installed;
         self.files_loaded += other.files_loaded;
         self.shared_parses += other.shared_parses;
         self.files_checked += other.files_checked;
+        self.files_reused += other.files_reused;
         self.files_not_checked += other.files_not_checked;
         self.files_with_no_check += other.files_with_no_check;
         self.tasks_run += other.tasks_run;
@@ -2141,6 +2213,8 @@ fn new_compiler_diagnostic(code: u32, args: Box<[Box<[u8]>]>) -> Diagnostic {
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: DiagnosticClass::of_code(code),
         subject: DiagnosticSubject::None,
         file: None,
@@ -2226,6 +2300,118 @@ fn located_after(
             .collect(),
         source_line: source_line + 1,
         ..reported
+    }
+}
+
+/// A file that a content mapper produced, and what's needed to display an error in it.
+struct MappedFile<'a> {
+    mapped: &'a ContentMapped,
+    /// `FileName()`
+    path: &'a [u8],
+    /// `OriginalFileName()`: the file on disk.
+    original_path: &'a [u8],
+    original: &'a [u8],
+    original_starts: Vec<u32>,
+    generated: &'a [u8],
+    generated_starts: Vec<u32>,
+    /// `ContentMapper()`
+    identity: Vec<u8>,
+    uses_bun_commands: bool,
+}
+
+impl<'a> MappedFile<'a> {
+    /// Returns `None` unless a content mapper produced `file`.
+    fn new(files: &'a Files<'a>, file: FileId, uses_bun_commands: bool) -> Option<MappedFile<'a>> {
+        let module = files.module(file);
+        let mapped = module.content_mapped?;
+        let canonical = mapped.canonical_file_name.as_ref();
+        let canonical = canonical.and_then(|name| files.by_path.get(name));
+        let canonical = canonical.map_or(module, |file| files.module(file));
+        let original = &canonical.content_mapped?.original_text[..];
+        let generated = &files.hir(file).text[..];
+        Some(MappedFile {
+            mapped,
+            path: module.file_name(),
+            original_path: canonical.file_name(),
+            original,
+            original_starts: compute_ecma_line_starts(original),
+            generated,
+            generated_starts: compute_ecma_line_starts(generated),
+            identity: files.options.content_mappers[mapped.mapper].identity(),
+            uses_bun_commands,
+        })
+    }
+
+    /// `ASTDiagnostic`: returns `reported`, which the checker found at `start..end`, located where it's displayed.
+    fn located(&self, start: u32, end: u32, mut reported: Diagnostic) -> Diagnostic {
+        let in_original = |start: u32, end: u32, reported: Diagnostic| {
+            let (text, starts) = (self.original, &self.original_starts);
+            located(self.original_path, text, starts, start, end, reported)
+        };
+        reported.found_at = Some(Box::new(FoundAt {
+            path: self.path.to_vec(),
+            start,
+            end,
+        }));
+        // A mapper's own errors are already in the original text.
+        if !reported.external_source.is_empty() {
+            return in_original(start, end, reported);
+        }
+        let span = (self.mapped.span_map.as_ref())
+            .map(|span_map| span_map.virtual_to_original_span(start, end));
+        match span {
+            Some(span) if span.fidelity != Fidelity::None => {
+                self.show_original_name(start, end, &mut reported);
+                return in_original(span.start, span.end, reported);
+            }
+            Some(_) => {
+                let note = MessageChain {
+                    code: 18074,
+                    args: Box::new([self.identity.as_slice().into()]),
+                    message_chain: Vec::new(),
+                };
+                note.flatten(&mut reported.text, 1);
+                reported.message_chain.push(note);
+            }
+            None => {}
+        }
+        let (text, starts) = (self.generated, &self.generated_starts);
+        located(self.original_path, text, starts, start, end, reported)
+    }
+
+    /// `displayMessageArgs`: if `start..end` is exactly an alias segment, the message shows the original name wherever
+    /// an argument is the generated name.
+    fn show_original_name(&self, start: u32, end: u32, reported: &mut Diagnostic) {
+        let span_map = self.mapped.span_map.as_ref();
+        let Some(alias) = span_map.and_then(|it| it.alias_for_virtual_span(start, end)) else {
+            return;
+        };
+        let generated_name = self.generated.get(start as usize..end as usize);
+        let original_name =
+            (self.original).get(alias.original_start as usize..alias.original_end as usize);
+        let (Some(generated_name), Some(original_name)) = (generated_name, original_name) else {
+            return;
+        };
+        let Some((_, template)) = messages::message(reported.code) else {
+            return;
+        };
+        let args = reported
+            .args
+            .iter()
+            .map(|arg| match **arg == *generated_name {
+                true => original_name,
+                false => &arg[..],
+            });
+        let args: Vec<&[u8]> = args.collect();
+        let mut text = Vec::new();
+        messages::format(&mut text, template, &args);
+        for chain in &reported.message_chain {
+            chain.flatten(&mut text, 1);
+        }
+        reported.text = match self.uses_bun_commands {
+            true => with_bun_commands(text),
+            false => text,
+        };
     }
 }
 
@@ -2354,6 +2540,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.schema_extensions = (provided.schema_extensions).unwrap_or_else(|| vec![b".proto".into()]);
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
+    disk.content_mapper_processes = provided.content_mapper_transport.map(Processes::new);
     disk.build_files = provided.build_files;
     let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
@@ -2380,20 +2567,27 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     });
     disk.script_kinds = script_kinds.collect();
     disk.script_kinds_by_extension = request.script_kinds_by_extension.to_vec();
+    disk.parses_as_before_typescript_7_1 = request.plan_options.parses_as_before_typescript_7_1;
     // Work outside a parallel region runs on this thread.
     let lent = disk.caches.lend();
     let report = check_request(&disk, request);
+    // The disk isn't always dropped.
+    if let Some(processes) = &disk.content_mapper_processes {
+        processes.close();
+    }
     let mut then = |mut report: Report| {
         // Nobody can edit what a schema compiles to, so an old `target` or `lib` is not held against it.
-        report.drop_diagnostics(|it| disk.is_schema(&it.path));
-        let mut schema_errors = std::mem::take(&mut *disk.schema_errors.lock());
+        report.drop_diagnostics(|it| disk.is_schema(&it.path) && it.found_at.is_none());
+        let mut by_schema = std::mem::take(&mut *disk.schema_errors.lock());
+        let in_programs = report.scripts_to_host_alone.iter();
+        let mut schema_errors = Vec::from_iter(in_programs.filter_map(|it| by_schema.remove(it)));
         sort_and_deduplicate(&mut schema_errors);
         report.diagnostics.splice(..0, schema_errors);
         report.is_case_sensitive = disk.is_case_sensitive();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
         report.not_installed =
             dependencies_not_installed(&disk, &cwd, &project, &report.diagnostics);
-        then(report)
+        then(report);
     };
     if disk.ends_the_process {
         let mut sessions = std::mem::take(&mut *disk.to_drop_before_the_process_ends.lock());
@@ -2490,6 +2684,7 @@ fn dependencies_not_installed(
     };
     let cwd_manifest = nearest(cwd);
     let mut found: Vec<NotInstalled> = Vec::new();
+    let mut manifests: FxHashMap<Vec<u8>, Option<Json>> = FxHashMap::default();
     for (from, package) in missing {
         let Some(manifest) = nearest(from) else {
             continue;
@@ -2499,8 +2694,8 @@ fn dependencies_not_installed(
         if ancestors(from).any(|dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js")) {
             continue;
         }
-        let text = host.read(&manifest);
-        let Some(json) = text.and_then(|text| host.parse_package_json(&arena, &text)) else {
+        let parse = || host.parse_package_json(&arena, &host.read(&manifest)?);
+        let Some(json) = &*manifests.entry(manifest.clone()).or_insert_with(parse) else {
             continue;
         };
         // The types of `@scope/name` are in `@types/scope__name`.
@@ -2582,8 +2777,9 @@ impl Projects {
         })
     }
 
-    /// Returns `config`, or else the first of the projects it references, directly or indirectly, that has `file` among
-    /// its files.
+    /// Returns the first of `config` and the projects it references, directly or indirectly, that has `file` among its
+    /// files. If a project that this one references has it too, the file is checked there: in the one that refers to it
+    /// it's the source of a project reference (`IsSourceFromProjectReference`).
     fn find_project_with(
         &mut self,
         disk: &host::Disk,
@@ -2597,6 +2793,7 @@ impl Projects {
         // The configuration files still to visit, next one last. It's a loop because a chain of references can be
         // arbitrarily long.
         let mut pending = vec![config.to_vec()];
+        let mut owner = None;
         while let Some(config) = pending.pop() {
             let is_seen = |it: &Vec<u8>| is_same_path(it, &config, is_case_sensitive);
             if seen.iter().any(is_seen) || !disk.is_file(&config) {
@@ -2609,11 +2806,10 @@ impl Projects {
                 continue;
             };
             let references = project.references.iter().rev();
-            pending.extend(
-                references
-                    .filter(|_| follows_references)
-                    .map(|it| config::resolve_config_file_name_of_project_reference(&it.path)),
-            );
+            let references: Vec<Vec<u8>> = references
+                .filter(|_| follows_references)
+                .map(|it| config::resolve_config_file_name_of_project_reference(&it.path))
+                .collect();
             if is_new {
                 let files = match includes_javascript {
                     false => project.files.clone(),
@@ -2633,10 +2829,12 @@ impl Projects {
                 (self.files).insert(config.clone(), paths);
             }
             if self.files[&config].contains(&*to_path(file, is_case_sensitive)) {
-                return Some(config);
+                pending.clear();
+                owner = Some(config);
             }
+            pending.extend(references);
         }
-        None
+        owner
     }
 
     /// Adds the configuration file and the files of `config` and of the projects it references, directly or indirectly.
@@ -3504,18 +3702,33 @@ fn check_project_of(
         let named = named.filter(|it| !is_whole(it)).map(|it| it.1);
         let is_elsewhere = (target.checked_elsewhere)
             .map(|checked_elsewhere| |path: &[u8]| checked_elsewhere.contains(path));
-        check_named_files(
-            disk,
-            project,
+        // A request that has reported something by now has paths, so it isn't incremental and this runs once.
+        let report = Cell::new(report);
+        let context = incremental::Context {
+            host: disk,
             request,
-            report,
+            stamps: &incremental::Stamps::new(),
+            references: &[],
+            is_outdated: &|| false,
             started,
-            named,
-            (is_elsewhere.as_ref()).map(|it| it as &dyn Fn(&[u8]) -> bool),
-            None,
-            target.run,
-            target.room_slot,
-        )
+            is_reported: true,
+            check: &|host, project, pass| {
+                check_named_files(
+                    host,
+                    project,
+                    request,
+                    report.take(),
+                    started,
+                    named,
+                    (is_elsewhere.as_ref()).map(|it| it as &dyn Fn(&[u8]) -> bool),
+                    None,
+                    target.run,
+                    target.room_slot,
+                    pass,
+                )
+            },
+        };
+        incremental::check(&context, project)
     }
 }
 
@@ -3876,6 +4089,9 @@ impl Host for WithOutputs<'_> {
             None => self.disk.read(path),
         }
     }
+    fn read_uncompiled(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        self.disk.read_uncompiled(path)
+    }
     fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
         self.read(path).unwrap_or_else(|| {
             self.unreadable.lock().push(path.to_vec());
@@ -3952,6 +4168,12 @@ impl Host for WithOutputs<'_> {
     }
     fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         self.disk.parse_package_json(arena, text)
+    }
+    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
+        self.disk.parse_json(arena, text)
+    }
+    fn content_mapper_processes(&self) -> Option<&Processes> {
+        self.disk.content_mapper_processes()
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         match self.built_now {
@@ -4278,6 +4500,8 @@ fn check_with_references(
         .zip(about_references)
         .map(|(referenced, about)| (referenced.project, about))
         .collect();
+    let fingerprints = Vec::from_iter(inputs.iter().map(|it| incremental::Fingerprint::of(&it.0)));
+    let stamps = incremental::Stamps::new();
     let emitted = Emitted::new(count);
     // Each program occupies memory for every declaration file it reaches, however few files the project lists. A
     // program that reads the sources of what it references has all of those files too.
@@ -4372,33 +4596,48 @@ fn check_with_references(
             }
             _ => None,
         };
-        let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
-            check_named_files(
-                &host,
-                project,
-                request,
-                Report::default(),
-                Instant::now(),
-                named,
-                Some(&is_owned_elsewhere),
-                Some(&|| !host.awaited.lock().is_empty()),
-                run,
-                room_slot,
-            )
+        let (started, is_outdated) = (Instant::now(), || !host.awaited.lock().is_empty());
+        let context = incremental::Context {
+            host: &host,
+            request,
+            stamps: &stamps,
+            references: &Vec::from_iter(referenced.iter().map(|&i| fingerprints[i])),
+            is_outdated: &is_outdated,
+            started,
+            is_reported: reports_references && has_named[index] || is_root,
+            check: &|host, project, pass| {
+                let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
+                    check_named_files(
+                        host,
+                        project,
+                        request,
+                        Report::default(),
+                        started,
+                        named,
+                        Some(&is_owned_elsewhere),
+                        Some(&is_outdated),
+                        run,
+                        room_slot,
+                        pass,
+                    )
+                };
+                match &build_run {
+                    _ if is_single_program => check(run, room_slot),
+                    Some(run) => check(Some(run), None),
+                    None => check(request_run, None),
+                }
+            },
         };
-        let mut checked = match &build_run {
-            _ if is_single_program => check(run, room_slot),
-            Some(run) => check(Some(run), None),
-            None => check(request_run, None),
-        };
+        let mut checked = incremental::check(&context, project);
         let mut awaited = std::mem::take(&mut *host.awaited.lock());
         if !awaited.is_empty() {
             awaited.shared_sort_unstable();
             awaited.dedup();
             return Err(awaited);
         }
-        // `HandleNoEmitOnError`
-        if !(no_emit_on_error && !checked.diagnostics.is_empty()) && !reads_sources {
+        // `HandleNoEmitOptions`
+        let is_before_emit = |it: &Diagnostic| it.code != incremental::COULD_NOT_WRITE_FILE;
+        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit)) && !reads_sources {
             let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
@@ -4574,9 +4813,10 @@ fn sort_as_one_project(report: &mut Report) {
 
 /// `Loc`
 fn loc(d: &Diagnostic) -> (i64, i64) {
-    match d.has_undefined_range {
-        true => (-1, -1),
-        false => (i64::from(d.start), i64::from(d.end)),
+    match (&d.found_at, d.has_undefined_range) {
+        (Some(found_at), _) => (i64::from(found_at.start), i64::from(found_at.end)),
+        (None, true) => (-1, -1),
+        (None, false) => (i64::from(d.start), i64::from(d.end)),
     }
 }
 
@@ -4589,7 +4829,8 @@ fn equal_diagnostics(d1: &Diagnostic, d2: &Diagnostic) -> bool {
 
 /// `EqualDiagnosticsNoRelatedInfo`
 fn equal_diagnostics_no_related_info(d1: &Diagnostic, d2: &Diagnostic) -> bool {
-    (&d1.path, loc(d1), d1.code, &d1.args) == (&d2.path, loc(d2), d2.code, &d2.args)
+    (d1.found_in(), loc(d1), d1.code, &d1.args) == (d2.found_in(), loc(d2), d2.code, &d2.args)
+        && d1.external_source == d2.external_source
         && d1.message_chain == d2.message_chain
 }
 
@@ -4620,16 +4861,19 @@ fn compare_related_info(r1: &[Diagnostic], r2: &[Diagnostic]) -> std::cmp::Order
 
 /// `CompareDiagnostics`
 fn compare_diagnostics(d1: &Diagnostic, d2: &Diagnostic) -> std::cmp::Ordering {
-    let (path1, path2) = (typescript_path(&d1.path), typescript_path(&d2.path));
-    (path1, loc(d1), d1.code, &d1.args)
-        .cmp(&(path2, loc(d2), d2.code, &d2.args))
+    let (path1, path2) = (
+        typescript_path(d1.found_in()),
+        typescript_path(d2.found_in()),
+    );
+    (path1, loc(d1), d1.code, &d1.external_source, &d1.args)
+        .cmp(&(path2, loc(d2), d2.code, &d2.external_source, &d2.args))
         .then_with(|| compare_message_chain_size(&d1.message_chain, &d2.message_chain))
         .then_with(|| compare_message_chain_content(&d1.message_chain, &d2.message_chain))
         .then_with(|| compare_related_info(&d1.related, &d2.related))
 }
 
 /// `SortAndDeduplicateDiagnostics`
-fn sort_and_deduplicate(diagnostics: &mut Vec<Diagnostic>) {
+pub fn sort_and_deduplicate(diagnostics: &mut Vec<Diagnostic>) {
     sort_and_deduplicate_with(diagnostics, Vec::new());
 }
 
@@ -4642,8 +4886,8 @@ fn sort_and_deduplicate_with(
     // The path is compared first. So each file's diagnostics are sorted separately, and the files by path. With tens of
     // thousands of diagnostics, most comparisons would otherwise be between two long paths with a common prefix.
     let mut files: FxHashMap<&[u8], usize> = FxHashMap::default();
-    let paths = diagnostics.iter().map(|d| &d.path);
-    let paths = paths.chain(per_file_lists.iter().map(|list| &list[0].path));
+    let paths = diagnostics.iter().map(Diagnostic::found_in);
+    let paths = paths.chain(per_file_lists.iter().map(|list| list[0].found_in()));
     let file_of = paths.map(|path| {
         let next = files.len();
         *files.entry(typescript_path(path)).or_insert(next)
@@ -4668,7 +4912,7 @@ fn sort_and_deduplicate_with(
         }
     }
     by_file.shared_sort_by_as_go(|a, b| {
-        typescript_path(&a.0[0].path).cmp(typescript_path(&b.0[0].path))
+        typescript_path(a.0[0].found_in()).cmp(typescript_path(b.0[0].found_in()))
     });
     diagnostics.reserve_exact(by_file.iter().map(|it| it.0.len()).sum());
     for (mut file_diagnostics, is_in_order) in by_file {
@@ -4734,6 +4978,38 @@ fn diagnostic_from_config_error(
     }
 }
 
+/// `collectContentMapperOptionDiagnostics`: converts the errors that content mappers report about their `options` in the
+/// configuration file at `config_path`.
+fn content_mapper_option_diagnostics(
+    host: &dyn Host,
+    session: &Session,
+    config_path: &[u8],
+    reported: &[OptionDiagnostic],
+) -> Vec<Diagnostic> {
+    if reported.is_empty() {
+        return Vec::new();
+    }
+    let text = host.read(config_path).unwrap_or_default();
+    let starts = compute_ecma_line_starts(&text);
+    let file = TsConfigSourceFile::parse(host, session, text.clone());
+    let converted = reported.iter().map(|it| {
+        let diagnostic = Diagnostic {
+            code: it.code as u32,
+            text: it.text.clone(),
+            external_source: it.source.as_slice().into(),
+            ..global(0, &[""; 0])
+        };
+        let span = file
+            .as_ref()
+            .and_then(|file| content_mapper_option_span(file, it.mapper, &it.path));
+        match span {
+            Some((from, to)) => located(config_path, &text, &starts, from, to, diagnostic),
+            None => diagnostic,
+        }
+    });
+    converted.collect()
+}
+
 /// Checks `project`, which is read through `host`. `report` holds the errors found so far, since `started`.
 pub fn check_project(
     host: &dyn Host,
@@ -4743,7 +5019,7 @@ pub fn check_project(
     started: Instant,
 ) -> Report {
     check_named_files(
-        host, project, request, report, started, None, None, None, None, None,
+        host, project, request, report, started, None, None, None, None, None, None,
     )
 }
 
@@ -5131,6 +5407,7 @@ fn check_named_files(
     is_outdated: Option<&dyn Fn() -> bool>,
     run: Option<&Run<'_>>,
     in_room: Option<&RoomSlot<'_>>,
+    mut pass: Option<incremental::Pass<'_>>,
 ) -> Report {
     let _runs_here = in_room.and_then(|it| Some(RunsHere::new(it.room.shares?, it.threads - 1)));
     let threads = match request.threads {
@@ -5270,9 +5547,11 @@ fn check_named_files(
     {
         let options = project.options.for_parsing();
         let is_case_sensitive = host.is_case_sensitive();
+        let mappers = &project.options.content_mapper_file_matcher;
         project.options.roots_read_when_named =
             find_files_others_cannot_see(host, &project.files, options, &|file| {
                 is_among(named, &to_path(file, is_case_sensitive))
+                    || is_script_to_host_alone(host, file) && mappers.find(file).is_some()
             });
     }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
@@ -5335,6 +5614,11 @@ fn check_named_files(
     let root = session.arena().alloc(Program::new(session, files));
     let program: &Program = root;
     report.files_loaded = program.files.modules.len();
+    let unmapped = (program.files.modules.iter()).filter(|it| it.content_mapped.is_none());
+    report.scripts_to_host_alone = (unmapped.map(|it| it.file_name()))
+        .filter(|it| is_script_to_host_alone(host, it))
+        .map(<[u8]>::to_vec)
+        .collect();
     report.load_time = started.elapsed();
     if includes_everything
         && let Some(named) = named
@@ -5358,7 +5642,7 @@ fn check_named_files(
     let explain_files = |has_made_diagnostics: bool| {
         let cwd = host::from_native(request.cwd);
         let to_relative_file_name = |file_name: &[u8]| {
-            get_relative_path_from_directory(&cwd, file_name, COMPARE_PATHS_CASE_SENSITIVE)
+            get_relative_path_from_directory(&cwd, file_name, host.is_case_sensitive())
         };
         program
             .files
@@ -5376,6 +5660,21 @@ fn check_named_files(
     let problems = program.files.program_problems();
     let problems = ConfigError::from_problems(host, session, &config_path, problems.iter());
     about_options.extend(problems.iter().map(config_diagnostic));
+    // `contentMapperDiagnostics`
+    let about_content_mappers = &program.files.content_mapper_errors.diagnostics;
+    let about_content_mappers =
+        ConfigError::from_problems(host, session, &config_path, about_content_mappers);
+    let about_content_mappers: Vec<Diagnostic> = about_content_mappers
+        .iter()
+        .map(config_diagnostic)
+        .collect();
+    about_options.extend(about_content_mappers.iter().cloned());
+    about_options.extend(content_mapper_option_diagnostics(
+        host,
+        session,
+        &config_path,
+        &program.files.content_mapper_errors.option_diagnostics,
+    ));
 
     let checking = Instant::now();
     let mut to_check: Vec<FileId> = (0..program.files.modules.len())
@@ -5398,7 +5697,7 @@ fn check_named_files(
         .map(|i| FileId(i as u32))
         .collect();
     let mut scripts_elsewhere = Vec::new();
-    let is_reached = named.map(|named| {
+    let mut is_reached = named.map(|named| {
         let modules = &program.files.modules;
         let mut is_reached = vec![false; modules.len()];
         let mut to_follow: Vec<usize> = (0..modules.len())
@@ -5460,6 +5759,14 @@ fn check_named_files(
         let path = |f: FileId| program.files.modules[f.idx()].path.text;
         to_check.retain(|&f| !is_owned_elsewhere(path(f)));
     }
+    if let Some(pass) = &mut pass {
+        is_reached = (pass.select)(program.files, &to_check);
+        if is_reached.is_none() {
+            root.release();
+            return report;
+        }
+    }
+    let files_of_full_check = to_check.len();
     let mut with_include_problems = Vec::new();
     if let Some(is_reached) = &is_reached {
         if request.plan_options.reports_only_requested_paths {
@@ -5473,10 +5780,18 @@ fn check_named_files(
     if lists_files_only {
         to_check.clear();
     }
-    // Program order (`program.files`): an imported file precedes its importers. A file's position in `to_check` is its
-    // index.
+    // The order in which the files are checked (`Files::rank_of_file`). In program order an imported file precedes its
+    // importers. A file's position in `to_check` is its index.
     let rank = |f: FileId| program.files.rank_of_file(f);
     to_check.shared_sort_by_key(|&f| rank(f));
+    #[cfg(feature = "baselines")]
+    if let bun_sema::resolve::Visits::Only(name) = &program.files.options.visits {
+        to_check.retain(|&file| program.files.module(file).file_name() == &name[..]);
+    }
+    // If many files are checked, their tasks spread the inference over the threads.
+    const LEAST_FILES_PER_CHECKED_FILE: usize = 4;
+    let to_infer = (pass.as_ref().map(|it| it.to_infer))
+        .filter(|_| to_check.len() * LEAST_FILES_PER_CHECKED_FILE <= files_of_full_check);
     let report = check_loaded_files(LoadedFiles {
         host,
         request,
@@ -5492,10 +5807,13 @@ fn check_named_files(
         explain_files: &explain_files,
         lists_files_only,
         about_options,
+        about_content_mappers,
         always_reported,
         checking,
         file_work: None,
         files_left_to_loader: &[],
+        to_infer,
+        found_by_pass: pass.map(|it| it.found),
         reparser: spares_trees.then_some(bun_sema::program::Reparser {
             host,
             with_more_stack: |host, work| {
@@ -5507,6 +5825,22 @@ fn check_named_files(
     });
     root.release();
     report
+}
+
+/// `EmitFilesAndReportErrors` calls `Emit` after collecting diagnostics, even if there are errors. `HandleNoEmitOptions`
+/// skips it.
+fn emits_despite_errors(options: &Options) -> bool {
+    options.emits_declarations && !options.no_emit_on_error && !options.no_emit
+}
+
+/// `GetDiagnosticsOfAnyProgram` collects them itself if there are no other errors. The lists also contain suggestions.
+fn reports_declaration_errors(
+    options: &Options,
+    without_file: &[Diagnostic],
+    per_file_lists: &[Vec<Diagnostic>],
+) -> bool {
+    let mut others = without_file.iter().chain(per_file_lists.iter().flatten());
+    emits_despite_errors(options) || !others.any(|it| it.category == Category::Error)
 }
 
 struct LoadedFiles<'a, 's> {
@@ -5525,10 +5859,15 @@ struct LoadedFiles<'a, 's> {
     explain_files: &'a dyn Fn(bool) -> Vec<Vec<u8>>,
     lists_files_only: bool,
     about_options: Vec<Diagnostic>,
+    /// `contentMapperDiagnostics`, which are also in `about_options`.
+    about_content_mappers: Vec<Diagnostic>,
     always_reported: usize,
     checking: Instant,
     file_work: Option<&'a compile::FileWork<'a, 's>>,
     files_left_to_loader: &'a [FileId],
+    to_infer: Option<incremental::ToInfer<'a>>,
+    /// `incremental::Pass::found`
+    found_by_pass: Option<&'a mut Option<incremental::Found>>,
     /// `Some`: a file's function bodies are freed once it's checked.
     reparser: Option<bun_sema::program::Reparser<'s>>,
 }
@@ -5549,10 +5888,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         explain_files,
         lists_files_only,
         mut about_options,
+        about_content_mappers,
         always_reported,
         checking,
         file_work,
         files_left_to_loader,
+        to_infer,
+        found_by_pass,
         reparser,
     } = loaded;
     let session = program.session;
@@ -5564,8 +5906,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     }
     // `SkipTypeChecking`: besides its syntax errors, such a file only has what `Emit` reports, which is called after
     // the semantic and global diagnostics of the whole program are collected. So these files come after the
-    // type-checked ones, or before them under `Options::emits_first`. If there are no others, they go through the queue
-    // themselves.
+    // type-checked ones. If there are no others, they go through the queue themselves.
     // A `Checker` is about 30 KB. Boxing keeps this function's stack frame small.
     let boxed_checker = |spare| Box::new(program.checker_reusing(spare));
     let checker = boxed_checker(None);
@@ -5578,6 +5919,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
         }
     }
+    // What `Program.Emit` transforms before any file is checked (`Options::emits_first`), in program order.
+    let mut transformed: Vec<FileId> = (type_checked.iter().chain(&only_emitted).copied())
+        .filter(|&file| checker.is_transformed_before_check(file))
+        .collect();
+    transformed.shared_sort_by_key(|&file| program.files.index_in_program(file));
     checker.end();
     let is_any_type_checked = !type_checked.is_empty();
     let (to_check, only_emitted) = match is_any_type_checked {
@@ -5625,6 +5971,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let text = &text_of(file)[..];
         let starts = compute_ecma_line_starts(text);
         let counted = Counted::default();
+        let mapped_file =
+            |file: FileId| MappedFile::new(program.files, file, !request.uses_typescript_wording);
+        let mapped = mapped_file(file);
         let mut rendered: Vec<Diagnostic> = errors
             .into_iter()
             .map(|e| {
@@ -5644,6 +5993,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         let Some((related_file, start, end)) = related.at else {
                             return reported;
                         };
+                        if let Some(mapped) = &mapped
+                            && related_file == file
+                        {
+                            return mapped.located(start, end, reported);
+                        }
                         if related_file == file {
                             return located_after(
                                 &counted,
@@ -5663,6 +6017,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                                 }
                                 None => reported,
                             };
+                        }
+                        if let Some(mapped) = mapped_file(related_file) {
+                            return mapped.located(start, end, reported);
                         }
                         let other = &program.files.modules[related_file.idx()];
                         let (text, starts) = match related_files.get_ref(&related_file) {
@@ -5687,11 +6044,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     },
                     args: e.args,
                     message_chain: e.message_chain,
+                    external_source: e.external_source,
                     class: e.class,
                     subject: e.subject,
                     file: Some(file),
                     ..global(0, &[""; 0])
                 };
+                if let Some(mapped) = &mapped {
+                    return mapped.located(e.start, e.end, reported);
+                }
                 let path = module.file_name();
                 located_after(&counted, path, text, &starts, e.start, e.end, reported)
             })
@@ -5707,6 +6068,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         true => Requested::Types,
         false => Requested::All,
     };
+    // Only the walk of a file notes where tsgo creates a cloned type parameter, and a checker that is renewed forgets it.
+    program.order_clones_as_created(file_work.is_none() && wanted == Requested::All);
     let has_little_memory = has_little_memory();
     let new_checker = |expected: Requested, spare| {
         let mut checker = boxed_checker(spare);
@@ -5726,6 +6089,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         /// The files in which the native stack ran out.
         incomplete: Vec<FileId>,
     }
+    // The file that the tasks of `Checker::infer_ahead` visit. Its trees stay as they are.
+    let visited_ahead = to_infer.and_then(|_| to_check.last().copied());
     let free_trees = |files: Vec<FileId>| {
         for file in files {
             // What is kept has a reader beyond this task, or is freed with all the others when the last pass ends.
@@ -5964,7 +6329,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let parse_leaf = |index: usize| {
         let mut awaits_parse = awaits_parse[index].lock();
         if *awaits_parse {
-            // SAFETY: only the task that checks a leaf reads it, and that takes the lock first.
+            // SAFETY: only the tasks that visit a leaf read it, and they call this first.
             unsafe { program.files.parse_leaf(host, to_check[index]) };
         }
         std::mem::take(&mut *awaits_parse)
@@ -6040,6 +6405,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         } else {
             threads.min(files.len()).max(1)
         };
+        let to_infer = (to_infer.zip(visited_ahead))
+            .filter(|_| threads > 1 && !is_last_round && expected == Requested::All);
+        (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
         // order.
@@ -6397,7 +6765,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let passes_over_depth_limit = file_work.is_some() && is_last_round;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
                 checker.allow_refused_instantiations_of_next_file();
-                checker.wait_for_evaluations(workers > 1);
+                checker.wait_for_evaluations(workers > 1 || to_infer.is_some());
                 let step = file_steps::count(FileStep::Check);
                 let began = step.as_ref().map(|it| it.now());
                 let check_began = times_files.then(Instant::now);
@@ -6549,13 +6917,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);
                 } else if program.files.modules[file.idx()].is_leaf
+                    && visited_ahead != Some(file)
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
                     trees_to_free.push(file);
                     if frees_texts && checked.has_no_diagnostics() {
                         texts_to_free.push(file);
                     }
-                } else if let Some(reparser) = reparser {
+                } else if let Some(reparser) = reparser.filter(|_| visited_ahead != Some(file)) {
                     trees_to_trim.push((file, reparser));
                 }
                 accept(Outcome {
@@ -6725,6 +7094,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
                 keep_the_trees_that_are_left();
                 if activity.active == 0 {
+                    program.infers_ahead.store(false, Ordering::Relaxed);
                     first = take_first_unchecked_file();
                     if first.is_some() {
                         is_active = is_called_again;
@@ -6741,7 +7111,53 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 activity.changes != seen
             }
         };
+        let (declarations, declarations_taken) = (OnceLock::new(), AtomicUsize::new(0));
+        let infer_ahead = |to_infer: incremental::ToInfer<'_>, visited: FileId| {
+            const ROUND: u32 = (1 << 30) + (1 << 27);
+            let is_too_late = || !program.infers_ahead.load(Ordering::Relaxed);
+            let _reading = bun_sema::program::ReadingTask::begin();
+            let all = declarations.get_or_init(|| {
+                parse_leaf(to_check.len() - 1);
+                let mut all = to_infer(program.files, &is_too_late).unwrap_or_default();
+                // What a later file does to an earlier one, like using a private member, counts only if a check asks for it.
+                let rank = |file: FileId| program.files.rank_of_file(file);
+                all.retain(|it| rank(it.file) < rank(visited));
+                all
+            });
+            let take = || {
+                let at = declarations_taken.fetch_add(1, Ordering::Relaxed);
+                (at < all.len() && !is_too_late()).then_some(at)
+            };
+            // Every declaration that leads to a cycle or a limit is inferred up to there, and discarded.
+            const MOST_TIME_LOST: Duration = Duration::from_millis(50);
+            let (mut spare, mut time_lost) = (None, Duration::ZERO);
+            while time_lost < MOST_TIME_LOST
+                && let Some(first) = take()
+            {
+                let (mut at, mut began) = (first, Instant::now());
+                let mut checker = new_checker(expected, spare);
+                checker.begin_task(first_round + ROUND, first as u32);
+                checker.see_commits(false);
+                checker.begin_ahead_of(visited);
+                while checker.infer_ahead(all[at])
+                    && let Some(next) = take()
+                {
+                    (at, began) = (next, Instant::now());
+                }
+                time_lost += began.elapsed();
+                checker.end_task_after_commits();
+                spare = Some(checker.into_spare());
+            }
+        };
+        const THREADS_PER_FIRST_FILE: usize = 4;
+        let beginning_with_files = workers.min(threads.div_ceil(THREADS_PER_FIRST_FILE));
+        let threads_started = AtomicUsize::new(0);
         let work = || {
+            if let Some((to_infer, visited)) = to_infer
+                && threads_started.fetch_add(1, Ordering::Relaxed) >= beginning_with_files
+            {
+                infer_ahead(to_infer, visited);
+            }
             let mut run_a_task = worker(true);
             while run_a_task() {
                 ask_idle_threads_to_join();
@@ -6754,6 +7170,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             _ if is_last_round && has_run_out_of_stack.load(Ordering::Relaxed) => {
                 run_with_stack_of_last_round(host, &work)
             }
+            _ if to_infer.is_some() => host.parallel(threads, &|_| work()),
             _ => host.parallel(workers, &|_| work()),
         }
         if logs_round {
@@ -6864,6 +7281,30 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             );
         }
     };
+    // `Program.Emit` of a program that emits before it's checked: see `Checker::transform_before_check`. A single file
+    // that is also the first to be checked is transformed right before its check anyway.
+    let transform_before_check = || {
+        let is_alone_and_first = transformed.len() == 1 && transformed.first() == to_check.first();
+        if transformed.is_empty() || is_alone_and_first {
+            return;
+        }
+        const ROUND: u32 = (1 << 30) + (1 << 28);
+        host.parallel(1, &|_| {
+            let reading = bun_sema::program::ReadingTask::begin();
+            let mut checker = new_checker(wanted, None);
+            checker.begin_task(first_round + ROUND, 0);
+            checker.see_commits(true);
+            if file_work.is_none() && request.after_file.is_none() {
+                checker.keep_bodies_private();
+            }
+            checker.set_first_in_order(true, true);
+            checker.transform_before_check(&transformed);
+            checker.commit_after_file(true);
+            checker.end_task_after_commits();
+            checker.end();
+            drop(reading);
+        });
+    };
     let run_all_rounds = |expected: Requested| {
         enter_cycles_of_earlier_passes();
         let all: Vec<usize> = (0..to_check.len()).collect();
@@ -6873,6 +7314,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             // begins a `ReadingTask` before its first lookup and drops it after its last, and no lookup calls `repin`.
             // No other checker of `program` runs meanwhile.
             unsafe { session.set_readers_are_tasks() };
+        }
+        // What TypeScript's tests expect of another order than the program's is what one checker reports that visits
+        // the files in that order. So one trusted task checks them all.
+        #[cfg(feature = "baselines")]
+        if !program.files.is_checked_in_program_order() {
+            run_tasks(1, &all, expected, true);
+            return session.clear_readers_are_tasks();
         }
         run_tasks(0, &all, expected, false);
         let mut again = std::mem::take(&mut *lost.lock());
@@ -6915,19 +7363,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         finish_files();
     };
-    // `EmitFilesAndReportErrors` calls `Emit` after collecting diagnostics, even if there are errors, and the
-    // declaration transformer reports under `noEmit` too (`emitDeclarationFile`). `HandleNoEmitOnError` skips `Emit`,
-    // and so does `noEmit` on an incremental program. Every `tsc -b` program is incremental. Otherwise this models `tsc
-    // -p --noEmit`.
     let options = &program.files.options;
-    let emits_despite_errors = options.emits_declarations
-        && !options.no_emit_on_error
-        && !match options.is_build {
-            true => options.no_emit,
-            false => options.is_incremental,
-        };
     let emit_on_early_exit = || -> Vec<Diagnostic> {
-        if emits_despite_errors {
+        if emits_despite_errors(options) {
             check_files(Requested::Declaration, true);
             check_files(Requested::Declaration, false);
             found.lock().clear();
@@ -6949,6 +7387,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             || hir.has_parse_or_grammar_diagnostics()
             || hir.may_have_javascript_diagnostics()
             || hir.ran_out_of_stack
+            || program.files.module_format_problem(file).is_some()
     };
     let syntax_errors_of = |suspects: &[FileId]| {
         // A checker per file would cost more than checking the files.
@@ -6996,6 +7435,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let is_incremental = options.is_incremental || options.is_build;
                     report.listed_files = explain_files(is_incremental && !lists_files_only);
                 }
+                // `GetContentMapperDiagnostics` are reported together with the syntax errors.
+                report.diagnostics.extend(about_content_mappers);
                 report.diagnostics.extend(syntactic.into_iter().flatten());
                 report.files_not_checked = std::mem::take(&mut report.files_checked);
                 report.diagnostics.extend(emit_on_early_exit());
@@ -7019,8 +7460,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 break 'stages;
             }
         }
-        let emits_first = options.emits_first && !options.no_emit_on_error;
-        for type_checked in [!emits_first, emits_first] {
+        transform_before_check();
+        for type_checked in [true, false] {
             check_files(wanted, type_checked);
             per_file_lists.append(&mut found.lock());
             // Errors without a file that a checker reports after this point are never collected.
@@ -7060,15 +7501,21 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             finish_files();
             per_file_lists.append(&mut found.lock());
         }
-        // `GetDiagnosticsOfAnyProgram` collects them itself if there are no other errors. This list also contains
-        // suggestions.
-        let is_error = |d: &Diagnostic| d.category == Category::Error;
-        if !stops
-            || emits_despite_errors
-            || !(report.diagnostics[always_reported..].iter())
-                .chain(per_file_lists.iter().flatten())
-                .any(is_error)
-        {
+        if let Some(found_by_pass) = found_by_pass {
+            let checked = to_check.iter().chain(&only_emitted).copied();
+            *found_by_pass = Some(incremental::Found {
+                semantic: std::mem::take(&mut per_file_lists),
+                declaration: std::mem::take(&mut emit_diagnostics.lock()),
+                sharing: program.take_files_that_share_errors(),
+                reporting_once: program.take_files_reporting_once(),
+                cycles: program.take_cycles_met(),
+                searching: checked
+                    .filter(|&it| program.has_searched_program(it))
+                    .collect(),
+            });
+        }
+        let without_file = &report.diagnostics[always_reported..];
+        if !stops || reports_declaration_errors(options, without_file, &per_file_lists) {
             per_file_lists.append(&mut emit_diagnostics.lock());
         }
         // `iterateBaseline`: a caller that writes output for every file also does so for the files that aren't checked.

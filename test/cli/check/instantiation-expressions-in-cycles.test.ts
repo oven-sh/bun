@@ -71,10 +71,9 @@ const programs: Record<string, { files: Record<string, string>; errors: string[]
       `a.ts(2,14): ${variable("value")}`,
       `a.ts(2,54): ${noSignatures("(x?: string | undefined) => any")}`,
       `b.ts(2,17): ${returned("read")}`,
-      "b.ts(2,43): error TS2349: This expression is not callable.",
     ],
   },
-  // These are in a cycle without the message, too.
+  // This is in a cycle without the message, too.
   "of a function that returns the variable": {
     files: { "a.ts": "export const value = (read<string>);\nexport function read() { return value; }\n" },
     errors: [
@@ -83,9 +82,11 @@ const programs: Record<string, { files: Record<string, string>; errors: string[]
       `a.ts(2,17): ${returned("read")}`,
     ],
   },
+  // TypeScript 7.1 checks the returned expression before it asks for the return type of the function, so the type is
+  // known here too. TypeScript 7.0 asked for the return type first, and this was a cycle.
   "of a function that returns it": {
     files: { "a.ts": "export function read() { return read<string>; }\n" },
-    errors: [`a.ts(1,17): ${returned("read")}`, `a.ts(1,38): ${noSignatures("() => any")}`],
+    errors: [`a.ts(1,38): ${noSignatures("() => {}")}`],
   },
 };
 

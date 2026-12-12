@@ -1320,6 +1320,55 @@ describe.concurrent("the event loop", () => {
     `;
     expect(await run(body)).toEqual(promptly);
   });
+
+  // Each of these leaves an endpoint that is bound and has no lsquic engine.
+  test.each([
+    [
+      "a connect() that rejects",
+      `const certs = [Buffer.from("not a certificate")];
+       const outcome = await connect(nobody, { endpoint, alpn: "quic-test", keys: [key], certs }).then(() => "connected", error => error.code);`,
+      "ERR_INVALID_STATE",
+    ],
+    [
+      "a connect() that probes for a version",
+      `const probe = await dial(nobody, { endpoint, version: 0x1a2a3a4a });
+       probe.opened.catch(() => {});
+       const outcome = "probing";`,
+      "probing",
+    ],
+  ])("is idle after %s", async (_, setup, outcome) => {
+    const body = `
+      const endpoint = new QuicEndpoint();
+      ${setup}
+      const bound = endpoint.address !== undefined;
+      // A loop that spins burns every window. A garbage collection burns one.
+      let leastShare = Infinity;
+      for (let window = 0; window < 5 && leastShare >= 0.5; window++) {
+        const before = process.cpuUsage(), started = performance.now();
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const { user, system } = process.cpuUsage(before);
+        leastShare = Math.min(leastShare, (user + system) / 1000 / (performance.now() - started));
+      }
+      console.log(outcome, bound ? "bound" : "unbound", leastShare < 0.5 ? "idle" : "busy");
+      process.exit(0);
+    `;
+    expect(await run(body)).toEqual({ stdout: `${outcome} bound idle`, stderr: "", exitCode: 0 });
+  });
+
+  // Such a session has no lsquic connection, so its end is not an event of an engine.
+  test("exits once a session that probes for a version is destroyed", async () => {
+    const body = `
+      fallback.unref();
+      const probe = await dial(nobody, { version: 0x1a2a3a4a });
+      probe.opened.catch(() => {});
+      // The endpoint holds the loop for the session from its first pass on.
+      await new Promise(resolve => setTimeout(resolve, 1));
+      const start = performance.now();
+      probe.destroy();
+      process.on("exit", () => console.log(since(start)));
+    `;
+    expect(await run(body)).toEqual(promptly);
+  });
 });
 
 describe.skipIf(isWindows)("endpoint UDP socket options", () => {

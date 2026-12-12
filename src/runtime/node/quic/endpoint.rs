@@ -1366,6 +1366,11 @@ impl QuicEndpoint {
             .with_mut(|v| v.retain(|&s| s != session));
         self.pending_verneg
             .with_mut(|v| v.retain(|&(s, _, _)| s != session));
+        // A pass unrefs the loop after the last session, and finishes a close that waited for it.
+        // Outside a dispatch, which ends with a pass, nothing else asks for one if the session has no conn.
+        if !self.scope_held() {
+            self.request_pass_at(0);
+        }
     }
 
     /// Returns the engine for sessions with these options. Creates it unless an earlier session's engine has the same settings.

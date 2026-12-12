@@ -11,7 +11,7 @@
 // one import.meta, names that collide are changed, and neither a computed name nor an alias of require is followed.
 import type { BuildConfig, BunPlugin } from "bun";
 import { existsSync, readFileSync } from "node:fs";
-import { isBuiltin } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import ts from "typescript";
@@ -165,6 +165,16 @@ export async function filesForThreadModules(entry: string, config: Pick<BuildCon
   const reader: BunPlugin = {
     name: "thread-modules",
     setup(build) {
+      // Neither `bun run` nor the compiler has the bundler's "development" condition.
+      build.onResolve({ filter: /^[^./]/ }, ({ path, importer, kind }) => {
+        try {
+          const file =
+            kind === "require-call" ? createRequire(importer).resolve(path) : Bun.resolveSync(path, dirname(importer));
+          const folder = /^.*node_modules[\\/](@[^\\/]+[\\/])?[^\\/]+/.exec(file)?.[0];
+          if (folder && readFileSync(join(folder, "package.json"), "utf8").includes('"development"'))
+            return { path: file };
+        } catch {}
+      });
       build.onLoad({ filter: codeFile }, ({ path }) => {
         if (!existsSync(path)) return;
         const text = readFileSync(path, "utf8");

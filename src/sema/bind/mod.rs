@@ -2400,6 +2400,23 @@ impl<S: Storage> BoundIn<S> {
         (range.len() <= Self::SCANNED).then(|| &self.entries[range])
     }
 
+    /// The index of `name` in the entries of `table`, which is too large to scan.
+    #[inline]
+    fn position_in_large_table(&self, table: TableId, name: Atom) -> Option<usize> {
+        let entries = self.table(table);
+        let first = self.tables[table.idx()] - entries.len() as u32;
+        let mut at = name_slot(table, name, self.name_slots.len());
+        loop {
+            let index = self.name_slots[at].checked_sub(1)?;
+            // The index of a name in an earlier table wraps around to one that is out of range.
+            let position = index.wrapping_sub(first) as usize;
+            if entries.get(position).is_some_and(|entry| entry.0 == name) {
+                return Some(position);
+            }
+            at = (at + 1) & (self.name_slots.len() - 1);
+        }
+    }
+
     /// `NameResolver.Resolve`: `IsSourceFile(location) || IsModuleDeclaration(location) &&
     /// location.Flags&NodeFlagsAmbient != 0 && !IsGlobalScopeAugmentation(location)`, where `scope`
     /// is that of `location`.
@@ -2935,22 +2952,6 @@ impl Bound<'_> {
         match self.entries_to_scan(table) {
             Some(entries) => entries.iter().position(|e| e.0 == name),
             None => self.position_in_large_table(table, name),
-        }
-    }
-
-    #[inline]
-    fn position_in_large_table(&self, table: TableId, name: Atom) -> Option<usize> {
-        let entries = self.table(table);
-        let first = self.tables[table.idx()] - entries.len() as u32;
-        let mut at = name_slot(table, name, self.name_slots.len());
-        loop {
-            let index = self.name_slots[at].checked_sub(1)?;
-            // The index of a name in an earlier table wraps around to one that is out of range.
-            let position = index.wrapping_sub(first) as usize;
-            if entries.get(position).is_some_and(|entry| entry.0 == name) {
-                return Some(position);
-            }
-            at = (at + 1) & (self.name_slots.len() - 1);
         }
     }
 

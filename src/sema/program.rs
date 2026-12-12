@@ -4399,7 +4399,7 @@ fn trace_path_for_lib_file(
         return;
     };
     let tracer = Tracer::default();
-    resolver.resolve_module_name_traced(&name, &from, ResolutionMode::Require, Some(&tracer));
+    resolver.trace_module_name_resolution(&name, &from, ResolutionMode::Require, &tracer);
     let mut trace = tracer.into_traces();
     cache.get_package_json_infos(host, &mut trace);
     resolutions.insert(at, (key, trace));
@@ -8893,7 +8893,7 @@ impl<'s> Files<'s> {
                 if declared_here.iter().any(|&it| atoms.bytes(it) == name) {
                     tracer.locally_declared_ambient_module(name, path);
                 } else if !name.is_empty() {
-                    resolver.resolve_module_name_traced(name, from, mode, Some(&tracer));
+                    resolver.trace_module_name_resolution(name, from, mode, &tracer);
                 }
             };
             if imports_helpers(options, hir) {

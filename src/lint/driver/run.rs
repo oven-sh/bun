@@ -1014,6 +1014,7 @@ impl Run<'_> {
         let count = with_engine.count() + may_need_realm.clone().count();
         (context.js_plugins).expect(count, size, pool.threads());
         (context.js_plugins).may_need_realm(may_need_realm.map(|it| it.size).sum());
+        let mut in_no_program: FxHashSet<&[u8]> = FxHashSet::default();
         if !with_types.is_empty() {
             if !is_oxlint {
                 loader.advise_about_typescript();
@@ -1023,7 +1024,10 @@ impl Run<'_> {
             for (target, result) in targets.into_iter().zip(linted) {
                 match result {
                     Some(result) => results.push(result),
-                    None => without_types.push(target),
+                    None => {
+                        in_no_program.insert(&target.path);
+                        without_types.push(target);
+                    }
                 }
             }
             results.append(&mut context.invalid_tsconfigs.lock().results);
@@ -1062,7 +1066,10 @@ impl Run<'_> {
         // The files on which a JavaScript rule asks for types, if their config turns types on.
         let waiting_for_types = Guarded::new(Vec::new());
         let can_get_types = |target: &Target| match &target.status {
-            Status::Matched(config) => loader.wants_types(&target.loaded, config),
+            Status::Matched(config) => {
+                loader.wants_types(&target.loaded, config)
+                    && !in_no_program.contains(&target.path[..])
+            }
             _ => false,
         };
         let lint = |target: &Target| {

@@ -153,7 +153,10 @@ pub(super) fn affected_files(
     if is_one_gone(|it| it.facts.reported_once != 0) {
         return None;
     }
-    let is_reordered = !in_old.iter().filter(|&&it| it != NO_FILE).is_sorted();
+    // The order of the files decides that of the members of unions, so it can change any type.
+    if !in_old.iter().filter(|&&it| it != NO_FILE).is_sorted() {
+        return None;
+    }
     let mut has_other_structure =
         has_other_inputs || !in_old.iter().copied().eq(0..old.len() as u32);
     let mut edited: FxHashSet<u64> = FxHashSet::default();
@@ -240,15 +243,10 @@ pub(super) fn affected_files(
 
     for (is_affected, file) in is_affected.iter_mut().zip(new) {
         *is_affected |= has_other_structure && file.has(SEARCHES_PROGRAM | HAS_INCLUDE_PROBLEMS)
-            // A message prints the members of a union in the order of their files.
-            || is_reordered && file.has_diagnostics()
             || file.results.related.iter().any(|it| edited.contains(it));
     }
     let sharing = || (0..new.len()).filter(|&it| new[it].has(SHARES_ERRORS));
-    if is_reordered
-        || is_one_gone(|it| it.has(SHARES_ERRORS))
-        || sharing().any(|it| is_affected[it])
-    {
+    if is_one_gone(|it| it.has(SHARES_ERRORS)) || sharing().any(|it| is_affected[it]) {
         sharing().for_each(|it| is_affected[it] = true);
     }
     Some(is_affected)

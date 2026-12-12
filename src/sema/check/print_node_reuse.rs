@@ -1693,9 +1693,12 @@ impl<'p> Printer<'_, 'p, '_> {
         if name == known::empty {
             return Vec::new();
         }
-        let scope = self.c.bound(file).type_param_scope[tp.idx()];
-        self.c
-            .note_use_of_tracked_name(file, scope, name, SymFlags::TYPE);
+        // No other task sees what this one tracks.
+        if self.c.task.file == Some(file) {
+            let scope = self.c.bound(file).type_param_scope[tp.idx()];
+            self.c
+                .note_use_of_tracked_name(file, scope, name, SymFlags::TYPE);
+        }
         let parameter = self.c.declared_type_of_type_parameter(file, tp);
         self.type_parameter_to_name(parameter)
     }
@@ -2317,6 +2320,7 @@ impl Checker<'_, '_> {
         if !(self.task.file).is_some_and(|visited| rank(visited) < rank(file)) {
             return;
         }
+        self.note_effect_on_errors_of(file);
         let start = self.bound(file).scope_to_resolve_from(scope, name);
         let lookup = &mut |_, entry: Option<Sym>, meaning: SymFlags| {
             entry.filter(|&sym| files.means(sym, meaning))

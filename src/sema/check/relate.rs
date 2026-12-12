@@ -9440,18 +9440,15 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_related_to_ex::<REPORT>(r, source, target, REC_BOTH, state)
     }
 
-    /// `compareSignaturesRelated`. `as_passed` is the two signatures before type parameter erasure.
-    pub(super) fn compare_signatures_related<const REPORT: bool>(
+    /// The start of `compareSignaturesRelated`, up to the check of the arity: `Some` when it decides.
+    fn compare_identical_or_top_signatures(
         &mut self,
-        r: &mut Relater,
         source: SigId,
         target: SigId,
-        as_passed: (SigId, SigId),
         check_mode: u8,
-        state: u8,
-    ) -> Ternary {
+    ) -> Option<Ternary> {
         if source == target {
-            return Ternary::TRUE;
+            return Some(Ternary::TRUE);
         }
         // tsgo creates the type of the target's rest parameter, and then the source's parameter types before the target's.
         if self.knows_order_of_creation()
@@ -9465,10 +9462,26 @@ impl<'p, 's> Checker<'p, 's> {
             self.is_top_signature(target),
         );
         if !source_is_top && target_is_top {
-            return Ternary::TRUE;
+            return Some(Ternary::TRUE);
         }
         if source_is_top && !target_is_top {
-            return Ternary::FALSE;
+            return Some(Ternary::FALSE);
+        }
+        None
+    }
+
+    /// `compareSignaturesRelated`. `as_passed` is the two signatures before type parameter erasure.
+    pub(super) fn compare_signatures_related<const REPORT: bool>(
+        &mut self,
+        r: &mut Relater,
+        source: SigId,
+        target: SigId,
+        as_passed: (SigId, SigId),
+        check_mode: u8,
+        state: u8,
+    ) -> Ternary {
+        if let Some(result) = self.compare_identical_or_top_signatures(source, target, check_mode) {
+            return result;
         }
         let (mut source, mut target) = (source, target);
         let mut tp = self.sig_params_for_comparison(target);

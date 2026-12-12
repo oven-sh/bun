@@ -61,6 +61,8 @@ pub(crate) struct Found {
     pub(crate) searching: Vec<FileId>,
     /// `Program::take_files_that_share_errors`
     pub(crate) sharing: Vec<FileId>,
+    /// `Program::take_files_reporting_once`
+    pub(crate) reporting_once: Vec<FileId>,
 }
 
 /// Hashes of a project's configuration.
@@ -80,7 +82,8 @@ impl Fingerprint {
             }
         }
         Fingerprint {
-            options: hash_of_bytes(&options),
+            // `raw_compiler_options` lacks `paths`.
+            options: hash_of(&(options, &project.options.paths)),
             roots: hash_of(&(
                 &project.files,
                 &project.options.include_specs,
@@ -99,20 +102,27 @@ pub(crate) struct Context<'a> {
     /// True if `host` has given wrong answers, and the caller will start over.
     pub(crate) is_outdated: &'a dyn Fn() -> bool,
     pub(crate) started: Instant,
+    /// The request reports the project, so it may save the state of its check.
+    pub(crate) is_reported: bool,
     /// `check_named_files`
     pub(crate) check: &'a dyn Fn(&dyn Host, Project, Option<Pass<'_>>) -> Report,
 }
 
-fn is_on(project: &Project, option: &[u8]) -> bool {
+fn is_set_to(project: &Project, option: &[u8], value: bool) -> bool {
     let mut options = project.raw_compiler_options.iter();
-    options.any(|it| it.0 == option && it.1.as_bool() == Some(true))
+    options.any(|it| it.0 == option && it.1.as_bool() == Some(value))
+}
+
+fn is_on(project: &Project, option: &[u8]) -> bool {
+    is_set_to(project, option, true)
 }
 
 /// `GetBuildInfoFileName`, with `EXTENSION`. `None`: the check isn't incremental.
-fn path_of_state(project: &Project, request: &Request) -> Option<Vec<u8>> {
-    let options = &project.options;
+fn path_of_state(project: &Project, context: &Context<'_>) -> Option<Vec<u8>> {
+    let (options, request) = (&project.options, context.request);
     let is_incremental = request.plan_options.incremental != Incremental::Never
-        && (options.is_incremental || request.build)
+        && context.is_reported
+        && (options.is_incremental || request.build && !is_set_to(project, b"incremental", false))
         && request.paths.is_empty()
         && project.errors.is_empty()
         && !(options.no_check || is_on(project, b"listFilesOnly"));
@@ -125,7 +135,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
     let Context { host, request, .. } = *context;
     // What a content mapper returns can depend on anything.
     let path =
-        path_of_state(&project, request).filter(|_| host.content_mapper_processes().is_none());
+        path_of_state(&project, context).filter(|_| host.content_mapper_processes().is_none());
     let report = path.and_then(|path| {
         let (own, options) = (Fingerprint::of(&project), &project.options);
         let all = || std::iter::once(&own).chain(context.references);
@@ -135,7 +145,11 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
             (request.cwd, request.threads, host.is_case_sensitive()),
-            (options.is_build, options.writes_declaration_files),
+            (
+                options.is_build,
+                options.is_only_checked,
+                options.writes_declaration_files,
+            ),
             all().map(|it| it.options).collect::<Vec<_>>(),
         ));
         let roots: Vec<u64> = all().map(|it| it.roots).collect();
@@ -145,8 +159,14 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
             path,
             key,
             roots: hash_of(&(roots, host.read(&project.config_path))),
+            parked: Default::default(),
         };
-        let mut report = check.run()?;
+        let report = check.run();
+        let parked = std::mem::take(&mut *check.parked.lock());
+        parked
+            .into_iter()
+            .for_each(|it| host.drop_before_the_process_ends(it));
+        let mut report = report?;
         report.load_time = context.started.elapsed().saturating_sub(report.check_time);
         Some(report)
     });
@@ -167,43 +187,6 @@ fn index_by_path<'a>(files: &'a [File]) -> FxHashMap<&'a [u8], u32> {
     files.iter().map(|it| &it.path[..]).zip(0..).collect()
 }
 
-/// Where an error about a limit or a cycle is reported depends on which file gets there first. Only a full check knows that.
-fn is_reported_once(diagnostic: &Diagnostic) -> bool {
-    matches!(
-        diagnostic.code,
-        1062 | 2321 | 2589 | 2590 | 2799 | 2800 | 2859 | 5114 | 5115
-    ) || bun_sema::check::is_circularity_error(diagnostic.code)
-}
-
-enum Contents {
-    #[cfg(unix)]
-    Mapped(bun_sys::Mmap),
-    Read(Vec<u8>),
-}
-
-impl Contents {
-    fn of(path: &[u8]) -> Option<Contents> {
-        let file = bun_sys::File::openat(Fd::cwd(), host::to_native(path), O::RDONLY, 0).ok()?;
-        #[cfg(unix)]
-        if let Ok(len) = file.get_end_pos()
-            && let Ok(mapped) =
-                bun_sys::Mmap::new(len, libc::PROT_READ, libc::MAP_PRIVATE, file.fd(), 0)
-        {
-            return Some(Contents::Mapped(mapped));
-        }
-        file.read_to_end().ok().map(Contents::Read)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        match self {
-            #[cfg(unix)]
-            // SAFETY: it's readable and as long as the file was. Another check only appends to the file or renames a new one over it.
-            Contents::Mapped(mapped) => unsafe { mapped.as_slice() },
-            Contents::Read(bytes) => bytes,
-        }
-    }
-}
-
 struct Check<'a> {
     context: &'a Context<'a>,
     project: &'a Project,
@@ -212,6 +195,8 @@ struct Check<'a> {
     key: u64,
     /// `State::roots`
     roots: u64,
+    /// What a pass leaves to be dropped when the process ends. Dropped before the next pass starts.
+    parked: bun_threading::Guarded<Vec<bun_sema::session::Session>>,
 }
 
 impl Check<'_> {
@@ -220,11 +205,11 @@ impl Check<'_> {
         let Context { host, stamps, .. } = *self.context;
         let is_read = self.context.request.plan_options.incremental != Incremental::Afresh
             && host::is_regular_file(&self.path);
-        let contents = is_read.then(|| Contents::of(&self.path)).flatten();
-        let Some(mut old) = contents
-            .as_ref()
-            .and_then(|it| State::decode(it.bytes(), self.key))
-        else {
+        let bytes = is_read
+            .then(|| host.read(&self.path))
+            .flatten()
+            .unwrap_or_default();
+        let Some(mut old) = State::decode(&bytes, self.key) else {
             return self.check_program(&State::default(), true);
         };
         if old.roots != self.roots {
@@ -273,7 +258,15 @@ impl Check<'_> {
         select: &mut dyn FnMut(&Files<'_>, &[FileId]) -> Option<Vec<bool>>,
     ) -> (Report, Option<Found>) {
         let Context { host, stamps, .. } = *self.context;
-        let (host, mut found) = (IncrementalHost { host, stamps, view }, None);
+        drop(std::mem::take(&mut *self.parked.lock()));
+        let parked = &self.parked;
+        let host = IncrementalHost {
+            host,
+            stamps,
+            view,
+            parked,
+        };
+        let mut found = None;
         let pass = Pass {
             select,
             found: &mut found,
@@ -341,7 +334,10 @@ impl Check<'_> {
             });
             let order = seen.iter().map(|it| index_of[it.idx()]);
             let is_selected = |&index: &u32| is_affected.get(index as usize) == Some(&true);
-            (order.eq(in_old.iter().copied().filter(is_seen)) && !is_same.contains(&false))
+            let has_problems = !loaded.files_with_include_problems().is_empty();
+            (order.eq(in_old.iter().copied().filter(is_seen))
+                && !is_same.contains(&false)
+                && !has_problems)
                 .then(|| index_of.iter().map(is_selected).collect())
         };
         let view = View::Without(&|path| need_of(path) <= Need::Name);
@@ -450,6 +446,10 @@ impl Check<'_> {
                 files.get_mut(index_of[id.idx()] as usize)?.set(flag, true);
             }
         }
+        for id in &found.reporting_once {
+            let facts = &mut files.get_mut(index_of[id.idx()] as usize)?.facts;
+            facts.reported_once = hash_of(&(facts.reported_once, REPORTS_ONCE));
+        }
         for (lists, is_semantic) in [(&found.semantic, true), (&found.declaration, false)] {
             let encode = |at: usize| state::encode_diagnostics(&lists[at]);
             for (list, bytes) in
@@ -459,7 +459,10 @@ impl Check<'_> {
             {
                 let File { results, facts, .. } =
                     files.get_mut(index_of[list[0].file?.idx()] as usize)?;
-                for it in list.iter().filter(|it| is_reported_once(it)) {
+                for it in list
+                    .iter()
+                    .filter(|it| bun_sema::check::is_reported_once(it.code))
+                {
                     facts.reported_once = hash_of(&(facts.reported_once, &it.text));
                 }
                 let related = list.iter().flat_map(|it| &it.related);
@@ -500,9 +503,11 @@ impl Check<'_> {
             return self.check_program(&state, false);
         }
         let mut report = self.complete(report, &state)?;
+        // With `-b` alone nobody asked for the file, so a read-only project can still be checked.
         if is_reusable
             && self.append(&state, is_affected).is_none()
             && let Err(error) = self.save(&state)
+            && self.project.options.is_incremental
         {
             let args = [&displayed_path(&self.path)[..], error.name()].map(<[u8]>::to_vec);
             report
@@ -570,6 +575,8 @@ impl Check<'_> {
 }
 
 pub(crate) const COULD_NOT_WRITE_FILE: u32 = 5033;
+/// Also for an error that a directive suppresses.
+const REPORTS_ONCE: &str = "reports once";
 
 /// `None` if the program doesn't keep the text.
 fn hash_of_text(loaded: &Files<'_>, id: FileId) -> Option<u64> {

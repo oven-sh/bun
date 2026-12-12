@@ -110,10 +110,18 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["the package.json of a package", dependency, { "node_modules/dep/package.json": ["one", "two"] }],
     ["the type of the project's package", { ...watched(`export const x = 1;`), "tsconfig.json": config({ module: "nodenext" }), "package.json": "{}" }, { "package.json": `{ "type": "module" }` }],
     ["an extended configuration", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": "{}", "a.ts": `export function f(a) {}` }, { "base.json": `{ "compilerOptions": { "strict": false } }` }],
+    ["`paths` of an extended configuration", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": `{ "compilerOptions": { "paths": { "it": ["./one"] } } }`, "one.ts": `export const x = 1;`, "two.ts": `export const x = 2;`, "user.ts": prints("x", "it") }, { "base.json": ["one", "two"] }],
+    ["the directory that `paths` is relative to", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": `{ "extends": "./one/paths.json" }`, "one/paths.json": `{ "compilerOptions": { "paths": { "it": ["./a"] } } }`, "two/paths.json": `{ "compilerOptions": { "paths": { "it": ["./a"] } } }`, "one/a.ts": `export const x = 1;`, "two/a.ts": `export const x = 2;`, "user.ts": prints("x", "it") }, { "base.json": ["one", "two"] }],
+    ["`exclude` of an extended configuration", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": `{ "exclude": ["user.ts"] }`, "a.ts": `export const x = 1;`, "user.ts": prints() }, { "base.json": "{}" }],
     ["the place of related information", watched(`export function x(a: 1): void {}`, "x()"), { "a.ts": ["export", "\n\nexport"] }],
     ["a name to suggest", { "a.ts": `export const other = 1;`, "b.ts": `export { value } from "./a";` }, { "a.ts": ["other", "valeu"] }],
     ["an error that an earlier file reports", { "a.ts": `class B { f = () => {}; }\nclass D extends B {}`, "b.ts": `interface D { f(): void }` }, { "b.ts": ["interface", "\ninterface"] }],
     ["an error that is reported once", { "a.ts": `type A = { [K in "a"]: B[K & keyof B] };\ndeclare const a: A;\na.a;`, "b.ts": `type B = { [K in "a"]: A[K & keyof A] };\ndeclare const b: B;\nb.a;` }, { "a.ts": ["a.a;", ""] }],
+    ["an awaited union that another file awaits too", { "t.ts": `export declare const u: { then(): void } | string;`, "a.ts": `import { u } from "./t";\nexport async function f() { await u; }`, "b.ts": `import { u } from "./t";\nexport async function g() { await u; }` }, { "a.ts": ["await u", "u"] }],
+    ["an error that a directive suppresses in the file that reports it", { "t.ts": `export type A = { [K in "a"]: B[K & keyof B] };\nexport type B = { [K in "a"]: A[K & keyof A] };`, "a.ts": `import type { A } from "./t";\ndeclare const a: A;\n// @ts-ignore\na.a;`, "b.ts": `import type { A } from "./t";\ndeclare const b: A;\nb.a;` }, { "a.ts": ["\na.a;", ""] }],
+    ["a file that a reference names", { "tsconfig.json": config({ composite: true }), "a.ts": `/// <reference path="./b.ts" />\nexport const a = 1;`, "b.ts": `export const b = 1;`, "c.ts": `export const c = 1;` }, { "a.ts": ["a = 1", "a: string = 1"] }],
+    ["a file outside the list of a composite project", { "tsconfig.json": config({ composite: true }, { files: ["a.ts"] }), "a.ts": `export const a = 1;`, "b.ts": `export const b = 1;` }, { "a.ts": `import "./b";\nexport const a = 1;` }],
+    ["a second copy of a package", { "node_modules/one/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/one/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/one/index.d.ts": `export { x } from "dep";`, "node_modules/two/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/two/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/two/index.d.ts": `export { x } from "dep";`, "user.ts": `import { x as a } from "one";\nimport { x as b } from "two";\nexport const shown: never = [a, b];` }, { "node_modules/one/node_modules/dep/index.d.ts": ["1", "2"] }],
     ["the last error before those of declarations", { "tsconfig.json": config({ declaration: true }), "a.ts": `export const a: 1 = 2;`, "b.ts": `export const C = class { private p = 1 };` }, { "a.ts": ["2", "1"] }],
   ];
   test.each(edits)("%s", async (_, files, edit) => {
@@ -121,7 +129,7 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     const before = await it.check("--pretty");
     expect(it.written()).toEqual([state]);
     it.edit(edit);
-    const [after, full] = await Promise.all([it.check("--pretty"), it.check("--pretty", "--incremental", "false")]);
+    const [after, full] = [await it.check("--pretty"), await it.check("--pretty", "--force")];
     expect(full.output.stdout).not.toBe(before.output.stdout);
     expect(after.output).toEqual(full.output);
   });
@@ -159,22 +167,15 @@ describe.concurrent("the saved state", () => {
     expect(await it.check("--pretty", "--force")).toEqual(first);
   });
 
-  test(
-    "an edit that keeps the size and the modification time is noticed",
-    async () => {
-      using it = project(files);
-      const path = join(it.cwd, "a.ts");
-      utimesSync(path, 1, 1);
-      // The times of a file only count once they're more than two whole seconds old.
-      const settled = (Math.floor(statSync(path).ctimeMs / 1000) + 3) * 1000;
-      while (Date.now() < settled) await Bun.sleep(20);
-      await it.check();
-      it.edit({ "a.ts": ["1", "2"] });
-      utimesSync(path, 1, 1);
-      expect((await it.check()).output.stdout).toContain("Type '2'");
-    },
-    longLimit,
-  );
+  test("an edit right after a check that keeps the size and the modification time is noticed", async () => {
+    using it = project(files);
+    const path = join(it.cwd, "a.ts");
+    await it.check();
+    const { mtime } = statSync(path);
+    it.edit({ "a.ts": ["1", "2"] });
+    utimesSync(path, mtime, mtime);
+    expect((await it.check()).output.stdout).toContain("Type '2'");
+  });
 
   test("it outlasts a syntax error", async () => {
     using it = project(files);
@@ -233,6 +234,44 @@ describe.concurrent("the saved state", () => {
   test("TS5033 if it can't be written", async () => {
     using it = project({ ...files, "out": "", "tsconfig.json": config({ outDir: "out" }) });
     expect((await it.check()).codes).toEqual(["TS5033", "TS2322"]);
+  });
+
+  test("-b without incremental is no error if it can't be written", async () => {
+    using it = project({ ...files, "out": "", "tsconfig.json": config({ outDir: "out", incremental: undefined }) });
+    expect((await it.check("-b")).codes).toEqual(["TS2322"]);
+  });
+
+  test("-b and a plain check don't share one", async () => {
+    using it = project({
+      "tsconfig.json": `{ "files": [], "references": [{ "path": "lib" }] }`,
+      "lib/tsconfig.json": config({ composite: true, module: "commonjs" }),
+      "lib/a.ts": `export const require = 1;`,
+    });
+    expect((await it.check()).codes).toEqual([]);
+    expect((await it.check("-b")).codes).toEqual(["TS2441"]);
+    expect((await it.check()).codes).toEqual([]);
+  });
+
+  test("a project that is only read keeps none", async () => {
+    using it = project({
+      "tsconfig.json": config({ incremental: undefined }, { references: [{ path: "lib" }] }),
+      "a.ts": `export { b } from "./lib/b";`,
+      "lib/tsconfig.json": config({ composite: true, outDir: "dist" }),
+      "lib/b.ts": `export const b = 1;`,
+    });
+    expect((await it.check()).codes).toEqual([]);
+    expect(it.written()).toEqual([]);
+  });
+
+  test("a project with thousands of files checks only the edited one", async () => {
+    const many: Files = Object.fromEntries(
+      Array.from({ length: 2100 }, (_, i) => [`f${i}.ts`, `export const v${i} = ${i};`]),
+    );
+    using it = project({ ...many, ...files });
+    expect((await it.check()).checked).toBe(2103);
+    it.edit({ "f7.ts": ["v7 =", `v7: string =`] });
+    const [after, full] = [await it.check(), await it.check("--force")];
+    expect(after).toMatchObject({ output: full.output, checked: 1 });
   });
 
   // Creating a link takes a privilege on Windows.

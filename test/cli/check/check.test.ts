@@ -70,7 +70,10 @@ function project(files: Record<string, string>) {
 }
 
 // With a second file to check, `bun check` has to estimate which of two types TypeScript creates first.
-const secondFile = { "second.ts": "export {};\n" };
+const withAndWithoutSecondFile: [string, Record<string, string>][] = [
+  ["in one file", {}],
+  ["with a second file", { "second.ts": "export {};\n" }],
+];
 
 // True if the temp directory's file system is case-insensitive.
 const isCaseInsensitive = (() => {
@@ -8478,24 +8481,25 @@ order_b.ts(12,14): error TS2322: Type 'string' is not assignable to type 'number
       },
     );
 
-    // The method parameters swap the two sides, so `T1<any, "x">` and `T1<any, string>` are compared in both directions. That
-    // isn't infinite recursion, so the comparison has to run to the end.
-    test.each([1, 8])(
-      "reports an error between generic types that are compared in both directions, on %d threads",
-      async threads => {
-        using dir = project({
-          "a.ts": `type T1<H, P> = { e0(x: T0<any, P>): void; e2: (x: T2<any, P>) => void; };
+    describe.each(withAndWithoutSecondFile)("%s", (_, otherFiles) => {
+      // The method parameters swap the two sides, so `T1<any, "x">` and `T1<any, string>` are compared in both directions. That
+      // isn't infinite recursion, so the comparison has to run to the end.
+      test.each([1, 8])(
+        "reports an error between generic types that are compared in both directions, on %d threads",
+        async threads => {
+          using dir = project({
+            "a.ts": `type T1<H, P> = { e0(x: T0<any, P>): void; e2: (x: T2<any, P>) => void; };
 type T2<H, P> = (x: { __p?: P; e1: (x: T1<any, P>) => void; }) => void;
 type T0<H, P> = (x: { r: Partial<Record<P & string, boolean>>; e1(x: T1<any, P>): void; }) => void;
 declare let s1: T1<1, string>, l1: T1<1, "x">;
 s1 = l1;
 export {};
 `,
-          ...secondFile,
-        });
-        const { stdout, exitCode } = await check(dir, ["--threads", String(threads)]);
-        expect(stdout).toBe(
-          `
+            ...otherFiles,
+          });
+          const { stdout, exitCode } = await check(dir, ["--threads", String(threads)]);
+          expect(stdout).toBe(
+            `
 a.ts(5,1): error TS2322: Type 'T1<1, "x">' is not assignable to type 'T1<1, string>'.
   Types of property 'e0' are incompatible.
     Type '(x: T0<any, "x">) => void' is not assignable to type '(x: T0<any, string>) => void'.
@@ -8515,26 +8519,26 @@ a.ts(5,1): error TS2322: Type 'T1<1, "x">' is not assignable to type 'T1<1, stri
                                 Type 'string | undefined' is not assignable to type '"x" | undefined'.
                                   Type 'string' is not assignable to type '"x"'.
 `.slice(1, -1),
-        );
-        expect(exitCode).toBe(1);
-      },
-    );
+          );
+          expect(exitCode).toBe(1);
+        },
+      );
 
-    // `Q`'s constraint is compared with the same target as `Q`, so from there on more source types than target types are in
-    // progress.
-    test.each([1, 8])(
-      "reports an error between generic types that are compared in both directions below a constraint, on %d threads",
-      async threads => {
-        using dir = project({
-          "a.ts": `type T0<H, P> = (x: { g0: T0<any, P> & { z?: P }; r2: Partial<Record<P & string, boolean>>; }) => void;
+      // `Q`'s constraint is compared with the same target as `Q`, so from there on more source types than target types are in
+      // progress.
+      test.each([1, 8])(
+        "reports an error between generic types that are compared in both directions below a constraint, on %d threads",
+        async threads => {
+          using dir = project({
+            "a.ts": `type T0<H, P> = (x: { g0: T0<any, P> & { z?: P }; r2: Partial<Record<P & string, boolean>>; }) => void;
 declare let l: T0<1, string>;
 export function g<Q extends T0<1, string | number>>(q: Q) { l = q; }
 `,
-          ...secondFile,
-        });
-        const { stdout, exitCode } = await check(dir, ["--threads", String(threads)]);
-        expect(stdout).toBe(
-          `
+            ...otherFiles,
+          });
+          const { stdout, exitCode } = await check(dir, ["--threads", String(threads)]);
+          expect(stdout).toBe(
+            `
 a.ts(3,61): error TS2322: Type 'Q' is not assignable to type 'T0<1, string>'.
   Type 'T0<1, string | number>' is not assignable to type 'T0<1, string>'.
     Types of parameters 'x' and 'x' are incompatible.
@@ -8551,47 +8555,48 @@ a.ts(3,61): error TS2322: Type 'Q' is not assignable to type 'T0<1, string>'.
                           Type 'string | number | undefined' is not assignable to type 'string | undefined'.
                             Type 'number' is not assignable to type 'string'.
 `.slice(1, -1),
-        );
-        expect(exitCode).toBe(1);
-      },
-    );
+          );
+          expect(exitCode).toBe(1);
+        },
+      );
 
-    // `G`'s argument alternates between `[1]` and `1`, so one side repeats two types while the other side grows forever.
-    // The side that repeats has to count as recursion too, or nothing ends the comparison.
-    test.each([
-      [
-        "an assignment",
-        `type H<N> = { v: string; next: H<[N]> };
+      // `G`'s argument alternates between `[1]` and `1`, so one side repeats two types while the other side grows forever.
+      // The side that repeats has to count as recursion too, or nothing ends the comparison.
+      test.each([
+        [
+          "an assignment",
+          `type H<N> = { v: string; next: H<[N]> };
 type G<X> = { v: string; next: G<St<X>> };
 declare let s: H<0>, l: G<[1]>;
 s = l;`,
-      ],
-      [
-        "an inference",
-        `type H<N> = { v: string; next: H<[N]> };
+        ],
+        [
+          "an inference",
+          `type H<N> = { v: string; next: H<[N]> };
 type G<X> = { v: string; next: G<St<X>> };
 declare function f<T>(h: H<T>): T;
 declare const a: G<[1]>;
 export const r = f(a);`,
-      ],
-      [
-        "an assignment to a type that branches 20 levels deep",
-        `type D<N extends unknown[], T> = N["length"] extends 20 ? {} : { v: string; next: D<[...N, 0], [T, 0]>; alt: D<[...N, 0], [T, 1]> };
+        ],
+        [
+          "an assignment to a type that branches 20 levels deep",
+          `type D<N extends unknown[], T> = N["length"] extends 20 ? {} : { v: string; next: D<[...N, 0], [T, 0]>; alt: D<[...N, 0], [T, 1]> };
 type G<X> = { v: string; next: G<St<X>>; alt: G<St<X>> };
 declare let s: D<[], 0>, l: G<[1]>;
 s = l;`,
-      ],
-    ])("accepts %s from a recursive type whose argument alternates between two forms", async (_, text) => {
-      using dir = project({
-        "a.ts": `type St<X> = X extends [infer U] ? U : [X];
+        ],
+      ])("accepts %s from a recursive type whose argument alternates between two forms", async (_, text) => {
+        using dir = project({
+          "a.ts": `type St<X> = X extends [infer U] ? U : [X];
 ${text}
 export {};
 `,
-        ...secondFile,
+          ...otherFiles,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toBe("");
+        expect(exitCode).toBe(0);
       });
-      const { stdout, exitCode } = await check(dir);
-      expect(stdout).toBe("");
-      expect(exitCode).toBe(0);
     });
 
     test("accepts an intersection with a conditional type whose constraint is any", async () => {
@@ -10913,6 +10918,28 @@ const c0 = num(c1());
           "a.ts(3,36): error TS2345: Argument of type 'number' is not assignable to parameter of type '{ n: any; }'.",
           "a.ts(3,40): error TS2345: Argument of type 'number' is not assignable to parameter of type 'any[]'.",
           "a.ts(4,7): error TS7022: 'c0' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+        ].join("\n"),
+      );
+      expect(exitCode).toBe(1);
+    });
+
+    // As above, with the substitutions of a tagged template as the arguments.
+    test("a substitution is checked again with the type that a resolution inside the variable's resolution assigned", async () => {
+      using dir = project({
+        "a.ts": `declare function tag<T>(s: TemplateStringsArray, ...x: T[]): T[];
+declare function arr<T>(...x: T[]): T[];
+declare function num<T extends number>(x: T): { n: T };
+function c1() { return arr(tag\`\${c0}\${1}\`, 1); }
+const c0 = num(c1());
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe(
+        [
+          "a.ts(4,10): error TS7023: 'c1' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+          "a.ts(4,39): error TS2345: Argument of type 'number' is not assignable to parameter of type '{ n: any; }'.",
+          "a.ts(4,44): error TS2345: Argument of type 'number' is not assignable to parameter of type 'any[]'.",
+          "a.ts(5,7): error TS7022: 'c0' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
         ].join("\n"),
       );
       expect(exitCode).toBe(1);
@@ -18361,6 +18388,33 @@ export class C { p = flag ? new C().p : list(); }
       }
     });
 
+    // As above, for a static getter of a class.
+    test("a getter of a class keeps the type of a visit inside a circular visit", async () => {
+      using dir = project({
+        "a.ts": `declare function wrap<T>(x: T): { v: T };
+declare function pair<A>(a: A): [A];
+declare const flag: boolean;
+function list() { return wrap(H.g); }
+class C { p = flag ? new C().p : list(); }
+var first = wrap(H.g).v;
+class H { static get g() { return pair([first, new C().p]); } }
+export const probe: never = H.g;
+`,
+      });
+      const own =
+        "because it does not have a type annotation and is referenced directly or indirectly in its own initializer.";
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")).toEqual([
+        `a.ts(5,11): error TS7022: 'p' implicitly has type 'any' ${own}`,
+        "a.ts(5,30): error TS2729: Property 'p' is used before its initialization.",
+        `a.ts(6,5): error TS7022: 'first' implicitly has type 'any' ${own}`,
+        "a.ts(6,18): error TS2449: Class 'H' used before its declaration.",
+        "a.ts(7,22): error TS7023: 'g' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+        "a.ts(8,14): error TS2322: Type '[any[]]' is not assignable to type 'never'.",
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     // The first pass of `pair` gets the error type for `holder.g`, which is in progress. Then `both` refers to itself and is
     // `any`. The second pass asks for `holder.g` again. The way back to `g` ends at `both`, which has its type, so that visit
     // isn't circular, ends first and assigns.
@@ -19595,6 +19649,39 @@ declare module "*.tbl" with { type: "text" } { const it: "*.tbl as text"; export
         index.ts(15,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'.
         index.ts(16,3): error TS2322: Type '"*.tbl as text"' is not assignable to type 'never'.
         index.ts(17,3): error TS2322: Type '"the file"' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // Every string is assignable to `string` and `any`, and a module whose attribute has a literal type is a subtype of one
+    // with `string`. In a declaration file under `skipLibCheck` nothing reports that the types aren't string literals.
+    test("an import resolves to a pattern ambient module whose attribute is a string of any value", async () => {
+      using dir = project({
+        "patterns.d.ts": `declare module "*.css" with { type: string } { const it: "*.css with string"; export default it; }
+declare module "*.css" with { type: "css" } { const it: "*.css as css"; export default it; }
+declare module "*.txt" with { type: any } { const it: "*.txt with any"; export default it; }
+declare module "*.bin" with { type: number } { const it: "*.bin with number"; export default it; }
+declare module "*.raw" with { type: "raw" | string } { const it: "*.raw"; export default it; }
+`,
+        "index.ts": `import css from "a.css" with { type: "css" };
+import other from "a.css" with { type: "other" };
+import none from "a.css";
+import txt from "a.txt" with { type: "text" };
+import bin from "a.bin" with { type: "bytes" };
+import raw from "a.raw" with { type: "x" };
+export const all: never[] = [css, other, none, txt, bin, raw];
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "index.ts(3,18): error TS2307: Cannot find module 'a.css' or its corresponding type declarations.
+        index.ts(5,17): error TS2307: Cannot find module 'a.bin' or its corresponding type declarations.
+        index.ts(7,30): error TS2322: Type '"*.css as css"' is not assignable to type 'never'.
+        index.ts(7,35): error TS2322: Type '"*.css with string"' is not assignable to type 'never'.
+        index.ts(7,42): error TS2322: Type 'any' is not assignable to type 'never'.
+        index.ts(7,48): error TS2322: Type '"*.txt with any"' is not assignable to type 'never'.
+        index.ts(7,53): error TS2322: Type 'any' is not assignable to type 'never'.
+        index.ts(7,58): error TS2322: Type '"*.raw"' is not assignable to type 'never'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -35376,9 +35463,11 @@ export function f<P>(two: Two<"x", P>) {
 
     // To infer `T` from `A[][]`, TypeScript goes through `[Symbol.iterator]` of `A[][]` and then of `A[]`. It stops there if
     // the type of the second is the newer one, and it creates the type of a method when something first asks for it.
-    test("an inference through the same method of two instantiations goes on if the file asked for the inner one first", async () => {
-      using dir = project({
-        "a.ts": `declare function flatten<T>(lists: Iterable<Iterable<T>>): T[];
+    test.each(withAndWithoutSecondFile)(
+      "an inference through the same method of two instantiations goes on if the file asked for the inner one first, %s",
+      async (_, otherFiles) => {
+        using dir = project({
+          "a.ts": `declare function flatten<T>(lists: Iterable<Iterable<T>>): T[];
 interface Wrapped<T> { get(): T }
 interface Wrapper<T> { get(): T }
 declare function unwrap<T>(twice: Wrapper<Wrapper<T>>): T[];
@@ -35408,21 +35497,22 @@ declare const unread: Wrapped<Wrapped<B>>;
 export const withoutAccess: null = unwrap(unread);
 export const afterFirst: null = flatten(untouched);
 `,
-        ...secondFile,
-      });
-      const { stdout, exitCode } = await check(dir);
-      expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(11,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
-        a.ts(14,14): error TS2322: Type 'B[]' is not assignable to type 'null'.
-        a.ts(17,14): error TS2322: Type 'C[]' is not assignable to type 'null'.
-        a.ts(20,14): error TS2322: Type 'D[]' is not assignable to type 'null'.
-        a.ts(23,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
-        a.ts(26,14): error TS2322: Type 'A[]' is not assignable to type 'null'.
-        a.ts(28,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
-        a.ts(29,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'."
-      `);
-      expect(exitCode).toBe(1);
-    });
+          ...otherFiles,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toMatchInlineSnapshot(`
+          "a.ts(11,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
+          a.ts(14,14): error TS2322: Type 'B[]' is not assignable to type 'null'.
+          a.ts(17,14): error TS2322: Type 'C[]' is not assignable to type 'null'.
+          a.ts(20,14): error TS2322: Type 'D[]' is not assignable to type 'null'.
+          a.ts(23,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
+          a.ts(26,14): error TS2322: Type 'A[]' is not assignable to type 'null'.
+          a.ts(28,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
+          a.ts(29,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'."
+        `);
+        expect(exitCode).toBe(1);
+      },
+    );
 
     // Nothing notes what a comparison, a conditional type with `infer`, a generic function argument or a type literal
     // asks for. There the type of a member is newer than the type of the same member that the walk passed further out, as

@@ -555,6 +555,20 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
+            // As for a getter of an object literal (`type_of_literal_prop`): the first visit that ends assigns.
+            Err(_)
+                if flags.intersects(SymFlags::ACCESSOR)
+                    && self.stack.contains(&Query::Symbol(sym))
+                    && (self.left_frame).is_some_and(|frame| self.rejected_at < frame.serial)
+                    && !(self.types().object_flags(ty)).contains(ObjectFlags::HAS_UNRESOLVED) =>
+            {
+                let first = Query::Symbol(sym);
+                self.p
+                    .symbol_types
+                    .insert(&self.task, sym, ty, Stored::new());
+                self.note_result(first);
+                self.store_results_below_first_result(first);
+            }
             Err(open) => {
                 // As above. In JavaScript only if a nested call has assigned another type.
                 if table_flags.contains(SymFlags::ALIAS)
@@ -3430,6 +3444,7 @@ impl<'p, 's> Checker<'p, 's> {
                         (self.p.expr_types).rewrite(&self.task, (file, e), ty, stored);
                         for (key, ty) in checked_inside.return_types {
                             (self.p.fn_return_types).insert(&self.task, key, (ty, false), stored);
+                            self.note_result(Query::Return(key.0, key.1));
                         }
                         if let Some(signature) = checked_inside.signature {
                             if let Some(reported) = checked_inside.call_errors {

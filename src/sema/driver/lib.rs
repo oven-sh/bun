@@ -3678,6 +3678,7 @@ fn check_project_of(
             references: &[],
             is_outdated: &|| false,
             started,
+            is_reported: true,
             check: &|host, project, pass| {
                 check_named_files(
                     host,
@@ -4567,6 +4568,7 @@ fn check_with_references(
             references: &Vec::from_iter(referenced.iter().map(|&i| fingerprints[i])),
             is_outdated: &is_outdated,
             started,
+            is_reported: reports_references && has_named[index] || is_root,
             check: &|host, project, pass| {
                 let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
                     check_named_files(
@@ -7400,6 +7402,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 semantic: std::mem::take(&mut per_file_lists),
                 declaration: std::mem::take(&mut emit_diagnostics.lock()),
                 sharing: program.take_files_that_share_errors(),
+                reporting_once: program.take_files_reporting_once(),
                 searching: checked
                     .filter(|&it| program.has_searched_program(it))
                     .collect(),

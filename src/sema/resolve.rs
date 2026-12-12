@@ -3083,26 +3083,39 @@ impl<'h> Resolver<'h> {
         from: &[u8],
         mode: ResolutionMode,
     ) -> Option<ResolvedModule<'h>> {
-        self.resolve_module_name_traced(spec, from, mode, None)
+        let key = resolution_key(self.redirect, spec, from, mode);
+        if let Some(&known) = self.caches.resolved.get_ref(key.as_slice()) {
+            return known.ok();
+        }
+        let outcome = Outcome::default();
+        let found = self.find_module(spec, from, mode, None, &outcome);
+        let found = found.ok_or_else(|| {
+            let unclaimed = outcome.unclaimed_candidate.take();
+            unclaimed.map(|path| self.keep(&path))
+        });
+        self.caches.resolved.insert_ref(self.keep(&key), found).ok()
     }
 
-    /// `resolve_module_name` with an optional tracer. With a tracer, every step runs again even if
-    /// the result is cached.
-    pub fn resolve_module_name_traced(
+    /// Records in `tracer` every step of `resolve_module_name`, also of a name whose result is cached.
+    pub fn trace_module_name_resolution(
+        &self,
+        spec: &[u8],
+        from: &[u8],
+        mode: ResolutionMode,
+        tracer: &Tracer,
+    ) {
+        self.find_module(spec, from, mode, Some(tracer), &Outcome::default());
+    }
+
+    fn find_module(
         &self,
         spec: &[u8],
         from: &[u8],
         mode: ResolutionMode,
         tracer: Option<&Tracer>,
+        outcome: &Outcome,
     ) -> Option<ResolvedModule<'h>> {
-        let key = resolution_key(self.redirect, spec, from, mode);
-        if tracer.is_none()
-            && let Some(&known) = self.caches.resolved.get_ref(key.as_slice())
-        {
-            return known.ok();
-        }
-        let outcome = Outcome::default();
-        let look = self.look(mode, true, &outcome);
+        let look = self.look(mode, true, outcome);
         let look = Look { tracer, ..look };
         look.trace(6086, &[Arg::Bytes(spec), Arg::Path(from)]);
         self.trace_resolution_using_project_reference(look);
@@ -3139,17 +3152,10 @@ impl<'h> Resolver<'h> {
                 package_id,
             }
         });
-        if tracer.is_some() {
-            if found.is_none() {
-                look.trace(6090, &[Arg::Bytes(spec)]);
-            }
-            return found;
+        if found.is_none() {
+            look.trace(6090, &[Arg::Bytes(spec)]);
         }
-        let found = found.ok_or_else(|| {
-            let unclaimed = outcome.unclaimed_candidate.take();
-            unclaimed.map(|path| self.keep(&path))
-        });
-        self.caches.resolved.insert_ref(self.keep(&key), found).ok()
+        found
     }
 
     /// `ResolvedModule.UnclaimedContentMapperFile` of a name that `resolve_module_name` has found to resolve to

@@ -145,6 +145,7 @@ pub(super) struct IncrementalHost<'a> {
     pub(super) host: &'a dyn Host,
     pub(super) stamps: &'a Stamps,
     pub(super) view: View<'a>,
+    pub(super) parked: &'a Guarded<Vec<Session>>,
 }
 
 impl IncrementalHost<'_> {
@@ -233,6 +234,9 @@ impl Host for IncrementalHost<'_> {
         self.record(QueryKind::Entries, path, NO_STAMP, &|| hash_of(&answer));
         answer
     }
+    fn drop_before_the_process_ends(&self, session: Session) {
+        self.parked.lock().push(session);
+    }
     fn list_dir(&self, path: &[u8]) -> Vec<Vec<u8>> {
         let (mut files, directories) = self.entries(path);
         files.extend(directories);
@@ -256,7 +260,6 @@ impl Host for IncrementalHost<'_> {
         fn run_regions_inline(work: &mut dyn FnMut());
         fn is_single_threaded() -> bool;
         fn ends_the_process(has_a_run: bool) -> bool;
-        fn drop_before_the_process_ends(session: Session);
         fn helpers_now() -> Option<usize>;
         fn with_helpers(helpers: usize, count: usize, work: &(dyn Fn(usize) + Sync));
         fn loaded();

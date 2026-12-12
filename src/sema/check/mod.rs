@@ -116,8 +116,8 @@ use errors_type_nodes::start_of_type;
 pub use regexp_scanner::get_spelling_suggestion;
 use regexp_scanner::spelling_suggestion;
 use shape::members_among;
-pub use sink::is_circularity_error;
 use sink::{Arg, Deferred, NonexistentProperty, Reported, TypeNotIterable};
+pub use sink::{is_circularity_error, is_reported_once};
 use spans::end_of_brackets;
 use spans::is_identifier_part;
 use spans::skip_trivia;
@@ -398,6 +398,8 @@ pub struct Program<'s> {
     files_that_search_program: Guarded<crate::util::FxHashSet<FileId>>,
     /// See `Checker::note_effect_on_errors_of`.
     files_that_share_errors: Guarded<crate::util::FxHashSet<FileId>>,
+    /// See `Checker::note_reported_once`.
+    files_reporting_once: Guarded<crate::util::FxHashSet<FileId>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -915,6 +917,7 @@ impl<'s> Program<'s> {
             declarations_left: Default::default(),
             files_that_search_program: Default::default(),
             files_that_share_errors: Default::default(),
+            files_reporting_once: Default::default(),
             unions_awaited: Default::default(),
             clones_created: Default::default(),
             orders_clones_as_created: Default::default(),
@@ -1049,6 +1052,7 @@ impl<'s> Program<'s> {
         self.declarations_left.get_mut().clear();
         *self.files_that_search_program.get_mut() = Default::default();
         *self.files_that_share_errors.get_mut() = Default::default();
+        *self.files_reporting_once.get_mut() = Default::default();
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.clones_created.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
@@ -7386,7 +7390,8 @@ impl<'p, 's> Checker<'p, 's> {
         // A part of the callee can be directly above the call too (`resolve_chain_innermost_first`).
         let is_argument = of != CheckedAgain::Property
             && matches!(self.stack[at], Query::Call(file, e)
-                if matches!(self.hir(file)[e].kind, ExprKind::Call(c) | ExprKind::New(c)
+                if matches!(self.hir(file)[e].kind,
+                    ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c)
                     if (self.hir(file).ids(self.hir(file)[c].args))
                         .any(|arg| self.stack.get(at + 1) == Some(&Query::Expr(file, arg)))));
         if is_argument || self.frames[at].is_quick_type && of != CheckedAgain::GetterInProgress {

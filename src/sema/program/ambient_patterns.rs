@@ -3,8 +3,8 @@
 //!
 //! tsc relates the type of the import's attributes to the type literal after `with`. Modules are resolved before there
 //! are types, so both are compared as written. That's exact for what `checkGrammarImportAttributesType` allows, a
-//! required property whose type is a string literal. Of what it reports, a union of string literals and the name of a
-//! global type alias for either are understood, and nothing is assignable to any other type.
+//! required property whose type is a string literal. Of what it reports, a union of string literals, `string`, `any`,
+//! `unknown` and the name of a global type alias for these are understood, and nothing is assignable to any other type.
 //!
 //! The attributes of `import()` are the type of an expression. The checker relates that one itself
 //! (`Files::module_of_specifier_with_type`).
@@ -12,7 +12,7 @@
 use super::{FileId, Files, Sym, slice_in};
 use crate::atom::Atom;
 use crate::bind::Decl;
-use crate::hir::{ExprId, ExprKind, MemberKind, ModuleName, TypeNodeId, TypeNodeKind};
+use crate::hir::{ExprId, ExprKind, Keyword, MemberKind, ModuleName, TypeNodeId, TypeNodeKind};
 use crate::util::FxHashMap;
 use bun_core::strings;
 use bun_sort::SortByNumber;
@@ -24,6 +24,9 @@ pub struct ModuleAttribute<'s> {
     pub name: Atom,
     /// The string literal types its type is a union of, ordered by atom. Empty for any other type.
     pub values: &'s [Atom],
+    /// `string`, `any` or `unknown`, if its type is one of them or a union with one of them, which every string is
+    /// assignable to.
+    pub wide: Option<Keyword>,
 }
 
 /// `ast.PatternAmbientModule`
@@ -61,7 +64,9 @@ pub type ImportAttributes = SmallVec<[ImportAttribute; 2]>;
 pub(super) fn is_assignable(import: &[ImportAttribute], module: &[ModuleAttribute]) -> bool {
     module.iter().all(|expected| {
         let given = import.iter().find(|given| given.name == expected.name);
-        given.is_some_and(|given| given.value.is_some_and(|it| expected.values.contains(&it)))
+        given.is_some_and(|given| {
+            (given.value).is_some_and(|it| expected.wide.is_some() || expected.values.contains(&it))
+        })
     })
 }
 
@@ -70,7 +75,12 @@ fn is_proper_subtype(source: &[ModuleAttribute], target: &[ModuleAttribute]) -> 
     source != target
         && target.iter().all(|expected| {
             let given = source.iter().find(|given| given.name == expected.name);
-            given.is_some_and(|given| given.values.iter().all(|it| expected.values.contains(it)))
+            given.is_some_and(|given| match (given.wide, expected.wide) {
+                (None, None) => given.values.iter().all(|it| expected.values.contains(it)),
+                (None, Some(_)) => true,
+                (Some(given), Some(expected)) => given == expected || given == Keyword::String,
+                (Some(_), None) => false,
+            })
         })
 }
 
@@ -146,9 +156,13 @@ impl<'s> Files<'s> {
                 continue;
             }
             let mut values: SmallVec<[Atom; 2]> = SmallVec::new();
-            if member.kind != MemberKind::Property
-                || !self.string_literals_of_type(file, member.ty, 0, &mut values)
-            {
+            let mut wide = None;
+            let understood = member.kind == MemberKind::Property
+                && self.string_literals_of_type(file, member.ty, 0, &mut values, &mut wide);
+            if !understood {
+                wide = None;
+            }
+            if !understood || wide.is_some() {
                 values.clear();
             }
             values.sort_by_number(|it| it.0);
@@ -156,20 +170,22 @@ impl<'s> Files<'s> {
             found.push(ModuleAttribute {
                 name,
                 values: slice_in(&values, self.arena),
+                wide,
             });
         }
         found.sort_by_number(|it| it.name.0);
         slice_in(&found, self.arena)
     }
 
-    /// Adds the string literal types that the type `node` of `file` is a union of to `values`. Returns false if it
-    /// isn't known to be such a union.
+    /// Adds the string literal types that the type `node` of `file` is a union of to `values`, and sets `wide` to the
+    /// widest of `string`, `unknown` and `any` in it. Returns false if it isn't known to be such a union.
     fn string_literals_of_type(
         &self,
         file: FileId,
         node: TypeNodeId,
         depth: u32,
         values: &mut SmallVec<[Atom; 2]>,
+        wide: &mut Option<Keyword>,
     ) -> bool {
         let hir = self.hir(file);
         if node.is_none() || depth > 8 {
@@ -177,9 +193,19 @@ impl<'s> Files<'s> {
         }
         match hir[node].kind {
             TypeNodeKind::StringLit(text) => values.push(text),
+            TypeNodeKind::Keyword(
+                keyword @ (Keyword::String | Keyword::Unknown | Keyword::Any),
+            ) => {
+                // A union with `any` is `any`, and one with `unknown` is `unknown`.
+                const WIDER: [Keyword; 3] = [Keyword::String, Keyword::Unknown, Keyword::Any];
+                let rank = |it| WIDER.iter().position(|&wider| wider == it);
+                if wide.is_none_or(|it| rank(it) < rank(keyword)) {
+                    *wide = Some(keyword);
+                }
+            }
             TypeNodeKind::Union(types) => {
                 return (hir.ids(types))
-                    .all(|it| self.string_literals_of_type(file, it, depth + 1, values));
+                    .all(|it| self.string_literals_of_type(file, it, depth + 1, values, wide));
             }
             // A pattern ambient module is declared in a script, where names are global.
             TypeNodeKind::Ref { name, args } if name.len() == 1 && args.is_empty() => {
@@ -194,7 +220,7 @@ impl<'s> Files<'s> {
                 });
                 return alias.is_some_and(|(file, alias)| {
                     alias.type_params.is_empty()
-                        && self.string_literals_of_type(file, alias.ty, depth + 1, values)
+                        && self.string_literals_of_type(file, alias.ty, depth + 1, values, wide)
                 });
             }
             _ => return false,

@@ -21,6 +21,7 @@ use bun_core::strings;
 use bun_threading::Guarded;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `contentmapper.Mapper`: an entry of `contentMappers`, with what its package's `package.json` says about it.
@@ -1242,7 +1243,7 @@ struct Initialized {
 /// `mapperConn`
 struct Handshake {
     identity: Vec<u8>,
-    initialized: Result<Initialized, InitializeError>,
+    initialized: OnceLock<Result<Initialized, InitializeError>>,
 }
 
 /// `contentmapper.host`: the mappers' processes, which all programs of a request share. Creating one is what allows a
@@ -1250,7 +1251,7 @@ struct Handshake {
 pub struct Processes {
     transport: Box<dyn Transport>,
     /// `conns`: how `initialize` went for each identity. It's sent once per process.
-    connections: Guarded<Vec<Handshake>>,
+    connections: Guarded<Vec<Arc<Handshake>>>,
     /// `nextProjectID`
     next_project: AtomicU64,
 }
@@ -1269,23 +1270,34 @@ impl Processes {
         self.transport.close();
     }
 
-    /// `connFor`. The lock is held during `initialize`, so other threads that need the same process wait for it.
+    /// `connFor`. Threads that need the same process wait for its `initialize`, and only they: tsgo holds one lock for
+    /// every process.
     fn connection_for(&self, mapper: &Mapper) -> Result<Initialized, InitializeError> {
         let identity = mapper.identity();
-        let mut connections = self.connections.lock();
-        if let Some(known) = connections.iter().find(|it| it.identity == identity) {
-            return known.initialized.clone();
-        }
-        let initialized = self.initialize(mapper);
-        // `dialFunc`: `rwc.Close()`
-        if initialized.is_err() {
-            self.transport.stop(mapper);
-        }
-        connections.push(Handshake {
-            identity,
-            initialized: initialized.clone(),
+        let handshake = {
+            let mut connections = self.connections.lock();
+            match connections.iter().find(|it| it.identity == identity) {
+                Some(known) => Arc::clone(known),
+                None => {
+                    let initialized = OnceLock::new();
+                    let new = Arc::new(Handshake {
+                        identity,
+                        initialized,
+                    });
+                    connections.push(Arc::clone(&new));
+                    new
+                }
+            }
+        };
+        let initialized = handshake.initialized.get_or_init(|| {
+            let initialized = self.initialize(mapper);
+            // `dialFunc`: `rwc.Close()`
+            if initialized.is_err() {
+                self.transport.stop(mapper);
+            }
+            initialized
         });
-        initialized
+        initialized.clone()
     }
 
     /// `handshake`, and the part of `dialFunc` that classifies its errors.
@@ -2114,5 +2126,75 @@ impl NormalizedOutput<'_> {
             virtual_extension: self.virtual_extension,
             directives: self.directives,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bun_threading::Futex;
+    use std::sync::atomic::AtomicU32;
+
+    /// Mapper `a` answers `initialize` only once mapper `b` has been sent one.
+    #[derive(Default)]
+    struct WaitsForB {
+        a_started: AtomicU32,
+        b_started: AtomicU32,
+    }
+
+    fn signal(started: &AtomicU32) {
+        started.store(1, Ordering::Release);
+        Futex::wake(started, u32::MAX);
+    }
+
+    fn wait(started: &AtomicU32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while started.load(Ordering::Acquire) == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let _ = Futex::wait(started, 0, Some(left.as_nanos() as u64));
+        }
+        true
+    }
+
+    impl Transport for Arc<WaitsForB> {
+        fn call(&self, call: &Call) -> Result<Option<Json>, CallError> {
+            if call.mapper.name == b"a" {
+                signal(&self.a_started);
+                if !wait(&self.b_started) {
+                    return Err(CallError::TimedOut);
+                }
+            } else {
+                signal(&self.b_started);
+            }
+            let field = |name: &[u8], value: &[u8]| (name.to_vec(), Json::String(value.to_vec()));
+            Ok(Some(Json::Object(vec![
+                field(b"positionEncoding", b"utf-8"),
+                field(b"diagnosticSource", &call.mapper.name),
+            ])))
+        }
+        fn stop(&self, _: &Mapper) {}
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn a_mapper_that_is_starting_does_not_hold_up_another() {
+        let transport = Arc::new(WaitsForB::default());
+        let processes = Processes::new(Box::new(Arc::clone(&transport)));
+        let mapper = |name: &[u8]| Mapper {
+            name: name.to_vec(),
+            ..Mapper::default()
+        };
+        let (a, b) = (mapper(b"a"), mapper(b"b"));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| processes.connection_for(&a));
+            assert!(wait(&transport.a_started));
+            let second = processes.connection_for(&b);
+            assert_eq!(second.map(|it| it.diagnostic_source), Ok(b"b".to_vec()));
+            let first = first.join().unwrap();
+            assert_eq!(first.map(|it| it.diagnostic_source), Ok(b"a".to_vec()));
+        });
     }
 }

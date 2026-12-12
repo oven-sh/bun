@@ -281,6 +281,15 @@ impl Files<'_> {
             ((name, written, mode as u8), target, is_redirected)
         })
         .collect();
+        // `/// <reference path>` and `types`: the file is in the program because of this one.
+        let has_edge = |file: &FileId| imports.iter().any(|it| it.1 == *file);
+        let mut referenced: Vec<FileId> = module.edges.to_vec();
+        referenced.retain(|it| !has_edge(it));
+        imports.extend(
+            referenced
+                .into_iter()
+                .map(|it| ((EVERYTHING, &b""[..], u8::MAX), it, false)),
+        );
         imports.shared_sort_unstable_by_key(|it| it.0);
         Resolution {
             format,
@@ -377,7 +386,8 @@ impl<'a, 's> Builder<'a, 's> {
             // An alias changes whether and how other files can name its target.
             if aliases.binary_search(&part).is_ok() {
                 for at in first..self.surface.uses.len() {
-                    self.add_use(self.surface.uses[at].to, part);
+                    let target = self.surface.uses[at].to;
+                    self.add_use(target, part);
                 }
                 let hash = self.parts[part as usize].hash;
                 self.surface.aliases = hash_of(&(self.surface.aliases, hash));

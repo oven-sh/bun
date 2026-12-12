@@ -77,6 +77,14 @@ pub(super) fn number_text(number: usize) -> Vec<u8> {
 /// `maxSerializationLevel`
 pub(super) const MAX_SERIALIZATION_LEVEL: u32 = 2;
 
+/// Where the error is reported depends on which file computes a type first: a limit, a cycle, or an awaited union.
+pub fn is_reported_once(code: u32) -> bool {
+    matches!(
+        code,
+        1058 | 1062 | 1320 | 2321 | 2589 | 2590 | 2799 | 2800 | 2859 | 5114 | 5115
+    ) || is_circularity_error(code)
+}
+
 /// True if only a resolution cycle reports `code`.
 pub fn is_circularity_error(code: u32) -> bool {
     matches!(
@@ -702,6 +710,7 @@ impl Checker<'_, '_> {
 
     /// `c.addDiagnostic`
     pub(super) fn add_diagnostic(&mut self, mut diagnostic: Reported) -> &mut Reported {
+        self.note_reported_once(diagnostic.code, diagnostic.file);
         self.note_error_in(diagnostic.file);
         if self.keep_unreached_jsdoc_until_checked(diagnostic.file, diagnostic.start) {
             diagnostic.is_dropped_by_first = true;
@@ -1226,6 +1235,7 @@ impl Checker<'_, '_> {
             return self.note_error_in(diagnostic.file);
         }
         self.note_effect_on_errors_of(diagnostic.file);
+        self.note_reported_once(diagnostic.code, diagnostic.file);
         if self.task.is_planned() {
             self.task.diagnostics.push((owner, diagnostic));
         } else if let Some(diagnostic) = self.settled(diagnostic, &mut Default::default()) {

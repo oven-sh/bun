@@ -1,6 +1,6 @@
 //! What an incremental check leaves for the next one, and its encoding. Only the same build of Bun reads it.
 //!
-//! The file is a row of blocks and is read in place. The first block is a whole `State`, and each later one replaces some of its
+//! The file is a row of blocks. The first block is a whole `State`, and each later one replaces some of its
 //! files. A block's checksum continues that of the one before, so reading stops at a block that is cut off or that another run
 //! has computed from another state.
 
@@ -154,29 +154,31 @@ impl<'a> State<'a> {
         ));
         bun_sema::util::prefault(out.0.spare_capacity_mut());
         out.0.extend_from_slice(MAGIC);
-        out.block(key, |out| {
-            out.value(&self.roots);
-            out.number(usize::from(self.has_bun_types_installed));
-            out.number(self.queries.len());
-            for query in &self.queries {
-                out.list(&query.path);
-                out.number(query.kind as usize);
-                out.number(query.answer as usize);
-                out.number(query.stamp as usize);
-            }
-            out.number(self.files.len());
-            self.files.iter().for_each(|it| out.file(it));
-        })
+        let block = out.start_block();
+        out.value(&self.roots);
+        out.number(usize::from(self.has_bun_types_installed));
+        out.number(self.queries.len());
+        for query in &self.queries {
+            out.list(&query.path);
+            out.number(query.kind as usize);
+            out.number(query.answer as usize);
+            out.number(query.stamp as usize);
+        }
+        out.number(self.files.len());
+        self.files.iter().for_each(|it| out.file(it));
+        out.end_block(block, key)
     }
 
     /// The block to append for the files that `is_replaced`. `None`: it takes `encode`.
     pub(super) fn encode_update(&self, is_replaced: &[bool]) -> Option<Vec<u8>> {
-        Some(Writer::default().block(self.tail?, |out| {
-            for (index, file) in self.files.iter().enumerate().filter(|it| is_replaced[it.0]) {
-                out.number(index);
-                out.file(file);
-            }
-        }))
+        let previous = self.tail?;
+        let mut out = Writer::default();
+        let block = out.start_block();
+        for (index, file) in self.files.iter().enumerate().filter(|it| is_replaced[it.0]) {
+            out.number(index);
+            out.file(file);
+        }
+        Some(out.end_block(block, previous))
     }
 
     /// `None` if `bytes` are damaged or were written with another key.
@@ -270,11 +272,15 @@ impl Writer {
         self.0.extend_from_slice(bytes);
     }
 
-    fn block(mut self, previous: u64, write: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    /// Leaves room for the header of a block, and returns where it is. `end_block` fills it.
+    fn start_block(&mut self) -> usize {
         let header = self.0.len();
         self.value(&[0u64; 2]);
-        let start = self.0.len();
-        write(&mut self);
+        header
+    }
+
+    fn end_block(mut self, header: usize, previous: u64) -> Vec<u8> {
+        let start = header + size_of::<[u64; 2]>();
         let block = &self.0[start..];
         let filled = [block.len() as u64, checksum_after(previous, block)];
         self.0[header..start].copy_from_slice(bun_core::bytes_of(&filled));

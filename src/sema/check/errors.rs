@@ -119,6 +119,11 @@ impl Program<'_> {
         self.files_that_share_errors.lock().drain().collect()
     }
 
+    /// See `Checker::note_reported_once`. In no order.
+    pub fn take_files_reporting_once(&self) -> Vec<FileId> {
+        self.files_reporting_once.lock().drain().collect()
+    }
+
     /// Call when a task commits. The first file in program order that got to a name decides.
     pub(super) fn note_errors_met_in_later_files(
         &self,
@@ -714,6 +719,14 @@ impl Checker<'_, '_> {
                 .files_that_share_errors
                 .lock()
                 .extend([current, file]);
+        }
+    }
+
+    /// An error that `is_reported_once` was reported in `file`, whether a directive suppresses it or not. An incremental check has
+    /// to know where such errors go.
+    pub(super) fn note_reported_once(&self, code: u32, file: FileId) {
+        if crate::check::is_reported_once(code) && file.idx() < self.files().modules.len() {
+            self.p.files_reporting_once.lock().insert(file);
         }
     }
 
@@ -2413,6 +2426,7 @@ impl Checker<'_, '_> {
         let Some(rank) = self.task.file.map(ranks).filter(|&rank| rank < ranks(file)) else {
             return;
         };
+        self.note_effect_on_errors_of(file);
         if self.errors_met_in_later_files.contains_key(&(file, pos)) {
             return;
         }

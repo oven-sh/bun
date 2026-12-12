@@ -296,7 +296,7 @@ const { promise: earlyBun, resolve: foundEarlyBun } = Promise.withResolvers<stri
 // What the other archive of such a step holds: scripts/build/ci.ts strips a plain release only.
 const profileName = "bun-profile";
 const buildsManyExecutables = (testPath: string) =>
-  /^(?:aot\/|cli\/aot-|cli\/run\/run-aot\.|cli\/crash-if-interpreter-is-used\.|cli\/inspect\/compile-aot-|cli\/test\/test-aot\.|bundler\/bundler_compile_aot\.|bundler\/compile-(?:aot|trim)-|bundler\/trim-(?:by-use|runtime-icu)\/|js\/bun\/threads\/compiled-races\.)/.test(
+  /^(?:aot\/|cli\/aot-|cli\/run\/run-aot\.|cli\/crash-if-interpreter-is-used\.|cli\/inspect\/compile-aot-|cli\/test\/test-aot\.|bundler\/bundler_compile_aot\.|bundler\/compile-(?:aot|trim)-|bundler\/trim-(?:by-use|runtime-icu)\/|js\/bun\/threads\/compiled-(?:libraries|races)\.)/.test(
     testPath.replaceAll("\\", "/"),
   );
 // Every test of the ahead-of-time compiler runs on every push, on x64 and on arm64. Two lanes share them, so that neither carries

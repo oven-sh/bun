@@ -251,6 +251,28 @@ describe("WebSocket through HTTP CONNECT proxy", () => {
     gc();
   });
 
+  test("the values of a Headers instance are normalized", async () => {
+    const head = Promise.withResolvers<string>();
+    let received = "";
+    const proxy = net.createServer(socket =>
+      socket.on("data", data => (received += data).includes("\r\n\r\n") && head.resolve(received)),
+    );
+    const port = await startProxy(proxy);
+    try {
+      const headers = new Headers([
+        ["x-a", "1"],
+        ["x-a", ""],
+      ]);
+      expect(headers.get("x-a")).toBe("1, ");
+      const ws = new WebSocket("ws://127.0.0.1:1", { proxy: { url: `http://127.0.0.1:${port}`, headers } });
+      ws.onclose = head.reject;
+      expect(await head.promise).toContain("\r\nx-a: 1,\r\n");
+      ws.close();
+    } finally {
+      proxy.close();
+    }
+  });
+
   test("proxy auth failure returns error", async () => {
     using recorded = await startRecordingProxy({ requireAuth: true });
     const url = `ws://127.0.0.1:${wsPort}`;

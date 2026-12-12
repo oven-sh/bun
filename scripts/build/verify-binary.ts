@@ -6,8 +6,9 @@
  *       Static scans of the linked executable against the expectations
  *       configure wrote into <spec.json> (see binary-expectations.ts):
  *       exported symbols, dynamic libraries + symbol-version ceilings,
- *       forbidden imports, static initializers, hardening bits, debug info,
- *       and on Windows arm64 weak references that LLVM miscompiled.
+ *       forbidden imports, static initializers, required strings, hardening
+ *       bits, debug info, and on Windows arm64 weak references that LLVM
+ *       miscompiled.
  *
  *   verify-binary.ts duplicates <nm> <rspfile> <report> [windows arch]
  *       Every object and archive on bun's link line, scanned for a symbol
@@ -84,6 +85,7 @@ type CheckName =
   | "imports"
   | "static initializers"
   | "symbols"
+  | "strings"
   | "hardening"
   | "debug info"
   | "size"
@@ -130,6 +132,11 @@ const GUIDANCE: Record<CheckName, string[]> = {
     "something reachable refers to it. Find the caller (llvm-nm -A --undefined-only over the link",
     "inputs) and compile the call out of this flavour, as binary-expectations.ts says for the list.",
     "A highway_* function means that LTO does not inline C++ into Rust: -mllvm -pass-remarks-missed=inline says why.",
+  ],
+  strings: [
+    "Each text is a message of a part of a build with --hardened-malloc=on that keeps kinds of memory apart (bun_malloc,",
+    "WebKit's bmalloc, bun_global_allocator). One that is absent means that this part was compiled without its switch",
+    "(BUN_HARDENED_MALLOC, --cfg=bun_hardened_malloc), or that the message was reworded there.",
   ],
   hardening: [
     "These bits are process-wide exploit mitigations / layout guarantees (non-executable",
@@ -954,6 +961,14 @@ function scan(argv: string[]): number {
     if (spec.expect.format === "elf") verifyElf(spec);
     else if (spec.expect.format === "macho") verifyMachO(spec);
     else verifyPE(spec);
+    if (spec.expect.requiredStrings?.length) {
+      const file = readFileSync(spec.exe);
+      report(
+        "strings",
+        `${spec.expect.requiredStrings.length} required strings`,
+        spec.expect.requiredStrings.filter(s => !file.includes(s)).map(s => `- ${JSON.stringify(s)} (required string)`),
+      );
+    }
     if (spec.expect.maxFileSize !== undefined) {
       const { size } = statSync(spec.exe);
       report(

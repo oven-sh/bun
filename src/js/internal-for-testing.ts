@@ -740,11 +740,7 @@ export const dgramInternals = {
   closeRawFd: $bindgen("udp_socket.bind.ts", "dgramCloseFd"),
 };
 
-export const decodeURIComponentSIMD = $newCppFunction(
-  "decodeURIComponentSIMD.cpp",
-  "jsFunctionDecodeURIComponentSIMD",
-  1,
-);
+export const decodeURIComponentSIMD = $bindgen("Cookie.bind.ts", "decodeURIComponentSIMD");
 
 export const getDevServerDeinitCount = $bindgen("DevServer.bind.ts", "getDeinitCountForTesting");
 export const getCounters = $bindgen("Counters.bind.ts", "createCountersObject");
@@ -969,6 +965,42 @@ export const aotNameClass: (text: string) => string | undefined = $newCppFunctio
   1,
 );
 
+// Where memory comes from in a build with --hardened-malloc=on, which keeps the bytes that scripts read and write apart from everything else.
+export const dedicatedByteRange = {
+  containsBytesOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_bytesAreInDedicatedRange", 1) as (
+    bytes: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,
+  ) => boolean,
+  containsNativeBlockOfSize: $newCppFunction(
+    "InternalForTesting.cpp",
+    "jsFunction_nativeBlockIsInDedicatedRange",
+    1,
+  ) as (size: number) => boolean,
+  // The domain that holds a part of a value, or -1. 0 is where everything is that nobody sorted, 1 is bytes: JSC's and those of Bun's own code.
+  domainOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_domainOfBytes", 2) as (
+    value: unknown,
+    part?: "bytes" | "arrayBufferObject" | "string" | "characters" | "butterfly" | "cell" | "address",
+  ) => number,
+  // Where that part is, or 0.
+  addressOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_addressOfPart", 2) as (
+    value: unknown,
+    part?: "bytes" | "arrayBufferObject" | "string" | "characters" | "butterfly" | "cell",
+  ) => number,
+  // The domains that the ways to allocate native memory lead to.
+  domainsOfAllocators: $newCppFunction("InternalForTesting.cpp", "jsFunction_domainsOfAllocators", 0) as () => Record<
+    string,
+    number | boolean
+  >,
+  // How many live cells there are of each kind that has a space of its own, and how many lie in the space of another kind.
+  cellsAmongOtherKinds: $newCppFunction("InternalForTesting.cpp", "jsFunction_cellsAmongOtherKinds", 0) as () =>
+    | Record<
+        "arraysWithStorage" | "bigInts" | "savedFrames" | "compactTables",
+        { count: number; elsewhere: number; othersHere: number }
+      >
+    | undefined,
+  // The same for what Rust allocates.
+  rustDomains: $bindgen("virtual_machine_exports.bind.ts", "rustDomainsForTesting"),
+};
+
 export const BunString_threadIsolatedCopyRefCountDelta: () => number = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_BunString_threadIsolatedCopyRefCountDelta",
@@ -981,11 +1013,7 @@ export const BunString_makeThreadShareableRefCountDelta: () => number = $newCppF
   0,
 );
 
-export const lowercaseHeaderNameSIMD: (name: string) => string = $newCppFunction(
-  "InternalForTesting.cpp",
-  "jsFunction_lowercaseHeaderNameSIMD",
-  1,
-);
+export const lowercaseHeaderNameSIMD = $bindgen("FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD");
 
 export const emitMemoryPressure: (level: "warning" | "critical") => void = $newCppFunction(
   "InternalForTesting.cpp",
@@ -1256,7 +1284,7 @@ export const readTrimTable = (path: string): import("../../scripts/build/trim/ta
   return table;
 };
 
-/** What members of prototypes, of classes and of literals answer under names that only the modules of the runtime can write: `$isOpen`, `$exchange` and `$isPrepared` are read and written by these modules alone, `$written`, `$writer` and `$warning` by native code too. One line a question. */
+/** What members of prototypes, of classes and of literals answer under names that only the modules of the runtime can write: `$isOpen`, `$exchange`, `$isPrepared` and `$written` are read and written by these modules alone, `$writer` and `$warning` by native code too. One line a question. */
 export function membersUnderNamesOfTheRuntime(tag: string): string[] {
   const lines: string[] = [];
   let stored: unknown;

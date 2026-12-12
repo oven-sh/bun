@@ -564,9 +564,20 @@ fn format_in(
     }
 
     let tree = &mut scratch.tree;
+    let start = out.len();
     with_document(text, &options, tree, mode, format_block, |document| {
         doc::print(document, &options, text, out)
-    })?
+    })??;
+    // A rule at the start would be front matter if a line after it ends that. Prettier prints `---` anyway.
+    let is_front_matter = |text: &[u8]| front_matter::parse(text).is_some();
+    if let Some(printed) = out.get_mut(start..)
+        && let [b'-', b'-', b'-', b'\r' | b'\n', ..] = printed
+        && is_front_matter(printed)
+        && !is_front_matter(text)
+    {
+        printed[..3].copy_from_slice(b"***");
+    }
+    Ok(())
 }
 
 /// Calls `then` with the document for `text`, in which every line break is `\n`.

@@ -228,6 +228,11 @@ fn min_not_present_continuous_count(text: &[u8], marker: u8) -> usize {
         .map_or(present.len() + 1, |(count, _)| count)
 }
 
+/// True if there's a backslash at the end of `text` that isn't escaped.
+fn ends_with_backslash(text: &[u8]) -> bool {
+    text.iter().rev().take_while(|byte| **byte == b'\\').count() % 2 == 1
+}
+
 /// `[\p{Space_Separator}\t\n\f\r]`
 fn is_commonmark_whitespace(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\u{C}' | '\r')
@@ -978,6 +983,9 @@ impl<'a> Printer<'a, '_> {
                 parts.content(Doc::from(" "));
                 continue;
             }
+            if ends_with_backslash(&text[..white_start]) {
+                parts.content(Doc::from("\\"));
+            }
             parts.hardline();
             // A line that looks like a setext underline is escaped.
             let is_fake_setext_line = !word.is_empty()
@@ -1046,6 +1054,14 @@ impl<'a> Printer<'a, '_> {
         true
     }
 
+    /// True if `sentence` follows a tag at the start of a paragraph. Alone on the first line, the tag would start a block
+    /// of HTML, which the rest of the paragraph would be part of. Prettier breaks the line there anyway.
+    fn is_after_first_tag(&self, sentence: &Node) -> bool {
+        self.node(sentence.previous)
+            .is_some_and(|it| it.kind == Kind::Html && it.previous == NONE)
+            && self.kind(sentence.parent) == Some(Kind::Paragraph)
+    }
+
     /// True if `id` is in the paragraph behind the `[ ] ` of a task. Its other lines are printed four columns to the
     /// right of the item's content, so whatever they start with is text. oxfmt keeps markup off the start of those
     /// lines too.
@@ -1073,6 +1089,9 @@ impl<'a> Printer<'a, '_> {
                 parts.content(self.print_word(node, tokens, index, emphasis));
                 continue;
             }
+            // With a line break right after it, the backslash would make that a hard line break. Prettier prints it there.
+            let is_after_backslash = (index.checked_sub(1).and_then(|it| tokens.get(it)))
+                .is_some_and(|it| ends_with_backslash(self.str(it.value)));
             let next = tokens.get(index + 1);
             let after_next = tokens.get(index + 2);
             let is_next_fake_setext_line = token.kind == TokenKind::Newline
@@ -1082,17 +1101,20 @@ impl<'a> Printer<'a, '_> {
                 && !after_next.is_some_and(|it| it.kind == TokenKind::NoSpace)
                 && !(self.options.prose_wrap == ProseWrap::Preserve && is_next_fake_setext_line))
                 || (can_break
-                    && !self.can_start_lines_with_markup(id)
-                    && self.must_not_start_line(node, tokens, index + 1));
+                    && (is_after_backslash
+                        || (!self.can_start_lines_with_markup(id)
+                            && ((index == 0 && self.is_after_first_tag(node))
+                                || self.must_not_start_line(node, tokens, index + 1)))));
             let prose_wrap = if joins {
                 ProseWrap::Never
             } else {
                 self.options.prose_wrap
             };
-            Self::add_whitespace(
-                &mut parts,
-                &self.print_whitespace(tokens, index, prose_wrap, false, can_break),
-            );
+            let whitespace = self.print_whitespace(tokens, index, prose_wrap, false, can_break);
+            if is_after_backslash && matches!(whitespace, Whitespace::Hardline) {
+                parts.content(Doc::from("\\"));
+            }
+            Self::add_whitespace(&mut parts, &whitespace);
         }
         parts.finish()
     }
@@ -1557,6 +1579,41 @@ impl<'a> Printer<'a, '_> {
             })
     }
 
+    /// True if a sentence in `node`, an emphasis or a strong emphasis, ends with a literal `marker`, or starts with one
+    /// after something else. If `node` were delimited by that too, the literal one would end it: Prettier prints `*a_*`
+    /// as `_a__`.
+    fn has_sentence_before_marker(&self, id: NodeId, node: &Node, marker: u8) -> bool {
+        // In MDX it's escaped.
+        if self.is_mdx {
+            return false;
+        }
+        let ends_emphasis = |child: NodeId| {
+            let Some(sentence) = self.node(child).filter(|it| it.kind == Kind::Sentence) else {
+                return false;
+            };
+            let source = self.source(sentence);
+            let is_first = child == node.first_child;
+            let ends_with_marker = (source.strip_suffix(&[marker]))
+                // At the start of `node` it's escaped.
+                .is_some_and(|it| !ends_with_backslash(it) && !(it.is_empty() && is_first));
+            let is_start = |rest: &[u8]| {
+                rest.first()
+                    .is_none_or(|it| it.is_ascii_whitespace() || it.is_ascii_punctuation())
+            };
+            ends_with_marker || (!is_first && source.strip_prefix(&[marker]).is_some_and(is_start))
+        };
+        let mut last = node;
+        while let Some(child) = self.node(last.last_child)
+            && matches!(last.kind, Kind::Emphasis | Kind::Strong | Kind::Delete)
+        {
+            if ends_emphasis(last.last_child) {
+                return true;
+            }
+            last = child;
+        }
+        self.tree.children(id).any(ends_emphasis)
+    }
+
     /// Prettier's `printMdast`
     fn print_mdast(&mut self, id: NodeId, node: &'a Node) -> Doc<'a> {
         if self.is_in_label {
@@ -1586,13 +1643,20 @@ impl<'a> Printer<'a, '_> {
                 let style: &'a [u8] = if self.is_autolink(node.first_child)
                     || self.keeps_marker(node)
                     || self.is_cut_from_longer_run(node)
+                    || self.has_sentence_before_marker(id, node, b'_')
                 {
                     self.source(node).get(..1).unwrap_or(b"_")
                 } else {
                     let is_in_strong_next_to_word = self.node(node.parent).is_some_and(|parent| {
                         parent.kind == Kind::Strong && self.has_word_next_to(parent)
                     });
+                    // Prettier prints `_a_https://b.c`.
+                    let is_before_bare_url = self.node(node.next).is_some_and(|it| {
+                        it.kind == Kind::Link
+                            && !matches!(self.source(it).first(), Some(b'<' | b'['))
+                    });
                     let needs_asterisk = self.has_word_next_to(node)
+                        || is_before_bare_url
                         || is_in_strong_next_to_word
                         || self.has_ancestor(id, |it| it.kind == Kind::Emphasis);
                     if needs_asterisk { b"*" } else { b"_" }
@@ -1600,7 +1664,9 @@ impl<'a> Printer<'a, '_> {
                 docs![style, self.print_children(id), style]
             }
             Kind::Strong => {
-                let style: &'a [u8] = match self.keeps_marker(node) {
+                let keeps_marker =
+                    self.keeps_marker(node) || self.has_sentence_before_marker(id, node, b'*');
+                let style: &'a [u8] = match keeps_marker {
                     true => self.source(node).get(..2).unwrap_or(b"**"),
                     false => b"**",
                 };

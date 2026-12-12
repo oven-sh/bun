@@ -4,6 +4,7 @@ use crate::arithmetic::Arithmetic;
 use crate::bit_reader::Window;
 use crate::block::{self, Block, Zigzag};
 use crate::header::{ColorSpace, Frame, Grid, Header, Process, Scan, Segments, Tables};
+use crate::icc::CmykProfile;
 use crate::output::Output;
 use crate::progressive::{self, Progressive};
 use crate::scan::{EntropyDecoder, Layout, Region, Regions, Restarts};
@@ -192,10 +193,13 @@ impl<'a> Decoder<'a> {
         {
             return Err(Error::Unsupported);
         }
-        let icc_profile = match color_space {
-            // A CMYK profile does not describe RGBA.
-            ColorSpace::Cmyk | ColorSpace::Ycck => None,
-            _ => self.segments.icc_profile()?,
+        let (icc_profile, cmyk_profile) = match color_space {
+            // A CMYK profile does not describe RGBA. It converts the inks instead.
+            ColorSpace::Cmyk | ColorSpace::Ycck => match self.segments.icc_profile()? {
+                Some(profile) => (None, CmykProfile::read(&profile)?),
+                None => (None, None),
+            },
+            _ => (self.segments.icc_profile()?, None),
         };
 
         let is_only_scan = self.frame.process != Process::Progressive
@@ -204,6 +208,7 @@ impl<'a> Decoder<'a> {
             self.frame.ignore_lone_sampling();
         }
         let mut output = Output::new(&self.frame, color_space, eighths.clamp(1, 8))?;
+        output.cmyk_profile = cmyk_profile;
         match (is_lossless, is_only_scan) {
             (true, _) => self.decode_lossless(&mut output, is_only_scan)?,
             (false, true) => self.decode_only_scan(&mut output)?,

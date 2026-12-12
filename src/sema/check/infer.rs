@@ -959,14 +959,18 @@ impl<'p, 's> Checker<'p, 's> {
             if n.expanding & side != 0 {
                 continue;
             }
-            let is_nested = n.undecided.iter().filter(|it| it.1 == side).any(|&(depth, _)| {
-                let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
-                let stacks = stacks.map(|stack| &stack[..depth as usize]);
-                let is_source = side == EXPANDS_SOURCE;
-                let ty = stacks[usize::from(!is_source)][depth as usize - 1].0;
-                let by_request = Some(ByRequest::Exactly(callee));
-                self.is_deeply_nested_type(ty, stacks, is_source, 2, by_request)
-            });
+            let is_nested = n
+                .undecided
+                .iter()
+                .filter(|it| it.1 == side)
+                .any(|&(depth, _)| {
+                    let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
+                    let stacks = stacks.map(|stack| &stack[..depth as usize]);
+                    let is_source = side == EXPANDS_SOURCE;
+                    let ty = stacks[usize::from(!is_source)][depth as usize - 1].0;
+                    let by_request = Some(ByRequest::Exactly(callee));
+                    self.is_deeply_nested_type(ty, stacks, is_source, 2, by_request)
+                });
             if !is_nested {
                 return;
             }

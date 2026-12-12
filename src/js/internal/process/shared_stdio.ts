@@ -30,7 +30,8 @@ function createSinkOfConsole(): any {
 
 /** The stream of a node:worker_threads Worker writes to a MessagePort, so its threads hand it their chunks. */
 function forwardWrites(stream: $Node.Writable): void {
-  const { isOfAnotherThread, callOnThreadOf, lock, unlock } = require("internal/threads");
+  const { takeOwnership, isOfAnotherThread, callOnThreadOf, lock, unlock } = require("internal/threads");
+  takeOwnership(stream);
   const write: Function = stream.write;
   let pending: Uint8Array[] = [];
 

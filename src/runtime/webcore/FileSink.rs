@@ -644,6 +644,10 @@ impl FileSink {
                     // TTY writes are synchronous, as in Node.
                     let force_sync = self.force_sync.get() || is_tty_out;
                     self.writer.set_force_sync(force_sync);
+                    // Even RWF_NOWAIT waits for the mutex of a pipe, which splice() holds while it blocks.
+                    let may_wait = is_tty_out || (self.pollable.get() && !self.is_socket.get());
+                    self.writer
+                        .set_lets_other_threads_run(may_wait && bun_core::js_threads::enabled());
 
                     if self.nonblocking.get() {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Nonblocking);
@@ -882,9 +886,10 @@ impl FileSink {
             return streams::Writable::Done;
         }
         let buffered_before = self.writer.buffered_len();
+        let length = data.slice().len();
         let rc = self.writer.write(self, data.slice());
         if self.counting_stream_bytes() {
-            self.count_stream_bytes(&rc, data.slice().len());
+            self.count_stream_bytes(&rc, length);
         }
         let accepted = self.bytes_accepted(buffered_before, &rc);
         self.to_result(rc, accepted)

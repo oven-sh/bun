@@ -7,7 +7,7 @@ use crate::cell::Plain;
 use crate::options::Opt;
 use crate::sweep::{self, interval};
 use crate::thread::{THREADS, Thread};
-use crate::{arena, os};
+use crate::{arena, commons, os};
 
 const NOT_STARTED: u8 = 0;
 const STARTED: u8 = 1;
@@ -123,6 +123,18 @@ pub(crate) fn park(thread: &Thread) -> bool {
     true
 }
 
+/// For a record that is no thread's: that it parks is no sign that the process went idle.
+pub(crate) fn while_unparked<T>(record: &Thread, body: impl FnOnce() -> T) -> T {
+    let was_due = change(record, PARKED, RUNNING);
+    unpark(record);
+    let result = body();
+    change(record, RUNNING, PARKED);
+    if !was_due {
+        wake();
+    }
+    result
+}
+
 #[inline]
 pub(crate) fn unpark(thread: &Thread) {
     let leave = |state| match state {
@@ -163,6 +175,9 @@ pub(crate) fn sweep_this_thread() {
     if thread.is_started() {
         let is_busy = os::now() < thread.next_epoch_at.get() + interval();
         sweep::run(thread, false, &|| false);
+        if commons::ENABLED && STATE.get() != STARTED {
+            commons::sweep();
+        }
         match STATE.get() {
             STARTED => {}
             _ if is_busy => purge_if_due(),

@@ -1085,6 +1085,10 @@ impl ShellInterpreter {
         let [stdout_writer, stderr_writer] = [stdout, stderr].map(|file| {
             let flags = io_writer::Flags {
                 pollable: is_pollable(file.fd()),
+                // A socket that is taken for a pipe would be written by a helper thread.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                is_socket: bun_core::js_threads::enabled()
+                    && bun_sys::fstat(file.fd()).is_ok_and(|it| bun_sys::S::ISSOCK(it.st_mode)),
                 ..Default::default()
             };
             // `Bun.$` reads stdout/stderr back after completion. The mini path does not capture.
@@ -1917,6 +1921,23 @@ pub(crate) fn shell_openat(
     {
         bun_sys::openat(dir, path, flags, perm).map_err(|e| e.with_path(path.as_bytes()))
     }
+}
+
+/// [`shell_openat`] that lets other threads run, like a call to JavaScript, while it opens a FIFO.
+pub(crate) fn open_stream(
+    dir: Fd,
+    path: &bun_core::ZStr,
+    flags: i32,
+    perm: bun_sys::Mode,
+) -> bun_sys::Result<Fd> {
+    let open = || shell_openat(dir, path, flags, perm);
+    #[cfg(unix)]
+    if bun_core::js_threads::enabled()
+        && bun_sys::fstatat(dir, path).is_ok_and(|it| bun_sys::S::ISFIFO(it.st_mode as _))
+    {
+        return bun_core::js_threads::run_write(open);
+    }
+    open()
 }
 
 // ────────────────────────────────────────────────────────────────────────────

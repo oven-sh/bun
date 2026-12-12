@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tls, withoutAsanQuarantine } from "harness";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 
 const prelude = `
   import { edenGC, fullGC, heapStats } from "bun:jsc";
@@ -39,9 +40,9 @@ const prelude = `
   }
 `;
 
-async function run(body: string, env = bunEnv) {
+async function run(body: string, env = bunEnv, flags: string[] = []) {
   const source = `${prelude}; console.log(JSON.stringify(await (async () => { ${body} })())); process.exit();`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", source], env, stderr: "pipe" });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", ...flags, "-e", source], env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
   return JSON.parse(stdout);
@@ -172,6 +173,25 @@ test("WebSockets stay on the server's event loop when another Thread of its VM t
   expect(messages).toEqual(["ConcurrentAccessError", "sent", "published"]);
 });
 
+test("with --hot a Thread does not reload the server of another Thread of its VM", async () => {
+  const answers = await run(
+    `
+    const ports = { a: 0, b: 0 };
+    for (const name in ports) {
+      new Thread(() => {
+        ports[name] = Bun.serve({ id: "same", hostname: "127.0.0.1", port: 0, routes: { "/": () => new Response(name) } }).port;
+        Atomics.notify(ports, name);
+      });
+      await Atomics.waitAsync(ports, name, 0).value;
+    }
+    return Promise.all(Object.values(ports).map(async port => (await fetch("http://127.0.0.1:" + port)).text()));
+    `,
+    { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    ["--hot"],
+  );
+  expect(answers).toEqual(["a", "b"]);
+});
+
 test("requests that have been answered do not count as old memory", async () => {
   const bytesPerRequest = await run(`
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
@@ -218,5 +238,6 @@ test.concurrent.each([
   `;
   const { received, grown } = await run(body, withoutAsanQuarantine(bunEnv));
   expect(received).toBe(2 ** 30);
-  expect(grown).toBeLessThan(isASAN || isDebug ? 512 : 256);
+  // Nothing is collected while one of the threads has no core. The other then allocates that much in a third of a second.
+  expect(grown, dependsOnLoad).toBeLessThan(isASAN || isDebug ? 512 : 256);
 });

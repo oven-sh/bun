@@ -18,6 +18,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
+- **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
 
@@ -45,7 +46,7 @@ In such an executable, storing an object, a string or a symbol in a typed array 
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
-The compiler doesn't track values through `node:` modules, `setTimeout()`, `setInterval()`, `fetch()`, `globalThis`, `eval` and some Bun APIs. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
+The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
 
 In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
 
@@ -187,12 +188,30 @@ A few operations pause all other threads while they run. That's harmless now and
 
 In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
 
-- `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor
+- `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor, in code that takes any object and any key. With the key and the descriptor written in the call it usually doesn't pause, and that property is slower to access instead.
 - `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
 - Replacing a function that a TypeScript `namespace` exports
 - Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
+- Replacing a getter or setter of a prototype that another thread has used
 - Changing the prototype of an array or of another prototype
 - `Thread.restrict()`
+- Storing a value of [the wrong type](#values-of-the-wrong-type) in a TypeScript field
+
+### Values of the wrong type
+
+A compiled executable uses the declared types of fields to make objects smaller and reads faster. Storing a value of another type, through a cast or from untyped code, still works. But it can pause the other threads, once for each field of each object.
+
+```ts
+class Task {
+  owner: User = nobody;
+}
+
+task.owner = "alice" as any; // can pause every thread
+```
+
+After about 64 of these pauses in quick succession for one class, or a steady rate of more than ten a second, Bun stops pausing for that class. From then on, every thread uses slower code for the typed fields of its instances. In a program with hundreds of classes and kinds of objects, a few others can be slowed with it. Results don't change, but the slowdown lasts until the process exits, and Bun prints no warning. The TypeScript compiler takes about 13% longer with its syntax nodes, symbols, types and signatures in this mode.
+
+With `BUN_JSC_logGC=1`, the sign is a run of about 64 `one stopped the others` lines that then ends. To avoid it, declare the field with every type it can hold, such as `User | string`, or as `unknown`.
 
 ## Keep something to one thread
 
@@ -268,11 +287,13 @@ for (let i = 0; i < 4; i++) {
 
 `Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
 
+With `--hot`, `Bun.serve()` only reloads a server that the same thread started. Use `--watch` if each run starts new threads.
+
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`, but `reload()` and `stop()` throw a `ConcurrentAccessError`. `Bun.redis` opens one connection for each thread that uses it.
 
 That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created.
 
-`console` messages from different threads don't interleave. All threads share the counters, timers and groups of `console`.
+`console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
 
@@ -323,7 +344,11 @@ const users = new Thread(() => {
 }).join();
 ```
 
-On macOS, or with SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
+A `Thread` can't use SQLite's shared cache. Opening or attaching a database with `cache=shared` or `SQLITE_OPEN_SHAREDCACHE` throws there. Use a database file in WAL mode instead. A `Thread` ignores `sqlite3_enable_shared_cache()`. Bun doesn't see what a native extension attaches by itself, and a shared cache attached that way can hang.
+
+The main thread can still use a shared cache. Close each connection to it: a callback hangs if one is garbage collected while the callback runs.
+
+On macOS, once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
@@ -363,6 +388,7 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
 - **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread.
-- **Scheduling.** Many threads take turns on each native thread. One long regular expression match holds up the others on it. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
+- **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
+- **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

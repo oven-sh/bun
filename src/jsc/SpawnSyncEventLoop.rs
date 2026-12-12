@@ -62,13 +62,13 @@ pub struct SpawnSyncEventLoop {
 impl SpawnSyncEventLoop {
     /// `None` if the isolated loop cannot be created.
     ///
-    /// SAFETY: `vm` is this thread's `VirtualMachine`, and the result is dropped only with it.
-    pub(crate) unsafe fn init(vm: &VirtualMachine) -> Option<Box<Self>> {
+    /// SAFETY: `vm` is this thread's `VirtualMachine`, and the result is dropped at the latest with it.
+    pub(crate) unsafe fn init(vm: &VirtualMachine) -> Option<std::rc::Rc<Self>> {
         let uws_loop = uws::Loop::create()?;
-        // SAFETY: freed with the VM, and a call takes what it put on the loop off again.
+        // SAFETY: freed with `Self`, which a call holds, and a call takes what it put on the loop off again.
         let loop_ = unsafe { uws_loop.as_ref() };
 
-        let this = Box::new(Self {
+        let this = std::rc::Rc::new(Self {
             uws_loop,
             event_loop: Box::new(EventLoop::with_uws_loop(vm, loop_)),
         });

@@ -82,7 +82,11 @@ fn count_resident(blocks: &[usize]) -> usize {
     let is_resident = |address: &&usize| {
         let (page, mut state) = (at(**address & !(page_size() - 1)), 0);
         // SAFETY: the range is one page.
-        assert_eq!(unsafe { libc::mincore(page, 1, &raw mut state) }, 0);
+        if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
+            // With domains, free memory is unmapped.
+            let error = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
+        }
         state & 1 != 0
     };
     blocks.iter().filter(is_resident).count()
@@ -305,6 +309,9 @@ fn the_blocks_of_short_lived_heaps_are_sampled_like_any_others() {
             unsafe { mi_heap_destroy(heap) };
         }
         let samples = statistic("malloc_guarded_count");
+        if cfg!(bun_hardened_malloc) {
+            return assert_eq!(samples, 0, "a guarded block is in no domain");
+        }
         assert!((30..300).contains(&samples), "{samples}, not about 100");
     });
 }
@@ -416,8 +423,13 @@ fn a_thread_can_start_after_buffers_ran_out_of_address_space() {
         while !mi_malloc(200_000).is_null() {}
         let other = thread::Builder::new().stack_size(8 * MIB).spawn(|| ());
         other.unwrap().join().unwrap();
-        // What was left is for any request from then on.
-        assert!(!mi_malloc(200_000).is_null());
+        // What was left is for any request from then on. Domains keep it for small blocks.
+        let size = if cfg!(bun_hardened_malloc) {
+            2_000
+        } else {
+            200_000
+        };
+        assert!(!mi_malloc(size).is_null());
     });
 }
 
@@ -484,7 +496,9 @@ fn buffers_do_not_add_to_the_room_for_the_collector() {
         let heap = heap_in_uncommitted_arena();
         set_data_limit(4096 << 20);
         mi_let_exclusive_arenas_fail(&REFUSE);
-        let has_buffers = (0..40).all(|_| !mi_malloc(100 * MIB).is_null());
+        // A domain leaves 256 MiB of this limit to the others and to stacks.
+        let count = if cfg!(bun_hardened_malloc) { 38 } else { 40 };
+        let has_buffers = (0..count).all(|_| !mi_malloc(100 * MIB).is_null());
         let has_objects = (0..1000).all(|_| !mi_heap_malloc(heap, 16_000).is_null());
         set_data_limit(8 << 30);
         assert!(has_buffers && has_objects, "{has_buffers} {has_objects}");
@@ -570,6 +584,128 @@ fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
         blocks.sort_unstable();
         blocks.dedup_by_key(|it| *it / (4 * KIB));
         assert!(blocks.len() < THREADS, "{}", blocks.len());
+    });
+}
+
+#[cfg(all(bun_hardened_malloc, not(bun_asan)))]
+#[test]
+fn threads_share_the_slabs_of_each_permanent_heap() {
+    in_own_process(|| {
+        const THREADS: usize = 64;
+        let ordinary = mi_heap_new_in_domain(1).unwrap();
+        let typed = [5, 5].map(|it| mi_heap_new_typed(it).unwrap());
+        let kinds = [
+            (ordinary, 1, 32),
+            (typed[0], 5, 16),
+            (typed[0], 5, 32),
+            (typed[1], 5, 16),
+        ];
+        assert!(kinds.iter().all(|it| mi_heap_make_permanent(it.0)));
+        let slabs = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let all_have_allocated = std::sync::Barrier::new(THREADS);
+        let body = || {
+            mi_thread_share_slabs();
+            let blocks = kinds.map(|(heap, _, size)| mi_heap_malloc(heap, size - TRAILER));
+            all_have_allocated.wait();
+            assert_eq!(blocks[0].addr() % 64, 0);
+            assert_eq!(mi_heap_zalloc_aligned(ordinary, 4, 4).addr() % 128, 0);
+            assert_eq!(blocks.map(|it| mi_domain_of(it)), kinds.map(|it| it.1));
+            let mut slabs = slabs.lock().unwrap();
+            for (kind, block) in blocks.iter().enumerate() {
+                assert_eq!(*slabs.entry(block.addr() / SLICE).or_insert(kind), kind);
+            }
+        };
+        thread::scope(|scope| (0..THREADS).for_each(|_| _ = scope.spawn(body)));
+        let slabs = slabs.into_inner().unwrap();
+        assert_eq!(slabs.len(), kinds.len());
+
+        let is_shared = |_: &_| slabs.contains_key(&(mi_heap_malloc(typed[0], 8).addr() / SLICE));
+        let count_shared = || (0..600).filter(is_shared).count();
+        // In the record of one that ended while it shared.
+        on_another_thread(|| mi_thread_share_slabs());
+        assert_eq!(on_another_thread(count_shared), 0);
+        on_another_thread(|| {
+            mi_thread_share_slabs();
+            mi_thread_stop_sharing_slabs();
+            assert_eq!(count_shared(), 0);
+        });
+        mi_thread_share_slabs();
+        assert!(!mi_heap_malloc(typed[0], 5 * MIB).is_null());
+        assert_eq!(count_shared(), 512);
+    });
+}
+
+#[cfg(bun_hardened)]
+#[test]
+fn a_shared_slab_does_not_hand_out_the_block_that_was_just_freed() {
+    in_own_process(|| {
+        let heaps = [
+            mi_heap_main(),
+            #[cfg(bun_hardened_malloc)]
+            mi_heap_new_in_domain(1).unwrap(),
+            #[cfg(bun_hardened_malloc)]
+            mi_heap_new_typed(5).unwrap(),
+        ];
+        mi_thread_share_slabs();
+        let repeats = heaps.map(|heap| {
+            #[cfg(bun_hardened_malloc)]
+            mi_heap_make_permanent(heap);
+            let block = |_| mi_heap_malloc(heap, 40).expose_provenance();
+            // It keeps the slab.
+            block(0);
+            let blocks: Vec<_> = (0..100).map(block).inspect(|&it| free(&[it])).collect();
+            blocks.windows(2).filter(|it| it[0] == it[1]).count()
+        });
+        assert!(repeats.iter().all(|&it| it < 10), "{repeats:?}");
+    });
+}
+
+#[test]
+fn shared_slabs_are_given_back() {
+    in_own_process(|| {
+        let use_and_free = || {
+            mi_thread_share_slabs();
+            let blocks = allocate(4, 8 * KIB);
+            free(&blocks);
+            blocks
+        };
+        let blocks = use_and_free();
+        mi_collect(true);
+        assert_eq!(count_resident(&blocks), 0);
+        // A second thread starts the scavenger.
+        assert!(is_given_back_soon(&on_another_thread(use_and_free)));
+    });
+}
+
+#[test]
+fn a_child_shares_slabs_whatever_other_threads_were_doing() {
+    in_own_process(|| {
+        let is_over = AtomicBool::new(false);
+        let share = || {
+            mi_thread_share_slabs();
+            (0..100).for_each(|_| free(&[mi_malloc(8).expose_provenance()]));
+        };
+        // SAFETY: the child only uses the allocator, and `status` is valid.
+        let child_passes = |_| unsafe {
+            let (child, mut status) = (libc::fork(), 0);
+            if child == 0 {
+                libc::alarm(20);
+                share();
+                libc::_exit(0);
+            }
+            child > 0 && libc::waitpid(child, &raw mut status, 0) == child && status == 0
+        };
+        share();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Relaxed) {
+                    share();
+                }
+            });
+            let all_pass = (0..50).all(child_passes);
+            is_over.store(true, Relaxed);
+            assert!(all_pass);
+        });
     });
 }
 

@@ -5,10 +5,10 @@
 #include "SharedNative.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
-#include <JavaScriptCore/VMTrapsInlines.h>
-#include <wtf/RecursiveLockAdapter.h>
 
 namespace Bun {
 
@@ -22,7 +22,21 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread, (JSGlobalObject * globalOb
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSValue value = callFrame->argument(0);
-    return JSValue::encode(jsBoolean(threadsEnabled() && value.isObject() && !Bindgen::isCurrentThread(globalObject->vm(), Bindgen::ownerOf(value.asCell()))));
+    if (!threadsEnabled() || !value.isObject())
+        return JSValue::encode(jsBoolean(false));
+    VM& vm = globalObject->vm();
+    JSValue owningThread = callFrame->argument(1);
+    if (!owningThread.isNumber())
+        return JSValue::encode(jsBoolean(!Bindgen::isCurrentThread(vm, Bindgen::ownerOf(value.asCell()))));
+    // Zero is the main thread, and no two others have the same number.
+    uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
+    return JSValue::encode(jsBoolean(!!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id })));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))
+{
+    VM& vm = globalObject->vm();
+    return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwner(vm) : 0));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -62,10 +76,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject *
     return {};
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionTickQueueOfSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateTickQueue, (JSGlobalObject * globalObject, CallFrame*))
 {
-    auto* state = globalObject->threadRealmState();
-    return state ? JSValue::encode(JSNextTickQueue::ensureOfSpawnedThread(globalObject, *state)) : encodedJSUndefined();
+    auto* queue = JSNextTickQueue::create(globalObject);
+    queue->discard(globalObject->vm());
+    return JSValue::encode(queue);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread, (JSGlobalObject * globalObject, CallFrame*))
@@ -78,40 +93,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionAsyncContextOfThisThread, (JSGlobalObject * g
     return JSValue::encode(globalObject->asyncContextData());
 }
 
-// The objects of one heap have one lock, so threads that share no objects share no cache line.
-static RecursiveLock& builtinModuleLockOf(JSValue value)
-{
-    struct alignas(128) PaddedLock {
-        RecursiveLock lock;
-    };
-    static constinit PaddedLock ofNoObject;
-    static constinit std::array<PaddedLock, 64> ofHeaps;
-    if (!value.isObject())
-        return ofNoObject.lock;
-    VMGroupMember& owner = *value.asCell()->owningVM().groupMember();
-    return ofHeaps[(PtrHash<VMGroup*>::hash(&owner.group()) + owner.index()) % ofHeaps.size()].lock;
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsFunctionLockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (!threadsEnabled())
-        return encodedJSUndefined();
-    // A termination would skip the `finally` that unlocks.
-    globalObject->vm().traps().deferTermination(VMTraps::DeferAction::DeferForAWhile);
-    RecursiveLock& lock = builtinModuleLockOf(callFrame->argument(0));
-    if (!lock.tryLock()) [[unlikely]] {
-        BlockingScope blocking;
-        lock.lock();
-    }
+    if (threadsEnabled())
+        LibraryLock::lock(globalObject->vm(), callFrame->argument(0));
     return encodedJSUndefined();
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (!threadsEnabled())
-        return encodedJSUndefined();
-    builtinModuleLockOf(callFrame->argument(0)).unlock();
-    globalObject->vm().traps().undoDeferTermination(VMTraps::DeferAction::DeferForAWhile);
+    if (threadsEnabled())
+        LibraryLock::unlock(globalObject->vm(), callFrame->argument(0));
     return encodedJSUndefined();
 }
 

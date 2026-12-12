@@ -1024,7 +1024,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                 config.id = config.compute_id().into();
             }
 
-            if let Some(entry) = hot.get_entry(&config.id) {
+            if let Some(entry) = hot.get_entry(&vm.hot_map_key(&config.id)) {
                 macro_rules! reload {
                     ($T:ty) => {{
                         // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
@@ -1119,7 +1119,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().allow_hot {
                 if let Some(hot) = vm.hot_map() {
                     hot.insert_raw(
-                        &server_ref.config.get().id,
+                        &vm.hot_map_key(&server_ref.config.get().id),
                         HotMapEntry {
                             tag: $tag as u8,
                             ptr: server.as_ptr().cast::<()>(),

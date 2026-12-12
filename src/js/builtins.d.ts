@@ -74,6 +74,9 @@ declare function $callNoInline<This, Arguments extends unknown[], Result>(
  * Only a compiled executable has it: use it behind `IS_COMPILED_AHEAD_OF_TIME`.
  */
 declare function $findsDeclaredMember(object: object, name: string, Class?: Function): boolean;
+/** `lock` and `unlock` of internal/threads. Only behind `IS_COMPILED_AHEAD_OF_TIME`. */
+declare function $lockForLibrary(object: unknown): void;
+declare function $unlockForLibrary(object: unknown): void;
 
 /**
  * True only if looking up `name` on `object` finds nothing, on the object or on its prototype chain.
@@ -423,7 +426,6 @@ declare function $parse(): TODO;
 declare function $path(): TODO;
 declare function $port(): TODO;
 declare function $pull(): TODO;
-declare function $read(): TODO;
 declare function $readable(): TODO;
 declare function $redirect(): TODO;
 declare function $relative(): TODO;
@@ -713,6 +715,7 @@ declare function $ERR_SERVER_ALREADY_LISTEN(): Error;
 declare function $ERR_SOCKET_CLOSED(): Error;
 declare function $ERR_SOCKET_CLOSED_BEFORE_CONNECTION(): Error;
 declare function $ERR_TLS_RENEGOTIATION_DISABLED(): Error;
+declare function $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED(): Error;
 declare function $ERR_TLS_RENEGOTIATION_UNSUPPORTED(): Error;
 declare function $ERR_TLS_INVALID_STATE(): Error;
 declare function $ERR_UNAVAILABLE_DURING_EXIT(): Error;

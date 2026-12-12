@@ -743,6 +743,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Some(BuiltinId::Object) => self.lower_empty_object(call, site),
             Some(BuiltinId::ObjectCreate) => self
                 .lower_object_made_by_maker(call, site)
+                .or_else(|| self.lower_object_below_constructor(call, site))
                 .or_else(|| self.lower_object_created_below(call, site, tail)),
             Some(BuiltinId::ObjectSetPrototypeOf) => self.lower_literal_below_prototype(call, site),
             Some(BuiltinId::ObjectAssign) => self

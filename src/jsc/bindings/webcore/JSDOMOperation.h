@@ -34,7 +34,6 @@ class IDLOperation {
 public:
     using ClassParameter = JSClass*;
     using Operation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*, ClassParameter);
-    using StaticOperation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*);
 
     // FIXME: Remove this after FunctionCallResolveNode is fixed not to pass resolved scope as |this| value.
     // https://bugs.webkit.org/show_bug.cgi?id=225397
@@ -63,13 +62,6 @@ public:
         // FIXME: We should refactor the binding generated code to use references for lexicalGlobalObject and thisObject.
         [[maybe_unused]] auto locker = Bun::lockWrapped(*thisObject);
         RELEASE_AND_RETURN(throwScope, (operation(&lexicalGlobalObject, &callFrame, thisObject)));
-    }
-
-    template<StaticOperation operation, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
-    static JSC::EncodedJSValue callStatic(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, const char*)
-    {
-        // FIXME: We should refactor the binding generated code to use references for lexicalGlobalObject.
-        return operation(&lexicalGlobalObject, &callFrame);
     }
 };
 

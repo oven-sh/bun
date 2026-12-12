@@ -479,6 +479,83 @@ const cases = {
     await serveAndAskFromEveryThread(require("node:http"), {});
   },
 
+  async "pskCallback runs on the thread of its socket"() {
+    const https = require("node:https");
+    const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+    const keyOf = identity => Buffer.alloc(16, identity);
+    await race(async id => {
+      const thread = Thread.current;
+      const calls = [];
+      function keyFor(peerName, identity) {
+        calls.push([peerName, Thread.current === thread]);
+        // Other threads run, and collect, in the middle of the handshake.
+        return new Thread(() => (Bun.gc(false), keyOf(identity))).join();
+      }
+      const server = https.createServer(
+        { ...suites, pskIdentityHint: "hint" + id, pskCallback: (_, identity) => keyFor(identity, identity) },
+        (_, res) => res.end("server" + id),
+      );
+      const options = { ...suites, host: "127.0.0.1", port: await listen(server), checkServerIdentity() {} };
+      const ask = pskCallback =>
+        new Promise((resolve, reject) => https.get({ ...options, pskCallback }, resolve).on("error", reject));
+      for (const identity of ["a" + id, "b" + id]) {
+        assert.strictEqual(await text(await ask(hint => ({ identity, psk: keyFor(hint, identity) }))), "server" + id);
+        assert.deepStrictEqual(calls.splice(0), [
+          ["hint" + id, true],
+          [identity, true],
+        ]);
+      }
+      const wrongKey = () => ({ identity: "a", psk: keyOf("b") });
+      await assert.rejects(ask(wrongKey), { message: /BAD_RECORD_MAC/ });
+      server.close();
+    });
+  },
+
+  async "a session skips pskCallback only with a sessionIdContext, and for its server name"() {
+    const https = require("node:https");
+    const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" };
+    const psk = Buffer.alloc(16, 1);
+    const results = await race(async id => {
+      const asked = [];
+      const pskCallback = socket => (asked.push(socket.servername), psk);
+      const server = https.createServer(
+        { ...suites, pskCallback, sessionIdContext: id % 2 ? "name" : undefined },
+        (req, res) => res.end(req.socket.isSessionReused() ? "resumed" : "full"),
+      );
+      const agent = new https.Agent({
+        ...suites,
+        pskCallback: () => ({ identity: "a", psk }),
+        checkServerIdentity() {},
+      });
+      agent.getName = () => "one cache entry";
+      const options = { agent, host: "127.0.0.1", port: await listen(server) };
+      const handshakes = [];
+      for (const servername of ["a", "a", "b"]) {
+        handshakes.push(await text(await new Promise(resolve => https.get({ ...options, servername }, resolve))));
+      }
+      server.close();
+      return `${handshakes} ${asked}`;
+    });
+    const unnamed = "full,full,full a,a,b";
+    const named = "full,resumed,full a,b";
+    assert.deepStrictEqual(results, [unnamed, named, unnamed, named]);
+  },
+
+  async "no two requests with a pskCallback have the same name in an agent"() {
+    const https = require("node:https");
+    const pskCallback = () => {};
+    const nameOf = options => https.globalAgent.getName(options);
+    // Gives the callback its number.
+    nameOf({ pskCallback });
+    const names = await race(() => {
+      const names = [];
+      const agent = { protocol: "https:", addRequest: (_, options) => names.push(nameOf(options)) };
+      for (let i = 0; i < 500; i++) https.request({ agent, pskCallback });
+      return names;
+    });
+    assert.strictEqual(new Set(names.flat()).size, 2000);
+  },
+
   async "node:https servers and the global agent"() {
     await serveAndAskFromEveryThread(require("node:https"), JSON.parse(process.env.TLS_OPTIONS));
   },

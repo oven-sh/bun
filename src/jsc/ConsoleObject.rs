@@ -169,20 +169,16 @@ impl Message<'_> {
     }
 }
 
-unsafe extern "C" {
-    /// Waits for what `process.stdout` or `process.stderr` has queued, which may start in the middle of a line.
-    safe fn Bun__SharedStandardOutput__waitForBacklog(use_stderr: bool);
-}
-
 impl Drop for Message<'_> {
     fn drop(&mut self) {
         if !self.collected.is_empty() {
-            js_threads::blocking(|| {
-                let _lock = ConsoleStreamLock::acquire(self.use_stderr);
-                Bun__SharedStandardOutput__waitForBacklog(self.use_stderr);
-                let _ = self.stream.write_all(&self.collected);
-                let _ = self.stream.flush();
-            });
+            // SAFETY: `stream` is only used under the lock of its descriptor.
+            unsafe {
+                js_threads::with_standard_stream(self.use_stderr, &mut || {
+                    let _ = self.stream.write_all(&self.collected);
+                    let _ = self.stream.flush();
+                });
+            }
         }
     }
 }
@@ -542,6 +538,14 @@ fn print_message(
     let is_stderr = stream == Destination::Stderr;
 
     if message_type == MessageType::Clear {
+        if js_threads::shares_vm() {
+            let is_stderr = Output::enable_ansi_colors_stderr();
+            if is_stderr || Output::enable_ansi_colors_stdout() {
+                // SAFETY: each native thread has its own unbuffered writers.
+                unsafe { js_threads::with_standard_stream(is_stderr, &mut Output::reset_terminal) };
+            }
+            return Ok(());
+        }
         js_threads::blocking(|| {
             let _lock = ConsoleStreamLock::acquire(is_stderr);
             Output::reset_terminal();
@@ -4524,26 +4528,7 @@ pub mod formatter {
                 }
             }
 
-            // `DOMFormData` is a C++-backed WebCore type — no `JsClass` impl,
-            // so use its dedicated FFI downcast instead of `as_class_ref`.
-            if crate::DOMFormData::from_js(&value).is_some() {
-                if let Some(to_json_function) = value.get(self.global_this, "toJSON")? {
-                    let prev_quote_keys = self.quote_keys;
-                    self.quote_keys = true;
-                    let _r = defer_restore!(self.quote_keys, prev_quote_keys);
-
-                    let result = to_json_function.call(self.global_this, value, &[])?;
-                    return self.print_as::<C>(Tag::Object, writer_, result, jsc::JSType::Object);
-                }
-
-                // this case should never happen
-                return self.print_as::<C>(
-                    Tag::Undefined,
-                    writer_,
-                    JSValue::UNDEFINED,
-                    jsc::JSType::Cell,
-                );
-            } else if js_type != jsc::JSType::DOMWrapper {
+            if js_type != jsc::JSType::DOMWrapper {
                 if value.is_callable() {
                     return self.print_as::<C>(Tag::Function, writer_, value, js_type);
                 }

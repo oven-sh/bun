@@ -1,7 +1,8 @@
-import { afterAll, expect } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { locksEnvironment } from "./hardened";
+import { without } from "./harness/capabilities";
+import { afterAll } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { beforeAll, describe, test } from "./supported";
 
@@ -54,7 +55,7 @@ const program = `
   console.log(wrong, count(kept));
 `;
 
-describe.skipIf(locksEnvironment)("a thread that marks alone", () => {
+describe.skipIf(!without("locked environment"))("a thread that marks alone", () => {
   const builds = { plain: [], threads: ["--aot-testing=Threads"] };
   let dir: ReturnType<typeof tempDir>;
   const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe` : name);

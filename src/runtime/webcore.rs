@@ -13,10 +13,14 @@ pub(crate) mod byte_blob_loader;
 pub(crate) mod byte_stream;
 #[path = "webcore/CompressionStreamCoder.rs"]
 pub(crate) mod compression_stream_coder;
+#[path = "webcore/Cookie.rs"]
+pub(crate) mod cookie;
 #[path = "webcore/CookieMap.rs"]
 pub(crate) mod cookie_map;
 #[path = "webcore/Crypto.rs"]
 pub(crate) mod crypto;
+#[path = "webcore/DOMFormData.rs"]
+pub(crate) mod dom_form_data;
 #[path = "webcore/S3Client.rs"]
 pub(crate) mod s3_client;
 #[path = "webcore/S3File.rs"]
@@ -31,8 +35,18 @@ pub(crate) mod text_encoder;
 pub(crate) mod text_encoder_stream_encoder;
 
 // ─── flat re-exports ─────────────────────────────────────────────────────────
-pub(crate) use cookie_map::{CookieMap, CookieMapRef};
+pub(crate) use cookie::Cookie;
+pub(crate) use cookie_map::{CookieMap, CookieMapIterator, CookieMapRef};
+pub(crate) use dom_form_data::{DOMFormData, FormDataIterator};
 pub(crate) use s3_client::S3Client;
+pub(crate) use text_encoder::TextEncoder;
+
+// SAFETY: its data has a `SharedRefCount` and its own lock.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for Cookie {}
+// SAFETY: as above, and so has each of its cookies.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for CookieMap {}
+// SAFETY: nothing else has a ref on one of its files.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for DOMFormData {}
 
 #[path = "webcore/ObjectURLRegistry.rs"]
 pub(crate) mod object_url_registry;
@@ -232,9 +246,6 @@ pub(crate) use byte_stream::ByteStream;
 bun_collections::object_pool!(pub ByteListPool: Vec<u8>, threadsafe, 8);
 
 // ─── compiling submodules ────────────────────────────────────────────────────
-// Re-export the crate-local jsc shim's opaque type until `bun_jsc::fetch_headers`
-// is green; the shim's `#[repr(transparent)] struct FetchHeaders(usize)` matches the
-// opaque-handle ABI used by the `WebCore__FetchHeaders__*` extern fns.
 pub(crate) use crate::jsc::FetchHeaders;
 
 #[path = "webcore/EncodingLabel.rs"]

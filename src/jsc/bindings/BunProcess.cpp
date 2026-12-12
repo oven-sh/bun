@@ -2499,6 +2499,17 @@ static bool isJSValueEqualToASCIILiteral(JSC::JSGlobalObject* globalObject, JSC:
     return view == literal;
 }
 
+extern "C" bool Bun__Process__programListensForWarnings(Zig::GlobalObject* globalObject)
+{
+    if (!globalObject->hasProcessObject())
+        return false;
+    auto listeners = globalObject->processObject()->wrapped().getListeners(builtinNames(globalObject->vm()).warningPublicName());
+    return std::ranges::any_of(listeners, [](JSObject* listener) {
+        auto* function = dynamicDowncast<JSFunction>(listener);
+        return !function || !function->isHostFunction() || function->nativeFunction() != toTagged(Process_functionDefaultOnWarning);
+    });
+}
+
 extern "C" void Bun__Process__emitWarning(Zig::GlobalObject* globalObject, EncodedJSValue warning, EncodedJSValue type, EncodedJSValue code, EncodedJSValue ctor)
 {
     // ignoring return value -- emitWarning only ever returns undefined or throws
@@ -3381,7 +3392,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
-static StandardOutputKind kindOfStandardOutput(JSC::VM& vm, int fd)
+StandardOutputKind kindOfStandardOutput(JSC::VM& vm, int fd)
 {
     BunProcessStdinFdType type = Bun__Process__getStdinFdType(Bun::vm(vm), fd);
     if (type == BunProcessStdinFdType::file)
@@ -4974,8 +4985,8 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_runsWhenProcessExits);
     {
         Locker locker { thisObject->cellLock() };
-        for (auto& message : thisObject->m_heldChannelMessages)
-            visitor.append(message);
+        for (auto& held : thisObject->m_heldChannelMessages)
+            visitor.append(held.value);
     }
 
     thisObject->m_cpuUsageStructure.visit(visitor);
@@ -5261,13 +5272,13 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionThreadCpuUsage, (JSC::JSGlobalObject * 
         systemComparator = systemValue.asNumber();
     }
 
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__keepCurrentThreadOnVM();
     double user = 0;
     double system = 0;
 #if OS(DARWIN)
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     thread_basic_info_data_t info;
-    if (JSC::threadsEnabled()) [[unlikely]]
-        Bun__JSThreads__keepCurrentThreadOnVM();
     kern_return_t kr = thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count);
     if (kr != KERN_SUCCESS) {
         throwSystemError(throwScope, globalObject, "Failed to get thread CPU usage"_s, "thread_info"_s, kr);
@@ -5278,8 +5289,6 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionThreadCpuUsage, (JSC::JSGlobalObject * 
 #elif OS(LINUX) || OS(FREEBSD)
     // FreeBSD has supported RUSAGE_THREAD since 8.1.
     struct rusage threadUsage;
-    if (JSC::threadsEnabled()) [[unlikely]]
-        Bun__JSThreads__keepCurrentThreadOnVM();
     if (getrusage(RUSAGE_THREAD, &threadUsage) != 0) {
         throwSystemError(throwScope, globalObject, "Failed to get thread CPU usage"_s, "getrusage"_s, errno);
         return {};
@@ -6289,8 +6298,8 @@ bool Process::holdMessage(JSValue message, JSValue fd)
     if (isInternalIpcMessage(vm(), fd.isUndefined() ? message : asObject(message)->getDirect(vm(), Identifier::fromString(vm(), "msg"_s))))
         return false;
     Locker locker { cellLock() };
-    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, message));
-    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, fd));
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, fd) });
     return true;
 }
 
@@ -6316,8 +6325,8 @@ void Process::releaseChannelEvents()
         JSValue message, fd;
         {
             Locker locker { process->cellLock() };
-            message = process->m_heldChannelMessages.takeFirst().get();
-            fd = process->m_heldChannelMessages.takeFirst().get();
+            message = process->m_heldChannelMessages.takeFirst().value.get();
+            fd = process->m_heldChannelMessages.takeFirst().value.get();
         }
         process->releaseChannelEvents();
         JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__deliverHeldIPCMessage>(global, JSValue::encode(message), JSValue::encode(fd));

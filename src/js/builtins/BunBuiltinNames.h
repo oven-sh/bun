@@ -69,7 +69,6 @@ using namespace JSC;
     macro(detail) \
     macro(dirname) \
     macro(document) \
-    macro(domain) \
     macro(drain) \
     macro(encoding) \
     macro(end) \
@@ -83,7 +82,6 @@ using namespace JSC;
     macro(evaluateCommonJSModule) \
     macro(evictIsolationSourceProviderCache) \
     macro(exchange) \
-    macro(expires) \
     macro(exports) \
     macro(extname) \
     macro(fastPath) \
@@ -101,7 +99,6 @@ using namespace JSC;
     macro(host) \
     macro(hostDefinedImportType) \
     macro(hostname) \
-    macro(httpOnly) \
     macro(ignoreBOM) \
     macro(ignoresNonReadEvents) \
     macro(importer) \
@@ -130,7 +127,6 @@ using namespace JSC;
     macro(makeErrorWithCode) \
     macro(makeGetterTypeError) \
     macro(masked) \
-    macro(maxAge) \
     macro(maxHeaderPairs) \
     macro(metafileJson) \
     macro(method) \
@@ -152,8 +148,8 @@ using namespace JSC;
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(parse) \
-    macro(partitioned) \
     macro(path) \
     macro(paths) \
     macro(peekPromiseSettledValue) \
@@ -167,7 +163,6 @@ using namespace JSC;
     macro(processBindingConstants) \
     macro(pull) \
     macro(rawHeaders) \
-    macro(read) \
     macro(readable) \
     macro(readableType) \
     macro(redirect) \
@@ -185,8 +180,6 @@ using namespace JSC;
     macro(resolveSync) \
     macro(resumeUnlessFlowing) \
     macro(runTail) \
-    macro(sameSite) \
-    macro(secure) \
     macro(self) \
     macro(setColumnNameTransform) \
     macro(sharedFd) \
@@ -232,6 +225,7 @@ using namespace JSC;
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(requestListener) \
     macro(resumeUnlessFlowing)
 

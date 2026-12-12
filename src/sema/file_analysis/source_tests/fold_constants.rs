@@ -1335,6 +1335,41 @@ const INITIALIZED_READS: &[(&str, &str, bool)] = &[
         r#"import "./b"; var X = 1; function g() { v(X); }"#,
         true,
     ),
+    (
+        "a.cjs",
+        "var A = 1, B = 2; var X = (A + B + 1); function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var A = 15; var B = (1 << A) - 1; var X = -B | 0; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.mjs",
+        "const A = 1; const X = A * 2; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var X = A + 1; var A = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; A = 2; var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; g(); var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; var X = A + f(); function g() { v(X); }",
+        false,
+    ),
     ("a.cjs", "v(X); var X = 1;", false),
     ("a.cjs", "var X = 1; X = 2; v(X);", false),
     ("a.cjs", "{ var X = 1; } v(X);", false),

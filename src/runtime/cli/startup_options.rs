@@ -510,6 +510,13 @@ fn build_of_this_executable() -> Option<BuildRecord> {
 }
 
 fn obstacle_in_this_executable(requirement: RuntimeRequirement) -> Option<Obstacle> {
+    // Nobody chose to leave threads out, and compiled code ignores the option.
+    if matches!(requirement, RuntimeRequirement::Feature(Feature::Threads))
+        && !is_trimmed()
+        && compiled_program().is_some()
+    {
+        return None;
+    }
     find_obstacle(
         requirement,
         build_of_this_executable(),

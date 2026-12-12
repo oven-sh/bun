@@ -1845,6 +1845,9 @@ impl VirtualMachine {
         if self.is_shutting_down() || !self.script_allowed() || err.is_termination_exception() {
             return true;
         }
+        if self.is_js_thread_being_ended() {
+            return true;
+        }
 
         // An exception thrown by a Bun.ModuleGraph's module code is that graph's to
         // handle, ahead of the test runner and the thread-wide path. (A rejection
@@ -1879,7 +1882,7 @@ impl VirtualMachine {
                 // code 7). Report it to the parent + arm termination via the
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
-                self.exit_handler.exit_code.set(1);
+                self.set_exit_code_unless_another_thread_exits(1);
                 (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
@@ -1919,7 +1922,7 @@ impl VirtualMachine {
             }
             // TODO maybe we want a separate code path for uncaught exceptions
             self.unhandled_error_counter.update(|n| n + 1);
-            self.exit_handler.exit_code.set(1);
+            self.set_exit_code_unless_another_thread_exits(1);
             (self.on_unhandled_rejection.get())(self, global_object, err);
         }
         handled
@@ -1930,6 +1933,15 @@ impl VirtualMachine {
             return None;
         }
         Some(self.rare_data().hot_map())
+    }
+
+    /// The key in [`Self::hot_map`] of a server. A Thread reloads only its own.
+    pub fn hot_map_key<'a>(&self, id: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if !self.is_js_thread {
+            return id.into();
+        }
+        let thread = crate::js_threads::runner::current_id(self);
+        [&thread.to_ne_bytes(), id].concat().into()
     }
 
     pub fn on_before_exit(&self) {
@@ -2677,6 +2689,8 @@ pub struct RuntimeHooks {
     pub epoch_of_program_timers: fn() -> u32,
     /// Exchanges what a Thread has started with what an earlier call has taken out.
     pub swap_seat: fn(&mut Option<Box<dyn core::any::Any>>),
+    /// The innermost `expect()` matcher that is running, which is on the stack of its Thread.
+    pub replace_matcher_pass: fn(*const ()) -> *const (),
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
     /// digest-keyed weak `SSL_CTX*` cache. Returns a +1 ref or `None` on
     /// BoringSSL rejection (`err` populated). `SSLContextCache` lives in
@@ -4081,6 +4095,9 @@ impl VirtualMachine {
     ) {
         use bun_options_types::schema::api::UnhandledRejections as Mode;
 
+        if self.is_js_thread_being_ended() {
+            return;
+        }
         if self.is_shutting_down() || !self.script_allowed() || reason.is_termination_exception() {
             bun_core::debug_warn!("unhandledRejection during shutdown.");
             return;
@@ -4147,7 +4164,7 @@ impl VirtualMachine {
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
-                    self.exit_handler.exit_code.set(1);
+                    self.set_exit_code_unless_another_thread_exits(1);
                 }
                 drain(self);
                 if handled {
@@ -5324,6 +5341,10 @@ impl VirtualMachine {
     /// own inbound IPC included) and the test-parallel channel.
     fn is_test_runner_socket_group(&self, group: *const uws::SocketGroup) -> bool {
         self.rare_data.get().is_some_and(|rare| {
+            // The channel of a child outlives its Thread, unless that is terminated and gets no heir.
+            if self.is_js_thread {
+                return self.script_allowed() && core::ptr::eq(group, rare.current_ipc_group());
+            }
             core::ptr::eq(group, &raw const rare.spawn_ipc_group)
                 || core::ptr::eq(group, &raw const rare.test_parallel_ipc_group)
         })

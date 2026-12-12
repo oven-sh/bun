@@ -352,16 +352,19 @@ function fillCageTogether() {
 
 function fillCageInTurns() {
   const steps = new Steps();
+  // With hardened malloc, a cage that has been full has room only for the kinds of cells that were made before.
+  const counts = [0, fillAndLetGo(1), 0];
   const thread = new Thread(() => {
-    const first = fillAndLetGo(linksInMostOfCage);
+    counts[0] = fillAndLetGo(linksInMostOfCage);
     steps.goTo(1);
     steps.waitFor(2);
-    return [first, fillAndLetGo(linksInMostOfCage)];
+    counts[2] = fillAndLetGo(linksInMostOfCage);
   });
   steps.waitFor(1);
-  const own = fillAndLetGo(linksInMostOfCage);
+  counts[1] = fillAndLetGo(linksInMostOfCage);
   steps.goTo(2);
-  return [own, ...thread.join()];
+  thread.join();
+  return counts;
 }
 
 function startAsManyThreadsAsFit() {
@@ -387,15 +390,26 @@ function startThreadsInFullCage() {
   } catch (error) {
     const wasFull = chains.every(chain => chain);
     chains.fill(null);
-    return [wasFull, nameOf(error), new Thread(fillAndLetGo, linksInMostOfCage).join()];
+    const outcome = [wasFull, nameOf(error), 0];
+    try {
+      outcome[2] = new Thread(fillAndLetGo, linksInMostOfCage).join();
+    } catch (error) {
+      outcome[2] = nameOf(error);
+    }
+    return outcome;
   }
 }
 
 /** Object.keys() allocates under a lock, and exec() with collections deferred. */
-function fillCageAgainAndAgain() {
+function fillCageAgainAndAgain(kinds: string[]) {
   const source = Object.fromEntries(Array.from({ length: 24 }, (_, i) => ["name" + i, i]));
-  const record = (i: number) => ({ a: i, b: i });
-  return [record, () => Object.keys(source), record, () => /a(b)c/.exec("abc")].map(make => {
+  const makers: Record<string, (i: number) => unknown> = {
+    records: i => ({ a: i, b: i }),
+    keys: () => Object.keys(source),
+    matches: () => /a(b)c/.exec("abc"),
+  };
+  return kinds.map(kind => {
+    const make = makers[kind];
     const kept: unknown[] = [];
     try {
       for (let i = 0; ; i++) kept.push(make(i));
@@ -471,7 +485,7 @@ function run() {
     case "all fill the cage":
       return fillCageTogether();
     case "fills in a row":
-      return fillCageAgainAndAgain();
+      return fillCageAgainAndAgain(process.argv.slice(4));
     case "garbage of a blocked thread":
       return fillCageInTurns();
     case "threads in a full cage":

@@ -26,11 +26,25 @@ mod shared_cell;
 use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 
 unsafe extern "C" {
+    fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
     safe fn Bun__JSThreads__areEnabled() -> bool;
     safe fn Bun__JSThreads__enterBlocking() -> u64;
     safe fn Bun__JSThreads__sharesVM() -> bool;
+    fn Bun__SharedStandardOutput__runWriteOfFileSink(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void),
+    );
+    fn Bun__SharedStandardOutput__runBehindBacklog(
+        is_stderr: bool,
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void),
+    );
     safe fn Bun__JSThreads__keepCurrentThreadOnVM();
-    fn Bun__JSThreads__runElsewhere(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
+    fn Bun__JSThreads__runElsewhere(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void),
+        is_likely_brief: bool,
+    );
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
     fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__lockCell(value: JSValue, shared: bool) -> Option<NonNull<AtomicU8>>;
@@ -50,6 +64,12 @@ pub(crate) fn did_initialize_engine() {
             enter: || Bun__JSThreads__enterBlocking(),
             leave: |token| Bun__JSThreads__leaveBlocking(token),
             visit_seat: seats::visit,
+            run_write: |f| {
+                let mut f: &mut dyn FnMut() = f;
+                let f = (&raw mut f).cast();
+                // SAFETY: it is `Send`, and is not called after this returns.
+                unsafe { Bun__SharedStandardOutput__runWriteOfFileSink(f, call_on_any_thread) };
+            },
         });
     }
 }
@@ -97,17 +117,39 @@ pub fn shares_vm() -> bool {
 /// `f` uses nothing of the VM or of this native thread.
 #[cold]
 pub unsafe fn blocking_elsewhere<R>(f: impl FnOnce() -> R) -> R {
-    unsafe extern "C" fn call(function: *mut c_void) {
-        bun_core::output::Source::configure_thread();
-        // SAFETY: it is the argument below.
-        unsafe { (*function.cast::<&mut dyn FnMut()>())() };
-    }
+    // SAFETY: fn contract.
+    unsafe { blocking_elsewhere_with_hint(false, f) }
+}
 
+/// With `is_likely_brief`, the other Threads only run once `f` has taken a few milliseconds.
+///
+/// # Safety
+/// As for [`blocking_elsewhere`].
+#[cold]
+pub unsafe fn blocking_elsewhere_with_hint<R>(is_likely_brief: bool, f: impl FnOnce() -> R) -> R {
     let (mut f, mut result) = (Some(f), None);
     let mut function: &mut dyn FnMut() = &mut || result = f.take().map(|f| f());
+    let function = (&raw mut function).cast();
     // SAFETY: fn contract. It has been called when this returns.
-    unsafe { Bun__JSThreads__runElsewhere((&raw mut function).cast(), call) };
+    unsafe { Bun__JSThreads__runElsewhere(function, call_on_any_thread, is_likely_brief) };
     result.expect("it is called once")
+}
+
+unsafe extern "C" fn call_on_any_thread(function: *mut c_void) {
+    bun_core::output::Source::configure_thread();
+    // SAFETY: it is passed along with this function.
+    unsafe { (*function.cast::<&mut dyn FnMut()>())() };
+}
+
+/// Calls `f` under the console's lock of that stream, and behind what `process.stdout` or
+/// `process.stderr` has queued, which may start in the middle of a line.
+///
+/// # Safety
+/// As for [`blocking_elsewhere`].
+pub(crate) unsafe fn with_standard_stream(is_stderr: bool, mut f: &mut dyn FnMut()) {
+    let f = (&raw mut f).cast();
+    // SAFETY: fn contract. It is not called after this returns.
+    unsafe { Bun__SharedStandardOutput__runBehindBacklog(is_stderr, f, call_on_any_thread) };
 }
 
 /// In front of whatever depends on which thread the kernel takes this one to be.
@@ -240,6 +282,16 @@ pub fn keep_to_this_thread(global: &JSGlobalObject, function: JSValue) -> JsResu
 #[cold]
 pub fn throw_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JsError {
     global.throw_value(create_concurrent_access_error(global, message))
+}
+
+/// What the methods of `value` act on when this thread calls them.
+pub(crate) fn as_receiver(value: JSValue) -> JSValue {
+    if !enabled() || !value.is_cell() {
+        return value;
+    }
+    // SAFETY: it is a cell.
+    let receiver = unsafe { Bun__Bindgen__forThisThread(value) };
+    if receiver.is_empty() { value } else { receiver }
 }
 
 pub(crate) fn create_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JSValue {

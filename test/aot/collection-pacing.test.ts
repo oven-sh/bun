@@ -1,8 +1,9 @@
 // Runs alone: the collector paces itself by a clock, and this judges by the memory that a program holds.
-import { afterAll, expect } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { locksEnvironment } from "./hardened";
+import { without } from "./harness/capabilities";
+import { afterAll } from "./harness/default-timeout";
 import { reads } from "./harness/reads";
 import { run } from "./harness/run";
 import { beforeAll, describe, testOneByOne as test } from "./supported";
@@ -90,7 +91,7 @@ const oneCore = {
   BUN_JSC_gcIncrementScale: "1",
 };
 
-describe.skipIf(isASAN || isDebug || locksEnvironment)("the collector of a compiled program", () => {
+describe.skipIf(isASAN || isDebug || !without("locked environment"))("the collector of a compiled program", () => {
   let dir: ReturnType<typeof tempDir>;
   const executable = () => join(String(dir), isWindows ? "main.exe" : "main");
 

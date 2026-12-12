@@ -1664,7 +1664,7 @@ fn dump_build_error(vm: &VirtualMachine) {
     unsafe(link_section = ".text.unlikely.exit_with_unhandled_note")
 )]
 fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
-    vm.exit_handler.exit_code.set(1);
+    vm.set_exit_code_unless_another_thread_exits(1);
     vm.exit_handler.requested.set(true);
     vm.on_exit();
     if ANY_UNHANDLED.load(Ordering::Relaxed) {
@@ -1704,7 +1704,7 @@ fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
     unsafe(link_section = ".text.unlikely.print_unhandled_version_note")
 )]
 fn print_unhandled_version_note(vm: &VirtualMachine) {
-    vm.exit_handler.exit_code.set(1);
+    vm.set_exit_code_unless_another_thread_exits(1);
     bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
     pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
 }
@@ -2610,8 +2610,16 @@ impl RunCommand {
                     None => false,
                 };
             let (check, no_clear_screen) = (take_flag(b"--check"), take_flag(b"--no-clear-screen"));
+            let runs_external_code = take_flag(b"--runExternalCode");
             if check {
                 ctx.runtime_options.check = true;
+            }
+            if runs_external_code {
+                ctx.runs_external_code = crate::cli::check_command::is_allowed_to_run_code(
+                    bun_core::argv().as_slice().get(1..).unwrap_or_default(),
+                    0,
+                );
+                crate::cli::check_command::set_command_runs_external_code(ctx.runs_external_code);
             }
             if no_clear_screen {
                 ctx.debug.no_clear_screen = true;

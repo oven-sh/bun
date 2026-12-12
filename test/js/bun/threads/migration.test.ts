@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isLinux, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
@@ -30,13 +30,13 @@ const cases = [
 ];
 
 const signsReturnAddresses = isArm64 && isHardened;
-const threadsCanMove = (isLinux || (isMacOS && isArm64)) && !signsReturnAddresses && !isASAN;
+const threadsCanMove = !signsReturnAddresses;
 const smallHeap = { BUN_JSC_gcMaxHeapSize: "500000", BUN_JSC_scribbleFreeCells: "1" };
 const everyWait = { BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
 describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
   let dir: ReturnType<typeof tempDir>;
-  const executable = () => join(String(dir), "migration");
+  const executable = () => join(String(dir), isWindows ? "migration.exe" : "migration");
 
   beforeAll(async () => {
     dir = tempDir("threads-migration", {});
@@ -56,19 +56,30 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
         ...env,
       };
       const { stdout, stderr: log, exitCode } = await run([program(), name], options);
-      const stderr = log.replace(/^\[Threads: .*\n/gm, "");
+      const stderr = log.replace(/^\[Threads: .*\r?\n/gm, "");
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
       const moves = Array.from(log.matchAll(/(\d+) moved/g), match => +match[1]);
       expect(Math.max(0, ...moves)).toBeWithin(fewestMoves, mostMoves + 1);
     };
 
   test.concurrent.each(cases)("%s", passesWith({}, 0));
+  test.concurrent.each(cases)("kept apart: %s", passesWith({ BUN_JSC_jsThreadsKeptApart: "16" }, 0));
   test.concurrent
     .skipIf(!threadsCanMove || navigator.hardwareConcurrency < 2)
     .each(["a woken Thread does not wait for the one that runs on its VM"])(
     "%s",
     passesWith({ BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadTimeSlice: "1000000000" }, 1),
   );
+
+  describe.if(isASAN || isDebug)("waiting as where return addresses are signed", () => {
+    const native = { BUN_JSC_jsThreadsWaitInNativeFrames: "1" };
+    const staying = { ...native, BUN_JSC_useJSThreadMigration: "0", BUN_JSC_jsThreadsKeptApart: "16" };
+    test.concurrent.each(cases)("%s", passesWith(staying, 0, 0));
+    test.concurrent.each(["frames keep their values"])(
+      "none can move: %s",
+      passesWith({ ...native, ...everyWait }, 0, 0),
+    );
+  });
 
   describe.if(threadsCanMove)("under stress", () => {
     test.concurrent.each(cases)("small heap: %s", passesWith(smallHeap, 0));
@@ -99,7 +110,7 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
 
   // ARM64 reaches the words beyond the first 4096 through a register that points into the frame.
   describe.if(threadsCanMove)("a large frame", () => {
-    const program = () => join(String(dir), "large");
+    const program = () => join(String(dir), isWindows ? "large.exe" : "large");
 
     beforeAll(async () => {
       const each = (line: (i: number) => string) => Array.from({ length: 4500 }, (_, i) => line(i)).join("\n");

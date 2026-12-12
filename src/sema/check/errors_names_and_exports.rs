@@ -1,14 +1,14 @@
 //! Property names, names in namespaces, and type-only names used as values: 2464, 2694 2713 2724 2749, 1361 1362.
 //!
 //! Mirrors `checkComputedPropertyName`, `resolveQualifiedName`, `getTypeOnlyAliasDeclarationEx` and the end of
-//! `onSuccessfullyResolvedSymbol` in TypeScript 7.0.2's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
+//! `onSuccessfullyResolvedSymbol` in TypeScript 7.1's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
 //! ast/utilities.go. Also has the position where `declareSymbolEx` in its binder.go reports a conflicting default
 //! export or `export =`.
 
 use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
-use crate::bind::{Parent, PatParent, ScopeId, SymbolId};
+use crate::bind::{PatParent, ScopeId, SymbolId};
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -36,7 +36,6 @@ impl Checker<'_, '_> {
         for (e, start) in keys {
             if bound.is_unchecked(e.idx())
                 || unchecked.contain(start)
-                || self.cached_by_emit.contains(&e)
                 || self.is_never_checked(start)
                 || self.is_computed_name_never_checked(file, e)
             {
@@ -152,8 +151,7 @@ impl Checker<'_, '_> {
                 }
                 return;
             }
-            // After `implements`, and after an interface's `extends`, the names form a property access, not a
-            // `QualifiedName`.
+            // In a heritage clause, names with a `?.` between them form a property access, not a `QualifiedName`.
             if hir.kind(hir.node(names)) == Kind::QualifiedName {
                 if expected.intersects(SymFlags::TYPE) {
                     let texts: smallvec::SmallVec<[Atom; 8]> = hir.texts(names).collect();
@@ -197,8 +195,7 @@ impl Checker<'_, '_> {
             return b"(Missing)".to_vec();
         }
         let (start, end) = (hir.start(name), self.end_of_node(file, name));
-        let start = super::spans::start_of_error_range(hir, start, end);
-        let raw_text = self.source_text(file, start, end);
+        let raw_text = super::spans::text_of_node_at(hir, start, end).into_owned();
         // The default library's text isn't stored.
         match hir.text(name) {
             text if raw_text.is_empty() && text.is_some() => self.atoms().bytes(text).to_vec(),
@@ -325,7 +322,6 @@ impl Checker<'_, '_> {
             };
             if is_valid_type_only_alias_use_site(hir, hir.node(e))
                 || self.is_never_checked(hir[e].pos)
-                || self.is_left_of_misplaced_export(file, e, sym)
             {
                 continue;
             }
@@ -339,22 +335,6 @@ impl Checker<'_, '_> {
                 symbol.name,
             );
         }
-    }
-
-    /// True if `e` is `a` in `export = a.b` or `export default a.b` in a function or block, and the alias `a` is
-    /// `unknownSymbol`. `resolveEntityName` returns that for `a.b`, so `a.b` isn't checked.
-    fn is_left_of_misplaced_export(&mut self, file: FileId, e: ExprId, alias: Sym) -> bool {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let mut whole = e;
-        while let Parent::Expr(parent) = bound.parent_of_expr(whole)
-            && matches!(hir[parent].kind, ExprKind::Dot { obj, .. } if obj == whole)
-        {
-            whole = parent;
-        }
-        let is_misplaced = matches!(bound.parent_of_expr(whole), Parent::Stmt(s)
-            if matches!(hir[s].kind, StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_))
-                && !matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_)));
-        whole != e && is_misplaced && self.flags_of_alias_target(alias).is_none()
     }
 }
 

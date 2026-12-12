@@ -799,7 +799,7 @@ JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& k
     if (scope.exception()) [[unlikely]]
         return rejected();
     JSPromise* source = JSPromise::create(vm, globalObject->promiseStructure());
-    if (!turn && !hasCalledWaitingFactory && globalObject->onLoadPlugins.compiledMockFactories.isEmpty()) [[likely]] {
+    if (!turn && !hasCalledWaitingFactory && globalObject->onLoadPlugins.compiledMockFactories.isEmpty() && globalObject->onLoadPlugins.patchesOfRequiredMocks.isEmpty()) [[likely]] {
         // The entry of a file that another file imports exists while it is fetched, so a mock finds it.
         if (isBunTest && !testFileModuleLoader(globalObject)->registryEntry(Identifier::fromString(vm, key)))
             AOT::didFetch(globalObject, record);
@@ -2012,7 +2012,12 @@ void setLoadsOfThreadAside(const ScopedLambda<void()>& function)
 {
     SetForScope transferredRequire(s_transferredRequire, TransferredRequire {});
     SetForScope isDiagnosing(isDiagnosingFailure, false);
+    AnswersOfPlugins& answers = threadPluginResolutions();
+    SetForScope engineAsks(answers.engineAsks, false);
+    auto gotByEngine = std::exchange(answers.gotByEngine, {});
     function();
+    ASSERT(answers.gotByEngine.isEmpty());
+    answers.gotByEngine = WTF::move(gotByEngine);
 }
 
 // The file is read and parsed as by `require`, but not evaluated.

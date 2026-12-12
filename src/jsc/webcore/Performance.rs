@@ -171,7 +171,9 @@ fn unless_negative<'a>(heap: &JsHeap<'a>, time: f64) -> Result<'a, f64> {
 
 impl Performance {
     pub(super) fn of<'a>(heap: &JsHeap<'a>) -> Option<Object<'a>> {
-        JsLocal::new(heap, heap.performance_object().to_js().or_stand_in()).as_wrapper()
+        // Not `or_stand_in()`: its methods use a stand-in even on the Thread that has created it.
+        let performance = crate::js_threads::as_receiver(heap.performance_object().to_js());
+        JsLocal::new(heap, performance).as_wrapper()
     }
 
     pub(super) fn with_entries<R>(

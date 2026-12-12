@@ -16,30 +16,31 @@ function start(step) {
   });
 }
 
+// The step is computed from the first read, so that the plain store cannot pass it.
 function byJoin(thread, i) {
   const before = view[i];
-  ctl.go = 1;
+  ctl.go = before + 1;
   thread.join();
   return [before, view[i]];
 }
 
 function byProperty(i) {
   const before = view[i];
-  ctl.go = 2;
+  ctl.go = before + 1;
   while (Atomics.load(ctl, "done") !== 2);
   return [before, view[i]];
 }
 
 function byElement(i) {
   const before = view[i];
-  ctl.go = 3;
+  ctl.go = before + 1;
   while (Atomics.load(signals, 0) !== 3);
   return [before, view[i]];
 }
 
 function byLock(i) {
   const before = view[i];
-  ctl.go = 4;
+  ctl.go = before + 1;
   while (lock.hold(() => ctl.done) !== 4);
   return [before, view[i]];
 }

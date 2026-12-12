@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { statSync } from "node:fs";
+import { totalmem } from "node:os";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 
@@ -9,8 +11,25 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+// Each is as large as Bun. A few are deleted before they reach the disk. With more, the kernel makes the compiler wait for it.
+let roomForExecutables = Math.max(2, Math.floor(totalmem() / 8 / statSync(bunExe()).size));
+const waitingForRoom: (() => void)[] = [];
+
+async function dirForExecutable(name: string, files: Record<string, string>) {
+  const dir = tempDir(name, files);
+  if (--roomForExecutables < 0) await new Promise<void>(resolve => waitingForRoom.push(resolve));
+  return {
+    toString: () => String(dir),
+    [Symbol.dispose]() {
+      roomForExecutables++;
+      waitingForRoom.shift()?.();
+      dir[Symbol.dispose]();
+    },
+  };
+}
+
 async function compileAndRun(text: string, args: string[] = [], flags: string[] = []) {
-  using dir = tempDir("threads-compiled-races", { "races.js": text });
+  using dir = await dirForExecutable("threads-compiled-races", { "races.js": text });
   const executable = join(String(dir), isWindows ? "races.exe" : "races");
   const source = join(String(dir), "races.js");
   expect(await run(bunExe(), "compile", ...flags, source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
@@ -24,6 +43,114 @@ test("random operations race", async () => {
   expect(lastRound).toMatch(/^seed 24,.*(\n {4}.*)+\n$/);
   expect(exitCode).toBe(0);
 }, 120_000);
+
+describe("rare paths of owners and bursts", () => {
+  const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });
+
+  async function runWithTimeLimit(text: string, env = {}) {
+    using dir = tempDir("threads-compiled-races", { "races.js": text });
+    const executable = join(String(dir), isWindows ? "races.exe" : "races");
+    const source = join(String(dir), "races.js");
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+    await using proc = Bun.spawn({
+      cmd: [executable],
+      env: { ...bunEnv, ...env },
+      stderr: "pipe",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+  }
+
+  test("a list that all threads read is spread in one step", async () => {
+    const result = await runWithTimeLimit(`
+      const state = new Int32Array(2), source = [];
+      for (let i = 0; i < 20; i++) source.push(0);
+      let published = [0];
+      const readers = [0, 1].map(() => new Thread(() => {
+        let torn = 0;
+        while (!Atomics.load(state, 0)) {
+          // Behind the branch the literal counts as shared too.
+          const copy = [...source, Atomics.add(state, 1, 1) < 0 ? 1 : published.indexOf(-1), ...source];
+          published = copy;
+          if (copy.length !== 41 || copy[0] !== copy[19] || copy[21] !== copy[40]) torn++;
+        }
+        return torn;
+      }));
+      for (let round = 0; round < 10; round++) {
+        // Reads with no write in between give it the shared tag.
+        for (Atomics.store(state, 1, 0); Atomics.load(state, 1) < 2000; );
+        for (let i = 0; Atomics.load(state, 1) < 4000 && i < 20000; i++) source.fill(i);
+      }
+      Atomics.store(state, 0, 1);
+      console.log(readers[0].join() + readers[1].join());
+    `);
+    expect(result).toEqual(printing("0"));
+  }, 120_000);
+
+  test("the owner of a list waits for another thread's loop before it changes the storage", async () => {
+    const result = await runWithTimeLimit(`
+      const options = JSON.parse('{"step":1}'), box = structuredClone({});
+      box.lend = (list, options, n) => { for (let i = 0; i < n; i++) list[i & 7] = (list[i & 7] + options.step) | 0; };
+      box.hold = (list, n) => { for (let i = 0; i < n; i++) list[i & 7] = (list[i & 7] + 1) | 0; };
+      const sums = new Set(), idle = new Int32Array(1);
+      // With the owner's test of the lock bits removed, the first 34 rounds still pass.
+      for (let round = 0; round < 100; round++) {
+        const list = [];
+        for (let i = 0; i < 9; i++) list.push(0);
+        // Its pause sets the shared bit and leaves the tag, so the other loop takes no tag off.
+        box.lend(list, options, 8000);
+        const thread = new Thread(() => box.hold(list, 400000));
+        while (list[0] === 1000) Atomics.load(idle, 0);
+        if (round & 1) list[8] = 0.5;
+        else for (let i = 0; i < 50; i++) list.push(0);
+        thread.join();
+        sums.add(list.slice(0, 9).join() + " of " + list.length);
+      }
+      console.log([...sums].join("; "));
+    `);
+    const counters = Array(8).fill(51000);
+    expect(result).toEqual(printing(`${counters},0 of 59; ${counters},0.5 of 9`));
+  }, 120_000);
+
+  test("a spread that is too long for its stub lets go of the lock", async () => {
+    const result = await runWithTimeLimit(`
+      const source = Array.from({ length: 100 }, (_, i) => i), target = [];
+      function work() {
+        for (let i = 0; i < 500; i++) {
+          source[0] = i;
+          const own = [i, ...source];
+          target.push(...own);
+        }
+      }
+      const thread = new Thread(work);
+      work();
+      thread.join();
+      console.log(target.length, target.findIndex((x, i) => (i % 101 < 2 ? !(x < 500) : x !== (i % 101) - 1)));
+    `);
+    expect(result).toEqual(printing("101000 -1"));
+  }, 120_000);
+
+  test("a Worker ends that had more VMs than there are tags", async () => {
+    // There are 92 tags, and up to one VM for each core.
+    const result = await runWithTimeLimit(
+      `
+      if (Bun.isMainThread) {
+        new Worker(import.meta.url).addEventListener("close", event => console.log("closed", event.code));
+      } else {
+        const started = new Int32Array(1);
+        const threads = Array.from({ length: 100 }, () => new Thread(() => {
+          for (Atomics.add(started, 0, 1); Atomics.load(started, 0) < 100; ) Bun.sleepSync(1);
+        }));
+        for (const thread of threads) thread.join();
+      }
+    `,
+      { WTF_numberOfProcessorCores: "110", BUN_JSC_jsThreadCarriers: undefined },
+    );
+    expect(result).toEqual(printing("closed 0"));
+  }, 120_000);
+});
 
 test("threads read the stacks of errors that another has made", async () => {
   const result = await compileAndRun(String.raw`
@@ -174,9 +301,26 @@ test.concurrent.each([
 );
 
 test.concurrent(
+  "buffer.write() with an encoding converts an object on the thread",
+  async () => {
+    const result = await compileAndRun(
+      `${onFourThreads}
+    const calls = [];
+    onFourThreads(() => Buffer.alloc(8).write({ toString() { calls.push({}); return "ab"; } }, "latin1"));
+    console.log(calls.length);
+  `,
+      [],
+      ["--aot-testing=CheckSharingAtRunTime"],
+    );
+    expect(result).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "an argument that keeps its constructor runs no untracked code",
   async () => {
-    using dir = tempDir("threads-compiled-races", {
+    using dir = await dirForExecutable("threads-compiled-races", {
       "races.js": `${onFourThreads}
     class Chunks extends Array {}
     onFourThreads(() => {
@@ -231,7 +375,7 @@ test("threads evaluate a class while its first evaluation gets its members", asy
     return new Base().m0 === 1 + id;
   }`,
   );
-  using dir = tempDir("threads-compiled-races", {
+  using dir = await dirForExecutable("threads-compiled-races", {
     "races.js": `${onFourThreads}
     const arrived = new Int32Array(${makers.length});
     function meet(i) { Atomics.add(arrived, i, 1); for (let n = 0; n < 1e6 && Atomics.load(arrived, i) < 4; n++); }
@@ -417,7 +561,7 @@ test.concurrent(
       kept[0].data = new Float64Array(2);
       console.log(new Thread(run).join(), kept[0].data.length);
     `;
-    using dir = tempDir("threads-returned-fields", { "main.js": program });
+    using dir = await dirForExecutable("threads-returned-fields", { "main.js": program });
     const executable = join(String(dir), isWindows ? "main.exe" : "main");
     const flags = ["--aot-testing=ShareEverything", "--aot-harden=proof-checks", "--explain=statistics"];
     const build = await run(bunExe(), "compile", ...flags, join(String(dir), "main.js"), "--outfile", executable);
@@ -521,7 +665,7 @@ test.concurrent(
 // Link assumes that these operations do not race, and runs again if the sharing analysis says that they can.
 describe.concurrent("what Link assumes of races", () => {
   async function build(text: string, ...flags: string[]) {
-    using dir = tempDir("threads-link-assumptions", { "main.cjs": text });
+    using dir = await dirForExecutable("threads-link-assumptions", { "main.cjs": text });
     const executable = join(String(dir), isWindows ? "main.exe" : "main");
     await using proc = Bun.spawn({
       cmd: [bunExe(), "compile", "main.cjs", "--explain=statistics", ...flags, "--outfile", executable],
@@ -751,3 +895,111 @@ test("a Worker with a thread is terminated as its asynchronous module ends", asy
   `);
   expect(result).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
 }, 120_000);
+
+describe("the old member of a prototype is not used once the new one has been seen", () => {
+  // Each member gives 3 before the change and 7 after it.
+  const classes = `
+  class B { m() { return 3; } get g() { return 3; } static s() { return 3; } }
+  class C extends B { x = 1; viaSuper() { return super.m(); } }
+  const o = new C();`;
+  const decorated = `
+  const adds = k => f => function () { return f.call(this) + k; };
+  const addsThree = adds(3);
+  class B { @addsThree m() { return 0; } }
+  const o = new B();`;
+  const functions = (inherit: string) => `
+  function A() { this.y = 1; }
+  function B() { this.x = 1; }
+  ${inherit}
+  B.prototype.m = function () { return 3; };
+  const o = new B();`;
+  const belowInstance = functions("B.prototype = new A();");
+  const shadows = `
+  const heirs = [() => new B(), () => ({})];
+  function shadow() {
+    try { heirs[+never]()[never ? "-" : "m"] = 1; return 3; } catch (error) { return error instanceof TypeError ? 7 : error; }
+  }`;
+  const assign = "B.prototype.m = () => 7";
+  const define = (more = "") => `Object.defineProperty(B.prototype, "m", { value: () => 7, ${more} })`;
+
+  const cases: Record<string, [setup: string, change: string, guarded?: string, cached?: string]> = {
+    "an assignment": [classes, assign],
+    "a definition": [classes, define()],
+    "a definition with other attributes": [classes, define("enumerable: true")],
+    "Object.assign()": [functions(""), "Object.assign(B.prototype, ...[{ m: () => 7 }].slice(+never))"],
+    "Atomics.store()": [classes, `Atomics.store(B.prototype, "m", () => 7)`],
+    "a getter": [classes, `Object.defineProperty(B.prototype, "g", { get: () => 7 })`, "o.g", `get(o, "g")`],
+    "a getter of a field, with no guard left": [
+      `class B { x = 3; get g() { return this.x; } }
+      const o = new B(), other = Object.create(B.prototype);
+      other.x = 3;
+      Object.defineProperty(new B(), "g", { value: 1 });`,
+      `Object.defineProperty(B.prototype, "g", { get: () => 7 })`,
+      "o.g",
+      `get(other, "g")`,
+    ],
+    "a getter of a field, seen in its descriptor": [
+      `class B { x = 3; get g() { return this.x; } }
+      const o = new B(), next = () => 7;
+      Object.defineProperty(new B(), "g", { value: 1 });`,
+      `Object.defineProperty(B.prototype, "g", { get: next })`,
+      "o.g",
+      `(Object.getOwnPropertyDescriptor(B.prototype, never ? "-" : "g").get === next ? 7 : 3)`,
+    ],
+    "a method that becomes read-only": [classes + shadows, define("writable: false"), "shadow()"],
+    "the same on an instance that is a prototype": [belowInstance + shadows, define("writable: false"), "shadow()"],
+    "the same on a sealed prototype": [
+      classes + shadows + "Object.seal(B.prototype);",
+      define("writable: false"),
+      "shadow()",
+    ],
+    "a call by super": [classes, assign, "o.viaSuper()"],
+    "an inherited static method": [classes, "B.s = () => 7", "C.s()", `get(C, "s")()`],
+    "a decorated method": [decorated, "B.prototype.m = adds(7)(() => 0)"],
+    "a constructor function": [functions(""), assign],
+    "an assignment to an instance that is a prototype": [belowInstance, assign],
+    "a definition on an instance that is a prototype": [belowInstance, define()],
+  };
+
+  test.concurrent.each(Object.keys(cases))(
+    "%s",
+    async name => {
+      const [setup, change, guarded = "o.m()", cached = `get(o, "m")()`] = cases[name];
+      using dir = await dirForExecutable("threads-prototypes", {
+        "main.ts": `// @ts-nocheck
+          ${setup}
+          const never = process.argv.length > 9;
+          const isTold = process.argv[2] === "third thread";
+          const get = (object, name) => object[never ? name + "-" : name];
+          const cells = new Int32Array(new SharedArrayBuffer(8));
+          if (isTold) new Thread(() => {
+            for (let i = 0; ${cached} !== 7; i++) if (i === 200) Atomics.add(cells, 0, 1);
+            Atomics.store(cells, 1, 7);
+          });
+          function use() { return ${guarded}; }
+          const uses = [use, () => 0];
+          new Thread(() => {
+            for (let i = 0; ; i++) {
+              if (i === 200) Atomics.add(cells, 0, 1);
+              const seen = isTold ? Atomics.load(cells, 1) : ${cached};
+              const used = uses[+never]();
+              if (seen === 7) return used;
+              if (used === 7) return ${cached};
+            }
+          }).asyncJoin().then(result => { console.log(result); Atomics.store(cells, 0, 2); });
+          while (Atomics.load(cells, 0) <= +isTold) await new Promise(setImmediate);
+          if (!never) ${change};`,
+      });
+      const executable = join(String(dir), isWindows ? "main.exe" : "main");
+      expect(await run(bunExe(), "compile", join(String(dir), "main.ts"), "--outfile", executable)).toMatchObject({
+        exitCode: 0,
+      });
+      // The guards of a class end only once in a process.
+      const results = [];
+      const witnesses = Array(5).fill(["reader", "third thread"]).flat();
+      for (const witness of witnesses) results.push({ witness, ...(await run(executable, witness)) });
+      expect(results).toEqual(witnesses.map(witness => ({ witness, stdout: "7\n", stderr: "", exitCode: 0 })));
+    },
+    120_000,
+  );
+});

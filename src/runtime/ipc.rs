@@ -1116,6 +1116,10 @@ impl SendQueue {
         vm: &VirtualMachine,
         fd: Fd,
     ) -> bun_sys::Result<Attached<SendQueue>> {
+        // Like a file poll, it outlives its Thread. The child has none if the waiter thread watches it.
+        if vm.is_js_thread() {
+            bun_core::js_threads::DID_MAKE_FILE_POLL.set(true);
+        }
         let group = vm.rare_data().spawn_ipc_group(vm.uws_loop());
         let (kind, fd) = (bun_uws::SocketKind::SpawnIpc, fd.native());
         let target = bun_uws::ConnectTarget::Fd { fd, ipc: true };

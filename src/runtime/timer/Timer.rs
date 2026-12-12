@@ -4,7 +4,7 @@ use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _, js_threads};
 use bun_removable_features::removable_body_behind_value;
 use bun_uws::Loop as UwsLoop;
 
@@ -43,6 +43,9 @@ impl All {
         countdown: f64,
         warning_type: TimeoutWarning,
     ) -> JsResult<()> {
+        unsafe extern "C" {
+            safe fn Bun__Process__programListensForWarnings(global: &JSGlobalObject) -> bool;
+        }
         const SUFFIX: &str = ".\nTimeout duration was set to 1.";
 
         let warning_string = match warning_type {
@@ -80,12 +83,18 @@ impl All {
             BunString::create_atom_if_possible(<&'static str>::from(warning_type).as_bytes());
         let warning_js = warning_string.into_js(global_this)?;
         let warning_type_js = warning_type_string.into_js(global_this)?;
-        global_this.emit_warning(
-            warning_js,
-            warning_type_js,
-            JSValue::UNDEFINED,
-            JSValue::UNDEFINED,
-        )?;
+        let pair = JSValue::create_array_from_slice(global_this, &[warning_js, warning_type_js])?;
+        let emit: js_threads::PostedFunction = |global, pair| {
+            let (warning, name) = (pair.get_index(global, 0)?, pair.get_index(global, 1)?);
+            global.emit_warning(warning, name, JSValue::UNDEFINED, JSValue::UNDEFINED)
+        };
+        if !global_this.bun_vm().is_js_thread()
+            || Bun__Process__programListensForWarnings(global_this)
+        {
+            return emit(global_this, pair);
+        }
+        // The compiler counts on this to keep built-in modules off a Thread (`RunsNoLibraryOnThreads`).
+        js_threads::post_to_root(global_this, pair, emit);
         Ok(())
     }
 

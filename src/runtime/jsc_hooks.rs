@@ -779,7 +779,6 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 fn auto_tick(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
 
     // ── tick_immediate_tasks ────────────────────────────────────────────
     // After this call `immediate_tasks` reflects next-tick immediates, so
@@ -787,6 +786,7 @@ fn auto_tick(vm: &VirtualMachine) {
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
+    let loop_ = el.usockets_loop();
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -807,7 +807,7 @@ fn auto_tick(vm: &VirtualMachine) {
         // poll. The uws loop must always be polled
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
         // drain JS tasks and never touch kqueue/epoll.
-        loop_.tick_without_idle();
+        el.usockets_loop().tick_without_idle();
         // Still run the post-poll hooks.
         vm.on_after_event_loop();
         // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
@@ -818,6 +818,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
+    let loop_ = el.usockets_loop();
 
     // Call `ctx.timer.getTimeout(..)` ONLY inside
     // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
@@ -847,9 +848,9 @@ fn auto_tick(vm: &VirtualMachine) {
             let have_timeout =
                 (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+            (el.usockets_loop()).tick_with_timeout(have_timeout.then_some(&timespec), now_ns);
         } else {
-            loop_.tick_without_idle();
+            el.usockets_loop().tick_without_idle();
         }
     }
 
@@ -888,10 +889,10 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 fn auto_tick_active(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
 
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
+    let loop_ = el.usockets_loop();
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -906,6 +907,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
     let uv_idle_started = state.uv_loop.before_poll(vm);
+    let loop_ = el.usockets_loop();
 
     {
         let has_pending_immediate = has_yielded_tasks
@@ -927,10 +929,10 @@ fn auto_tick_active(vm: &VirtualMachine) {
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             let timeout = have_timeout.then_some(&timespec);
             if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, timeout)) {
-                loop_.tick_with_timeout(timeout, now_ns);
+                el.usockets_loop().tick_with_timeout(timeout, now_ns);
             }
         } else if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, Some(&timespec))) {
-            loop_.tick_without_idle();
+            el.usockets_loop().tick_without_idle();
         }
     }
 
@@ -952,7 +954,14 @@ fn print_exception(
     // (the `had_errors` save/restore lives in the low-tier caller). Route via
     // the buffered error writer; `defer writer.flush()` becomes a tail call —
     // no early returns below.
-    let writer = &mut bun_core::Output::error_writer_buffered();
+    let mut stderr = bun_core::Output::error_writer_buffered();
+    // Formatting runs getters, in which another Thread can get this native thread and its buffer.
+    let mut collected = Vec::new();
+    let writer: &mut dyn bun_io::Write = if vm_ref.is_js_thread() {
+        &mut collected
+    } else {
+        &mut stderr
+    };
 
     let global = vm_ref.global();
 
@@ -978,7 +987,10 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = writer.flush();
+    if !collected.is_empty() {
+        let _ = stderr.write_all(&collected);
+    }
+    let _ = stderr.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in
@@ -1295,6 +1307,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     abort_signal_timeout_clock,
     timers_left,
     swap_seat,
+    replace_matcher_pass,
     epoch_of_program_timers: || try_timer_all().map_or(0, timer::All::epoch_of_program_timers),
     ssl_ctx_cache_get_or_create,
     has_blob_url,
@@ -1613,7 +1626,7 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    let value = crate::webcore::body::for_printing(global, value)?;
+    let value = crate::webcore::body::for_printing(global, value);
     if let Some(response) = value.as_class_ref::<Response>() {
         let mut w = AsFmt::new(writer_);
         let result = response.write_format::<_, _, C>(formatter, &mut w);
@@ -1644,7 +1657,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast(&value).is_some() {
+    if value.is::<bun_jsc::webcore::Headers>() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1667,6 +1680,24 @@ fn console_print_runtime_object_inner<const C: bool>(
             return Ok(true);
         }
         // Spec falls through (no `return`) when `toJSON` is absent.
+    }
+    if value.is::<crate::webcore::DOMFormData>() {
+        use bun_jsc::console_object::formatter::{TagPayload, TagResult};
+        let (tag, printed, cell) = match value.get(global, "toJSON")? {
+            Some(to_json) => {
+                let json = to_json.call(global, value, &[])?;
+                (TagPayload::Object, json, bun_jsc::JSType::Object)
+            }
+            None => (
+                TagPayload::Undefined,
+                JSValue::UNDEFINED,
+                bun_jsc::JSType::Cell,
+            ),
+        };
+        let prev_quote_keys = core::mem::replace(&mut formatter.quote_keys, true);
+        let result = formatter.format::<C>(TagResult { tag, cell }, writer_, printed, global);
+        formatter.quote_keys = prev_quote_keys;
+        return result.map(|()| true);
     }
     if let Some((id, repeats)) = timeout_id_and_repeats(value) {
         formatter.add_for_new_line("Timeout(# ) ".len() + bun_core::fmt::digit_count(id));
@@ -4450,6 +4481,12 @@ pub(crate) fn parse_http_date(value: &[u8]) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn replace_matcher_pass(pass: *const ()) -> *const () {
+    try_runtime_state().map_or(ptr::null(), |state| {
+        state.matcher_pass.replace(pass.cast()).cast()
+    })
 }
 
 fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {

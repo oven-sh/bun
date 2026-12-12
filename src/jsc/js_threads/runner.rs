@@ -4,6 +4,7 @@
 //! the main thread or the Worker that started the first of them. JavaScriptCore runs many Threads
 //! on each, and runs the event loop only for one that has started something on it.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -20,13 +21,17 @@ use super::seats;
 use super::settings::SharedSettings;
 use super::{Blocking, Owner};
 use crate::cpp_task::CppTask;
-use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest, runtime_hooks};
+use crate::virtual_machine::{
+    ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine, isBunTest,
+    runtime_hooks,
+};
 use crate::webcore::DomContext;
-use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
+use crate::{ContextId, JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
 
 unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
@@ -156,6 +161,22 @@ impl VirtualMachine {
         if let Some(hooks) = runtime_hooks() {
             (hooks.send_last_messages_of_threads)(self);
         }
+    }
+
+    /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
+    pub(crate) fn is_js_thread_being_ended(&self) -> bool {
+        self.is_js_thread() && Bun__JSThreads__areTerminating(self.jsc_vm())
+    }
+
+    /// Threads share the exit code.
+    pub fn set_exit_code_unless_another_thread_exits(&self, code: u8) {
+        if let Some(group) = self.js_thread_group() {
+            let exiting = group.exiting.load(Ordering::Acquire);
+            if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
+                return;
+            }
+        }
+        self.exit_handler.exit_code.set(code);
     }
 
     /// The root is exiting and its `exit` listeners have run.
@@ -452,6 +473,10 @@ pub fn will_use_event_loop() {
     }
 }
 
+pub(crate) fn current_id(vm: &VirtualMachine) -> u64 {
+    Bun__JSThreads__currentID(vm.jsc_vm())
+}
+
 /// Lets the other Threads of this VM run meanwhile.
 pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
     crate::call_check_slow(vm.global(), || {
@@ -462,6 +487,8 @@ pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
 /// Changes when script starts something. Each count has its own bits to start from, so that two changes do not cancel out.
 // HOST_EXPORT(Bun__JSThreads__stateOfEventLoop, c)
 pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
+    // Every switch asks this, and none sets the thread-locals of an `ASTMemoryAllocator` aside.
+    debug_assert!(bun_ast::stmt::data::Store::memory_allocator().is_null());
     let event_loop = vm.event_loop();
     let (polls, refs) =
         (vm.event_loop_handle.get()).map_or((0, 0), |it| (it.poll_count(), it.active_count()));
@@ -509,27 +536,72 @@ unsafe extern "C" fn Bun__JSThreads__setThreadAside(function: *const c_void) {
 }
 
 pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
-    let flags = [
-        &vm.is_inside_deferred_task_queue,
-        &vm.suppress_microtask_drain,
-        &vm.is_handling_uncaught_exception,
-        &vm.is_in_on_resolve,
-        &vm.is_ending_js_thread,
-    ];
-    let values = flags.map(|flag| flag.take());
-    let context = vm.entered_context.take();
-    let count = vm.event_loop().entered_event_loop_count.replace(1);
-    let shell_depth = cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take());
+    let state = StateSetAside::take(vm);
     let result = f();
-    if let Some(depth) = shell_depth {
-        super::DEBUG_SHELL_DEPTH.set(depth);
-    }
-    vm.event_loop().entered_event_loop_count.set(count);
-    vm.entered_context.set(context);
-    for (flag, value) in flags.into_iter().zip(values) {
-        flag.set(value);
-    }
+    state.put_back(vm);
     result
+}
+
+/// What the running Thread has in the `VirtualMachine` that it shares with others.
+struct StateSetAside {
+    flags: [bool; 7],
+    entered_context: Option<ContextId>,
+    entered_event_loop_count: isize,
+    shell_depth: Option<usize>,
+    error_handler: UnhandledRejectionScope,
+    exception_list: Option<NonNull<ExceptionList>>,
+    matcher_pass: *const (),
+}
+
+impl StateSetAside {
+    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 7] {
+        [
+            &vm.is_inside_deferred_task_queue,
+            &vm.deferred_task_called_js,
+            &vm.suppress_microtask_drain,
+            &vm.is_handling_uncaught_exception,
+            &vm.is_in_on_resolve,
+            &vm.is_ending_js_thread,
+            &vm.had_errors,
+        ]
+    }
+
+    fn replace_matcher_pass(pass: *const ()) -> *const () {
+        runtime_hooks().map_or(pass, |it| (it.replace_matcher_pass)(pass))
+    }
+
+    fn take(vm: &VirtualMachine) -> Self {
+        Self {
+            flags: Self::flags_of(vm).map(Cell::take),
+            entered_context: vm.entered_context.take(),
+            entered_event_loop_count: vm.event_loop().entered_event_loop_count.replace(1),
+            shell_depth: cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take()),
+            error_handler: UnhandledRejectionScope {
+                ctx: vm.on_unhandled_rejection_ctx.take(),
+                on_unhandled_rejection: vm.on_unhandled_rejection.replace(on_unhandled_error),
+                count: vm.unhandled_error_counter.take(),
+            },
+            exception_list: vm.on_unhandled_rejection_exception_list.take(),
+            matcher_pass: Self::replace_matcher_pass(core::ptr::null()),
+        }
+    }
+
+    fn put_back(self, vm: &VirtualMachine) {
+        Self::replace_matcher_pass(self.matcher_pass);
+        vm.on_unhandled_rejection_exception_list
+            .set(self.exception_list);
+        self.error_handler.apply(vm);
+        if let Some(depth) = self.shell_depth {
+            super::DEBUG_SHELL_DEPTH.set(depth);
+        }
+        vm.event_loop()
+            .entered_event_loop_count
+            .set(self.entered_event_loop_count);
+        vm.entered_context.set(self.entered_context);
+        for (flag, value) in Self::flags_of(vm).into_iter().zip(self.flags) {
+            flag.set(value);
+        }
+    }
 }
 
 // HOST_EXPORT(Bun__JSThreads__runEventLoop, c)

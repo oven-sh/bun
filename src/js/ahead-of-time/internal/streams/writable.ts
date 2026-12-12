@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 87bddeb63dd5fc40b0fda16201e67f92a6f61ce923471d27de8c917055872b0c.
+// Written against that file with the SHA-256 7cc1bfc356e0c750df1aaa7028bf111c4df11a4ca8de2d6b20b279f0aa67bbce.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -28,6 +28,8 @@ type WriteCallback = import("internal/streams/state").WriteCallback;
 type AfterWriteTickInfo = import("internal/streams/state").AfterWriteTickInfo;
 
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
+const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const ObjectDefineProperties = Object.defineProperties;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const ObjectDefineProperty = Object.defineProperty;
@@ -174,7 +176,7 @@ function Writable(this: $Node.Writable, options?: $Node.WritableOptions): void {
 
   this._events ??= preallocatedEvents();
 
-  if (USES_THREADS) require("internal/threads").takeOwnership(this);
+  if (USES_THREADS) this.$owningThread = becomeOwner();
   this._writableState = new WritableState(options, this, false);
 
   if (options) {
@@ -226,7 +228,7 @@ Writable.prototype.pipe = function (this: $Node.Writable) {
 };
 
 function _write(stream: $Node.Writable, state: WritableState, chunk, encoding, cb) {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS) checkOwner(stream, "A stream");
   if (cb == null || typeof cb !== "function") {
     cb = nop;
   }
@@ -305,7 +307,7 @@ internals.writeToWritable = _write;
 internals.writingMethod = writingMethod;
 
 Writable.prototype.cork = function (this: $Node.Writable) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: WritableState = this._writableState;
 
   state[kState] |= Flag.Corked;
@@ -313,7 +315,7 @@ Writable.prototype.cork = function (this: $Node.Writable) {
 };
 
 Writable.prototype.uncork = function (this: $Node.Writable) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: WritableState = this._writableState;
 
   if (state.corked) {
@@ -425,7 +427,7 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
 }
 
 function onwrite(stream: $Node.Writable, er): void {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS) checkOwner(stream, "A stream");
   const state = stream._writableState;
 
   if ((state[kState] & Flag.ExpectWriteCb) === 0) {
@@ -639,7 +641,7 @@ Writable.prototype.end = function (
   encoding?: string | null | WriteCallback,
   cb?: WriteCallback,
 ) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: WritableState = this._writableState;
 
   if (typeof chunk === "function") {
@@ -718,7 +720,7 @@ function needFinish(state: WritableState): boolean {
 }
 
 function onFinish(stream: $Node.Writable, state: WritableState, err): void {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS) checkOwner(stream, "A stream");
   if ((state[kState] & Flag.Prefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;
@@ -966,7 +968,7 @@ internals.writableAccessors = accessors;
 
 const destroy = destroyImpl.destroy;
 Writable.prototype.destroy = function (this: $Node.Writable, err?: Error | null, cb?: WriteCallback) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: WritableState = this._writableState;
 
   // Invoke pending callbacks.

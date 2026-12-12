@@ -59,7 +59,7 @@ pub(crate) enum ModifiersOf {
     ClassMember,
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn start(&self) -> Start {
         Start {
@@ -205,11 +205,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.statement_jsdoc(statement);
         }
         match self.f.stmts.get(statement.idx()).map(|it| it.kind) {
-            // These make the file a module even as the body of an `if`, a loop, a `with` or a label. An
-            // enclosing block undoes that: see `statements_until_close_brace`.
-            Some(StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. }) => {
-                self.f.has_module_syntax = true;
-            }
             Some(StmtKind::Var(_) | StmtKind::Fn(_) | StmtKind::Class(_)) => {
                 self.f.rare_syntax |= rare::DECLARATION_AS_BODY;
                 if self.reports_like_oxc() {
@@ -311,7 +306,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         && !self.newline_before();
                 }
                 T::Interface | T::Type => return self.next_is_identifier_on_same_line(),
-                T::Defer if self.recovers() => return self.next_is_identifier_on_same_line(),
+                T::Defer | T::Source if self.recovers() => {
+                    return self.next_is_identifier_on_same_line();
+                }
                 T::Module | T::Namespace => {
                     self.next();
                     // oxc clears the await context for the declaration.
@@ -690,7 +687,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             T::Enum if self.is_flow() => self.flow_enum(start, base, flags),
             T::Enum => {
                 self.clear_await_like_oxc(flags);
-                self.enum_declaration(start, base, flags)
+                self.outside_await_names(|p| p.enum_declaration(start, base, flags))
             }
             T::Module if self.is_flow() && self.peek() == T::Dot => {
                 self.flow_declare_module_exports(start, base)
@@ -701,7 +698,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             T::Global | T::Module | T::Namespace => {
                 self.clear_await_like_oxc(flags);
-                self.module_declaration(start, base, flags)
+                self.outside_await_names(|p| p.module_declaration(start, base, flags))
             }
             T::Import => self.import_declaration_or_import_equals(start, base, flags),
             T::Export => {
@@ -1234,6 +1231,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn module_declaration(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
         let flags = self.ambient() | flags & Flags::EXPORT;
         let (name, name_pos, specifies_module);
+        let mut attributes = TypeNodeId::NONE;
         match self.token() {
             // `parseAmbientExternalModuleDeclaration`
             T::Global => {
@@ -1266,6 +1264,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 (name, name_pos) = (ModuleName::String(self.lx.atom), self.pos());
                 specifies_module = false;
                 self.next_after_string();
+                if self.token() == T::With && !self.is_ecmascript {
+                    self.next();
+                    attributes = self.type_literal();
+                }
             }
         }
         let (body, has_body) = match self.token() {
@@ -1279,6 +1281,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             name,
             name_pos,
             flags,
+            attributes,
             body,
             has_body,
             specifies_module,
@@ -1338,6 +1341,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             name: ModuleName::Ident(name),
             name_pos,
             flags,
+            attributes: TypeNodeId::NONE,
             body,
             has_body: true,
             specifies_module,
@@ -1373,6 +1377,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         // namespace as a top-level `await`.
         let saved = match self.has_context(ctx::TOP_LEVEL) {
             true if self.options.dialect.oxc && self.has_context(ctx::AWAIT) => self.context,
+            // TypeScript reparses a namespace in the module's await context.
+            true if !self.first_parse_is_off() => {
+                self.enter_context(0, ctx::TOP_LEVEL | self.cleared_in_types & !ctx::AWAIT)
+            }
             true => self.enter_context(0, ctx::TOP_LEVEL | self.cleared_in_types),
             false => self.context,
         };
@@ -1387,8 +1395,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(always)]
     pub(crate) fn statements_until_close_brace(&mut self, prologue: Prologue) -> IdList<StmtId> {
         let base = self.s.ids.len();
-        // Only a top-level statement makes the file a module.
-        let was_module = self.f.has_module_syntax;
         let lists = self.enter_list(ListKind::BlockStatements);
         let reparsed = self.jsdoc.reparsed.len();
         let strays = self.s.stray_decorators.len();
@@ -1412,7 +1418,6 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.push_statement(statement);
         }
         self.leave_list(lists);
-        self.f.has_module_syntax = was_module;
         self.take_ids(base)
     }
 
@@ -1669,6 +1674,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     false => start.pos,
                 };
                 self.note_identifier(label, at);
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 label
             }
@@ -1897,6 +1905,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.next();
             let body = self.embedded_statement();
             self.f.rare_syntax |= rare::ODD_JUMP;
+            return self.add_stmt(StmtKind::Labeled { label, body }, start, Span::EMPTY);
+        }
+        // The missing name is a label.
+        if self.token() == T::Colon && self.recovers() && self.pos() == start.pos {
+            self.next();
+            let body = self.embedded_statement();
+            let label = known::empty;
             return self.add_stmt(StmtKind::Labeled { label, body }, start, Span::EMPTY);
         }
         // `parseSemicolon`

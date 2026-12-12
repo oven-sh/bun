@@ -1726,7 +1726,7 @@ test.concurrent("an index signature without a type", async () => {
   expect(result).toEqual({
     errors: [
       "a.ts(2,20): error TS2370: A rest parameter must be of an array type.",
-      "a.ts(2,28): error TS1021: An index signature must have a type annotation.",
+      "a.ts(2,28): error TS7062: Index signature, which lacks type annotation, implicitly has an 'any' type.",
     ],
     exitCode: 1,
   });
@@ -2393,6 +2393,79 @@ export type Nat = number & { n | n >= 0 };
         "a.ts(3,1): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
         "a.ts(4,14): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
         "a.ts(5,22): error TS100819: Conditions can only be checked with 'strictNullChecks'.",
+      ]
+    `);
+  });
+
+  test("an incremental check looks at what another file's functions return", async () => {
+    using dir = project({
+      "a.ts": `import { last } from "./b";
+function take(n: number & { n | n >= 0 }) { return n; }
+take(last(2));
+`,
+      "b.ts": "export function last(n: number): number { return 1; }\n",
+    });
+    const cmd = [bunExe(), "check", "--incremental"];
+    expect(await run(String(dir), cmd)).toMatchObject({ exitCode: 0 });
+    await Bun.write(join(String(dir), "b.ts"), "export function last(n: number): number { return -1; }\n");
+    const { stdout, exitCode } = await run(String(dir), cmd);
+    expect(stdout).toContain("a.ts(3,1): error TS100815: 'n >= 0' is false for take(-1).");
+    expect(exitCode).toBe(1);
+  });
+
+  test("a program with many files has the errors of those that nothing imports", async () => {
+    // Without the filler, the files would be parsed in full right away.
+    const filler = Buffer.alloc(1200, "// Sorted by name.\n").toString();
+    const leaf = (text: string) => `import { a } from "./lib";\n${text}\nexport const b = () => a;\n${filler}`;
+    const many: Record<string, string> = { "lib.ts": "export const a = 1;\n" };
+    // `MIN_ROOTS_TO_SPARE_TREES`
+    for (let i = 0; i < 2000; i++) many[`many/${i}.ts`] = "export {};\n";
+    const programs = {
+      condition: `function take(n: number & { n /* a number */ | n >= 0 }) { return n; } take(-5);`,
+      throws: `function fail(): number throws(never) { throw new Error(/\\//g.source); } fail();`,
+      origin: `origin user > guest\ndeclare const g: string by guest; const u: string by user = g; u;`,
+      needs: `declare function post(): void needs Ready; post();`,
+    };
+    using dir = project(many);
+    const errors: Record<string, string[]> = {};
+    for (const [name, text] of Object.entries(programs)) {
+      await Bun.write(join(String(dir), "leaf.ts"), leaf(text));
+      const { stdout } = await run(String(dir), [bunExe(), "check"]);
+      errors[name] = stdout.split("\n").filter(line => line.includes("): error "));
+    }
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        "condition": [
+          "leaf.ts(2,72): error TS100815: 'n >= 0' is false for take(-5).",
+        ],
+        "needs": [
+          "leaf.ts(2,44): error TS100803: 'post' needs 'Ready', and nothing gives it before this call: post.",
+        ],
+        "origin": [
+          "leaf.ts(3,61): error TS100800: 'string by guest' is not assignable to 'string by user'.",
+        ],
+        "throws": [
+          "leaf.ts(2,41): error TS100804: This can throw out of a function that 'throws never'.",
+        ],
+      }
+    `);
+  });
+
+  test("noUnusedParameters counts what a qualifier names", async () => {
+    const { errors } = await check(
+      {
+        "a.ts": `export function own(n: number & { n | n >= 0 }) { return 1; }
+export function other(n: number, m: number & { m | m >= n }) { return m; }
+export declare function open(id: string): void gives Open(id);
+export function property(length: number, s: string & { s | s.length > 0 }) { return s; }
+`,
+      },
+      { noUnusedParameters: true },
+    );
+    expect(errors.filter(line => line.includes("TS6133"))).toMatchInlineSnapshot(`
+      [
+        "a.ts(1,21): error TS6133: 'n' is declared but its value is never read.",
+        "a.ts(4,26): error TS6133: 'length' is declared but its value is never read.",
       ]
     `);
   });

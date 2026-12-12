@@ -24,7 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <mimalloc.h>
+#include "bun_malloc.h"
 #ifndef WIN32
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 #include <linux/errqueue.h>
 #include <linux/sockios.h>
+#include <sys/mman.h>
 #endif
 
 #if __has_include("wtf/Platform.h")
@@ -83,6 +84,39 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
+void us_internal_loop_scratch_did_grow(struct us_loop_t *loop) {
+#ifdef __linux__
+    loop->data.scratch_trim_ns = (long long) us_internal_monotonic_ns() + 1000000000LL;
+    loop->data.scratch_has_grown = 1;
+#else
+    (void) loop;
+#endif
+}
+
+void us_internal_discard_grown_scratch(char *buffer) {
+#ifdef __linux__
+    const uintptr_t page_mask = (uintptr_t) sysconf(_SC_PAGESIZE) - 1;
+    const uintptr_t data = (uintptr_t) buffer + LIBUS_RECV_BUFFER_PADDING;
+    const uintptr_t start = (data + LIBUS_SCRATCH_KEPT_LENGTH + page_mask) & ~page_mask;
+    const uintptr_t end = (data + LIBUS_RECV_BUFFER_LENGTH) & ~page_mask;
+    madvise((void *) start, end - start, MADV_DONTNEED);
+#else
+    (void) buffer;
+#endif
+}
+
+static void us_internal_trim_scratch(struct us_loop_t *loop) {
+    loop->data.scratch_trim_ns = 0;
+    if (!loop->data.scratch_has_grown) {
+        return;
+    }
+    loop->data.scratch_has_grown = 0;
+    us_internal_discard_grown_scratch(loop->data.recv_buf);
+    if (loop->data.ssl_data && !us_internal_ssl_trim_scratch(loop)) {
+        us_internal_loop_scratch_did_grow(loop);
+    }
+}
+
 #ifndef _WIN32
 /* More than a stray CRLF or HTTP/2 frame is an upload, which is what lingering is for. */
 static int us_internal_lingers_idly(struct us_socket_t *s) {
@@ -90,7 +124,7 @@ static int us_internal_lingers_idly(struct us_socket_t *s) {
 }
 
 /* Whether a reset would cut off what the kernel has yet to send. Elsewhere that can't be told from what a vanished peer never acknowledges. */
-static int us_internal_has_unsent_bytes(struct us_socket_t *s) {
+int us_internal_has_unsent_bytes(struct us_socket_t *s) {
     int unsent = 0;
 #ifdef __linux__
     ioctl(us_poll_fd(&s->p), SIOCOUTQNSD, &unsent);
@@ -177,11 +211,13 @@ static void us_internal_accept_retry_if_due(struct us_loop_t *loop) {
 }
 #endif
 
-/* The soonest of the sweep, staggered-connect and accept-retry deadlines, or -1. */
+/* The soonest of the sweep, staggered-connect, accept-retry and scratch deadlines, or -1. */
 static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
     long long next = loop->data.sweep_next_tick_ns;
     long long connect = loop->data.connect_next_tick_ns;
     if (connect >= 0 && (next < 0 || connect < next)) next = connect;
+    long long trim = loop->data.scratch_trim_ns;
+    if (trim && (next < 0 || trim < next)) next = trim;
     long long retry = loop->data.accept_retry_ns;
     if (UNLIKELY(retry) && (next < 0 || retry < next)) next = retry;
     return next;
@@ -208,6 +244,9 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
         return;
     }
     long long now = (long long) us_internal_monotonic_ns();
+    if (loop->data.scratch_trim_ns && now >= loop->data.scratch_trim_ns) {
+        us_internal_trim_scratch(loop);
+    }
     if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
         us_internal_connect_sweep(loop);
     }
@@ -229,7 +268,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.sweep_next_tick_ns = -1;
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
-    loop->data.recv_buf = us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
     loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
     /* Every read on this loop writes into recv_buf; a NULL here makes each one
      * fail with EFAULT for the life of the process. */
@@ -1014,6 +1053,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     #endif
 
                     if (length > 0) {
+                        if (length > LIBUS_SCRATCH_KEPT_LENGTH) {
+                            us_internal_loop_scratch_did_grow(loop);
+                        }
                         if (UNLIKELY(s->lingering) && (s->lingered_bytes += length) >= LIBUS_LINGER_MAX_BYTES) {
                             us_socket_pause(s);
                         }
@@ -1305,6 +1347,10 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     bsd_udp_setup_recvbuf(&recvbuf, u->loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
                     int npackets = bsd_recvmmsg(us_poll_fd(p), &recvbuf, MSG_DONTWAIT, u->shared_fd ? 1 : LIBUS_UDP_RECV_COUNT);
                     if (npackets > 0) {
+                        /* Each packet has a slot of its own. */
+                        if (npackets > 1 || bsd_udp_packet_buffer_payload_length(&recvbuf, 0) > LIBUS_SCRATCH_KEPT_LENGTH) {
+                            us_internal_loop_scratch_did_grow(u->loop);
+                        }
                         u->on_data(u, &recvbuf, npackets);
                     } else {
                         if (npackets == LIBUS_SOCKET_ERROR) {

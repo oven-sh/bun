@@ -117,9 +117,8 @@ impl<'p> UnionMembers<'p> {
 /// Result of `add_member`.
 #[derive(Copy, Clone)]
 struct MemberLookup<'p> {
-    holder: PropertyHolder<'p>,
-    /// True if `non_cacheable_mark` didn't change while `holder` was computed, so `holder` is safe to cache.
-    is_holder_final: bool,
+    /// `None` unless it's safe to cache: `non_cacheable_mark` didn't change while it was computed.
+    holder: Option<PropertyHolder<'p>>,
     /// `Some` if the member doesn't have the property. The pair is the member's contribution and a flag that is true if
     /// the contribution is safe to cache too.
     missing: Option<(Missing, bool)>,
@@ -152,7 +151,7 @@ struct UnionPropertyBuilder<'p, 's> {
     /// Everything in `symbols`, plus the symbols added after it filled up.
     more_symbols: FxHashSet<(*const Prop<'p>, MapperId)>,
     /// `indexTypes`. It's only passed to `getUnionType`, so duplicates are dropped.
-    index_types: SmallVec<[TypeId; 4]>,
+    index_types: OrderedSet<TypeId>,
     merged_instantiations: bool,
     flags: PropFlags,
     is_public: bool,
@@ -167,7 +166,7 @@ impl<'p, 's> UnionPropertyBuilder<'p, 's> {
             prop_hashes: FxHashSet::default(),
             symbols: SmallVec::new(),
             more_symbols: FxHashSet::default(),
-            index_types: SmallVec::new(),
+            index_types: OrderedSet::default(),
             merged_instantiations: false,
             flags: PropFlags::empty(),
             is_public: false,
@@ -221,9 +220,7 @@ impl<'p, 's> UnionPropertyBuilder<'p, 's> {
 
     fn add_index_type(&mut self, ty: TypeId) {
         self.flags |= PropFlags::WRITE_PARTIAL;
-        if !self.index_types.contains(&ty) {
-            self.index_types.push(ty);
-        }
+        self.index_types.insert(ty);
     }
 }
 
@@ -366,15 +363,13 @@ impl<'p, 's> Checker<'p, 's> {
         let (before, after) = parts.split_at(loss.at);
         let copy = |part: &Prop| part.clone_in(self.arena);
         let all = before.iter().map(copy).chain(after[1..].iter().map(copy));
-        let mut result = Prop {
+        Some(Prop {
             name,
             flags: so_far.flags,
             source: PropSource::Intersected(union, self.list_of(all)),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
-        };
-        self.set_modifiers_of_value_declaration(&mut result);
-        Some(result)
+        })
     }
 
     /// The property `name` of a union that has grown by a member (`Growth`), made of that property of the union it has grown
@@ -449,15 +444,13 @@ impl<'p, 's> Checker<'p, 's> {
         let all = (before.iter().map(copy))
             .chain([added])
             .chain(after.iter().map(copy));
-        let mut result = Prop {
+        Some(Prop {
             name,
             flags,
             source: PropSource::Intersected(union, self.list_of(all)),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
-        };
-        self.set_modifiers_of_value_declaration(&mut result);
-        Some(result)
+        })
     }
 
     /// True if a full lookup would match the cached facts, given the computations currently in progress.
@@ -465,9 +458,7 @@ impl<'p, 's> Checker<'p, 's> {
         // Looking a name up in an intersection that is being reduced creates its properties a second time. See
         // `reduce_apparent_type_of_intersection_in_progress`.
         let mut being_reduced = self.never_in_progress.iter();
-        // While `unresolved_members` is non-empty, `members` omits a type reference's inherited members.
-        self.unresolved_members.is_empty()
-            && !being_reduced.any(|&ty| self.task_facts.has(ty, task_fact::IS_IN_MEMBER_FACTS))
+        !being_reduced.any(|&ty| self.task_facts.has(ty, task_fact::IS_IN_MEMBER_FACTS))
     }
 
     /// True if a member's `Missing` value for this name can be reused for other names. Object types must never inherit
@@ -646,7 +637,7 @@ impl<'p, 's> Checker<'p, 's> {
         current: TypeId,
         lookup: MemberLookup<'p>,
     ) -> Option<MemberFacts<'p>> {
-        let PropertyHolder::Members(apparent, members) = lookup.holder else {
+        let Some(PropertyHolder::Members(apparent, members)) = lookup.holder else {
             return None;
         };
         // The kinds that `known_apparent_type` and `known_reduced_type` support. Any other kind's apparent type is
@@ -655,7 +646,7 @@ impl<'p, 's> Checker<'p, 's> {
             let data = self.data(ty);
             self.is_plain_object_type(ty) || matches!(data, TypeData::Intersection(_))
         };
-        if !lookup.is_holder_final || !is_covered(current) || self.is_deferred(current) {
+        if !is_covered(current) || self.is_deferred(current) {
             return None;
         }
         let t = self.known_apparent_type(current)?;
@@ -740,6 +731,16 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(t) || t.is_never() || self.is_apparent_type_of_intersection_never(t) {
             return None;
         }
+        // `getPropertyOfTypeEx`: a member whose own members are being resolved is asked for what it declares first.
+        if self.is_resolving_object_type(t)
+            && let Some((prop, mapper)) = self.declared_property_of_resolving_type(t, walk.name)
+        {
+            self.add_member_property(builder, t, (std::ptr::from_ref(prop), prop), mapper);
+            return Some(MemberLookup {
+                holder: None,
+                missing: None,
+            });
+        }
         let holder = self.apparent_type_or_type_variable(current, t);
         let holder = self.property_holder_of_member(holder, self.union_members.is_listing);
         let is_holder_final = self.non_cacheable_mark() == before;
@@ -757,8 +758,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         Some(MemberLookup {
-            holder,
-            is_holder_final,
+            holder: is_holder_final.then_some(holder),
             missing,
         })
     }
@@ -835,6 +835,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if an index signature of a member with apparent type `t` provides the union's property `name`, which the
+    /// member doesn't have.
+    pub(super) fn has_index_signature_for_missing(&mut self, t: TypeId, name: Atom) -> bool {
+        let is_late_bound = self.atoms().is_symbol_name(name);
+        let missing = self.missing_from_member(t, name, is_late_bound);
+        matches!(missing, Missing::IndexSignature { .. })
+    }
+
     /// The rest of `createUnionOrIntersectionProperty`, after its first loop.
     fn finish_union_property(
         &mut self,
@@ -858,7 +866,11 @@ impl<'p, 's> Checker<'p, 's> {
         if prop_set.is_empty()
             || (prop_set.len() > 1 || is_partial)
                 && flags.intersects(access)
-                && !(prop_set.len() > 1 && Self::has_common_declaration(&prop_set, self.arena))
+                && !(prop_set.len() > 1
+                    && Self::has_common_declaration(
+                        &prop_set.iter().collect::<SmallVec<[&Prop; 4]>>(),
+                        self.arena,
+                    ))
         {
             return None;
         }
@@ -881,6 +893,14 @@ impl<'p, 's> Checker<'p, 's> {
             self.type_and_write_type_of_prop(prop);
         }
         flags |= self.non_uniform_and_literal(&prop_set);
+        let optionality = PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY;
+        if flags.contains(PropFlags::OPTIONAL)
+            && prop_set
+                .iter()
+                .all(|prop| prop.flags & optionality != PropFlags::OPTIONAL)
+        {
+            flags |= PropFlags::WITHOUT_OPTIONALITY;
+        }
         // `links.nameType`
         if self.is_numeric_name(name)
             && self
@@ -889,31 +909,31 @@ impl<'p, 's> Checker<'p, 's> {
         {
             flags |= PropFlags::STRING_NAME;
         }
-        // `getDeclarationModifierFlagsFromSymbol`: private if any is private, else public if any is public, else
-        // protected.
-        if flags.contains(PropFlags::PRIVATE) || is_public {
-            flags.remove(PropFlags::PROTECTED);
+        // `getDeclarationModifierFlagsFromSymbol`: public if any is public, else protected if any is protected, else
+        // private.
+        if is_public {
+            flags.remove(access);
+        } else if flags.contains(PropFlags::PROTECTED) {
+            flags.remove(PropFlags::PRIVATE);
         }
-        prop_set.extend(index_types.into_iter().map(|t| Prop {
+        prop_set.extend(index_types.into_keys().into_iter().map(|t| Prop {
             name,
             flags: PropFlags::WRITE_PARTIAL,
             source: PropSource::Type(t),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
         }));
-        let mut result = Prop {
+        Some(Prop {
             name,
             flags,
             source: PropSource::Intersected(containing_type, self.list_of(prop_set)),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
-        };
-        self.set_modifiers_of_value_declaration(&mut result);
-        Some(result)
+        })
     }
 
     /// `compareProperties(sourceProp, targetProp, compareTypesEqual)`
-    fn compare_properties(&mut self, source: &Prop<'s>, target: &Prop<'s>) -> bool {
+    pub(super) fn compare_properties(&mut self, source: &Prop, target: &Prop) -> bool {
         if source == target {
             return true;
         }
@@ -942,8 +962,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `hasCommonDeclaration`
-    fn has_common_declaration(props: &[Prop], arena: &'s Arena) -> bool {
-        let mut common = Self::declared_properties(&[&props[0]], arena);
+    pub(super) fn has_common_declaration(props: &[&Prop], arena: &'s Arena) -> bool {
+        let mut common = Self::declared_properties(&[props[0]], arena);
         for prop in &props[1..] {
             let other = Self::declared_properties(&[prop], arena);
             common.retain(|declared| other.iter().any(|it| it.source == declared.source));

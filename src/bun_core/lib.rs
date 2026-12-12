@@ -1,7 +1,6 @@
 #![feature(adt_const_params, allocator_ext, ascii_char)]
 #![feature(core_io, core_io_borrowed_buf, vec_split_at_spare)]
 #![feature(thread_local)] // bare `__thread` slot for `thread_id::current()` cache
-#![feature(freeze)] // `impl_field_parent!`'s `shared` arm rejects `Freeze` children at compile time
 #![allow(non_snake_case)]
 // bun_core is the T0 foundation crate that bun_threading, bun_sys, and
 // bun_collections depend on; importing any of them to satisfy the disallowed-*
@@ -21,6 +20,8 @@ pub mod ci_info;
 pub mod comptime_string_map;
 pub mod error;
 pub mod hint;
+mod racy_bytes;
+pub use racy_bytes::RacyBytes;
 pub mod result;
 pub mod round_trip;
 pub mod scoped;
@@ -28,6 +29,7 @@ pub mod scoped;
 pub mod signal;
 pub mod thread_id;
 pub mod tty;
+pub mod unfinished_file;
 pub mod util;
 pub use atomic_cell::{Atom, AtomicCell, ThreadCell};
 pub use c_str_list::{CStrList, CStrRef, CStringList};
@@ -58,13 +60,15 @@ pub mod wtf;
 // `bun_core ↔ bun_string` dep cycle. The `bun_string` crate is now a
 // one-line re-export shim over this module.
 // ──────────────────────────────────────────────────────────────────────────
+pub mod idna;
 pub mod ip_address;
 pub mod string;
 pub use ::bstr::{BStr, BString, ByteSlice};
 pub use string::string_joiner::StringJoiner;
 pub use string::{
-    EncodedSlice, HashedString, MutableString, NodeEncoding, String, StringBuilder, StringOrView,
-    StringView, Utf8Bytes, Utf8WithString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct,
+    EncodedSlice, HashedString, MutableString, NodeEncoding, SharedString, String, StringBuilder,
+    StringOrView, StringView, Utf8Bytes, Utf8WithString, WTFStringImpl, WTFStringImplExt,
+    WTFStringImplStruct,
 };
 pub use string::{
     STRING_ALLOCATION_LIMIT, escape_reg_exp, identifier, lexer, lexer_tables, parse_double,
@@ -271,6 +275,14 @@ pub mod vec {
         let zeroed = Box::<[T]>::try_new_zeroed_slice(len).map_err(|_| bun_alloc::AllocError)?;
         // SAFETY: `T: Zeroable` asserts the all-zero bit pattern is a valid `T`.
         Ok(unsafe { zeroed.assume_init() }.into_vec())
+    }
+
+    /// Zeros, for what holds input: see [`bun_alloc::ApartBox`].
+    pub fn try_apart_zeroed<T: bun_pod::Zeroable>()
+    -> Result<bun_alloc::ApartBox<T>, bun_alloc::AllocError> {
+        let zeroed = bun_alloc::try_apart_zeroed::<T>().ok_or(bun_alloc::AllocError)?;
+        // SAFETY: as above.
+        Ok(unsafe { zeroed.assume_init() })
     }
 
     /// Extend `v` by `n` `T::default()` elements and return a mutable slice
@@ -539,8 +551,6 @@ pub use util::*;
 ///     **not** [`Freeze`](core::marker::Freeze): rustc passes a `&F` to a
 ///     `Freeze` `F` as `noalias readonly`, so a store through anything derived
 ///     from it is UB that release builds do exploit — the store is deleted.
-///     Use [`impl_field_parent!`]'s `shared` arm instead of open-coding this
-///     case; it rejects `Freeze` children at compile time.
 #[inline(always)]
 pub const unsafe fn container_of<P, F>(field: *const F, offset: usize) -> *mut P {
     // SAFETY: per fn contract — `field` is interior to a `P`; `byte_sub`
@@ -591,166 +601,6 @@ macro_rules! from_field_ptr {
     ($Parent:ty, $field:ident, $ptr:expr $(,)?) => {
         $crate::container_of::<$Parent, _>($ptr, ::core::mem::offset_of!($Parent, $field))
     };
-}
-
-/// Stamp container-of-style back-reference accessors on a child type that
-/// is **only ever constructed as the `$field` field of `$Parent`** (a port of
-/// Zig's `@fieldParentPtr`).
-///
-/// ```ignore
-/// bun_core::impl_field_parent! { CapturedWriter => PipeReader.captured_writer;
-///     fn parent;             // (&mut self) -> &PipeReader
-///     fn mut parent_mut;     // (&mut self) -> *mut PipeReader
-/// }
-/// bun_core::impl_field_parent! { FileReader => Source.context;
-///     pub fn shared parent_const; // (&self) -> &Source     — only compiles while FileReader: !Freeze
-///     pub fn raw parent;          // (&self) -> *mut Source — same check
-/// }
-/// ```
-///
-/// Any subset of the four arms, in any order.
-///
-/// ## Why the receivers are what they are
-///
-/// The parent pointer is computed from `self`, so it is only as capable as
-/// the reference it came from:
-///
-/// - From `&mut self` (the plain and `mut` arms) the whole parent may be read
-///   and written for as long as that `&mut self` is usable. Under Tree Borrows
-///   the locations outside `self` are initialised lazily for the `&mut`'s tag,
-///   and LLVM sees the parent pointer as *based on* the argument, so parent
-///   code that comes back and touches `self`'s bytes (through a `JsCell`, say)
-///   is correctly treated as aliasing. This is what makes the container-of
-///   form preferable to a stored back-pointer for `&mut self` methods: a
-///   pointer loaded from a field is *not* based on the argument, and `&mut
-///   self` is `noalias`.
-/// - From `&self` (the `shared` and `raw` arms) the parent may be read and
-///   written only because `$Child` is not [`Freeze`](core::marker::Freeze).
-///   For a `Freeze` child rustc passes `&self` as `noalias readonly` and LLVM
-///   deletes stores made through anything derived from it — refcount bumps,
-///   flag sets — depending purely on inlining. Both arms therefore fail to
-///   compile for a `Freeze` `$Child`. If that assertion fires, do not add a
-///   `Cell` to placate it: move the methods that need the parent onto
-///   `&$Parent`, or take `&mut self`. `shared` gives `&$Parent` (so only its
-///   interior-mutable fields are writable); `raw` gives the pointer for
-///   `&self` methods that must call `&mut $Parent` methods or set plain
-///   fields, under the usual no-other-live-reference rule.
-///
-/// No arm hands out `&mut $Parent`: `self` is inside it, so that would be two
-/// live `&mut` to the same bytes. The pointer-returning arms are dereferenced
-/// at the point of use.
-///
-/// None of this is defined under Stacked Borrows, which is why
-/// `scripts/rust-miri.ts` runs Tree Borrows; `bun_ptr`'s tests exercise both
-/// arms under Miri.
-///
-/// # Safety
-/// Expanding this macro asserts that **every** `$Child` instance lives at
-/// `$Parent.$field` for its entire lifetime. If `$Child` can exist
-/// standalone, the generated accessors are unsound; keep a hand-rolled
-/// `unsafe fn(*mut $Child) -> *mut $Parent` over [`from_field_ptr!`] instead.
-#[macro_export]
-macro_rules! impl_field_parent {
-    ($Child:ty => $Parent:ident . $field:ident ; $($arms:tt)+) => {
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($arms)+);
-    };
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident]) => {};
-    // (&mut self) -> *mut $Parent
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn mut $name:ident ; $($rest:tt)*) => {
-        impl $Child {
-            #[inline]
-            $v fn $name(&mut self) -> *mut $Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`.
-                unsafe { $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-    // (&self) -> &$Parent, `$Child: !Freeze` enforced
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn shared $name:ident ; $($rest:tt)*) => {
-        $crate::assert_not_freeze!($Child, $Parent);
-        impl $Child {
-            #[inline]
-            $v fn $name(&self) -> &$Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`; the
-                // assertion above guarantees `&self` carries no `readonly`.
-                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self)) }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-    // (&self) -> *mut $Parent, `$Child: !Freeze` enforced. For `&self`
-    // methods that must reach non-cell parent state (`&mut $Parent` methods,
-    // plain fields): going through the `shared` arm's `&$Parent` first would
-    // freeze those bytes, so this hands back the pointer underived.
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn raw $name:ident ; $($rest:tt)*) => {
-        $crate::assert_not_freeze!($Child, $Parent);
-        impl $Child {
-            #[inline]
-            $v fn $name(&self) -> *mut $Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`.
-                unsafe {
-                    $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_ref(self).cast_mut())
-                }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-    // (&mut self) -> &$Parent
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn $name:ident ; $($rest:tt)*) => {
-        impl $Child {
-            #[inline]
-            $v fn $name(&mut self) -> &$Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`; the
-                // returned borrow keeps `self` mutably borrowed, so no `&mut`
-                // to any part of `$Parent` is usable while it lives.
-                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-}
-
-/// Compile-time `assert!($Child: !Freeze)`, for code that reaches a parent
-/// through a pointer derived from `&$Child` (see [`container_of`]). rustc
-/// passes a `&T` to a [`Freeze`](core::marker::Freeze) `T` as `noalias
-/// readonly`, so any store through such a pointer is deleted in release
-/// builds; this turns "someone removed the last `Cell` from `$Child`" into a
-/// build error at the site that depends on it instead of a heap corruption.
-#[macro_export]
-macro_rules! assert_not_freeze {
-    ($Child:ty, $Parent:ty $(,)?) => {
-        const _: () = {
-            #[allow(unused_imports)]
-            use $crate::__NotFreeze as _;
-            ::core::assert!(
-                !<$crate::__IsFreeze<$Child>>::IS_FREEZE,
-                concat!(
-                    "`",
-                    stringify!($Child),
-                    "` is Freeze, so `&self` is passed `noalias readonly` ",
-                    "and writes to `",
-                    stringify!($Parent),
-                    "` through a pointer derived from it ",
-                    "would be miscompiled. Put the methods that need the parent on `&",
-                    stringify!($Parent),
-                    "` instead, or derive the pointer from `&mut self`."
-                ),
-            );
-        };
-    };
-}
-
-#[doc(hidden)]
-pub struct __IsFreeze<T: ?Sized>(core::marker::PhantomData<T>);
-#[doc(hidden)]
-pub trait __NotFreeze {
-    const IS_FREEZE: bool = false;
-}
-impl<T: ?Sized> __NotFreeze for __IsFreeze<T> {}
-impl<T: ?Sized + core::marker::Freeze> __IsFreeze<T> {
-    // Inherent consts shadow trait consts, so this wins exactly when `T: Freeze`.
-    pub const IS_FREEZE: bool = true;
 }
 
 // ─── IntrusiveField<F> ──────────────────────────────────────────────────────
@@ -1005,7 +855,7 @@ pub mod time {
     // Defined in `util::time`; re-exported so `bun_core::time::*` resolves uniformly.
     pub use crate::util::time::{
         MS_PER_DAY, MS_PER_S, NS_PER_DAY, NS_PER_HOUR, NS_PER_MIN, NS_PER_MS, NS_PER_S, NS_PER_US,
-        NS_PER_WEEK, S_PER_DAY, US_PER_MS, US_PER_S, milli_timestamp,
+        NS_PER_WEEK, S_PER_DAY, US_PER_MS, US_PER_S, civil_from_days, milli_timestamp,
         milli_timestamp_allow_mocked_time, nano_timestamp, timestamp,
     };
 
@@ -1282,7 +1132,7 @@ pub(crate) mod strings_impl {
     // collections::Vec<u8> can call it without depending on bun_string.
     // Allocator params dropped per PORTING.md §Allocators.
     // ──────────────────────────────────────────────────────────────────────
-    use crate::vec::BorrowedBuf;
+    use crate::vec::{BorrowedBuf, BorrowedCursor};
     use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
     #[inline]
@@ -1293,9 +1143,25 @@ pub(crate) mod strings_impl {
         // vtable load + indirect call) → impl; on the `path.dirname` micro the
         // 2-hop dispatch was ~60% of the SIMD work for 14-byte inputs.
         if slice.len() <= 32 {
-            return slice.iter().all(|&b| b < 0x80);
+            return is_all_ascii_in_words(slice);
         }
         simdutf::validate::ascii(slice)
+    }
+
+    /// For short slices.
+    #[inline]
+    fn is_all_ascii_in_words(slice: &[u8]) -> bool {
+        if let Some(last) = slice.last_chunk() {
+            let (words, _) = slice.as_chunks();
+            let bits = words.iter().fold(u64::from_ne_bytes(*last), |bits, word| {
+                bits | u64::from_ne_bytes(*word)
+            });
+            return bits & 0x8080_8080_8080_8080 == 0;
+        }
+        if let (Some(first), Some(last)) = (slice.first_chunk(), slice.last_chunk()) {
+            return (u32::from_ne_bytes(*first) | u32::from_ne_bytes(*last)) & 0x8080_8080 == 0;
+        }
+        slice.iter().fold(0, |bits, byte| bits | byte) < 0x80
     }
 
     /// Byte index of the first non-ASCII byte, or None if all-ASCII.
@@ -1431,7 +1297,7 @@ pub(crate) mod strings_impl {
         [0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]
     }
 
-    fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
+    pub(crate) fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
         list.reserve(latin1.utf8_len());
         crate::vec::append_with(list, usize::MAX, |out| {
             simdutf::convert::latin1::to::utf8(latin1, out)
@@ -1599,7 +1465,22 @@ pub(crate) mod strings_impl {
         &utf16[..utf16.len().min(buf.len() + 1)]
     }
 
-    pub fn copy_utf16_into_utf8_with_utf8_len(
+    /// All of `utf16`. Unpaired surrogates become U+FFFD. Aborts if `to` has no room.
+    pub fn write_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, utf16: WithUtf8Len<'_, u16>) {
+        if simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
+        {
+            return;
+        }
+        let (mut rest, mut bytes) = (utf16.slice(), [0; 4]);
+        while !rest.is_empty() {
+            let (code_point, units) = decode_utf16_with_fffd(rest);
+            let length = encode_wtf8_rune(&mut bytes, code_point);
+            to.append(&bytes[..length]);
+            rest = &rest[units as usize..];
+        }
+    }
+
+    fn copy_utf16_into_utf8_with_utf8_len(
         buf: &mut [u8],
         input: WithUtf8Len<'_, u16>,
     ) -> EncodeIntoResult {
@@ -1626,12 +1507,16 @@ pub(crate) mod strings_impl {
         let mut tmp = [0u8; 4];
         while read < utf16.len() {
             let (cp, adv) = decode_utf16_with_fffd(&utf16[read..]);
-            let n = encode_wtf8_rune(&mut tmp, cp);
-            if written + n > buf.len() {
-                break;
+            if let Some(to) = buf[written..].first_chunk_mut() {
+                written += encode_wtf8_rune(to, cp);
+            } else {
+                let n = encode_wtf8_rune(&mut tmp, cp);
+                if written + n > buf.len() {
+                    break;
+                }
+                buf[written..written + n].copy_from_slice(&tmp[..n]);
+                written += n;
             }
-            buf[written..written + n].copy_from_slice(&tmp[..n]);
-            written += n;
             read += adv as usize;
         }
         EncodeIntoResult { read, written }
@@ -1658,7 +1543,7 @@ pub(crate) mod strings_impl {
                 };
             }
         }
-        copy_latin1_into_utf8_stop_on_non_ascii::<false>(buf, latin1)
+        copy_latin1_into_utf8_in_runs(buf, latin1)
     }
 
     /// Copies at most 16 bytes with two loads and two stores that overlap. Writes nothing and
@@ -1693,22 +1578,21 @@ pub(crate) mod strings_impl {
         true
     }
 
+    /// Returns how many bytes it has appended. `dst` has room for all of `src`.
     #[inline]
-    fn copy_ascii_prefix(dst: &mut [u8], src: &[u8]) -> usize {
-        debug_assert_eq!(dst.len(), src.len());
-
+    pub fn copy_ascii_prefix(mut dst: BorrowedCursor<'_, u8>, src: &[u8]) -> usize {
         const HIGHWAY_MIN_LEN: usize = 64;
-        if src.len() >= HIGHWAY_MIN_LEN {
+        let n = src.len();
+        assert!(dst.capacity() >= n);
+        if n >= HIGHWAY_MIN_LEN {
             return bun_highway::copy_ascii_prefix(src, dst);
         }
 
         const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-        let n = src.len();
-        assert!(dst.len() >= n);
-        let (from, to) = (src.as_ptr(), dst.as_mut_ptr());
         let mut copied = 0usize;
-        // SAFETY: every access below lies in the first `n` bytes of `src` or of `dst`.
+        // SAFETY: every access below lies in the first `n` bytes of `src` or of `dst`, of which `copied` get written.
         unsafe {
+            let (from, to) = (src.as_ptr(), dst.as_mut().as_mut_ptr().cast::<u8>());
             while copied + 8 <= n {
                 let word = from.add(copied).cast::<u64>().read_unaligned();
                 if word & HIGH_BITS != 0 {
@@ -1722,29 +1606,26 @@ pub(crate) mod strings_impl {
                 let word = from.add(n - 8).cast::<u64>().read_unaligned();
                 if word & HIGH_BITS == 0 {
                     to.add(n - 8).cast::<u64>().write_unaligned(word);
-                    return n;
+                    copied = n;
                 }
             }
             while copied < n && *from.add(copied) < 0x80 {
                 *to.add(copied) = *from.add(copied);
                 copied += 1;
             }
+            dst.advance(copied);
         }
         copied
     }
 
-    /// Port of `copyLatin1IntoUTF8StopOnNonASCII`.
-    pub fn copy_latin1_into_utf8_stop_on_non_ascii<const STOP: bool>(
-        buf_: &mut [u8],
-        latin1_: &[u8],
-    ) -> EncodeIntoResult {
+    fn copy_latin1_into_utf8_in_runs(buf_: &mut [u8], latin1_: &[u8]) -> EncodeIntoResult {
         let mut written = 0usize;
         let mut read = 0usize;
 
         while written < buf_.len() && read < latin1_.len() {
             let n = (buf_.len() - written).min(latin1_.len() - read);
-            let copied =
-                copy_ascii_prefix(&mut buf_[written..written + n], &latin1_[read..read + n]);
+            let mut to = BorrowedBuf::from(&mut buf_[written..written + n]);
+            let copied = copy_ascii_prefix(to.unfilled(), &latin1_[read..read + n]);
             written += copied;
             read += copied;
             if copied == n {
@@ -1752,12 +1633,6 @@ pub(crate) mod strings_impl {
             }
 
             debug_assert!(latin1_[read] >= 0x80);
-            if STOP {
-                return EncodeIntoResult {
-                    written: usize::MAX,
-                    read: usize::MAX,
-                };
-            }
             if buf_.len() - written < 2 {
                 break;
             }
@@ -2278,7 +2153,7 @@ pub mod ffi {
     }
 
     /// A borrowed `&'a [T]` in C layout (`struct { const T* ptr; size_t len; }`)
-    /// for passing slices *into* `extern "C"` functions by value. Carries the
+    /// for slice arguments of `extern "C"` functions, in both directions. Carries the
     /// borrow's lifetime, so an import taking `FfiSlice<'_, T>` can be declared
     /// `safe fn`: the callee may read `len` elements at `ptr` for the duration
     /// of the call and nothing else.
@@ -2290,6 +2165,8 @@ pub mod ffi {
         _borrow: core::marker::PhantomData<&'a [T]>,
     }
 
+    const _: () = assert!(size_of::<FfiSlice<'_>>() == 2 * size_of::<usize>());
+
     impl<'a, T> FfiSlice<'a, T> {
         #[inline]
         pub const fn new(s: &'a [T]) -> Self {
@@ -2298,6 +2175,12 @@ pub mod ffi {
                 len: s.len(),
                 _borrow: core::marker::PhantomData,
             }
+        }
+
+        pub fn as_slice(&self) -> &'a [T] {
+            // SAFETY: `new` stores the parts of a slice. An argument from C is `(null, 0)`, or aligned, initialized and
+            // not written or freed during the call, which is the safety contract of the `extern` signature.
+            unsafe { slice(self.ptr, self.len) }
         }
     }
 
@@ -2546,7 +2429,7 @@ pub mod asan {
 
 // ────────────────────────────────────────────────────────────────────────────
 // glibc-compat / link wraps.
-// build.ninja links with `-Wl,--wrap=gettid` so libc/std references land here.
+// The build links with `-Wl,--wrap=gettid` so libc/std references land here.
 // ────────────────────────────────────────────────────────────────────────────
 #[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]

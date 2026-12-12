@@ -21,9 +21,12 @@ use crate::test_runs::{runs_unseen_code, runs_unseen_code_without_require};
 use bun_sema::bind::{Bound, CodeUnit, FnOwner, Parent};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::fold::Decisions;
-use bun_sema::hir::{self, ExprId, ExprKind, FnId, PatId, PatKind, PropKey, StmtId, StmtKind};
+use bun_sema::hir::{
+    self, ExprId, ExprKind, FnId, ImportPhase, PatId, PatKind, PropKey, StmtId, StmtKind,
+};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::FileId;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 #[derive(Default)]
@@ -422,7 +425,7 @@ fn collect_loads(
                     let position = text.place_of(hir[hir[import].stmt].start);
                     (LoadTiming::Unconditional, false, position)
                 }
-                ImportSiteKind::Import(import) if hir[import].is_deferred => {
+                ImportSiteKind::Import(import) if hir[import].phase == ImportPhase::Defer => {
                     (LoadTiming::Deferred, true, 0)
                 }
                 ImportSiteKind::JsxRuntime
@@ -492,11 +495,11 @@ fn collect_loads(
             is_hoisted: false,
             position: text.place_of(hir[spelling.text].pos),
         }));
-        of_file.sort_by_key(|load| (!load.is_hoisted, load.position));
+        of_file.sort_by_number(|load| (!load.is_hoisted, load.position));
         let has_deferred_load = (of_file.iter()).any(|load| load.timing == LoadTiming::Deferred);
         let first_effect_position = match has_deferred_load {
             true => {
-                calls.sort_unstable();
+                calls.sort_numbers();
                 text.find_first_effect_of_body(&calls)
             }
             false => 0,
@@ -543,7 +546,7 @@ fn find_files_found_by_name(
             }
         }
     }
-    found.sort_unstable();
+    found.sort_numbers();
     found.dedup();
     found
 }
@@ -571,7 +574,7 @@ fn find_moved_statements(hir: &hir::File<'_>) -> Vec<(u32, u32)> {
             moved
         })
         .collect();
-    moved.sort_by_key(|&(start, _)| start);
+    moved.sort_by_number(|&(start, _)| start);
     moved
 }
 
@@ -1213,7 +1216,7 @@ fn find_files_that_may_be_loaded_behind_throw(
     settled_times: &[u32],
     mut possible_loads: Vec<PossibleLoad>,
 ) -> Vec<bool> {
-    possible_loads.sort_by_key(|load| load.earliest_time);
+    possible_loads.sort_by_number(|load| load.earliest_time);
     let mut is_followed = vec![[false; 2]; settled_times.len()];
     let mut is_any_file_followed = [false; 2];
     let mut is_file_found_by_name_followed = [false; 2];

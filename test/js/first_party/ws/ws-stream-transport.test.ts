@@ -1,7 +1,7 @@
 // Tests `ws` sockets that run over a plain JS stream: handleUpgrade() with an arbitrary Duplex, or a client with
 // `createConnection`. The other end of the stream is either a raw peer or a second `ws` socket. See ws-raw-peer.ts.
 import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { tempDir, withVmTimeout } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { openAsBlob } from "node:fs";
 import type { IncomingMessage } from "node:http";
@@ -1349,6 +1349,64 @@ describe.each(implementations)("ws over a JS stream ($name)", ({ ws: implementat
       },
       scriptTimeout,
     );
+
+    test.concurrent(
+      "a timeout of node:vm in a listener ends the script that pushed the frame",
+      async () => {
+        const script = `
+          connect().then(([client]) => setImmediate(() => {
+            client.on("message", () => {
+              console.log("message");
+              hang();
+            });
+            withTimeout(() => {
+              client._socket.push(Buffer.from([0x81, 1, 0x61]));
+              console.log("after");
+            });
+          }));
+        `;
+        const { lines, exitCode } = await withVmTimeout(prelude =>
+          runScript({ specifier }, prelude + connectScript + script),
+        );
+        expect(lines).toEqual(["message", "ERR_SCRIPT_EXECUTION_TIMEOUT"]);
+        expect(exitCode).toBe(0);
+      },
+      scriptTimeout,
+    );
+
+    // The receiver of npm ws waits for the listener to return.
+    test.concurrent.skipIf(!builtin)(
+      "the frames after the one whose listener a timeout of node:vm has ended arrive later",
+      async () => {
+        const script = `
+          connect().then(([client]) => setImmediate(() => {
+            client.on("message", message => {
+              console.log(String(message));
+              if (String(message) === "a") hang();
+            });
+            withTimeout(() => client._socket.push(Buffer.from([0x81, 1, 0x61, 0x81, 1, 0x62, 0x81, 1, 0x63])));
+          }));
+        `;
+        const { lines, exitCode } = await withVmTimeout(prelude =>
+          runScript({ specifier }, prelude + connectScript + script),
+        );
+        expect(lines).toEqual(["a", "ERR_SCRIPT_EXECUTION_TIMEOUT", "b", "c"]);
+        expect(exitCode).toBe(0);
+      },
+      scriptTimeout,
+    );
+
+    test("a subclass can have fields with the names of getters", async () => {
+      class Subclass extends implementation.WebSocket {
+        extensions: any = undefined;
+        protocol: any = undefined;
+      }
+      const withSubclass = { WebSocket: Subclass as any };
+      await using both = await openBoth({ ...implementation, ...withSubclass } as WsModule, {}, withSubclass);
+      const message = nextEvent(both.server, "message");
+      both.client.send("hello");
+      expect(show((await message)[0])).toBe('Buffer("hello")');
+    });
 
     test.concurrent(
       "unreferenced open sockets are garbage collected along with their streams",

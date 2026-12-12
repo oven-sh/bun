@@ -1,6 +1,7 @@
 #pragma once
-#include "Bindgen/IDLTypes.h"
+#include "Bindgen/BindgenIDLTypes.h"
 #include "BunIDLConvertBase.h"
+#include "JSDOMConvertNumbers.h"
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSBigIntInlines.h>
 #include <JavaScriptCore/MathCommon.h>
@@ -140,6 +141,21 @@ struct WebCore::Converter<Bun::Bindgen::IDLStrictDouble> : Bun::DefaultTryConver
         Ctx& ctx)
     {
         ctx.throwNotNumber(globalObject, scope);
+    }
+};
+
+template<>
+struct WebCore::Converter<Bun::Bindgen::IDLStrictFiniteDouble> : Bun::DefaultContextConverter<Bun::Bindgen::IDLStrictFiniteDouble> {
+    static constexpr bool conversionHasSideEffects = false;
+
+    template<Bun::IDLConversionContext Ctx>
+    static double convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value, Ctx& ctx)
+    {
+        if (value.isNumber()) [[likely]]
+            return WebCore::convert<WebCore::IDLDouble>(globalObject, value);
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
+        ctx.throwNotNumber(globalObject, scope);
+        return {};
     }
 };
 

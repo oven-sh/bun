@@ -43,6 +43,7 @@
 
 using us_bio_ptr = us_unique_ptr<BIO, BIO_free>;
 using us_crypto_buffer_ptr = us_unique_ptr<CRYPTO_BUFFER, CRYPTO_BUFFER_free>;
+using us_ssl_credential_ptr = us_unique_ptr<SSL_CREDENTIAL, SSL_CREDENTIAL_free>;
 using us_x509_ptr = us_unique_ptr<X509, X509_free>;
 
 extern "C" {
@@ -71,6 +72,7 @@ struct loop_ssl_data : us_allocated_t {
   us_unique_ptr<char, us_free> ssl_read_output;
   unsigned int ssl_read_input_length;
   unsigned int ssl_read_input_offset;
+  struct us_loop_t *loop;
 
   struct us_socket_t *ssl_socket;
   us_unique_ptr<BIO_METHOD, BIO_meth_free> shared_biom;
@@ -149,8 +151,14 @@ static int us_ctx_cache_ex_idx = -1;
 static int us_ctx_user_ca_ex_idx = -1;
 /* Marks an SSL_CTX that was given a `ciphers` option. */
 static int us_ctx_user_ciphers_ex_idx = -1;
+/* Marks an SSL_CTX that was given a `sessionIdContext` option. */
+static int us_ctx_session_name_ex_idx = -1;
 /* The `sigalgs` option, owned: BoringSSL has no getter for it. */
 static int us_ctx_sigalgs_ex_idx = -1;
+/* us_ctx_identities_t, owned. */
+static int us_ctx_identities_ex_idx = -1;
+/* (SSL_CREDENTIAL) Its leaf certificate, owned. */
+static int us_credential_leaf_ex_idx = -1;
 static int us_ssl_rare_ex_idx = -1;
 /* BIO type of the loop's shared BIO: tells a us_socket_t's SSL from an SSLWrapper's. */
 static int us_ssl_bio_type = 0;
@@ -216,8 +224,16 @@ static us_server_names_ptr us_server_names_ref(struct us_listen_socket_t *ls);
 
 using us_session_sink_ptr = std::unique_ptr<void, void (*)(void *sink)>;
 
+struct us_ssl_psk_t : us_allocated_t {
+  char identity[PSK_MAX_IDENTITY_LEN + 1];
+  uint8_t key[PSK_MAX_PSK_LEN];
+  unsigned int length;
+  ~us_ssl_psk_t() { OPENSSL_cleanse(key, sizeof(key)); }
+};
+
 /* What BoringSSL's callbacks read and write, for an SSL of either engine (a us_socket_t here, an SSLWrapper in src/uws/lib.rs).
- * Allocated for an accepted socket, a Bun socket, a verify step, a client's first renegotiation, fetch's session sink, and a first spill. */
+ * Allocated for an accepted socket, a Bun socket, a verify step, a client's first renegotiation, fetch's session sink, a first spill,
+ * and a handshake that selects among several certificates. */
 struct us_ssl_rare_t : us_allocated_t {
   /* us_ssl_set_bun_socket: the Bun.connect / Bun.listen socket this SSL belongs to. NULL for every other owner. */
   void *bun_socket;
@@ -237,6 +253,10 @@ struct us_ssl_rare_t : us_allocated_t {
   struct us_ssl_pending_event_t *pending_tail;
   /* The session the new-session callback delivered last: TLS 1.3 never stores it on the SSL. */
   us_unique_ptr<SSL_SESSION, SSL_SESSION_free> latest_session;
+  /* The certificate the last handshake selected among several. */
+  us_x509_ptr selected_leaf;
+  /* What us_dispatch_psk answered a client. A renegotiation uses it again. */
+  std::unique_ptr<struct us_ssl_psk_t> psk;
   us_session_sink_ptr session_sink{nullptr, nullptr};
   void (*session_sink_on_session)(void *sink, SSL_SESSION *session);
   uint64_t reneg_window_start_ms;
@@ -257,6 +277,8 @@ struct us_ssl_rare_t : us_allocated_t {
   unsigned char sni_pending : 2;
   /* us_ssl_on_server_name: `bun_socket` has a `serverName` handler. */
   unsigned char sni_resolver : 1;
+  /* Set by us_ssl_on_psk, until us_select_cert_cb has tied the sessions to the server name. */
+  unsigned char name_binding_wanted : 1;
 };
 
 static void us_ctx_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
@@ -268,6 +290,30 @@ static void us_ctx_sigalgs_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
                                 int index, long argl, void *argp) {
   (void)parent; (void)ad; (void)index; (void)argl; (void)argp;
   us_free(ptr);
+}
+
+/* In OpenSSL's order of preference: BoringSSL serves the first usable credential. */
+enum { US_KEY_ML_DSA_65, US_KEY_ML_DSA_87, US_KEY_ML_DSA_44, US_KEY_ECDSA, US_KEY_EDDSA, US_KEY_RSA, US_KEY_TYPES };
+
+/* The credentials of an SSL_CTX built from arrays of keys and certificates: BoringSSL has no getter for them. */
+struct us_ctx_identities_t : us_allocated_t {
+  struct {
+    us_ssl_credential_ptr credential;
+    /* Set when the context has no issuer for the leaf: the context of a setKeyCert() connection may. */
+    us_unique_ptr<EVP_PKEY, EVP_PKEY_free> key_of_lone_leaf;
+  } of[US_KEY_TYPES];
+  int count;
+};
+
+static void us_ctx_identities_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+                                   int index, long argl, void *argp) {
+  (void)parent; (void)ad; (void)index; (void)argl; (void)argp;
+  delete (struct us_ctx_identities_t *)ptr;
+}
+static void us_credential_leaf_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+                                    int index, long argl, void *argp) {
+  (void)parent; (void)ad; (void)index; (void)argl; (void)argp;
+  X509_free((X509 *)ptr);
 }
 static int us_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                              const unsigned char *in, unsigned int inlen, void *arg);
@@ -396,7 +442,10 @@ static void us_ex_idx_init(void) {
   us_ctx_cache_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, bun_ssl_ctx_cache_on_free);
   us_ctx_user_ca_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   us_ctx_user_ciphers_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+  us_ctx_session_name_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   us_ctx_sigalgs_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, us_ctx_sigalgs_free);
+  us_ctx_identities_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, us_ctx_identities_free);
+  us_credential_leaf_ex_idx = SSL_CREDENTIAL_get_ex_new_index(0, NULL, NULL, NULL, us_credential_leaf_free);
   us_ssl_rare_ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, us_ssl_rare_free);
   us_ssl_bio_type = BIO_get_new_index() | BIO_TYPE_SOURCE_SINK;
 }
@@ -598,7 +647,7 @@ static int BIO_s_custom_write(BIO *bio, const char *data, int length) {
     if (needed > loop_ssl_data->ssl_write_batch_cap) {
       unsigned int new_cap = loop_ssl_data->ssl_write_batch_cap ? loop_ssl_data->ssl_write_batch_cap : 65536;
       while (new_cap < needed) new_cap *= 2;
-      if (!us_grow(loop_ssl_data->ssl_write_batch, new_cap)) {
+      if (!us_grow_bytes(loop_ssl_data->ssl_write_batch, new_cap)) {
         /* Earlier sealed records sit in the batch and SSL's sequence numbers have
          * already advanced past them; writing the current record first would break
          * wire order (bad_record_mac at the peer). Same as the spill OOM path: the
@@ -648,7 +697,7 @@ static void ssl_emit(struct loop_ssl_data *loop_ssl_data, struct us_socket_t *s,
   }
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(s_ssl(s));
   unsigned int held = rare->spill ? rare->spill->length : 0;
-  if (!us_grow(rare->spill, sizeof(struct us_ssl_spill_t) + held + length)) {
+  if (!us_grow_bytes(rare->spill, sizeof(struct us_ssl_spill_t) + held + length)) {
     /* Out of memory with ciphertext in flight: the connection cannot stay
      * coherent (SSL already advanced its sequence numbers). Drop it. */
     s->ssl_fatal_error = 1;
@@ -682,6 +731,7 @@ static int ssl_flush_write_batch(struct loop_ssl_data *loop_ssl_data, struct us_
   }
   loop_ssl_data->ssl_write_batch_len = 0;
   loop_ssl_data->ssl_write_batch_owner = NULL;
+  if (len > LIBUS_SCRATCH_KEPT_LENGTH) us_internal_loop_scratch_did_grow(loop_ssl_data->loop);
   ssl_emit(loop_ssl_data, s, loop_ssl_data->ssl_write_batch.get(), len, 1);
   return !s->ssl_spilled && us_internal_socket_can_raw_write(s);
 }
@@ -766,7 +816,7 @@ static char *ssl_alloc_read_output(void) {
   int unused = 0;
   if (US_FAULT_CHECK(US_FAULT_SSL_LOOP_BUFFER, -1, injected, unused)) return NULL;
 #endif
-  return (char *)us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+  return (char *)us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
 }
 
 void us_internal_init_loop_ssl_data(struct us_loop_t *loop) {
@@ -791,8 +841,18 @@ void us_internal_init_loop_ssl_data(struct us_loop_t *loop) {
     BIO_set_data(loop_ssl_data->shared_rbio.get(), loop_ssl_data);
     BIO_set_data(loop_ssl_data->shared_wbio.get(), loop_ssl_data);
 
+    loop_ssl_data->loop = loop;
     loop->data.ssl_data = loop_ssl_data;
   }
+}
+
+int us_internal_ssl_trim_scratch(struct us_loop_t *loop) {
+  struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)loop->data.ssl_data;
+  if (loop_ssl_data->ssl_write_batch_len || loop_ssl_data->ssl_write_batching) return 0;
+  us_internal_discard_grown_scratch(loop_ssl_data->ssl_read_output.get());
+  loop_ssl_data->ssl_write_batch.reset();
+  loop_ssl_data->ssl_write_batch_cap = 0;
+  return 1;
 }
 
 void us_internal_free_loop_ssl_data(struct us_loop_t *loop) {
@@ -1016,77 +1076,137 @@ static int us_ssl_ctx_use_certificate_chain(SSL_CTX *ctx, const char *content) {
 }
 
 /* BoringSSL's ssl_auto_chain_if_needed, which at handshake time completes the legacy slot but no credential. */
-static int us_ssl_ctx_auto_chain(SSL_CTX *ctx) {
-  if (sk_CRYPTO_BUFFER_num(SSL_CTX_get0_chain(ctx)) != 1) return 1;
+static us_x509_stack_ptr us_x509_issuers_in(X509_STORE *store, X509 *leaf) {
   us_unique_ptr<X509_STORE_CTX, X509_STORE_CTX_free> walk{X509_STORE_CTX_new()};
-  if (walk == NULL ||
-      !X509_STORE_CTX_init(walk.get(), SSL_CTX_get_cert_store(ctx), SSL_CTX_get0_certificate(ctx), NULL)) {
-    return 0;
-  }
+  if (walk == NULL || !X509_STORE_CTX_init(walk.get(), store, leaf, NULL)) return NULL;
   X509_verify_cert(walk.get());
   ERR_clear_error();
   us_x509_stack_ptr chain{X509_STORE_CTX_get1_chain(walk.get())};
-  if (chain == NULL) return 0;
-  us_x509_ptr leaf{sk_X509_shift(chain.get())};
-  return SSL_CTX_set1_chain(ctx, chain.get());
+  if (chain != NULL) X509_free(sk_X509_shift(chain.get()));
+  return chain;
 }
 
-using us_ssl_credential_ptr = us_unique_ptr<SSL_CREDENTIAL, SSL_CREDENTIAL_free>;
+static int us_ssl_ctx_auto_chain(SSL_CTX *ctx) {
+  if (sk_CRYPTO_BUFFER_num(SSL_CTX_get0_chain(ctx)) != 1) return 1;
+  us_x509_stack_ptr issuers = us_x509_issuers_in(SSL_CTX_get_cert_store(ctx), SSL_CTX_get0_certificate(ctx));
+  return issuers != NULL && SSL_CTX_set1_chain(ctx, issuers.get());
+}
 
-static us_ssl_credential_ptr us_ssl_ctx_copy_legacy_identity(SSL_CTX *ctx) {
-  const STACK_OF(CRYPTO_BUFFER) *chain = SSL_CTX_get0_chain(ctx);
+static us_ssl_credential_ptr us_ssl_credential_new(const STACK_OF(CRYPTO_BUFFER) *chain, X509 *leaf, EVP_PKEY *key) {
   size_t count = sk_CRYPTO_BUFFER_num(chain);
   us_unique_ptr<CRYPTO_BUFFER *[], us_free> certs{(CRYPTO_BUFFER **)us_calloc(count, sizeof(CRYPTO_BUFFER *))};
   if (certs == NULL) return NULL;
   for (size_t i = 0; i < count; i++) certs[i] = sk_CRYPTO_BUFFER_value(chain, i);
-  us_ssl_credential_ptr identity{SSL_CREDENTIAL_new_x509()};
-  if (identity != NULL && (!SSL_CREDENTIAL_set1_cert_chain(identity.get(), certs.get(), count) ||
-                           !SSL_CREDENTIAL_set1_private_key(identity.get(), SSL_CTX_get0_privatekey(ctx)))) {
+  us_ssl_credential_ptr credential{SSL_CREDENTIAL_new_x509()};
+  if (credential == NULL || leaf == NULL || !SSL_CREDENTIAL_set1_cert_chain(credential.get(), certs.get(), count) ||
+      !SSL_CREDENTIAL_set1_private_key(credential.get(), key) ||
+      !SSL_CREDENTIAL_set_ex_data(credential.get(), us_credential_leaf_ex_idx, leaf)) {
     return NULL;
   }
-  return identity;
+  X509_up_ref(leaf);
+  return credential;
+}
+
+static X509 *us_ssl_credential_leaf(const SSL_CREDENTIAL *credential) {
+  return (X509 *)SSL_CREDENTIAL_get_ex_data(credential, us_credential_leaf_ex_idx);
 }
 
 /* One identity per key type, as in OpenSSL: the last certificate of a type wins, with whichever key fits it. */
 static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, size_t cert_count,
                                      const char *const *key, size_t key_count) {
-  /* In OpenSSL's order of preference: BoringSSL serves the first usable credential. */
-  enum { TYPE_ECDSA, TYPE_EDDSA, TYPE_RSA, KEY_TYPES };
-  const char *leaf[KEY_TYPES] = {NULL};
-  us_ssl_credential_ptr identity[KEY_TYPES];
-  int ok = 1;
+  const char *leaf[US_KEY_TYPES] = {NULL};
   for (size_t i = 0; i < cert_count; i++) {
     if (us_ssl_ctx_use_certificate_chain(ctx, cert[i]) != 1) return 0;
     int id = EVP_PKEY_id(X509_get0_pubkey(SSL_CTX_get0_certificate(ctx)));
-    leaf[id == EVP_PKEY_EC ? TYPE_ECDSA : id == EVP_PKEY_ED25519 ? TYPE_EDDSA : TYPE_RSA] = cert[i];
+    leaf[id == EVP_PKEY_ML_DSA_65   ? US_KEY_ML_DSA_65
+         : id == EVP_PKEY_ML_DSA_87 ? US_KEY_ML_DSA_87
+         : id == EVP_PKEY_ML_DSA_44 ? US_KEY_ML_DSA_44
+         : id == EVP_PKEY_EC        ? US_KEY_ECDSA
+         : id == EVP_PKEY_ED25519   ? US_KEY_EDDSA
+                                    : US_KEY_RSA] = cert[i];
   }
-  /* Least preferred first: the legacy slot, which getCertificate() reads, is left holding the most preferred. */
-  for (int type = KEY_TYPES; ok && type-- > 0;) {
+  struct us_ctx_identities_t *identities = new us_ctx_identities_t();
+  if (!SSL_CTX_set_ex_data(ctx, us_ctx_identities_ex_idx, identities)) Bun__outOfMemory();
+  const SSL_CREDENTIAL *of_last_key = NULL;
+  size_t last_key = 0;
+  for (int type = 0; type < US_KEY_TYPES; type++) {
     if (leaf[type] == NULL) continue;
-    ok = us_ssl_ctx_use_certificate_chain(ctx, leaf[type]) == 1;
+    if (us_ssl_ctx_use_certificate_chain(ctx, leaf[type]) != 1) return 0;
     int has_key = 0, mismatched = 0;
-    for (size_t i = 0; ok && i < key_count; i++) {
+    size_t its_key = 0;
+    for (size_t i = 0; i < key_count; i++) {
       if (us_ssl_ctx_use_privatekey_content(ctx, key[i], SSL_FILETYPE_PEM) == 1) {
         has_key = 1;
+        its_key = i;
         continue;
       }
       uint32_t err = ERR_peek_last_error();
       int reason = ERR_GET_LIB(err) == ERR_LIB_X509 ? ERR_GET_REASON(err) : 0;
+      if (reason != X509_R_KEY_TYPE_MISMATCH && reason != X509_R_KEY_VALUES_MISMATCH) return 0;
       mismatched |= reason == X509_R_KEY_VALUES_MISMATCH;
-      ok = reason == X509_R_KEY_TYPE_MISMATCH || reason == X509_R_KEY_VALUES_MISMATCH;
-      if (ok) ERR_clear_error();
+      ERR_clear_error();
     }
-    if (ok && has_key) {
-      ok = us_ssl_ctx_auto_chain(ctx) && (identity[type] = us_ssl_ctx_copy_legacy_identity(ctx)) != NULL;
-    } else if (ok && mismatched) {
+    if (has_key) {
+      if (!us_ssl_ctx_auto_chain(ctx)) return 0;
+      auto &identity = identities->of[type];
+      EVP_PKEY *pkey = SSL_CTX_get0_privatekey(ctx);
+      identity.credential = us_ssl_credential_new(SSL_CTX_get0_chain(ctx), SSL_CTX_get0_certificate(ctx), pkey);
+      if (identity.credential == NULL || !SSL_CTX_add1_credential(ctx, identity.credential.get())) return 0;
+      identities->count++;
+      if (sk_CRYPTO_BUFFER_num(SSL_CTX_get0_chain(ctx)) == 1) {
+        EVP_PKEY_up_ref(pkey);
+        identity.key_of_lone_leaf.reset(pkey);
+      }
+      if (its_key >= last_key) {
+        last_key = its_key;
+        of_last_key = identity.credential.get();
+      }
+    } else if (mismatched) {
       OPENSSL_PUT_ERROR(X509, X509_R_KEY_VALUES_MISMATCH);
-      ok = 0;
+      return 0;
     }
   }
-  for (int type = 0; ok && type < KEY_TYPES; type++) {
-    if (identity[type] != NULL) ok = SSL_CTX_add1_credential(ctx, identity[type].get());
+  /* What OpenSSL reports as the local certificate of a connection that sent none. */
+  return of_last_key == NULL || SSL_CTX_use_certificate(ctx, us_ssl_credential_leaf(of_last_key));
+}
+
+static int us_ssl_add_identities(SSL *ssl, const struct us_ctx_identities_t *identities) {
+  for (const auto &identity : identities->of) {
+    if (identity.credential == NULL) continue;
+    us_ssl_credential_ptr completed;
+    if (identity.key_of_lone_leaf != NULL) {
+      X509 *leaf = us_ssl_credential_leaf(identity.credential.get());
+      us_x509_stack_ptr issuers = us_x509_issuers_in(SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl)), leaf);
+      if (issuers == NULL) return 0;
+      if (sk_X509_num(issuers.get()) > 0 &&
+          (!SSL_use_certificate(ssl, leaf) || !SSL_set1_chain(ssl, issuers.get()) ||
+           (completed = us_ssl_credential_new(SSL_get0_chain(ssl), leaf, identity.key_of_lone_leaf.get())) == NULL)) {
+        return 0;
+      }
+    }
+    if (!SSL_add1_credential(ssl, completed != NULL ? completed.get() : identity.credential.get())) return 0;
   }
-  return ok;
+  return 1;
+}
+
+/* BoringSSL forgets the credential it selected when the handshake ends. */
+static void us_ssl_info_cb(const SSL *ssl, int type, int value) {
+  (void)value;
+  if (type != SSL_CB_HANDSHAKE_DONE) return;
+  const SSL_CREDENTIAL *selected = SSL_get0_selected_credential(ssl);
+  if (!selected) return;
+  X509 *leaf = us_ssl_credential_leaf(selected);
+  struct us_ssl_rare_t *rare = leaf ? us_ssl_rare_ensure((SSL *)ssl) : us_ssl_rare(ssl);
+  if (!rare) return;
+  if (leaf) X509_up_ref(leaf);
+  rare->selected_leaf.reset(leaf);
+}
+
+X509 *us_ssl_get_certificate(SSL *ssl) {
+  struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  if (rare && rare->selected_leaf) return rare->selected_leaf.get();
+  /* The context parses its leaf once, SSL_get_certificate a copy for each SSL. */
+  return rare && rare->has_key_cert ? SSL_get_certificate(ssl) : SSL_CTX_get0_certificate(SSL_get_SSL_CTX(ssl));
 }
 
 static int us_verify_callback(int preverify_ok, X509_STORE_CTX *ctx) {
@@ -1322,9 +1442,11 @@ void us_socket_set_first_flight_before_fin(struct us_socket_t *s) {
   s->ssl_first_flight_before_fin = 1;
 }
 
-/* BoringSSL's kVerifySignatureAlgorithms (ssl/extensions.cc) plus the two it leaves out and Node.js accepts. */
+/* BoringSSL's kVerifySignatureAlgorithms (ssl/extensions.cc) plus those it leaves out and Node.js accepts.
+ * An OpenSSL server follows the client's order by default, so ML-DSA leads as it does in Node.js. */
 int us_ssl_ctx_set_verify_signature_algorithms(SSL_CTX *ctx) {
   static const uint16_t algorithms[] = {
+      SSL_SIGN_ML_DSA_65,              SSL_SIGN_ML_DSA_87,           SSL_SIGN_ML_DSA_44,
       SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PKCS1_SHA256,
       SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PKCS1_SHA384,
       SSL_SIGN_RSA_PSS_RSAE_SHA512,    SSL_SIGN_RSA_PKCS1_SHA512,    SSL_SIGN_ED25519,
@@ -1477,9 +1599,6 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
     if (SSL_CTX_set_tmp_dh(ssl_context.get(), dh_2048.get()) != 1) {
       return NULL;
     }
-    if (!SSL_CTX_set_cipher_list(ssl_context.get(), DEFAULT_CIPHER_LIST)) {
-      return NULL;
-    }
   }
 
   if (options.ssl_ciphers) {
@@ -1494,6 +1613,8 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
       }
       ERR_clear_error();
     }
+  } else if (!SSL_CTX_set_cipher_list(ssl_context.get(), options.dh_params_file_name ? DEFAULT_CIPHER_LIST : SSL_DEFAULT_CIPHER_LIST ":!PSK")) {
+    return NULL;
   }
 
   if (options.secure_options) {
@@ -1571,6 +1692,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
                                                   SSL_SESS_CACHE_NO_AUTO_CLEAR);
   SSL_CTX_sess_set_new_cb(ssl_context.get(), us_ssl_new_session_cb);
   SSL_CTX_set_keylog_callback(ssl_context.get(), us_ssl_keylog_cb);
+  SSL_CTX_set_info_callback(ssl_context.get(), us_ssl_info_cb);
   SSL_CTX_set_cert_verify_callback(ssl_context.get(), us_cert_verify_cb, NULL);
   return ssl_context.release();
 }
@@ -1864,7 +1986,8 @@ static long us_internal_verify_peer_certificate(const SSL *ssl, long def) {
   long err = def;
   if (us_x509_ptr{SSL_get_peer_certificate(ssl)}) {
     err = SSL_get_verify_result(ssl);
-  } else {
+  } else if (!SSL_is_server(ssl)) {
+    /* The key stands in for a server's certificate, not for the one a server asks of its clients. */
     const SSL_CIPHER *curr_cipher = SSL_get_current_cipher(ssl);
     if (curr_cipher && SSL_CIPHER_get_auth_nid(curr_cipher) == NID_auth_psk) {
       return X509_V_OK;
@@ -2067,6 +2190,8 @@ int us_ssl_renegotiate(SSL *ssl) {
   /* Over the limit BoringSSL refuses, so every refusal queues the same SSL_R_NO_RENEGOTIATION. */
   if (st->reneg_count >= limit) SSL_set_renegotiate_mode(ssl, ssl_renegotiate_never);
   st->reneg_count++;
+  /* No JS runs inside a handshake on an established session: with no key to use again, the PSK suites aren't offered. */
+  if (!st->psk) SSL_set_psk_client_callback(ssl, NULL);
   return SSL_renegotiate(ssl);
 }
 
@@ -2106,7 +2231,14 @@ int us_internal_ssl_sealed_close_notify(struct us_socket_t *s) {
 /* A graceful close has sealed its close_notify and waits for the peer's. Its owner let go. */
 static int ssl_close_waits_for_peer(struct us_socket_t *s) {
   return (SSL_get_shutdown(s_ssl(s)) & (SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN)) == SSL_SENT_SHUTDOWN &&
-         us_internal_socket_can_raw_write(s) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
+         (us_internal_socket_can_raw_write(s) || s->ssl_close_sent_fin) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
+}
+
+/* Nothing waits for a lingering close, and Windows resets the sockets of a process that exits unless they were shut down. */
+static void ssl_send_lingering_fin(struct us_socket_t *s) {
+  if (!s->lingering || s->ssl_spilled || !us_internal_socket_can_raw_write(s)) return;
+  s->ssl_close_sent_fin = 1;
+  us_internal_socket_raw_shutdown(s);
 }
 
 static void ssl_received_close_notify(struct us_socket_t *s) {
@@ -2149,8 +2281,13 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
     return s;
   }
   /* A second graceful close leaves the first one waiting, for the kernel or for the peer, with its deadline. */
-  if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s) &&
-      ((s->ssl_close_after_spill && !s->ssl_fatal_error) || ssl_close_waits_for_peer(s))) return s;
+  if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s)) {
+    if (s->ssl_close_after_spill && !s->ssl_fatal_error) return s;
+    if (ssl_close_waits_for_peer(s)) {
+      ssl_send_lingering_fin(s);
+      return s;
+    }
+  }
   {
     /* Ciphertext batched in this dispatch and still held (the handshake's
      * final flight, a fatal alert sealed by a failing SSL_read) goes to the
@@ -2224,6 +2361,7 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
   if (s->ssl_spilled) ssl_defer_close(s, code);
   /* For a peer that does not answer, whatever else it sends (us_internal_ssl_on_timeout). */
   else ssl_bound_close(s);
+  ssl_send_lingering_fin(s);
   return s;
 }
 #define ssl_close us_internal_ssl_close
@@ -2558,7 +2696,7 @@ static int ssl_hold_input(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(s_ssl(s));
   unsigned int held = rare->sni_held ? rare->sni_held->length : 0;
   if (length > US_SSL_SNI_HELD_MAX - held) return 0;
-  if (!us_grow(rare->sni_held, sizeof(struct us_ssl_held_t) + held + length)) return 0;
+  if (!us_grow_bytes(rare->sni_held, sizeof(struct us_ssl_held_t) + held + length)) return 0;
   memcpy(rare->sni_held->data + held, loop_ssl_data->ssl_read_input + loop_ssl_data->ssl_read_input_offset, length);
   rare->sni_held->length = held + length;
   loop_ssl_data->ssl_read_input_length = 0;
@@ -3094,6 +3232,7 @@ void us_socket_sni_resolve(struct us_socket_t *s, struct ssl_ctx_st *owned_ctx, 
  * same decrypt path as bytes arriving from the kernel. */
 struct us_socket_t *us_socket_tls_feed(struct us_socket_t *s, const char *data, int length) {
   if (us_socket_is_closed(s) || !s->ssl || length <= 0) return s;
+  if (length > LIBUS_SCRATCH_KEPT_LENGTH) us_internal_loop_scratch_did_grow(s->group->loop);
   return us_internal_ssl_on_data(s, (char *)data, length);
 }
 
@@ -3200,6 +3339,10 @@ void us_ssl_ctx_set_own_session_id_context(SSL_CTX *ctx) {
   SSL_CTX_set_session_id_context(ctx, (const uint8_t *)&sid, sizeof(sid));
 }
 
+void us_ssl_ctx_set_has_session_name(SSL_CTX *ctx, int has_name) {
+  if (!SSL_CTX_set_ex_data(ctx, us_ctx_session_name_ex_idx, has_name ? (void *)1 : NULL)) Bun__outOfMemory();
+}
+
 static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *hello);
 
 /* BoringSSL reads the ciphers from the SSL_CTX that `ssl` is on. */
@@ -3217,8 +3360,17 @@ static void ssl_use_ciphers_of(SSL *ssl, const SSL_CTX *server) {
   ERR_clear_error();
 }
 
+static bool ssl_ctx_has_only_psk_ciphers(const SSL_CTX *ctx) {
+  const STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
+  for (size_t i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+    if (SSL_CIPHER_get_auth_nid(sk_SSL_CIPHER_value(ciphers, i)) != NID_auth_psk) return false;
+  }
+  return sk_SSL_CIPHER_num(ciphers) > 0;
+}
+
 /* Every SNI context switch goes through here. The connection keeps the verify mode it inherited at accept,
  * and with `keeps_server_policy` the ciphers and the signature algorithms that `ctx` doesn't name itself.
+ * The client picks the name, so ciphers that require a PSK only give way to others that do.
  *
  * SSL_set_SSL_CTX also copies the context's session id context, which for
  * contexts built in Rust is the digest of their options
@@ -3244,7 +3396,9 @@ static void us_ssl_apply_selected_ctx(SSL *ssl, SSL_CTX *ctx, int keeps_server_p
   }
   SSL_set_SSL_CTX(ssl, ctx);
   if (keeps_server_policy) {
-    if (SSL_CTX_get_ex_data(server.get(), us_ctx_user_ciphers_ex_idx) && !SSL_CTX_get_ex_data(ctx, us_ctx_user_ciphers_ex_idx)) {
+    if (SSL_CTX_get_ex_data(server.get(), us_ctx_user_ciphers_ex_idx) &&
+        (!SSL_CTX_get_ex_data(ctx, us_ctx_user_ciphers_ex_idx) ||
+         (ssl_ctx_has_only_psk_ciphers(server.get()) && !ssl_ctx_has_only_psk_ciphers(ctx)))) {
       ssl_use_ciphers_of(ssl, server.get());
     }
     const char *sigalgs = (const char *)SSL_CTX_get_ex_data(server.get(), us_ctx_sigalgs_ex_idx);
@@ -3404,6 +3558,17 @@ static int us_select_cert_alpn(const SSL_CLIENT_HELLO *hello, struct us_ssl_rare
   return us_dispatch_alpn_offer(hello->ssl, CBS_data(&list), (unsigned int)CBS_len(&list));
 }
 
+static void ssl_bind_sessions_to_server_name(const SSL_CLIENT_HELLO *hello) {
+  /* The client picks the name's bytes. The label keeps them from passing for a digest that another caller adds. */
+  static const char label[] = "server name";
+  char name[TLSEXT_MAXLEN_host_name + 1];
+  size_t length = us_client_hello_servername(hello, name, sizeof(name));
+  SHA256_CTX sid_ctx;
+  ssl_session_id_context_begin(&sid_ctx, hello->ssl);
+  SHA256_Update(&sid_ctx, label, sizeof(label));
+  ssl_session_id_context_end(&sid_ctx, hello->ssl, (const uint8_t *)name, length);
+}
+
 /* BoringSSL picks the cipher, the certificate and the session after this callback and only then runs its ALPN
  * callback, too late for node:tls setKeyCert(). So us_dispatch_alpn_offer runs here, in OpenSSL's order: before
  * SNI on TLS 1.3, after it on TLS 1.2. */
@@ -3411,6 +3576,10 @@ static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *h
   SSL *ssl = hello->ssl;
   if (!ssl) return ssl_select_cert_success;
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  if (rare && rare->name_binding_wanted) {
+    rare->name_binding_wanted = 0;
+    ssl_bind_sessions_to_server_name(hello);
+  }
   if (rare && rare->alpn_offer_wanted && us_client_hello_is_tls13(hello) && !us_select_cert_alpn(hello, rare)) {
     /* BoringSSL's ALPN selection sends the alert. */
     return ssl_select_cert_success;
@@ -3519,17 +3688,75 @@ void us_ssl_on_alpn_offer(SSL *ssl) {
   SSL_CTX_set_select_certificate_cb(SSL_get_SSL_CTX(ssl), us_select_cert_cb);
 }
 
+static_assert(PSK_MAX_IDENTITY_LEN == 256 && PSK_MAX_PSK_LEN == 512, "Mismatching limits in src/js/internal/tls.ts");
+
+static unsigned int us_psk_ask(SSL *ssl, const char *peer_name, char *identity, unsigned int identity_size,
+                               uint8_t *psk, unsigned int psk_size) {
+  void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
+  us_internal_ssl_loop_state_save(ssl, saved_loop_state);
+  unsigned int length = us_dispatch_psk(ssl, peer_name, identity, identity_size, psk, psk_size);
+  us_internal_ssl_loop_state_restore(saved_loop_state);
+  return length;
+}
+
+static unsigned int us_psk_client_cb(SSL *ssl, const char *hint, char *identity, unsigned int identity_size,
+                                     uint8_t *psk, unsigned int psk_size) {
+  struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
+  if (!rare->psk) {
+    auto answer = std::make_unique<struct us_ssl_psk_t>();
+    answer->length = us_psk_ask(ssl, hint, answer->identity, sizeof(answer->identity), answer->key, sizeof(answer->key));
+    rare->psk = std::move(answer);
+  }
+  const struct us_ssl_psk_t *answer = rare->psk.get();
+  if (answer->length > psk_size || OPENSSL_strlcpy(identity, answer->identity, identity_size) >= identity_size) return 0;
+  memcpy(psk, answer->key, answer->length);
+  return answer->length;
+}
+
+static unsigned int us_psk_server_cb(SSL *ssl, const char *identity, uint8_t *psk, unsigned int psk_size) {
+  return us_psk_ask(ssl, identity, NULL, 0, psk, psk_size);
+}
+
+int us_ssl_on_psk(SSL *ssl, const char *identity_hint) {
+  if (!SSL_is_server(ssl)) {
+    SSL_set_psk_client_callback(ssl, us_psk_client_cb);
+    return 1;
+  }
+  if (!SSL_use_psk_identity_hint(ssl, identity_hint)) {
+    ERR_clear_error();
+    return 0;
+  }
+  SSL_set_psk_server_callback(ssl, us_psk_server_cb);
+  /* A resumed handshake asks for no key, whatever the answer depends on. So the application has to name what shares sessions. */
+  SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
+  if (SSL_CTX_get_ex_data(ctx, us_ctx_session_name_ex_idx)) {
+    us_ssl_rare_ensure(ssl)->name_binding_wanted = 1;
+    /* Permanent on a possibly shared SSL_CTX, like us_ssl_on_server_name. */
+    SSL_CTX_set_select_certificate_cb(ctx, us_select_cert_cb);
+  } else {
+    /* CVE-2026-143937. Tickets are all that a server resumes from. */
+    SSL_set_options(ssl, SSL_OP_NO_TICKET);
+  }
+  return 1;
+}
+
 /* https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_tls.cc#L1674-L1699. The SSL_CTX stays, and with it the
- * callbacks, the ciphers and the signature algorithms. `sid_ctx` keeps sessions apart as in us_ssl_apply_selected_ctx. */
+ * callbacks, the ciphers and the signature algorithms. `sid_ctx` keeps sessions apart as in us_ssl_apply_selected_ctx.
+ * Of several identities node copies that of the last key, and refuses the clients of the others. */
 int us_ssl_set_key_cert(SSL *ssl, SSL_CTX *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length) {
+  auto *identities = (const struct us_ctx_identities_t *)SSL_CTX_get_ex_data(ctx, us_ctx_identities_ex_idx);
   X509 *leaf = SSL_CTX_get0_certificate(ctx);
   EVP_PKEY *key = SSL_CTX_get0_privatekey(ctx);
   STACK_OF(X509) *chain = NULL;
-  if (leaf == NULL || key == NULL || !SSL_CTX_get0_chain_certs(ctx, &chain)) return 0;
-  us_ssl_rare_ensure(ssl)->has_key_cert = 1;
+  if (leaf == NULL || (identities ? identities->count == 0 : key == NULL) || !SSL_CTX_get0_chain_certs(ctx, &chain)) {
+    return 0;
+  }
+  struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
+  rare->has_key_cert = 1;
+  rare->selected_leaf = NULL;
   SSL_certs_clear(ssl);
-  if (!SSL_use_certificate(ssl, leaf) || !SSL_use_PrivateKey(ssl, key) ||
-      (sk_X509_num(chain) > 0 && !SSL_set1_chain(ssl, chain)) ||
+  if ((identities && !us_ssl_add_identities(ssl, identities)) || !SSL_use_certificate(ssl, leaf) ||
+      (!identities && (!SSL_use_PrivateKey(ssl, key) || (sk_X509_num(chain) > 0 && !SSL_set1_chain(ssl, chain)))) ||
       !SSL_set1_verify_cert_store(ssl, SSL_CTX_get_cert_store(ctx))) {
     return 0;
   }

@@ -23,7 +23,7 @@ fn text_between(src: &[u8], (start, end): (u32, u32)) -> &[u8] {
     src.get(start as usize..end as usize).unwrap_or_default()
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// What `parseUpdateExpression` does at a `<`.
     pub(crate) fn jsx_element_or_fragment(&mut self) -> ExprId {
         if self.recovers() && !self.is_at_jsx_element() {
@@ -353,6 +353,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.s.ids.truncate(base);
             return (ExprId::NONE, false);
         }
+        let (name, name_pos) = self.opening_tag_name(jsx.tag, start, name);
         let tag_text = text_between(self.lx.src, name);
         if self.token() == T::Eof {
             match jsx.tag.is_some() {
@@ -376,7 +377,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 && !self.are_tag_names_equivalent(jsx.tag, jsx.close_tag)
                 && self.are_tag_names_equivalent(jsx.close_tag, parent);
             if closes_parent {
-                self.error(17008, range(start + 1, name.1), &[tag_text]);
+                self.error(17008, range(name_pos, name.1), &[tag_text]);
             }
         }
         let id = self.f.add_jsx(jsx);
@@ -405,13 +406,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             _ => self.expected(T::GreaterThan),
         }
         jsx.end = self.full_start();
+        let (name, name_pos) = self.opening_tag_name(jsx.tag, start, name);
         let tag_text = text_between(self.lx.src, name);
         let closes_parent =
             parent.is_some() && self.are_tag_names_equivalent(jsx.close_tag, parent);
-        // `TagName().Loc` starts where the `<` or the `</` ends.
         match closes_parent {
-            true => self.error(17008, range(start + 1, name.1), &[tag_text]),
-            false => self.error(17002, range(jsx.close_pos + 2, end_of_name), &[tag_text]),
+            true => self.error(17008, range(name_pos, name.1), &[tag_text]),
+            false => {
+                // `TagName().Loc` of the closing tag starts where the `</` ends.
+                let closing_pos = match self.is_missing_tag_name(jsx.close_tag) {
+                    true => end_of_name,
+                    false => jsx.close_pos + 2,
+                };
+                self.error(17002, range(closing_pos, end_of_name), &[tag_text]);
+            }
         }
         if !closes_parent && !is_in_expression {
             self.rescan_jsx_child();
@@ -421,6 +429,28 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.add_expr(ExprKind::Jsx(id), start, jsx.end),
             closes_parent,
         )
+    }
+
+    /// True if the tag name `tag` is a missing identifier. It has no text, and `TagName().Loc` is where the token
+    /// before it ends: a `#name` that `parseJsxIdentifierName` consumed, or else the `<` or the `</`.
+    fn is_missing_tag_name(&self, tag: ExprId) -> bool {
+        matches!(
+            self.f.exprs.get(tag.idx()),
+            Some(Expr {
+                kind: ExprKind::Missing,
+                ..
+            })
+        )
+    }
+
+    /// Returns the range of the text of `tag`, the name in the opening tag of the element at `start`, and
+    /// `TagName().Loc.Pos()`. `name` is the range from the first token of the name to its end.
+    fn opening_tag_name(&self, tag: ExprId, start: u32, name: (u32, u32)) -> ((u32, u32), u32) {
+        match self.is_missing_tag_name(tag) {
+            true => ((name.1, name.1), name.1),
+            // The `<` ends there.
+            false => (name, start + 1),
+        }
     }
 
     /// `tagNamesAreEquivalent`, for names whose source text differs.
@@ -451,12 +481,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
+    /// True if a `#name` is a JSX name whose text includes the `#`, as before TypeScript 7.1, whose `ScanJsxIdentifier`
+    /// took a private identifier for an identifier.
+    #[inline(always)]
+    fn reads_private_names_as_jsx_names(&self) -> bool {
+        self.options.dialect.typescript_5 || self.options.is_before_typescript_7_1
+    }
+
     /// `scanJsxIdentifier`
     #[inline(always)]
     fn scan_jsx_identifier(&mut self) {
         if self.token().is_identifier_or_keyword()
             && (self.lx.has_escape
                 || self.recovers() && self.lx.src.get(self.lx.end as usize) == Some(&b'-'))
+            && (self.token() != T::PrivateIdentifier || self.reads_private_names_as_jsx_names())
         {
             self.unusual_jsx_identifier();
         }
@@ -530,8 +568,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parseIdentifierNameErrorOnUnicodeEscapeSequence`, at a token that `scan_jsx_identifier` didn't turn into an
-    /// identifier.
+    /// `parseJsxIdentifierName`, at a token that `scan_jsx_identifier` didn't turn into an identifier. A `#name` is
+    /// consumed, and the missing identifier follows it.
     #[cold]
     #[inline(never)]
     fn jsx_identifier_at_non_identifier(&mut self) -> Atom {
@@ -542,11 +580,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.token() != T::PrivateIdentifier {
             return self.missing_identifier(0, 0).0;
         }
-        // `ScanJsxIdentifier` turns it into an identifier whose text includes the `#`.
-        self.unusual_jsx_identifier();
-        let name = self.lx.atom;
+        if self.reads_private_names_as_jsx_names() {
+            // `ScanJsxIdentifier` turned it into an identifier whose text includes the `#`.
+            self.unusual_jsx_identifier();
+            let name = self.lx.atom;
+            self.next();
+            return name;
+        }
+        self.error_at_token(1003, &[]);
         self.next();
-        name
+        known::empty
     }
 
     /// `parseJsxTagName`, `parseJsxAttributeName`. Returns the name's text, which may include a namespace, its start,
@@ -633,9 +676,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn jsx_element_name(&mut self) -> ExprId {
         let (name, start, is_special) = self.jsx_name();
         let mut expression = match is_special {
-            // `createMissingIdentifier`
+            // `createMissingIdentifier`, which follows the `#name` if `parseJsxIdentifierName` consumed one.
             true if name == known::empty => {
-                self.add_expr(ExprKind::Missing, start, self.full_start())
+                self.add_expr(ExprKind::Missing, self.pos(), self.full_start())
             }
             // oxc accepts `a-b.c`.
             true if self.token() == T::Dot
@@ -739,7 +782,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
             }
             // `parseJsxAttribute`
-            let (name, pos, _) = self.jsx_name();
+            let (name, start, _) = self.jsx_name();
+            // A name that is a missing identifier is where the `#name` before it ends.
+            let pos = match name == known::empty {
+                true => self.prev_end(),
+                false => start,
+            };
             let mut value = ExprId::NONE;
             let mut braces = None;
             if self.token() == T::Equals {
@@ -765,7 +813,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         };
                         self.expect(T::CloseBrace);
                     }
-                    T::LessThan if self.recovers() => value = self.jsx_elements_after_equals(),
+                    T::LessThan if self.recovers() => value = self.jsx_element_after_equals(),
                     T::LessThan => (value, _) = self.jsx_element(true, ExprId::NONE),
                     _ => self.missing_jsx_attribute_value(),
                 }
@@ -781,7 +829,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 name_kind: NameKind::Jsx,
                 value,
                 pos,
-                start: pos,
+                start,
                 end,
                 postfix_token: 0,
             });
@@ -802,9 +850,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// `parseJsxAttributeValue`, at the `<` of an element.
     #[cold]
     #[inline(never)]
-    fn jsx_elements_after_equals(&mut self) -> ExprId {
+    fn jsx_element_after_equals(&mut self) -> ExprId {
         self.skip_whitespace_after_equals();
-        self.jsx_elements(false)
+        self.jsx_elements(true)
     }
 
     /// `parseJsxAttributeValue`, at a token that can't start a value.
@@ -837,7 +885,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// Call at the `}` of `{expression}`, which starts at `open` and ends at `end`.
     #[inline(always)]
     fn finish_jsx_expression_container(&mut self, expression: ExprId, open: u32, end: u32) {
-        if COMMENTS && open <= self.lx.max_relevant_node_start {
+        if GENERAL && open <= self.lx.max_relevant_node_start {
             self.finish_jsx_expression_container_near_comment(expression, open, end);
         }
     }

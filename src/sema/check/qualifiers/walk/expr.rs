@@ -357,7 +357,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
                 }
                 Value::of_parts(Vec::new(), all)
             }
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 hir.ids(args).for_each(|argument| {
                     self.expr(argument);
                 });

@@ -1,43 +1,36 @@
 //! A generic wrapper for the HTTP(s) Server `RequestContext`s.
 //! Only really exists because of `NewServer()` and `NewRequestContext()` generics.
 
-use core::ffi::{c_uint, c_void};
+use core::cell::Cell;
+use core::ffi::c_uint;
 
 use bun_uws as uws;
 
-use crate::webcore::CookieMap;
+use crate::webcore::CookieMapRef;
 
 use super::request_context::RequestContext;
 
-// The eight monomorphizations of `NewRequestContext` (ssl × debug × mux),
-// where mux = HTTP/2 or HTTP/3 (see `request_context::Req`).
-type HttpCtx = RequestContext<false, false, false>;
-type HttpsCtx = RequestContext<true, false, false>;
-type DebugHttpCtx = RequestContext<false, true, false>;
-type DebugHttpsCtx = RequestContext<true, true, false>;
-type HttpMuxCtx = RequestContext<false, false, true>;
-type HttpsMuxCtx = RequestContext<true, false, true>;
-type DebugHttpMuxCtx = RequestContext<false, true, true>;
-type DebugHttpsMuxCtx = RequestContext<true, true, true>;
+// The four monomorphizations of `NewRequestContext` (ssl × mux),
+// where mux = HTTP/2 or HTTP/3.
+type HttpCtx = RequestContext<false, false>;
+type HttpsCtx = RequestContext<true, false>;
+type HttpMuxCtx = RequestContext<false, true>;
+type HttpsMuxCtx = RequestContext<true, true>;
 
 // The `bun_ptr::impl_tagged_ptr_union!` macro hits the orphan rule from
 // outside `bun_ptr`, so store `(tag: u8, ptr: *mut ())` as two fields.
 // A tagged-pointer pack would be 8 bytes instead of 16. AnyRequestContext is
 // stored inside `webcore::Request` (one per in-flight request); if profiling
 // flags the extra 8 bytes, move the impl_tagged_ptr_union! invocation into
-// `bun_ptr` for these eight types.
+// `bun_ptr` for these four types.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CtxTag {
     None = 0,
     Http,
     Https,
-    DebugHttp,
-    DebugHttps,
     HttpMux,
     HttpsMux,
-    DebugHttpMux,
-    DebugHttpsMux,
 }
 
 #[derive(Copy, Clone)]
@@ -57,27 +50,23 @@ impl AnyRequestContext {
 pub(crate) struct AnyRequestContextRef(AnyRequestContext);
 
 /// Internal: maps each `RequestContext` monomorphization to its tag so
-/// `AnyRequestContext::init` is generic over the eight types without `TypeList`.
+/// `AnyRequestContext::init` is generic over the four types without `TypeList`.
 pub trait CtxKind {
     const TAG: CtxTag;
 }
 
-const fn ctx_tag_for(ssl: bool, dbg: bool, mux: bool) -> CtxTag {
-    match (ssl, dbg, mux) {
-        (false, false, false) => CtxTag::Http,
-        (true, false, false) => CtxTag::Https,
-        (false, true, false) => CtxTag::DebugHttp,
-        (true, true, false) => CtxTag::DebugHttps,
-        (false, false, true) => CtxTag::HttpMux,
-        (true, false, true) => CtxTag::HttpsMux,
-        (false, true, true) => CtxTag::DebugHttpMux,
-        (true, true, true) => CtxTag::DebugHttpsMux,
+const fn ctx_tag_for(ssl: bool, mux: bool) -> CtxTag {
+    match (ssl, mux) {
+        (false, false) => CtxTag::Http,
+        (true, false) => CtxTag::Https,
+        (false, true) => CtxTag::HttpMux,
+        (true, true) => CtxTag::HttpsMux,
     }
 }
 
-// One impl over the const parameters, so that no caller spells the eight concrete types.
-impl<const SSL: bool, const DBG: bool, const MUX: bool> CtxKind for RequestContext<SSL, DBG, MUX> {
-    const TAG: CtxTag = ctx_tag_for(SSL, DBG, MUX);
+// One impl over the const parameters, so that no caller spells the four concrete types.
+impl<const SSL: bool, const MUX: bool> CtxKind for RequestContext<SSL, MUX> {
+    const TAG: CtxTag = ctx_tag_for(SSL, MUX);
 }
 
 impl AnyRequestContext {
@@ -91,13 +80,13 @@ impl AnyRequestContext {
 
 /// Dispatch `$body` to the concrete RequestContext type behind the tagged
 /// pointer. The pointer types only differ in their const-generic parameters
-/// (ssl/debug/mux), so every method body is identical — this collapses what
+/// (ssl/mux), so every method body is identical — this collapses what
 /// used to be hand-written switch arms per accessor.
 ///
 /// Rust closures cannot be generic over
 /// `T`, so a macro is the closest structural equivalent.
 macro_rules! dispatch {
-    ($self:expr, $default:expr, |$T:ident, $ctx:ident| $body:expr) => {{
+    ($self:expr, $default:expr, |$ctx:ident| $body:expr) => {{
         let this = $self;
         macro_rules! arm {
             ($Ty:ty) => {{
@@ -105,8 +94,6 @@ macro_rules! dispatch {
                 // duration of the dispatch arm. `RequestContext` is
                 // interior-mutable, so a shared reborrow suffices.
                 let $ctx = unsafe { &*this.ptr.cast::<$Ty>() };
-                type $T = $Ty;
-                let _ = core::marker::PhantomData::<$T>;
                 $body
             }};
         }
@@ -114,12 +101,8 @@ macro_rules! dispatch {
             CtxTag::None => $default,
             CtxTag::Http => arm!(HttpCtx),
             CtxTag::Https => arm!(HttpsCtx),
-            CtxTag::DebugHttp => arm!(DebugHttpCtx),
-            CtxTag::DebugHttps => arm!(DebugHttpsCtx),
             CtxTag::HttpMux => arm!(HttpMuxCtx),
             CtxTag::HttpsMux => arm!(HttpsMuxCtx),
-            CtxTag::DebugHttpMux => arm!(DebugHttpMuxCtx),
-            CtxTag::DebugHttpsMux => arm!(DebugHttpsMuxCtx),
         }
     }};
     // Raw-pointer variant: hands the typed `*mut T` to `$body`. For `end_chunk`,
@@ -137,19 +120,15 @@ macro_rules! dispatch {
             CtxTag::None => $default,
             CtxTag::Http => arm!(HttpCtx),
             CtxTag::Https => arm!(HttpsCtx),
-            CtxTag::DebugHttp => arm!(DebugHttpCtx),
-            CtxTag::DebugHttps => arm!(DebugHttpsCtx),
             CtxTag::HttpMux => arm!(HttpMuxCtx),
             CtxTag::HttpsMux => arm!(HttpsMuxCtx),
-            CtxTag::DebugHttpMux => arm!(DebugHttpMuxCtx),
-            CtxTag::DebugHttpsMux => arm!(DebugHttpsMuxCtx),
         }
     }};
 }
 
 impl AnyRequestContextRef {
     pub(super) fn new(ctx: AnyRequestContext) -> Self {
-        dispatch!(ctx, (), |_T, ctx| ctx.ref_());
+        dispatch!(ctx, (), |ctx| ctx.ref_());
         Self(ctx)
     }
 }
@@ -163,7 +142,7 @@ impl core::ops::Deref for AnyRequestContextRef {
 
 impl Drop for AnyRequestContextRef {
     fn drop(&mut self) {
-        dispatch!(self.0, (), |_T, ctx| ctx.deref())
+        dispatch!(self.0, (), |ctx| ctx.deref())
     }
 }
 
@@ -172,14 +151,14 @@ impl AnyRequestContext {
         self,
         deferred: crate::bake::dev_server::deferred_request::Handle,
     ) {
-        dispatch!(self, (), |_T, ctx| {
+        dispatch!(self, (), |ctx| {
             let old = ctx.deferred_request.replace(Some(deferred));
             debug_assert!(old.is_none(), "deferred_request set twice");
         })
     }
 
     pub(crate) fn memory_cost(self) -> usize {
-        dispatch!(self, 0, |_T, ctx| ctx.memory_cost())
+        dispatch!(self, 0, |ctx| ctx.memory_cost())
     }
 
     pub fn get<T: CtxKind>(self) -> Option<*mut T> {
@@ -191,53 +170,32 @@ impl AnyRequestContext {
     }
 
     pub(crate) fn set_timeout(self, seconds: c_uint) -> bool {
-        dispatch!(self, false, |_T, ctx| ctx.set_timeout(seconds))
+        dispatch!(self, false, |ctx| ctx.set_timeout(seconds))
     }
 
-    pub(crate) fn set_cookies(self, cookie_map: Option<&CookieMap>) {
-        dispatch!(self, (), |_T, ctx| ctx.set_cookies(cookie_map))
+    pub(crate) fn set_cookies(self, cookie_map: CookieMapRef) {
+        dispatch!(self, (), |ctx| ctx.set_cookies(cookie_map))
     }
 
     pub(crate) fn get_remote_socket_info(self) -> Option<uws::SocketAddress> {
-        dispatch!(self, None, |_T, ctx| ctx.get_remote_socket_info())
+        dispatch!(self, None, |ctx| ctx.get_remote_socket_info())
     }
 
     pub(crate) fn detach_request(self) {
-        dispatch!(self, (), |_T, ctx| {
-            ctx.req.set(None);
-        })
+        dispatch!(self, (), |ctx| ctx.detach_request())
     }
 
-    /// Wont actually set anything if `self` is `.none`
-    pub(crate) fn set_request(self, req: *mut uws::Request) {
-        dispatch!(self, (), |T, ctx| {
-            if T::IS_MUX {
-                // HTTP/2 and HTTP/3 populate url/headers eagerly
-                return;
-            }
-            // `Req<_,_> = c_void` (erased handle). For non-mux the underlying
-            // type is always `uws::Request`, so the cast is purely nominal.
-            ctx.req.set(Some(req.cast::<c_void>()));
-        })
-    }
-
-    pub(crate) fn get_request(self) -> Option<*mut uws::Request> {
-        dispatch!(self, None, |T, ctx| {
-            if T::IS_MUX {
-                // url/headers already on the Request
-                return None;
-            }
-            ctx.req.get().map(|p| p.cast::<uws::Request>())
-        })
+    pub(crate) fn get_request(this: &Cell<Self>) -> Option<&uws::Request> {
+        dispatch!(this.get(), None, |ctx| ctx.req())
     }
 
     pub(crate) fn set_signal_aborted(self, reason: crate::server::jsc::CommonAbortReason) {
-        dispatch!(self, (), |_T, ctx| ctx.set_signal_aborted(reason))
+        dispatch!(self, (), |ctx| ctx.set_signal_aborted(reason))
     }
 
     /// Address of the server that received this request. `None` once detached.
     pub(crate) fn server_ptr(self) -> Option<*const ()> {
-        dispatch!(self, None, |_T, ctx| {
+        dispatch!(self, None, |ctx| {
             ctx.try_server()
                 .map(|server| server.as_const_ptr().cast::<()>())
         })
@@ -245,22 +203,22 @@ impl AnyRequestContext {
 
     /// For a caller that answers the request by itself.
     pub(crate) fn detach_response(self) {
-        dispatch!(self, (), |_T, ctx| drop(ctx.detach_response()))
+        dispatch!(self, (), |ctx| drop(ctx.detach_response()))
     }
 
     pub(crate) fn end_with_internal_server_error(self) {
-        dispatch!(self, (), |_T, ctx| ctx.end_with_internal_server_error())
+        dispatch!(self, (), |ctx| ctx.end_with_internal_server_error())
     }
 
     pub fn on_request_body_stream_drained(self) {
-        dispatch!(self, (), |_T, ctx| ctx.on_request_body_stream_drained())
+        dispatch!(self, (), |ctx| ctx.on_request_body_stream_drained())
     }
 
     pub fn write_chunk(
         self,
         data: &crate::webcore::streams::Result<'_>,
-    ) -> crate::webcore::streams::Writable {
-        dispatch!(self, crate::webcore::streams::Writable::Done, |_T, ctx| ctx
+    ) -> crate::webcore::streams::Writable<'static> {
+        dispatch!(self, crate::webcore::streams::Writable::Done, |ctx| ctx
             .write_chunk(data))
     }
 

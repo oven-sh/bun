@@ -38,6 +38,7 @@ fn wrap_compilation(compilation: Compilation) -> interface::Compilation {
         levels_above_root: compilation.started_workers.levels_above_root,
         holds_source_paths: compilation.holds_source_paths,
         program_files: compilation.started_workers.program_files,
+        prefixed_forms: compilation.started_workers.prefixed_forms,
         names_added_to_builtins: compilation.names_added_to_builtins,
         engine: interface::engine::EngineResult(Opaque::new(compilation.engine)),
         summary: interface::compile::ProgramSummary {
@@ -78,7 +79,7 @@ interface::define_linked_functions! {
         compile(options, provider, log).map(wrap_compilation).map_err(wrap_failure)
     }
 
-    fn bun_aot_log_diagnostic(log: &mut Log, code: Code, arguments: &[&[u8]]) {
+    fn bun_aot_log_diagnostic(log: &Log, code: Code, arguments: &[&[u8]]) {
         log_diagnostic(log, code, arguments);
     }
 

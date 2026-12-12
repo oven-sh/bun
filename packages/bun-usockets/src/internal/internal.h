@@ -194,6 +194,9 @@ extern struct ssl_ctx_st *us_dispatch_server_name(void *bun_socket, const char *
 extern int us_dispatch_alpn_offer(struct ssl_st *ssl, const unsigned char *protocols, unsigned int length);
 /* BoringSSL's ALPN select callback, for a server-side SSL whose listen socket has no us_listen_socket_set_alpn list. */
 extern int us_dispatch_alpn_select(struct ssl_st *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen);
+/* BoringSSL's PSK callbacks, for an SSL that called us_ssl_on_psk. A client gets the server's hint (or NULL) and fills `identity`, whose size
+ * counts the terminator. A server gets the client's identity and a NULL `identity`. Returns the length of `psk`, or 0 to fail the handshake. */
+extern unsigned int us_dispatch_psk(struct ssl_st *ssl, const char *peer_name, char *identity, unsigned int identity_size, unsigned char *psk, unsigned int psk_size);
 extern struct us_socket_t *us_dispatch_ssl_raw_tap(us_socket_r s, char *data, int length);
 
 extern int Bun__addrinfo_get(struct us_loop_t* loop, const char* host, uint16_t port,  struct addrinfo_request** ptr);
@@ -281,6 +284,14 @@ void us_internal_loop_dispatch(us_loop_r loop);
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
 void us_internal_free_loop_ssl_data(us_loop_r loop);
+/* 0 if a write is batched. */
+int us_internal_ssl_trim_scratch(us_loop_r loop);
+
+/* How much of a per-loop buffer stays resident between transfers. */
+#define LIBUS_SCRATCH_KEPT_LENGTH (32 * 1024)
+void us_internal_loop_scratch_did_grow(us_loop_r loop);
+/* For a buffer of the size and padding of recv_buf that nothing is reading. */
+void us_internal_discard_grown_scratch(char *buffer);
 
 /* Socket context related */
 void us_internal_socket_group_link_socket(us_socket_group_r group, us_socket_r s);
@@ -330,6 +341,10 @@ void us_internal_socket_raw_shutdown(us_socket_r s);
 /* us_socket_raw_write that stores us_internal_classify_failed_send's answer for a failed send(). */
 int us_internal_socket_raw_write(us_socket_r s, const char *data, int length, int *fatal_send_error);
 void us_internal_rearm_writable(us_socket_r s);
+#ifndef _WIN32
+/* 0 where the kernel does not say, as in a sandbox that refuses the ioctl. */
+int us_internal_has_unsent_bytes(us_socket_r s);
+#endif
 /* `error` (LIBUS_ERR numbering) is why a send() failed for good. Ends the write side and has the loop
  * run us_internal_socket_close_after_rejected_send: no write may close under its caller. */
 void us_internal_socket_reject_send(us_socket_r s, int error);
@@ -468,6 +483,8 @@ struct us_socket_t {
   unsigned char send_rejected : 1;
   /* us_socket_set_owner_holds_tail */
   unsigned char owner_holds_tail : 1;
+  /* A lingering close shut the write side down behind its close_notify, not the owner. */
+  unsigned char ssl_close_sent_fin : 1;
   union {
     /* Consecutive send() failures with an errno that is neither
      * would-block/transient nor a known peer-gone error (see

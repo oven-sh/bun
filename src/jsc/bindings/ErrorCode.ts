@@ -240,6 +240,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_TLS_INVALID_PROTOCOL_METHOD", TypeError],
   ["ERR_TLS_INVALID_PROTOCOL_VERSION", TypeError],
   ["ERR_TLS_PROTOCOL_VERSION_CONFLICT", TypeError],
+  ["ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED", Error],
   ["ERR_TLS_RENEGOTIATION_DISABLED", Error],
   ["ERR_TLS_RENEGOTIATION_UNSUPPORTED", Error],
   ["ERR_TLS_REQUIRED_SERVER_NAME", Error],
@@ -362,6 +363,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_HTTP_SOCKET_ENCODING", Error],
   ["ERR_HTTP2_TOO_MANY_ORIGINS", Error],
   ["ERR_PATCH_DOES_NOT_APPLY", Error],
+  ["ERR_WORKER_INIT_FAILED", Error],
   ["ERR_ZIP_ARCHIVE_TOO_LARGE", RangeError],
   ["ERR_ZIP_ENTRY_CORRUPT", Error],
   ["ERR_ZIP_ENTRY_NOT_FOUND", Error],
@@ -369,5 +371,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_INVALID_ARCHIVE", Error],
   ["ERR_ZIP_NOT_WRITABLE", TypeError],
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
+  ["ERR_ZIP_INVALID_PASSWORD", Error],
+  ["ERR_ZIP_MISSING_PASSWORD", Error],
 ];
 export default errors;

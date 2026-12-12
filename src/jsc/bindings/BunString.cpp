@@ -14,8 +14,6 @@
 #include "JavaScriptCore/PutPropertySlot.h"
 
 #include "wtf/SIMDUTF.h"
-#include "JSDOMURL.h"
-#include "DOMURL.h"
 #include "ZigGlobalObject.h"
 #include "IDLTypes.h"
 #include "MimallocWTFMalloc.h"
@@ -30,7 +28,6 @@
 #include "JSDOMWrapperCache.h"
 #include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
-#include "JSDOMConstructor.h"
 #include "JSDOMConvertAny.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertBoolean.h"
@@ -49,8 +46,7 @@
 using namespace JSC;
 extern "C" BunString BunString__fromBytes(const char* bytes, size_t length);
 
-// Cold path for the Rust-side inlined `deref()`: caller has already brought
-// the refcount to zero via `fetch_sub`, so this is destroy-only.
+// For the Rust-side inlined `deref()`, which has found the last reference.
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__destroy(WTF::StringImpl* impl)
 {
     WTF::StringImpl::destroy(impl);
@@ -334,17 +330,12 @@ BunString toStringView(StringView view)
     };
 }
 
-// We don't want to ban atomiziation for tiny strings that are potentially going
-// to appear as properties/identifiers in JS. So we should only do this for long
-// strings that are unlikely to ever be atomized.
-static constexpr unsigned int kMinCrossThreadShareableLength = 256;
-
 // An isolated copy still gets handed to (possibly several) receiving threads —
-// BroadcastChannel fans a single SerializedScriptValue out to N contexts, each
+// BroadcastChannel fans a single message out to N contexts, each
 // of which deserializes the same stored string — so the copy needs the same
 // pre-hash + never-atomize treatment as a directly-shared original. Otherwise
 // a receiver atomizes it into its own thread's table, or writes the flags word, which StringImpl::setMutableFlags() stores atomically only above one reference. Static strings are immortal, pre-hashed and safe to share as-is.
-Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
+static Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
 {
     Ref<WTF::StringImpl> copy = impl.isolatedCopy();
     if (!copy->isStatic()) {
@@ -352,6 +343,20 @@ Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
         copy->setNeverAtomize();
     }
     return copy;
+}
+
+template<typename CharacterType>
+static RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes)
+{
+    std::span<CharacterType> characters;
+    auto impl = WTF::StringImpl::tryCreateUninitialized(bytes.size() / sizeof(CharacterType), characters);
+    memcpySpan(asWritableBytes(characters), bytes.first(characters.size_bytes()));
+    return impl;
+}
+
+RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool is8Bit)
+{
+    return is8Bit ? tryCopyCharacters<Latin1Character>(bytes) : tryCopyCharacters<char16_t>(bytes);
 }
 
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
@@ -365,16 +370,6 @@ Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
             impl.setNeverAtomize();
     }
     return impl;
-}
-
-WTF::String toCrossThreadShareable(const WTF::String& string)
-{
-    auto* impl = string.impl();
-    if (!impl)
-        return string;
-    if (impl->length() < kMinCrossThreadShareableLength)
-        return threadShareableCopy(*impl);
-    return makeThreadShareable(*impl);
 }
 
 std::optional<UTF8View> UTF8View::tryCreate(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, WTF::StringView view)
@@ -603,22 +598,6 @@ extern "C" size_t URL__originLength(const char* latin1_slice, size_t len)
     return url.pathStart();
 }
 
-extern "C" JSC::EncodedJSValue BunString__toJSDOMURL(JSC::JSGlobalObject* lexicalGlobalObject, const BunString* bunString)
-{
-    auto& globalObject = *uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    auto& vm = globalObject.vm();
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-
-    auto str = bunString->toWTFString(BunString::ZeroCopy);
-
-    auto object = WebCore::DOMURL::create(str, String());
-    auto jsValue = WebCore::toJSNewlyCreated<WebCore::IDLInterface<WebCore::DOMURL>>(*lexicalGlobalObject, globalObject, throwScope, WTF::move(object));
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto* jsDOMURL = uncheckedDowncast<WebCore::JSDOMURL>(jsValue.asCell());
-    vm.heap.reportExtraMemoryAllocated(jsDOMURL, jsDOMURL->wrapped().memoryCostForGC());
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsValue));
-}
-
 extern "C" BunString URL__getHrefFromJS(EncodedJSValue encodedValue, JSC::JSGlobalObject* globalObject)
 {
     auto throwScope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -685,6 +664,80 @@ extern "C" bool URL__fromString(void* storage, const BunString* input, const WTF
     return false;
 }
 
+extern "C" void URL__fromStringImpl(void* storage, WTF::StringImpl& input, const WTF::URL* base)
+{
+    if (base)
+        new (NotNull, storage) WTF::URL(*base, WTF::String { input });
+    else
+        new (NotNull, storage) WTF::URL(WTF::String { input });
+}
+
+extern "C" void URL__copy(void* storage, const WTF::URL* url)
+{
+    new (NotNull, storage) WTF::URL(*url);
+}
+
+extern "C" bool URL__isValid(const WTF::URL* url)
+{
+    return url->isValid();
+}
+
+extern "C" const WTF::StringImpl* URL__string(const WTF::URL* url)
+{
+    auto* string = url->string().impl();
+    return string ? string : WTF::StringImpl::empty();
+}
+
+extern "C" bool URL__hasSpecialScheme(const WTF::URL* url)
+{
+    return url->hasSpecialScheme();
+}
+
+extern "C" bool URL__protocolIsInHTTPFamily(const WTF::URL* url)
+{
+    return url->protocolIsInHTTPFamily();
+}
+
+extern "C" bool URL__isDefaultPort(const WTF::URL* url, uint16_t port)
+{
+    return WTF::isDefaultPortForProtocol(port, url->protocol());
+}
+
+extern "C" EncodedSlice URL__fragmentIdentifierWithLeadingNumberSign(const WTF::URL* url)
+{
+    return Zig::toEncodedSlice(url->fragmentIdentifierWithLeadingNumberSign());
+}
+
+extern "C" BunString URL__fileSystemPath(const WTF::URL* url)
+{
+    return Bun::toStringRef(url->fileSystemPath()).leak();
+}
+
+extern "C" void URL__setHostAndPort(WTF::URL* url, const EncodedSlice* value)
+{
+    url->setHostAndPort(Zig::toStringView(*value));
+}
+
+extern "C" void URL__setPort(WTF::URL* url, uint16_t port)
+{
+    url->setPort(port);
+}
+
+extern "C" void URL__removePort(WTF::URL* url)
+{
+    url->setPort(std::nullopt);
+}
+
+extern "C" void URL__removeQuery(WTF::URL* url)
+{
+    url->setQuery({});
+}
+
+extern "C" void URL__removeFragmentIdentifier(WTF::URL* url)
+{
+    url->removeFragmentIdentifier();
+}
+
 extern "C" void URL__deinit(WTF::URL* url)
 {
     url->~URL();
@@ -718,6 +771,31 @@ extern "C" EncodedSlice URL__fragmentIdentifier(const WTF::URL* url)
 extern "C" bool URL__hasOpaquePath(const WTF::URL* url)
 {
     return url->hasOpaquePath();
+}
+
+extern "C" bool URL__hasFragmentIdentifier(const WTF::URL* url)
+{
+    return url->hasFragmentIdentifier();
+}
+
+extern "C" EncodedSlice URL__queryWithLeadingQuestionMark(const WTF::URL* url)
+{
+    return Zig::toEncodedSlice(url->queryWithLeadingQuestionMark());
+}
+
+extern "C" BunString URL__protocolHostAndPort(const WTF::URL* url)
+{
+    return Bun::toStringRef(url->protocolHostAndPort()).leak();
+}
+
+extern "C" void URL__setProtocol(WTF::URL* url, const EncodedSlice* value)
+{
+    url->setProtocol(Zig::toStringView(*value));
+}
+
+extern "C" void URL__removeCredentials(WTF::URL* url)
+{
+    url->removeCredentials();
 }
 
 extern "C" void URL__setUsername(WTF::URL* url, const EncodedSlice* value)
@@ -937,6 +1015,48 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadShareable(
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::StringImpl* str)
 {
     str->hash();
+}
+
+extern "C" const WTF::StringImpl* WTFStringImpl__empty() { return WTF::StringImpl::empty(); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCreateUninitialized8(size_t length)
+{
+    std::span<Latin1Character> characters;
+    return WTF::StringImpl::tryCreateUninitialized(length, characters).leakRef();
+}
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCreateUninitialized16(size_t length)
+{
+    std::span<char16_t> characters;
+    return WTF::StringImpl::tryCreateUninitialized(length, characters).leakRef();
+}
+
+extern "C" size_t WTFStringImpl__costDuringGC(WTF::StringImpl& string) { return string.costDuringGC(); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__toWellFormed(WTF::StringImpl* string)
+{
+    return WTF::replaceUnpairedSurrogatesWithReplacementCharacter(WTF::String(adoptRef(*string))).releaseImpl().leakRef();
+}
+
+extern "C" bool WTFStringImpl__borrowsCharacters(const WTF::StringImpl& string) { return string.isExternal(); }
+
+extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
+
+static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
+{
+    if (bytesOf(string).size() < Bun::minBytesOfSharedString || !WTFStringImpl__isThreadIsolated(&string))
+        return nullptr;
+    if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
+        return nullptr;
+    return &Bun::makeThreadShareable(string).leakRef();
+}
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCopyToShare(const WTF::StringImpl& string)
+{
+    RefPtr copy = Bun::tryCopyCharacters(bytesOf(string), string.is8Bit());
+    return copy ? &Bun::makeThreadShareable(*copy).leakRef() : nullptr;
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSValue__upsertBunStringArray(

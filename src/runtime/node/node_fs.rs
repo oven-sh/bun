@@ -522,6 +522,11 @@ fn is_source_path_in_executable(path: &[u8]) -> bool {
     })
 }
 
+/// The executable holds `path`, which is absolute, as a file or a folder.
+pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
+    is_in_executable(path) || is_source_path_in_executable(path)
+}
+
 /// What the executable holds lies on the file system that holds the executable.
 fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
     let path = &args.path;
@@ -1229,7 +1234,7 @@ mod _async_tasks {
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
     // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
     // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
-    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe.
+    // SAFETY: as for `impl_fs_argument!`; the pool only asks the `AbortSignal` for `aborted()`, and the job is dropped on the JS thread.
     unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
@@ -1505,6 +1510,11 @@ mod _async_tasks {
         }
     }
 
+    thread_local! {
+        /// Were it freed, mimalloc would give its page back when the thread sleeps and set up another at the next call.
+        static POOL_PATH_BUF: core::cell::Cell<Path> = core::cell::Cell::default();
+    }
+
     /// The JS-thread half of an async fs operation.
     #[derive(bun_jsc::JsAffine)]
     pub(crate) struct AsyncFSJs {
@@ -1527,8 +1537,15 @@ mod _async_tasks {
 
         fn run(mut job: Running<Self>) {
             let this = job.off();
-            let mut node_fs = NodeFS::default();
+            let mut node_fs = NodeFS {
+                sync_error_buf: POOL_PATH_BUF.take(),
+                vm: None,
+            };
             this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            // The buffer never shrinks, so one that grew for a path too long to open is not kept.
+            if let Ok(path) = node_fs.sync_error_buf.check_len() {
+                POOL_PATH_BUF.set(path);
+            }
             job.finish();
         }
 
@@ -6391,10 +6408,12 @@ impl NodeFS {
         // The sync case claims the per-VM pipe-read scratch when it is free;
         // otherwise (async, no VM, or a read further up the stack holds it)
         // a heap buffer stands in.
-        let mut scratch = match self.vm {
-            Some(vm) if flavor == Flavor::Sync => vm.rare_data().pipe_read_scratch.claim(),
+        let shared_scratch = match self.vm {
+            Some(vm) if flavor == Flavor::Sync => Some(&*vm.rare_data().pipe_read_scratch),
             _ => None,
         };
+        let mut scratch = shared_scratch.and_then(|shared| shared.claim());
+        let shared_scratch = shared_scratch.filter(|_| scratch.is_some());
         let mut heap_buffer: Vec<u8> = Vec::new();
         let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
         let pre_stat_buf = match &mut scratch {
@@ -6408,7 +6427,11 @@ impl NodeFS {
         let len = spare.len().min(pre_stat_max);
         let mut pre_stat_buf = BorrowedBuf::from(&mut spare[..len]);
         while pre_stat_buf.len() < pre_stat_buf.capacity() {
-            if read_descriptor(file.fd(), pre_stat_buf.unfilled())? == 0 {
+            let read = read_descriptor(file.fd(), pre_stat_buf.unfilled());
+            if let Some(shared) = shared_scratch {
+                shared.note_filled(pre_stat_buf.len());
+            }
+            if read? == 0 {
                 did_succeed = true;
                 break;
             }

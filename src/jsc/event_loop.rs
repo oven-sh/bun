@@ -10,6 +10,7 @@
 //! poll deadline). See PORTING.md §Dispatch.
 
 use core::cell::{Cell, OnceCell, UnsafeCell};
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
@@ -224,6 +225,34 @@ impl Stopped {
                 unreachable!("throwTerminationException returned without an exception pending")
             }
         }
+    }
+}
+
+/// Keeps the event loop of this thread's VM alive while it is active.
+#[derive(Default)]
+pub struct EventLoopKeepAlive(Cell<bool>, PhantomData<*const ()>);
+
+impl EventLoopKeepAlive {
+    pub fn is_active(&self) -> bool {
+        self.0.get()
+    }
+
+    pub fn set_active(&self, is_active: bool) {
+        if self.0.replace(is_active) == is_active {
+            return;
+        }
+        let event_loop = VirtualMachine::get().event_loop();
+        if is_active {
+            event_loop.ref_keep_alive();
+        } else {
+            event_loop.unref_keep_alive();
+        }
+    }
+}
+
+impl Drop for EventLoopKeepAlive {
+    fn drop(&mut self) {
+        self.set_active(false);
     }
 }
 
@@ -456,7 +485,12 @@ impl EventLoop {
     ) -> Result<bool, Stopped> {
         jsc_vm.release_weak_refs();
 
-        match JSC__JSGlobalObject__drainMicrotasks(global_object) {
+        let drained = {
+            // `bun test` and `maybe_drain_microtasks` get here with a count of zero.
+            let _entered = self.enter_scope_without_checkpoint();
+            JSC__JSGlobalObject__drainMicrotasks(global_object)
+        };
+        match drained {
             drain_result::SUCCESS => {}
             drain_result::STOPPED => return Err(Stopped),
             // The exception is on its way to a fold, which drains after taking

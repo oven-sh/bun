@@ -14,7 +14,9 @@ use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, FnBody, FnId, FnKind, MemberKey, PatKind, PropId,
     PropKey, PropKind, Span, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
+use bun_sema::import_sites::is_exported;
 use bun_sema::util::FxHashMap;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 pub(super) struct Bootstrap {
@@ -436,10 +438,12 @@ impl Finder<'_, '_> {
         let marks: SmallVec<[Atom; 2]> = marks.collect::<Option<_>>()?;
         let module_object = self.read_module_object(function, value, key, &marks);
         let is_own_name = bound.declared_symbol(Decl::Fn(function)).some() == Some(require);
-        let is_stable = [require, modules, cache]
-            .iter()
-            .all(|&symbol| bound.is_stable_binding(symbol) && !bound.is_visible_to_eval(symbol));
-        (is_own_name && is_stable && modules != cache).then_some(Parts {
+        let is_only_seen_here = [require, modules, cache].iter().all(|&symbol| {
+            bound.is_stable_binding(symbol)
+                && !bound.is_visible_to_eval(symbol)
+                && !is_exported(hir, bound, symbol)
+        });
+        (is_own_name && is_only_seen_here && modules != cache).then_some(Parts {
             require,
             modules,
             cache,
@@ -726,7 +730,7 @@ impl Finder<'_, '_> {
             }
         };
         let mut bodies: Vec<(u32, u32)> = candidates.iter().map(position).collect();
-        bodies.sort_unstable();
+        bodies.sort_numbers();
         bodies
     }
 
@@ -1089,7 +1093,7 @@ impl Finder<'_, '_> {
         let bodies = self.candidates[bootstrap.first_candidate as usize..].iter();
         let parameters = bodies.filter_map(|candidate| candidate.module.require_parameter);
         let mut names: Vec<SymbolId> = parameters.chain([bootstrap.require]).collect();
-        names.sort_unstable();
+        names.sort_numbers();
         names.into_boxed_slice()
     }
 
@@ -1208,22 +1212,27 @@ impl Finder<'_, '_> {
             scopes_around.push(CodeUnit::Function(function));
             next = bound.fns[function.idx()].enclosing.some();
         }
+        let is_declared_around = |binding: Binding| match binding {
+            Binding::Symbol(symbol) => {
+                scopes_around.contains(&bound.code_unit(bound.symbol_scope(symbol)))
+            }
+            Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
+        };
         let names_scope_around = (0..hir.exprs.len() as u32).map(ExprId).any(|name| {
+            // The text of a known eval stands behind the file, wherever its call is.
+            let position = hir[name].pos;
             if !matches!(hir[name].kind, ExprKind::Ident(_))
                 || !bound.is_evaluated_ident(name)
-                || !bootstrap.is_in_body(hir[name].pos)
+                || !(bootstrap.is_in_body(position) || hir.is_in_known_evaluation(position))
                 || matches!(self.decisions.decision(name), Decision::Constant(_))
             {
                 return false;
             }
-            match bound.binding(name) {
-                Binding::Symbol(symbol) => {
-                    scopes_around.contains(&bound.code_unit(bound.symbol_scope(symbol)))
-                }
-                Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
-            }
+            is_declared_around(bound.binding(name))
         });
-        if names_scope_around {
+        let analysis = self.files.analysis(self.file);
+        let mut implicit_reads = analysis.bindings_read_without_expression(hir, bound);
+        if names_scope_around || implicit_reads.any(is_declared_around) {
             self.refuse_bootstrap();
         }
     }

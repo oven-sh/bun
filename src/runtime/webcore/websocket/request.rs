@@ -1,0 +1,275 @@
+//! What to connect to, and what to ask it.
+
+use core::fmt::{self, Display, Write as _};
+
+use bun_collections::CaseInsensitiveAsciiStringArrayHashMap;
+use bun_core::{EncodedSlice, String as BunString, strings};
+use bun_http::Headers;
+use bun_http::ssl_config::SSLConfig;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_url::PercentEncoding;
+use bun_url::whatwg::{Parsed, URL};
+
+use super::options::TlsOptions;
+
+/// The message of a `SyntaxError`.
+pub(super) type Refusal = String;
+
+const MAX_QUOTED: usize = 1024;
+
+/// A URL in a message. A long one loses its middle.
+pub(super) struct Shortened<'a>(pub &'a BunString);
+
+impl Display for Shortened<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let length = self.0.length();
+        if length <= MAX_QUOTED {
+            return self.0.fmt(f);
+        }
+        let start = self.0.trunc(MAX_QUOTED / 2 - 1);
+        let end = self.0.substring(length - (MAX_QUOTED / 2 - 2));
+        write!(f, "{start}...{end}")
+    }
+}
+
+fn escape_protocol(protocol: &BunString) -> String {
+    let mut escaped = String::new();
+    for unit in (0..protocol.length()).map(|index| protocol.char_at(index)) {
+        if escaped.len() >= MAX_QUOTED {
+            escaped.push_str("...");
+            break;
+        }
+        match u8::try_from(unit) {
+            Ok(b'\\') => escaped.push_str("\\\\"),
+            Ok(printable @ 0x20..=0x7E) => escaped.push(char::from(printable)),
+            _ => write!(escaped, "\\u{unit:04X}").expect("a String takes everything"),
+        }
+    }
+    escaped
+}
+
+fn is_token(text: &BunString) -> bool {
+    let mut units = (0..text.length()).map(|index| u8::try_from(text.char_at(index)));
+    !text.is_empty() && units.all(|it| it.is_ok_and(bun_http_types::is_token_char))
+}
+
+fn validate_protocols(protocols: &[BunString]) -> Result<(), Refusal> {
+    if let Some(wrong) = protocols.iter().find(|it| !is_token(it)) {
+        let wrong = escape_protocol(wrong);
+        return Err(format!("Wrong protocol for WebSocket '{wrong}'"));
+    }
+    let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::default();
+    for protocol in protocols {
+        if bun_core::handle_oom(seen.get_or_put(&protocol.to_utf8())).found_existing {
+            let protocol = escape_protocol(protocol);
+            return Err(format!(
+                "WebSocket protocols contain duplicates: '{protocol}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn without_credentials(url: &URL) -> BunString {
+    let href = url.href();
+    if url.encoded_username().is_empty() && url.encoded_password().is_empty() {
+        return href;
+    }
+    Parsed::from_string(&href).map_or(BunString::EMPTY, |mut url| {
+        url.remove_credentials();
+        url.href()
+    })
+}
+
+/// The credentials are bytes, which need not be UTF-8.
+fn basic_authorization(url: &URL) -> Option<Vec<u8>> {
+    let (username, password) = (url.encoded_username(), url.encoded_password());
+    if username.is_empty() && password.is_empty() {
+        return None;
+    }
+    let username = PercentEncoding::decode_lenient_alloc(&username.to_utf8());
+    let password = PercentEncoding::decode_lenient_alloc(&password.to_utf8());
+    let mut authorization = b"Basic ".to_vec();
+    bun_base64::encode_append(&mut authorization, &[username, password].join(&b':'));
+    Some(authorization)
+}
+
+fn port_or_default(url: &URL, is_secure: bool) -> u16 {
+    u16::try_from(url.port()).unwrap_or(if is_secure { 443 } else { 80 })
+}
+
+/// One byte for each code unit, as in `fetch()`.
+pub(super) fn isomorphic_encode(text: &BunString) -> Vec<u8> {
+    if !text.is_utf16() {
+        return text.latin1().to_vec();
+    }
+    let units = text.utf16().iter();
+    units.map(|&it| u8::try_from(it).unwrap_or(b'?')).collect()
+}
+
+pub(super) struct Proxy {
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub is_secure: bool,
+    pub authorization: Option<Vec<u8>>,
+    pub headers: Headers,
+    /// With it, the options of the target are for the target alone.
+    pub tls: Option<TlsOptions>,
+}
+
+impl Proxy {
+    pub(super) fn new(url: &BunString, tls: Option<TlsOptions>) -> Result<Self, Refusal> {
+        let Some(url) = Parsed::from_string(url) else {
+            return Err(format!("Invalid proxy URL: {}", Shortened(url)));
+        };
+        let protocol = url.protocol();
+        let is_secure = protocol.eq_ascii(b"https");
+        if !is_secure && !protocol.eq_ascii(b"http") {
+            return Err(format!(
+                "Unsupported proxy protocol \"{protocol}\" (expected \"http\" or \"https\")"
+            ));
+        }
+        Ok(Self {
+            host: url.host().to_owned_slice(),
+            port: port_or_default(&url, is_secure),
+            is_secure,
+            authorization: basic_authorization(&url),
+            headers: Headers::default(),
+            tls,
+        })
+    }
+}
+
+/// The URL and the protocols, validated.
+pub(super) struct Target {
+    url: Parsed,
+    is_secure: bool,
+    resource: Vec<u8>,
+    unix_socket_path: Option<Vec<u8>>,
+    protocols: Vec<u8>,
+}
+
+impl Target {
+    pub(super) fn new(
+        url: &BunString,
+        protocols: &[BunString],
+        validates_protocols: bool,
+    ) -> Result<Self, Refusal> {
+        let Some(mut url) = Parsed::from_string(url) else {
+            return Err(format!("Invalid url for WebSocket {}", Shortened(url)));
+        };
+        if url.protocol().eq_ascii(b"http") {
+            url.set_protocol(EncodedSlice::latin1(b"ws"));
+        } else if url.protocol().eq_ascii(b"https") {
+            url.set_protocol(EncodedSlice::latin1(b"wss"));
+        }
+        let refuse = |before: &str, after: &str| {
+            let url = without_credentials(&url);
+            Err(format!("{before} {}{after}", Shortened(&url)))
+        };
+        let (is_secure, is_unix) = match &*url.protocol().to_utf8() {
+            b"ws" => (false, false),
+            b"wss" => (true, false),
+            b"ws+unix" => (false, true),
+            b"wss+unix" => (true, true),
+            _ => return refuse("Wrong url scheme for WebSocket", ""),
+        };
+        if url.has_fragment_identifier() {
+            return refuse("URL has fragment component", "");
+        }
+        if validates_protocols {
+            validate_protocols(protocols)?;
+        }
+
+        let path = url.pathname().to_utf8();
+        // ws+unix:///path/to/socket[:/request/path][?query], as in the `ws` package
+        let (unix_socket_path, path) = match strings::split_once_char(&path, b':') {
+            _ if !is_unix => (None, &*path),
+            Some((socket, path)) => (Some(socket.to_vec()), path),
+            None => (Some(path.to_vec()), &b""[..]),
+        };
+        if unix_socket_path.as_ref().is_some_and(Vec::is_empty) {
+            return refuse("Invalid url for WebSocket", " (missing unix socket path)");
+        }
+        let slash: &[u8] = if path.starts_with(b"/") { b"" } else { b"/" };
+        let query = url.query_with_leading_question_mark().to_utf8();
+        let resource = [slash, path, &query].concat();
+
+        let mut joined = Vec::new();
+        for (index, protocol) in protocols.iter().enumerate() {
+            joined.extend_from_slice(if index > 0 { b", " } else { b"" });
+            joined.extend_from_slice(&protocol.to_utf8());
+        }
+        Ok(Self {
+            is_secure,
+            resource,
+            unix_socket_path,
+            protocols: joined,
+            url,
+        })
+    }
+}
+
+pub(super) struct Request {
+    pub url_without_credentials: BunString,
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub is_secure: bool,
+    pub resource: Vec<u8>,
+    pub unix_socket_path: Option<Vec<u8>>,
+    pub protocols: Vec<u8>,
+    pub headers: Headers,
+    pub authorization: Option<Vec<u8>>,
+    pub extensions: Option<Vec<u8>>,
+    pub ssl_config: Option<Box<SSLConfig>>,
+    pub rejects_unauthorized: bool,
+    rejects_unauthorized_by_default: bool,
+    pub proxy: Option<Proxy>,
+}
+
+impl Request {
+    /// It has no headers and no proxy. The URL is handed back.
+    pub(super) fn new(
+        target: Target,
+        tls: TlsOptions,
+        extensions: Option<BunString>,
+    ) -> (Self, Parsed) {
+        let url = target.url;
+        let mut host = url.host().to_owned_slice();
+        if host.is_empty() && target.unix_socket_path.is_some() {
+            host.extend_from_slice(b"localhost");
+        }
+        let by_default = VirtualMachine::get().get_tls_reject_unauthorized();
+        let request = Self {
+            url_without_credentials: without_credentials(&url),
+            host,
+            port: port_or_default(&url, target.is_secure),
+            is_secure: target.is_secure,
+            resource: target.resource,
+            unix_socket_path: target.unix_socket_path,
+            protocols: target.protocols,
+            headers: Headers::default(),
+            authorization: basic_authorization(&url),
+            extensions: extensions.map(|it| isomorphic_encode(&it)),
+            ssl_config: tls.config,
+            rejects_unauthorized: tls.rejects_unauthorized.unwrap_or(by_default),
+            rejects_unauthorized_by_default: by_default,
+            proxy: None,
+        };
+        (request, url)
+    }
+
+    /// `NO_PROXY` is for a proxy that script named too.
+    pub(super) fn use_proxy(&mut self, proxy: Option<Proxy>) {
+        let env = VirtualMachine::get().env_loader();
+        self.proxy = proxy
+            .filter(|_| self.unix_socket_path.is_none() && !env.is_no_proxy(&self.host, self.port));
+    }
+
+    pub(super) fn proxy_rejects_unauthorized(&self) -> bool {
+        match self.proxy.as_ref().and_then(|it| it.tls.as_ref()) {
+            Some(tls) => (tls.rejects_unauthorized).unwrap_or(self.rejects_unauthorized_by_default),
+            None => self.rejects_unauthorized,
+        }
+    }
+}

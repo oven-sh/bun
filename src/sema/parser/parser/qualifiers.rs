@@ -19,7 +19,7 @@ fn kind_at(text: &[u8], start: u32, end: u32) -> Option<QualifierKind> {
     })
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline]
     pub(super) fn has_qualifiers(&self) -> bool {
         let dialect = &self.options.dialect;

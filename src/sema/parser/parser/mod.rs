@@ -160,7 +160,7 @@ file_lists! {
     jsx_expressions, body_starts, specifier_uses,
     decorators, modifiers_of_params, modifiers_of_stmts, modifiers_of_props, with_bodies, detached_semicolons,
     import_attributes,
-    deferred_import_calls, import_call_type_args, keyword_identifier_positions, comments,
+    import_call_type_args, keyword_identifier_positions, comments,
     mentioned, diagnostics, after_skipped, stray_decorators,
     specifier_expressions, exports_from_expressions,
     expr_flags, template_parts, template_part_starts, jsx_attribute_texts, export_star_attributes,
@@ -180,20 +180,19 @@ pub(crate) struct Checkpoint {
     class_depth: u32,
     has_top_level_await: bool,
     names_await_at_top_level: bool,
+    has_await_identifier: bool,
     declared: declared::Mark,
     jsdoc: jsdoc::Lens,
     comments: comments::CommentCheckpoint,
 }
 
-/// `GENERAL`: the parser can recover from errors, read JSDoc comments and read Flow when the options enable them.
-/// When it's false that code is compiled out, so parsing an error-free file doesn't pay for it.
-///
-/// `COMMENTS`: the parser finds the nodes around each comment when the options enable it. See [`comments`]. When it's
-/// false that code is compiled out, so `bun check` and `bun lint`, which don't need those nodes, don't pay for it.
+/// `GENERAL`: the parser can recover from errors, read JSDoc comments, read Flow and find the nodes around each comment
+/// (see [`comments`]) when the options enable them. When it's false that code is compiled out, so `bun check` and
+/// `bun lint` don't pay for it in a file without errors.
 // The fields are laid out as declared: small ones that most accesses touch first, where x86-64 reaches them with a
 // one-byte offset.
 #[repr(C)]
-pub(crate) struct Parser<'a, const GENERAL: bool, const COMMENTS: bool> {
+pub(crate) struct Parser<'a, const GENERAL: bool> {
     /// `ctx`
     pub(crate) context: u32,
     /// See `recovers()`.
@@ -275,19 +274,26 @@ pub(crate) struct Parser<'a, const GENERAL: bool, const COMMENTS: bool> {
     pub(crate) has_plain_top_level_await: bool,
     /// True if `await` is a name somewhere outside every function, as in `var await`.
     pub(crate) names_await_at_top_level: bool,
-    /// `statementHasAwaitIdentifier`, as error recovery uses it. See `is_in_some_parsing_context`.
+    /// True if the current top-level statement has an `await` outside functions.
     pub(crate) has_await_in_statement: bool,
     /// True if the current top-level statement has an `await` that was parsed outside the await context, either in a
     /// computed name or as the first parameter of an arrow function.
     pub(crate) has_await_in_name: bool,
     /// `statementHasAwaitIdentifier`: a top-level `await` is a name unless the context makes it a keyword.
     pub(crate) has_await_identifier: bool,
+    /// True if `reparseTopLevelAwait` may reparse this top-level statement.
+    pub(crate) is_reparse_possible: bool,
+    /// True if error recovery in this top-level statement ended a list because the file's list of statements continues.
+    pub(crate) used_list_of_file: bool,
+    /// True while a top-level statement is parsed without that list, as in `reparseTopLevelAwait`.
+    pub(crate) is_in_reparse: bool,
     /// True if property names are parsed in the await context too, as when `reparseTopLevelAwait` reparses a statement.
     pub(crate) names_are_in_await_context: bool,
     /// True if error recovery hit an `await` in this statement where a name isn't allowed.
     pub(crate) recovery_hit_await: bool,
     /// True once the `reparseTopLevelAwait` reparse has run past the end of its statement. See `skip_to_element`.
     pub(crate) reparses_rest_of_file: bool,
+    pub(crate) first_parse: FirstParse,
     /// True if `report` was called during one of them.
     has_reported: bool,
 }
@@ -321,16 +327,62 @@ fn is_an_external_module_indicator(f: &FileBuilder, id: StmtId) -> bool {
 }
 
 /// What a finished parser hands back.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FirstParseStage {
+    #[default]
+    Off,
+    /// This is the first parse.
+    Recorded,
+    /// This parse follows the first one.
+    Reparsed,
+}
+
+/// What TypeScript's first parse of a file, outside the await context, found for `reparseTopLevelAwait`.
+#[derive(Clone, Default)]
+pub(crate) struct FirstParse {
+    pub(crate) stage: FirstParseStage,
+    /// `Pos` and `End` of the statements.
+    pub(crate) statements: Vec<(u32, u32)>,
+    /// `possibleAwaitSpans`, as indices of `statements`.
+    pub(crate) spans: Vec<(usize, usize)>,
+    /// `savedParseDiagnostics`
+    pub(crate) errors: Vec<Diagnostic>,
+    /// For each of `errors`, the largest start of the ones up to it.
+    pub(crate) largest_starts: Vec<u32>,
+    pub(crate) not_arrows: Vec<u32>,
+    /// The index of the next span, or of the one that's parsed.
+    pub(crate) next: usize,
+    /// The index of the next statement. While a span is parsed: of the one after the span.
+    pub(crate) after: usize,
+    /// The index of the first statement whose errors aren't copied yet.
+    pub(crate) copied: usize,
+    pub(crate) is_in_span: bool,
+}
+
+impl FirstParse {
+    pub(crate) fn is_off(&self) -> bool {
+        self.stage == FirstParseStage::Off
+    }
+
+    /// The errors that were reported after the first one at `start` or behind it, with that one.
+    pub(crate) fn errors_from(&self, start: Option<u32>) -> &[Diagnostic] {
+        let first = start.map(|start| self.largest_starts.partition_point(|&it| it < start));
+        first
+            .and_then(|it| self.errors.get(it..))
+            .unwrap_or_default()
+    }
+}
+
 struct Harvest<'a> {
     file: Box<FileBuilder>,
     lx: Lexer<'a>,
     stacks: Stacks,
     declared: Declared,
-    ahead: ahead::Ahead,
     end: (u32, u32),
     has_top_level_await: bool,
     has_plain_top_level_await: bool,
     names_await_at_top_level: bool,
+    first_parse: FirstParse,
 }
 
 #[cfg(test)]
@@ -359,7 +411,7 @@ pub(crate) fn run<'a>(
             scratch.names.begin_own(len.min(1 << 12));
         }
     }
-    let jsdoc = jsdoc::State::new(&options, atoms.is_some(), scratch.jsdoc_wanted);
+    let jsdoc = jsdoc::State::new(&options, atoms.is_some(), scratch.reads_typescript_jsdoc);
     let atoms = atoms.unwrap_or(&crate::names::NoInterner);
     let mut file = *scratch.recycled.take().unwrap_or_default();
     file.clear();
@@ -377,28 +429,29 @@ pub(crate) fn run<'a>(
     lx.comments = std::mem::take(&mut file.comments);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow && options.is_javascript && !options.is_json;
-    let is_general = options.recovers || jsdoc.wanted != 0 || is_flow;
+    let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
 
     let Harvest {
         file: mut f,
         lx,
         stacks,
         declared,
-        ahead,
         end,
         has_top_level_await,
         has_plain_top_level_await,
         names_await_at_top_level,
-    } = match (is_general, options.attach_comments) {
-        (true, _) => {
-            Parser::<true, true>::new(lx, file, stacks, declared, options, jsdoc).parse_source()
+        first_parse,
+    } = match is_general {
+        true => {
+            let mut parser = Parser::<true>::new(lx, file, stacks, declared, options, jsdoc);
+            parser.first_parse = scratch.first_parse.clone();
+            parser
+                .not_arrows
+                .clone_from(&scratch.first_parse.not_arrows);
+            parser.parse_source()
         }
-        (false, true) => {
-            Parser::<false, true>::new(lx, file, stacks, declared, options, jsdoc).parse_source()
-        }
-        (false, false) => {
-            let mut parser =
-                Parser::<false, false>::new(lx, file, stacks, declared, options, jsdoc);
+        false => {
+            let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
             parser.ahead = std::mem::take(&mut scratch.ahead);
             parser.parse_source()
         }
@@ -407,6 +460,9 @@ pub(crate) fn run<'a>(
     let (comment_directives, leading_comments) = (lx.comment_directives, lx.leading_comments);
     let ignore_comments = lx.ignore_comments;
     f.comments = lx.comments;
+    if scratch.first_parse.stage == FirstParseStage::Recorded {
+        scratch.recorded_first_parse = first_parse;
+    }
     scratch.stacks = stacks;
     scratch.declared = declared;
     scratch.html_opens = lx.html_opens;
@@ -457,7 +513,6 @@ pub(crate) fn run<'a>(
         has_top_level_await,
         names_await_at_top_level,
         end,
-        tags_in_first_comments: (ahead.tags, ahead.comments_read),
     })
 }
 
@@ -547,8 +602,9 @@ pub(crate) fn run_appended(
         lx.start_at(expression.start);
         lx.set_src(text.get(..expression.end as usize).unwrap_or(text));
         set_language(&mut lx, &options);
-        let jsdoc = jsdoc::State::new(&options, true, 0);
-        let mut parser = Parser::<false, false>::new(lx, file, stacks, declared, options, jsdoc);
+        let (has_interner, reads_typescript) = (true, false);
+        let jsdoc = jsdoc::State::new(&options, has_interner, reads_typescript);
+        let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
         if expression.is_strict {
             parser.context |= ctx::STRICT;
         }
@@ -658,7 +714,7 @@ fn is_plain_javascript_since(file: &FileBuilder, before: &FileLens) -> bool {
             .all(|it| it.postfix_token == 0)
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// An expression that is the whole text. `None` if it has an error.
     fn appended_expression(&mut self) -> Option<ExprId> {
         self.next();
@@ -704,7 +760,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             class_depth: 0,
             options,
             recovers: options.recovers,
-            reads_jsdoc: jsdoc.wanted != 0,
+            reads_jsdoc: jsdoc.reads,
             jsdoc,
             comments: comments::CommentTracker::default(),
             lists: 0,
@@ -741,9 +797,13 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             has_await_in_statement: false,
             has_await_in_name: false,
             has_await_identifier: false,
+            is_reparse_possible: false,
+            used_list_of_file: false,
+            is_in_reparse: false,
             names_are_in_await_context: false,
             recovery_hit_await: false,
             reparses_rest_of_file: false,
+            first_parse: FirstParse::default(),
             reparsed_at: u32::MAX,
             jsx_child_with_stale_token: u32::MAX,
             parameter_question_pos: 0,
@@ -779,12 +839,20 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             lx: self.lx,
             stacks: self.s,
             declared: self.declared,
-            ahead: self.ahead,
             end: self.end,
             has_top_level_await: self.has_top_level_await,
             has_plain_top_level_await: self.has_plain_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
+            first_parse: FirstParse {
+                not_arrows: self.not_arrows,
+                ..self.first_parse
+            },
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn first_parse_is_off(&self) -> bool {
+        !GENERAL || self.first_parse.is_off()
     }
 
     /// `Options::recovers`
@@ -867,10 +935,14 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             || self.token() != T::Eof && self.is_at_element(ListKind::SourceElements)
         {
             if !GENERAL
-                && !COMMENTS
                 && self.options.reads_module_statements_alone
                 && !self.is_at_module_statement()
             {
+                break;
+            }
+            if self.options.end_of_head.is_some_and(|end| self.pos() > end) {
+                self.f.rare_syntax |= rare::LEFT_OUT;
+                self.lx.stop();
                 break;
             }
             if parsed_ahead.len() == 0 && self.may_be_parsed_ahead() {
@@ -896,6 +968,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                 self.list_reparsed(reparsed);
             }
             self.push_statement(statement);
+        }
+        if !self.first_parse.is_off() {
+            self.end_parse_of_file();
         }
         if self.reads_jsdoc() {
             self.end_of_file_jsdoc(reparsed);
@@ -926,6 +1001,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             self.f
                 .diagnostics
                 .shared_sort_by_key(|it| (it.start, it.code));
+        }
+        if self.first_parse.stage == FirstParseStage::Reparsed {
+            self.drop_errors_of_both_parses();
         }
         let is_parse_error = |it: &Diagnostic| it.kind == DiagnosticKind::Parse;
         self.f.has_parse_diagnostics =
@@ -1166,7 +1244,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if self.lx.token != T::Semicolon {
             return false;
         }
-        if COMMENTS && self.lx.full_start != self.lx.start {
+        if GENERAL && self.lx.full_start != self.lx.start {
             self.record_detached_semicolon();
         }
         self.lx.next();
@@ -1284,6 +1362,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             class_depth: self.class_depth,
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
+            has_await_identifier: self.has_await_identifier,
             declared: self.declared.mark(),
             jsdoc,
             comments: self.comment_checkpoint(),
@@ -1299,6 +1378,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         self.class_depth = to.class_depth;
         self.has_top_level_await = to.has_top_level_await;
         self.names_await_at_top_level = to.names_await_at_top_level;
+        if !self.options.dialect.oxc {
+            self.has_await_identifier = to.has_await_identifier;
+        }
         self.declared.rollback(to.declared);
         if self.reads_jsdoc() {
             self.rollback_jsdoc(to);
@@ -1325,6 +1407,26 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if self.reads_jsdoc() {
             self.rollback_jsdoc(since);
         }
+    }
+
+    /// `discard_nodes` for syntax that TypeScript's tree doesn't have either: no file is loaded for a module specifier
+    /// in it, and the binder and the checker report nothing in it. The errors of another parser's dialect stay: that
+    /// parser reports them where it reads the text.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn discard_syntax(&mut self, since: &Checkpoint) {
+        self.discard_nodes(since);
+        let before = &since.file;
+        self.f
+            .specifier_uses
+            .truncate(before.specifier_uses as usize);
+        if self.options.dialect != Default::default() {
+            return;
+        }
+        let from = (before.diagnostics as usize).min(self.f.diagnostics.len());
+        let mut reported = self.f.diagnostics.split_off(from);
+        reported.retain(|it| !matches!(it.kind, DiagnosticKind::Grammar | DiagnosticKind::Checker));
+        self.f.diagnostics.append(&mut reported);
     }
 
     /// `tryParse`: keeps what `parse` built if it returns `Some` and hit no syntax error. Otherwise rolls back.
@@ -1470,6 +1572,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
         let (atom, pos) = (self.lx.atom, self.lx.start);
         self.note_identifier(atom, pos);
+        if self.recovers() && self.token() == T::Await {
+            self.note_await_as_a_name();
+        }
         self.next_after_name();
         (atom, pos)
     }
@@ -1483,6 +1588,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if self.lx.token == T::PrivateIdentifier && !self.recovers() {
             self.fail();
             return (Atom::NONE, self.pos());
+        }
+        if !self.first_parse_is_off() && self.token() == T::Await {
+            self.note_await_as_a_name();
         }
         let (atom, pos) = (self.lx.atom, self.lx.start);
         self.next_after_name();
@@ -1524,8 +1632,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     }
 
     /// Records the decorators among the modifiers from `base` on, then pops those modifiers. The decorators belong to a
-    /// `MissingDeclaration` or a `this` parameter, which `checkDecorators` doesn't visit. See `File::stray_decorators`.
-    /// `end` is the start of whatever follows the decorators.
+    /// `this` parameter, which `checkDecorators` doesn't visit. See `File::stray_decorators`. `end` is the start of
+    /// whatever follows the decorators.
     #[cold]
     #[inline(never)]
     #[track_caller]

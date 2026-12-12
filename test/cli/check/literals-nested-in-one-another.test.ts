@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
 
 const tsconfig = JSON.stringify({
@@ -106,7 +106,7 @@ test("literals nested 100 deep are what they are nested 2 deep", async () => {
       "typed.ts: error TS2322: Type 'readonly [1, "x"]' is not assignable to type 'never'.",
       "typed.ts: error TS2322: Type 'readonly [1, "x"]' is not assignable to type 'never'.",
       "typed.ts: error TS2322: Type '(string | number)[]' is not assignable to type 'never'.",
-      "typed.ts: error TS2322: Type '[1, "x"]' is not assignable to type 'never'.",
+      "typed.ts: error TS2322: Type 'readonly [1, "x"]' is not assignable to type 'never'.",
       "typed.ts: error TS2322: Type 'readonly [1, "x"]' is not assignable to type 'never'.",
       "typed.ts: error TS2322: Type 'readonly [1, { b: string[]; }]' is not assignable to type 'never'.",
       "typed.ts: error TS2339: Property 'size' does not exist on type 'string'.",
@@ -127,4 +127,45 @@ test("literals nested 100 deep are what they are nested 2 deep", async () => {
 test("literals nested 300 deep are what they are nested 2 deep", async () => {
   const [shallow, deep] = await Promise.all([messages(2), messages(300)]);
   expect(deep).toEqual(shallow);
+});
+
+const invalidType = "error TS2464: A computed property name must be of type 'string', 'number', 'symbol', or 'any'.";
+const bigint = "error TS1539: A 'bigint' literal cannot be used as a property name.";
+const privateName = "error TS18016: Private identifiers are not allowed outside class bodies.";
+const repeatedName = "error TS1117: An object literal cannot have multiple properties with the same name.";
+const inLoop = (literal: string) => `declare const keys: unknown[]; let all;
+for (const key of keys) { all?.toString(); all = ${literal}; }
+export {};
+`;
+// To read the last member would be a cycle.
+const besideRepeatedNames = (name: string) => `declare const key: unknown; let y: { a?: number } | { z: string };
+const x = (y = { a: 1, a: 2, ${name}: { get b() { return x; } } });
+export {};
+`;
+
+test.concurrent.each([
+  [inLoop("{ [key]: all }"), [`52): ${invalidType}`]],
+  [inLoop("{ a: { [key]: all } }"), [`57): ${invalidType}`]],
+  [inLoop("{ a: [{ [key]: all }] }"), [`58): ${invalidType}`]],
+  [inLoop("{ ...{ a: { [key]: all } } }"), [`62): ${invalidType}`]],
+  [inLoop("{ 1n: all }"), [`52): ${bigint}`]],
+  [inLoop("{ a: [{ 1n: all }] }"), [`58): ${bigint}`]],
+  [inLoop("{ #x: all }"), [`52): ${privateName}`]],
+  [besideRepeatedNames("[key]"), [`24): ${repeatedName}`, `30): ${invalidType}`]],
+  [besideRepeatedNames("1n"), [`24): ${repeatedName}`, `30): ${bigint}`]],
+])("a member whose name no property can have is no part of a literal (%#)", async (source, errors) => {
+  using dir = tempDir("check-literals-nested-in-one-another", {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noImplicitAny: true },
+    }),
+    "a.ts": source,
+  });
+  const command = [bunExe(), "check", "--no-pretty"];
+  const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+  const actual = stdout.split("\n").filter(line => line.includes("error TS"));
+  expect({ errors: actual, stderr: exitCode === 1 ? "" : stderr, exitCode }).toEqual({
+    errors: errors.map(error => `a.ts(2,${error}`),
+    stderr: "",
+    exitCode: 1,
+  });
 });

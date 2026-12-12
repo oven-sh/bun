@@ -4,6 +4,7 @@ use bun_options_types::TargetExt as _;
 use core::cell::Cell;
 use core::ptr::NonNull;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use bun_alloc::Arena;
 use bun_bundler::aot::PluginSetup;
@@ -37,6 +38,7 @@ use crate::api::js_bundler::js_bundler::{
 };
 use crate::api::output_file_jsc::OutputFileJsc as _;
 use crate::cli::compile_command::BundlerInputs;
+use crate::cli::content_mapper_process::KillSwitch;
 use crate::node::fs::{self as node_fs, NodeFS, args as fs_args};
 use crate::node::types::{FileSystemFlags, PathLike, PathOrFileDescriptor, StringOrBuffer};
 use crate::server::html_bundle;
@@ -56,6 +58,7 @@ pub(crate) struct JSBundleCompletionTask {
     context: jsc::ContextId,
     /// This build's copy of the VM's env.
     env: bun_dotenv::Loader,
+    cli_args: Arc<api::TransformOptions>,
     log: bun_ast::Log,
     result: bun_bundler::Result<BuildResult>,
     plugins: Option<JsPtr<Plugin>>,
@@ -191,6 +194,7 @@ impl JSBundleCompletionTask {
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
             env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
+            cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
             log: bun_ast::Log::init(),
             result: Err(bun_bundler::Error::BuildFailed),
             plugins,
@@ -200,7 +204,7 @@ impl JSBundleCompletionTask {
         bundle_thread::enqueue(task, vm, call);
     }
 
-    fn fail_to_start(mut self: Box<Self>, err: &dyn core::fmt::Display, ticket: &jsc::Ticket) {
+    fn fail_to_start(self: Box<Self>, err: &dyn core::fmt::Display, ticket: &jsc::Ticket) {
         self.log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -242,18 +246,40 @@ fn executable_entry_point_name(executable_path: &[u8]) -> &[u8] {
 }
 
 /// `BundleOptions::type_check`. `Config::from_js` has thrown where the type checker is removed.
-fn check_types(checked: options::TypeChecked<'_, '_>, log: &mut bun_ast::Log) -> bool {
+pub(crate) fn check_types(checked: options::TypeChecked<'_, '_>, log: &bun_ast::Log) -> bool {
     bun_removable_features::removable_body!(Check, Abort, {
         crate::cli::check_command::check_for_bun_build(checked, log)
     })
 }
 
-fn check_types_and_emit_declarations(
+/// `check_types` for `check: { runExternalCode: true }`.
+pub(crate) fn check_types_with_external_code(
     checked: options::TypeChecked<'_, '_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> bool {
     bun_removable_features::removable_body!(Check, Abort, {
-        crate::cli::check_command::check_and_emit_declarations(checked, log)
+        crate::cli::check_command::check_for_bun_build_with_external_code(checked, log)
+    })
+}
+
+fn check_types_and_emit_declarations(
+    checked: options::TypeChecked<'_, '_>,
+    log: &bun_ast::Log,
+) -> bool {
+    bun_removable_features::removable_body!(Check, Abort, {
+        crate::cli::check_command::check_and_emit_declarations(checked, log, false)
+    })
+}
+
+/// `check_types_and_emit_declarations` for `check: { runExternalCode: true }`.
+fn check_types_and_emit_declarations_with_external_code(
+    checked: options::TypeChecked<'_, '_>,
+    log: &bun_ast::Log,
+) -> bool {
+    bun_removable_features::removable_body!(Check, Abort, {
+        crate::cli::check_command::check_and_emit_declarations_with_external_code(
+            checked, log, false,
+        )
     })
 }
 
@@ -279,41 +305,34 @@ impl JSBundleCompletionTask {
             };
             let output_files = &mut build.output_files;
             let config = &self.config;
-            if let Err(error) = compile_command::add_declaration_files(
-                emitted,
-                &config.rootdir.list,
-                true,
-                output_files,
-            ) {
-                drop(check_command::take_module_types());
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                self.log.add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{}", bstr::BStr::new(&message)),
-                );
-                self.result = Err(bun_bundler::Error::BuildFailed);
-                return;
-            }
-            if let Some(option) = declarations.typed_files_skipped_for {
-                check_command::warn_about_skipped_typed_files(option, &mut self.log);
-            }
             let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
             let outdir =
                 paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
+            compile_command::add_declaration_files(
+                emitted,
+                &config.rootdir.list,
+                (!config.outdir.list.is_empty()).then_some(&outdir),
+                Some(config.format),
+                false,
+                &self.log,
+                output_files,
+            );
+            if let Some(option) = declarations.typed_files_skipped_for {
+                check_command::warn_about_skipped_typed_files(option, &self.log);
+            }
             if declarations.writes_typed_files {
                 let tsconfig = &config.tsconfig_override.list;
                 let request = compile_command::TypedOutputs {
                     working_directory,
                     outdir: &outdir,
+                    writes_to_outdir: !config.outdir.list.is_empty(),
                     tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
                     conditions: config.conditions.keys(),
                     loaders: &declarations.loaders,
                     drops_source_maps: declarations.drops_source_maps,
                     writes_package_json: false,
                 };
-                compile_command::add_typed_files(&request, &mut self.log, output_files);
+                compile_command::add_typed_files(&request, &self.log, output_files);
             } else {
                 drop(check_command::take_module_types());
             }
@@ -400,7 +419,7 @@ impl JSBundleCompletionTask {
     fn do_compilation(
         config: &JSBundlerConfig,
         env: &mut bun_dotenv::Loader,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         output_files: &mut Vec<OutputFile>,
     ) -> CompileResult {
         let compile_options = config
@@ -694,7 +713,7 @@ impl JSBundleCompletionTask {
             let compile_result = Self::do_compilation(
                 &self.config,
                 &mut self.env,
-                &mut self.log,
+                &self.log,
                 &mut build.output_files,
             );
             // `defer compile_result.deinit()` — `CompileResult` is a Rust enum
@@ -830,6 +849,11 @@ bun_jsc::jsc_abi_extern! {
 }
 
 // ─── On the bundle thread ────────────────────────────────────────────────────
+
+/// Stops the content mappers of the build of `completion`, which the bundle thread runs.
+pub(crate) fn kill_switch_of(completion: dispatch::CompletionHandle<'_>) -> KillSwitch {
+    bundle_thread::content_mappers(completion.cancelled)
+}
 
 impl JSBundleCompletionTask {
     /// The set-up after `Transpiler::init`. Returns `config`, which `transpiler` borrows from then on.
@@ -967,9 +991,10 @@ impl JSBundleCompletionTask {
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
         transpiler.options.module_preload = config.module_preload;
-        transpiler.options.type_check = match config.dts {
-            true => Some(check_types_and_emit_declarations as options::TypeCheck),
-            false => config.check.then_some(check_types as options::TypeCheck),
+        transpiler.options.type_check = match (config.dts, config.runs_external_code) {
+            (true, true) => Some(check_types_and_emit_declarations_with_external_code),
+            (true, false) => Some(check_types_and_emit_declarations as options::TypeCheck),
+            (false, _) => config.check,
         };
         if config.dts {
             let unsupported = [
@@ -1058,7 +1083,7 @@ impl JSBundleCompletionTask {
             transpiler.options.emit_dce_annotations = false;
         }
 
-        transpiler.configure_linker();
+        transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
@@ -1076,7 +1101,7 @@ impl JSBundleCompletionTask {
                     Ok(Some(section)) => options::CompileTargetBuiltins::Target(section),
                     Ok(None) => options::CompileTargetBuiltins::None,
                     Err(err) => {
-                        transpiler.log_mut().add_error_fmt(
+                        transpiler.log().add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!("{}", bstr::BStr::new(err.slice())),
@@ -1120,7 +1145,7 @@ impl JSBundleCompletionTask {
         }
 
         // It knows a source by its address, and the log outlives the sources.
-        self.log.line_column_tracker = None;
+        self.log.line_column_tracker.set(None);
         // Without the turn, what the checker has emitted is another build's.
         if let Some(declarations) = self.declarations.take()
             && seat.has_turn()
@@ -1182,10 +1207,11 @@ impl JSBundleCompletionTask {
         seat: &'a bundle_thread::Seat,
         generation: bun_core::Generation,
     ) -> bun_bundler::Result<BuildResult> {
-        let log = &mut self.log;
+        let log = &self.log;
         let opts = Self::transform_options(&self.config);
         let env = Some(&raw mut self.env);
-        let transpiler = transpiler.insert(Transpiler::init(heap, &raw mut *log, opts, env)?);
+        let transpiler = transpiler.insert(Transpiler::init(heap, log, opts, env)?);
+        transpiler.options.cli_args = Some(Arc::clone(&self.cli_args));
         let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
         transpiler.resolver.generation = generation;
 

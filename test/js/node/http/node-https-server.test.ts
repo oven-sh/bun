@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, isLinux, tempDir, tls as validCert } from "harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
@@ -1433,6 +1434,28 @@ describe("https.Server wraps a socket passed to emit('connection') in TLS", () =
   );
 
   test.each([
+    ["https", "secureConnection", ["secureConnection", "secure", "request"]],
+    ["http", "connection", ["secure", "request"]],
+  ])("a TLSSocket of the program's finishes its handshake without the %s server", async (scheme, event, expected) => {
+    const events: string[] = [];
+    const server = scheme === "https" ? https.createServer(identity) : http.createServer();
+    for (const name of ["secureConnection", "keylog", "request"]) server.on(name, () => events.push(name));
+    server.on("request", (_req, res) => res.end("ok"));
+    await using front = net.createServer(socket => {
+      const secured = new tls.TLSSocket(socket, { isServer: true, ...identity });
+      secured.on("secure", () => events.push("secure"));
+      server.emit(event, secured);
+    });
+    const client = tls.connect({ port: await listen(front as any), host: "127.0.0.1", ...verified });
+    client.write("GET / HTTP/1.1\r\nHost: agent1\r\nConnection: close\r\n\r\n");
+    const response = (await client.toArray()).join("");
+    expect({ events, responses: response.match(/HTTP\/1\.1 \d+/g) }).toEqual({
+      events: expected,
+      responses: ["HTTP/1.1 200"],
+    });
+  });
+
+  test.each([
     ["calls 'clientError' listeners", true],
     ["destroys the socket without a 'clientError' listener", false],
   ])("%s when the handshake times out", async (_label, handled) => {
@@ -2151,5 +2174,271 @@ describe("https.Server reads its TLS options the way Node does", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe.concurrent("pskCallback", () => {
+  const keys: Record<string, Buffer> = { alice: Buffer.alloc(16, 1), bob: Buffer.alloc(16, 2) };
+  const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" } as const;
+  const clientDefaults = { ...suites, checkServerIdentity: () => undefined };
+  // Every function that this returns has the same source text.
+  const as = (identity: string) => () => ({ psk: keys[identity], identity });
+
+  // Answers with the identity that the handshake of the connection asked about.
+  async function serve(options: https.ServerOptions = {}, listenOptions = {}) {
+    const identities = new WeakMap<object, string>();
+    const asked: string[] = [];
+    const server = https.createServer(
+      {
+        ...suites,
+        sessionIdContext: "name",
+        pskCallback(socket, identity) {
+          asked.push(identity);
+          identities.set(socket, identity);
+          return keys[identity];
+        },
+        ...options,
+      },
+      (req, res) => res.end(identities.get(req.socket) ?? "nobody"),
+    );
+    await once(server.listen({ port: 0, host: "127.0.0.1", ...listenOptions }), "listening");
+    const { port } = server.address() as AddressInfo;
+    return {
+      server,
+      asked,
+      /** Resolves with the body or the error code. */
+      get(options: https.RequestOptions & tls.ConnectionOptions) {
+        const { promise, resolve } = Promise.withResolvers<string>();
+        let outcome = "";
+        const req = https.get({ host: "127.0.0.1", port, ...options }, res => {
+          if (req.reusedSocket) outcome = "pooled ";
+          else if ((res.socket as tls.TLSSocket).isSessionReused()) outcome = "resumed ";
+          res.on("data", chunk => (outcome += chunk));
+        });
+        req.on("error", (error: NodeJS.ErrnoException) => (outcome = error.code!));
+        req.on("close", () => resolve(outcome));
+        return promise;
+      },
+      [Symbol.dispose]() {
+        server.close();
+        server.closeAllConnections();
+      },
+    };
+  }
+  function agentWith(options: https.AgentOptions) {
+    const agent = new https.Agent({ ...clientDefaults, ...options });
+    return Object.assign(agent, { [Symbol.dispose]: () => agent.destroy() });
+  }
+
+  test("serves a request", async () => {
+    using served = await serve({ pskIdentityHint: "hint" });
+    const hints: unknown[] = [];
+    const pskCallback = (hint: string | null) => (hints.push(hint), as("alice")());
+    expect(await served.get({ ...clientDefaults, pskCallback, agent: false })).toBe("alice");
+    expect({ hints, asked: served.asked }).toEqual({ hints: ["hint"], asked: ["alice"] });
+  });
+
+  test("serves a request on a socket given to emit('connection')", async () => {
+    using served = await serve();
+    const front = net.createServer(socket => served.server.emit("connection", socket));
+    await once(front.listen(0, "127.0.0.1"), "listening");
+    try {
+      const { port } = front.address() as AddressInfo;
+      expect(await served.get({ ...clientDefaults, port, pskCallback: as("bob"), agent: false })).toBe("bob");
+    } finally {
+      front.close();
+    }
+  });
+
+  test.each<[string, https.ServerOptions, string, string]>([
+    [
+      "the wrong key",
+      { pskCallback: () => keys.bob },
+      "ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC",
+      "ERR_SSL_SSLV3_ALERT_BAD_RECORD_MAC",
+    ],
+    [
+      "an unknown identity",
+      { pskCallback: () => null },
+      "ERR_SSL_PSK_IDENTITY_NOT_FOUND",
+      "ERR_SSL_TLSV1_ALERT_UNKNOWN_PSK_IDENTITY",
+    ],
+    [
+      "a throw",
+      {
+        pskCallback() {
+          throw Object.assign(new Error("no key"), { code: "NO_KEY" });
+        },
+      },
+      "NO_KEY",
+      "ECONNRESET",
+    ],
+    ["destroy()", { pskCallback: socket => (socket.destroy(), keys.alice) }, "ECONNRESET", "ECONNRESET"],
+    ["requestCert", { requestCert: true }, "UNABLE_TO_GET_ISSUER_CERT", "ECONNRESET"],
+    [
+      "a hint that is too long",
+      { pskIdentityHint: Buffer.alloc(257, "a").toString() },
+      "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED",
+      "ECONNRESET",
+    ],
+    [
+      "the default ciphers",
+      { ciphers: undefined },
+      "ERR_SSL_NO_SHARED_CIPHER",
+      "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+    ],
+  ])("%s refuses the connection", async (_, options, serverCode, clientCode) => {
+    using served = await serve(options);
+    const refused = once(served.server, "tlsClientError");
+    expect(await served.get({ ...clientDefaults, pskCallback: as("alice"), agent: false })).toBe(clientCode);
+    expect((await refused)[0].code).toBe(serverCode);
+  });
+
+  test("a throw in the client's callback fails the request", async () => {
+    using served = await serve();
+    function pskCallback(): never {
+      throw Object.assign(new Error("no key"), { code: "NO_KEY" });
+    }
+    expect(await served.get({ ...clientDefaults, pskCallback, agent: false })).toBe("NO_KEY");
+  });
+
+  test("runs in the async context of listen()", async () => {
+    const storage = new AsyncLocalStorage<string>();
+    let store;
+    using served = await storage.run("listen", serve, { pskCallback: () => ((store = storage.getStore()), keys.bob) });
+    await served.get({ ...clientDefaults, pskCallback: as("bob"), agent: false });
+    expect(store).toBe("listen");
+  });
+
+  test("resumes no session without a sessionIdContext", async () => {
+    using served = await serve({ sessionIdContext: undefined });
+    using agent = agentWith({ pskCallback: as("alice") });
+    expect([await served.get({ agent }), await served.get({ agent })]).toEqual(["alice", "alice"]);
+  });
+
+  test("a session resumes only for the server name it was issued for", async () => {
+    const names: unknown[] = [];
+    using served = await serve({
+      pskCallback: socket => (names.push(socket.servername), socket.servername === "a.example" ? keys.alice : null),
+    });
+    using agent = agentWith({ pskCallback: as("alice") });
+    agent.getName = () => "one cache entry";
+    const outcomes: string[] = [];
+    for (const servername of ["a.example", "a.example", "b.example"]) {
+      outcomes.push(await served.get({ agent, servername }));
+    }
+    expect({ outcomes, names }).toEqual({
+      outcomes: ["nobody", "resumed nobody", "ERR_SSL_TLSV1_ALERT_UNKNOWN_PSK_IDENTITY"],
+      names: ["a.example", "b.example"],
+    });
+  });
+
+  test("listen({ tls }) takes no PSK", async () => {
+    let calls = 0;
+    const pskCallback = () => (calls++, keys.alice);
+    using served = await serve({ pskCallback: undefined }, { tls: { ...validCert, ciphers: "ALL", pskCallback } });
+    expect(await served.get({ ...clientDefaults, pskCallback: as("alice"), agent: false })).toBe(
+      "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+    );
+    expect(await served.get({ ca: validCert.cert, agent: false })).toBe("nobody");
+    expect(calls).toBe(0);
+  });
+
+  test.each<[string, https.ServerOptions]>([
+    ["no certificate", suites],
+    ["a certificate", validCert],
+  ])("listen({ tls }) throws on a server that has a callback and %s", async (_, options) => {
+    await using server = https.createServer({ ...options, pskCallback: () => keys.alice });
+    expect(() => server.listen({ port: 0, tls: { ...validCert, requestCert: true } } as object)).toThrow(
+      expect.objectContaining({
+        code: "ERR_INCOMPATIBLE_OPTION_PAIR",
+        message: 'Option "tls" cannot be used in combination with option "pskCallback"',
+      }),
+    );
+    expect(server.listening).toBe(false);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+  });
+
+  describe.concurrent("https.Agent", () => {
+    test("getName() tells callbacks apart by identity", () => {
+      const agent = new https.Agent();
+      const [first, second] = [as("alice"), as("alice")];
+      const names = [first, first, second, undefined].map(pskCallback => agent.getName({ pskCallback } as object));
+      expect(names[0]).toBe(names[1]);
+      expect(new Set(names).size).toBe(3);
+    });
+
+    test.each([
+      [true, "pooled alice", "pooled bob"],
+      [false, "resumed nobody", "resumed nobody"],
+    ])("shares among the requests of one callback (keepAlive: %p)", async (keepAlive, aliceAgain, bobAgain) => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive, pskCallback: as("alice") });
+      const outcomes = [await served.get({ agent }), await served.get({ agent })];
+      agent.options.pskCallback = as("bob");
+      outcomes.push(await served.get({ agent }), await served.get({ agent }));
+      expect(outcomes).toEqual(["alice", aliceAgain, "bob", bobAgain]);
+      expect(served.asked).toEqual(["alice", "bob"]);
+    });
+
+    test("a request that repeats the Agent's callback shares too", async () => {
+      using served = await serve();
+      const pskCallback = as("alice");
+      using agent = agentWith({ keepAlive: true, pskCallback });
+      expect([await served.get({ agent, pskCallback }), await served.get({ agent, pskCallback })]).toEqual([
+        "alice",
+        "pooled alice",
+      ]);
+    });
+
+    test.each([
+      [true, "pooled alice"],
+      [false, "resumed nobody"],
+    ])("the Agent's callback overrides a request's, and shares (keepAlive: %p)", async (keepAlive, again) => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive, pskCallback: as("alice") });
+      const pskCallback = as("bob");
+      expect([await served.get({ agent, pskCallback }), await served.get({ agent, pskCallback })]).toEqual([
+        "alice",
+        again,
+      ]);
+      expect(served.asked).toEqual(["alice"]);
+    });
+
+    test.each([
+      ["inherited", (options: object) => Object.setPrototypeOf(options, { pskCallback: as("nobody") })],
+      ["non-enumerable", (options: object) => Object.defineProperty(options, "pskCallback", { value: as("nobody") })],
+    ])("a callback that is %s in the Agent's options doesn't make a request share", async (_, hide) => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive: true });
+      hide(agent.options);
+      const order = ["alice", "bob"];
+      const pskCallback = () => as(order.shift()!)();
+      expect([await served.get({ agent, pskCallback }), await served.get({ agent, pskCallback })]).toEqual([
+        "alice",
+        "bob",
+      ]);
+    });
+
+    test.each([true, false])("a request with its own callback shares nothing (keepAlive: %p)", async keepAlive => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive });
+      let identity = "alice";
+      const pskCallback = () => as(identity)();
+      const outcomes = [await served.get({ agent, pskCallback })];
+      identity = "bob";
+      outcomes.push(await served.get({ agent, pskCallback }), await served.get({ agent }));
+      expect(outcomes).toEqual(["alice", "bob", "ERR_SSL_NO_CIPHERS_AVAILABLE"]);
+      expect([Object.keys(agent.freeSockets), (agent as any)._sessionCache.list]).toEqual([[], []]);
+    });
+
+    test.each(["maxSockets", "maxTotalSockets"])("requests made together share nothing (%s: 1)", async limit => {
+      using served = await serve();
+      using agent = agentWith({ keepAlive: true, [limit]: 1 });
+      const order = ["alice", "bob"];
+      const pskCallback = () => as(order.shift()!)();
+      const outcomes = await Promise.all([served.get({ agent, pskCallback }), served.get({ agent, pskCallback })]);
+      expect(outcomes.sort()).toEqual(["alice", "bob"]);
+    });
   });
 });

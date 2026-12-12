@@ -9,7 +9,6 @@ use crate::server::RangeRequest;
 use crate::webcore::jsc::{
     BuiltinName, HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult, StringJsc as _,
 };
-use bun_core::Output;
 use bun_core::{String as BunString, StringView, Utf8Bytes};
 use bun_http_types::Method::Method;
 
@@ -54,7 +53,6 @@ impl BodyAbortListener {
             // `Locked.readable` is a real `JSC::Weak`: `None` exactly when the stream's source is gone.
             if let BodyValue::Locked(locked) = response.get_body_value() {
                 if let Some(readable) = locked.readable.get() {
-                    readable.value.ensure_still_alive();
                     crate::dispatch::fold(readable.error(&global, reason));
                 }
             }
@@ -82,13 +80,13 @@ impl bun_jsc::JsClass for Response {
 /// Every JS-facing member takes `&Response` (not
 /// `&mut Response`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are therefore wrapped in `Cell` (Copy
-/// scalars) or `JsCell` (non-Copy `body`/`init`/`url`/`js_ref`). Both are
+/// scalars) or `JsCell` (non-Copy `init`/`url`/`js_ref`). Both are
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
 #[derive(bun_ptr::CellRefCounted)]
 #[ref_count(destroy = bun_ptr::weak_ptr::destroy)]
 pub(crate) struct Response {
-    body: JsCell<Body>,
+    body: Body,
     init: JsCell<Init>,
     url: JsCell<BunString>,
     redirected: Cell<bool>,
@@ -112,7 +110,7 @@ pub(crate) struct Response {
 impl Default for Response {
     fn default() -> Self {
         Self {
-            body: JsCell::new(Body::default()),
+            body: Body::default(),
             init: JsCell::new(Init::default()),
             url: JsCell::new(BunString::EMPTY),
             redirected: Cell::new(false),
@@ -184,7 +182,7 @@ impl Response {
     ) -> Response {
         Response {
             init: JsCell::new(response_init),
-            body: JsCell::new(body),
+            body,
             url: JsCell::new(url),
             redirected: Cell::new(redirected),
             ..Default::default()
@@ -202,7 +200,6 @@ impl Response {
 
     #[inline]
     pub(crate) fn set_init_headers(&self, headers: Option<HeadersRef>) {
-        // old headers dropped (HeadersRef::Drop derefs the C++ handle)
         self.init.with_mut(|init| init.headers = headers);
     }
 
@@ -233,31 +230,16 @@ impl Response {
         self.init.get().headers.as_deref()
     }
 
-    /// R-2 `JsCell` escape hatch — single-JS-thread invariant. Centralises the
-    /// `unsafe { self.init.get_mut() }` deref so the call sites read it as a plain `&mut Init`.
-    ///
-    /// # Safety (encapsulated)
-    /// `Response` is JS-thread-affine (`!Sync`) and `init` is never reborrowed
-    /// across re-entrant JS; the returned `&mut Init` is held only for FFI
-    /// calls on its headers that do not call back
-    /// into Response host-fns, so no overlapping `&mut Init` is live.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn init_mut(&self) -> &mut Init {
-        // SAFETY: see fn doc — single-JS-thread, no overlapping `&mut Init`.
-        unsafe { self.init.get_mut() }
+    /// For constructors only: does not copy the content type of the body into new headers.
+    fn headers_mut(&mut self) -> &FetchHeaders {
+        let init = self.init.as_mut();
+        init.headers.get_or_insert_with(HeadersRef::create_empty)
     }
 
     /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
     #[inline]
-    pub(crate) fn clone_init_headers(
-        &self,
-        global: &JSGlobalObject,
-    ) -> JsResult<Option<HeadersRef>> {
-        match self.get_init_headers() {
-            Some(headers) => headers.clone_this(global),
-            None => Ok(None),
-        }
+    pub(crate) fn clone_init_headers(&self) -> Option<HeadersRef> {
+        self.get_init_headers().map(FetchHeaders::clone_this)
     }
 
     #[inline]
@@ -267,8 +249,7 @@ impl Response {
 
     /// Removes what describes the bytes as they were before `fetch()` decoded them.
     fn drop_headers_of_encoded_body(&self) {
-        let init = self.init_mut();
-        let Some(headers) = init.headers.as_deref_mut() else {
+        let Some(headers) = self.get_init_headers() else {
             return;
         };
         let decoded = BodyFacts::DECODED
@@ -282,7 +263,6 @@ impl Response {
         let names_decoded_coding = headers
             .fast_get(HTTPHeaderName::ContentEncoding)
             .is_some_and(|value| {
-                let value = value.to_utf8();
                 let mut codings = bun_http::HeaderValueIterator::init(value.slice())
                     .map(bun_http::Encoding::from_token)
                     .filter(|coding| *coding != Some(bun_http::Encoding::Identity));
@@ -292,17 +272,18 @@ impl Response {
         if !names_decoded_coding {
             return;
         }
+        let headers = self.swap_init_headers().unwrap();
         headers.fast_remove(HTTPHeaderName::ContentEncoding);
         headers.fast_remove(HTTPHeaderName::ContentLength);
-        if init.status_code == 206
+        if self.status_code() == 206
             && headers
                 .fast_get(HTTPHeaderName::ContentRange)
-                .is_some_and(|value| RangeRequest::is_whole_content_range(value.to_utf8().slice()))
+                .is_some_and(|value| RangeRequest::is_whole_content_range(value.slice()))
         {
             headers.fast_remove(HTTPHeaderName::ContentRange);
-            init.status_code = 200;
-            init.status_text = BunString::EMPTY;
+            self.set_init(self.get_method(), 200, BunString::EMPTY);
         }
+        self.set_init_headers(Some(headers));
     }
 
     /// Settles what the body says about the headers. Call it before the body is taken to be sent.
@@ -332,16 +313,14 @@ impl Response {
     /// `&mut` to the same `body`).
     #[inline]
     pub(crate) fn get_body_value(&self) -> &mut BodyValue {
-        // R-2: both `Response.body` and `Body.value` are `JsCell` —
-        // single-JS-thread interior-mutability boundary. See `Body::value_mut`.
-        self.body.get().value_mut()
+        self.body.value_mut()
     }
 }
 
 impl Response {
     pub(crate) fn calculate_estimated_byte_size(&self) {
         self.reported_estimated_size.set(
-            self.body.get().value.get().estimated_size()
+            self.body.value.get().estimated_size()
                 + self.url.get().byte_slice().len()
                 + self.init.get().status_text.byte_slice().len(),
         );
@@ -401,12 +380,10 @@ impl Response {
 
     #[inline]
     pub(crate) fn set_size_hint(&self, size_hint: super::blob::SizeType) {
-        if let BodyValue::Locked(locked) = self.body.get().value_mut() {
+        if let BodyValue::Locked(locked) = self.body.value_mut() {
             locked.size_hint = size_hint;
             if let Some(readable) = locked.readable.get() {
-                // BACKREF: see `Source::bytes()` — back-pointer owned by the
-                // ReadableStream; `size_hint` is `Cell<_>` so shared deref + `.set()`.
-                if let Some(bytes) = readable.ptr.bytes() {
+                if let Some(bytes) = readable.source().bytes() {
                     bytes.size_hint.set(size_hint);
                 }
             }
@@ -466,21 +443,17 @@ impl Response {
         self.status_code()
     }
 
-    pub(crate) fn get_or_create_headers(
-        &self,
-        global_this: &JSGlobalObject,
-    ) -> JsResult<&mut HeadersRef> {
-        // R-2 escape hatch via `init_mut()` — the returned `&mut HeadersRef`
-        // borrows `self.init`; callers (`get_headers`, `construct_*`) do not
-        // hold the borrow across calls that re-enter Response host-fns.
-        let init = self.init_mut();
-        if init.headers.is_none() {
-            let headers = init.headers.insert(HeadersRef::create_empty());
-            self.get_body_value()
-                .put_content_type_default(headers, global_this)?;
+    fn get_or_create_headers(&self, global_this: &JSGlobalObject) -> JsResult<&HeadersRef> {
+        if self.get_init_headers().is_none() {
+            let headers = HeadersRef::create_empty();
+            let result = self
+                .get_body_value()
+                .put_content_type_default(&headers, global_this);
+            self.set_init_headers(Some(headers));
+            result?;
         }
 
-        Ok(init.headers.as_mut().unwrap())
+        Ok(self.init.get().headers.as_ref().unwrap())
     }
 
     pub(crate) fn get_headers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -491,11 +464,11 @@ impl Response {
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
         if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.to_utf8());
+                return Some(value);
             }
         }
 
-        let content_type = self.body.get().value.get().content_type().as_slice();
+        let content_type = self.body.value.get().content_type().as_slice();
         (!content_type.is_empty()).then_some(Utf8Bytes::Borrowed(content_type))
     }
 }
@@ -516,7 +489,7 @@ impl Response {
         // `fmt::Error`.
         let js_err = |_: JsError| core::fmt::Error;
 
-        match self.body.get().known_len() {
+        match self.body.known_len() {
             Some(len) => writeln!(
                 writer,
                 "Response ({}) {{",
@@ -529,11 +502,7 @@ impl Response {
             let mut formatter = formatter.indented();
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>ok<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>ok<d>:<r> ")?;
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Boolean,
@@ -546,22 +515,14 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>url<d>:<r> \"")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> \"")?;
             bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r><b>{}<r>", self.url.get())?;
             writer.write_str("\"")?;
             formatter.print_comma::<_, ENABLE_ANSI_COLORS>(writer)?;
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>status<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>status<d>:<r> ")?;
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Double,
@@ -574,11 +535,7 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>statusText<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>statusText<d>:<r> ")?;
             bun_core::write_pretty!(
                 writer,
                 ENABLE_ANSI_COLORS,
@@ -589,11 +546,7 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>headers<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>headers<d>:<r> ")?;
             let headers_js = self
                 .get_or_create_headers(formatter.global_this())
                 .map_err(js_err)?
@@ -610,11 +563,7 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>redirected<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>redirected<d>:<r> ")?;
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Boolean,
@@ -628,7 +577,6 @@ impl Response {
 
             formatter.reset_line();
             self.body
-                .get()
                 .write_format::<F, W, ENABLE_ANSI_COLORS>(&mut *formatter, writer)?;
         }
         writer.write_str("\n")?;
@@ -655,9 +603,9 @@ impl Response {
 
     pub(crate) fn clone_value(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Response> {
         let body = Body::new(self.clone_body_value_via_cached_stream(cx)?);
-        let init = self.init.get().clone(cx.global())?;
+        let init = self.init.get().clone();
         Ok(Response {
-            body: JsCell::new(body),
+            body,
             init: JsCell::new(init),
             url: JsCell::new(self.url.get().clone()),
             redirected: Cell::new(self.redirected.get()),
@@ -674,8 +622,8 @@ impl Response {
         let args = JsLocal::to_js_slice(args);
         // https://github.com/remix-run/remix/blob/db2c31f64affb2095e4286b91306b96435967969/packages/remix-server-runtime/responses.ts#L4
 
-        let response = Response {
-            body: JsCell::new(Body::new(BodyValue::Empty)),
+        let mut response = Response {
+            body: Body::new(BodyValue::Empty),
             init: JsCell::new(Init {
                 status_code: 200,
                 ..Default::default()
@@ -687,7 +635,7 @@ impl Response {
             let str = Self::json_text_of(global_this, json_value)?;
 
             if let Some(str) = str.into_wtf() {
-                let value = &response.body.get().value;
+                let value = &response.body.value;
                 value.set(BodyValue::WTFStringImpl(str));
                 value.with_mut(|v| v.to_blob_if_possible());
             }
@@ -708,7 +656,7 @@ impl Response {
             }
         }
 
-        let headers_ref = response.get_or_create_headers(global_this)?;
+        let headers_ref = response.headers_mut();
         let json_mime = bun_http_types::MimeType::JSON;
         headers_ref.put_default(
             HTTPHeaderName::ContentType,
@@ -724,18 +672,18 @@ impl Response {
         json_value: JSValue,
         parts: &InitParts,
     ) -> JsResult<JSValue> {
-        let response = Response {
-            body: JsCell::new(Body::new(BodyValue::Empty)),
+        let mut response = Response {
+            body: Body::new(BodyValue::Empty),
             ..Default::default()
         };
         let str = Self::json_text_of(global_this, json_value)?;
         if let Some(str) = str.into_wtf() {
-            let value = &response.body.get().value;
+            let value = &response.body.value;
             value.set(BodyValue::WTFStringImpl(str));
             value.with_mut(|v| v.to_blob_if_possible());
         }
         response.init.set(Init::from_parts(global_this, parts)?);
-        let headers_ref = response.get_or_create_headers(global_this)?;
+        let headers_ref = response.headers_mut();
         headers_ref.put_default(
             HTTPHeaderName::ContentType,
             &StringView::ascii(bun_http_types::MimeType::JSON.value.as_ref()),
@@ -791,12 +739,12 @@ impl Response {
             Some(url) => url.to_bun_string(global_this)?,
             None => BunString::EMPTY,
         };
-        let response = Response {
+        let mut response = Response {
             init: JsCell::new(Init {
                 status_code: 302,
                 ..Default::default()
             }),
-            body: JsCell::new(Body::new(BodyValue::Null)),
+            body: Body::new(BodyValue::Null),
             ..Default::default()
         };
 
@@ -822,8 +770,7 @@ impl Response {
             }
         }
 
-        // `get_or_create_headers` already populated init.headers.
-        let headers = response.get_or_create_headers(global_this)?;
+        let headers = response.headers_mut();
         // https://fetch.spec.whatwg.org/#dom-response-redirect steps 1 & 6: `Location`
         // gets the serialization of the parsed url, not the raw input. Non-absolute
         // input keeps the raw string: relative redirects are documented Bun behavior.
@@ -841,7 +788,7 @@ impl Response {
                 status_code: 0,
                 ..Default::default()
             }),
-            body: JsCell::new(Body::new(BodyValue::Null)),
+            body: Body::new(BodyValue::Null),
             ..Default::default()
         });
 
@@ -874,15 +821,6 @@ impl Response {
                             "new Response(s3File) does not support ResponseInit options",
                         )));
                     }
-                    let response = RefPtr::new(Response {
-                        init: JsCell::new(Init {
-                            status_code: 302,
-                            ..Default::default()
-                        }),
-                        body: JsCell::new(Body::new(BodyValue::Null)),
-                        ..Default::default()
-                    });
-
                     let s3 = blob.store.get().as_ref().unwrap().data.as_s3();
                     let credentials = s3.get_credentials();
 
@@ -911,14 +849,22 @@ impl Response {
                         }
                     };
                     // `defer result.deinit()` — SignResult: Drop frees owned buffers at scope exit.
-                    response.redirected.set(true);
-                    let headers = response.get_or_create_headers(global_this)?;
+                    let headers = HeadersRef::create_empty();
                     headers.put(
                         HTTPHeaderName::Location,
                         &StringView::ascii(&result.url),
                         global_this,
                     )?;
-                    return Ok(response);
+                    return Ok(RefPtr::new(Response {
+                        init: JsCell::new(Init {
+                            headers: Some(headers),
+                            status_code: 302,
+                            ..Default::default()
+                        }),
+                        body: Body::new(BodyValue::Null),
+                        redirected: Cell::new(true),
+                        ..Default::default()
+                    }));
                 }
             }
         }
@@ -957,7 +903,7 @@ impl Response {
             super::body::extract(global_this, body)?
         };
 
-        if let Some(headers) = init.headers.as_deref_mut() {
+        if let Some(headers) = init.headers.as_deref() {
             body.value
                 .get()
                 .put_content_type_default(headers, global_this)?;
@@ -976,7 +922,7 @@ impl Response {
         }
 
         let response = RefPtr::new(Response {
-            body: JsCell::new(body),
+            body,
             init: JsCell::new(init),
             ..Default::default()
         });
@@ -1068,23 +1014,18 @@ impl Default for Init {
     }
 }
 
-impl Init {
-    pub(crate) fn clone(&self, ctx: &JSGlobalObject) -> JsResult<Init> {
-        let headers = match &self.headers {
-            // `clone_this` does a deep copy on the C++ side and may return
-            // null on OOM/throw. Flatten the
-            // `Option<HeadersRef>` so a null clone leaves `headers` empty.
-            Some(head) => head.clone_this(ctx)?,
-            None => None,
-        };
-        Ok(Init {
-            headers,
+impl Clone for Init {
+    fn clone(&self) -> Init {
+        Init {
+            headers: self.headers.as_deref().map(FetchHeaders::clone_this),
             status_code: self.status_code,
             status_text: self.status_text.clone(),
             method: self.method,
-        })
+        }
     }
+}
 
+impl Init {
     /// The members are taken in the order in which `init` reads them.
     fn from_parts(global_this: &JSGlobalObject, parts: &InitParts) -> JsResult<Init> {
         let mut init = Init {
@@ -1153,14 +1094,13 @@ impl Init {
 
         match Pristine::of(&response_init) {
             Pristine::Request(req) => {
-                if let Some(headers) = req.get_fetch_headers_unless_empty() {
-                    result.headers = headers.clone_this(global_this)?;
-                }
+                result.headers =
+                    (req.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this);
 
                 result.method = req.method.known().unwrap_or(Method::GET);
                 return Ok(Some(result));
             }
-            Pristine::Response(resp) => return Ok(Some(resp.init.get().clone(global_this)?)),
+            Pristine::Response(resp) => return Ok(Some(resp.init.get().clone())),
             Pristine::No => {}
         }
 

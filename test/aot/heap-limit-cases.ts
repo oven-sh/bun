@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { linkSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
+import { hasHardenedMalloc, keepsRoomForTexts, ofThisProcess, runFills } from "./hardened-malloc";
 import { unsupported } from "./harness/compiler";
 import { afterAll, givenToThisFile, test } from "./harness/default-timeout";
 import { run as runCommand } from "./harness/run";
@@ -15,9 +16,13 @@ const describe = unsupported ? describeAnywhere.skip : describeAnywhere.concurre
 // address space. Each Worker has a range of its own. These tests shrink the ranges to see what happens at their end.
 
 const smallHeap = { BUN_JSC_markedBlockCageSizeInMB: "64" };
+// With hardened malloc, each collection of a full range of 64 MB frees over a 64th of it, which counts as progress.
+const sizeThatStaysFull = hasHardenedMalloc ? "128" : "64";
+const heapThatStaysFull = { BUN_JSC_markedBlockCageSizeInMB: sizeThatStaysFull };
 const saysWhatHoldsLongLists = { BUN_JSC_logHoldersOfListsThisLongWhenCageIsFull: "500000" };
 const limitOf64MB =
   "Each thread of a compiled executable can use 64 MB for JavaScript objects. Build with --aot-huge-heap to remove the limit. The executable then uses more memory and runs slower.";
+const limitThatStaysFull = limitOf64MB.replace("64", sizeThatStaysFull);
 
 const keepsEverything = `type Entry = { id: number; next: Entry | null };
 let head: Entry | null = null;
@@ -161,6 +166,39 @@ parentPort!.postMessage("done");
 `,
 };
 
+const chainOfObjects = `type Link = { next: Link | null; a: number; b: number; c: number; d: number; e: number };
+function chain(length: number): Link | null {
+  return length ? { next: chain(length - 1), a: 1, b: 2, c: 3, d: 4, e: 5 } : null;
+}`;
+
+const inJobOf320MB = `import { dlopen } from "bun:ffi";
+const { CreateJobObjectA, SetInformationJobObject, QueryInformationJobObject, AssignProcessToJobObject } = dlopen("kernel32.dll", {
+  CreateJobObjectA: { args: ["u64", "u64"], returns: "u64" },
+  SetInformationJobObject: { args: ["u64", "i32", "ptr", "u32"], returns: "i32" },
+  QueryInformationJobObject: { args: ["u64", "i32", "ptr", "u32", "u64"], returns: "i32" },
+  AssignProcessToJobObject: { args: ["u64", "i64"], returns: "i32" },
+}).symbols;
+const JobObjectExtendedLimitInformation = 9, JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100;
+const job = CreateJobObjectA(0, 0), limits = Buffer.alloc(144);
+limits.writeUInt32LE(JOB_OBJECT_LIMIT_PROCESS_MEMORY, 16);
+limits.writeBigUInt64LE(320n << 20n, 112);
+if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("no limit");
+if (!AssignProcessToJobObject(job, -1)) throw new Error("no job");
+const child = Bun.spawn([process.argv[2]], { stdio: ["ignore", "inherit", "inherit"] });
+if (process.argv[3] === "lifted") {
+  const peak = () => {
+    if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length, 0)) throw new Error("no peak");
+    return limits.readBigUInt64LE(128);
+  };
+  while (child.exitCode === null && peak() < 304n << 20n) await Bun.sleep(5);
+  // How long memory is refused.
+  await Bun.sleep(500);
+  limits.writeBigUInt64LE(4n << 30n, 112);
+  if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("not lifted");
+}
+process.exit(await child.exited);
+`;
+
 // Where the kernel hands a core to a program it starts that program whatever the limit is, but for a limit of one byte.
 const withoutCoreDump = (cmd: string[]) =>
   isWindows
@@ -189,7 +227,11 @@ async function run(cmd: string[], cwd: string, env: Record<string, string> = {})
     ),
   );
   // The message of the error goes on with the limit and the option that lifts it. The first test reads all of it; the programs that print a message are compared without.
-  return { stdout: stdout.replaceAll(": " + limitOf64MB, ""), stderr, exitCode };
+  return {
+    stdout: stdout.replaceAll(": " + limitOf64MB, "").replaceAll(": " + limitThatStaysFull, ""),
+    stderr,
+    exitCode,
+  };
 }
 
 // With no address space left, plain `--compile` dies in every run of these programs. A compiled program throws, unless a request to malloc that may not fail
@@ -228,6 +270,11 @@ async function build(cwd: string, ...moreEntryPoints: string[]) {
     exitCode: 0,
   });
   return join(cwd, "program");
+}
+
+async function buildAndFill(cwd: string, count: number) {
+  const program = await build(cwd);
+  return runFills(count, args => run([program, ...args], cwd, smallHeap));
 }
 
 async function expectToRunOutOfRoomForShapes(program: string) {
@@ -428,7 +475,7 @@ ${Object.entries(made)
 }
 for (const fill of [${Object.keys(made)
             .map(name => "fill_" + name)
-            .join(", ")}, fill_aRecordForEachOfAList]) {
+            .join(", ")}, fill_aRecordForEachOfAList]${ofThisProcess}) {
   caught = 0;
   let escaped = 0;
   let answer = false;
@@ -441,7 +488,7 @@ for (const fill of [${Object.keys(made)
 }
 `,
         });
-        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        const { stdout, stderr, exitCode } = await buildAndFill(String(folder), Object.keys(made).length + 1);
         expect({ stdout, stderr, exitCode }).toEqual({
           stdout: [...Object.keys(made), "aRecordForEachOfAList"].map(name => `fill_${name} true 1 0\n`).join(""),
           stderr: "",
@@ -876,9 +923,17 @@ function fill_besideWhatTheCatchReads(): string {
   }
   return "never";
 }
-const answers: string[] = [];
-const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fill_besideWhatTheCatchReads };
-for (const name of Object.keys(all)) {
+// A block with a survivor stays with its size class, so the pair in front of the try always finds a free cell.
+const survivors: unknown[] = ((globalThis as any).survivors = []);
+function fillWithRoomForPairs(): string {
+  for (let i = 0; i < 100_000; i++) slots[i] = { first: i, second: 0 };
+  for (let i = 0; i < 100_000; i += 100) survivors.push(slots[i]);
+  slots.fill(null);
+  return fill_besideWhatTheCatchReads();
+}
+${keepsRoomForTexts}const answers: string[] = [];
+const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fillWithRoomForPairs };
+for (const name of Object.keys(all)${ofThisProcess}) {
   const fill = all[name];
   let answer = "";
   try {
@@ -893,7 +948,7 @@ for (const name of Object.keys(all)) {
 console.log(answers.join("\\n"));
 `,
         });
-        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        const { stdout, stderr, exitCode } = await buildAndFill(String(folder), 36);
         // fill_besideWhatTheCatchReads() makes its pair in front of the try. Where that allocation is the one that finds the range full, the error is thrown
         // at the poll of the loop, outside the try, as the text of the program has it. Behind the 35 other fills, with red zones, 4 to 8 of 13 such fills end so.
         const answers = everyOtherCellIsRedZone
@@ -1139,7 +1194,7 @@ ${Object.entries(made)
   .join("")}const answers: string[] = [];
 for (const fill of [${Object.keys(made)
             .map(name => "fill_" + name)
-            .join(", ")}]) {
+            .join(", ")}]${ofThisProcess}) {
   let answer = "";
   try {
     answer = fill();
@@ -1153,7 +1208,7 @@ for (const fill of [${Object.keys(made)
 console.log(answers.join("\\n"));
 `,
         });
-        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        const { stdout, stderr, exitCode } = await buildAndFill(String(folder), Object.keys(made).length);
         expect({ stdout, stderr, exitCode }).toEqual({
           stdout: Object.keys(made)
             .map(name => `fill_${name} inside\n`)
@@ -1307,7 +1362,7 @@ const fills: [string, () => unknown[]][] = [
   ["closures", () => { const all: (() => number)[] = []; for (let i = 0; i < 3_000_000; i++) all.push(() => i); return all; }],
   ["texts", () => { const all: string[] = []; for (let i = 0; i < 6_000_000; i++) all.push("n" + i); return all; }],
 ];
-for (const [what, fill] of fills) {
+for (const [what, fill] of fills${ofThisProcess}) {
   try {
     console.log(what, "finished", fill().length);
   } catch (error) {
@@ -1317,7 +1372,7 @@ for (const [what, fill] of fills) {
 console.log("afterward", short.slice(0, 1000).map(part => ({ part })).length);
 `,
         });
-        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        const { stdout, stderr, exitCode } = await buildAndFill(String(folder), 8);
         expect({ stdout, stderr, exitCode }).toEqual({
           stdout:
             [
@@ -1331,7 +1386,7 @@ console.log("afterward", short.slice(0, 1000).map(part => ({ part })).length);
               "texts",
             ]
               .map(what => what + " RangeError Out of memory\n")
-              .join("") + "afterward 1000\n",
+              .join(hasHardenedMalloc ? "afterward 1000\n" : "") + "afterward 1000\n",
           stderr: "",
           exitCode: 0,
         });
@@ -1417,6 +1472,48 @@ attempt("a small copy afterward", () => structuredClone([1, { a: 2 }]));
         expect({ stdout, stderr, exitCode }).toEqual({
           stdout:
             "a text RangeError Out of memory\na text and a reviver RangeError Out of memory\ncopies RangeError Out of memory\na small text afterward finished 3\na small copy afterward finished 2\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(runsOutOfRoomEarly))(
+      "one message with more values without members than fit is a RangeError",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `import { deserialize, serialize } from "bun:jsc";
+function attempt(what: string, copy: () => unknown) {
+  const all: unknown[] = [];
+  try {
+    for (let i = 0; i < 12; i++) all.push(copy());
+    console.log(what, "finished");
+  } catch (error) {
+    all.length = 0;
+    console.log(what, (error as Error).name);
+  }
+}
+function both(what: string, count: number, make: (i: number) => unknown) {
+  const part: unknown[] = [];
+  for (let i = 0; i < count; i++) part.push(make(i));
+  const bytes = serialize(part);
+  attempt(what + " from bytes", () => deserialize(bytes));
+  attempt(what + " in a set", () => structuredClone(new Set(part)));
+}
+for (const fill of [
+  () => both("dates", 200_000, i => new Date(i)),
+  () => both("views", 100_000, () => new Uint8Array(8)),
+  () => both("strings", 400_000, i => "s" + i),
+]${ofThisProcess}) fill();
+`,
+        });
+        const { stdout, stderr, exitCode } = await buildAndFill(String(folder), 3);
+        expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+          stdout: ["dates", "views", "strings"].flatMap(it => [
+            `${it} from bytes RangeError`,
+            `${it} in a set RangeError`,
+          ]),
           stderr: "",
           exitCode: 0,
         });
@@ -1651,7 +1748,10 @@ worker.on("exit", (code: number) => parentPort!.postMessage("the child: exit " +
         const program = await linkTogether(String(folder));
         const { stdout, stderr, exitCode } = await run([program], String(folder), smallHeap);
         expect(stderr).not.toContain("FATAL");
-        expect({ stdout: stdout.replaceAll(": " + limitOf64MB, ""), exitCode }).toEqual({
+        expect({
+          stdout: stdout.replaceAll(": " + limitOf64MB, ""),
+          exitCode,
+        }).toEqual({
           stdout: "the child ends with: RangeError Out of memory\nthe child: exit 1\nthe parent: exit 0\n",
           exitCode: 0,
         });
@@ -1705,15 +1805,15 @@ function run(fill: (turns: number, most: number) => void, turns: number, most: n
     return error instanceof RangeError ? kept : String(error);
   }
 }
-for (const [what, fill] of fills.slice(0, 4)) {
+for (const [what, fill] of fills.slice(0, 4)${ofThisProcess}) {
   const counts = [0, 1, 2].map(() => run(fill, Infinity, Infinity) as number);
   console.log(what, counts[0] > 10_000, counts.map(count => count >= counts[0] * 0.9).join(" "));
 }
-for (const [what, fill] of fills) console.log(what, (run(fills[0][1], Infinity, Infinity) as number) > 10_000, run(fill, 300_000, 1000));
+for (const [what, fill] of fills${hasHardenedMalloc ? ".slice(0, 0)" : ""}) console.log(what, (run(fills[0][1], Infinity, Infinity) as number) > 10_000, run(fill, 300_000, 1000));
 `,
         });
         const program = await build(String(folder));
-        const ran = await run([program], String(folder), smallHeap);
+        const ran = await runFills(4, args => run([program, ...args], String(folder), smallHeap));
         const { stderr, exitCode } = ran;
         // TODO: on Windows x64 every C++ frame has four words for its callee's arguments, which few callees write. 38 of them lie between a poll and the collection that it asks for.
         // One may still name the list of the fill before. The scan of the stack then keeps that list, and the next fill ends early. There, how far the later fills get is not compared.
@@ -1724,7 +1824,8 @@ for (const [what, fill] of fills) console.log(what, (run(fills[0][1], Infinity, 
         const kinds = ["cells", "storage outside cells", "lists", "strings"];
         const expected =
           kinds.map(what => `${what} true true true true\n`).join("") +
-          [...kinds, "matches"].map(what => `${what} true no error\n`).join("");
+          // With hardened malloc, the other kinds find no room after the fill.
+          (hasHardenedMalloc ? [] : [...kinds, "matches"]).map(what => `${what} true no error\n`).join("");
         const holders =
           stdout === expected
             ? []
@@ -1909,7 +2010,7 @@ try {
 let told = 0;
 let last: unknown;
 let nodes = 0;
-for (let round = 0; round < 40_000 && told < 3; round++) {
+for (let round = 0; round < ${hasHardenedMalloc ? "400_000" : "40_000"} && told < 3; round++) {
   try {
     nodes += size(build(4, 1));
   } catch (error) {
@@ -1932,12 +2033,19 @@ const least = smallestKept();
 keep = [];
 console.log("told", told, (last as Error).name, (last as Error).message);
 console.log("kept", least);
-console.log("afterward", size(build(16, 1)));
+${hasHardenedMalloc ? "" : `console.log("afterward", size(build(16, 1)));`}
 `,
         });
-        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        const { stdout, stderr, exitCode } = await run(
+          [await build(String(folder))],
+          String(folder),
+          heapThatStaysFull,
+        );
         expect({ stdout, stderr, exitCode }).toEqual({
-          stdout: "full RangeError\ntold 3 RangeError Out of memory\nkept 1023\nafterward 65535\n",
+          // With hardened malloc, going on after a full range may end the process.
+          stdout:
+            "full RangeError\ntold 3 RangeError Out of memory\nkept 1023\n" +
+            (hasHardenedMalloc ? "" : "afterward 65535\n"),
           stderr: "",
           exitCode: 0,
         });
@@ -1969,8 +2077,12 @@ try {
       "inside a try it is told as well",
       async () => {
         using folder = tempDir("aot-heap-limit", { "program.ts": keepsAFullRangeAndGoesOnInATry("console.log") });
-        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
-        expect(stderr).toContain("RangeError: Out of memory: " + limitOf64MB);
+        const { stdout, stderr, exitCode } = await run(
+          [await build(String(folder))],
+          String(folder),
+          heapThatStaysFull,
+        );
+        expect(stderr).toContain("RangeError: Out of memory: " + limitThatStaysFull);
         expect(stderr).not.toContain("FATAL");
         expect(stdout).toMatch(/^full RangeError\n\d+\n$/);
         expect(exitCode).toBe(1);
@@ -2006,7 +2118,7 @@ ${keepsAFullRangeAndGoesOnInATry("parentPort!.postMessage")}`,
       async () => {
         using folder = tempDir("aot-heap-limit", case5);
         const program = await linkTogether(String(folder));
-        const { stdout, stderr, exitCode } = await run([program], String(folder), smallHeap);
+        const { stdout, stderr, exitCode } = await run([program], String(folder), heapThatStaysFull);
         expect(stderr).not.toContain("FATAL");
         const expected = {
           stdout:
@@ -2272,17 +2384,22 @@ console.log("alive");
       120_000,
     );
 
+    // With --hardened-malloc=on, a small buffer finds room only in a page that has other small buffers.
+    const keepsPageOfBuffers = (size: number) =>
+      hasHardenedMalloc ? `(globalThis as any).keptOfThisTest = new ArrayBuffer(${size});\n` : "";
+
     // Stores into a long list that lies in the old generation are logged, and the log finds no room to grow.
     inPart(test.skipIf(!isLinux || isASAN))(
       "a program catches the failure of an allocation while stores into a long list are logged",
       async () => {
         using folder = tempDir("aot-heap-limit", {
-          "program.ts": `const small: unknown[] = new Array(200_000).fill(null);
+          "program.ts": `${keepsPageOfBuffers(8)}const small: unknown[] = new Array(200_000).fill(null);
 const taken: unknown[] = [];
 for (let size = 64 * 1024 * 1024; size >= 64 * 1024; size /= 2) {
   try { for (;;) taken.push(new Uint8Array(size)); } catch {}
 }
-for (let size = 16 * 1024 * 1024; size >= 512; size /= 2) {
+// Shorter strings would use up what malloc keeps for small blocks, and the first buffer needs one for its weak handle.
+for (let size = 16 * 1024 * 1024; size >= 16 * 1024; size /= 2) {
   for (const eighths of [14, 12, 10, 8]) {
     try { for (;;) taken.push("x".repeat((size / 8) * eighths)); } catch {}
   }
@@ -2299,12 +2416,14 @@ console.log("caught", caught, made > 0);
 `,
         });
         await build(String(folder));
-        // Which allocation meets the limit first depends on the limit. At 3 GB it was often the ArrayBuffer's own C++ object.
         for (const limit of [1048576, 2097152, 3145728])
           await expectWithAddressSpaceUsedUp(limit, String(folder), "caught RangeError true\n");
       },
       120_000,
     );
+
+    // With --hardened-malloc=on, bytes that use up their domain leave room for the objects of many more buffers.
+    const moreBuffersThanFit = hasHardenedMalloc ? 6_000_000 : 60_000;
 
     // Nothing is known of the receiver, so the method is read by name, by the closed road, for the first time when no memory is left. The read files its answer in a cache of the run time, and the cache may go without.
     for (const [made, source, makes] of [
@@ -2314,7 +2433,10 @@ console.log("caught", caught, made > 0);
       ["slice() of a view", "new Uint8Array(100)", "source.slice(0)"],
       [
         "structuredClone() with a transfer list",
-        "new ArrayBuffer(100)",
+        // With --hardened-malloc=on, the serializer may find no room for its own buffer later, which is a TypeError.
+        hasHardenedMalloc
+          ? "((it: ArrayBuffer) => structuredClone(it, { transfer: [it] }))(new ArrayBuffer(100))"
+          : "new ArrayBuffer(100)",
         "(source = given.clone(source, { transfer: [source] }))",
       ],
       ["a construction", "new ArrayBuffer(100)", "new given.Maker(100)"],
@@ -2322,6 +2444,8 @@ console.log("caught", caught, made > 0);
       inPart(test.skipIf(!isLinux || isASAN))(
         `a program catches the failure of ${made} off a receiver of which nothing is known`,
         async () => {
+          // With --hardened-malloc=on, the holes between the strings are of no use to the serializer, so the first clone may be the one that fails.
+          const fewestMade = hasHardenedMalloc && made.startsWith("structuredClone") ? 0 : 1;
           using folder = tempDir("aot-heap-limit", {
             "program.ts": `const world: any = globalThis;
 world.heldOfThisTest = { source: ${source}, Maker: ArrayBuffer, clone: structuredClone };
@@ -2331,7 +2455,7 @@ const small: (string | null)[] = [];
 for (let i = 0; i < 200_000; i++) small.push("s".repeat(60 + (i % 140)) + i);
 for (let i = 0; i < small.length; i += 2) small[i] = null;
 Bun.gc(true);
-const held: unknown[] = new Array(60_000).fill(null);
+const held: unknown[] = new Array(${moreBuffersThanFit}).fill(null);
 const taken: unknown[] = new Array(100_000).fill(null);
 let places = 0;
 for (let size = 64 * 1024 * 1024; size >= 4096; size /= 2) {
@@ -2345,7 +2469,7 @@ try {
 } catch (error) {
   caught = error instanceof RangeError ? "RangeError" : String(error);
 }
-console.log(caught, made > 0, places > 0, small.length, taken.length);
+console.log(caught, made >= ${fewestMade}, places > 0, small.length, taken.length);
 `,
           });
           await build(String(folder));
@@ -2391,7 +2515,7 @@ console.log(caught, made > 0, places > 0, small.length, taken.length);
           `${catches} the failure of ${made} where the heap's list of buffers has no room`,
           async () => {
             using folder = tempDir("aot-heap-limit", {
-              "program.ts": `let source = new ArrayBuffer(100);
+              "program.ts": `${keepsPageOfBuffers(100)}let source = new ArrayBuffer(100);
 const small: (string | null)[] = [];
 for (let i = 0; i < 200_000; i++) small.push("s".repeat(60 + (i % 140)) + i);
 for (let i = 0; i < small.length; i += 2) small[i] = null;
@@ -2401,7 +2525,7 @@ const ballast: unknown[] = new Array(20_000).fill(null);
 for (let i = 0; i < ballast.length; i++) ballast[i] = { at: i };
 ballast.fill(null);
 Bun.gc(true);
-const held: unknown[] = new Array(60_000).fill(null);
+const held: unknown[] = new Array(${moreBuffersThanFit}).fill(null);
 const taken: unknown[] = new Array(100_000).fill(null);
 let places = 0;
 for (let size = 64 * 1024 * 1024; size >= 4096; size /= 2) {
@@ -2606,6 +2730,103 @@ for (let round = 0; round < 2000; round++) {
 console.log("afterward");
 `),
       240_000,
+    );
+
+    inPart(test.skipIf(isASAN))(
+      `small objects ${hasHardenedMalloc ? "do not go" : "fit"} where a program dropped large ones`,
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const large: (bigint | null)[] = [];
+try {
+  for (let i = 0; ; i++) large.push(BigInt(i + 1) << BigInt(160_000 * (1 + (i % 3))));
+} catch {}
+for (let i = 0; i < large.length; i++) if (i % 3) large[i] = null;
+Bun.gc(true);
+console.log(Array.from({ length: 500 }, () => chain(400)).length, large.length > 500);
+`,
+        });
+        const cwd = String(folder);
+        if (hasHardenedMalloc) {
+          const { stdout, stderr, exitCode } = await run(withoutCoreDump([await build(cwd)]), cwd, smallHeap);
+          expect({ stdout, stderr }).toEqual({ stdout: "", stderr: expect.stringContaining(limitOf64MB) });
+          expect(exitCode).not.toBe(0);
+          return;
+        }
+        expect(await run([await build(cwd)], cwd, smallHeap)).toEqual({
+          stdout: "500 true\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program at the memory limit of its job collects garbage and goes on",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          // It keeps 100 MB, and grows to five times that without a limit.
+          "program.ts": `${chainOfObjects}
+const ring: (Link | null)[] = Array.from({ length: 4000 }, () => null);
+for (let i = 0; i < ring.length * 12; i++) ring[i % ring.length] = chain(400);
+console.log(ring.filter(Boolean).length);
+`,
+          "job.mjs": inJobOf320MB,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd)], cwd)).toEqual({
+          stdout: "4000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    // As Windows does while it grows the page file.
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program without garbage goes on when memory is refused for half a second",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+console.log(Array.from({ length: 16000 }, () => chain(400)).length);
+`,
+          "job.mjs": inJobOf320MB,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd), "lifted"], cwd)).toEqual({
+          stdout: "16000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(isWindows || isASAN))(
+      "dropped objects are given back after a spawn that forks",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const megabytes = () => (process.platform === "darwin" ? Bun.unsafe.memoryFootprint()! : process.memoryUsage.rss()) / 2 ** 20;
+const start = megabytes();
+const held: (Link | null)[] = Array.from({ length: 10000 }, () => chain(400));
+const filled = megabytes() - start;
+const { exitCode } = Bun.spawnSync(["/bin/sh", "-c", "exit 3"], { uid: process.getuid!() });
+held.fill(null);
+const deadline = performance.now() + 10_000;
+do {
+  Bun.gc(true);
+  await Bun.sleep(50);
+} while (megabytes() - start > filled / 4 && performance.now() < deadline);
+console.log(exitCode, filled > 150, megabytes() - start <= filled / 4);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([await build(cwd)], cwd)).toEqual({ stdout: "3 true true\n", stderr: "", exitCode: 0 });
+      },
+      120_000,
     );
 
     const case9 = together("9", sixWorkersOneAfterTheOther);

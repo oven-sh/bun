@@ -12,10 +12,10 @@ use crate::webcore::BlobExt as _;
 use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
-use crate::webcore::{AbortSignal, Blob, CookieMap, FetchHeaders, ReadableStream, Response};
+use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
 use bun_alloc::AllocError;
-use bun_core::{Output, fmt as bun_fmt};
-use bun_core::{String as BunString, StringView, strings};
+use bun_core::fmt as bun_fmt;
+use bun_core::{String as BunString, StringView, WTFString, strings};
 use bun_http_jsc::fetch_enums_jsc::{
     fetch_cache_mode_to_js, fetch_redirect_to_js, fetch_request_mode_to_js,
 };
@@ -173,17 +173,6 @@ impl Request {
         unsafe { &mut (*self.body.as_ptr()).value }
     }
 
-    /// R-2: short-hand for `unsafe { self.headers.get_mut() }`. The
-    /// single-JS-thread invariant (see `JsCell` docs) means no other
-    /// `&mut Option<HeadersRef>` is live for the duration of the borrow.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn headers_mut(&self) -> &mut Option<HeadersRef> {
-        // SAFETY: single-JS-thread; callers below keep the borrow short and do
-        // not re-enter a path that touches `self.headers`.
-        unsafe { self.headers.get_mut() }
-    }
-
     // Returns if the request has headers already cached/set.
     pub(crate) fn has_fetch_headers(&self) -> bool {
         self.headers.get().is_some()
@@ -195,55 +184,68 @@ impl Request {
         self.headers.set(headers);
     }
 
+    /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
+    pub(crate) fn detach_uws_request(&self, req: Option<&bun_uws::Request>) {
+        if self.ensure_url().is_err() {
+            self.url.set(BunString::EMPTY);
+        }
+
+        // we have to clone the request headers here since they will soon belong to a different request
+        if !self.has_fetch_headers()
+            && let Some(req) = req
+        {
+            self.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
+        }
+
+        self.request_context.get().detach_request();
+    }
+
     /// Returns the headers of the request. If the headers are not already cached, it will create a new FetchHeaders object.
     /// If the headers are empty, it will look at request_context to get the headers.
     /// If the headers are empty and request_context is null, it will create an empty FetchHeaders object.
     pub(crate) fn ensure_fetch_headers(
         &self,
         global_this: &JSGlobalObject,
-    ) -> JsResult<&FetchHeaders> {
+    ) -> JsResult<&HeadersRef> {
         if let Some(headers) = self.headers.get() {
             // headers is already set
             return Ok(headers);
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             // we have a request context, so we can get the headers from it
-            self.headers.set(Some(HeadersRef::create_from_uws(
-                req.cast::<core::ffi::c_void>(),
-            )));
+            self.headers.set(Some(HeadersRef::create_from_request(req)));
         } else {
             // we don't have a request context, so we need to create an empty headers object
-            let headers = self.headers_mut().insert(HeadersRef::create_empty());
+            let headers = HeadersRef::create_empty();
             let body = self.body_value();
-            body.put_content_type_default(headers, global_this)?;
+            let mut result = body.put_content_type_default(&headers, global_this);
             // Only this header list takes the type of a Blob whose unread stream() is the body.
-            if let BodyValue::Locked(locked) = body
+            if result.is_ok()
+                && let BodyValue::Locked(locked) = body
                 && let Some(readable) = locked.readable.get()
-                && let crate::webcore::readable_stream::Source::Blob(loader) = readable.ptr
+                && let crate::webcore::readable_stream::Source::Blob(loader) =
+                    readable.source().get()
+                && !loader.content_type.get().is_empty()
             {
-                // SAFETY: `locked.readable` holds the stream, which keeps its `ByteBlobLoader` alive.
-                let content_type = unsafe { (*loader).content_type.get() };
-                if !content_type.is_empty() {
-                    headers.put_default(
-                        HTTPHeaderName::ContentType,
-                        &StringView::ascii(content_type.as_slice()),
-                        global_this,
-                    )?;
-                }
+                result = headers.put_default(
+                    HTTPHeaderName::ContentType,
+                    &StringView::ascii(loader.content_type.get().as_slice()),
+                    global_this,
+                );
             }
+            self.headers.set(Some(headers));
+            result?;
         }
 
-        Ok(self.headers.get().as_deref().unwrap())
+        Ok(self.headers.get().as_ref().unwrap())
     }
 
     pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&FetchHeaders> {
         if self.headers.get().is_none() {
-            if let Some(req) = self.request_context.get().get_request() {
+            if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
                 // we have a request context, so we can get the headers from it
-                self.headers.set(Some(HeadersRef::create_from_uws(
-                    req.cast::<core::ffi::c_void>(),
-                )));
+                self.headers.set(Some(HeadersRef::create_from_request(req)));
             }
         }
 
@@ -260,38 +262,17 @@ impl Request {
         Ok(self.ensure_fetch_headers(global_this)?.to_js(global_this))
     }
 
-    pub(crate) fn clone_headers(
-        &self,
-        global_this: &JSGlobalObject,
-    ) -> JsResult<Option<HeadersRef>> {
-        if self.headers.get().is_none() {
-            if let Some(uws_req) = self.request_context.get().get_request() {
-                self.headers.set(Some(HeadersRef::create_from_uws(
-                    uws_req.cast::<core::ffi::c_void>(),
-                )));
-            }
-        }
-
-        if let Some(head) = self.headers.get() {
-            if head.is_empty() {
-                return Ok(None);
-            }
-
-            return head.clone_this(global_this);
-        }
-
-        Ok(None)
+    pub(crate) fn clone_headers(&self) -> Option<HeadersRef> {
+        (self.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this)
     }
 
     pub(crate) fn get_content_type(&self) -> Option<bun_core::Utf8Bytes<'_>> {
         // The header list has what the handler changed, so the request it was made from comes second.
         if let Some(headers) = self.headers.get() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.to_utf8());
+                return Some(value);
             }
-        } else if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        } else if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             if let Some(value) = req.header(b"content-type") {
                 return Some(bun_core::Utf8Bytes::Borrowed(value));
             }
@@ -307,37 +288,6 @@ impl Request {
         self.request_context.get().memory_cost()
             + self.url.get().byte_slice().len()
             + self.body_value().memory_cost()
-    }
-
-    #[bun_uws::uws_callback(export = "Request__setCookiesOnRequestContext")]
-    pub(crate) fn ffi_set_cookies_on_request_context(&self, cookie_map: Option<&CookieMap>) {
-        self.request_context.get().set_cookies(cookie_map);
-    }
-
-    /// `BunRequest.prototype.clone` (`JSBunRequest::clone`) calls this, not [`Self::do_clone`], so it needs the same check.
-    #[bun_uws::uws_callback(export = "Request__clone")]
-    pub(crate) fn ffi_clone(&self, global_this: &JSGlobalObject) -> Option<RefPtr<Request>> {
-        self.throw_if_body_unusable(global_this).ok()?;
-        // `BunRequest.prototype.clone`, a C++ host function, calls this.
-        let cx = global_this.js_thread_of_caller();
-        self.clone(&cx).ok().map(RefPtr::new)
-    }
-
-    /// `JSBunRequest::clone` tail: mirror [`Self::do_clone`]'s cache sync so a
-    /// `routes:` handler that observed `.body` before cloning gets a fresh tee
-    /// branch from the next `.body` read instead of the locked tee source.
-    #[bun_uws::uws_callback(export = "Request__syncClonedBodyStreamCaches")]
-    pub(crate) fn ffi_sync_cloned_body_stream_caches(
-        &self,
-        global_this: &JSGlobalObject,
-        this_value: JSValue,
-        cloned: &Request,
-        js_wrapper: JsWrapper<'_, Request>,
-    ) {
-        // `JSBunRequest::create` bypasses `to_js`.
-        js_wrapper.set_js_ref_weak();
-        cloned.check_body_stream_ref(global_this);
-        self.sync_cloned_body_stream_caches(this_value, js_wrapper.to_js(), global_this);
     }
 }
 
@@ -368,7 +318,6 @@ impl Request {
         self.reported_estimated_size.get()
     }
 
-    #[bun_uws::uws_callback(export = "Bun__JSRequest__calculateEstimatedByteSize")]
     pub(crate) fn calculate_estimated_byte_size(&self) {
         self.reported_estimated_size
             .set(self.body_value().estimated_size() + self.size_of_url());
@@ -400,34 +349,6 @@ impl Request {
     }
 }
 
-// C++ side defines `extern "C" SYSV_ABI` (JSBunRequest.cpp).
-bun_jsc::jsc_abi_extern! {
-    #[allow(improper_ctypes)]
-    #[link_name = "Bun__JSRequest__createForBake"]
-    safe fn Bun__JSRequest__createForBake(
-        global_object: &JSGlobalObject,
-        request: RefPtr<Request>,
-    ) -> JSValue;
-}
-
-impl Request {
-    /// The wrapper takes over `self`.
-    pub(crate) fn wrap_for_bake(
-        self: RefPtr<Self>,
-        global_object: &JSGlobalObject,
-    ) -> bun_jsc::WrapperGuard<'_, Self> {
-        let native = self.as_non_null();
-        let wrapper = Bun__JSRequest__createForBake(global_object, self);
-        // SAFETY: `wrapper` holds the ref.
-        unsafe { bun_jsc::WrapperGuard::from_parts(wrapper, native) }
-    }
-}
-
-unsafe extern "C" {
-    #[link_name = "Bun__getParamsIfBunRequest"]
-    safe fn Bun__getParamsIfBunRequest(this_value: JSValue) -> JSValue;
-}
-
 impl Request {
     pub(crate) fn write_format<F, W, const ENABLE_ANSI_COLORS: bool>(
         &self,
@@ -444,9 +365,9 @@ impl Request {
         // AllocError through `fmt::Error`.
         let js_err = |_: JsError| core::fmt::Error;
 
-        let params_object = Bun__getParamsIfBunRequest(this_value);
+        let params = crate::server::bun_request::params_of(formatter.global_this(), this_value);
 
-        let class_label = if params_object.is_empty() {
+        let class_label = if params.is_none() {
             "Request"
         } else {
             "BunRequest"
@@ -466,9 +387,7 @@ impl Request {
             let mut formatter = bun_jsc::IndentScope::new(&mut *formatter);
 
             formatter.write_indent(writer)?;
-            writer.write_str(
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>method<d>:<r> \"").as_ref(),
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>method<d>:<r> \"")?;
 
             // Wire-form token (e.g. "M-SEARCH"), not the Rust Debug variant identifier.
             write!(writer, "{}", bstr::BStr::new(self.method.as_bytes()))?;
@@ -479,29 +398,17 @@ impl Request {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            writer
-                .write_str(Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>url<d>:<r> ").as_ref())?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> ")?;
             self.ensure_url().map_err(|_| core::fmt::Error)?;
-            write!(
-                writer,
-                "{}",
-                format_args!(
-                    "{}{}{}",
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("\"<b>"),
-                    self.url.get(),
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>\""),
-                )
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "\"<b>{}<r>\"", self.url.get())?;
             formatter
                 .print_comma::<_, ENABLE_ANSI_COLORS>(writer)
                 .expect("unreachable");
             writer.write_str("\n")?;
 
-            if params_object.is_cell() {
+            if let Some(params_object) = params.filter(|it| it.is_cell()) {
                 formatter.write_indent(writer)?;
-                writer.write_str(
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>params<d>:<r> ").as_ref(),
-                )?;
+                bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>params<d>:<r> ")?;
                 formatter
                     .print_as::<_, ENABLE_ANSI_COLORS>(
                         bun_jsc::FormatTag::Private,
@@ -517,9 +424,7 @@ impl Request {
             }
 
             formatter.write_indent(writer)?;
-            writer.write_str(
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>headers<d>:<r> ").as_ref(),
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>headers<d>:<r> ")?;
             let headers_js = self
                 .ensure_fetch_headers(formatter.global_this())
                 .map_err(js_err)?
@@ -562,8 +467,8 @@ impl Request {
                             .print_as::<_, ENABLE_ANSI_COLORS>(
                                 bun_jsc::FormatTag::Object,
                                 writer,
-                                stream.value,
-                                stream.value.js_type(),
+                                stream.value(),
+                                stream.value().js_type(),
                             )
                             .map_err(js_err)?;
                     }
@@ -631,14 +536,10 @@ impl Request {
     }
 
     pub(crate) fn get_referrer(&self, cx: &mut JsScope<'_>) -> JSValue {
-        let global_object = cx.global();
-        if let Some(headers_ref) = self.headers.get() {
-            if let Some(referrer) = headers_ref.get(b"referrer", global_object) {
-                return referrer.to_js(global_object);
-            }
-        }
-
-        JSValue::js_empty_string(global_object)
+        let referrer = (self.headers.get().as_ref()).and_then(|it| it.get_other(b"referrer"));
+        (cx.heap
+            .adopt_string(referrer.unwrap_or_else(WTFString::empty)))
+        .to_js()
     }
 
     pub(crate) fn get_referrer_policy(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -656,9 +557,7 @@ impl Request {
             return url.byte_slice().len();
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
             if !req_url.is_empty() && req_url[0] == b'/' {
                 if let Some(host) = req
@@ -748,9 +647,7 @@ impl Request {
             return Ok(());
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
             if !req_url.is_empty() && req_url[0] == b'/' {
                 if let Some(host) = req
@@ -916,9 +813,7 @@ impl Request {
 
         let input_type = input.js_type();
         let mut url = BunString::EMPTY;
-        let input = if input_type.is_string_like()
-            || bun_jsc::DOMURL::cast_(&input, global.vm()).is_some()
-        {
+        let input = if input_type.is_string_like() || input.is::<bun_jsc::webcore::DOMURL>() {
             url = BunString::from_js(input, global)?;
             None
         } else if input_type.is_object() {
@@ -997,8 +892,8 @@ impl Request {
 
         // `Some(None)`: an empty list, which still replaces the headers of `input`.
         let headers = sources.object_member(|object| match Pristine::of(&object) {
-            Pristine::Request(request) => request.clone_headers(global).map(Some),
-            Pristine::Response(response) => response.clone_init_headers(global).map(Some),
+            Pristine::Request(request) => Ok(Some(request.clone_headers())),
+            Pristine::Response(response) => Ok(Some(response.clone_init_headers())),
             Pristine::No => match object.fast_get(global, bun_jsc::BuiltinName::Headers)? {
                 Some(value) => HeadersInit::copy_from_js(global, value).map(Some),
                 None => Ok(None),
@@ -1099,7 +994,7 @@ impl Request {
     fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
         let _ = self.ensure_url();
         let body = self.clone_body_value_via_cached_stream(cx)?;
-        let headers = self.clone_headers(cx.global())?;
+        let headers = self.clone_headers();
         Ok(Self::from_members(
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),

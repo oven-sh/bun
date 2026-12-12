@@ -15,7 +15,7 @@ crate::declare_scope!(strings, hidden);
 /// the `reserve + set_len + copy_u8_into_u16` triple repeated across the
 /// UTF-8→UTF-16 paths into one audited block.
 #[inline]
-fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
+pub(super) fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
     if src.is_empty() {
         return;
     }
@@ -419,12 +419,6 @@ pub fn utf8_codepoint_with_fffd(bytes: &[u8]) -> UTF16Replacement {
     }
 }
 
-// SWAR body moved down into `crate::strings_impl` (T0) so the canonical
-// `copy_latin1_into_utf8` is the spec-faithful fast path. Re-export here so
-// `pub use unicode_draft::copy_latin1_into_utf8_stop_on_non_ascii` in
-// `immutable.rs` keeps resolving.
-pub use crate::strings_impl::copy_latin1_into_utf8_stop_on_non_ascii;
-
 pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> EncodeIntoResult {
     let buf_total = buf_.len();
     let latin1_total = latin1_.len();
@@ -651,7 +645,7 @@ pub enum DecodedUtf8 {
 
 /// `None` unless `bytes` is valid UTF-8 without a code point above U+00FF, and there is memory for the result.
 #[inline(always)]
-pub(super) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+pub(crate) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
     debug_assert!(bytes[..first_non_ascii_idx].is_ascii());
     match bytes.get(first_non_ascii_idx) {
         // `None` if the caller has cut the lead byte off.
@@ -715,17 +709,41 @@ fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<
     .then_some(out)
 }
 
+/// How many bytes at the end of `bytes` more input could make a well-formed sequence.
+fn incomplete_utf8_tail_len(bytes: &[u8]) -> usize {
+    let last = &bytes[bytes.len().saturating_sub(3)..];
+    // No sequence continues with such a byte, so one starts there whatever comes before it.
+    let Some(lead) = last.iter().rposition(|&byte| byte >= 0xC0) else {
+        return 0;
+    };
+    let tail = &last[lead..];
+    if non_ascii_sequence_length(tail[0]) as usize > tail.len()
+        && convert_utf8_bytes_into_utf16(tail).can_buffer
+    {
+        tail.len()
+    } else {
+        0
+    }
+}
+
 pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
     bytes: &[u8],
 ) -> Result<(DecodedUtf8, [u8; 3], u8), ToUTF16Error> {
     let Some(first_non_ascii_idx) = super::first_non_ascii_usize(bytes) else {
         return Ok((DecodedUtf8::Ascii, [0; 3], 0));
     };
-    let (whole, buffered, buffered_len) = match bytes {
-        [whole @ .., lead @ (0xC2 | 0xC3)] if !FLUSH => (whole, [*lead, 0, 0], 1),
-        _ => (bytes, [0; 3], 0),
+    let buffered_len = if FLUSH {
+        0
+    } else {
+        incomplete_utf8_tail_len(bytes)
     };
-    if let Some(latin1) = utf8_to_latin1(whole, first_non_ascii_idx) {
+    let (bytes, tail) = bytes.split_at(bytes.len() - buffered_len);
+    let mut buffered = [0; 3];
+    buffered[..buffered_len].copy_from_slice(tail);
+    let buffered_len = u8::try_from(buffered_len).expect("int cast");
+    // Another thread may have written a lead byte in front of it since.
+    let first_non_ascii_idx = first_non_ascii_idx.min(bytes.len());
+    if let Some(latin1) = utf8_to_latin1(bytes, first_non_ascii_idx) {
         return Ok((DecodedUtf8::Latin1(latin1), buffered, buffered_len));
     }
 
@@ -751,7 +769,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
                     bytes.len(),
                     out_length
                 );
-                return Ok((DecodedUtf8::Utf16(out), [0; 3], 0));
+                return Ok((DecodedUtf8::Utf16(out), buffered, buffered_len));
             }
 
             // SAFETY: simdutf converts sequentially and the first error is at or
@@ -779,7 +797,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         .try_reserve(remaining.len())
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
 
-    let mut non_ascii: Option<u32> = Some(0);
+    let mut non_ascii = first_non_ascii(remaining);
     while let Some(i) = non_ascii {
         let i = i as usize;
         {
@@ -787,37 +805,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
             remaining = &remaining[i..];
         }
 
-        let sequence: [u8; 4] = match remaining.len() {
-            0 => unreachable!(),
-            1 => [remaining[0], 0, 0, 0],
-            2 => [remaining[0], remaining[1], 0, 0],
-            3 => [remaining[0], remaining[1], remaining[2], 0],
-            _ => remaining[..4].try_into().expect("infallible: size matches"),
-        };
-
-        let converted_length = non_ascii_sequence_length(sequence[0]);
-
-        let converted =
-            convert_utf8_bytes_into_utf16_with_length(sequence, converted_length, remaining.len());
-
-        if !FLUSH {
-            if converted.fail
-                && converted.can_buffer
-                && (converted_length as usize) > remaining.len()
-            {
-                let buffered: [u8; 3] = match remaining.len() {
-                    1 => [remaining[0], 0, 0],
-                    2 => [remaining[0], remaining[1], 0],
-                    3 => [remaining[0], remaining[1], remaining[2]],
-                    _ => unreachable!(),
-                };
-                return Ok((
-                    DecodedUtf8::Utf16(output),
-                    buffered,
-                    u8::try_from(remaining.len()).expect("int cast"),
-                ));
-            }
-        }
+        let converted = convert_utf8_bytes_into_utf16(remaining);
 
         if FAIL_IF_INVALID {
             if converted.fail {
@@ -844,7 +832,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         bytes.len(),
         output.len()
     );
-    Ok((DecodedUtf8::Utf16(output), [0; 3], 0))
+    Ok((DecodedUtf8::Utf16(output), buffered, buffered_len))
 }
 
 #[inline]

@@ -1,12 +1,12 @@
 //! Property names, names in namespaces, and type-only names used as values: 2464, 2694 2713 2724 2749, 1361 1362.
 //!
 //! Mirrors `checkComputedPropertyName`, `resolveQualifiedName`, `getTypeOnlyAliasDeclarationEx` and the end of
-//! `onSuccessfullyResolvedSymbol` in TypeScript 7.0.2's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
+//! `onSuccessfullyResolvedSymbol` in TypeScript 7.1's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
 //! ast/utilities.go. Also has the position where `declareSymbolEx` in its binder.go reports a conflicting default
 //! export or `export =`.
 
 use super::enclosing_declaration::Enclosing;
-use super::errors::is_close;
+use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
 use crate::bind::{PatParent, ScopeId, SymbolId};
 
@@ -36,7 +36,6 @@ impl Checker<'_, '_> {
         for (e, start) in keys {
             if bound.is_unchecked(e.idx())
                 || unchecked.contain(start)
-                || self.cached_by_emit.contains(&e)
                 || self.is_never_checked(start)
                 || self.is_computed_name_never_checked(file, e)
             {
@@ -78,11 +77,16 @@ impl Checker<'_, '_> {
             }
             // The loop at the end of `resolveEntityName`: an alias that's merged with a namespace isn't resolved
             // further.
-            let Some(resolved) = files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, self)
+            let Some(resolved) =
+                files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, &mut &mut *self)
             else {
                 return;
             };
-            if !files.flags(resolved).intersects(SymFlags::NAMESPACE) {
+            // A local symbol has none of the exports of its `exportSymbol`, whose meanings count where it is found.
+            if !files
+                .flags(resolved)
+                .intersects(SymFlags::NAMESPACE | SymFlags::EXPORT_VALUE)
+            {
                 return;
             }
             let is_last = i + 1 == names.len();
@@ -131,20 +135,23 @@ impl Checker<'_, '_> {
             if is_misspelt {
                 {
                     let candidates = exports.iter().filter(|&candidate| is_candidate(candidate));
-                    let get_name = |candidate: &(Atom, Sym)| self.atoms().bytes(candidate.0);
-                    let suggested =
-                        get_spelling_suggestion(text, candidates, get_name, |a, b| a.1.cmp(&b.1));
+                    let candidates = candidates.map(|&(other, sym)| {
+                        (self.atoms().bytes(other), SpellingSuggestion::Symbol(sym))
+                    });
+                    let suggested = get_spelling_suggestion_for_name(files, text, candidates);
                     let arg0 = fully_qualified_name(self, resolved, None);
                     let declaration_name = self.declaration_name_to_string(file, hir.node(right));
-                    let arg2 = suggested.map_or(Arg::Bytes(b""), |s| Arg::Sym(s.1));
+                    let arg2 = match suggested {
+                        Some(SpellingSuggestion::Symbol(sym)) => Arg::Sym(sym),
+                        _ => Arg::Bytes(b""),
+                    };
                     let args = [Arg::Bytes(&arg0), Arg::Bytes(&declaration_name), arg2];
                     let subject = self.member_container(resolved);
                     self.error(file, right, 2724, &args).subject = subject;
                 }
                 return;
             }
-            // After `implements`, and after an interface's `extends`, the names form a property access, not a
-            // `QualifiedName`.
+            // In a heritage clause, names with a `?.` between them form a property access, not a `QualifiedName`.
             if hir.kind(hir.node(names)) == Kind::QualifiedName {
                 if expected.intersects(SymFlags::TYPE) {
                     let texts: smallvec::SmallVec<[Atom; 8]> = hir.texts(names).collect();
@@ -188,8 +195,7 @@ impl Checker<'_, '_> {
             return b"(Missing)".to_vec();
         }
         let (start, end) = (hir.start(name), self.end_of_node(file, name));
-        let start = super::spans::start_of_error_range(hir, start, end);
-        let raw_text = self.source_text(file, start, end);
+        let raw_text = super::spans::text_of_node_at(hir, start, end).into_owned();
         // The default library's text isn't stored.
         match hir.text(name) {
             text if raw_text.is_empty() && text.is_some() => self.atoms().bytes(text).to_vec(),

@@ -80,6 +80,9 @@ function printedBy(trimmed: Build) {
   return { size, removed: Number(removed) };
 }
 
+/** As the build prints a size: tenths of a megabyte, a half rounded up. `(78_550_000 / 1e6).toFixed(1)` is "78.5". */
+const megabytes = (bytes: number) => (Math.round(bytes / 1e5) / 10).toFixed(1);
+
 let lastBuildInThisProcess: Promise<unknown> = Promise.resolve();
 let buildsInThisProcess = 0;
 
@@ -186,6 +189,12 @@ test("--trim-without suggests a name that it takes", async () => {
   });
 });
 
+// This test runs no code of Bun. It holds `megabytes` to the two sizes to which size_is_rounded_to_tenths in
+// src/aot/report/build_rows/tests.rs holds the build.
+test("the expected size rounds a half up, as the build does", () => {
+  expect([78_549_999, 78_550_000].map(megabytes)).toEqual(["78.5", "78.6"]);
+});
+
 (canTrim ? describe.concurrent : describe.skip)("--trim", () => {
   test("--trim-without rejects an unknown feature name", async () => {
     const built = await run(
@@ -234,7 +243,7 @@ test("--trim-without suggests a name that it takes", async () => {
         const trimmed = await build("hello.ts", ...flags, "--trim");
         const { size, removed } = printedBy(trimmed);
         expect({ size, stdout: trimmed.stdout }).toEqual({
-          size: (sizeOf(trimmed) / 1e6).toFixed(1),
+          size: megabytes(sizeOf(trimmed)),
           stdout: trimmed.stdout,
         });
         // The figure is how much smaller --trim made the file, and never more than that.

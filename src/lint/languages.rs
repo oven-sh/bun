@@ -27,7 +27,7 @@
 //!
 //! ESLint keeps reports that start at the same position in traversal order.
 //! [`Report::listened_on`](crate::context::Report::listened_on) and
-//! [`Report::on_exit`](crate::context::Report::on_exit) record which node the upstream rule listens on.
+//! [`Report::when`](crate::context::Report::when) record which node the upstream rule listens on.
 
 use crate::ast::File;
 use crate::options::Json;

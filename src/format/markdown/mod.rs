@@ -17,7 +17,7 @@ mod unicode_tables;
 
 use crate::css::doc;
 use crate::front_matter;
-use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth};
+use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth, MdxBlock};
 use crate::range::{Offsets, write_with_line_ending};
 use crate::stack::Stack;
 use crate::text::BOM;
@@ -59,7 +59,7 @@ pub struct Scratch {
 
 /// Fills `tree` with the syntax tree of `text`, a description in a JSDoc comment. Returns the root.
 pub(crate) fn parse_plain(text: &[u8], tree: &mut ast::Tree) -> Option<ast::NodeId> {
-    parse::parse_content(text, tree, true)
+    parse::parse_lines(text, tree, parse::Syntax::Plain, 0)
 }
 
 /// `normalizeIdentifier(label).toLowerCase()`, with micromark's `normalizeIdentifier`. It's the `identifier` of a node
@@ -168,12 +168,8 @@ impl NormalizedText {
 /// tree are offsets into `text`. In a string that isn't a plain range of `text`, every line break is `\n`, except in
 /// the ones that [`ast::Tree::restore_line_breaks`] handles.
 pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Option<ast::NodeId> {
-    let is_changed = bun_core::strings::index_of_any(text, b"\r\0").is_some();
-    let as_read = match is_changed {
-        true => NormalizedText::new(text),
-        false => NormalizedText::default(),
-    };
-    let read: &[u8] = if is_changed { &as_read.bytes } else { text };
+    let as_read = bun_core::strings::index_of_any(text, b"\r\0").map(|_| NormalizedText::new(text));
+    let read: &[u8] = as_read.as_ref().map_or(text, |it| &it.bytes);
 
     let front_matter = (with.front_matter).and_then(|marker| front_matter_between(read, marker));
     let syntax = parse::Syntax::CommonMark {
@@ -188,7 +184,7 @@ pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Op
         }
         tree.prepend(root, node);
     }
-    if is_changed {
+    if let Some(as_read) = &as_read {
         tree.map_offsets(
             |offset| as_read.offset_in_text(offset),
             |start, end, out| {
@@ -302,10 +298,14 @@ fn format_embedded(
     if language.is_empty() {
         return Some(Vec::new());
     }
-    let is_mdx_jsx = language == MDX_JSX;
+    let mdx = match language {
+        MDX_JSX => Some(MdxBlock::Jsx),
+        MDX_ES_SYNTAX => Some(MdxBlock::EsSyntax),
+        _ => None,
+    };
     let mut oxfmt_file_name: &[u8] = b"";
     let parser: &[u8] = match language {
-        _ if is_mdx_jsx || language == MDX_ES_SYNTAX => b"babel",
+        _ if mdx.is_some() => b"babel",
         // A plugin's language, which oxfmt supports too.
         b"svelte" if options.svelte.is_on => b"svelte",
         _ if options.flavor.is_oxfmt() => {
@@ -317,12 +317,12 @@ fn format_embedded(
         _ => infer_parser(language)?,
     };
     let in_fragment;
-    let code = match is_mdx_jsx {
-        true => {
+    let code = match mdx {
+        Some(MdxBlock::Jsx) => {
             in_fragment = [b"<$>", code, b"</$>"].concat();
             &in_fragment[..]
         }
-        false => code,
+        Some(MdxBlock::EsSyntax) | None => code,
     };
     // Prettier's parsers treat it as whitespace.
     let code = code.strip_prefix(BOM).unwrap_or(code);
@@ -344,8 +344,7 @@ fn format_embedded(
         require_pragma: false,
         check_ignore_pragma: false,
         is_in_markdown: true,
-        is_mdx_jsx,
-        is_mdx_es_syntax: language == MDX_ES_SYNTAX,
+        mdx,
         ..options.clone()
     };
     let mut out = Vec::new();
@@ -382,7 +381,11 @@ fn format_embedded(
             b"markdown" | b"mdx" => {
                 let mode = Mode {
                     is_in_template,
-                    is_mdx: parser == b"mdx",
+                    parser: if parser == b"mdx" {
+                        Parser::Mdx
+                    } else {
+                        Parser::Markdown
+                    },
                 };
                 let scratch = &mut Default::default();
                 format_in(code, &options, scratch, &mut out, mode, format_block).is_ok()
@@ -489,17 +492,25 @@ pub fn format_mdx_with(
     format_block: Option<&mut FormatBlock<'_>>,
 ) -> Result<(), FormatError> {
     let mode = Mode {
-        is_mdx: true,
+        parser: Parser::Mdx,
         ..Mode::default()
     };
     format_in(text, options, scratch, out, mode, format_block)
+}
+
+/// Prettier's `parser`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Parser {
+    #[default]
+    Markdown,
+    Mdx,
 }
 
 #[derive(Copy, Clone, Default)]
 struct Mode {
     /// The document is for a JavaScript template.
     is_in_template: bool,
-    is_mdx: bool,
+    parser: Parser,
 }
 
 fn format_in(
@@ -520,7 +531,7 @@ fn format_in(
     };
     // oxfmt hands MDX to its bundled Prettier and nothing comes back to it: the code inside is also formatted by
     // Prettier, and oxfmt-only features don't apply.
-    if mode.is_mdx && options.flavor.is_oxfmt() {
+    if mode.parser == Parser::Mdx && options.flavor.is_oxfmt() {
         options.flavor = crate::options::Flavor::Prettier;
         (options.sort_imports, options.jsdoc, options.tailwind) = (None, None, None);
     }
@@ -581,7 +592,7 @@ fn with_document<R>(
     let blanked = parse::blank_front_matter(text);
     let original = text;
     let text = blanked.as_deref().unwrap_or(text);
-    let syntax = if mode.is_mdx {
+    let syntax = if mode.parser == Parser::Mdx {
         parse::Syntax::Mdx
     } else if options.flavor.is_oxfmt() {
         parse::Syntax::WithDirectives
@@ -593,8 +604,7 @@ fn with_document<R>(
         text,
         original,
         wraps_lines: options.prose_wrap == crate::options::ProseWrap::Always,
-        is_mdx: mode.is_mdx,
-        is_for_oxfmt: options.flavor.is_oxfmt(),
+        syntax,
         tree,
         tab_width: options.indent_width.value() as usize,
         stack_check: crate::stack::check_for_tree(),
@@ -627,7 +637,7 @@ fn with_document<R>(
         options,
         embed: &mut embed,
         is_in_template: mode.is_in_template,
-        is_mdx: mode.is_mdx,
+        parser: mode.parser,
         indentation: 0,
         is_in_label: false,
         first_of_run: Vec::new(),

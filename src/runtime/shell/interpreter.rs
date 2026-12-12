@@ -1084,7 +1084,11 @@ impl ShellInterpreter {
 
         let [stdout_writer, stderr_writer] = [stdout, stderr].map(|file| {
             let flags = io_writer::Flags {
-                pollable: is_pollable(file.fd()),
+                polling: if is_pollable(file.fd()) {
+                    io_writer::Polling::Fifo
+                } else {
+                    io_writer::Polling::Off
+                },
                 ..Default::default()
             };
             // `Bun.$` reads stdout/stderr back after completion. The mini path does not capture.

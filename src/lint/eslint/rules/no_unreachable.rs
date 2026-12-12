@@ -154,7 +154,7 @@ impl<'a> State<'a> {
             return;
         }
         // oxlint reports each statement.
-        if !file.language().is_oxlint && file.token_before(node).is_some_and(|before| range.contains(before.span())) {
+        if !file.language().is_oxlint() && file.token_before(node).is_some_and(|before| range.contains(before.span())) {
             self.range = Some(range.to(node));
             return;
         }
@@ -180,7 +180,7 @@ impl<'a> State<'a> {
         if is_reachable && self.range.is_none() || !is_listened_for(stmt) {
             return;
         }
-        let is_oxlint = stmt.file().language().is_oxlint;
+        let is_oxlint = stmt.file().language().is_oxlint();
         if !is_reachable && is_oxlint && self.oxlint_skips(stmt) {
             return;
         }
@@ -321,7 +321,7 @@ impl Rule for NoUnreachable {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint doesn't report class fields.
-        if !file.language().is_oxlint && has_constructor_without_super_call(file) {
+        if !file.language().is_oxlint() && has_constructor_without_super_call(file) {
             return On::new()
                 .enter(STATEMENTS)
                 .enter(NodeTags::FUNC)

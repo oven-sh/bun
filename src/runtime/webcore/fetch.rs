@@ -130,7 +130,7 @@ pub(crate) fn s3_credentials_from_env(
         env.endpoint.clone(),
         env.bucket.clone(),
         env.session_token.clone(),
-        env.insecure_http,
+        env.scheme,
     )
 }
 
@@ -172,9 +172,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
     let blob = Blob::init(body, global_this);
     // `Blob.type` is lowercase.
     blob.content_type
-        .set(BlobContentType::Owned(std::sync::Arc::from(
-            mime_type.to_ascii_lowercase(),
-        )));
+        .set(BlobContentType::owned(mime_type.to_ascii_lowercase()));
 
     let response = RefPtr::new(Response::init(
         response::Init {

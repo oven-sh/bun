@@ -108,12 +108,12 @@ impl Rule for JsxNoConstructedContextValues {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
         // For upstream, whether a function is a component depends on what comes before it.
-        if file.language().is_oxlint { on } else { on.finish() }
+        if file.language().is_oxlint() { on } else { on.finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
         (file.has_exprs([ExprTag::Jsx])
-            && (!file.language().is_oxlint || is_jsx(file))
+            && (!file.language().is_oxlint() || is_jsx(file))
             && file.mentions("value")
             && file.mentions_any(&["Provider", "createContext"]))
         .then(State::default)
@@ -123,13 +123,13 @@ impl Rule for JsxNoConstructedContextValues {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        if !jsx.tag().is_some_and(|name| is_context_provider(name, is_oxlint)) {
+        let tool = cx.language().tool();
+        if !jsx.tag().is_some_and(|name| is_context_provider(name, tool)) {
             return;
         }
         // For oxlint every function is a component.
         let is_component = |node: Node<'a>| as_function(node).is_some() || as_method_definition(node).is_some();
-        if is_oxlint
+        if tool == Tool::Oxlint
             && cx
                 .state
                 .inside_component
@@ -139,15 +139,15 @@ impl Rule for JsxNoConstructedContextValues {
             return;
         }
         // upstream only checks the first one.
-        let count = if is_oxlint { usize::MAX } else { 1 };
+        let count = if tool == Tool::Oxlint { usize::MAX } else { 1 };
         for attribute in jsx.attrs().iter().filter(|it| it.key().is_some_and(|key| key.is("value"))).take(count) {
             let Some(construction) = get_prop_value(attribute)
                 .and_then(|it| it.as_expression())
-                .and_then(|it| cx.state.is_construction(it, e, is_oxlint))
+                .and_then(|it| cx.state.is_construction(it, e, tool))
             else {
                 continue;
             };
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 cx.report(attribute, JSX_NO_CONSTRUCTED_CONTEXT_VALUES);
             } else {
                 cx.state.constructions.push(construction);
@@ -189,15 +189,18 @@ impl<'a> Construction<'a> {
 }
 
 /// `<A.Provider>`, or `<A>` with `const A = createContext()`
-fn is_context_provider(name: Expr, is_oxlint: bool) -> bool {
+fn is_context_provider(name: Expr, tool: Tool) -> bool {
     match name.kind() {
         ExprKind::Dot { name, .. } => name.name().is("Provider"),
         // For oxlint `<a>` is an HTML element's name.
-        ExprKind::Ident(ident) if is_oxlint && ident.bytes().first().is_some_and(u8::is_ascii_lowercase) => false,
+        ExprKind::Ident(ident) if tool == Tool::Oxlint && ident.bytes().first().is_some_and(u8::is_ascii_lowercase) => {
+            false
+        }
         ExprKind::Ident(ident) => {
             // upstream looks the name up, even if it's a type's name.
-            let variable = if is_oxlint { name.symbol() } else { Node::Expr(name).scope().resolve_name(ident) };
-            let is_created = |init: Expr| is_create_context_call(init, is_oxlint);
+            let variable =
+                if tool == Tool::Oxlint { name.symbol() } else { Node::Expr(name).scope().resolve_name(ident) };
+            let is_created = |init: Expr| is_create_context_call(init, tool);
             matches!(variable.and_then(|it| it.declarations().next()).and_then(Declaration::node),
             Some(Node::VarDecl(declarator)) if declarator.init().is_some_and(is_created))
         }
@@ -206,16 +209,16 @@ fn is_context_provider(name: Expr, is_oxlint: bool) -> bool {
 }
 
 /// `createContext()`, `React.createContext()`
-fn is_create_context_call(expr: Expr, is_oxlint: bool) -> bool {
+fn is_create_context_call(expr: Expr, tool: Tool) -> bool {
     // oxlint's AST keeps parentheses as nodes.
-    let is_plain = |it: Expr| !it.is_chain_root() && !(is_oxlint && it.is_parenthesized());
+    let is_plain = |it: Expr| !it.is_chain_root() && !(tool == Tool::Oxlint && it.is_parenthesized());
     let Some(callee) = expr.as_call().map(Call::callee).filter(|it| is_plain(expr) && is_plain(*it)) else {
         return false;
     };
     match callee.kind() {
         ExprKind::Ident(name) => name.is("createContext"),
         // upstream also accepts `React[createContext]()` and `React.#createContext()`.
-        _ if !is_oxlint => {
+        _ if tool == Tool::Eslint => {
             is_member_called(callee, "createContext") && callee.object().is_some_and(|it| it.is_ident("React"))
         }
         ExprKind::Dot { obj, name, .. } => {
@@ -227,11 +230,12 @@ fn is_create_context_call(expr: Expr, is_oxlint: bool) -> bool {
 
 impl<'a> State<'a> {
     /// upstream's `isConstruction`. For oxlint only `Some` or `None` matters.
-    fn is_construction(&mut self, value: Expr<'a>, element: Expr<'a>, is_oxlint: bool) -> Option<Construction<'a>> {
-        let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, is_oxlint);
+    fn is_construction(&mut self, value: Expr<'a>, element: Expr<'a>, tool: Tool) -> Option<Construction<'a>> {
+        let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, tool);
         let (trace, scope) = (Trace { expr: value, usage: None, kind: None }, Node::Expr(element).scope());
-        let Found { trace, variable } = trace.find_construction(Origin::Value, scope, is_oxlint, &mut is_constructed_variable)?;
-        let end = match variable.filter(|_| !is_oxlint) {
+        let Found { trace, variable } =
+            trace.find_construction(Origin::Value, scope, tool, &mut is_constructed_variable)?;
+        let end = match variable.filter(|_| tool == Tool::Eslint) {
             None => End { kind: "", node: normalize(Node::Expr(trace.expr)) },
             Some(variable) => self.end_of(variable)?,
         };
@@ -240,8 +244,8 @@ impl<'a> State<'a> {
 
     /// Visits each variable once. Returns `None` where upstream would recurse forever.
     fn end_of(&mut self, mut variable: Symbol<'a>) -> Option<End<'a>> {
-        let is_oxlint = false;
-        let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, is_oxlint);
+        let tool = Tool::Eslint;
+        let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, tool);
         let mut path: SmallVec<[Step<'a>; 4]> = SmallVec::new();
         let mut end = loop {
             let mut is_new = false;
@@ -252,7 +256,7 @@ impl<'a> State<'a> {
             if !is_new {
                 break known;
             }
-            let init = match definition_of(variable, is_oxlint) {
+            let init = match definition_of(variable, tool) {
                 None => break None,
                 Some(Definition::FunctionOrClass(node)) => {
                     path.push(Step { variable, kind: None });
@@ -260,7 +264,9 @@ impl<'a> State<'a> {
                 }
                 Some(Definition::Init(init)) => Trace { expr: init, usage: None, kind: None },
             };
-            let Some(found) = init.find_construction(Origin::Init, variable.scope(), is_oxlint, &mut is_constructed_variable) else {
+            let Some(found) =
+                init.find_construction(Origin::Init, variable.scope(), tool, &mut is_constructed_variable)
+            else {
                 break None;
             };
             path.push(Step { variable, kind: found.trace.kind });
@@ -277,8 +283,8 @@ impl<'a> State<'a> {
     }
 }
 
-fn is_constructed<'a>(known: &mut VariableFlags<'a>, variable: Symbol<'a>, is_oxlint: bool) -> bool {
-    known.of_variable(variable, |it| declared_with(it, is_oxlint)) != 0
+fn is_constructed<'a>(known: &mut VariableFlags<'a>, variable: Symbol<'a>, tool: Tool) -> bool {
+    known.of_variable(variable, |it| declared_with(it, tool)) != 0
 }
 
 impl<'a> Trace<'a> {
@@ -288,14 +294,14 @@ impl<'a> Trace<'a> {
         self,
         origin: Origin,
         scope: Scope<'a>,
-        is_oxlint: bool,
+        tool: Tool,
         is_constructed: &mut dyn FnMut(Symbol<'a>) -> bool,
     ) -> Option<Found<'a>> {
-        let is_value_for_oxlint = is_oxlint && origin == Origin::Value;
+        let is_value_for_oxlint = tool == Tool::Oxlint && origin == Origin::Value;
         let mut pending: SmallVec<[Trace<'a>; 8]> = smallvec![self];
         while let Some(trace) = pending.pop() {
             // oxlint looks through every TypeScript wrapper, upstream only through `as`.
-            let expr = if is_oxlint { get_inner_expression(trace.expr) } else { trace.expr };
+            let expr = if tool == Tool::Oxlint { get_inner_expression(trace.expr) } else { trace.expr };
             let kind = match expr.kind() {
                 ExprKind::Object(_) => "object",
                 ExprKind::Array(_) => "array",
@@ -349,13 +355,15 @@ impl<'a> Trace<'a> {
                     pending.push(Trace { expr: inner, ..trace });
                     continue;
                 }
-                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if !is_oxlint && !expr.is_chain_root() => {
+                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
+                    if tool == Tool::Eslint && !expr.is_chain_root() =>
+                {
                     pending.push(Trace { expr: obj, usage: trace.usage.or(Some(obj)), ..trace });
                     continue;
                 }
                 ExprKind::Ident(name) => {
                     // upstream only sees the variables of the element's own scope.
-                    let variable = if is_oxlint { expr.symbol() } else { scope.get_name(name) };
+                    let variable = if tool == Tool::Oxlint { expr.symbol() } else { scope.get_name(name) };
                     if variable.is_some_and(&mut *is_constructed) {
                         return Some(Found { trace: Trace { expr, usage: trace.usage.or(Some(expr)), ..trace }, variable });
                     }
@@ -369,18 +377,20 @@ impl<'a> Trace<'a> {
     }
 }
 
-fn definition_of(variable: Symbol<'_>, is_oxlint: bool) -> Option<Definition<'_>> {
+fn definition_of(variable: Symbol<'_>, tool: Tool) -> Option<Definition<'_>> {
     // For oxlint a top-level declaration is only evaluated once.
-    if is_oxlint && matches!(variable.scope().node(), Node::File(_)) {
+    if tool == Tool::Oxlint && matches!(variable.scope().node(), Node::File(_)) {
         return None;
     }
     // oxlint uses the first declaration, upstream the last.
     let mut declarations = variable.declarations();
-    let declaration = if is_oxlint { declarations.next() } else { declarations.next_back() }?;
+    let declaration = if tool == Tool::Oxlint { declarations.next() } else { declarations.next_back() }?;
     match declaration {
         // For upstream a `TSDeclareFunction` isn't a function, and a class isn't handled.
-        Declaration::Fn(function) if is_oxlint || function.has_body() => Some(Definition::FunctionOrClass(Node::Func(function))),
-        Declaration::Class(class) if is_oxlint => Some(Definition::FunctionOrClass(Node::Class(class))),
+        Declaration::Fn(function) if tool == Tool::Oxlint || function.has_body() => {
+            Some(Definition::FunctionOrClass(Node::Func(function)))
+        }
+        Declaration::Class(class) if tool == Tool::Oxlint => Some(Definition::FunctionOrClass(Node::Class(class))),
         Declaration::Var(_) => match declaration.node() {
             Some(Node::VarDecl(declarator)) => declarator.init().map(Definition::Init),
             _ => None,
@@ -390,9 +400,9 @@ fn definition_of(variable: Symbol<'_>, is_oxlint: bool) -> Option<Definition<'_>
 }
 
 /// Returns 1 if the variable's declaration creates a new value, plus the variables it can also evaluate to.
-fn declared_with(variable: Symbol<'_>, is_oxlint: bool) -> (u8, Variables<'_>) {
+fn declared_with(variable: Symbol<'_>, tool: Tool) -> (u8, Variables<'_>) {
     let mut variables = Variables::new();
-    let creates_value = match definition_of(variable, is_oxlint) {
+    let creates_value = match definition_of(variable, tool) {
         None => false,
         Some(Definition::FunctionOrClass(_)) => true,
         Some(Definition::Init(init)) => {
@@ -401,7 +411,7 @@ fn declared_with(variable: Symbol<'_>, is_oxlint: bool) -> (u8, Variables<'_>) {
                 variables.push(it);
                 false
             };
-            trace.find_construction(Origin::Init, variable.scope(), is_oxlint, &mut add).is_some()
+            trace.find_construction(Origin::Init, variable.scope(), tool, &mut add).is_some()
         }
     };
     (u8::from(creates_value), variables)

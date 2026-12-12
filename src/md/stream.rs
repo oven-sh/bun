@@ -140,9 +140,6 @@ impl OpenBlocks {
         for container in &mut self.containers {
             container.mark_beg -= by;
             container.mark_end -= by;
-            if container.is_task {
-                container.task_mark_off -= by;
-            }
         }
     }
 }

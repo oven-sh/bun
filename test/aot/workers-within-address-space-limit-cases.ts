@@ -1,6 +1,7 @@
 import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { hasGuardedPages, locksEnvironment } from "./hardened";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { without } from "./harness/capabilities";
 import { unsupported } from "./harness/compiler";
 import { afterAll, test } from "./harness/default-timeout";
@@ -694,11 +695,13 @@ async function runEach(runs: Run[], program: string, ...args: string[]) {
   const which = one ? { PROGRAM: String(one.programs.indexOf(program)) } : {};
   const runProgram = programsThatWait.has(program) ? run : runCommand;
   const results: { stdout: string; stderr: string; exitCode: number | null }[] = [];
+  // With --hardened-malloc=on a thread has pages in each heap, so as many Workers need more address space.
+  const scale = hasHardenedMalloc && program.includes("Worker(") ? 1.5 : 1;
   for (const run of runs) {
-    const command = run.limitInKB ? `ulimit -v ${run.limitInKB} && exec ./program "$@"` : `exec ./program "$@"`;
+    const command = run.limitInKB ? `ulimit -v ${run.limitInKB * scale} && exec ./program "$@"` : `exec ./program "$@"`;
     const start = () =>
       runProgram(["sh", "-c", command, "sh", ...args], String(folder), { ...env, ...run.env, ...which });
-    const { stdout, stderr, exitCode } = await (run.limitInKB && run.limitInKB >= 2 * GB ? oneAtATime(start) : start());
+    const { stdout, stderr, exitCode } = await (run.limitInKB && run.limitInKB * scale >= 2 * GB ? oneAtATime(start) : start());
     results.push({ stdout, stderr, exitCode });
   }
   return results;
@@ -1013,10 +1016,12 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
+    // sizeOfAllocationsAtStart of JavaScriptCore's AddressSpaceBudget.h is larger with --hardened-malloc=on.
+    const smallestLimitInMB = hasHardenedMalloc ? 528 : 416;
     inPart(test.skipIf(!isLinux || isASAN || isDebug))(
-      "a small program runs within 416 MB",
+      `a small program runs within ${smallestLimitInMB} MB`,
       async () => {
-        expect(await runWithin(416 * 1024, `console.log("runs", 1 + 1);\n`)).toEqual({
+        expect(await runWithin(smallestLimitInMB * 1024, `console.log("runs", 1 + 1);\n`)).toEqual({
           stdout: "runs 2\n",
           stderr: "",
           exitCode: 0,

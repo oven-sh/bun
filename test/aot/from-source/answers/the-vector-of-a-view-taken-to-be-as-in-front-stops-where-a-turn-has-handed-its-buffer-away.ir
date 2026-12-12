@@ -10,7 +10,7 @@
 # One iteration transfers the bytes of the buffer to another buffer, which the program keeps, so the view has no elements anymore.
 # Fault injection, testing=AssumeInvariantArrayStorage: the compiler assumes that the iterations of a loop leave the storage of arrays and of views, and so their lengths, as they were before the loop.
 # So what an iteration reads of them is read once, in the preheader. The iterations after the transfer read the bytes where they still are.
-# With testing=CheckBoundsAtRunTime (--aot-harden=ignore-told-ranges) and with testing=CheckProofsAtRunTime (--aot-harden=proof-checks) the same operations are built at the same places.
+# With testing=CheckBoundsAtRunTime (--aot-harden=bounds-checks) and with testing=CheckProofsAtRunTime (--aot-harden=proof-checks) the same operations are built at the same places.
 # Each iteration then checks what was read in the preheader against the cell, and the process crashes with a named error.
 # RUN(RIGHT): run-in-shell mechanisms=all
 # RIGHT: 1210 0 1

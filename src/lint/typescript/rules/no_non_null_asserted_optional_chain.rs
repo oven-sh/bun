@@ -72,7 +72,7 @@ impl Rule for NoNonNullAssertedOptionalChain {
         let ExprKind::NonNull(operand) = e.kind() else {
             return;
         };
-        if cx.file().language().is_oxlint {
+        if cx.file().language().is_oxlint() {
             return check_as_oxlint(e, operand, cx);
         }
         let remove_assertion = |at: Expr<'a>, assertion: Span| {

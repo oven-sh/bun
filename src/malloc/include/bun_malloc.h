@@ -38,6 +38,13 @@ void* mi_new_aligned(size_t size, size_t alignment) BUN_MALLOC_RETURNS_NEW(1);
 void* mi_new_nothrow(size_t size) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(1);
 void* mi_new_aligned_nothrow(size_t size, size_t alignment) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(1);
 
+// What bmalloc/MimallocDomains.h calls.
+typedef struct mi_heap_s mi_heap_t;
+void* mi_heap_malloc(mi_heap_t* heap, size_t size) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(2);
+void* mi_heap_zalloc(mi_heap_t* heap, size_t size) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(2);
+void* mi_heap_malloc_aligned(mi_heap_t* heap, size_t size, size_t alignment) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(2);
+void* mi_heap_zalloc_aligned(mi_heap_t* heap, size_t size, size_t alignment) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(2);
+
 void mi_collect(bool force) BUN_MALLOC_NOEXCEPT;
 void mi_process_info(size_t* elapsed_msecs, size_t* user_msecs, size_t* system_msecs, size_t* current_rss, size_t* peak_rss, size_t* current_commit, size_t* peak_commit, size_t* page_faults) BUN_MALLOC_NOEXCEPT;
 

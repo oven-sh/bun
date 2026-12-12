@@ -8,8 +8,8 @@ use crate::output::OutputBuffer;
 use crate::parser::ParserError;
 use crate::root::{self, Options};
 use crate::types::{
-    self, BlockType, Definition, JsResult, OFF, Renderer, RendererImpl, SpanDetail, SpanType,
-    TextType, VerbatimLine,
+    self, AutolinkKind, BlockType, Definition, JsResult, OFF, Renderer, RendererImpl, SpanDetail,
+    SpanType, TextType, VerbatimLine,
 };
 
 /// `TokenKind` in `BunMarkdownTokens.cpp`, which has the properties of each.
@@ -1149,7 +1149,7 @@ impl RendererImpl for TokenBuilder<'_> {
             SpanType::Strong => Kind::Strong,
             SpanType::Del => Kind::Del,
             SpanType::Code | SpanType::Latexmath | SpanType::LatexmathDisplay => Kind::Codespan,
-            SpanType::A if detail.autolink || detail.permissive_autolink => Kind::Autolink,
+            SpanType::A if detail.autolink.is_some() => Kind::Autolink,
             SpanType::A => Kind::Link,
             SpanType::Img => Kind::Image,
             SpanType::Wikilink => Kind::Wikilink,
@@ -1157,11 +1157,7 @@ impl RendererImpl for TokenBuilder<'_> {
         let mut inner_beg = self.at.1;
         match op.kind {
             Kind::Autolink => {
-                let scheme: &[u8] = match (detail.autolink_email, detail.autolink_www) {
-                    (true, _) => b"mailto:",
-                    (_, true) => b"http://",
-                    _ => b"",
-                };
+                let scheme = detail.autolink.map_or(&b""[..], AutolinkKind::href_prefix);
                 op.first = self.pool(&[scheme, detail.href]);
             }
             Kind::Link | Kind::Image => {

@@ -96,8 +96,7 @@ impl Parser<'_> {
             // Capture the container fields before calling &mut self methods.
             let idx = i as usize;
             let ch = self.containers[idx].ch;
-            let is_task = self.containers[idx].is_task;
-            let task_mark_off = self.containers[idx].task_mark_off;
+            let task_mark = self.containers[idx].task_mark;
             let start = self.containers[idx].start;
             let mark = (
                 self.containers[idx].mark_beg,
@@ -138,11 +137,7 @@ impl Parser<'_> {
                 self.push_container_block(BlockType::Ul, 0, types::BLOCK_CONTAINER_OPENER, mark)?;
                 self.push_container_block(
                     BlockType::Li,
-                    if is_task {
-                        u32::from(self.text[task_mark_off as usize])
-                    } else {
-                        0
-                    },
+                    task_mark.map_or(0, u32::from),
                     types::BLOCK_CONTAINER_OPENER,
                     mark,
                 )?;
@@ -156,11 +151,7 @@ impl Parser<'_> {
                 )?;
                 self.push_container_block(
                     BlockType::Li,
-                    if is_task {
-                        u32::from(self.text[task_mark_off as usize])
-                    } else {
-                        0
-                    },
+                    task_mark.map_or(0, u32::from),
                     types::BLOCK_CONTAINER_OPENER,
                     mark,
                 )?;
@@ -180,8 +171,7 @@ impl Parser<'_> {
             let idx = self.n_containers as usize;
             let ch = self.containers[idx].ch;
             let is_loose = self.containers[idx].is_loose;
-            let is_task = self.containers[idx].is_task;
-            let task_mark_off = self.containers[idx].task_mark_off;
+            let task_mark = self.containers[idx].task_mark;
             let start = self.containers[idx].start;
             let opener_index = self.containers[idx].opener_index as usize;
             let loose_flag: u32 = if is_loose { types::BLOCK_LOOSE_LIST } else { 0 };
@@ -198,11 +188,7 @@ impl Parser<'_> {
                 }
                 self.push_container_block(
                     BlockType::Li,
-                    if is_task {
-                        u32::from(self.text[task_mark_off as usize])
-                    } else {
-                        0
-                    },
+                    task_mark.map_or(0, u32::from),
                     types::BLOCK_CONTAINER_CLOSER,
                     end,
                 )?;
@@ -219,11 +205,7 @@ impl Parser<'_> {
                 }
                 self.push_container_block(
                     BlockType::Li,
-                    if is_task {
-                        u32::from(self.text[task_mark_off as usize])
-                    } else {
-                        0
-                    },
+                    task_mark.map_or(0, u32::from),
                     types::BLOCK_CONTAINER_CLOSER,
                     end,
                 )?;

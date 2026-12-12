@@ -97,6 +97,8 @@ export interface BinaryExpectations {
   /** Undefined dynamic symbols that must not appear (`*` wildcards). */
   forbiddenImports: string[];
   requiredImports?: string[];
+  /** Texts that the file must hold somewhere, byte for byte. */
+  requiredStrings?: string[];
   /**
    * The exact set of imported symbols, for a program small enough that every import is a decision (the Windows
    * `.bin/` shim). Undefined = only `forbiddenImports` is checked.
@@ -299,6 +301,20 @@ function requiredImports(cfg: Config): string[] {
   return [
     "__stack_chk_fail",
     ...(cfg.abi === "gnu" && cfg.release && !cfg.asan ? ["__memcpy_chk", "__snprintf_chk"] : []),
+  ];
+}
+
+/**
+ * The allocator, WebKit and Rust are compiled apart, and each keeps kinds of memory apart only if it was compiled for that.
+ * Each has a message that only such a build has, which is also how anyone can tell from the file that ships. (The
+ * source of each is checked in test/internal/build-hardened-flags.test.ts where it is at hand.)
+ */
+function requiredStrings(cfg: Config): string[] {
+  if (!cfg.hardenedMalloc || cfg.asan) return [];
+  return [
+    "the address window of domain",
+    "error: no memory for the heaps of WebKit's allocator",
+    "error: no memory for the heaps of Bun's allocator",
   ];
 }
 
@@ -552,6 +568,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         ...(pinned && { maxSymbolVersions, versionNames }),
         forbiddenImports: forbiddenImports(cfg),
         requiredImports: requiredImports(cfg),
+        requiredStrings: requiredStrings(cfg),
         ...(staticInitializers && { staticInitializers }),
         ...(forbiddenSymbols && { forbiddenSymbols }),
         elf: {

@@ -23,6 +23,7 @@ use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc;
+use bun_jsc::webcore_types::BlobInterface;
 
 bun_core::declare_scope!(BodyValue, visible);
 
@@ -109,7 +110,11 @@ impl Body {
                 formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
                 writer.write_str("\n")?;
                 formatter.write_indent(writer)?;
-                blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(false, size, writer)?;
+                blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(
+                    BlobInterface::Blob,
+                    size,
+                    writer,
+                )?;
             }
             Value::Locked(locked) => {
                 if let Some(stream) = locked.readable.get() {
@@ -381,7 +386,7 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
     // What comes out of the program's own stream has no type unless the program gave it one.
     set_type_of_body_blob(
         &blob,
-        blob::BlobContentType::Owned(content_type.slice().into()),
+        blob::BlobContentType::owned(content_type.slice()),
         facts.contains(BodyFacts::NATIVE_STREAM),
     );
 }

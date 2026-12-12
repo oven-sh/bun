@@ -80,13 +80,13 @@ impl Parser<'_> {
         }
 
         // The alignments are those of the table that was analyzed last.
-        let _ = self.is_table_underline(block_lines[1].beg);
+        let _ = self.match_table_underline(block_lines[1].beg);
 
         // First line is header, second is underline, rest are body
         self.enter_block(BlockType::Thead, 0, 0)?;
         self.tell_source(block_lines[0].beg, block_lines[0].end);
         self.enter_block(BlockType::Tr, 0, 0)?;
-        self.process_table_row(block_lines[0], true, col_count)?;
+        self.process_table_row(block_lines[0], BlockType::Th, col_count)?;
         self.leave_block(BlockType::Tr, 0)?;
         self.leave_block(BlockType::Thead, 0)?;
 
@@ -98,7 +98,7 @@ impl Parser<'_> {
                 }
                 self.tell_source(vline.beg, vline.end);
                 self.enter_block(BlockType::Tr, 0, 0)?;
-                self.process_table_row(*vline, false, col_count)?;
+                self.process_table_row(*vline, BlockType::Td, col_count)?;
                 self.leave_block(BlockType::Tr, 0)?;
                 if self.reuse.is_some() {
                     self.keep_row(first_line + index)?;
@@ -148,7 +148,7 @@ impl Parser<'_> {
     pub(crate) fn process_table_row(
         &mut self,
         vline: VerbatimLine,
-        is_header: bool,
+        cell_type: BlockType,
         col_count: u32,
     ) -> Result<(), ParserError> {
         let row_text = &self.text[vline.beg as usize..vline.end as usize];
@@ -192,11 +192,6 @@ impl Parser<'_> {
                 cell_end -= 1;
             }
 
-            let cell_type: BlockType = if is_header {
-                BlockType::Th
-            } else {
-                BlockType::Td
-            };
             let align_data: u32 = if cell_index < col_count.min(types::TABLE_MAXCOLCOUNT) {
                 self.table_alignments[cell_index as usize] as u32
             } else {
@@ -250,11 +245,6 @@ impl Parser<'_> {
         }
 
         // Pad short rows with empty cells
-        let cell_type: BlockType = if is_header {
-            BlockType::Th
-        } else {
-            BlockType::Td
-        };
         while !tracks_document && cell_index < col_count {
             let align_data: u32 = if cell_index < types::TABLE_MAXCOLCOUNT {
                 self.table_alignments[cell_index as usize] as u32

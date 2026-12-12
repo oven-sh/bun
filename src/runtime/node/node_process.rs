@@ -118,7 +118,7 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
     let vm = global_object.bun_vm();
     vm.set_exit_code_unless_another_thread_exits(code);
     if vm.is_js_thread() {
-        vm.exit_from_js_thread();
+        vm.exit_from_js_thread(code);
     } else if let Some(worker) = vm.worker_ref() {
         // @190n: we may need to use requestTerminate or throwTerminationException
         // instead to terminate the worker sooner

@@ -9,6 +9,10 @@
 
 // Does not return if another thread has called process.exit() and this is the main thread.
 extern "C" void Bun__JSThreads__didStopRunningScript(void* bunVM);
+extern "C" void Bun__JSThreads__didUnwind(void* bunVM);
+// Zero unless the caller is a Thread that can leave 'exit' listeners to the main thread.
+extern "C" uint64_t Bun__JSThreads__idIfItMayOfferExit(JSC::JSGlobalObject*);
+extern "C" bool Bun__JSThreads__tryPlanToOfferExit(void* bunVM);
 extern "C" bool Bun__JSThreads__takeTurnToExit(void* bunVM);
 extern "C" void Bun__JSThreads__didNotExit(void* bunVM);
 // The Thread has opened something that is closed when it ends, and that its event loop does not show.

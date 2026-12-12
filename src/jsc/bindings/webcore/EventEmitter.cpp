@@ -214,6 +214,7 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
             if (!thisObject)
                 return false;
 
+            JSC::SuspendLocksScope unlocked;
             Bun__reportUnhandledError(thisObject->globalObject(), JSValue::encode(arguments.at(0)));
             return false;
         }
@@ -222,6 +223,22 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
 
     SetForScope firingEventListenersScope(data->isFiringEventListeners, true);
     return innerInvokeEventListeners(eventType, *listenersVector, arguments);
+}
+
+SimpleEventListenerVector EventEmitter::copyListeners(const Identifier& eventType)
+{
+    Bun::NativeLocker locker { *this };
+    auto* listeners = ensureEventEmitterData().eventListenerMap.find(eventType);
+    return listeners ? *listeners : SimpleEventListenerVector {};
+}
+
+void EventEmitter::fireCopiedListeners(const Identifier& eventType, SimpleEventListenerVector listeners, const MarkedArgumentBuffer& arguments)
+{
+    if (listeners.isEmpty())
+        return;
+    Bun::NativeLocker locker { *this };
+    SetForScope firingEventListenersScope(ensureEventEmitterData().isFiringEventListeners, true);
+    innerInvokeEventListeners(eventType, WTF::move(listeners), arguments);
 }
 
 // Intentionally creates a copy of the listeners vector to avoid event listeners added after this point from being run.
@@ -281,6 +298,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {
                 // If the event type is error, report the exception to the console.
+                JSC::SuspendLocksScope unlocked;
                 Bun__reportUnhandledError(lexicalGlobalObject, JSValue::encode(exception));
             } else if (hasErrorListener) {
                 MarkedArgumentBuffer expcep;

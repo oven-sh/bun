@@ -86,6 +86,18 @@ await Promise.all(threads.map(thread => thread.asyncJoin()));
 for (const thread of threads) await thread.asyncJoin();
 ```
 
+### Exiting
+
+A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. The thread first runs the `"exit"` listeners that it added itself. The main thread then runs the others, so they can kill its subprocesses and stop its servers. They can't use what belongs to the exiting thread, so add the listener for that on the thread itself. Joining the exiting thread, or taking a `Lock` that it holds, throws. When there are listeners for the main thread, all of this has 10 seconds, after which Bun prints an error and exits with a non-zero code. During that time, other threads can change `process.exitCode` only while it is 0, and an uncaught exception in one of their callbacks sets it to 1.
+
+If the main thread is still busy or waiting after 50 ms, Bun stops it once it holds no `Lock`, as if it had called `process.exit()` there. No `finally` block runs, and a module that it was evaluating stays unfinished. The other threads keep running until the listeners are done.
+
+In these cases the exiting thread runs every listener itself, and a listener gets a `ConcurrentAccessError` from what belongs to another thread:
+
+- For a whole second, the main thread holds one `Lock` or another, evaluates a module that another thread waits for, or is in a native call such as `Bun.spawnSync()`. That includes `asyncHold()` calls that overlap or are never released. The main thread keeps running during that second.
+- The thread calls `process.exit()` after a package such as `signal-exit` has replaced `process.reallyExit`.
+- The thread belongs to a `Worker` or to `bun test`.
+
 ## Share objects
 
 This maps an array in place on eight cores. `Atomics.add()` hands each index to exactly one thread.
@@ -371,6 +383,10 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
 - **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread.
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
+- **Pipes on a shared native thread.** When threads take turns on a native thread, these operations block all of them. The program hangs if the other end of the pipe waits for one of those threads.
+  - Printing an uncaught error while `stderr` is full.
+  - A `Bun.$` redirection with `new Response(Bun.file(fifo))`. Redirect to the path or to `Bun.file(fifo)` instead.
+  - The experimental `cat` builtin of `Bun.$`, reading a pipe on which a `splice()` call is blocked.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
 - **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

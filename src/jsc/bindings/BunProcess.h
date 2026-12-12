@@ -102,7 +102,9 @@ public:
     // Re-entry guard for dispatchExitInternal. Per-Process (i.e. per-VM): a
     // function-local static would be shared across worker threads, so a
     // worker's exit would suppress the main thread's 'exit' event.
-    bool m_isExiting = false;
+    std::atomic<bool> m_isExiting { false };
+    // Not zero while only the 'exit' listeners that this Thread added have run.
+    std::atomic<uint64_t> m_threadThatLeftExitListeners { 0 };
     // DEP0111/DEP0119 latches. Node's deprecate() closures live in each
     // Environment's own JS, so every worker warns once itself.
     bool m_warnedProcessBinding = false;

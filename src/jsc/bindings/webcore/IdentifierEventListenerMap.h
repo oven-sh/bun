@@ -21,6 +21,8 @@ public:
     EventListener& callback() const { return m_callback; }
     bool isOnce() const { return m_isOnce; }
     bool wasRemoved() const { return m_wasRemoved; }
+    // The id of the Thread that added it, or zero.
+    uint64_t thread() const { return m_thread; }
 
     void markAsRemoved() { m_wasRemoved = true; }
     // False the first time only.
@@ -34,9 +36,12 @@ private:
     {
     }
 
+    static uint64_t currentThread();
+
     bool m_isOnce : 1;
     bool m_wasRemoved : 1;
     bool m_didFire { false };
+    uint64_t m_thread { currentThread() };
     Ref<EventListener> m_callback;
 };
 

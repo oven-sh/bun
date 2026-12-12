@@ -361,6 +361,7 @@ pub struct VirtualMachine {
     pub(crate) is_js_thread: bool,
     /// Nothing kept the `Thread` alive, and what it left open is being closed.
     pub is_ending_js_thread: Cell<bool>,
+    pub(crate) is_printing_fatal_error: Cell<bool>,
     /// Between two `Thread`s. Whoever posts a task clears it and has the event loop run.
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
@@ -842,7 +843,9 @@ impl ExitHandler {
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
-        vm.exit_handler.exit_code.set(code);
+        if !vm.is_too_late_to_set_exit_code() {
+            vm.exit_handler.exit_code.set(code);
+        }
     }
 
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
@@ -1886,7 +1889,7 @@ impl VirtualMachine {
                 (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
-            self.run_error_handler(err, None);
+            self.print_fatal_error(err);
             (hooks.process_exit)(global_object, 7);
             assert!(
                 self.is_js_thread,
@@ -3050,6 +3053,7 @@ impl VirtualMachine {
             worker: OnceCell::new(),
             is_js_thread: root.is_some(),
             is_ending_js_thread: Cell::new(false),
+            is_printing_fatal_error: Cell::new(false),
             is_idle_js_thread: Default::default(),
             inbox: Cell::new(None),
             owners: Default::default(),
@@ -6952,6 +6956,7 @@ impl VirtualMachine {
         let top_frame = frames.first();
         let dir = bun_core::env_var::GITHUB_WORKSPACE::get()
             .unwrap_or_else(|| bun_bundler::bun_fs::FileSystem::get().top_level_dir());
+        let _writing = Self::get().will_write_error();
         bun_core::Output::flush();
 
         let writer = bun_core::Output::error_writer();

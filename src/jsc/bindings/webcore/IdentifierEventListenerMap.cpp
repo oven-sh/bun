@@ -5,8 +5,15 @@
 #include <wtf/MainThread.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
+#include <JavaScriptCore/VMGroup.h>
 
 namespace WebCore {
+
+uint64_t SimpleRegisteredEventListener::currentThread()
+{
+    JSC::VM* vm = JSC::threadsEnabled() ? JSC::VMGroup::currentVM() : nullptr;
+    return vm && vm->isThreadVM() ? vm->groupMember()->threadID : 0;
+}
 
 IdentifierEventListenerMap::IdentifierEventListenerMap() = default;
 

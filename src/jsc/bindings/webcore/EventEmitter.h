@@ -75,6 +75,8 @@ public:
     void setMaxListeners(unsigned count);
 
     bool fireEventListeners(const Identifier& eventName, const MarkedArgumentBuffer& arguments);
+    SimpleEventListenerVector copyListeners(const Identifier& eventName);
+    void fireCopiedListeners(const Identifier& eventName, SimpleEventListenerVector, const MarkedArgumentBuffer& arguments);
     bool isFiringEventListeners() const;
 
     const EventEmitterData* eventTargetData() const;

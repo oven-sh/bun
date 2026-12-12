@@ -416,7 +416,295 @@ describe.each([
     ["joined"],
     { env },
   );
+
+  const serve = `Bun.serve({ port: 0, fetch: () => new Response() })`;
+  const cleansUp = `${gate}
+    const server = ${serve}, isReady = gate(), fail = () => { throw new Error("bo" + "om"); };
+    const child = Bun.spawn([${JSON.stringify(bunExe())}, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+    process.on("exit", code => (child.kill(), server.stop(true), console.log("cleaned up", code)));`;
+  const failed = (stdout: string[], exitCode = 1) => ({
+    stdout,
+    stderr: expect.stringContaining("error: boom"),
+    exitCode,
+  });
+
+  for (const [state, wait] of Object.entries({
+    "is idle": "isReady.open();",
+    "is in join()": "isReady.open(), thread.join();",
+    "spins": `try { for (isReady.open(); ; ); } finally { console.log("went on"); }`,
+    "waits for a Condition": "const lock = new Lock(); lock.hold(() => (isReady.open(), new Condition().wait(lock)));",
+    "waits on a typed array": "isReady.open(), Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+    "spins in microtasks": "for (isReady.open(); ; ) await null;",
+    "calls process.exit()": "for (isReady.open(); !process._exiting; ) Bun.sleepSync(1); process.exit(0);",
+  })) {
+    check(
+      `listeners clean up after a thread's error while the main thread ${state}`,
+      `${cleansUp} const thread = new Thread(() => (isReady.wait(), setTimeout(fail))); ${wait}`,
+      failed(["cleaned up 1"]),
+      { env },
+    );
+  }
+
+  for (const [cause, start, exitCode] of [
+    ["a rejection", "void Promise.resolve().then(fail)", 1],
+    ["a handler that throws", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
+    [
+      "a handler that exits",
+      `process.on("uncaughtException", e => (console.error(e), process.exit(4))), setTimeout(fail)`,
+      4,
+    ],
+    ["its own listener that exits", `process.on("exit", () => process.exit(3)), setTimeout(fail)`, 3],
+  ] as const) {
+    check(
+      `listeners clean up after a thread has ${cause}`,
+      `${cleansUp} new Thread(() => (${start}));`,
+      failed([`cleaned up ${exitCode}`], exitCode),
+      { env },
+    );
+  }
+
+  prints(
+    "an exiting thread runs its own listeners",
+    `${cleansUp}
+     new Thread(() => {
+       const own = ${serve};
+       process.once("exit", () => (own.stop(true), console.log("own"), process.exitCode++));
+       process.exit(5);
+     });`,
+    ["own", "cleaned up 6"],
+    { env, exitCode: 6 },
+  );
+
+  prints(
+    "a listener on the main thread can wait for any thread but the exiting one",
+    `${cleansUp}
+     const lock = new Lock(), mayEnd = gate(), other = new Thread(() => (mayEnd.wait(), "joined"));
+     process.on("exit", () => {
+       try { thread.join(); } catch (error) { console.log(error.message); }
+       try { lock.hold(() => {}); } catch (error) { console.log(error.message); }
+       mayEnd.open(), console.log(other.join()), process.exit(9);
+     });
+     const thread = new Thread(() => (isReady.wait(), lock.hold(() => process.exit(5))));
+     isReady.open();`,
+    [
+      "cleaned up 5",
+      "The thread that is exiting cannot be joined",
+      "Lock is held by the thread that is exiting",
+      "joined",
+    ],
+    { env, exitCode: 9 },
+  );
+
+  // The thread's own listener waits for it, so it comes between the choice of the code and the main thread's turn.
+  for (const [name, action, stderr] of [
+    ["resets it", "process.exitCode = 0", ""],
+    ["changes it", "process.exitCode = 1", ""],
+    ...(isWindows
+      ? []
+      : [["calls execve()", `isReady.open(), process.execve("/bin/sh", ["sh", "-c", ":"], {})`, expect.any(String)]]),
+    ["fails", "fail()", expect.stringContaining("error: boom")],
+    [
+      "adds a listener",
+      `process.on("exit", process.listeners("exit")[0].bind()).off("exit", process.listeners("exit")[0])`,
+      "",
+    ],
+  ]) {
+    check(
+      `a thread's exit keeps its code and cleans up if the main thread ${name}`,
+      `${cleansUp}
+       const isExiting = gate();
+       setImmediate(() => {
+         new Thread(() => (process.on("exit", () => (isExiting.open(), isReady.wait())), process.exit(5)));
+         try { isExiting.wait(), ${action}; } finally { isReady.open(); }
+       });`,
+      { stdout: ["cleaned up 5"], stderr, exitCode: 5 },
+      { env },
+    );
+  }
+
+  // Nothing shows that the main thread is being asked to stop. That starts after 50 ms and goes on for a second.
+  const spin = "for (const end = Date.now() + 200; Date.now() < end; );";
+  for (const [name, hold, work] of [
+    ["hold()", "lock.hold(", spin],
+    ["a short hold()", "lock.hold(", "for (let i = 0; i < numbers.length; i++) numbers[i] += i;"],
+    ["asyncHold()", "await lock.asyncHold(", spin],
+    ["an asyncHold() that awaits", "await lock.asyncHold(async ", "await Bun.sleep(200);"],
+  ]) {
+    prints(
+      `the main thread is not stopped inside of ${name}`,
+      `${cleansUp}
+       const lock = new Lock(), numbers = new Float64Array(10_000);
+       let isWhole = true;
+       process.on("exit", () => console.log(new Thread(() => lock.hold(() => isWhole)).join()));
+       new Thread(() => (isReady.wait(), process.exit(5)));
+       for (;;) ${hold}() => { isWhole = false, isReady.open(); ${work} isWhole = true; });`,
+      ["cleaned up 5", "true"],
+      { env, exitCode: 5 },
+    );
+  }
+
+  prints(
+    "an asyncHold() that has ended does not keep the main thread from cleaning up",
+    `${cleansUp}
+     const lock = new Lock(), condition = new Condition();
+     const notify = () => new Thread(() => lock.hold(() => condition.notify()));
+     (await lock.asyncHold())();
+     await lock.asyncHold(fail).catch(() => {});
+     await lock.asyncHold(() => (notify(), condition.wait(lock)));
+     await lock.asyncHold(() => (notify(), condition.asyncWait(lock)));
+     new Thread(await lock.asyncHold()).join();
+     new Thread(() => process.exit(5));`,
+    ["cleaned up 5"],
+    { env, exitCode: 5 },
+  );
+
+  prints(
+    "listeners run in front of a process.reallyExit() that the thread's own one installs",
+    `${onExit}
+     const { reallyExit } = process;
+     const replace = () => (process.reallyExit = code => (console.log("replaced"), reallyExit(code)));
+     new Thread(() => process.on("exit", replace).exit(5));`,
+    ["exit 5", "replaced"],
+    { env, exitCode: 5 },
+  );
+
+  for (const exit of ["process.exit()", "process.exit(0)"])
+    check(
+      `an error during another thread's ${exit} fails the process`,
+      `${cleansUp}
+     process.on("exit", () => { for (new Thread(() => void Promise.resolve().then(fail)); !process.exitCode; ) Bun.sleepSync(1); });
+     new Thread(() => ${exit});`,
+      failed(["cleaned up 0"]),
+      { env },
+    );
+
+  check(
+    "a listener and the handler both throw",
+    `${cleansUp} process.on("uncaughtException", fail).on("exit", fail); new Thread(() => process.exit(5));`,
+    failed(["cleaned up 5"], 7),
+    { env },
+  );
+
+  check(
+    "a listener throws and the handler emits an error",
+    `${cleansUp}
+     process.on("uncaughtException", error => process.emit("error", error)).on("exit", fail);
+     new Thread(() => process.exit(5));`,
+    failed(["cleaned up 5"], 7),
+    { env },
+  );
+
+  const oneCarrier = { env: { ...env, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
+  // The listener leaves the native thread to the other one for many turns.
+  const exitsSlowly = `${cleansUp}
+    const isNext = gate();
+    new Thread(() => process.on("exit", () => { isReady.open(), isNext.wait(); for (let i = 0; i < 100; i++) Bun.sleepSync(1); }).exit(5));`;
+
+  check(
+    "a thread that has failed runs no callback while another one exits",
+    `${exitsSlowly}
+     const lock = new Lock(), isHeld = gate();
+     new Thread(() => lock.hold(() => { isHeld.open(), isNext.wait(); for (let i = 0; i < 20; i++) Bun.sleepSync(1); }));
+     new Thread(() => { isReady.wait(), isHeld.wait(), lock.asyncHold(() => console.log("went on")), Promise.resolve().then(fail), isNext.open(); });`,
+    failed(["cleaned up 5"], 5),
+    oneCarrier,
+  );
+
+  prints(
+    "a timeout of node:vm expires while a thread waits for its turn to exit",
+    `${exitsSlowly}
+     globalThis.exitNext = () => (isNext.open(), process.exit(0));
+     new Thread(() => { for (isReady.wait(); ; ) try { require("node:vm").runInThisContext("exitNext()", { timeout: 20 }); } catch {} });`,
+    ["cleaned up 5"],
+    { ...oneCarrier, exitCode: 5 },
+  );
+
+  for (const count of [1, 8]) {
+    check(
+      `the handler throws for ${count} of the threads that share a native thread`,
+      `${gate}
+       const state = { turns: 0, failures: 0 }, isReady = gate(), fail = () => { throw new Error("bo" + "om"); };
+       process.on("uncaughtException", () => (Atomics.add(state, "failures", 1), fail()));
+       process.on("exit", code => {
+         for (const end = state.turns + 20; Atomics.load(state, "turns") < end || Atomics.load(state, "failures") < ${count}; ) Bun.sleepSync(1);
+         console.log("exit", code);
+       });
+       for (let i = 0; i < 4; i++) new Thread(() => setTimeout(() => { for (; ; Bun.sleepSync(1)) if (Atomics.add(state, "turns", 1) === 20) isReady.open(); }));
+       for (let i = 0; i < ${count}; i++) new Thread(() => (isReady.wait(), setTimeout(fail)));`,
+      failed(["exit 7"], 7),
+      oneCarrier,
+    );
+  }
+
+  prints(
+    "a listener requires the module that the exiting thread is in",
+    `process.on("exit", () => console.log(require("./exits.cjs").a)); new Thread(() => require("./exits.cjs"));`,
+    ["1"],
+    { env: { ...env }, exitCode: 5, files: { "exits.cjs": "exports.a = 1; process.exit(5);" } },
+  );
+
+  prints(
+    "the main thread is not stopped in a module that a thread waits for",
+    `${gate}
+     const isInModule = (globalThis.isInModule = gate());
+     const waiter = new Thread(() => (isInModule.wait(), new Thread(() => process.exit(5)), require("./slow.cjs").a));
+     process.on("exit", () => console.log(waiter.join()));
+     require("./slow.cjs");`,
+    ["1"],
+    { env: { ...env }, exitCode: 5, files: { "slow.cjs": `isInModule.open(); ${spin} exports.a = 1;` } },
+  );
+
+  prints(
+    "a thread that a listener joins can set the code",
+    `process.on("exit", () => new Thread(() => (process.exitCode = 3)).join()); new Thread(() => process.exit(0));`,
+    [""],
+    { env, exitCode: 3 },
+  );
+
+  prints(
+    "the exiting thread runs the listeners if the main thread stays in a Lock",
+    `${gate}
+     const isHeld = gate(), mayLeave = gate(), hasLeft = gate();
+     process.on("exit", code => (mayLeave.open(), hasLeft.wait(), console.log(code, Thread.current.id !== 0)));
+     new Thread(() => (isHeld.wait(), process.exit(5)));
+     new Lock().hold(() => (isHeld.open(), mayLeave.wait()));
+     hasLeft.open();`,
+    ["5 true"],
+    { env, exitCode: 5 },
+  );
+
+  prints(
+    "listeners run in front of a replaced process.reallyExit()",
+    `${onExit}
+     const { reallyExit } = process;
+     process.reallyExit = code => (console.log("replaced"), reallyExit(code));
+     new Thread(() => process.exit(5));`,
+    ["exit 5", "replaced"],
+    { env, exitCode: 5 },
+  );
 });
+
+test.concurrent.each([
+  ["on the main thread", `process.on("exit", () => new Thread(() => process.exit(0)).join()); exit(5);`, 5],
+  [
+    "on the exiting thread",
+    `const lock = new Lock(); process.on("exit", () => lock.hold(() => {})); lock.hold(() => exit(0).join());`,
+    1,
+  ],
+])(
+  "a thread's exit ends listeners that wait for good %s",
+  async (_, source, exitCode) => {
+    const result = await run(`const exit = code => new Thread(() => process.exit(code)); ${source}`, {
+      exitsWithLiveVM: true,
+    });
+    expect(result).toEqual({
+      stdout: [""],
+      stderr: expect.stringContaining(`"exit" listeners did not finish in 10 seconds`),
+      exitCode,
+    });
+  },
+  60_000,
+);
 
 describe("uncaught errors", () => {
   const onExit = `process.on("exit", code => console.log("exit", code));`;

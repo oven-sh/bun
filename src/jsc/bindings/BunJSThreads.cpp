@@ -449,6 +449,67 @@ extern "C" void Bun__JSThreads__sleep(VM* vm, double milliseconds)
     ThreadScheduler::sleep(*vm, Seconds::fromMilliseconds(milliseconds));
 }
 
+// A timeout of node:vm does not apply to the exit that its script has started. False if the Thread has been terminated.
+extern "C" bool Bun__JSThreads__tryIgnoreTimeout(VM* vm)
+{
+    if (vm->groupMember()->isTerminated.load() || !WebCore::clientData(*vm)->scriptAllowed())
+        return false;
+    if (!vm->traps().isDeferringTermination())
+        vm->cancelTermination();
+    return true;
+}
+
+// Runs none of the caller's tasks. False if it could not, or was interrupted.
+extern "C" bool Bun__JSThreads__trySleepInExit(VM* vm, double seconds)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*vm);
+    Bun__JSThreads__tryIgnoreTimeout(vm);
+    if (scope.exception())
+        return false;
+    ThreadScheduler::sleepWithLocksSetAside(*vm, Seconds(seconds));
+    if (!scope.exception())
+        return true;
+    // Where termination is deferred, the sleep throws an Error in its place.
+    (void)scope.tryClearException();
+    return false;
+}
+
+extern "C" void Bun__JSThreads__sleepUntilTerminated(VM* vm)
+{
+    while (Bun__JSThreads__tryIgnoreTimeout(vm) && !vm->exceptionForInspection())
+        Bun__JSThreads__trySleepInExit(vm, Seconds::infinity().value());
+}
+
+// As under the lock of the built-in modules, which an exit would keep.
+extern "C" bool Bun__JSThreads__defersTermination(VM* vm)
+{
+    return vm->traps().isDeferringTermination();
+}
+
+extern "C" bool Bun__JSThreads__hasAsyncHolds(VM* root)
+{
+    return root->synchronizationState().numberOfAsyncHolds.load();
+}
+
+extern "C" void Bun__JSThreads__askRootToUnwind(VM* vm)
+{
+    VM& root = vm->group()->rootVM();
+    root.groupMember()->unwinding.store(VMGroupMember::Unwinding::Asked);
+    root.notifyNeedWatchdogCheck();
+}
+
+extern "C" void Bun__JSThreads__stopAskingRootToUnwind(VM* vm)
+{
+    vm->group()->rootVM().groupMember()->unwinding.store(VMGroupMember::Unwinding::NoLongerAsked);
+}
+
+extern "C" void Bun__JSThreads__standInFor(VM* vm, uint64_t thread)
+{
+    Bun__JSThreads__stopAskingRootToUnwind(vm);
+    vm->cancelTermination();
+    vm->synchronizationState().standsInFor = thread;
+}
+
 extern "C" void Bun__JSThreads__terminate(VM* vm)
 {
     vm->group()->scheduler().terminateThreads();

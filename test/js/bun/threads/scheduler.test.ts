@@ -658,6 +658,24 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       expect(result).toEqual(prints(`true ${takesHelper}\n`));
     });
 
+    test.each([
+      ["a timer", "setTimeout(fail)", 1, {}],
+      ["a promise", "void Promise.resolve().then(fail)", 1, {}],
+      ["a listener", `process.on("uncaughtException", fail), setTimeout(fail)`, 7, {}],
+      ["a capture callback", "process.setUncaughtExceptionCaptureCallback(fail), setTimeout(fail)", 1, {}],
+      ["a timer in GitHub Actions", "setTimeout(fail)", 1, { GITHUB_ACTIONS: "true", AGENT: "0" }],
+    ])("process.exit(0) waits while the fatal error of %s is written", async (_, start, exitCode, variables) => {
+      const script = `${setup()}
+        const message = String(line(400_000)).trim() + "y", fail = () => { throw new Error(message); };
+        Bun.spawn(["sh", "-c", "read start; exec grep -c '^e*rror: x*y$' <&3"], { stdio: [sockets[1], "inherit", "ignore", pipe[0]] });
+        process.on("exit", code => console.log(code));
+        all(() => (${start}));
+        read(pipe[0], 1), writeSync(sockets[0], "\\n");
+        process.exit(0);`;
+      const env = { BUN_FEATURE_FLAG_NO_ORPHANS: "0", ...variables };
+      expect(await runScript(script, { env })).toEqual({ stdout: `${exitCode}\n1\n`, stderr: "", exitCode });
+    });
+
     test("a FileSink of a terminal", async () => {
       const result = await runScript(`${setup()}
         const master = openSync("/dev/ptmx", "r+"), text = String(Buffer.alloc(200_000, "x"));

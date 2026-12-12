@@ -142,8 +142,8 @@ const experimentalFlags: Record<string, string[]> = {
   "": ["--aot"],
   run: ["--aot"],
   test: [],
-  build: ["--aot", "--trim", "--dts", "--library", "--app"],
-  compile: ["--aot", "--trim", "--dts", "--app"],
+  build: ["--aot", "--trim", "--library", "--app"],
+  compile: ["--aot", "--trim", "--app"],
 };
 
 describe.concurrent("bun compile", () => {

@@ -2236,6 +2236,27 @@ describe("bundler", () => {
       run: runEachEntry,
     });
 
+    // lib is a "sideEffects": false package and src/valuation.ts gets Create through two
+    // of its files. lib/ns.js still has the top-level `init_impl()`.
+    itBundled("splitting/ChunkImportsInitOfReExportInSideEffectFreePackage", {
+      files: {
+        "/node_modules/lib/package.json": JSON.stringify({ name: "lib", main: "index.js", sideEffects: false }),
+        "/node_modules/lib/impl.js": named["/lib/impl.js"],
+        "/node_modules/lib/type.js": `export * from "./impl.js";`,
+        "/node_modules/lib/ns.js": `export { Create } from "./impl.js";`,
+        "/node_modules/lib/index.js": `export { Create } from "./ns.js";`,
+        "/src/lazy.ts": `export const loadLazily = () => require("lib/type.js");`,
+        "/src/valuation.ts": `import { Create } from "lib"; export const Valuation = Create();`,
+        "/src/detail.ts": `import { Create } from "lib"; export const detail = () => Create();`,
+        "/src/mcp.ts": `import { Metrics } from "lib/impl.js"; export const count = () => Metrics.create;`,
+        "/src/page.ts": named["/src/page.ts"],
+        "/src/index.ts": named["/src/index.ts"],
+        "/src/signin.ts": named["/src/signin.ts"],
+      },
+      ...entries,
+      run: runEachEntry,
+    });
+
     // The chunk of src/valuation.ts has a file with a side effect ahead of it.
     itBundled("splitting/ChunkImportsInitBehindEarlierFile", {
       files: {
@@ -2349,7 +2370,7 @@ describe("bundler", () => {
         "/lib/ns.js": `export { Create } from "./w.js"; export { t } from "./t.js";`,
         "/lib/g.js": `export { Create as C2 } from "./w.js";`,
         "/lib/index.js": `export * as Type from "./ns.js";`,
-        "/lib/t.js": `export const pad = ${JSON.stringify("x".repeat(20000))}; export const t = () => pad.length;`,
+        "/lib/t.js": `export const pad = ${JSON.stringify(Buffer.alloc(20000, "x").toString())}; export const t = () => pad.length;`,
         "/src/lazy.ts": `export const loadLazily = () => require("../lib/type.js");`,
         "/src/first.ts": `globalThis.first = 1; export const first = 1;`,
         "/src/r.ts": `import { Type } from "../lib/index.js"; export const Valuation = Type.Create();`,

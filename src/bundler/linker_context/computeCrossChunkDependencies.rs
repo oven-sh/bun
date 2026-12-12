@@ -408,10 +408,11 @@ struct LoadedFilesWalk {
     runs: Vec<Option<bool>>,
     stack: Vec<LoadedFile>,
     loaded: Vec<u32>,
-    /// `used_stamp` for each file that a live part of the file in
-    /// `collect_imported_files` depends on. Empty until a record needs it.
+    /// `chunk_index + 1` for each file that a live part of a file of the
+    /// current walk depends on. Empty until a record needs it.
     used: Vec<u32>,
-    used_stamp: u32,
+    /// Files of the current walk whose dependencies are not in `used` yet.
+    not_in_used: Vec<u32>,
     found: Vec<u32>,
     /// Chunks the current walk gave an `evaluation_rank`.
     ranked: Vec<u32>,
@@ -446,7 +447,7 @@ impl LoadedFilesWalk {
             stack: Vec::new(),
             loaded: Vec::new(),
             used: Vec::new(),
-            used_stamp: 0,
+            not_in_used: Vec::new(),
             found: Vec::new(),
             ranked: Vec::new(),
         }
@@ -472,6 +473,7 @@ impl LoadedFilesWalk {
             return Ok(());
         }
         let stamp = chunk_index + 1;
+        self.not_in_used.clear();
         self.stack.extend(
             chunks[chunk_index as usize]
                 .files_with_parts_in_chunk
@@ -517,7 +519,7 @@ impl LoadedFilesWalk {
                     source_index
                 }
             };
-            self.collect_imported_files(c, source_index);
+            self.collect_imported_files(c, source_index, stamp);
             for &other in &self.loaded {
                 let mut other_chunk_index = self.chunk_of_file[other as usize];
                 if other_chunk_index == chunk_index
@@ -559,9 +561,11 @@ impl LoadedFilesWalk {
     /// Fills `loaded` with the files that the import records of
     /// `source_index` load. These are the edges of `for_each_file_loaded_by`
     /// that an import record stands for. A `"sideEffects": false` file counts
-    /// when the importer uses a binding of it. A file that only declares a
-    /// binding the importer uses does not: the chunk imports that binding.
-    fn collect_imported_files(&mut self, c: &LinkerContext, source_index: u32) {
+    /// when a file of this walk uses a binding of it: a name that a file
+    /// imports through two such files is a dependency on each of them. A file
+    /// that only declares a binding the importer uses does not count: the
+    /// chunk imports that binding.
+    fn collect_imported_files(&mut self, c: &LinkerContext, source_index: u32, stamp: u32) {
         self.loaded.clear();
         let parse_graph = c.parse_graph();
         if parse_graph.css_asts[source_index as usize].is_some()
@@ -573,17 +577,13 @@ impl LoadedFilesWalk {
         if records.len() == 0 {
             return;
         }
+        self.not_in_used.push(source_index);
         let parts = c.graph.ast.items_parts()[source_index as usize].as_slice();
         let parts_live = &c.graph.parts_live[source_index as usize];
-        let live_parts = || {
-            parts
-                .iter()
-                .enumerate()
-                .filter(|&(part_index, _)| parts_live.is_set(part_index))
-                .map(|(_, part)| part)
-        };
-        let mut has_used = false;
-        for part in live_parts() {
+        for (part_index, part) in parts.iter().enumerate() {
+            if !parts_live.is_set(part_index) {
+                continue;
+            }
             for &record_index in part.import_record_indices.iter() {
                 let record = &records[record_index as usize];
                 let other = match c.file_loaded_by_import(record, source_index) {
@@ -591,17 +591,20 @@ impl LoadedFilesWalk {
                     None if record.source_index.is_valid()
                         && !c.is_external_dynamic_import(record, source_index) =>
                     {
-                        if !has_used {
-                            has_used = true;
-                            self.used.resize(c.graph.files.len(), 0);
-                            self.used_stamp += 1;
-                            for dependency in live_parts().flat_map(|part| part.dependencies.iter())
-                            {
-                                self.used[dependency.source_index.get() as usize] = self.used_stamp;
+                        self.used.resize(c.graph.files.len(), 0);
+                        for file in self.not_in_used.drain(..) {
+                            let parts_live = &c.graph.parts_live[file as usize];
+                            let parts = c.graph.ast.items_parts()[file as usize].as_slice();
+                            for (part_index, part) in parts.iter().enumerate() {
+                                if parts_live.is_set(part_index) {
+                                    for dependency in part.dependencies.iter() {
+                                        self.used[dependency.source_index.get() as usize] = stamp;
+                                    }
+                                }
                             }
                         }
                         let other = record.source_index.get();
-                        if self.used[other as usize] != self.used_stamp {
+                        if self.used[other as usize] != stamp {
                             continue;
                         }
                         other

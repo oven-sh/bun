@@ -117,7 +117,10 @@ impl TlsConfig {
         if tls.is_object()
             && let Some(v) = tls.get(global, "ca")?
         {
-            given.ca = Some(c_strings(&collect_pem(global, v)?).collect());
+            let certificates = collect_pem(global, v)?;
+            given.ca = Some(bun_http::ssl_config::CertificateList::new(
+                certificates.iter().map(Vec::as_slice),
+            ));
         }
         let trust = global.bun_vm().tls_config(given, is_server);
         let mut config = TlsConfig {
@@ -507,10 +510,8 @@ pub(super) fn ephemeral_key_info(
     Some(("ECDH", name, bits))
 }
 
-pub(super) fn local_certificate_der(ssl: &ssl::SSL) -> Option<Vec<u8>> {
-    // The context parses its leaf once, but `SSL_get_certificate` parses a copy for each SSL.
-    // SAFETY: returns a borrowed X509 owned by `ssl`'s context.
-    let cert = unsafe { ssl::SSL_CTX_get0_certificate(ssl::SSL_get_SSL_CTX(ssl)).as_ref() }?;
+pub(super) fn local_certificate_der(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
+    let cert = bun_uws_sys::ssl::us_ssl_get_certificate(ssl)?;
     Some(cert.to_der()?.to_vec())
 }
 

@@ -393,7 +393,7 @@ fn property_value(hir: &File<'_>, props: Span<PropId>, key: Atom) -> ExprId {
 
 #[track_caller]
 fn import_call_attributes(hir: &File<'_>, call: ExprId) -> ExprId {
-    let ExprKind::ImportCall { args } = hir[call].kind else {
+    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
         panic!("{:?} is not an import call", hir[call].kind);
     };
     let options = hir[hir.id_at(args, 1)].kind;
@@ -432,6 +432,23 @@ fn regex() {
         let found: Vec<_> = hir.exprs.iter().filter_map(pattern_and_flags).collect();
         assert_eq!(found, [(r"a\/[/]b", w.atom("gi")), ("a", known::empty)]);
     });
+}
+
+#[test]
+fn deepest_nesting_counts_wrapped_expressions() {
+    for (path, text) in [
+        ("a.ts", "const f = (x: string) => `a${x}b${`${x}`}`;"),
+        ("a.ts", "class A<T> extends b.c<T> {}"),
+        ("a.tsx", "const e = <a b={x}>{x}</a>;"),
+        ("a.ts", "const p = `a${(1)}b${((`${((1))}`))}`;"),
+        ("a.ts", "const p = tag`a${((1))}`;"),
+        ("a.ts", "type P = `a${((A.B))}`;"),
+        ("a.tsx", "const p = <a b={(x)}>{((x))}</a>;"),
+    ] {
+        parsed(path, text, |_, hir| {
+            assert!((1..20).contains(&hir.deepest_nesting()), "{text}");
+        });
+    }
 }
 
 #[test]

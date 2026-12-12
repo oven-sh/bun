@@ -1,8 +1,8 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { readFileSync, statSync, symlinkSync } from "node:fs";
+import { readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, test } from "./harness/default-timeout";
+import { afterAll, afterEach, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
 
 const programOf = (load: string) => `
@@ -165,6 +165,24 @@ function build(program: Program, form: Form = "closed") {
   if (!builds.has(executable)) builds.set(executable, start());
   return builds.get(executable)!;
 }
+// The other programs belong to one case each, and their executables go with it: each is as large as Bun.
+const inSeveralCases = new Set<Program>([
+  "a-folder",
+  "nothing",
+  "nothing-but-an-end",
+  "nothing-but-a-type",
+  "nothing-but-the-type-of-text",
+  "nothing-imported",
+  "the-folder-above",
+  "the-start-of-a-name-with-a-dot",
+]);
+afterEach(() => {
+  for (const executable of builds.keys()) {
+    if ([...inSeveralCases].some(program => executable.startsWith(join(directory, program, "bin")))) continue;
+    builds.delete(executable);
+    rmSync(executable, { force: true });
+  }
+});
 const dataHeldBy = (executable: string) => {
   const bytes = readFileSync(executable);
   return [...data, ...dataOfSomePrograms].sort().filter(file => bytes.includes(`made-up mark of tool: ${file}`));

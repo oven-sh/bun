@@ -31,6 +31,7 @@ pub struct CPUProfilerConfig {
 
 // C++ function declarations
 unsafe extern "C" {
+    safe fn Bun__isCPUProfilerRunning() -> bool;
     /// `VM` is an opaque `UnsafeCell`-backed ZST handle; `&VM` is
     /// ABI-identical to a non-null `VM*`.
     safe fn Bun__startCPUProfiler(vm: &VM);
@@ -57,6 +58,18 @@ pub fn set_sampling_interval(interval: u32) {
 
 pub fn start_cpu_profiler(vm: &VM) {
     Bun__startCPUProfiler(vm);
+}
+
+/// On this thread.
+pub(crate) fn is_cpu_profiler_running() -> bool {
+    Bun__isCPUProfilerRunning()
+}
+
+/// Returns the profile as JSON.
+pub(crate) fn stop_cpu_profiler(vm: &VM) -> BunString {
+    let mut json = BunString::EMPTY;
+    Bun__stopCPUProfiler(vm, Some(&mut json), None);
+    json
 }
 
 /// Writes `vm`'s sampling profiler report into `directory` (absolute UTF-8), creating it if missing.

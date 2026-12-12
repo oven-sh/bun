@@ -152,6 +152,7 @@ fn create_options<'a>(
         removable: Default::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     }
 }
 
@@ -393,6 +394,7 @@ fn entry_point_uses_configured_name() {
         assert_eq!(sources.kind(main), SourceKind::Program);
         let expected = vec![(Loader::Jsx, b"/$bunfs/root/app.js?jsx".to_vec())];
         assert_eq!(public_paths_at(input.files, &sources, "app.js"), expected);
+        assert!(!sources.is_second_form(file_at(input.files, "app.js")));
     });
 }
 
@@ -621,6 +623,13 @@ fn second_loader_of_path_has_suffix() {
             public_paths_at(input.files, input.sources, "dep.ts"),
             expected
         );
+        let linkable_files = files_at(input.files, "dep.ts")
+            .into_iter()
+            .filter(|&file| is_linkable(input.files, file));
+        for file in linkable_files {
+            let is_text = input.sources.loader(file) == Loader::Text;
+            assert_eq!(input.sources.is_second_form(file), is_text);
+        }
     });
 }
 

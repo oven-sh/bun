@@ -1,5 +1,6 @@
 //! The environment block for `CreateProcessW`.
 
+use bun_sort::SharedSort;
 use core::cmp::Ordering;
 
 const EQUALS: u16 = b'=' as u16;
@@ -44,7 +45,7 @@ pub(crate) fn build(
     let parse_entry = |entry: Vec<u16>| Some((name_len(&entry)?, entry));
     let mut entries: Vec<(usize, Vec<u16>)> = entries.filter_map(parse_entry).collect();
     entries.reverse();
-    entries.sort_by(|(a_len, a), (b_len, b)| compare(&a[..*a_len], &b[..*b_len]));
+    entries.shared_sort_by(|(a_len, a), (b_len, b)| compare(&a[..*a_len], &b[..*b_len]));
     entries.dedup_by(|(a_len, a), (b_len, b)| compare(&a[..*a_len], &b[..*b_len]).is_eq());
 
     let mut path_env = Vec::new();

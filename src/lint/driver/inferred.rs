@@ -16,6 +16,7 @@ use bun_sema::resolve::to_path;
 use bun_sema::util::{AppendVec, FxHashMap};
 use bun_sema_driver::host::{Provided, from_native, to_native};
 use bun_sema_driver::outline::{Outline, Outlines};
+use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use std::sync::{Arc, OnceLock};
 
@@ -135,7 +136,7 @@ impl Program {
                     }),
             );
         }
-        chosen.sort_by(|a, b| a.name.cmp(&b.name));
+        chosen.shared_sort_by(|a, b| a.name.cmp(&b.name));
         chosen.dedup_by(|a, b| a.name == b.name);
         Program {
             outline,

@@ -90,7 +90,7 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
             dev.serve_client_script(
                 deferred.route_bundle_index,
                 deferred.generation,
-                response,
+                response.get(),
                 method,
             );
         }
@@ -317,7 +317,7 @@ fn finalize_bundle_inner(
         } = compile_result
         {
             let source = &ctx.sources[index.get() as usize];
-            let mut log = Log::init();
+            let log = Log::init();
             match err {
                 bun_js_printer::Error::StackOverflow => log.add_error(
                     Some(source),
@@ -391,7 +391,7 @@ fn finalize_bundle_inner(
         // Report a chunk that failed to print as its entry point's failure. The next
         // good build's `receive_client_chunk` clears it.
         let entry_source = &ctx.sources[index.get() as usize];
-        let mut log = Log::init();
+        let log = Log::init();
         for compile_result in chunk.compile_results_for_chunk.iter() {
             let (err, err_source_index) = match compile_result {
                 bundler::CompileResult::Css {
@@ -412,7 +412,7 @@ fn finalize_bundle_inner(
                 format_args!("Failed to generate CSS for this file ({})", err.name()),
             );
         }
-        if log.errors > 0 {
+        if log.has_errors() {
             let entry_key = entry_source.path.key_for_incremental_graph();
             dev.graphs.insert_failure::<{ Side::Client }>(
                 incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
@@ -1195,11 +1195,13 @@ fn finalize_bundle_inner(
             Handler::ServerHandler(saved) => dev.on_framework_request_with_bundle(
                 req.route_bundle_index,
                 SavedRequestUnion::Saved(&saved),
-                saved.response,
+                saved.response.get(),
             )?,
-            Handler::BundledHtmlPage(ram) => {
-                dev.on_html_request_with_bundle(req.route_bundle_index, ram.response, ram.method)
-            }
+            Handler::BundledHtmlPage(ram) => dev.on_html_request_with_bundle(
+                req.route_bundle_index,
+                ram.response.get(),
+                ram.method,
+            ),
         }
     }
     Ok(())

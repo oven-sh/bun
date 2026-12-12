@@ -4,6 +4,7 @@ use bun_sema::fold::Constant;
 use bun_sema::hir::{
     CallId, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData, ReplacedEvaluation,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use super::{Arguments, Callee, emit_call_by_eval, emit_call_of};
@@ -120,7 +121,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 Some((position, name, of_function.is_some()))
             })
             .collect();
-        globals.sort_unstable_by_key(|it| it.0);
+        globals.sort_by_number(|it| it.0);
         globals.into_iter().map(|it| (it.1, it.2)).collect()
     }
 }

@@ -3,6 +3,7 @@ use crate::cli::script_or_command::{
     read_package_json,
 };
 use bun_paths::{Path, from_portable};
+use bun_sort::SharedSort;
 use bun_sys::converted_spelling;
 
 const INDEX_FILES: [&[u8]; 4] = [b"index.ts", b"index.tsx", b"index.mts", b"index.js"];
@@ -361,7 +362,7 @@ fn installed_packages(node_modules: &[u8]) -> Vec<Vec<u8>> {
             Some(_) => packages.push(name),
         }
     }
-    packages.sort_unstable();
+    packages.shared_sort();
     packages
 }
 
@@ -449,9 +450,9 @@ struct PackageManifest {
 fn parse_manifest(directory: &[u8], package_json: &[u8], contents: &[u8]) -> PackageManifest {
     bun_ast::initialize_store();
     let source = bun_ast::Source::init_path_string(package_json, contents);
-    let (mut log, arena) = (bun_ast::Log::init(), bun_alloc::Arena::new());
+    let (log, arena) = (bun_ast::Log::init(), bun_alloc::Arena::new());
     let root =
-        bun_parsers::json::parse_package_json_utf8(&source, &mut log, &arena).unwrap_or_default();
+        bun_parsers::json::parse_package_json_utf8(&source, &log, &arena).unwrap_or_default();
     let string_member = |name: &[u8]| -> Option<Vec<u8>> {
         Some(root.get(name)?.as_utf8_string_literal()?.to_vec())
     };
@@ -482,8 +483,7 @@ fn parse_manifest(directory: &[u8], package_json: &[u8], contents: &[u8]) -> Pac
 }
 
 fn strip_scope(package_name: &[u8]) -> &[u8] {
-    let after_last_slash = package_name.rsplit(|&byte| byte == b'/').next();
-    after_last_slash.unwrap_or(package_name)
+    bun_core::strings::after_last_char(package_name, b'/')
 }
 
 fn find_index_file(directory: &[u8]) -> Option<Box<[u8]>> {

@@ -1,7 +1,7 @@
 // The objects that the host answers for `$cpp(file, symbol)`, each from the code of the function of that name. operand-changes.builtins.ts says which binding answers which of the objects whose functions change an operand.
 import * as b from "bun-builtins-table";
 import { fsOperandUses, heapsOfViews } from "./fs-operands.ts";
-import { answering, constructing } from "./native-code.ts";
+import { answering } from "./native-code.ts";
 
 const externalState = ["ExternalState"];
 const viewHeaps = ["TypedArrayStorage", "TypedArrayElements"];
@@ -17,27 +17,10 @@ const bagOfFunctions = (path: b.BuiltinPath, members: Readonly<Record<string, b.
 const answers = (binding: b.BuiltinPath, answer: b.TableType) =>
   b.static(binding, { getter: answer, capability: "heap", implementation: b.generic });
 
-const isNoFunction = {
-  returns: b.never,
-  capability: "heap",
-  throws: true,
-  implementation: b.generic,
-} satisfies b.FunctionField;
-
 const ttyFunctions = "%BunTTYFunctions%";
 const httpFunctions = "%NodeHTTPInternalBinding%";
-const mimeClasses = "%MIMEBinding%";
 const vmBinding = "%NodeVMBinding%";
 const undeclaredFunction = b.otherwiseBy(b.generic);
-// The three functions lie in an array. No object stands for the holder, and each has the name that native code gives the function.
-const urlFunctions = "%NodeURLFunctions%";
-
-const convertsDomain = {
-  ...operandCodeOnly,
-  args: { domain: b.string.loose.optional },
-  returns: b.string,
-  implementation: b.generic,
-} satisfies b.FunctionField;
 
 // The options of a node:fs operation decide the type of its result (args::*::from_js in node_fs.rs).
 const parsesFsOptions = (args: Readonly<Record<string, b.TableType>>, returns: b.TableType) =>
@@ -140,35 +123,6 @@ export default b.declarations(
     drainMicrotasks: { returns: b.undefined, capability: "js", throws: true, implementation: b.generic },
   }),
   answers("native:Cpp:NodeHTTP.cpp:createNodeHTTPInternalBinding", b.builtin(httpFunctions)),
-
-  b.namespace(
-    urlFunctions,
-    { domainToAscii: convertsDomain, domainToUnicode: convertsDomain, idnaToASCII: convertsDomain },
-    { scope: "Module", listsAllMembers: true },
-  ),
-  b.tuple(
-    "NodeURLBinding",
-    ["domainToAscii", "domainToUnicode", "idnaToASCII"].map(name => b.builtin(`${urlFunctions}.${name}`)),
-  ),
-
-  // The constructors of two classes, which node:util exports. JSMIMEParams.cpp, JSMIMEType.cpp: each makes an instance of its class, below what `prototype` of new.target holds, and throws where it is called without `new`.
-  // Of the members of the instances the table says nothing.
-  bagOfFunctions(mimeClasses, {}),
-  ["MIMEParams", "MIMEType"].flatMap(name =>
-    b.class(`${mimeClasses}.${name}`, {
-      hasPrototype: false,
-      call: isNoFunction,
-      construct: constructing(b.instance(`MIMEBinding.${name}`), b.hostCall),
-    }),
-  ),
-  // createJSMIMEBinding(): an object with the two constructors: a call of it throws.
-  b.static("native:Cpp:JSMIMEParams.cpp:createJSMIMEBinding", {
-    getter: b.builtin(mimeClasses),
-    capability: "heap",
-    implementation: b.generic,
-    call: isNoFunction,
-  }),
-  b.seenCodeOnly({ holders: [mimeClasses] }),
 
   // src/jsc/bindings/NodeVM.cpp. unseen-code.builtins.ts and runtime-dependencies.builtins.ts say which of them evaluate a text and start a realm.
   bagOfFunctions(vmBinding, {

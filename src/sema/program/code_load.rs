@@ -141,6 +141,16 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             || self.keys_of_found_entry_points.lock().contains(&key)
     }
 
+    pub(super) fn is_entry_point_by_another_loader(&self, key: LoadKey<'_>) -> bool {
+        if key.loader == HostLoader::default() {
+            return false;
+        }
+        let path = to_path(key.path, self.is_case_sensitive);
+        let has_path = |entry: &(Cow<'_, [u8]>, HostLoader)| entry.0 == path;
+        self.keys_of_entry_points.iter().any(has_path)
+            || (self.keys_of_found_entry_points.lock().iter()).any(has_path)
+    }
+
     pub(super) fn add_entry_point(&self, path: &[u8]) -> Option<CodeTarget<'r>> {
         let resolver = self.resolver;
         let request = resolver.loader_request(path, CodeImportKind::EntryPoint, None, None);
@@ -331,6 +341,7 @@ pub(super) struct CodeTarget<'r> {
     pub(super) is_loaded_with_importer: bool,
     pub(super) has_shared_type: bool,
     pub(super) has_type_of_shared_kind: bool,
+    pub(super) is_code_export: bool,
     /// The load does not spell the name. The build has followed it through values.
     pub(super) is_name_followed: bool,
 }
@@ -347,6 +358,7 @@ impl<'r> CodeTarget<'r> {
             is_loaded_with_importer: false,
             has_shared_type: false,
             has_type_of_shared_kind: false,
+            is_code_export: false,
             is_name_followed: false,
         }
     }

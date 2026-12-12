@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mal_prelude::*;
@@ -133,8 +134,6 @@ pub(crate) fn find_imported_parts_in_js_order(
         parts_prefix: Vec::new(),
         namespace_objects: Vec::new(),
         chunk_index,
-        // The one column written through a shared `&LinkerContext` (see `place`).
-        entry_point_chunk_indices: this.graph.files.split_raw().entry_point_chunk_index,
     };
 
     // The runtime goes first: every helper a file calls is declared above it.
@@ -395,7 +394,7 @@ fn find_safe_walks<'a>(
     let Some((reads, _)) = &reads else {
         return Vec::new();
     };
-    trials.sort_unstable();
+    trials.sort_numbers();
 
     let next_trial = AtomicUsize::new(0);
     let threads = c.worker_pool().allowed_threads().min(trials.len());
@@ -1393,8 +1392,6 @@ struct ChunkLayout<'a, 'ctx> {
     /// A namespace object exists before any file runs: these print ahead of `part_ranges`.
     namespace_objects: Vec<PartRange>,
     chunk_index: u32,
-    /// Raw `entry_point_chunk_index` column, for the one write in `place`.
-    entry_point_chunk_indices: *mut [u32],
 }
 
 impl ChunkLayout<'_, '_> {
@@ -1480,26 +1477,9 @@ impl ChunkLayout<'_, '_> {
         if self.c.graph.is_scb_bitset.bit_length() > 0
             && self.c.graph.is_scb_bitset.is_set(source_index as usize)
         {
-            // SAFETY: `entry_point_chunk_indices` is the raw column pointer
-            // for `entry_point_chunk_index` (distinct from every column read
-            // through `self.c`), valid for
-            // `graph.files.len()` writes for the duration of the link step.
-            // Chunks run in parallel and, without code splitting, several may
-            // contain this file: highest index wins, as
-            // when this ran chunk by chunk.
-            // Err = another chunk with a higher index already claimed it.
-            let _ = unsafe {
-                core::sync::atomic::AtomicU32::from_ptr(
-                    (*self.entry_point_chunk_indices)
-                        .as_mut_ptr()
-                        .add(source_index as usize),
-                )
-                .try_update(
-                    core::sync::atomic::Ordering::Relaxed,
-                    core::sync::atomic::Ordering::Relaxed,
-                    |cur| (cur < self.chunk_index).then_some(self.chunk_index),
-                )
-            };
+            // Without code splitting several chunks may contain this file: the highest index wins.
+            self.c.graph.files.items_entry_point_chunk_index()[source_index as usize]
+                .fetch_max(self.chunk_index, Ordering::Relaxed);
         }
 
         self.files.push(source_index);
@@ -1537,7 +1517,7 @@ fn reached_chunks_in_order(
 
     // Start where the load enters this chunk.
     let mut roots: Vec<IndexInt> = chunk.files_with_parts_in_chunk.keys().to_vec();
-    roots.sort_unstable_by_key(|&source_index| order.entered[source_index as usize]);
+    roots.sort_by_number(|&source_index| order.entered[source_index as usize]);
 
     let mut reached: Vec<u32> = Vec::new();
     let mut reached_set = AutoBitSet::init_empty(chunks_len)?;

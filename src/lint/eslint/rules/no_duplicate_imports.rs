@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use rustc_hash::FxHashMap;
@@ -110,7 +111,7 @@ impl NoDuplicateImports {
         };
         // A module that's imported only once can't be reported.
         let mut modules: SmallVec<[u32; 32]> = imports().map(|it| it.1.spec().atom().0).collect();
-        modules.sort_unstable();
+        modules.sort_numbers();
         if modules.iter().zip(modules.iter().skip(1)).all(|(a, b)| a != b) {
             return;
         }
@@ -166,6 +167,10 @@ impl NoDuplicateImports {
 
     fn collect<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         let (module, ty, is_type_only, is_export) = match statement.kind() {
+            // `import source a from "a"` can't be merged with another import.
+            StmtKind::Import(import) if import.is_source_phase() && !cx.language().is_oxlint => {
+                return;
+            }
             StmtKind::Import(import) => {
                 let ty = if import.namespace().is_some() {
                     Type::Namespace
@@ -263,7 +268,7 @@ impl Rule for NoDuplicateImports {
         }
         // A module that's mentioned only once can't be reported.
         let mut names: SmallVec<[u32; 32]> = entries.iter().filter_map(|it| it.name).collect();
-        names.sort_unstable();
+        names.sort_numbers();
         if names.len() == entries.len() && names.iter().zip(names.iter().skip(1)).all(|(a, b)| a != b) {
             return;
         }

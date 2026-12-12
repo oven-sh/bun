@@ -59,8 +59,8 @@ impl BoundBuilder {
 
     #[inline(never)]
     fn find_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
-        let entry_index = *self.large_tables.get(&(table, name))?;
-        Some(self.entries[entry_index as usize].1)
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
     }
 }
 
@@ -132,7 +132,7 @@ impl<S: Storage> BoundIn<S> {
         let stores = &references.stores[..];
         let first_store = stores.partition_point(|store| store.symbol < symbol);
         let mut own_declarations = self.symbol(symbol).decls.iter();
-        own_declarations.any(|declaration| matches!(declaration, Decl::Var(_)))
+        own_declarations.any(|declaration| matches!(declaration, Decl::Var(_) | Decl::Require(_)))
             || flags.intersects(other_ways)
             || has_bit(&references.eval_visible_symbols, symbol.idx())
             || (stores.get(first_store)).is_some_and(|store| store.symbol == symbol)
@@ -286,9 +286,11 @@ impl<S: Storage> BoundIn<S> {
     /// The symbol under which the value of a local is exported. A type of the same name that conflicts with the value may have replaced the local's `export_symbol`.
     #[inline]
     pub fn exported_value(&self, local: SymbolId) -> SymbolId {
-        let replaced = &self.runtime.declarations.exported_values;
-        find_symbol(replaced, local)
-            .unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
+        let replaced = match self.runtime.is_computed() {
+            true => find_symbol(&self.runtime.declarations.exported_values, local),
+            false => None,
+        };
+        replaced.unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
     }
 
     #[inline(never)]
@@ -441,6 +443,7 @@ impl Bound<'_> {
         }
     }
 
+    #[inline(never)]
     pub fn binding(&self, ident: ExprId) -> Binding {
         let run = ident.idx() / IDENTS_IN_RUN;
         match self.runtime.references.ident_binding_runs.get(run..run + 2) {
@@ -546,6 +549,15 @@ impl Bound<'_> {
 
     pub fn initialized_binding(&self, name: PatId) -> Binding {
         self.binding_under_goal(self.initialized_pattern_binding(name))
+    }
+
+    /// The variable that the declaration of `name` stores into, unless the object of a `with` may take the value.
+    pub fn static_initialized_symbol(&self, name: PatId) -> Option<SymbolId> {
+        let Binding::Symbol(symbol) = self.initialized_binding(name) else {
+            return None;
+        };
+        let is_static = self.dynamic_lookup_scope(NodeData::Pat(name)).is_none();
+        is_static.then_some(symbol)
     }
 
     /// The binding of a name that no object of a `with` and no variable of a direct eval may hide.
@@ -799,8 +811,10 @@ impl Bound<'_> {
     }
 
     pub fn is_appended_symbol(&self, symbol: SymbolId) -> bool {
-        let runtime = &self.runtime;
-        (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
+        self.runtime.is_computed() && {
+            let runtime = &self.runtime;
+            (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
+        }
     }
 
     pub fn is_early_error_redeclaration(&self, redeclaration: usize) -> bool {

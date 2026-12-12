@@ -27,6 +27,7 @@ use crate::hir::{
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as ast, Expr, G, Loc, Ref, Stmt, StmtOrExpr, b};
+use bun_sort::SortByNumber;
 
 use super::find_context_identifiers::find_context_identifiers;
 use super::hir_builder::{
@@ -66,16 +67,18 @@ pub(crate) fn lower(
     // but the HIR function's `id` field should only include the function's own AST id
     // (FunctionDeclaration.id or FunctionExpression.id, NOT arrow functions).
     let loc = convert_loc(func.loc());
-    let ast_id = func
-        .name_ref()
-        .map(|r| host.symbols()[r.inner_index() as usize].original_name);
+    let ast_id = func.name_ref().map(|r| {
+        host.symbols()[r.inner_index() as usize]
+            .original_name
+            .into()
+    });
 
     // Bun has no `node_id`-keyed scope table; the top-level function's scope
     // is a child of `module_scope`, and `G::Fn` does not retain a back-link.
     // The only consumers of `function_scope`/`component_scope` on the builder
     // are the fbt-name local-binding check and `is_scope_within_compiled_function`,
     // both of which behave correctly with `module_scope` for a top-level call.
-    let scope = host.module_scope();
+    let scope = host.module_members();
 
     // `validate_ts_this_parameters_in_function_range`: Bun's parser strips
     // `this` parameters before this pass runs, so the upstream check is a
@@ -121,8 +124,8 @@ pub(super) fn lower_inner<'h>(
     env: &'h mut Environment,
     parent_bindings: Option<IndexMap<Ref, IdentifierId>>,
     context_map: IndexMap<Ref, Option<SourceLocation>>,
-    function_scope: &'h ast::Scope,
-    component_scope: &'h ast::Scope,
+    function_scope: &'h ast::scope::Members<'h>,
+    component_scope: &'h ast::scope::Members<'h>,
     context_identifiers: Rc<RefSet>,
     import_bindings: &'h IndexMap<Ref, VariableBinding>,
     is_top_level: bool,
@@ -382,8 +385,8 @@ fn arrow_expression_body<'a>(func: &FunctionNode<'a>) -> Option<&'a Expr> {
 pub(super) fn gather_captured_context<'h>(
     host: &'h dyn Host,
     func: &FunctionNode<'_>,
-    enclosing_scope: &'h ast::Scope,
-    _component_scope: &ast::Scope,
+    enclosing_scope: &'h ast::scope::Members<'h>,
+    _component_scope: &ast::scope::Members<'_>,
 ) -> Result<IndexMap<Ref, Option<SourceLocation>>, CompilerDiagnostic> {
     let mut walker = CaptureWalker {
         host,
@@ -450,7 +453,7 @@ pub(super) fn gather_captured_context<'h>(
     // Sort captured entries by source position so context declarations appear
     // in source order, matching the TS compiler's position-ordered traversal.
     let mut sorted: Vec<_> = captured.into_iter().collect();
-    sorted.sort_unstable_by_key(|(ref_, (pos, _))| (*pos, ref_.inner_index()));
+    sorted.sort_by_number(|(ref_, (pos, _))| (*pos, ref_.inner_index()));
 
     Ok(sorted
         .into_iter()
@@ -462,7 +465,7 @@ struct CaptureWalker<'h> {
     host: &'h dyn Host,
     stack: bun_core::StackCheck,
     is_out_of_stack: bool,
-    scope_stack: Vec<&'h ast::Scope>,
+    scope_stack: Vec<&'h ast::scope::Members<'h>>,
     declared: RefSet,
     referenced: Vec<(Ref, Loc)>,
 }
@@ -476,7 +479,7 @@ impl<'h> CaptureWalker<'h> {
     fn push_scope(&mut self, loc: Loc) {
         let next = self
             .host
-            .scope_for_loc(loc)
+            .members_for_loc(loc)
             .unwrap_or_else(|| self.current_scope());
         self.scope_stack.push(next);
     }
@@ -486,7 +489,7 @@ impl<'h> CaptureWalker<'h> {
         self.scope_stack.pop();
     }
 
-    fn current_scope(&self) -> &'h ast::Scope {
+    fn current_scope(&self) -> &'h ast::scope::Members<'h> {
         *self.scope_stack.last().expect("scope_stack never empty")
     }
 
@@ -496,14 +499,9 @@ impl<'h> CaptureWalker<'h> {
             return ref_;
         }
         let name = self.host.ref_name(ref_);
-        let mut scope = Some(self.current_scope());
-        while let Some(s) = scope {
-            if let Some(member) = s.members.get(name) {
-                return member.ref_;
-            }
-            scope = s.parent.as_deref();
-        }
-        ref_
+        self.current_scope()
+            .get(name)
+            .map_or(ref_, |member| member.ref_)
     }
 
     fn record_decl(&mut self, ref_: Ref) {

@@ -103,6 +103,7 @@ pub(crate) fn finish_build(
         levels_above_root,
         holds_source_paths,
         program_files: _,
+        prefixed_forms: _,
         names_added_to_builtins,
     } = compilation;
     let ProgramSummary {

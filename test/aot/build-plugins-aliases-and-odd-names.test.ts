@@ -183,6 +183,7 @@ build.onLoad({ filter: /\\?(json|a&b=1)$/ }, (args: any) => ({ contents: JSON.st
     },
   },
   "a file is imported under a type and under a query that spells the type": {
+    alone: true,
     files: {
       "main.ts": `// @ts-nocheck
 import text from "./part.mjs" with { type: "text" };
@@ -190,7 +191,7 @@ const made = "./part.mjs?" + ["te", "xt"].join("");
 console.log(typeof text, (await import(made)).value);`,
       "part.mjs": `export const value = 1;`,
     },
-    refused: "two modules have the path",
+    prints: "string 1\n",
   },
   "a query string that a plugin takes": {
     files: {

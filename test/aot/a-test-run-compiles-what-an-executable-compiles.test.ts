@@ -177,7 +177,7 @@ import { add, Point, LIMIT } from "./lib.ts";
 export function sum(n: number): number { let total = 0; for (let i = 0; i < n; i++) total = add(total, i); return total; }
 export function far(n: number): number { return new Point(n, LIMIT).length(); }
 const late = await import("./lib.ts");
-console.log(sum(1000), far(3), late.add(1, 2), (await import("./uses-counter.ts")).four(1));
+console.log(sum(1000), far(3), late.add(1, 2), Object.keys(late).length, (await import("./uses-counter.ts")).four(1));
 `,
     },
     testFile: `
@@ -188,7 +188,8 @@ test("loads again", async () => {
   expect((await import("./counter.ts")).loads).toBe(2);
 });
 `,
-    // Whatever imports a file that loads again may be bound to the new instance.
+    // Whatever imports a file that loads again may be bound to the new instance. It loads again too, from disk, and may ask lib.ts for any
+    // export: `Object.keys(late)` asks for them all in the executable.
     opened: ["counter.ts", "uses-counter.ts", "main.ts"],
   },
   "a function of one of Bun's own modules": {

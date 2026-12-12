@@ -332,10 +332,16 @@ impl<const SSL: bool> HTTPContext<SSL> {
     /// the close; a FIN is in-order. Linux clamps the RST into window and
     /// Windows delivers it, and a FIN would put the aborting client into
     /// TIME_WAIT for every aborted upload (ephemeral-port exhaustion under
-    /// abort churn), so those platforms keep `terminate_socket`.
+    /// abort churn), so those platforms keep `terminate_socket` mid-upload.
     pub(crate) fn fail_socket(socket: HTTPSocket<SSL>) {
         Self::mark_socket_as_dead(socket);
         socket.close(uws::CloseKind::FastShutdown);
+    }
+
+    /// A proxy that paused reading on a large body notices a FIN at once, but an RST only at its next write.
+    pub(crate) fn terminate_socket_after_fin(socket: HTTPSocket<SSL>) {
+        Self::mark_socket_as_dead(socket);
+        socket.close_fin_then_reset();
     }
 
     pub(crate) fn close_socket(socket: HTTPSocket<SSL>) {
@@ -1520,7 +1526,12 @@ impl<const SSL: bool> Handler<SSL> {
         }
         // An idle keep-alive socket is healthy, so close it with a FIN, not a reset.
         if tagged.is::<PooledSocket<SSL>>() {
-            return HTTPContext::<SSL>::close_socket(socket);
+            if !SSL {
+                return HTTPContext::<SSL>::close_socket(socket);
+            }
+            // After a close_notify alone the server sends the first FIN, which leaves it the TIME_WAIT.
+            HTTPContext::<SSL>::mark_socket_as_dead(socket);
+            return socket.close_lingering();
         }
 
         HTTPContext::<SSL>::terminate_socket(socket);

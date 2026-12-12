@@ -15,7 +15,7 @@
 //!
 //! This only compares offsets. It knows nothing about the grammar.
 //!
-//! All of it is behind the [`Parser`]'s `COMMENTS` parameter, so callers that don't need these nodes run code compiled
+//! All of it is behind the [`Parser`]'s `GENERAL` parameter, so callers that don't need these nodes run code compiled
 //! without it.
 
 use super::{Checkpoint, Parser};
@@ -327,10 +327,10 @@ macro_rules! finish_list {
     ($p:expr, $field:ident, $start:expr, $len:expr) => {{
         use $crate::parser::comments::ListElement;
         let (start, len): (u32, u32) = ($start, $len);
-        if COMMENTS {
+        if GENERAL {
             let first = ($p.f.$field.get(start as usize)).and_then(|it| it.as_node(start, &$p.f));
             if first.is_some_and(|(_, node_start, _)| node_start <= $p.lx.max_relevant_node_start) {
-                $p.finish_list_elements(start, len, |file, index| {
+                $p.finish_list_elements(start, len, &|file, index| {
                     (file.$field.get(index as usize)).and_then(|it| it.as_node(index, file))
                 });
             }
@@ -339,19 +339,19 @@ macro_rules! finish_list {
 }
 pub(crate) use finish_list;
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// Must be called for every node, before the node is pushed to its list. This is on the hot path. It's one
     /// comparison unless the node can affect a pending comment.
     #[inline(always)]
     pub(crate) fn finish_node(&mut self, node: NodeData, start: u32, end: u32) {
-        if COMMENTS && start <= self.lx.max_relevant_node_start {
+        if GENERAL && start <= self.lx.max_relevant_node_start {
             self.update_pending_comments(NodeOrName::Node(node), start, end);
         }
     }
 
     #[inline(always)]
     pub(crate) fn finish_statement(&mut self, id: StmtId, kind: &StmtKind, start: u32, end: u32) {
-        if COMMENTS && start <= self.lx.max_relevant_node_start {
+        if GENERAL && start <= self.lx.max_relevant_node_start {
             self.update_pending_comments_for_statement(id, kind, start, end);
         }
     }
@@ -359,7 +359,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// Call after consuming an identifier that is a name. Names are fields of nodes in the HIR, but nodes in ESTree.
     #[inline(always)]
     pub(crate) fn finish_name(&mut self, start: u32, end: u32) {
-        if !COMMENTS {
+        if !GENERAL {
             return;
         }
         if start <= self.lx.max_relevant_node_start {
@@ -371,7 +371,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// True if the last call to [`Parser::finish_name`] was for a name that ends at `end`.
     #[inline(always)]
     pub(crate) fn has_finished_name_that_ends_at(&self, end: u32) -> bool {
-        COMMENTS && self.comments.last_name.1 == end
+        GENERAL && self.comments.last_name.1 == end
     }
 
     /// Undoes [`Parser::finish_node`] for the most recently finished node.
@@ -382,7 +382,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// range there.
     #[inline(always)]
     pub(crate) fn unfinish_node(&mut self, node: NodeData) {
-        if COMMENTS && self.comments.last_finished.0 == NodeOrName::Node(node) {
+        if GENERAL && self.comments.last_finished.0 == NodeOrName::Node(node) {
             self.undo_last_finished_node();
         }
     }
@@ -391,7 +391,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(always)]
     pub(crate) fn pop_expr(&mut self) -> Option<Expr> {
         let last = self.f.exprs.len().saturating_sub(1);
-        if COMMENTS {
+        if GENERAL {
             self.unfinish_node(NodeData::Expr(ExprId(last as u32)));
             self.comments.last_expr_with_width.truncate(last);
         }
@@ -412,7 +412,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// The same for a word that was parsed as a name and turns out to be a keyword: `import type a = b`.
     #[inline(always)]
     pub(crate) fn unfinish_name(&mut self, start: u32) {
-        if !COMMENTS {
+        if !GENERAL {
             return;
         }
         if self.comments.last_finished.0 == NodeOrName::Name(start) {
@@ -535,7 +535,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// finished, and by then they'd be inside this one.
     #[inline(always)]
     pub(crate) fn before_node_grows(&mut self) {
-        if COMMENTS && self.options.attach_comments {
+        if GENERAL && self.options.attach_comments {
             self.add_new_pending_comments(Candidate::default());
         }
     }
@@ -700,7 +700,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         &mut self,
         start: u32,
         len: u32,
-        as_node: impl Fn(&FileBuilder, u32) -> Option<(NodeData, u32, u32)>,
+        as_node: &dyn Fn(&FileBuilder, u32) -> Option<(NodeData, u32, u32)>,
     ) {
         for index in (start..start + len).rev() {
             if let Some((node, node_start, node_end)) = as_node(&self.f, index) {
@@ -745,7 +745,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     /// Call at the end of the file. The comments that are still pending aren't inside any node.
     pub(crate) fn resolve_top_level_comments(&mut self) {
-        if !COMMENTS || !self.options.attach_comments {
+        if !GENERAL || !self.options.attach_comments {
             return;
         }
         self.add_new_pending_comments(Candidate::default());
@@ -767,7 +767,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     #[inline(always)]
     pub(crate) fn comment_checkpoint(&self) -> CommentCheckpoint {
-        if !COMMENTS {
+        if !GENERAL {
             return CommentCheckpoint::default();
         }
         CommentCheckpoint {
@@ -778,7 +778,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     pub(crate) fn rollback_comments(&mut self, to: &Checkpoint) {
-        if !COMMENTS || !self.options.attach_comments {
+        if !GENERAL || !self.options.attach_comments {
             return;
         }
         // Comments that were first seen after the checkpoint will be seen again. There can be thousands, so drop them

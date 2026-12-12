@@ -1,9 +1,12 @@
+use bun_sema::atom::known;
 use bun_sema::bind::{Binding, CodeUnit, Decl, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::fold::{TreeNode, push_children};
-use bun_sema::hir::{ExprId, Flags, FnId, GlobalCode, PatKind, StmtId, is_moved_to_file_start};
+use bun_sema::hir::{
+    ExprId, ExprKind, Flags, FnId, GlobalCode, PatKind, StmtId, is_moved_to_file_start,
+};
 use bun_sema::util::SharedSort;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -21,6 +24,42 @@ use crate::lower::scope::analysis::{find_by_key, shared_sort_unique, sort_unique
 use crate::lower::scope::lexical_owners::{ScopeObjectSearch, for_each_scope_object};
 use crate::lower::scope::{BindingRef, ScopeInput, ScopeSlot};
 use crate::modules::ModuleKind;
+
+fn find_classes_read_conditionally_first(
+    input: &ScopeInput<'_, '_>,
+    reads: &[DeclarationRead],
+) -> Vec<SymbolId> {
+    let mut first_reads: FxHashMap<SymbolId, [u32; 2]> = FxHashMap::default();
+    for read in reads.iter().filter(|read| read.reader == read.owner) {
+        let firsts = first_reads.entry(read.symbol).or_insert([u32::MAX; 2]);
+        let first = &mut firsts[usize::from(read.is_conditional)];
+        *first = read.time.min(*first);
+    }
+    let mut symbols: Vec<SymbolId> = first_reads
+        .into_iter()
+        .filter(|&(_, [always, conditionally])| conditionally < always && always != u32::MAX)
+        .map(|(symbol, _)| symbol)
+        .collect();
+    sort_unique(&mut symbols);
+    if symbols.is_empty() {
+        return symbols;
+    }
+    let (hir, bound) = (input.hir, input.bound);
+    let mut classes: Vec<SymbolId> = (hir.exprs.iter())
+        .filter_map(|expression| match expression.kind {
+            ExprKind::Dot { obj, name, .. } if name == known::prototype => Some(obj),
+            _ => None,
+        })
+        .filter(|&owner| matches!(hir[owner].kind, ExprKind::Ident(_)))
+        .filter_map(|owner| match bound.binding(owner) {
+            Binding::Symbol(symbol) => Some(symbol),
+            _ => None,
+        })
+        .collect();
+    sort_unique(&mut classes);
+    symbols.retain(|symbol| classes.binary_search(symbol).is_ok());
+    symbols
+}
 
 pub(in crate::lower::scope) fn walk_file(
     input: &ScopeInput<'_, '_>,
@@ -40,6 +79,7 @@ pub(in crate::lower::scope) fn walk_file(
     let mut read_by_nested_functions: Vec<SymbolId> =
         nested_reads.map(|read| read.symbol).collect();
     sort_unique(&mut read_by_nested_functions);
+    let read_conditionally_first = find_classes_read_conditionally_first(input, &reads);
     spread_looks_to_what_is_handed_on(input, &mut walk);
     let is_looked_at = std::mem::take(&mut walk.is_looked_at);
     for read in reads {
@@ -63,7 +103,9 @@ pub(in crate::lower::scope) fn walk_file(
         }
         let is_made_at_entry = always_read.binary_search(&read.symbol).is_ok()
             || makers.binary_search(&read.owner).is_ok();
-        if needs_shared_place && is_made_at_entry {
+        let is_read_conditionally_first =
+            read_conditionally_first.binary_search(&read.symbol).is_ok();
+        if (needs_shared_place && is_made_at_entry) || is_read_conditionally_first {
             continue;
         }
         walk.made_at_first_read.push((read.symbol, read.function));
@@ -139,7 +181,7 @@ fn sort_unique_uses(
         BindingRef::Slot(..) => symbol_count,
     });
     let first_slot = by_binding.partition_point(|entry| matches!(entry.1, BindingRef::Symbol(_)));
-    by_binding[first_slot..].sort_unstable();
+    by_binding[first_slot..].sort_numbers();
     *uses = order_by(&by_binding, function_count, |entry| entry.0.0 as usize);
     uses.dedup();
 }
@@ -301,8 +343,8 @@ fn find_starts_of_functions_made_late(input: &ScopeInput<'_, '_>, walk: &mut Sco
             None => found.push((start, function.0)),
         }
     }
-    read_by.sort_unstable();
-    found.sort_unstable();
+    read_by.sort_numbers();
+    found.sort_numbers();
     let mut pending: Vec<u32> = Vec::new();
     for (start, function) in found {
         pending.push(function);

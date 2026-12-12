@@ -1266,6 +1266,54 @@ it("Bun.connect sends the client certificate a renegotiation asks for", async ()
   }
 });
 
+it("getCertificate() stays the one that was sent when a renegotiation asks for none", async () => {
+  await using server = Bun.spawn({
+    cmd: [
+      "node",
+      "-e",
+      `const server = require("tls").createServer({
+        cert: process.env.SERVER_CERT,
+        key: process.env.SERVER_KEY,
+        maxVersion: "TLSv1.2",
+        requestCert: true,
+        rejectUnauthorized: false,
+        sigalgs: "rsa_pss_rsae_sha256",
+        secureOptions: require("crypto").constants.SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION,
+      }, socket => {
+        const received = socket.getPeerCertificate().subject.CN;
+        socket.on("error", () => {});
+        socket.once("data", () => socket.renegotiate({ requestCert: false }, err => socket.end(err ? err.code : received)));
+      }).listen(0, "127.0.0.1", () => console.log(server.address().port));`,
+    ],
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+    env: { ...bunEnv, SERVER_CERT: tls.cert, SERVER_KEY: tls.key },
+  });
+  const { value } = await server.stdout.getReader().read();
+  const client = tlsConnect({
+    port: Number(new TextDecoder().decode(value)),
+    host: "127.0.0.1",
+    ca: tls.cert,
+    key: [agent3.key, readFileSync(join(nodeKeys, "ec10-key.pem"), "utf8")],
+    cert: [agent3.cert, readFileSync(join(nodeKeys, "ec10-cert.pem"), "utf8")],
+  });
+  const reported = () => (client.getCertificate() as { subject: { CN: string } }).subject.CN;
+  const { promise, resolve, reject } = Promise.withResolvers<Record<string, string>>();
+  let before: string;
+  client.once("secureConnect", () => {
+    before = reported();
+    client.write("renegotiate");
+  });
+  client.once("data", received => resolve({ received: String(received), before, after: reported() }));
+  client.on("error", reject).on("close", () => reject(new Error("closed before the answer")));
+  try {
+    expect(await promise).toEqual({ received: "agent3", before: "agent3", after: "agent3" });
+  } finally {
+    client.destroy();
+  }
+});
+
 // TLS 1.2 servers that renegotiate at a moment when no application data follows, so only the end of the renegotiation
 // itself can report it. The process prints the ports of:
 // 1. "ends": renegotiates right after the handshake, then ends the connection.
@@ -1810,4 +1858,67 @@ it("delivers drain to an upload that hits backpressure after a renegotiation", a
   peer.say(`E ${total}`);
   peer.say("D");
   expect(await peer.nextLine()).toBe("GOT_ALL mismatchAt=-1");
+});
+
+// A resumed session asked for no key, so its renegotiation has none to use again.
+it.concurrent.each([
+  ["PSK", "ERR_SSL_NO_CIPHERS_AVAILABLE"],
+  ["PSK:ECDHE-RSA-AES128-GCM-SHA256", "ERR_SSL_SERVER_CERT_CHANGED"],
+])("a renegotiation doesn't call pskCallback (ciphers: %s)", async (ciphers, afterResumption) => {
+  const script = `
+    const server = tls.createServer({
+      key: process.env.SERVER_KEY,
+      cert: process.env.SERVER_CERT,
+      ciphers: "PSK-AES128-CBC-SHA:ECDHE-RSA-AES128-GCM-SHA256",
+      maxVersion: "TLSv1.2",
+      pskCallback(socket, identity) {
+        (socket.identities ??= []).push(identity);
+        return Buffer.alloc(512, 1);
+      },
+    }, socket => {
+      socket.on("error", () => {});
+      socket.once("data", () => socket.renegotiate({}, () => socket.end(String(socket.identities))));
+    });
+    server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+  `;
+  await using server = Bun.spawn(["node", "-e", script], {
+    stdout: "pipe",
+    stderr: "inherit",
+    env: { ...bunEnv, SERVER_CERT: tls.cert, SERVER_KEY: tls.key },
+  });
+  const port = Number((await lines(server.stdout).next()).value);
+  const identity = Buffer.alloc(256, "a").toString();
+  for (const transport of ["dialed", "over a Duplex"]) {
+    let session: Buffer | undefined;
+    for (const expected of [
+      { calls: 1, seen: [`${identity},${identity}`] },
+      { calls: 0, seen: [afterResumption] },
+    ]) {
+      let calls = 0;
+      const key = Buffer.alloc(512, 1);
+      const seen: string[] = [];
+      const raw = transport === "dialed" ? undefined : netConnect(port, "127.0.0.1");
+      const client = tlsConnect({
+        ...(raw ? { socket: Duplex.from({ readable: raw, writable: raw }) } : { host: "127.0.0.1", port }),
+        ca: tls.cert,
+        ciphers,
+        maxVersion: "TLSv1.2",
+        session,
+        checkServerIdentity: () => undefined,
+        pskCallback: () => (calls++, { psk: key, identity }),
+      });
+      client.once("secureConnect", () => {
+        key.fill(0);
+        session = Buffer.from(client.getSession()!);
+        client.write("go");
+      });
+      client.on("data", chunk => seen.push(String(chunk)));
+      client.on("error", (error: NodeJS.ErrnoException) => {
+        seen.push(error.code!);
+        client.destroy();
+      });
+      await new Promise(resolve => client.on("close", resolve));
+      expect({ transport, calls, seen }).toEqual({ transport, ...expected });
+    }
+  }
 });

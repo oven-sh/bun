@@ -498,6 +498,20 @@ impl QuicSession {
         }
     }
 
+    pub(super) fn waits_for_client_hello(&self) -> bool {
+        self.mini_conn.get().is_some() && !self.announced.get()
+    }
+
+    /// Ends a server session that script hasn't heard of.
+    pub(super) fn refuse(&self, code: c_uint) {
+        if let Some(mini) = self.mini_conn.get() {
+            mini.refuse(code);
+        } else if let Some(conn) = self.conn() {
+            conn.abort_error(false, code, c"");
+        }
+        self.discard();
+    }
+
     /// Frees a server session that was never announced.
     fn discard(&self) {
         // SAFETY: sessions only exist on the JS thread of this realm, which the global outlives.
@@ -1464,10 +1478,10 @@ impl QuicSession {
         // SAFETY: only lsquic drives or frees the `SSL`, and it is not called while `ssl` is in use.
         let mut ssl = unsafe { conn.ssl().cast::<bun_boringssl_sys::SSL>().as_mut() };
         let alpn = ssl.as_deref_mut().and_then(tls::negotiated_alpn);
+        let local_cert_der = ssl.as_deref_mut().and_then(tls::local_certificate_der);
         let ssl = ssl.as_deref();
         let validation = ssl.and_then(tls::validation_error);
         let peer_cert_der = ssl.and_then(tls::peer_certificate_der);
-        let local_cert_der = ssl.and_then(tls::local_certificate_der);
         let ephemeral = ssl.and_then(tls::ephemeral_key_info);
         let early_data = ssl.map_or((false, false), tls::early_data_info);
         let peer_transport_params = conn.peer_transport_params();
@@ -1940,7 +1954,7 @@ impl QuicSession {
     pub(crate) fn get_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
-        let ssl = unsafe { self.conn_ssl().as_ref() };
+        let ssl = unsafe { self.conn_ssl().as_mut() };
         if let Some(der) = ssl.and_then(tls::local_certificate_der) {
             return ArrayBuffer::create_buffer(global, der.as_slice());
         }

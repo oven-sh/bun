@@ -31,6 +31,124 @@ fn import_of_the_module_reaches_every_export() {
 }
 
 #[test]
+fn imported_key_of_the_global_object_is_followed() {
+    let reaches = |program: &str, keys: &str| {
+        let between = ("c.js", "export { key } from \"./b.js\";");
+        reaches_node_dgram(program, &[("b.js", keys), between])
+    };
+    let reads = "import { key } from \"./b.js\"; console.log(globalThis[key]);";
+    let stores = "import { key } from \"./b.js\"; globalThis[key] = console.log;";
+    let keeps = "import { key as own } from \"./b.js\"; console.log(globalThis[own] ??= {});";
+    for program in [reads, stores, keeps] {
+        assert!(!reaches(program, "export const key = \"made up\";"));
+        assert!(!reaches(
+            program,
+            "const key = \"made up\"; export { key };"
+        ));
+        assert!(reaches(program, "export const key = \"process\";"));
+        assert!(reaches(program, "export const key = \"constructor\";"));
+        assert!(reaches(
+            program,
+            "export let key = \"made up\"; key = console.name;"
+        ));
+        assert!(reaches(program, "export const key = console.name;"));
+        assert!(reaches(
+            program,
+            "export const key = \"made up\" + console.name;"
+        ));
+        assert!(reaches(
+            program,
+            "export const { key } = { key: \"made up\" };"
+        ));
+        assert!(reaches(program, "export function key() {}"));
+    }
+    let further = "import { key } from \"./c.js\"; console.log(globalThis[key]);";
+    assert!(!reaches(further, "export const key = \"made up\";"));
+    assert!(reaches(further, "export const key = \"process\";"));
+    let both = "import { key, other } from \"./b.js\";\n\
+                console.log(globalThis[key], globalThis[other]);";
+    let keys = "export const key = \"made up\"; export const other = console.name;";
+    assert!(reaches(both, keys));
+    let keys = "export const key = \"made up\"; export const other = \"made up too\";";
+    assert!(!reaches(both, keys));
+}
+
+const TWO_EXPORTS: &str = "function decode() { return require(\"node:dgram\"); }\n\
+                           function encode() { return 1; }\n\
+                           export default { encode, decode };";
+
+#[test]
+fn names_read_from_a_module_object_reach_no_other_export() {
+    for program in [
+        "import a from \"node:punycode\"; console.log(a.encode);",
+        "import a from \"node:punycode\"; a.encode();",
+        "import a from \"node:punycode\"; console.log(a?.encode, typeof a, !a);",
+        "import a from \"node:punycode\"; const { encode } = a; console.log(encode);",
+        "import a, { encode } from \"node:punycode\"; console.log(a.encode, encode);",
+        "import * as a from \"node:punycode\"; console.log(a.encode);",
+        "const a = require(\"node:punycode\"); console.log(a.encode);",
+        "var a = require(\"node:punycode\"); function f() { return a.encode; } console.log(f);",
+        "const { encode } = require(\"node:punycode\"); console.log(encode);",
+        "console.log(require(\"node:punycode\").encode);",
+    ] {
+        assert!(
+            !reaches_node_dgram(program, &[(LIBRARY, TWO_EXPORTS)]),
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn module_object_that_escapes_reaches_every_export() {
+    for program in [
+        "import a from \"node:punycode\"; console.log(a.decode);",
+        "import a from \"node:punycode\"; console.log(a.encode, a);",
+        "import a from \"node:punycode\"; console.log({ ...a });",
+        "import a from \"node:punycode\"; console.log(Object.keys(a));",
+        "import a from \"node:punycode\"; console.log(\"encode\" in a);",
+        "import a from \"node:punycode\"; for (const name in a) console.log(name);",
+        "import a from \"node:punycode\"; console.log(a[console.name]);",
+        "import a from \"node:punycode\"; a.encode = console.log; console.log(a.encode);",
+        "import a from \"node:punycode\"; a.encode ??= console.log;",
+        "import a from \"node:punycode\"; a.encode++;",
+        "import a from \"node:punycode\"; delete a.encode;",
+        "import a from \"node:punycode\"; [a.encode] = [console.log];",
+        "import a from \"node:punycode\"; ({ b: a.encode } = { b: console.log });",
+        "import a from \"node:punycode\"; for (a.encode of [console.log]) ;",
+        "import a from \"node:punycode\"; const { encode, ...b } = a; console.log(b);",
+        "import a from \"node:punycode\"; const b = a; console.log(b.encode, b);",
+        "import a from \"node:punycode\"; console.log([a.encode, a]);",
+        "import a from \"node:punycode\"; console.log(a.encode); export default a;",
+        "import a from \"node:punycode\"; console.log(a.encode); export { a };",
+        "import a from \"node:punycode\"; console.log(a.encode); eval(\"a.decode\");",
+        "import a from \"node:punycode\"; console.log(a.encode, a.hasOwnProperty);",
+        "import * as a from \"node:punycode\"; console.log(a.encode, a.default);",
+        "import * as a from \"node:punycode\"; console.log(a.encode, Reflect.ownKeys(a));",
+        "import { default as a } from \"node:punycode\"; console.log(a.encode);",
+        "let a = require(\"node:punycode\"); console.log(a.encode); a = console; console.log(a);",
+        "const a = require(\"node:punycode\"); console.log(a.encode); module.exports = a;",
+        "module.exports = require(\"node:punycode\");",
+        "console.log(require(\"node:punycode\"));",
+        "const a = console && require(\"node:punycode\"); console.log(a);",
+    ] {
+        assert!(
+            reaches_node_dgram(program, &[(LIBRARY, TWO_EXPORTS)]),
+            "{program}"
+        );
+    }
+    let handed_on = [
+        (LIBRARY, TWO_EXPORTS),
+        (
+            "b.js",
+            "import a from \"node:punycode\"; export const patch = f => f(a);",
+        ),
+    ];
+    let program = "import a from \"node:punycode\"; import { patch } from \"./b.js\";\n\
+                   patch(console.log); console.log(a.encode);";
+    assert!(reaches_node_dgram(program, &handed_on));
+}
+
+#[test]
 fn name_exported_again_reaches_no_other_export() {
     let library =
         format!("{DECODE}function encode() {{ return 1; }}\nexport default {{ encode, decode }};");
@@ -196,6 +314,17 @@ fn computed_load_in_a_file_that_is_left_out_finds_no_module() {
     };
     assert!(!reaches("used"));
     assert!(reaches("unused"));
+}
+
+#[test]
+fn load_of_an_unknown_name_finds_the_modules_behind_process() {
+    for program in [
+        "console.log(require(process.argv[2]));",
+        "console.log(process.getBuiltinModule(process.argv[2]));",
+    ] {
+        assert!(reaches_node_dgram(program, &[]), "{program}");
+    }
+    assert!(!reaches_node_dgram("console.log(process.argv[2]);", &[]));
 }
 
 #[test]

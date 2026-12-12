@@ -6,13 +6,12 @@ use crate::shell::yield_::Yield;
 
 const USAGE: &[u8] = b"usage: seq [-w] [-f format] [-s string] [-t string] [first [incr]] last\n";
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let fail = |message: &str| Builtin::fail(interp, cmd, format_args!("{message}\n"));
-    let mut args = Builtin::of(interp, cmd).args();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, mut args: &[Arg]) -> Yield {
+    let mut fail = |message: &str| Builtin::fail(interp, cmd, format_args!("{message}\n"));
     let mut separator: &[u8] = b"\n";
     let mut terminator: &[u8] = b"";
     while let [flag, rest @ ..] = args {
-        args = match (flag.get(), rest) {
+        args = match (&flag[..], rest) {
             (b"-s" | b"--separator", []) => return fail("option requires an argument -- s"),
             (b"-t" | b"--terminator", []) => return fail("option requires an argument -- t"),
             (b"-s" | b"--separator", [value, rest @ ..]) => {

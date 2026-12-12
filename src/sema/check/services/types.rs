@@ -1,5 +1,6 @@
 //! Queries about a type.
 
+use super::super::enclosing_declaration::Enclosing;
 use super::super::print;
 use super::*;
 
@@ -77,16 +78,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             TypeData::Synth(ref shape) => {
                 flags |= ObjectFlags::ANONYMOUS;
-                if shape.instantiation_expression.is_some() {
+                if shape.instantiation_expression().is_some() {
                     flags |= ObjectFlags::INSTANTIATION_EXPRESSION_TYPE;
                 }
-                if shape.is_object_rest_type {
+                if shape.is_object_rest_type() {
                     flags |= ObjectFlags::OBJECT_REST_TYPE;
                 }
                 if shape.is_js_literal {
                     flags |= ObjectFlags::JS_LITERAL;
                 }
-                if shape.single_signature_arguments.is_some() {
+                if shape.single_signature_arguments().is_some() {
                     flags |= ObjectFlags::SINGLE_SIGNATURE_TYPE;
                 }
                 if self.c.is_instantiating(shape.mapper) {
@@ -467,7 +468,10 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             .fold(0, |all, it| all | it.1);
         let enclosing = enclosing.and_then(|node| {
             let scope = self.scope_at(node)?;
-            let at = super::super::enclosing_declaration::Enclosing::at_scope(node.file, scope);
+            let at = Enclosing {
+                node: node.node,
+                ..Enclosing::at_scope(node.file, scope)
+            };
             Some((at, self.expr_of(node).unwrap_or(ExprId::NONE)))
         });
         print::to_valid_utf8(print::type_to_string_with(self.c, ty, enclosing, flags))

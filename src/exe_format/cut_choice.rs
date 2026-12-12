@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::cmp::Reverse;
 
 use crate::cut_model::{
@@ -30,7 +31,7 @@ pub(crate) fn choose_cuts(model: &CutModel, removable: &[RemovableBytes]) -> Cut
         .collect();
     let over_budget = match model.slot_costs {
         None => {
-            cuts.sort_by_key(|candidate| (Reverse(candidate.len()), candidate.start));
+            cuts.shared_sort_by_key(|candidate| (Reverse(candidate.len()), candidate.start));
             cuts.split_off(max_cuts.min(cuts.len()))
         }
         Some(_) => take_what_slots_pay_for(model, &mut cuts),
@@ -39,7 +40,7 @@ pub(crate) fn choose_cuts(model: &CutModel, removable: &[RemovableBytes]) -> Cut
         reason: UncutReason::BudgetSpent,
         bytes: over_budget.iter().map(|candidate| candidate.len()).sum(),
     });
-    cuts.sort_by_key(|cut| cut.start);
+    cuts.sort_by_number(|cut| cut.start);
     let fills = compute_fills(removable, &cuts);
     CutPlan { cuts, fills, uncut }
 }
@@ -56,7 +57,7 @@ fn take_what_slots_pay_for(model: &CutModel, cuts: &mut Vec<AddressRange>) -> Ve
         }
         slots > 0
     });
-    priced.sort_by(|(a, a_slots), (b, b_slots)| {
+    priced.shared_sort_by(|(a, a_slots), (b, b_slots)| {
         let bytes_for_a_slot =
             |cut: &AddressRange, other_slots: isize| u128::from(cut.len()) * other_slots as u128;
         (bytes_for_a_slot(b, *a_slots).cmp(&bytes_for_a_slot(a, *b_slots)))

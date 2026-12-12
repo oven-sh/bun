@@ -105,6 +105,16 @@ const packagesWithRootDirectories = (start: string) => {
   };
 };
 
+// `bun check` says that the import of "./unit" lacks its extension. Then the build's own errors in the file all count.
+const underNode16 = {
+  "unit.ts": `export const unit = 1;\n`,
+  "package.json": `{ "name": "under-node16", "type": "module" }\n`,
+  "tsconfig.json": JSON.stringify({
+    compilerOptions: { strict: true, module: "node16", target: "esnext", moduleResolution: "node16", noEmit: true },
+    files: ["main.ts"],
+  }),
+};
+
 const rows: Record<string, Row> = {
   "a function of the program where `typeof fetch` is wanted: Bun's declarations add a member to fetch": {
     files: {
@@ -466,6 +476,46 @@ console.log(Object.keys(faces).length, faces["\\u{1F600}"], new Faces()["\\u{1F6
     ),
     errors: [],
     stdout: "7:1\n",
+  },
+  "a constant that holds another's symbol as the key of a literal, in a file whose import lacks its extension": {
+    files: {
+      "main.ts": `import { unit } from "./unit";
+const kind = Symbol("kind");
+const alias = kind;
+const found = { [alias]: "by symbol" };
+function find(key: any) {
+  return found[key];
+}
+console.log(find(kind), unit);
+`,
+      ...underNode16,
+    },
+    errors: [],
+    stdout: "by symbol 1\n",
+  },
+  "callbacks for a function that makes a class in each call, in a file whose import lacks its extension": {
+    files: {
+      "main.ts": `import { unit } from "./unit";
+const makeShape = (name: string, area: (side: number) => number) => {
+  class Shape {
+    name = name;
+    constructor(readonly side: number) {}
+    area() {
+      return area(this.side);
+    }
+  }
+  return Shape;
+};
+const Square = makeShape("square", side => side * side);
+const Cross = makeShape("cross", function (side) {
+  return side * side * 5;
+});
+console.log(new Square(2).area() * unit, new Cross(2).name, new Cross(2).area() * unit);
+`,
+      ...underNode16,
+    },
+    errors: [],
+    stdout: "4 cross 20\n",
   },
 };
 

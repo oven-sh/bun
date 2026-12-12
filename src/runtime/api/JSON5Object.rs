@@ -51,7 +51,7 @@ pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
                 }
                 Err(json5::ExternalError::SyntaxError) => {
                     if !log.msgs.is_empty() {
-                        let first_msg = &log.msgs[0];
+                        let first_msg = &log.msgs.get_mut()[0];
                         return Err(global.throw_value(global.create_syntax_error_instance(
                             format_args!(
                                 "JSON5 Parse error: {}",

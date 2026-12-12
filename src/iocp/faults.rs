@@ -149,6 +149,7 @@ define_calls! {
         NtCancelIoFileEx(a b c)
         NtDeviceIoControlFile(a b c d e f g h i j)
         NtRemoveIoCompletionEx(a b c d e f)
+        NtSetInformationFile(a b c d e)
         NtSetIoCompletion(a b c d e)
         OpenThread(a b c)
         SetFileCompletionNotificationModes(a b)

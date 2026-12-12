@@ -4,6 +4,7 @@ mod settled;
 mod strings;
 mod values;
 
+use bun_sort::{SharedSort, SortByNumber};
 use std::cmp::Reverse;
 use std::rc::Rc;
 
@@ -137,12 +138,12 @@ fn find_evaluating_calls(hir: &File<'_>) -> Vec<EvaluatingCall> {
     if found.is_empty() {
         return Vec::new();
     }
-    found.sort_unstable();
+    found.shared_sort();
     let functions = (0..hir.fns.len() as u32).map(FnId);
     let with_end =
         functions.filter_map(|it| Some((start_of_code(hir, it), end_of_body(hir, it)?, it)));
     let mut ranges: Vec<(u32, u32, FnId)> = with_end.collect();
-    ranges.sort_unstable_by_key(|range| (range.0, Reverse(range.1)));
+    ranges.sort_by_number(|range| (range.0, Reverse(range.1)));
     let mut ranges = ranges.into_iter().peekable();
     let mut open: Vec<(u32, FnId)> = Vec::new();
     let calls = found.into_iter().map(|(pos, call, kind)| {
@@ -170,7 +171,7 @@ fn find_ranges_of_classes(hir: &File<'_>) -> Vec<(u32, u32)> {
         _ => None,
     });
     let mut ranges: Vec<(u32, u32)> = statements.chain(expressions).collect();
-    ranges.sort_unstable();
+    ranges.sort_numbers();
     ranges.dedup_by(|inner, outer| inner.1 <= outer.1);
     ranges
 }
@@ -496,7 +497,7 @@ fn append_texts<'s>(
     if texts.is_empty() {
         return TreeChange::Unchanged;
     }
-    texts.sort_by_key(|it| it.call);
+    texts.sort_by_number(|it| it.call);
     let mut file = FileBuilder::from_file(hir);
     let written_end = hir.written_text_end();
     let source = file.text.to_mut();

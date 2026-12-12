@@ -117,6 +117,26 @@ pub(super) fn collect_candidates(
     }
 }
 
+/// `const file = path.join(import.meta.dirname, "a.txt")`, `{ file: path.join(import.meta.dirname, "a.txt") }`: not what `collect_candidates` takes.
+pub(super) fn is_path_kept_for_later(inputs: &ScanInputs<'_, '_>, e: ExprId) -> bool {
+    let &ScanInputs { hir, bound, .. } = inputs;
+    let ExprKind::Call(call) = hir[e].kind else {
+        return false;
+    };
+    let is_kept = match bound.parent_of_expr(e) {
+        Parent::Expr(above) => {
+            matches!(hir[above].kind, ExprKind::Object(_) | ExprKind::Array(_))
+        }
+        // `exported_paths.rs` follows what is exported.
+        Parent::VarInit(_) => !is_handed_on(inputs, e),
+        Parent::None => false,
+        _ => true,
+    };
+    is_kept
+        && is_path_function(inputs, skip_to_called(hir, hir[call].callee))
+        && leads_to_own_folder(inputs, e, LONGEST_CHAIN)
+}
+
 fn is_own_path_name(name: Atom) -> bool {
     matches!(
         name,
@@ -369,11 +389,7 @@ fn find_receiver(inputs: &ScanInputs<'_, '_>, candidate: Candidate) -> Option<Ex
     }
     let mut e = candidate.operand;
     for _ in 0..LONGEST_CHAIN {
-        e = match bound.parent_of_expr(e) {
-            Parent::Expr(above) => above,
-            Parent::Prop(property) => bound.prop_owner[property.idx()],
-            _ => return None,
-        };
+        e = bound.parent_expr(e)?;
         match hir[e].kind {
             ExprKind::Call(call) | ExprKind::New(call) => return Some(hir[call].callee),
             ExprKind::Object(_)
@@ -477,6 +493,7 @@ fn comes_from_package(inputs: &ScanInputs<'_, '_>, e: ExprId, steps_left: usize)
     let passes = Passes {
         awaited_imports: true,
         wrappers: true,
+        variables_assigned_once: false,
     };
     if find_members_below_module(hir, bound, e, &find_constant, &is_package, passes).is_some() {
         return true;
@@ -564,6 +581,7 @@ fn names_function_of(inputs: &ScanInputs<'_, '_>, callee: ExprId, modules: &[&[u
     let passes = Passes {
         awaited_imports: true,
         wrappers: true,
+        variables_assigned_once: false,
     };
     find_members_below_module(hir, bound, callee, &find_constant, &is_module, passes).is_some()
 }

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -213,7 +214,7 @@ fn is_unsafe_for_oxlint<'a>(loop_node: Stmt<'a>, variable: Symbol<'a>, known: &m
             let assignments = known.assignments.entry(variable.key()).or_insert_with(|| {
                 let assignments = variable.references().filter(|it| it.is_write() && !it.is_init());
                 let mut starts: Vec<u32> = assignments.map(|it| it.ident().start()).collect();
-                starts.sort_unstable();
+                starts.sort_numbers();
                 starts
             });
             let first_in_loop = assignments.get(assignments.partition_point(|&it| it < whole.start));
@@ -299,7 +300,9 @@ fn check_in_loop<'a, R: Rule<State<'a> = Known<'a>>>(func: Func<'a>, dialect: Di
     let mut listed_names = FxHashSet::default();
     let names = unsafe_refs.iter().map(|it| it.name());
     let mut var_names = Vec::new();
-    for name in names.filter(|name| dialect == Dialect::TypeScript || listed_names.insert(*name)) {
+    // ESLint 8 lists a name once for each reference.
+    let repeats = dialect == Dialect::TypeScript || cx.language().eslint_major < 9;
+    for name in names.filter(|name| repeats || listed_names.insert(*name)) {
         let separator: &[u8] = if var_names.is_empty() { b"'" } else { b"', '" };
         var_names.extend_from_slice(separator);
         var_names.extend_from_slice(name.bytes());

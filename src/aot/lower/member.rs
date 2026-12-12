@@ -232,6 +232,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let Some(constant) = self.file.find_data_member_read(access) {
             return Some(self.emit_constant(constant));
         }
+        if let Some(value) = self.lower_data_member(access) {
+            return Some(value);
+        }
         let constant = self.file.find_enum_member_read(access)?;
         if let Some(member) = self.file.find_member_of_loaded_module(access) {
             self.check_member_root(member);

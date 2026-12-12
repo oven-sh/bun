@@ -23,7 +23,7 @@ export interface BuildScriptOutput {
   errors: string[];
   /**
    * `OUT_DIR` after the run: relative path → content hash. Part of the output so that a script generating
-   * *different* code changes output.json (defeating restat) and the package recompiles in the same build; files
+   * *different* code changes output.json and the package recompiles, whether or not rustc reports reading it; files
    * regenerated with identical content get their previous mtime back and disturb nothing.
    */
   outDirFiles: [string, string][];

@@ -31,9 +31,11 @@ use crate::program::{FileId, FileRole, Files, Sym};
 use crate::session::Arena;
 use crate::types::{EnumValue, SigId, TypeData, TypeId, tf};
 use crate::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::hash::Hash;
+use std::hint::cold_path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -246,8 +248,8 @@ impl Drop for Queries<'_, '_, '_> {
         self.c.ran_out_of_stack.set(self.had_run_out_of_stack);
         self.c.rechecked_exprs.clear();
         self.c.rechecked_members.clear();
-        self.c.rejected_expressions.clear();
-        self.c.work_trap = WORK_TRAP_DISARMED;
+        self.c.forget_rejected();
+        self.c.task.work_trap.set(WORK_TRAP_DISARMED);
     }
 }
 
@@ -282,8 +284,13 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     #[inline]
     fn forget_what_a_question_leaves(&mut self) {
-        self.c.rejected_expressions.clear();
-        self.c.work_trap = WORK_TRAP_DISARMED;
+        // Nothing has been rejected if the trap isn't set. This is called several times for each question.
+        if self.c.task.work_trap.get() != WORK_TRAP_DISARMED {
+            cold_path();
+            self.c.forget_rejected();
+            self.c.task.work_trap.set(WORK_TRAP_DISARMED);
+        }
+        debug_assert!(!self.c.has_rejected());
     }
 
     #[inline(never)]
@@ -508,7 +515,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.type_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.type_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -533,7 +540,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.object_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.object_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -552,7 +559,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) {
         if self.unstable_answers == unstable_answers {
             let row = self.kept.type_row(ty);
-            self.kept.type_to_change(row).identity = Some(identity);
+            self.kept.type_at(row).identity = Some(identity);
         }
     }
 
@@ -577,7 +584,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return false;
         }
         let row = self.kept.type_row(ty);
-        self.kept.type_to_change(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
+        self.kept.type_at(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
         true
     }
 
@@ -1785,7 +1792,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.unstable_answers == unstable_answers {
             match answer {
                 Ok(known) if !has_inferred_member => {
-                    self.kept.object_to_change(row).members = Some(known);
+                    self.kept.object_at(row).members = Some(known);
                 }
                 Ok(_) | Err(_) => drop(self.memo.members.insert(object_type, answer)),
             }
@@ -2029,7 +2036,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .iter()
             .map(|&side| self.c.recursion_identity_of_family(side));
         let mut families: SmallVec<[RecursionId; 2]> = families.collect();
-        families.sort_unstable();
+        families.sort_numbers();
         families.dedup();
         families
     }

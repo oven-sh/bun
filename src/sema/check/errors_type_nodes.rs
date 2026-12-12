@@ -1,9 +1,9 @@
 //! Type nodes, and indexed access types: 1257 1265 1266 2574 (tuple types), 1338 2838 (`infer`), 1354 (`readonly`),
-//! 2795 (`intrinsic`), 1021 1268 1337 (index signatures), 18016 (private names), 1176 (interfaces), 2848 (instantiation
+//! 2795 (`intrinsic`), 1268 1337 (index signatures), 18016 (private names), 1176 (interfaces), 2848 (instantiation
 //! expressions), 2536 4105 (`T[K]`), and 2514 for `T[-1]` through `type_from_node`.
 //!
 //! Mirrors `checkTupleType`, `checkInferType`, `checkTypeAliasDeclaration`, `checkPropertySignature`,
-//! `checkMethodDeclaration`, `checkIndexedAccessIndexType` and `checkExpressionWithTypeArguments` in TypeScript 7.0.2's
+//! `checkMethodDeclaration`, `checkIndexedAccessIndexType` and `checkExpressionWithTypeArguments` in TypeScript 7.1's
 //! checker.go, and `checkGrammarIndexSignatureParameters`, `checkGrammarInterfaceDeclaration` and
 //! `checkGrammarTypeOperatorNode` in its grammarchecks.go.
 //!
@@ -181,6 +181,14 @@ impl Checker<'_, '_> {
             let mut flags = tuple_element_flags(hir, elem);
             if flags.contains(ElemFlags::VARIADIC) {
                 let ty = self.type_from_node(file, elem.ty);
+                // `isArrayLikeType` compares a tuple with `anyReadonlyArrayType`.
+                let is_tuple = self.is_tuple(ty);
+                if is_tuple
+                    && let &[element] = self.type_arguments(ty)
+                    && (self.types().deferred(element)).is_some_and(|it| it.file == file)
+                {
+                    self.type_arguments(element);
+                }
                 if !self.is_array_like(ty) {
                     let start = hir.skip_trivia_of_node_at(elem.start);
                     self.error_at((file, start, self.end_of_tuple_elem(file, e)), 2574, &[]);
@@ -255,11 +263,16 @@ impl Checker<'_, '_> {
         }
         // An index signature's type is bound twice, so a declaration in it is listed twice.
         let decls = bound.symbol(symbol).decls;
-        if decls.first() != Some(&Decl::TypeParam(param)) || decls.iter().all(|d| *d == decls[0]) {
+        // `checkImportType` doesn't visit the type arguments.
+        let is_checked =
+            |d: &&Decl| (hir.find_ancestor_kind(hir.node(**d), Kind::ImportType)).is_none();
+        if decls.iter().find(is_checked) != Some(&Decl::TypeParam(param))
+            || decls.iter().all(|d| *d == decls[0])
+        {
             return;
         }
         // `areTypeParametersIdentical`
-        let target = self.type_param(file, param);
+        let target = self.declared_type_of_type_parameter(file, param);
         let Some(expected) = self.constraint_of_type_param(target) else {
             return;
         };
@@ -377,7 +390,7 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── members ─────────────────────────────
 
-    /// `checkGrammarIndexSignatureParameters`, starting at the check of the parameter's type: 1337 1268 1021.
+    /// `checkGrammarIndexSignatureParameters`, starting at the check of the parameter's type: 1337 1268.
     pub(super) fn check_grammar_index_signature_parameters(&mut self, file: FileId, m: MemberId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         if has_parse_diagnostics(hir) {
@@ -432,8 +445,6 @@ impl Checker<'_, '_> {
             || keys.is_never()
         {
             self.error_at(self.span_of_token(file, name), 1268, &[]);
-        } else if member.ty.is_none() {
-            self.error_at((file, member.start, member.loc.end), 1021, &[]);
         }
     }
 
@@ -573,7 +584,7 @@ impl Checker<'_, '_> {
     /// `checkIndexedAccessIndexType` for a deferred indexed access type `object[keys]`: the error code (4105 or 2536)
     /// if `keys` can't index `object`.
     pub(super) fn invalid_index_key_code(&mut self, object: TypeId, keys: TypeId) -> Option<u32> {
-        let object_keys = self.object_index_type(object);
+        let object_keys = self.keyof(object);
         let has_number_index = self.index_type_of_type(object, TypeId::NUMBER).is_some();
         let are_valid_keys = self.parts(keys).iter().all(|&key| {
             self.is_assignable(key, object_keys)
@@ -601,19 +612,5 @@ impl Checker<'_, '_> {
             }
         }
         Some(2536)
-    }
-
-    /// `objectIndexType` of `checkIndexedAccessIndexType`: "skip index type deferral on remapping mapped types"
-    fn object_index_type(&mut self, object: TypeId) -> TypeId {
-        if self.is_generic_mapped_type(object)
-            && let Some(name_type) = self.mapped_name_type(object)
-        {
-            // `MappedTypeNameTypeKindRemapping`
-            let param = self.mapped_type_param(object);
-            if !self.is_assignable(name_type, param) {
-                return self.get_index_type_for_mapped_type(object, IndexFlags::empty());
-            }
-        }
-        self.keyof(object)
     }
 }

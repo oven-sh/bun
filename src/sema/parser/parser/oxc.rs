@@ -2265,7 +2265,7 @@ impl NeededChecks {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if this module's errors are enabled.
     #[inline(always)]
     pub(super) fn reports_like_oxc(&self) -> bool {

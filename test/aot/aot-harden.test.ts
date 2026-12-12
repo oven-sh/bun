@@ -65,8 +65,10 @@ const stopAtWhatIsVouchedFor = (place: string) =>
   new RegExp(`^bun: internal AOT error: redundancy elimination check failed at \\S+:${place}:\\d+`, "m");
 // A helper of the compiler has no file, so the report names the helper alone.
 const stopInSpreadHelper = /^bun: internal AOT error: redundancy elimination check failed in (max|min)OfList$/m;
-const stopInSortAt = (words: string) =>
-  stopAtWhatIsVouchedFor(String(linesOfSort.findIndex(line => line.includes(words)) + 1));
+const stopInSortAt = (words: string) => {
+  const places = linesOfSort.flatMap((line, index) => (line.includes(words) ? [index + 1] : []));
+  return stopAtWhatIsVouchedFor(`(?:${places.join("|")})`);
+};
 const underAComparator = (list: string) => `let calls = 0;
 const list: (number | undefined)[] = ${list};
 list.sort((a, b) => (calls++, (a as number) - (b as number)));

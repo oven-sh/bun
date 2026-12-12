@@ -597,7 +597,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         }
     };
 
-    index_sort::sort_vec_by(&mut kept, |(a, _), (b, _)| {
+    index_sort::sort_slice_by(&mut kept, |(a, _), (b, _)| {
         order_by_name_then_version(lockfile, *a, *b)
     });
     let kept: Vec<Box<[u8]>> = kept
@@ -666,7 +666,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
             let mut from: Vec<u8> = Vec::new();
             let _ = write!(from, "{}", from_version.fmt(buf));
             let mut survivors: Vec<PackageID> = moved_to.clone();
-            index_sort::sort_vec_by(&mut survivors, |&a, &b| {
+            index_sort::sort_slice_by(&mut survivors, |&a, &b| {
                 pkg_res[a as usize]
                     .npm()
                     .version
@@ -789,7 +789,7 @@ pub fn dedupe_before_install(
         }
         LoadResult::Err(cause) => {
             if !quiet {
-                cause.report(manager.log_mut());
+                cause.report(manager.log);
             }
             Global::exit(1);
         }
@@ -817,7 +817,7 @@ pub fn dedupe_before_install(
 
 fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Result<bool> {
     let quiet = manager.options.log_level == LogLevel::Silent;
-    let log = manager.log_mut();
+    let log = manager.log;
     let path: &[u8] = manager.root_package_json_path.as_bytes();
     let (source, json) =
         match manager

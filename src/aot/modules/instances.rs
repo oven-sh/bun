@@ -2,6 +2,7 @@ use bun_sema::atom::Atom;
 use bun_sema::bind::SymbolId;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::FileId;
+use bun_sort::SortByNumber;
 
 use super::graph::{ModuleGraph, StoredSiteAnswer};
 use super::interop::ImportPhase;
@@ -119,7 +120,7 @@ impl ModuleGraph {
             is_declared_here.then_some(variable.id)
         });
         let mut exports: Vec<SymbolId> = own_variables.collect();
-        exports.sort_unstable();
+        exports.sort_numbers();
         exports.dedup();
         let requests = self.requests_of(ModuleRef::File(file)).iter();
         let imported = requests
@@ -137,7 +138,7 @@ impl ModuleGraph {
             }
         });
         let mut targets: Vec<FileId> = targets.collect();
-        targets.sort_unstable();
+        targets.sort_numbers();
         targets.dedup();
         let may_hold_mock =
             |target: &FileId| *target != file && self.holds_mock_in_variable(*target);

@@ -56,7 +56,7 @@ fn is_class_member_modifier(token: T) -> bool {
     )
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseClassDeclaration`
     pub(crate) fn class_declaration(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
         // For `default class {}` without `export`, `default` is only recorded in the modifiers.
@@ -123,9 +123,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn decorated_expression(&mut self) -> ExprId {
         let start = self.pos();
         let base = self.s.modifiers.len();
-        let flags = self.modifiers(ModifiersOf::Declaration);
+        let flags = match self.recovers() {
+            true => match self.modifiers_or_missing_identifier(base) {
+                Ok(flags) => flags,
+                Err(missing) => return missing,
+            },
+            false => self.modifiers(ModifiersOf::Declaration),
+        };
         if self.token() != T::Class {
-            return self.missing_declaration_expression(start, base);
+            self.fail();
+            return ExprId::NONE;
         }
         let keyword = self.pos();
         let class = self.class((start, keyword), base, flags & Flags::ABSTRACT);
@@ -135,15 +142,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.finish_expr(ExprKind::Class(class), keyword)
     }
 
-    /// The end of `parseDecoratedExpression` when the token isn't `class`: creates a `MissingDeclaration` at the `@` at
-    /// `start`, with the modifiers on the stack from `base` on.
-    #[cold]
+    /// The modifiers of `parseDecoratedExpression`, with recovery. They're on the stack from `base` on. `Err`: no
+    /// `class` follows them. Then the tree has nothing of them, only a missing identifier behind them
+    /// (`createMissingIdentifier`). Kept out of line so that the checkpoint isn't on the stack while the class is
+    /// parsed.
     #[inline(never)]
-    #[track_caller]
-    fn missing_declaration_expression(&mut self, start: u32, base: usize) -> ExprId {
-        if !self.recovers() {
-            self.fail();
-            return ExprId::NONE;
+    fn modifiers_or_missing_identifier(&mut self, base: usize) -> Result<Flags, ExprId> {
+        let before = self.checkpoint();
+        let flags = self.modifiers(ModifiersOf::Declaration);
+        if self.token() == T::Class {
+            return Ok(flags);
         }
         let end = self.full_start();
         let at = match self.is_for_oxc() {
@@ -151,8 +159,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             false => (end, Diagnostic::NO_LENGTH),
         };
         self.error(1109, at, &[]);
-        self.note_stray_decorators(base, end);
-        self.add_expr(ExprKind::Missing, start, start)
+        self.s.modifiers.truncate(base);
+        self.discard_syntax(&before);
+        Err(self.add_expr(ExprKind::Missing, end, end))
     }
 
     /// `parseTypeArguments`, at the `<`, for an `extends` element that isn't the base class. The tree has nowhere to
@@ -337,6 +346,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return ClassId::NONE;
         }
         let text_start = self.pos();
+        let saved_await_identifier = self.has_await_identifier;
         self.next();
         let outer = self.enter_context(ctx::STRICT, 0);
         // `GetContainingClass`: a class also contains its heritage clauses.
@@ -360,10 +370,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let empty_list = less_than.filter(|_| type_params.is_empty());
         let empty_list = empty_list.map(|less_than| (less_than, self.prev_end()));
-        // TypeScript parses the rest of an exported class in the await context even on the first parse.
+        // TypeScript parses the rest of an exported class that isn't in a block in the await context even on the first
+        // parse.
         let saved_names_context = self.names_are_in_await_context;
+        let blocks =
+            1 << ListKind::BlockStatements as u32 | 1 << ListKind::SwitchClauseStatements as u32;
         self.names_are_in_await_context |=
-            flags.contains(Flags::EXPORT) && !self.options.dialect.oxc;
+            flags.contains(Flags::EXPORT) && self.lists & blocks == 0 && !self.options.dialect.oxc;
+        if !self.first_parse_is_off() && flags.contains(Flags::EXPORT) && self.lists & blocks == 0 {
+            self.context |= ctx::AWAIT;
+        }
         let heritage = self.class_heritage();
         // `checkGrammarClassLikeDeclaration`, which checks the heritage clauses first. For every other kind of
         // declaration, the checker finds an empty type parameter list in the text.
@@ -404,6 +420,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.expect(T::CloseBrace);
         }
         self.names_are_in_await_context = saved_names_context;
+        if !self.first_parse_is_off() && flags.contains(Flags::AMBIENT) {
+            self.has_await_identifier = saved_await_identifier;
+        }
         self.context = outer;
         self.class_depth -= 1;
         if std::mem::replace(&mut self.has_odd_members, has_odd_members) {
@@ -642,9 +661,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         key = declared_key(key, name_token, is_default);
         flags |= member_name_flags(name_token, name_kind, key);
         // Neither `tryParseConstructorDeclaration` nor a property with a missing name looks for a `?`.
+        // `parseAccessorDeclaration` doesn't either.
         let mut question = None;
         if self.token() == T::Question
             && has_name
+            && (kind == MemberKind::Property
+                || self.options.compiles
+                || self.is_ecmascript
+                || self.is_for_oxc())
             && !(self.recovers() && is_keyword && kind == MemberKind::Property && !is_generator)
         {
             question = Some(self.pos());

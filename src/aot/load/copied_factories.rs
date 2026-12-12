@@ -14,6 +14,7 @@ use bun_sema::hir::{
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -164,7 +165,7 @@ impl Finder<'_, '_> {
             let mut all: Vec<(u32, u32)> = expressions
                 .map(|(index, it)| (it.pos, index as u32))
                 .collect();
-            all.sort_unstable();
+            all.sort_numbers();
             all
         });
         let first = all.partition_point(|it| it.0 < start);
@@ -260,7 +261,7 @@ impl Finder<'_, '_> {
 
     fn find_literals(&self, it: &CalledFactory) -> FxHashMap<ExprId, ExprId> {
         let (hir, bound) = (self.hir, self.bound);
-        let mut values: FxHashMap<SymbolId, ExprId> = FxHashMap::default();
+        let mut values: FxHashMap<SymbolId, (ExprId, u32)> = FxHashMap::default();
         let arguments = hir.ids(hir[it.call].args);
         for (param, argument) in hir[it.factory].params.iter().zip(arguments) {
             let argument: ExprId = argument;
@@ -274,7 +275,7 @@ impl Finder<'_, '_> {
                 && let Some(symbol) = bound.declared_symbol(Decl::Param(pat)).some()
                 && bound.is_stable_binding(symbol)
             {
-                values.insert(symbol, argument);
+                values.insert(symbol, (argument, hir[pat].pos));
             }
         }
         let Some((start, end)) = find_text(hir, bound, it.factory) else {
@@ -285,7 +286,9 @@ impl Finder<'_, '_> {
         }
         let literal_at = |read: ExprId| match (hir[read].kind, bound.binding(read)) {
             (ExprKind::Ident(_), Binding::Symbol(symbol)) if self.can_be_literal(read) => {
-                Some((read, *values.get(&symbol)?))
+                let &(literal, declared_at) = values.get(&symbol)?;
+                // The default of an earlier parameter may read it in its dead zone.
+                (hir[read].pos > declared_at).then_some((read, literal))
             }
             _ => None,
         };
@@ -824,7 +827,7 @@ fn find_called_factories<'s>(
     for stored in factories.values_mut().filter(|stored| stored.len() > 1) {
         let named = named.get_or_insert_with(|| finder.find_named_symbols());
         stored.retain(|&mut factory| !finder.is_in_unnamed_function(factory, named));
-        stored.sort_unstable_by_key(|&factory| hir[factory].start);
+        stored.sort_by_number(|&factory| hir[factory].start);
     }
     if factories.is_empty() {
         return Vec::new();

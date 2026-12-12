@@ -1,5 +1,6 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::imports::RequestedImport;
@@ -118,7 +119,7 @@ impl PlacesOfStars {
             false => &[],
         };
         let mut places = [&self.asked_for_every_name[..], for_name, mocked].concat();
-        places.sort_unstable();
+        places.sort_numbers();
         places.dedup();
         places
     }

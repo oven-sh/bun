@@ -101,7 +101,8 @@ fn link_successfully(files: &[(&str, &str)]) -> LinkedProgram {
 }
 
 fn has_message(log: &Log, kind: Kind, prefix: &str) -> bool {
-    let mut messages = log.msgs.iter().filter(|message| message.kind == kind);
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let mut messages = msgs.iter().filter(|message| message.kind == kind);
     messages.any(|message| message.data.text.starts_with(prefix.as_bytes()))
 }
 
@@ -315,11 +316,11 @@ fn only_an_executable_refuses_a_store_to_an_import() {
     let mut project = TestProject::new(&files, &default_settings());
     let (result, log) = link_project(&project, &WithoutServices);
     expect_success(result, &log);
-    assert_eq!(log.errors, 0);
+    assert_eq!(log.errors.get(), 0);
     project.builds_executable = true;
     let (result, log) = link_project(&project, &WithoutServices);
     assert_eq!(expect_failure(result).stage, Stage::Lower);
-    assert_eq!(log.errors, 4);
+    assert_eq!(log.errors.get(), 4);
     assert!(has_code(&log, Kind::Err, 2632));
 }
 
@@ -418,11 +419,11 @@ fn type_error_stops_the_build_of_typescript_alone() {
     let typed = "const x: number = \"a\";\nconsole.log(x);";
     let (result, log) = link_files(&[("a.ts", typed)]);
     assert_eq!(expect_failure(result).stage, Stage::Lower);
-    assert_eq!(log.errors, 1);
+    assert_eq!(log.errors.get(), 1);
     let annotated = "/** @type {number} */\nconst x = \"a\";\nconsole.log(x);";
     let (result, log) = link_files(&[("a.js", annotated)]);
     expect_success(result, &log);
-    assert_eq!(log.errors, 0);
+    assert_eq!(log.errors.get(), 0);
 }
 
 #[test]
@@ -430,14 +431,14 @@ fn reports_all_stage_errors() {
     let text = "again: {\n  again: {}\n}\nmore: {\n  more: {}\n}\n";
     let (result, log) = link_files(&[("a.ts", text)]);
     assert_eq!(expect_failure(result).stage, Stage::Lower);
-    assert_eq!(log.errors, 2);
+    assert_eq!(log.errors.get(), 2);
 }
 
 #[test]
 fn successful_build_logs_warnings() {
     let (result, log) = link_files(&[("a.js", "try {\n  require(\"./nope\");\n} catch {}")]);
     expect_success(result, &log);
-    assert_eq!(log.errors, 0);
+    assert_eq!(log.errors.get(), 0);
     assert!(has_code(&log, Kind::Warn, Code::ModuleNotFound.number()));
 }
 
@@ -464,7 +465,7 @@ fn failed_import_statement_ships_nothing() {
     ];
     let (result, log) = link_files(&files);
     assert_eq!(expect_failure(result).stage, Stage::BindModules);
-    assert_eq!(log.errors, 1);
+    assert_eq!(log.errors.get(), 1);
     assert!(has_code(&log, Kind::Err, Code::ModuleNotFound.number()));
     assert!(has_code(&log, Kind::Warn, Code::ModuleNotFound.number()));
 }
@@ -944,7 +945,8 @@ fn plugin_that_answers_code_for_a_file_asset_fails_the_build() {
     let (result, log) = link_project(&project, &AssetPlugin { answers_with });
     assert!(!expect_failure(result).is_internal_error);
     let prefix = format!("TS{}: ", Code::UnsupportedOption.number());
-    let mut errors = log.msgs.iter().filter(|message| message.kind == Kind::Err);
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let mut errors = msgs.iter().filter(|message| message.kind == Kind::Err);
     let names_the_asset = errors.any(|message| {
         let text = &message.data.text;
         text.starts_with(prefix.as_bytes()) && text.contains_str("logo.png")
@@ -1439,7 +1441,7 @@ fn test_file_with_syntax_error_yields_a_program() {
     project.aot.runs_in_place = true;
     let (result, log) = link_project(&project, &WithoutServices);
     let program = expect_success(result, &log).program;
-    assert_eq!(log.errors, 0, "{}", describe_messages(&log));
+    assert_eq!(log.errors.get(), 0, "{}", describe_messages(&log));
     let print_body = |module: ModuleId| {
         let body = program.modules[module.index()].body;
         let body = body.expect("a test file has a body");

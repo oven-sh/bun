@@ -96,7 +96,7 @@ pub(crate) fn time_since_start(timestamp: i128) -> Duration {
 }
 
 pub(super) fn print_outcome(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     outcome: CompileOutcome,
     outfile: &[u8],
     finished: i128,

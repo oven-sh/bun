@@ -212,6 +212,15 @@ impl TextDecoder {
         Ok(decoded)
     }
 
+    /// All of `bytes`, as with `fatal` and `ignoreBOM`. On any thread.
+    pub(crate) fn decode_strictly(
+        encoding: EncodingLabel,
+        bytes: &[u8],
+    ) -> Result<Vec<u16>, strings::ToUTF16Error> {
+        let mut decoder = encoding.encoding_rs().new_decoder_without_bom_handling();
+        Self::decode_with_encoding_rs::<true>(true, &mut decoder, bytes)
+    }
+
     /// Not thrown here: to throw can run a debugger's JavaScript, which can reach the decoder.
     #[cold]
     fn invalid_data<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Error<'a> {
@@ -565,29 +574,21 @@ pub(crate) extern "C" fn TextDecoder__destroyForStream(this: Option<Box<TextDeco
 }
 
 /// The TextDecoderStream transform/flush step. `stream = true` for a mid-
-/// stream chunk, `false` for the final flush. `input` may be null iff
-/// `input_len == 0`. Returns a JSString on success, or `JSValue::zero` with
+/// stream chunk, `false` for the final flush. Returns a JSString on success, or `JSValue::zero` with
 /// the exception pending on `global`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn TextDecoder__decodeForStream(
-    this: *mut TextDecoder,
+/// SAFETY: only the transform or flush algorithm of the stream that owns `this` calls it.
+// HOST_EXPORT(TextDecoder__decodeForStream, c)
+pub(crate) unsafe fn decode_for_stream(
+    this: *mut crate::webcore::TextDecoder,
     global: &JSGlobalObject,
-    input: *const u8,
-    input_len: usize,
+    input: &[u8],
     stream: bool,
 ) -> JSValue {
-    let slice = if input.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the caller passes a BufferSource's bytes; `slice` does not
-        // escape this call.
-        unsafe { core::slice::from_raw_parts(input, input_len) }
-    };
     // SAFETY: the stream's transform or flush algorithm called this with no `JsScope` borrowed, and holds the cell of `this`.
     unsafe {
         JsScope::with(global.as_mut_ptr(), |cx| {
             (*this)
-                .decode_chunk(&cx.heap, slice, stream)
+                .decode_chunk(&cx.heap, input, stream)
                 .map(JsLocal::to_js)
                 .map_err(|error| error.into_js_error(global))
         })

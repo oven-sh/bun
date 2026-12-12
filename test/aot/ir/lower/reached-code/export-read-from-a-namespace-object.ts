@@ -5,5 +5,6 @@
 import * as functions from "./imports/two-functions";
 
 export function read(): () => number {
-  return functions.used;
+  const object = functions;
+  return object.used;
 }

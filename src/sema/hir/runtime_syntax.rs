@@ -1,6 +1,6 @@
 use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
-    MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
+    Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
     PatKind, PatPropId, Prop, PropId, PropKey, PropKind, Span, Stmt, StmtId, StmtKind, Storage,
     VarDeclId, has_body, is_nested_namespace,
 };
@@ -61,7 +61,7 @@ impl<S: Storage> FileIn<S> {
         statements: IdList<StmtId>,
     ) -> impl Iterator<Item = (StmtId, Atom)> + '_ {
         self.ids(statements).filter_map(|stmt| {
-            match self.stmts.get(stmt.idx()).map(|statement| statement.kind) {
+            match self.stmts.item(stmt.idx()).map(|statement| statement.kind) {
                 Some(StmtKind::Directive { raw, .. }) => Some((stmt, raw)),
                 _ => None,
             }
@@ -84,7 +84,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn is_erased_statement(&self, stmt: StmtId) -> bool {
-        let Some(statement) = self.stmts.get(stmt.idx()) else {
+        let Some(statement) = self.stmts.item(stmt.idx()) else {
             return false;
         };
         match statement.kind {
@@ -131,13 +131,13 @@ impl<S: Storage> FileIn<S> {
             kind: StmtKind::Expr(written) | StmtKind::Directive { expr: written, .. },
             start,
             ..
-        }) = self.stmts.get(statement.idx())
+        }) = self.stmts.item(statement.idx())
         else {
             return false;
         };
         let text = self.skip_type_assertions(written);
         let not_directive = ExprFlags::PARENTHESIZED | ExprFlags::TEMPLATE_LITERAL;
-        match self.exprs.get(text.idx()) {
+        match self.exprs.item(text.idx()) {
             Some(&Expr {
                 kind: ExprKind::String(value),
                 pos,
@@ -152,7 +152,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     fn is_kept_in_namespace(&self, statement: StmtId) -> bool {
-        let Some(kind) = self.stmts.get(statement.idx()).map(|it| it.kind) else {
+        let Some(kind) = self.stmts.item(statement.idx()).map(|it| it.kind) else {
             return true;
         };
         let is_member =
@@ -260,8 +260,9 @@ pub fn has_runtime_member(hir: &File, member: MemberId) -> bool {
     let is_declaration_only = node.flags.intersects(Flags::AMBIENT | Flags::ABSTRACT);
     match node.kind {
         MemberKind::Property => {
-            let is_field = !node.flags.contains(Flags::ACCESSOR);
-            !is_declaration_only || (is_field && has_decorator(hir, node.modifiers))
+            let is_public_field =
+                !node.flags.contains(Flags::ACCESSOR) && !matches!(node.key, PropKey::Private(_));
+            !is_declaration_only || (is_public_field && has_decorator(hir, node.modifiers))
         }
         MemberKind::StaticBlock => !is_declaration_only,
         MemberKind::Method | MemberKind::Getter | MemberKind::Setter | MemberKind::Constructor => {

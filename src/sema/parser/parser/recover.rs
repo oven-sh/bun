@@ -5,7 +5,7 @@
 //! Only with `Options::recovers`. Without it the first error ends the file, or the current
 //! speculative parse, so a text without errors only pays for one flag test per list.
 
-use super::{Checkpoint, Parser, ctx};
+use super::{Checkpoint, FirstParseStage, Parser, ctx};
 use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
@@ -42,7 +42,6 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"from",
     b"function",
     b"get",
-    b"immediate",
     b"implements",
     b"import",
     b"infer",
@@ -70,6 +69,7 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"return",
     b"satisfies",
     b"set",
+    b"source",
     b"static",
     b"string",
     b"super",
@@ -204,7 +204,7 @@ pub(super) fn oxc_token_name(token: T, text: &[u8]) -> Vec<u8> {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseErrorAtRange`. Without recovery: `fail`.
     #[cold]
     #[inline(never)]
@@ -243,10 +243,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[cold]
     #[inline(never)]
     pub(crate) fn top_level_statement(&mut self) -> StmtId {
+        match self.first_parse.stage {
+            FirstParseStage::Off => {}
+            FirstParseStage::Recorded => return self.statement_of_first_parse(),
+            FirstParseStage::Reparsed => return self.statement_beside_first_parse(),
+        }
         (self.has_await_in_name, self.has_await_identifier) = (false, false);
         let before = self.checkpoint();
         let had_plain_await = self.has_plain_top_level_await;
         let reparsed_rest = self.reparses_rest_of_file;
+        self.used_list_of_file = false;
+        self.not_arrows.clear();
+        // A script isn't reparsed: `file_of` parses it without the await context.
+        self.is_reparse_possible = self.has_context(ctx::AWAIT) && !self.options.dialect.oxc;
         let statement = self.statement();
         if self.has_await_identifier
             && self.options.is_module_or_script
@@ -257,14 +266,217 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         {
             return statement;
         }
-        if !(self.has_await_in_name && self.has_await_identifier) || self.has_failed() {
+        let is_different_in_reparse =
+            self.has_await_in_name || self.used_list_of_file && self.is_reparse_possible;
+        if !(is_different_in_reparse && self.has_await_identifier) || self.has_failed() {
             return statement;
         }
         self.rollback(&before);
-        self.names_are_in_await_context = true;
+        self.is_in_reparse = self.is_reparse_possible;
+        self.recovery_hit_await = false;
+        self.names_are_in_await_context = self.has_await_in_name;
         let statement = self.statement();
-        self.names_are_in_await_context = false;
+        (self.is_in_reparse, self.names_are_in_await_context) = (false, false);
+        self.has_top_level_await |= self.is_reparse_possible;
         statement
+    }
+
+    /// `parseToplevelStatement`
+    fn statement_of_first_parse(&mut self) -> StmtId {
+        (self.has_await_identifier, self.names_are_in_await_context) = (false, true);
+        let start = self.full_start();
+        let statement = self.statement();
+        let index = self.first_parse.statements.len();
+        self.first_parse.statements.push((start, self.prev_end()));
+        if self.has_await_identifier {
+            match self.first_parse.spans.last_mut() {
+                Some(span) if span.1 == index => span.1 = index + 1,
+                _ => self.first_parse.spans.push((index, index + 1)),
+            }
+        }
+        statement
+    }
+
+    /// What `parse` reads doesn't change `statementHasAwaitIdentifier`.
+    #[inline(always)]
+    pub(crate) fn outside_await_names<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.has_await_identifier;
+        let parsed = parse(self);
+        if !self.first_parse_is_off() {
+            self.has_await_identifier = saved;
+        }
+        parsed
+    }
+
+    /// Moves to the next statement of the first parse or of `reparseTopLevelAwait`. Returns false at the end.
+    fn move_beside_first_parse(&mut self) -> bool {
+        if self.first_parse.is_in_span {
+            return self.token() != T::Eof;
+        }
+        let first = &self.first_parse;
+        let Some(&(start, _)) = first.statements.get(first.after) else {
+            self.skip_to(self.f.source_len);
+            return false;
+        };
+        let span = first.spans.get(first.next);
+        if let Some(&(_, after)) = span.filter(|it| it.0 == first.after) {
+            self.enter_span(start, after);
+        } else if start != self.full_start() {
+            self.skip_to(start);
+            self.f.after_skipped.push(self.pos());
+        }
+        true
+    }
+
+    /// The span starts at `start`, and `after` is the index of the statement behind it.
+    fn enter_span(&mut self, start: u32, after: usize) {
+        let first = &self.first_parse;
+        let copied = first.errors_from(first.statements.get(first.copied).map(|it| it.0));
+        let copied = copied.iter().take_while(|it| it.start < start);
+        self.f.diagnostics.extend(copied.cloned());
+        self.skip_to(start);
+        (self.first_parse.after, self.first_parse.is_in_span) = (after, true);
+    }
+
+    /// Moves to the token whose full start is `pos`. The first parse skipped the tokens up to it, but not the directives
+    /// in the comments between them.
+    fn skip_to(&mut self, pos: u32) {
+        while self.full_start() < pos && self.token() != T::Eof {
+            self.next();
+        }
+        self.lx.take_errors();
+        self.lx.seek(pos);
+    }
+
+    fn leave_span(&mut self) {
+        let first = &mut self.first_parse;
+        first.is_in_span = false;
+        first.next += 1;
+        first.copied = first.after;
+        self.take_scanner_errors();
+    }
+
+    /// A statement of the first parse, or one of `reparseTopLevelAwait`
+    fn statement_beside_first_parse(&mut self) -> StmtId {
+        (self.is_reparse_possible, self.names_are_in_await_context) = (false, true);
+        if !self.first_parse.is_in_span {
+            let errors = self.f.diagnostics.len();
+            let saved = self.enter_context(0, ctx::AWAIT);
+            let statement = self.statement();
+            self.context = saved;
+            self.take_scanner_errors();
+            let others = self
+                .f
+                .diagnostics
+                .split_off(errors.min(self.f.diagnostics.len()));
+            let is_other = |it: &Diagnostic| it.kind != DiagnosticKind::Parse;
+            self.f
+                .diagnostics
+                .extend(others.into_iter().filter(is_other));
+            self.first_parse.after += 1;
+            return statement;
+        }
+        self.reparsed_statement()
+    }
+
+    fn reparsed_statement(&mut self) -> StmtId {
+        let start = self.full_start();
+        (self.is_in_reparse, self.recovery_hit_await) = (true, false);
+        let statement = self.statement();
+        (self.is_in_reparse, self.reparses_rest_of_file) = (false, false);
+        self.has_top_level_await = true;
+        let end = self.prev_end();
+        if end == start {
+            self.next();
+        }
+        let first = &mut self.first_parse;
+        if first.after < first.statements.len() {
+            let last = first.statements.get(first.after - 1).map_or(0, |it| it.1);
+            if end == last {
+                self.leave_span();
+            } else if end > last {
+                // This read a part of the next statement.
+                first.next += 1;
+                let next = first.spans.get(first.next);
+                first.after = next.map_or(first.statements.len(), |it| it.1);
+            }
+        }
+        statement
+    }
+
+    /// The reparse of a span that read all the rest doesn't end `reparseTopLevelAwait`: spans that it read a part of
+    /// are reparsed again. Their statements are in the tree already.
+    fn reparse_spans_behind_end(&mut self) {
+        if !self.first_parse.is_in_span {
+            return;
+        }
+        self.leave_span();
+        while let Some(&(index, after)) = self.first_parse.spans.get(self.first_parse.next) {
+            let Some(&(start, _)) = self.first_parse.statements.get(index) else {
+                break;
+            };
+            let before = self.checkpoint();
+            self.enter_span(start, after);
+            while self.first_parse.is_in_span && self.token() != T::Eof && !self.has_failed() {
+                self.reparsed_statement();
+            }
+            if self.first_parse.is_in_span {
+                self.leave_span();
+            }
+            self.s.truncate(&before.stacks);
+            self.discard_nodes(&before);
+        }
+        self.lx.seek(self.f.source_len);
+    }
+
+    /// `SortAndDeduplicateDiagnostics`, after the sort: an error of the first parse can also be one of the reparse.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drop_errors_of_both_parses(&mut self) {
+        let errors = std::mem::take(&mut self.f.diagnostics);
+        for error in errors {
+            let at = (error.start, error.code);
+            let beside =
+                (self.f.diagnostics.iter().rev()).take_while(|it| (it.start, it.code) == at);
+            let is_same = |it: &Diagnostic| {
+                (it.kind, it.end, &it.args) == (error.kind, error.end, &error.args)
+            };
+            if !beside.into_iter().any(is_same) {
+                self.f.diagnostics.push(error);
+            }
+        }
+    }
+
+    /// Call after the last statement.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn end_parse_of_file(&mut self) {
+        match self.first_parse.stage {
+            FirstParseStage::Off => {}
+            FirstParseStage::Recorded => {
+                self.take_scanner_errors();
+                let is_parse_error = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
+                let errors = self.f.diagnostics.iter().filter(is_parse_error);
+                self.first_parse.errors = errors.cloned().collect();
+                let starts = self.first_parse.errors.iter().map(|it| it.start);
+                let largest = starts.scan(0, |largest, it| {
+                    *largest = it.max(*largest);
+                    Some(*largest)
+                });
+                self.first_parse.largest_starts = largest.collect();
+            }
+            FirstParseStage::Reparsed => {
+                self.take_scanner_errors();
+                self.reparse_spans_behind_end();
+                let first = &self.first_parse;
+                let rest = first.copied;
+                let copied = match first.spans.is_empty() {
+                    true => &first.errors,
+                    false => first.errors_from(first.statements.get(rest).map(|it| it.0)),
+                };
+                self.f.diagnostics.extend_from_slice(copied);
+            }
+        }
     }
 
     /// Call after `statement`, which starts at `before` and has an `await` that could be a name, in a file that could
@@ -622,6 +834,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(never)]
     fn skip_to_element(&mut self, kind: ListKind) -> bool {
         if kind == ListKind::SourceElements {
+            if self.first_parse.stage == FirstParseStage::Reparsed {
+                return self.move_beside_first_parse();
+            }
             // `reparseTopLevelAwait`'s loop calls `parseStatement` at any token, and skips a token
             // if that consumed nothing.
             if self.reparses_rest_of_file {
@@ -729,7 +944,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// ends the list. Returns true if the list ends because an enclosing list can use the token.
     fn abort_list_or_skip(&mut self, kind: ListKind) -> bool {
         self.parsing_context_error(kind);
-        if self.is_in_some_parsing_context() {
+        if self.is_in_some_parsing_context(kind) {
             return true;
         }
         self.next();
@@ -737,26 +952,47 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         false
     }
 
-    /// `isInSomeParsingContext`
-    fn is_in_some_parsing_context(&mut self) -> bool {
+    /// `isInSomeParsingContext`, at a token that doesn't start an element of the `kind` list.
+    fn is_in_some_parsing_context(&mut self, kind: ListKind) -> bool {
         let mut open = self.lists;
-        // `reparseTopLevelAwait` reparses a top-level statement that has an `await`, and no
-        // statement list is open during that reparse.
+        // `reparseTopLevelAwait` reparses a top-level statement that has an `await` as a name, and
+        // no statement list is open during that reparse. The first parse used this one as a name
+        // if a name starts an element.
         if self.token() == T::Await
+            && self.first_parse.is_off()
             && self.has_context(ctx::TOP_LEVEL)
             && self.has_context(ctx::AWAIT)
         {
-            self.note_await();
-            self.has_await_identifier = true;
-            self.recovery_hit_await = true;
+            let saved = self.enter_context(0, ctx::AWAIT);
+            let was_element = self.is_list_element(kind, false);
+            self.context = saved;
+            if was_element || self.options.dialect.oxc {
+                self.note_await();
+                self.has_await_identifier = true;
+                self.recovery_hit_await = true;
+            }
         }
-        if self.has_await_in_statement {
+        let is_closed = match self.options.dialect.oxc {
+            true => self.has_await_in_statement,
+            false => self.is_in_reparse,
+        };
+        if is_closed {
             open &= !(1 << ListKind::SourceElements as u32);
+            // Makes `file_of` try parsing the file as a script.
+            self.has_top_level_await |= self.is_reparse_possible;
         }
-        let is_in_some = ALL_LISTS.iter().any(|&kind| {
+        let is_in_some = ALL_LISTS[1..].iter().any(|&kind| {
             open & 1 << kind as u32 != 0
                 && (self.is_list_element(kind, true) || self.is_list_terminator(kind))
         });
+        let file = ListKind::SourceElements;
+        if !is_in_some
+            && open & 1 << file as u32 != 0
+            && (self.is_list_element(file, true) || self.is_list_terminator(file))
+        {
+            self.used_list_of_file = true;
+            return true;
+        }
         // The first parse ended its statement at this token.
         if !is_in_some
             && open != self.lists
@@ -876,7 +1112,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             | T::Namespace
             | T::Type
             | T::Global
-            | T::Defer => true,
+            | T::Defer
+            | T::Source => true,
             T::Accessor | T::Public | T::Private | T::Protected | T::Static | T::Readonly => {
                 self.options.dialect.oxc
                     || self.is_start_of_declaration()

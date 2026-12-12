@@ -1363,7 +1363,7 @@ console.log(total);
 const loadedAtRunTime: Files = {
   "main.ts": `const plugin = await import(String(process.argv));
 const { measure } = require(String(process.argv));
-const { show } = await import("./show.ts");
+const { show } = { ...(await import("./show.ts")) };
 const tool = require(String(process.argv));
 for (let i = 0; i < 1000; i++) show(plugin.step(measure(tool.run(i))));
 `,
@@ -1797,6 +1797,17 @@ describe.concurrent("--explain", () => {
         "4 note dynamic-import",
       ]);
     }));
+
+  test.each([
+    `const { show } = await import("./show.ts");\nfor (let i = 0; i < 1000; i++) show(i);\n`,
+    `const names = await import("./show.ts");\nfor (let i = 0; i < 1000; i++) names.show(i);\n`,
+  ])("a loop that calls an export read by name from import() is not listed: %j", main =>
+    slot(async () => {
+      const { numbers, causes } = await explain({ ...loadedAtRunTime, "main.ts": main });
+      expect(numbers.calls.unknown).toBe(0);
+      expect(causes.filter(cause => !needsNoFix(cause))).toEqual([]);
+    }),
+  );
 
   // Another thread looks at such a file while its types are checked.
   test("a large file gets the report of a small one", () =>

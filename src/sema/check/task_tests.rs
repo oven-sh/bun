@@ -315,20 +315,20 @@ fn one_and_two_bit_file_local_values_share_a_word() {
             assert_eq!(set.get(&task, &(file, index)), None);
             assert_eq!(flags.get(&task, &(file, index)), None);
         }
-        set.insert(&task, (file, 63), ());
-        set.insert(&task, (file, 1000), ());
-        assert!(flags.insert(&task, (file, 31), true));
-        assert!(!flags.insert(&task, (file, 32), false));
+        set.insert(&mut task, (file, 63), ());
+        set.insert(&mut task, (file, 1000), ());
+        assert!(flags.insert(&mut task, (file, 31), true));
+        assert!(!flags.insert(&mut task, (file, 32), false));
         // `insert` keeps the existing value, `rewrite` replaces it.
-        assert!(flags.insert(&task, (file, 31), false));
-        flags.rewrite(&task, (file, 32), true);
+        assert!(flags.insert(&mut task, (file, 31), false));
+        flags.rewrite(&mut task, (file, 32), true);
         let in_set = [62, 63, 64, 999, 1000, 1001].map(|index| set.get(&task, &(file, index)));
         assert_eq!(in_set, [None, Some(()), None, None, Some(()), None]);
         let known = [30, 31, 32, 33].map(|index| flags.get(&task, &(file, index)));
         assert_eq!(known, [None, Some(true), Some(true), None]);
     }
     // `u32::MAX` isn't a node, so nothing is stored.
-    set.insert(&task, (FileId(3), u32::MAX), ());
+    set.insert(&mut task, (FileId(3), u32::MAX), ());
     assert_eq!(set.get(&task, &(FileId(3), u32::MAX)), None);
     // The entries are dropped at the end of the file.
     task.begin_file(FileId(4), true);
@@ -772,10 +772,15 @@ fn is_like_new(task: &mut Task) -> bool {
         held_back,
         view,
         was_discarded,
+        work_trap,
         is_trusted,
         can_recheck_early,
+        commits_after_file_only,
+        waits_for_imports,
         is_first_in_order,
         is_first_in_component,
+        is_first_in_round,
+        has_unshared_variances,
         cycle_members,
         members_in_progress,
         cycle_members_added,
@@ -802,10 +807,15 @@ fn is_like_new(task: &mut Task) -> bool {
         && held_back.get() == 0
         && view.is_none()
         && !was_discarded.get()
+        && work_trap.get() == WORK_TRAP_DISARMED
         && !*is_trusted
         && !can_recheck_early.get()
+        && !commits_after_file_only.get()
+        && !waits_for_imports.get()
         && !is_first_in_order.get()
         && !is_first_in_component.get()
+        && !is_first_in_round.get()
+        && !has_unshared_variances.get()
         && cycle_members.get_mut().is_empty()
         && members_in_progress.get_mut().is_like_new()
         && cycle_members_added.get() == 0
@@ -821,7 +831,7 @@ fn is_like_new(task: &mut Task) -> bool {
         && !commits_only_between_files.get()
         && own.is_like_new()
         && buffer.get_mut().is_like_new()
-        && file_local.get_mut().is_like_new()
+        && file_local.is_like_new()
 }
 
 /// Applies `change` to a new task, checks that the task no longer looks new, ends it, and checks that it looks new
@@ -862,6 +872,7 @@ fn ended_task_is_like_new() {
         task.order_dependent_variances.push(OrderDependent {
             sym,
             variances: &[],
+            depends_on_entry: false,
             compared: 0,
             failed: 0,
             void_targets: 0,
@@ -873,10 +884,14 @@ fn ended_task_is_like_new() {
         task.view = Some(commits.view(3));
     });
     check(&|task| task.was_discarded.set(true));
+    check(&|task| task.work_trap.set(0));
     check(&|task| task.is_trusted = true);
     check(&|task| task.can_recheck_early.set(true));
+    check(&|task| task.waits_for_imports.set(true));
     check(&|task| task.set_first_in_order(true, false));
     check(&|task| task.set_first_in_order(false, true));
+    check(&|task| task.set_first_in_round(true));
+    check(&|task| task.note_unshared_variances());
     check(&|task| task.cycle_members.get_mut().push(1));
     check(&|task| (task.members_in_progress.get_mut()).add(0..1, 0, 1, |_| {}));
     check(&|task| task.cycle_members_added.set(1));
@@ -895,7 +910,7 @@ fn ended_task_is_like_new() {
     // The task-local parts of the tables.
     check(&|task| task.buffer().begin_log());
     check(&|task| task.buffer().begin_file(A.0, false));
-    check(&|task| task.file_local().begin_file(A.0));
+    check(&|task| task.file_local.begin_file(A.0));
 }
 
 #[test]
@@ -921,7 +936,7 @@ fn ended_task_has_no_records_or_entries() {
         assert!(tables.this_of(task, C).is_local());
     });
     // One entry of each kind at a time: in a row, in a page, under an id, an indirect value, under a key.
-    type Store<'a, 's> = &'a dyn Fn(&Task<'s>);
+    type Store<'a, 's> = &'a dyn Fn(&mut Task<'s>);
     let stores: [Store; 8] = [
         &|task| _ = tables.by_node.insert(task, (A, 1), STRING, stored()),
         &|task| _ = tables.by_node.insert(task, (B, 2), NUMBER, stored()),
@@ -1421,7 +1436,7 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
     let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
     let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
     let close_cycle =
-        |task: &Task, from| task.close_cycle_in_progress(|| false, &stack, &frames, from);
+        |task: &Task, from| task.close_cycle_in_progress(|_| false, &stack, &frames, from);
     // A cycle of the queries at 3 and 4. The one at 3 stores its result while the one at 2 is in progress.
     close_cycle(&task, 3);
     tables.by_id.insert(&task, NUMBER, NUMBER, stored());
@@ -1452,7 +1467,30 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
 }
 
 #[test]
+fn log_range_of_a_cycle_can_be_kept_open_until_the_task_is_idle() {
+    let session = Session::new();
+    let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
+    let task = begin_committing(&session, &tables, &commits, 0);
+    task.set_first_in_order(true, true);
+    let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
+    let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
+    task.close_cycle_in_progress(|_| false, &stack, &frames, 4);
+    task.log_at_cycles_until_idle();
+    tables.by_node.insert(&task, (A, 1), STRING, stored());
+    task.leaves_the_cycles_below(3);
+    tables.by_node.insert(&task, (A, 2), STRING, stored());
+    // A cycle that closes in the meantime doesn't shorten the range.
+    task.close_cycle_in_progress(|_| false, &stack[..3], &frames[..3], 2);
+    task.leaves_the_cycles_below(0);
+    tables.by_node.insert(&task, (A, 3), STRING, stored());
+    task.note_idle();
+    tables.by_node.insert(&task, (A, 4), STRING, stored());
+    assert_eq!(task.take_logged_at_cycles(), [[[0, 0], [0, 3]]]);
+}
+
+#[test]
 fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
+    const STEPS: usize = if cfg!(miri) { 500 } else { 50_000 };
     let mut seed = 7;
     let mut next = |below: usize| {
         seed = seed * 48_271 % 2_147_483_647;
@@ -1462,7 +1500,7 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
     let (mut stack, mut pushed) = (Vec::new(), 0);
     let mut in_progress = RangesInProgress::default();
     let (mut added, mut members) = (Vec::new(), Vec::new());
-    for _ in 0..50_000 {
+    for _ in 0..STEPS {
         match next(5) {
             0..=2 => {
                 pushed += 1;
@@ -1482,9 +1520,193 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
     }
     members.sort_unstable();
     members.dedup();
-    assert!(members.len() > 10_000);
+    assert!(members.len() > STEPS / 5);
     added.sort_unstable();
     assert_eq!(added, members);
+}
+
+#[test]
+fn stack_index_finds_what_a_search_of_the_stack_finds() {
+    const STEPS: usize = if cfg!(miri) { 1_000 } else { 50_000 };
+    let mut seed = 7;
+    let mut next = |below: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed % below
+    };
+    let (mut frames, mut kinds) = (Vec::new(), Vec::new());
+    let mut index = crate::check::StackIndex::default();
+    let (mut serial, mut found) = (0, 0);
+    for _ in 0..STEPS {
+        match next(5) {
+            0..=2 => {
+                serial += 1;
+                frames.push(QueryFrame::for_test(serial));
+                kinds.push(next(12));
+            }
+            3 => {
+                let kept = frames.len().saturating_sub(next(8));
+                frames.truncate(kept);
+                kinds.truncate(kept);
+            }
+            _ => {
+                let from = next(frames.len() + 1);
+                let height = frames.len();
+                index.bring_up_to_date(&frames, |at| kinds[at] == 0, |at| kinds[at] == 1);
+                let resolution = (from..height).find(|&at| kinds[at] == 0);
+                found += usize::from(resolution.is_some());
+                let resolution = resolution.unwrap_or(height);
+                assert_eq!(index.first_resolution_from(from, height), resolution);
+                let has_members = kinds[from..resolution].contains(&1);
+                assert_eq!(index.has_members_in_place(from..resolution), has_members);
+            }
+        }
+    }
+    assert!(found > STEPS * 3 / 50);
+}
+
+#[test]
+fn outermost_ranges_contain_what_is_inside_of_an_added_range() {
+    const ROUNDS: u32 = if cfg!(miri) { 1 } else { 200 };
+    let mut seed = 5;
+    let mut next = |below: u32| {
+        seed = seed * 48_271 % 2_147_483_647;
+        (seed % u64::from(below)) as u32
+    };
+    let mut found = 0;
+    for _ in 0..ROUNDS {
+        let mut ranges = crate::check::OutermostRanges::default();
+        let mut added: Vec<(FileId, u32, u32)> = Vec::new();
+        for _ in 0..200 {
+            let start = next(1_000);
+            let range = (FileId(next(2)), start, start + next(60));
+            let contains = |outer: &(FileId, u32, u32)| {
+                outer.0 == range.0 && outer.1 <= range.1 && range.2 <= outer.2
+            };
+            let is_inside = added.iter().any(contains);
+            found += u32::from(is_inside);
+            assert_eq!(ranges.contains(range), is_inside);
+            if next(2) == 0 {
+                ranges.add(range);
+                added.push(range);
+            }
+        }
+    }
+    assert!(found > 15 * ROUNDS);
+}
+
+#[test]
+fn outermost_tainted_frame_is_found() {
+    const STEPS: usize = if cfg!(miri) { 1_000 } else { 50_000 };
+    let mut seed = 11;
+    let mut next = |below: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed % below
+    };
+    let mut frames: Vec<QueryFrame> = Vec::new();
+    let mut marked = crate::check::FullyMarked::default();
+    let (mut serial, mut found) = (0, 0);
+    for _ in 0..STEPS {
+        let height = frames.len();
+        match next(16) {
+            0..=7 => {
+                serial += 1;
+                let mut frame = QueryFrame::for_test(serial);
+                if next(4) == 0
+                    && let Some(below) = frames.last()
+                {
+                    frame.marks = below.marks;
+                }
+                frames.push(frame);
+            }
+            8..=10 => frames.truncate(height.saturating_sub(next(8))),
+            11 => marked.mark_from(&mut frames, height - next(height.min(4) + 1)),
+            12 => {
+                let from = height - next(height.min(4) + 1);
+                marked.taint_by_incomplete_flow_from(&mut frames, from, |_| false);
+            }
+            13 if height > 0 => marked.taint(&mut frames, next(height)),
+            14 if height > 0 => frames[next(height)].marks.clear_tainted(&mut marked),
+            _ => {
+                let outermost = frames.iter().position(|frame| frame.marks.tainted());
+                found += usize::from(outermost.is_some());
+                assert_eq!(marked.outermost_tainted(&frames), outermost);
+            }
+        }
+    }
+    assert!(found > STEPS / 50);
+}
+
+#[test]
+fn a_frame_that_is_no_longer_left_out_is_tainted() {
+    let mut frames = vec![QueryFrame::for_test(1), QueryFrame::for_test(2)];
+    let mut marked = crate::check::FullyMarked::default();
+    marked.taint_by_incomplete_flow_from(&mut frames, 0, |at| at == 1);
+    marked.end_leaving_out_from(&frames, 0);
+    frames.push(QueryFrame::for_test(3));
+    marked.taint_by_incomplete_flow_from(&mut frames, 2, |at| at == 2);
+    let are_tainted = [true, false, false];
+    assert!((frames.iter().map(|frame| frame.marks.tainted())).eq(are_tainted));
+    marked.taint_by_incomplete_flow_from(&mut frames, 0, |at| at == 2);
+    let are_tainted = [true, true, false];
+    assert!((frames.iter().map(|frame| frame.marks.tainted())).eq(are_tainted));
+}
+
+/// Each frame from the given one up is tainted, unless it's in a range that `Checker::quick_initializers` has at that time.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn frames_are_left_out_only_while_they_are_in_a_range() {
+    let mut seed = 7;
+    let mut next = |below: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed % below
+    };
+    let mut frames: Vec<QueryFrame> = Vec::new();
+    let mut marked = crate::check::FullyMarked::default();
+    let mut left_out: Vec<std::ops::Range<usize>> = Vec::new();
+    // For each frame: is it tainted, and has it been left out?
+    let mut expected: Vec<(bool, bool)> = Vec::new();
+    let (mut serial, mut found) = (0, 0);
+    for _ in 0..50_000 {
+        let height = frames.len();
+        let end = left_out.last().map_or(0, |range| range.end);
+        match next(10) {
+            0..=2 => {
+                serial += 1;
+                frames.push(QueryFrame::for_test(serial));
+                expected.push((false, false));
+            }
+            3 => left_out.push(height - next(height.min(4) + 1)..height),
+            4..=7 if height > end => {
+                frames.pop();
+                expected.pop();
+            }
+            4..=7 => {
+                left_out.pop();
+                let last = left_out.iter().rev().find(|range| !range.is_empty());
+                marked.end_leaving_out_from(&frames, last.map_or(0, |range| range.end));
+            }
+            _ => {
+                let from = height - next(height.min(12) + 1);
+                let is_left_out = |at: usize| {
+                    let mut above = left_out.iter().filter(|range| at < range.end);
+                    let first = above.find(|range| !range.is_empty());
+                    first.is_some_and(|range| range.start <= at)
+                };
+                marked.taint_by_incomplete_flow_from(&mut frames, from, is_left_out);
+                for (at, (is_tainted, was_left_out)) in expected.iter_mut().enumerate().skip(from) {
+                    if is_left_out(at) {
+                        *was_left_out = true;
+                    } else {
+                        found += usize::from(*was_left_out && !*is_tainted);
+                        *is_tainted = true;
+                    }
+                }
+                let are_tainted = frames.iter().map(|frame| frame.marks.tainted());
+                assert!(are_tainted.eq(expected.iter().map(|it| it.0)));
+            }
+        }
+    }
+    assert!(found > 100);
 }
 
 #[test]
@@ -1498,7 +1720,7 @@ fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     let frames = [1, 2, 3].map(QueryFrame::for_test);
     let mut hashes = stack.map(|q| crate::util::fx_hash(&q));
     hashes.sort_unstable();
-    let close_cycle = |from| task.close_cycle_in_progress(|| false, &stack, &frames, from);
+    let close_cycle = |from| task.close_cycle_in_progress(|_| false, &stack, &frames, from);
     close_cycle(1);
     close_cycle(0);
     close_cycle(2);
@@ -1507,6 +1729,34 @@ fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     close_cycle(0);
     assert_eq!(task.cycle_members_added(), 6);
     assert_eq!(task.take_cycle_members(), hashes);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn each_member_of_the_cycles_in_progress_is_looked_at_once() {
+    let session = Session::new();
+    let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
+    let task = begin_committing(&session, &tables, &commits, 0);
+    task.set_first_in_order(false, true);
+    let stack = [Query::Shape(NUMBER); 5];
+    let looked_at = std::cell::RefCell::new(Vec::new());
+    let close_cycle = |serials: [u64; 5], from, is_reachable_only_by_importers| {
+        let look_at = |positions: std::ops::Range<usize>| {
+            looked_at.borrow_mut().push(positions);
+            is_reachable_only_by_importers
+        };
+        task.close_cycle_in_progress(look_at, &stack, &serials.map(QueryFrame::for_test), from);
+    };
+    close_cycle([1, 2, 3, 4, 5], 3, true);
+    close_cycle([1, 2, 3, 4, 5], 1, true);
+    close_cycle([1, 2, 3, 4, 5], 2, true);
+    // The two innermost queries have left, and two others were entered.
+    close_cycle([1, 2, 3, 6, 7], 1, true);
+    assert_eq!(*looked_at.borrow(), [3..5, 1..3, 3..5]);
+    assert!(!task.was_discarded());
+    close_cycle([1, 2, 3, 6, 8], 1, false);
+    assert_eq!(looked_at.borrow().last(), Some(&(4..5)));
+    assert!(task.was_discarded());
 }
 
 #[test]
@@ -1524,6 +1774,38 @@ fn held_back_entry_wins_over_later_immediate_write() {
     assert_eq!(in_table, NUMBER);
     assert_eq!(tables.by_id.get(&other, &STRING), None);
     assert_eq!(tables.by_key.get(&other, &(STRING, STRING)), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn reading_an_unpublished_entry_holds_back_what_follows_from_it() {
+    let session = Session::new();
+    let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
+    let task = begin_writing_immediately(&session, &tables, &commits, 0);
+    let other = begin_writing_immediately(&session, &tables, &commits, 1);
+    let (waiting, following, published) = ((STRING, STRING), (STRING, NUMBER), (NUMBER, NUMBER));
+    let read = |task: &Task<'_>, key, is_missed: bool| {
+        let since = from_now(task);
+        let found = (tables.by_key).get_and_hold_back_if(task, &key, |_| is_missed);
+        (found, task.has_held_back_since(since))
+    };
+    (tables.by_key).insert(&task, waiting, NUMBER, stored());
+    (tables.by_key).insert(&task, published, NUMBER, from_now(&task));
+    assert_eq!(tables.by_key.get(&other, &waiting), None);
+    assert_eq!(tables.by_key.get(&other, &published), Some(NUMBER));
+    // Nothing waits because of an entry that every task finds, one that no task misses, or no entry.
+    assert_eq!(read(&task, published, true), (Some(NUMBER), false));
+    assert_eq!(read(&other, published, true), (Some(NUMBER), false));
+    assert_eq!(read(&task, waiting, false), (Some(NUMBER), false));
+    assert_eq!(read(&other, waiting, true), (None, false));
+    let since = from_now(&task);
+    assert_eq!(read(&task, waiting, true), (Some(NUMBER), true));
+    (tables.by_key).insert(&task, following, STRING, since);
+    assert_eq!(tables.by_key.get(&other, &following), None);
+    assert_eq!(commit(&tables, &commits, &task, 1), 2);
+    assert_eq!(tables.by_key.get(&other, &waiting), Some(NUMBER));
+    assert_eq!(tables.by_key.get(&other, &following), Some(STRING));
+    assert_eq!(read(&task, waiting, true), (Some(NUMBER), false));
 }
 
 #[test]

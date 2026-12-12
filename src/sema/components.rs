@@ -5,7 +5,7 @@
 
 use crate::program::FileId;
 use crate::session::Arena;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub struct Component<'s> {
     /// In program order.
@@ -14,6 +14,9 @@ pub struct Component<'s> {
     pub level: u32,
     /// Indices in `Components::all` of the other components that its files import, without duplicates.
     pub imports: &'s [u32],
+    /// The first file in program order that leads here. An importer can come before this component if it's in an import cycle:
+    /// what the last file of a cycle imports can come after the first one.
+    pub first_importer: FileId,
 }
 
 pub struct Components<'s> {
@@ -29,6 +32,14 @@ impl<'s> Components<'s> {
         all: &[],
         of_file: &[],
     };
+
+    /// True if `file` imports a file that comes after it in program order, directly or through other files. Only files that
+    /// import each other do.
+    pub fn imports_later_file(&self, file: FileId) -> bool {
+        let component = self.of_file.get(file.idx());
+        let component = component.and_then(|&at| self.all.get(at as usize));
+        component.is_some_and(|component| component.files.last() != Some(&file))
+    }
 
     /// `order`: the program's files in program order. `imports(file)`: the files that `file` refers to, in any order,
     /// possibly with duplicates.
@@ -47,7 +58,7 @@ impl<'s> Components<'s> {
             let imports = imports(file).into_iter();
             let nodes = imports.filter_map(|imported| node_of.get(imported.idx()).copied());
             let mut edges: Vec<u32> = nodes.filter(|&node| node != u32::MAX).collect();
-            edges.sort_unstable();
+            edges.sort_numbers();
             edges.dedup();
             edges
         };
@@ -69,6 +80,12 @@ impl<'s> Components<'s> {
                 }
             }
         }
+        let mut first_importers: Vec<usize> = numbered.iter().map(|nodes| nodes[0]).collect();
+        for number in (0..numbered.len()).rev() {
+            for &imported in &imports[number] {
+                first_importers[imported] = first_importers[imported].min(first_importers[number]);
+            }
+        }
         let mut in_program_order: Vec<usize> = (0..numbered.len()).collect();
         in_program_order.sort_by_u64(|&number| numbered[number][0] as u64);
         let mut index_of = vec![0u32; numbered.len()];
@@ -79,6 +96,7 @@ impl<'s> Components<'s> {
             files: arena.alloc_slice_fill_iter(numbered[number].iter().map(|&node| order[node])),
             level: levels[number],
             imports: arena.alloc_slice_fill_iter(imports[number].iter().map(|&it| index_of[it])),
+            first_importer: order[first_importers[number]],
         };
         let index_of_node = |&node: &u32| match number_of.get(node as usize) {
             Some(&number) => index_of[number as usize],
@@ -157,7 +175,7 @@ pub fn strongly_connected_components_of<'e>(
                     nodes[member].is_on_stack = false;
                     component_of[member] = components.len() as u32;
                 }
-                component.sort_unstable();
+                component.sort_numbers();
                 components.push(component);
             }
         }

@@ -11,6 +11,7 @@ use bun_sema::bind::{
 use bun_sema::check::aot::{NamedValue, NamedValues, PrototypeOperation};
 use bun_sema::hir::{ExprId, File};
 use bun_sema::program::{FileId, Files};
+use bun_sort::SharedSort;
 
 pub struct UnlinkedFiles<'a, 's> {
     files: &'a Files<'s>,
@@ -33,7 +34,7 @@ impl<'a, 's> UnlinkedFiles<'a, 's> {
             let analysis = files.analysis(file);
             let sites = analysis.import_sites.iter();
             let mut targets: Vec<_> = sites.map(|site| (site.kind, None)).collect();
-            targets.sort_unstable_by_key(|target| target.0);
+            targets.shared_sort_by_key(|target| target.0);
             builtins[file.idx()] = Some(resolve_file(&ResolveInput {
                 hir,
                 bound,

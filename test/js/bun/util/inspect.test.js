@@ -1793,3 +1793,17 @@ it.skipIf(!isASAN)("prints a substring-rope jsx type after a prop's inspect.cust
   expect(stdout).toEndWith("</div-abcdefghijklmnopqrstuvwxyz>\n");
   expect(exitCode).toBe(0);
 });
+
+it("prints an object that lost many keys in the order in which it got the others", () => {
+  const lostKeys = {};
+  for (let i = 0; i < 100; i++) lostKeys["k" + i] = i;
+  for (let i = 0; i < 100; i++) delete lostKeys["k" + i];
+  const texts = [{}, lostKeys].map(object => {
+    object.first = 0;
+    object[Symbol("s")] = 1;
+    object.after = 2;
+    return Bun.inspect(object);
+  });
+  expect(texts[0]).toBe("{\n  first: 0,\n  [Symbol(s)]: 1,\n  after: 2,\n}");
+  expect(texts[1]).toBe(texts[0]);
+});

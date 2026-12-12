@@ -395,7 +395,6 @@ impl OutdatedCommand {
         let table = Table::<COLUMN_LEFT_PAD, COLUMN_RIGHT_PAD, ENABLE_ANSI_COLORS>::init(
             &COLUMN_NAMES[..columns],
             &outdated.column_inside_lengths[..columns],
-            "blue",
         );
         let symbols = TableSymbols {
             enable_ansi_colors: ENABLE_ANSI_COLORS,

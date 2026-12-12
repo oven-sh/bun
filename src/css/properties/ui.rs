@@ -26,44 +26,40 @@ impl ColorScheme {
         input: &mut css::Parser<'_, 'bump>,
     ) -> css::Result<'bump, ColorScheme> {
         let mut res = ColorScheme::empty();
-        let ident = input.expect_ident()?;
+        let mut eat = |keyword: &[u8]| {
+            input
+                .try_parse(|i| i.expect_ident_matching(keyword))
+                .is_ok()
+        };
 
-        if let Some(value) = color_scheme_map_get(ident) {
-            match value {
-                ColorSchemeKeyword::Normal => return Ok(res),
-                ColorSchemeKeyword::Only => res.insert(ColorScheme::ONLY),
-                ColorSchemeKeyword::Light => res.insert(ColorScheme::LIGHT),
-                ColorSchemeKeyword::Dark => res.insert(ColorScheme::DARK),
-            }
+        if eat(b"normal") {
+            return Ok(res);
         }
 
-        while let Ok(i) = input.try_parse(|p| p.expect_ident()) {
-            if let Some(value) = color_scheme_map_get(i) {
-                match value {
-                    ColorSchemeKeyword::Normal => {
-                        return Err(input.new_custom_error(css::ParserError::invalid_value));
-                    }
-                    ColorSchemeKeyword::Only => {
-                        // Only must be at the start or the end, not in the middle
-                        if res.contains(ColorScheme::ONLY) {
-                            return Err(input.new_custom_error(css::ParserError::invalid_value));
-                        }
-                        res.insert(ColorScheme::ONLY);
-                        return Ok(res);
-                    }
-                    ColorSchemeKeyword::Light => {
-                        if res.contains(ColorScheme::DARK) && !res.contains(ColorScheme::LIGHT) {
-                            res.insert(ColorScheme::DARK_FIRST);
-                        }
-                        res.insert(ColorScheme::LIGHT);
-                    }
-                    ColorSchemeKeyword::Dark => res.insert(ColorScheme::DARK),
+        if eat(b"only") {
+            res.insert(ColorScheme::ONLY);
+        }
+
+        loop {
+            if eat(b"light") {
+                if res.contains(ColorScheme::DARK) && !res.contains(ColorScheme::LIGHT) {
+                    res.insert(ColorScheme::DARK_FIRST);
                 }
+                res.insert(ColorScheme::LIGHT);
+            } else if eat(b"dark") {
+                res.insert(ColorScheme::DARK);
+            } else {
+                // Any other ident stays in the input, so the value is kept as written.
+                break;
             }
         }
 
-        // `inherit` or `auto`: without a scheme we know, the value is not `normal`.
-        if res.is_empty() {
+        // Only is allowed at the start or the end.
+        if !res.contains(ColorScheme::ONLY) && eat(b"only") {
+            res.insert(ColorScheme::ONLY);
+        }
+
+        if !res.intersects(ColorScheme::LIGHT | ColorScheme::DARK) {
             return Err(input.new_custom_error(css::ParserError::invalid_value));
         }
 
@@ -96,25 +92,6 @@ impl ColorScheme {
         }
 
         Ok(())
-    }
-}
-
-// ≤8 entries → plain match on bytes.
-#[derive(Clone, Copy)]
-enum ColorSchemeKeyword {
-    Normal,
-    Only,
-    Light,
-    Dark,
-}
-
-fn color_scheme_map_get(ident: &[u8]) -> Option<ColorSchemeKeyword> {
-    match ident {
-        b"normal" => Some(ColorSchemeKeyword::Normal),
-        b"only" => Some(ColorSchemeKeyword::Only),
-        b"light" => Some(ColorSchemeKeyword::Light),
-        b"dark" => Some(ColorSchemeKeyword::Dark),
-        _ => None,
     }
 }
 

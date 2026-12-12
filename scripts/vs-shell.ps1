@@ -1,5 +1,5 @@
 # Ensures that commands run in a Visual Studio environment.
-# This is required to run commands like cmake and ninja on Windows.
+# This is required to run commands like msbuild on Windows.
 
 $ErrorActionPreference = "Stop"
 
@@ -46,7 +46,7 @@ if($env:VSINSTALLDIR -eq $null) {
       Remove-Item -LiteralPath "Env:$($variable.Name)"
     }
     try {
-      . $vsShell -Arch $script:VsArch -HostArch $hostArch
+      . $vsShell -Arch $script:VsArch -HostArch $hostArch 6>&1 | Out-String -Stream | Where-Object { $_ -notmatch '^\*\*' } | Write-Host
     } finally {
       foreach ($variable in $multilineVariables) {
         Set-Item -LiteralPath "Env:$($variable.Name)" -Value $variable.Value
@@ -79,25 +79,6 @@ if ($args.Count -gt 0) {
     $commandArgs = @($args[1..($args.Count - 1)] | % {$_})
   }
 
-  # Don't print the full command as it may contain sensitive information like certificates
-  # Just show the command name and basic info
-  $displayArgs = @()
-  foreach ($arg in $commandArgs) {
-    if ($arg -match "^-") {
-      # Include flags
-      $displayArgs += $arg
-    } elseif ($arg -match "\.(mjs|js|ts|cmake|zig|cpp|c|h|exe)$") {
-      # Include file names
-      $displayArgs += $arg
-    } elseif ($arg.Length -gt 100) {
-      # Truncate long arguments (likely certificates or encoded data)
-      $displayArgs += "[REDACTED]"
-    } else {
-      $displayArgs += $arg
-    }
-  }
-
-  Write-Host "$ $command $displayArgs"
   & $command $commandArgs
   exit $LASTEXITCODE
 }

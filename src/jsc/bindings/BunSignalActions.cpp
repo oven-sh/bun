@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 // macOS hands an access fault to the engine on a Mach port, before there is a signal.
-#if ENABLE(AOT) && (OS(LINUX) || OS(FREEBSD))
+#if OS(LINUX) || OS(FREEBSD)
 #define HANDLES_ACCESS_FAULTS_BY_SIGNAL 1
 #include <JavaScriptCore/AOTFaultHandler.h>
 #include <JavaScriptCore/AOTImage.h>

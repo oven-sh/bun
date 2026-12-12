@@ -17,6 +17,7 @@ pub(crate) fn contents(method: u16, compressed: &[u8], data: &[u8]) -> Contents 
         size_step: 0,
         compressed_size: compressed.len() as u64,
         offset: 0,
+        encryption: None,
     }
 }
 
@@ -63,8 +64,8 @@ pub(crate) fn each_method(data: &[u8]) -> [(u16, Vec<u8>); 7] {
     ]
 }
 
-fn in_pieces<S: Source + ?Sized>(
-    reader: &mut Reader,
+pub(crate) fn in_pieces<S: Source + ?Sized>(
+    reader: &mut Reader<'_>,
     source: &S,
     contents: Contents,
     max: usize,

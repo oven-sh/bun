@@ -11,6 +11,7 @@ use crate::language::{Parser, SourceType};
 use crate::runner::in_walk_order;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner, Parent, kind_counts};
 use bun_sema::hir::{self, FnKind, StmtKind, TypeNodeKind, VarKind};
+use bun_sort::SortByNumber;
 use std::cell::OnceCell;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -477,7 +478,7 @@ impl ScopeTree {
         let ends = self.zone_ends.get_or_init(|| {
             let zones = self.zones.iter();
             let mut ends: Vec<(u32, u32)> = zones.map(|it| (it.start, it.end)).collect();
-            ends.sort_unstable();
+            ends.sort_numbers();
             let mut last = 0;
             for it in &mut ends {
                 last = last.max(it.1);

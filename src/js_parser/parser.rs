@@ -445,7 +445,7 @@ pub use crate::p::P;
 pub use bun_ast as js_ast;
 use js_ast::G;
 pub use js_ast::{
-    B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Scope, Stmt,
+    B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
     StmtNodeIndex, StmtNodeList, Symbol,
 };
 
@@ -469,11 +469,11 @@ pub(crate) const LOC_MODULE_SCOPE: bun_ast::Loc = bun_ast::Loc { start: -100 };
 pub struct DeferredImportNamespace {
     pub(crate) namespace: LocRef,
     pub(crate) import_record_id: u32,
-    /// Scope the namespace binding lives in. Used by
+    /// `visit_span[0]` of the scope the namespace binding lives in. Used by
     /// `imports_to_convert_from_dynamic_import` to bail when a direct
     /// `eval()` can observe the binding by name. Unused by
     /// `imports_to_convert_from_require`.
-    pub(crate) scope: Option<bun_ast::StoreRef<bun_ast::Scope>>,
+    pub(crate) scope: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -645,8 +645,6 @@ pub(crate) const ARGUMENTS_STR: &[u8] = b"arguments";
 // While the names for Expr, Binding, and Stmt are directly copied from esbuild, those were likely inspired by Go's parser.
 // which is another example of a very fast parser.
 
-pub(crate) type ScopeOrderList<'bump> = bun_alloc::ArenaVec<'bump, Option<ScopeOrder<'bump>>>;
-
 // kept as a static reference
 pub(crate) const EXPORTS_STRING_NAME: &[u8] = b"exports";
 
@@ -748,9 +746,9 @@ pub(crate) struct JSXTag<'a> {
 }
 
 impl<'a> JSXTag<'a> {
-    pub(crate) fn parse<P>(p: &mut P) -> crate::CrateResult<JSXTag<'a>>
+    pub(crate) fn parse<'log, P>(p: &mut P) -> crate::CrateResult<JSXTag<'a>>
     where
-        P: crate::p::ParserLike<'a>,
+        P: crate::p::ParserLike<'a, 'log>,
     {
         use bun_core::strings;
 
@@ -806,9 +804,7 @@ impl<'a> JSXTag<'a> {
 
             if let Some(index) = strings::index_of_char(member, b'-') {
                 let source = p.source();
-                // SAFETY: `log_ptr()` returns the externally-lent `&mut Log`;
-                // sole live alias while `P` lives.
-                unsafe { p.log_ptr().as_mut() }.add_error(
+                p.lexer().log.add_error(
                     Some(source),
                     bun_ast::Loc {
                         start: member_range.loc.start + i32::try_from(index).expect("int cast"),
@@ -1073,7 +1069,7 @@ pub enum InvalidLocTag {
 
 impl InvalidLoc {
     #[cold]
-    pub(crate) fn add_error(self, log: &mut bun_ast::Log, source: &bun_ast::Source) {
+    pub(crate) fn add_error(self, log: &bun_ast::Log, source: &bun_ast::Source) {
         let text: &'static [u8] = match self.kind {
             InvalidLocTag::Spread => b"Unexpected trailing comma after rest element",
             InvalidLocTag::Parentheses => b"Unexpected parentheses in binding pattern",
@@ -1134,38 +1130,6 @@ bun_collections::object_pool!(pub StringVoidMapPool: StringVoidMap, threadsafe, 
 pub(crate) type StringBoolMap = StringHashMap<bool>;
 pub(crate) type RefMap = HashMap<Ref, ()>;
 pub(crate) type RefRefMap = HashMap<Ref, Ref>;
-
-// `scope` is `*mut` (not `&'arena`) because the visit pass writes
-// through it (push_scope_for_visit_pass assigns it to `current_scope: *mut`)
-// and the parse pass needs Copy for the BumpVec<Option<ScopeOrder>> to be
-// indexable + truncatable. The Scope itself is arena-owned for `'arena`.
-#[derive(Clone, Copy)]
-pub struct ScopeOrder<'arena> {
-    pub(crate) loc: bun_ast::Loc,
-    pub(crate) scope: *mut Scope,
-    _phantom: core::marker::PhantomData<&'arena Scope>,
-}
-impl<'arena> ScopeOrder<'arena> {
-    #[inline]
-    pub(crate) fn new(loc: bun_ast::Loc, scope: *mut Scope) -> Self {
-        Self {
-            loc,
-            scope,
-            _phantom: core::marker::PhantomData,
-        }
-    }
-    /// Arena-backed handle to the scope. `StoreRef` has safe `Deref`/`DerefMut`,
-    /// so callers read `order.scope_ref().kind` instead of open-coding
-    /// `unsafe { &*order.scope }` at every visit-pass check.
-    #[inline]
-    pub(crate) fn scope_ref(&self) -> js_ast::StoreRef<Scope> {
-        // `scope` is always set from a live arena allocation in
-        // `push_scope_for_parse_pass`; never null in practice.
-        js_ast::StoreRef::from(
-            core::ptr::NonNull::new(self.scope).expect("ScopeOrder.scope non-null"),
-        )
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 pub struct ParenExprOpts {
@@ -1652,7 +1616,7 @@ pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
     define: &'bump mut Define,
     opts: ParserOptions<'bump>,
-    log_to_copy_into: &mut bun_ast::Log,
+    log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
@@ -1673,32 +1637,24 @@ pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
     define: &'bump mut Define,
     opts: ParserOptions<'bump>,
-    log_to_copy_into: &mut bun_ast::Log,
+    log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
     symbols: js_ast::symbol::List<'bump>,
 ) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
-    let mut temp_log = bun_ast::Log::init();
-    // parser.log and lexer.log both store `NonNull<Log>`; copy the lexer's
-    // pointer so they share one provenance chain. See `Parser::init` for the
-    // same pattern.
-    let lexer = js_lexer::Lexer::init_without_reading(&mut temp_log, source, bump);
-    let log_ptr = lexer.log;
+    let temp_log = bun_ast::Log::init();
+    let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
-    let parser = Parser {
-        options: opts,
-        bump,
-        lexer,
-        define,
-        source,
-        log: log_ptr,
-        orig_error_count: 0,
-    };
-    let result = match parser.into_lazy_export_ast(expr, runtime_api_call, symbols) {
+    let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
+        expr,
+        runtime_api_call,
+        symbols,
+    );
+    let result = match result {
         Ok(r) => r,
         Err(err) => {
-            if temp_log.errors == 0 {
+            if temp_log.errors.get() == 0 {
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
             }
             temp_log.append_to(log_to_copy_into);
@@ -1712,8 +1668,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
             ast.has_lazy_export = true;
             Ok(Some(*ast))
         }
-        // `into_lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("into_lazy_export_ast returns Result::Ast"),
+        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
+        _ => unreachable!("lazy_export_ast returns Result::Ast"),
     }
 }
 
@@ -1852,7 +1808,7 @@ impl ReactRefresh<'_> {
     /// stack frame (set/restored around each visit), disjoint from the parser
     /// struct. Centralises the one `unsafe` so call sites in `p.rs` /
     /// `visit/mod.rs` stay safe; callers must not hold two results live at
-    /// once (same uniqueness contract as `P::log()`).
+    /// once.
     #[inline]
     pub(crate) fn hook_ctx_mut<'s>(&self) -> Option<&'s mut Option<HookContext>> {
         // SAFETY: `hook_ctx_storage` is `Some` only while a `visit_*` frame

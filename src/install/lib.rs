@@ -44,6 +44,8 @@ pub(crate) mod bun_progress {
 
 use core::cell::Cell;
 
+pub enum LinkedSignatures {}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Module declarations — explicit #[path] attrs for PascalCase files.
 // ──────────────────────────────────────────────────────────────────────────

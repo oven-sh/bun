@@ -3,6 +3,7 @@
 // the VM's JSONCache the way JSON.parse does it.
 
 #include "root.h"
+#include "headers-handwritten.h"
 
 #include <JavaScriptCore/IdentifierInlines.h>
 #include <JavaScriptCore/ArgList.h>
@@ -77,7 +78,7 @@ enum class RowEncoding : uint8_t {
     Utf16 = 2,
 };
 
-extern "C" EncodedJSValue Bun__JSONRows__wtf8ToJS(JSGlobalObject*, const Latin1Character*, size_t);
+extern "C" EncodedJSValue Bun__JSONRows__wtf8ToJS(JSGlobalObject*, FfiSlice<Latin1Character>);
 
 template<RowEncoding encoding>
 class RowsToJS {
@@ -206,7 +207,7 @@ private:
         String strict = String::fromUTF8(s.span());
         if (!strict.isNull()) [[likely]]
             return jsString(m_vm, WTF::move(strict));
-        return JSValue::decode(Bun__JSONRows__wtf8ToJS(m_globalObject, s.ptr, s.len));
+        return JSValue::decode(Bun__JSONRows__wtf8ToJS(m_globalObject, { s.ptr, s.len }));
     }
 
     JSGlobalObject* m_globalObject;

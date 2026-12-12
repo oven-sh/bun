@@ -1,6 +1,7 @@
 use bun_sema::bind::{BindingKind, ScopeId, SymbolId};
 use bun_sema::hir::FnId;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 
 use super::sharing::is_immutable;
 use super::{BindingSharing, Context, Placements};
@@ -29,7 +30,7 @@ pub(super) fn place_bindings(
     let hoisted = context.walk.hoisted_functions.iter();
     let hoisted = hoisted.filter(|hoisted| makes_scope_ahead && hoisted.0 == context.file_scope);
     let mut made_ahead: Vec<SymbolId> = hoisted.map(|hoisted| hoisted.1).collect();
-    made_ahead.sort_unstable();
+    made_ahead.sort_numbers();
     let place = |binding: BindingRef| {
         let scope = context.storage_scope(binding);
         let storage = if context.has_instances
@@ -108,6 +109,6 @@ pub(super) fn find_initial_functions(
             functions.push((symbol, function));
         }
     }
-    functions.sort_unstable();
+    functions.sort_numbers();
     functions
 }

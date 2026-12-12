@@ -29,15 +29,16 @@ use crate::generated_bindgen::fetch_tasklet::{
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::blob::{Any as AnyBlob, Blob, SizeType as BlobSizeType, Store as BlobStore};
 use crate::webcore::body::{self, Body, Value as BodyValue, ValueError as BodyValueError};
-use crate::webcore::byte_stream::PinnedBytes;
 use crate::webcore::fetch::fetch_request_body_sink::FetchRequestBodySink;
 use crate::webcore::fetch::fetch_trace::{self, FetchTrace};
-use crate::webcore::readable_stream::{ReadableStream, Strong as ReadableStreamStrong};
+use crate::webcore::readable_stream::{NativeRef, ReadableStream, Strong as ReadableStreamStrong};
 use crate::webcore::response::HeadersRef;
 use crate::webcore::sink::ReadableSinkController;
 use crate::webcore::streams::EncodedChunk;
 use crate::webcore::streams::{SourceHandle, StreamError, StreamResult, Writable};
-use crate::webcore::{AbortSignal, BlobExt as _, DrainResult, InternalBlob, Response, SinkHandle};
+use crate::webcore::{
+    AbortSignal, BlobExt as _, ByteStream, DrainResult, InternalBlob, Response, SinkHandle,
+};
 use bun_jsc::AbortSignalRef;
 
 // `bun_event_loop::JsResult` (cycle-broken erased error) — used by
@@ -122,7 +123,8 @@ impl FetchTaskletDelivered {
         let tasklet = FetchTasklet::from_raw_mut(this.as_ptr());
         let unread_bytes = tasklet.take_unread_bytes() + tasklet.take_held_body_cost();
         drop(lock);
-        this.global_this.vm().report_extra_memory(unread_bytes);
+        let vm = VirtualMachine::get();
+        vm.jsc_vm().report_extra_memory(unread_bytes);
     }
 }
 
@@ -166,6 +168,8 @@ pub struct FetchTasklet {
     /// `None` while it is queued. Guarded by `mutex` up to `release_at_shutdown`.
     js_ref: Option<JsThreadRef>,
     pub global_this: GlobalRef,
+    /// `global_this`, once `promise` no longer keeps it alive for the updates to come.
+    realm: Option<jsc::Weak<()>>,
     pub(crate) request_body: HTTPRequestBody,
     /// This side's ref; the HTTP thread holds the other.
     pub(crate) request_body_streaming_buffer: Option<RefPtr<ThreadSafeStreamBuffer>>,
@@ -290,7 +294,7 @@ impl HTTPRequestBody {
                 InternalBlob::from_string_bytes(bytes),
             )));
         }
-        if let Some(form_data) = jsc::DOMFormData::from_js(&value) {
+        if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
                 Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
                 Err(err) => Err(cx
@@ -551,7 +555,7 @@ impl FetchTasklet {
 
         let assignment_result = ReadableSinkController::assign_to_stream(
             &global_this,
-            stream.value,
+            stream.value(),
             core::ptr::NonNull::from(&mut *sink),
         );
         assignment_result.ensure_still_alive();
@@ -663,13 +667,12 @@ impl FetchTasklet {
                     FetchTasklet,
                     "onBodyReceived CurrentResponse BodyReadableStream"
                 );
-                if let Some(bytes) = readable.ptr.bytes() {
+                if let Some(bytes) = readable.source().bytes() {
                     let chunk = self.scheduled_response_buffer.list.as_slice();
 
                     if self.result.has_more {
                         bytes.on_data(StreamResult::Temporary(chunk));
                     } else {
-                        readable.value.ensure_still_alive();
                         response.detach_readable_stream(&global_this);
                         bytes.on_data(StreamResult::TemporaryAndDone(chunk));
                     }
@@ -707,7 +710,11 @@ impl FetchTasklet {
         Ok(())
     }
 
-    fn fail_body(&mut self, mut err: BodyValueError, stream: Option<PinnedBytes>) -> JsResult<()> {
+    fn fail_body(
+        &mut self,
+        mut err: BodyValueError,
+        stream: Option<NativeRef<ByteStream>>,
+    ) -> JsResult<()> {
         let global_this = self.global_this;
         let mut js_err = JSValue::ZERO;
         // if we are streaming update with error
@@ -745,7 +752,7 @@ impl FetchTasklet {
 
     /// `stream` could not take a chunk.
     #[cold]
-    fn fail_body_without_memory(&mut self, stream: PinnedBytes) -> JsResult<()> {
+    fn fail_body_without_memory(&mut self, stream: NativeRef<ByteStream>) -> JsResult<()> {
         self.response_stream.release();
         self.result.fail = Some(bun_alloc::AllocError.into());
         let err = self.on_reject();
@@ -788,7 +795,18 @@ impl FetchTasklet {
         let this = js_ref.as_ptr();
         // SAFETY: `_js_ref` outlives the last use of `this`. What the HTTP thread writes is read under the lock.
         unsafe {
-            let vm = (*this).global_this.bun_vm();
+            let vm = VirtualMachine::get();
+            let realm = match (*this).realm.as_ref().map(jsc::Weak::get) {
+                // A `ShadowRealm`, or a file's under `bun test --isolate`. All that could read the body went with it.
+                Some(None) => {
+                    // `FetchTrace::publish` is a function of the realm's and keeps it alive.
+                    debug_assert!((*this).trace.is_none());
+                    (*this).abandon_response_body();
+                    return Ok(());
+                }
+                realm => realm.flatten(),
+            };
+            let _realm = jsc::EnsureStillAlive(realm.unwrap_or_default());
             // The response, the upload's pump and what they settle continue the script that fetched.
             let _context = vm.enter_context((*this).context);
             let lock = (*this).mutex.lock_guard();
@@ -952,6 +970,10 @@ impl FetchTasklet {
         let mut unread_bytes = 0;
         let has_response = self.is_waiting_body;
         let result = self.deliver_progress(vm, &mut unread_bytes);
+        if !is_done && self.realm.is_none() && !self.promise.has_value() {
+            let global = self.global_this;
+            self.realm = Some(jsc::Weak::create_passive(global.to_js_value(), &global));
+        }
         if has_response {
             unread_bytes += self.take_held_body_cost();
         }
@@ -964,7 +986,7 @@ impl FetchTasklet {
         } else if left_transport {
             self.release_request_body();
         }
-        self.global_this.vm().report_extra_memory(unread_bytes);
+        vm.jsc_vm().report_extra_memory(unread_bytes);
         result
     }
 
@@ -1259,8 +1281,8 @@ impl FetchTasklet {
                 // would forward-depend on bun_runtime; reconstruct the trivial
                 // mapping at the call site (per AbortSignal.rs note).
                 let out = match reason {
-                    jsc::abort_signal::AbortReason::Common(r) => BodyValueError::AbortReason(r),
-                    jsc::abort_signal::AbortReason::Js(v) => {
+                    jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
+                    jsc::AbortReason::Js(v) => {
                         BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
                     }
                 };
@@ -1665,20 +1687,13 @@ impl FetchTasklet {
     fn on_readable_stream_available(
         ctx: NonNull<c_void>,
         global_this: &JSGlobalObject,
-        readable: ReadableStream,
+        _: ReadableStream,
+        source: &jsc::WrapperGuard<'_, crate::webcore::byte_stream::Source>,
     ) {
         let this = Self::from_ctx(ctx);
-        if let crate::webcore::readable_stream::Source::Bytes(bytes) = readable.ptr {
-            // SAFETY: the caller holds the stream, which owns the live ByteStream. JS thread.
-            unsafe { this.response_stream.hold(bytes) };
-            if let Some(trace) = &this.trace
-                && let Some(bytes) = this.response_stream.bytes()
-                && let Some(source) = bytes.parent_const().this_jsvalue.get().try_get()
-            {
-                trace.tie_stores_to(global_this, source);
-            }
-        } else {
-            this.response_stream.release();
+        this.response_stream.hold(source);
+        if let Some(trace) = &this.trace {
+            trace.tie_stores_to(global_this, source.to_js());
         }
     }
 
@@ -1915,7 +1930,7 @@ impl FetchTasklet {
         // at this point we always should have metadata
         let metadata = self.metadata.as_ref().unwrap();
         // reshaped for borrowck — capture metadata fields before to_body_value() takes &mut self
-        let mut headers = HeadersRef::create_from_headers(metadata.headers());
+        let headers = HeadersRef::create_from_headers(metadata.headers());
         if self.result.decoded_from.is_compressed() {
             headers.set_body_facts(BodyFacts::decoded_from(self.result.decoded_from));
         }
@@ -2014,6 +2029,7 @@ impl FetchTasklet {
             http_ref: None,
             js_ref: None,
             global_this: GlobalRef::from(cx.global()),
+            realm: None,
             request_body: fetch_options.body,
             request_body_streaming_buffer: None,
             scheduled_response_buffer: MutableString::default(),
@@ -2235,7 +2251,9 @@ impl FetchTasklet {
         if this.is_waiting_request_stream_start {
             if let HTTPRequestBody::ReadableStream(stream_ref) = &this.request_body {
                 this.is_waiting_request_stream_start = false;
-                if let Some(stream) = stream_ref.get() {
+                if let Some(stream) = stream_ref.get()
+                    && this.global_this.bun_vm().script_allowed()
+                {
                     crate::dispatch::fold(stream.cancel_with_reason(&this.global_this, reason));
                 }
             }
@@ -2286,7 +2304,7 @@ impl FetchTasklet {
         &mut self,
         data: EncodedChunk<'_>,
         high_water_mark: usize,
-    ) -> Writable {
+    ) -> Writable<'static> {
         if self.signal_aborted() || self.request_body_mismatched {
             return Writable::Done;
         }
@@ -2476,8 +2494,7 @@ impl FetchTasklet {
             sink.source,
             SourceHandle::ByteStream(_) | SourceHandle::FileReader(_)
         );
-        sink.pending.result = Writable::Done;
-        sink.pending.run();
+        sink.pending.end();
         sink.source.close(None);
         if is_native {
             // No pump promise will settle. This may be the last ref.

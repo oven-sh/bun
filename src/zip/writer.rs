@@ -216,10 +216,9 @@ fn at_least(field: u16, version: u16) -> u16 {
 
 /// See [`Standing`].
 fn is_objectionable(header: &Header<'_>) -> bool {
-    const AES: u16 = 99;
     let is_control = |byte: &u8| *byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r');
     let is_text = |it: &[u8]| !it.iter().any(is_control) && strings::is_valid_utf8(it);
-    header.method() == AES
+    header.method() == method::AES
         || (header.flags() & flag::UTF8 != 0 && !(is_text(header.name) && is_text(header.comment)))
 }
 
@@ -252,7 +251,8 @@ struct LastHeader {
     start: usize,
     extra_len: u16,
     comment_start: usize,
-    local_extra_len: usize,
+    /// Of its local header, by libzip: the extra fields, and a name for which there is another one.
+    uncounted_len: usize,
 }
 
 /// The central directory in the making.
@@ -310,7 +310,9 @@ impl Directory {
             local_offset: narrow(local_offset),
             ..record
         };
-        let local_extra_len = member.new_local_extra(0, 0)?.len();
+        let has_other_name = extra::fields(&extra).any(|it| it.0 == extra::id::UNICODE_PATH);
+        let uncounted_len =
+            member.new_local_extra(0, 0)?.len() + if has_other_name { name.len() } else { 0 };
         let len = CentralRecord::LEN + name.len() + extra.len() + comment.len();
         self.reopen();
         self.bytes.try_reserve(len)?;
@@ -322,7 +324,7 @@ impl Directory {
             start: self.len,
             extra_len: record.extra_len,
             comment_start: self.bytes.len() - comment.len(),
-            local_extra_len,
+            uncounted_len,
         };
         (self.len, self.count) = (self.bytes.len(), self.count + 1);
         self.has_entry_at_start |= local_offset == 0;
@@ -509,15 +511,14 @@ impl Directory {
             known.try_reserve_exact(in_front.len() + rest.len())?;
             known.extend_from_slice(in_front);
             known.extend_from_slice(rest);
-            // libzip leaves the extra fields out of its count. Another directory takes up so much.
+            // Another directory takes up so much.
             let spans_most = self.has_entry_at_start
                 && !self.has_kept_entries
-                && self.last.local_extra_len < CentralRecord::LEN;
-            let standing = match spans_most {
-                _ if self.is_objectionable => Standing::Disapproved,
-                // PclZip searches from the front if there is one.
-                true if comment.is_empty() => Standing::Preferred,
-                _ => Standing::Unknown,
+                && self.last.uncounted_len < CentralRecord::LEN;
+            // PclZip searches from the front if there is a comment.
+            let standing = match spans_most && !self.is_objectionable && comment.is_empty() {
+                true => Standing::Preferred,
+                false => Standing::Doubtful,
             };
             end::check(size - known.len() as u64, &known, standing)?;
         }

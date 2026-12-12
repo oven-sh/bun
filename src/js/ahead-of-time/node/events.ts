@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ec57f462a3251842b8948c7c81180212fbd3299bdd2d6b5a7f02421825271e8c.
+// Written against that file with the SHA-256 a9f9ccd0cfaf81782df6459ad6008ac841ffaee51f529be397f4f19becaddadb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -123,6 +123,8 @@ declare global {
       (...args: any[]): unknown;
       /** On the wrapper that `once()` stores: the function that was given to it. */
       listener?: Listener;
+      /** As a listener of 'newListener', it does nothing for any event but 'data' and 'readable'. */
+      $ignoresNonReadEvents?: boolean;
     }
 
     /** One listener is stored bare, several in an array that is never changed in place. */
@@ -563,12 +565,15 @@ function _addListener(target: $Node.EventEmitter, type: $Node.EventName, fn: $No
   if (!events) {
     events = target._events = Object.create(null) as $Node.Events;
     target._eventsCount = 0;
-  } else if (events.newListener !== undefined) {
-    ("unlikely");
-    target.emit("newListener", type, fn.listener ?? fn);
-    // A newListener handler can replace `_events` (e.g. a once wrapper's
-    // removeListener dropping the count to 0 installs a fresh object).
-    events = target._events!;
+  } else {
+    const newListener = events.newListener;
+    if (newListener !== undefined && !canSkipNewListenerEvent(target, newListener, type)) {
+      ("unlikely");
+      target.emit("newListener", type, fn.listener ?? fn);
+      // A newListener handler can replace `_events` (e.g. a once wrapper's
+      // removeListener dropping the count to 0 installs a fresh object).
+      events = target._events!;
+    }
   }
   var existing = events[type];
   if (existing === undefined) {
@@ -588,6 +593,23 @@ function _addListener(target: $Node.EventEmitter, type: $Node.EventName, fn: $No
     ("unlikely");
     overflowWarning(target, type, handlers);
   }
+}
+
+// A node:http server listens for this on each of its connections, and does something only for the events that read.
+function canSkipNewListenerEvent(
+  target: $Node.EventEmitter,
+  newListener: $Node.Listener | $Node.Listener[],
+  type: $Node.EventName,
+): boolean {
+  return (
+    type !== "data" &&
+    type !== "readable" &&
+    typeof newListener === "function" &&
+    newListener.$ignoresNonReadEvents === true &&
+    // A proxy would see what the event reads.
+    !$isProxyObject(target) &&
+    target.emit === emit
+  );
 }
 
 const addListener = function addListener(this: $Node.EventEmitter, type: $Node.EventName, fn: $Node.Listener) {
@@ -1134,10 +1156,9 @@ function listenersController() {
   };
 }
 
-const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node.Listener[] = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionNodeEventsGetEventListeners",
-  1,
+const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node.Listener[] = $bindgen(
+  "EventTarget.bind.ts",
+  "getEventListeners",
 );
 
 function getEventListeners(emitter: EmitterOrTarget, type: $Node.EventName) {
@@ -1169,10 +1190,9 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets: EmitterOrTarg
 }
 Object.defineProperty(setMaxListeners, "name", { value: "setMaxListeners" });
 
-const jsEventTargetGetEventListenersCount: (target: unknown, type: unknown) => number | undefined = $newCppFunction(
-  "JSEventTarget.cpp",
-  "jsEventTargetGetEventListenersCount",
-  2,
+const countEventListenersOfEventTarget: (target: unknown, type: unknown) => number | undefined = $bindgen(
+  "EventTarget.bind.ts",
+  "countEventListeners",
 );
 
 function listenerCount(emitter: EmitterOrTarget, type: $Node.EventName) {
@@ -1181,7 +1201,7 @@ function listenerCount(emitter: EmitterOrTarget, type: $Node.EventName) {
   }
 
   // EventTarget
-  const evt_count = jsEventTargetGetEventListenersCount(emitter, type);
+  const evt_count = countEventListenersOfEventTarget(emitter, type);
   if (evt_count !== undefined) return evt_count;
 
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitter);

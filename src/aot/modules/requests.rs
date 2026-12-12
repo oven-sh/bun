@@ -35,6 +35,7 @@ use bun_sema::program::{
 };
 use bun_sema::resolve::{CodeFailure, ExternalKind};
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::collections::hash_map::Entry;
 
@@ -877,7 +878,7 @@ impl FileScanner<'_, '_> {
     }
 }
 
-fn find_type_attribute(
+pub(crate) fn find_type_attribute(
     files: &Files<'_>,
     hir: &hir::File<'_>,
     site: &ImportSite,
@@ -968,9 +969,9 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 }
 
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
-    match hir[import].is_deferred {
-        true => ImportPhase::Defer,
-        false => ImportPhase::Evaluation,
+    match hir[import].phase {
+        hir::ImportPhase::Evaluation => ImportPhase::Evaluation,
+        hir::ImportPhase::Defer | hir::ImportPhase::Source => ImportPhase::Defer,
     }
 }
 
@@ -981,7 +982,7 @@ pub(super) fn import_call_type_kind(
     call: ExprId,
 ) -> Option<ImportTypeKind> {
     let has_options = match hir[call].kind {
-        ExprKind::ImportCall { args } => args.len() > 1,
+        ExprKind::ImportCall { args, .. } => args.len() > 1,
         _ => true,
     };
     if !has_options {
@@ -1145,7 +1146,7 @@ pub(super) fn finish_requests(
         let files = modules.record_files.iter().zip(&finished.files);
         let files = files.filter(|(_, requests)| has_late_star(requests));
         finished.files_with_late_stars = files.map(|(&file, _)| file).collect();
-        finished.files_with_late_stars.sort_unstable();
+        finished.files_with_late_stars.sort_numbers();
     }
     let mut seen = FxHashSet::default();
     for (requests, &file) in finished.files.iter_mut().zip(&modules.record_files) {

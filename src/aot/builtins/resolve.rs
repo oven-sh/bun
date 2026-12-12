@@ -298,6 +298,7 @@ pub struct ResolvedBuiltins {
     stores_with_module_exports: Box<[ExprId]>,
     replaced_members: Box<[BuiltinId]>,
     opened_holders: Box<[BuiltinId]>,
+    replaces_promise: bool,
     names_added: Box<[(BuiltinId, Atom)]>,
     spy_calls: Box<[SpyCall]>,
     hands_spy_on: bool,
@@ -500,6 +501,11 @@ impl ResolvedBuiltins {
 
     pub fn opened_holders(&self) -> &[BuiltinId] {
         &self.opened_holders
+    }
+
+    /// Not found in a test run.
+    pub fn replaces_promise(&self) -> bool {
+        self.replaces_promise
     }
 
     pub fn names_added(&self) -> &[(BuiltinId, Atom)] {

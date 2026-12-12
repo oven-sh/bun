@@ -114,7 +114,7 @@ fn resolve_patchfile_path(project_dir: &[u8], patchfile_path: &[u8]) -> path::Pa
 /// `log` may outlive `source`.
 pub(crate) fn parse_patch_source<'a>(
     source: &'a Source<'a>,
-    log: &mut Log,
+    log: &Log,
 ) -> Option<bun_patch::PatchFile<'a>> {
     let at = |offset: usize| Range {
         loc: Loc {
@@ -254,7 +254,7 @@ impl PatchTask {
         let Callback::Apply(apply) = &mut self.callback else {
             unreachable!()
         };
-        if apply.logger.errors > 0 {
+        if apply.logger.has_errors() {
             Output::err_generic(
                 "failed to apply patchfile ({})",
                 format_args!("{}", BStr::new(&apply.patchfilepath)),
@@ -296,7 +296,10 @@ impl PatchTask {
                         let _ = calc_hash.logger.print(Output::error_writer());
                     } else {
                         Output::err_generic(
-                            "Failed to calculate hash for patch <b>{}<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Failed to calculate hash for patch <b>{}<r>"
+                            ),
                             format_args!("{}", BStr::new(&calc_hash.patchfile_path)),
                         );
                     }

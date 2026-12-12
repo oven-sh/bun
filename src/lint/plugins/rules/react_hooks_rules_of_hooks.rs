@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use crate::oxlint::{self, rules_of_hooks::Flow};
 use bun_core::strings;
 use bun_lint::code_path::{Event, Step, steps};
@@ -237,8 +238,8 @@ impl Ranges {
     pub(crate) fn new(ranges: impl Iterator<Item = Span>) -> Ranges {
         let (mut starts, mut ends): (Vec<u32>, Vec<u32>) =
             ranges.map(|it| (it.start, it.end)).unzip();
-        starts.sort_unstable();
-        ends.sort_unstable();
+        starts.sort_numbers();
+        ends.sort_numbers();
         Ranges { starts, ends }
     }
 
@@ -301,7 +302,7 @@ impl<'a> Memo<'a> {
                 .comments()
                 .filter(|it| strings::contains(it.value(), SUPPRESSION));
             let mut lines: Vec<u32> = comments.map(|it| file.line_of(it.end()) + 1).collect();
-            lines.sort_unstable();
+            lines.sort_numbers();
             lines
         });
         !lines.is_empty()

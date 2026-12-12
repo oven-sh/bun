@@ -7,12 +7,13 @@ edition.workspace = true
 path = "lib.rs"
 
 [dependencies]
+bun_sort.workspace = true
 bun_lint.workspace = true
 bun_react_compiler = { path = "../../react_compiler" }
 bun_alloc.workspace = true
 bun_ast.workspace = true
 bun_core.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 
 [dev-dependencies]
 bun_sema.workspace = true

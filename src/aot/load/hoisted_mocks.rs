@@ -4,12 +4,13 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Decl, SymbolId};
 use bun_sema::hir::{
     BinOp, Chain, ExportSpecId, ExprFlags, ExprId, ExprKind, FAR_IN_BRACKETS, File, FileBuilder,
-    Flags, Import, ImportEqualsId, ImportId, PatKind, PropKind, ResolutionMode, Span,
+    Flags, Import, ImportEqualsId, ImportId, ImportPhase, PatKind, PropKind, ResolutionMode, Span,
     SpecifierKind, SpecifierUse, StmtId, StmtKind, TypeNodeId, UnOp, VarDecl, VarKind, rare,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::TransformRequest;
 use bun_sema::util::FxHashMap;
+use bun_sort::SortByNumber;
 
 use crate::builtins::{RuntimeModule, table};
 
@@ -294,7 +295,9 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
             keys.iter()
                 .any(|&key| self.hir.import_attribute(attributes, key).is_some())
         };
-        if node.is_deferred || node.attributes.some().is_some_and(chooses_loader) {
+        if node.phase != ImportPhase::Evaluation
+            || node.attributes.some().is_some_and(chooses_loader)
+        {
             return Place::InPlace;
         }
         let names = self.names_of(import);
@@ -369,7 +372,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
                 ExprKind::Await(value) => self.without_type_syntax(value),
                 _ => first,
             };
-            let ExprKind::ImportCall { args } = self.hir[written].kind else {
+            let ExprKind::ImportCall { args, .. } = self.hir[written].kind else {
                 return None;
             };
             let path = self.hir.ids(args).next()?;
@@ -485,7 +488,7 @@ fn find_callees(file: &FileBuilder) -> Vec<ExprId> {
             callee
         })
         .collect();
-    callees.sort_unstable();
+    callees.sort_numbers();
     callees
 }
 
@@ -535,7 +538,8 @@ fn write_load(file: &mut FileBuilder, statement: StmtId, import: ImportId, local
     });
     let path = file.expr(ExprKind::String(path), start, loc.end);
     let args = file.list(&[path]);
-    let load = file.expr(ExprKind::ImportCall { args }, start, loc.end);
+    let phase = ImportPhase::Evaluation;
+    let load = file.expr(ExprKind::ImportCall { args, phase }, start, loc.end);
     let loaded = file.expr(ExprKind::Await(load), start, loc.end);
     let kind = if local == Atom::NONE {
         StmtKind::Expr(loaded)
@@ -608,7 +612,7 @@ impl Plan {
             (it.1, atoms.intern(&local))
         });
         let mut locals: Vec<(ImportId, Atom)> = locals.collect();
-        locals.sort_unstable_by_key(|it| it.0);
+        locals.sort_by_number(|it| it.0);
         let local_of = |import: ImportId| {
             let position = locals.binary_search_by_key(&import, |it| it.0);
             locals[position.expect("a use names an import that is lowered")].1
@@ -624,7 +628,7 @@ impl Plan {
                 is_callee,
             );
         }
-        file.parens.sort_by_key(|it| it.0);
+        file.parens.sort_by_number(|it| it.0);
         let find_use = |expression: ExprId| {
             let position = self
                 .uses
@@ -747,7 +751,7 @@ mod tests {
                 let ExprKind::Await(load) = hir[expression].kind else {
                     return None;
                 };
-                let ExprKind::ImportCall { args } = hir[load].kind else {
+                let ExprKind::ImportCall { args, .. } = hir[load].kind else {
                     return None;
                 };
                 text_of(hir.ids(args).next()?)
@@ -986,7 +990,7 @@ mod tests {
         let loads_what_it_mocks = |text: &str| {
             with_tree("a.test.ts", text, |hir, _, text_of| {
                 hir.exprs.iter().any(|it| match it.kind {
-                    ExprKind::ImportCall { args } => {
+                    ExprKind::ImportCall { args, .. } => {
                         let path = hir.ids(args).next().and_then(text_of);
                         path.as_deref() == Some("./mod")
                     }

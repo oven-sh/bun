@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::cmp::Reverse;
 use std::borrow::Cow;
 
@@ -329,7 +330,7 @@ fn parse_feature_sets(sections: &Sections<'_>) -> Result<Vec<FeatureSet>, TableE
         sets.push(parse_set_members(member_list)?);
         member_lists.push(member_list);
     }
-    member_lists.sort_unstable();
+    member_lists.shared_sort();
     let are_sets_distinct = member_lists.is_sorted_by(|left, right| left < right);
     if !members.is_complete() || !are_sets_distinct {
         return Err(MALFORMED);
@@ -343,7 +344,7 @@ fn are_some_of_set(readers: SetIndex, set: SetIndex, sets: &[FeatureSet]) -> boo
 
 fn have_distinct_modules(texts: &[ModuleText]) -> bool {
     let mut modules: Vec<u16> = texts.iter().map(|text| text.module).collect();
-    modules.sort_unstable();
+    modules.sort_numbers();
     modules.is_sorted_by(|left, right| left < right)
 }
 
@@ -430,9 +431,9 @@ fn select_largest_ranges(ranges: &[RemovedRange], room: usize) -> Cow<'_, [Remov
         return Cow::Borrowed(ranges);
     }
     let mut largest = ranges.to_vec();
-    largest.sort_unstable_by_key(|range| (Reverse(range.size), range.start));
+    largest.sort_by_number(|range| (Reverse(range.size), range.start));
     largest.truncate(room);
-    largest.sort_unstable_by_key(|range| range.start);
+    largest.sort_by_number(|range| range.start);
     Cow::Owned(largest)
 }
 

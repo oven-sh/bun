@@ -1,17 +1,19 @@
-// Must come before ../replacements.ts: the two import each other, and builtin-parser.ts reads function_replacements while it loads.
 import fs from "node:fs";
 import path from "node:path";
 import { census, censusOfText } from "../builtin-name-census.ts";
 import { jscNames } from "../builtin-names.ts";
-import "../builtin-parser.ts";
 import { functionFiles, locate, sourceFiles } from "../builtins-manifest-model.ts";
-import { define, globalsToPrefix, numberedClasses, numberedErrorCodes } from "../replacements.ts";
+import { readOptions, writeOutputs } from "../generator.ts";
+import { isHidden } from "../helpers.ts";
+import { enumDefines, globalsToPrefix, numberedClasses, numberedErrorCodes } from "../replacements.ts";
 import type { SyntaxUses } from "./build-syntax.ts";
+import { Problems } from "./declarations.ts";
+import { serialize } from "./handover.ts";
 import type { ModelEngineFile } from "./model.ts";
+import { engineFlags, engineOptionsOf, exitWithError, loadEngine, ownBunRoot } from "./options.ts";
 import { compareBytes } from "./paths.ts";
 import { errorKinds, type IntrinsicPosition } from "./vocabulary.ts";
 
-const intrinsicDefinePrefix = "__intrinsic__";
 // The private names of src/aot/prelude. Plain Bun never runs that code, so src/js/builtins/BunBuiltinNames.h does not list them. The prelude alone reads and writes them, never native code.
 const preludePrivateNames = ["nextPosition", "steppedText"];
 
@@ -19,7 +21,7 @@ function hostSourceFiles(bunRoot: string): string[] {
   const prelude = path.join(bunRoot, "src/aot/prelude");
   const preludeFiles = fs
     .readdirSync(prelude, { withFileTypes: true })
-    .filter(entry => entry.isFile() && entry.name.endsWith(".ts"))
+    .filter(entry => entry.isFile() && !isHidden(entry.name) && entry.name.endsWith(".ts"))
     .map(entry => entry.name)
     .sort(compareBytes);
   const library = [...sourceFiles, ...functionFiles].map(locate);
@@ -27,15 +29,10 @@ function hostSourceFiles(bunRoot: string): string[] {
 }
 
 export function collectSyntaxUses(bunRoot: string, engineFiles: readonly ModelEngineFile[]): SyntaxUses {
-  const definedNames = new Set(
-    Object.keys(define)
-      .filter(key => key.startsWith(intrinsicDefinePrefix))
-      .map(key => key.slice(intrinsicDefinePrefix.length)),
-  );
   const names = new Map<string, Set<IntrinsicPosition>>();
   const engineUses = engineFiles.flatMap(({ name, text }) => censusOfText(name, text));
   for (const { name, position } of [...census(hostSourceFiles(bunRoot)), ...engineUses]) {
-    if (definedNames.has(name)) continue;
+    if (Object.hasOwn(enumDefines, name)) continue;
     const positions = names.get(name);
     if (positions === undefined) names.set(name, new Set([position]));
     else positions.add(position);
@@ -62,3 +59,13 @@ export function collectSyntaxUses(bunRoot: string, engineFiles: readonly ModelEn
     inheritableClasses: numberedClasses,
   };
 }
+
+async function main(): Promise<void> {
+  const { output, ...flags } = readOptions({ ...engineFlags, output: "path" });
+  const problems = new Problems();
+  const { engineFiles } = await loadEngine(engineOptionsOf(flags), problems);
+  problems.throwIfAny();
+  writeOutputs(new Map([[output, serialize(collectSyntaxUses(ownBunRoot, engineFiles))]]));
+}
+
+if (import.meta.main) main().catch(exitWithError);

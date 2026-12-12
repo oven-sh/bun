@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::code_path::{CurrentSegments, Event, Step, starts_code_path, steps_of_code_path};
 use bun_lint::prelude::*;
 use bun_lint::semantic::DeclarationKinds;
@@ -282,7 +283,7 @@ impl<'a, 'v> Variable<'a, 'v> {
                     .map(move |segment| (segment.id(), index as u32))
             })
             .collect();
-        in_segments.sort_unstable();
+        in_segments.sort_numbers();
         Variable {
             assignments,
             reads,
@@ -458,7 +459,7 @@ impl<'a, 'v> Variable<'a, 'v> {
             Some(next) => overwritten(next),
             None => _ = self.is_read_later(self.assignments.get(index)?, overwritten),
         }
-        lines.sort_unstable();
+        lines.sort_numbers();
         lines.dedup();
         let line_list = match lines[..] {
             [] => return Some("Never read after this.".to_owned()),

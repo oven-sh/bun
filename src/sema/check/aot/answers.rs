@@ -325,6 +325,14 @@ pub enum ClassDeclaration {
     Class(ClassRef),
     Function(FunctionRef),
 }
+bun_sort::number_key! {
+    ClassRef: (FileId, ClassId), |it| (it.file, it.class);
+    FunctionRef: (FileId, FnId), |it| (it.file, it.function);
+    ClassDeclaration: (bool, FileId, u32), |it| match it {
+        ClassDeclaration::Class(class) => (false, class.file, class.class.0),
+        ClassDeclaration::Function(function) => (true, function.file, function.function.0),
+    };
+}
 
 impl ClassDeclaration {
     pub fn file(self) -> FileId {

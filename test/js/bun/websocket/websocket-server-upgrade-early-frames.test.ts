@@ -6,7 +6,7 @@
 // read ended inside a frame, the next read started in the middle of it and the
 // server closed the connection. The `ws` package on Node parses these bytes
 // (it unshifts the 'upgrade' event's head into the socket). So does Bun.serve.
-import type { Server } from "bun";
+import type { Server, ServerWebSocket } from "bun";
 import { serve } from "bun";
 import { describe, expect, it } from "bun:test";
 import { tls as tlsCert } from "harness";
@@ -323,6 +323,70 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
       expect(events).toEqual(["open", "message:early", "ping:p", "message:later"]);
     },
   );
+
+  describe.each([false, true])("with a server.upgrade() in a later turn of the event loop (tls: %p)", useTls => {
+    type AfterAwait = (ws: ServerWebSocket<undefined>, events: string[], roundTrip: () => Promise<unknown>) => unknown;
+    async function upgradeLate(afterAwait: AfterAwait, behindFrames: "nothing" | "FIN") {
+      const events: string[] = [];
+      const settled = Promise.withResolvers<void>();
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: useTls ? tlsCert : undefined,
+        async fetch(req, srv) {
+          if (new URL(req.url).pathname === "/plain") return new Response();
+          await new Promise(setImmediate);
+          events.push(`upgrade() returned ${srv.upgrade(req)}`);
+        },
+        websocket: {
+          async open(ws) {
+            events.push("open");
+            await null;
+            events.push("open continued");
+            afterAwait(ws, events, () => fetch(new URL("/plain", server.url), { tls: { ca: tlsCert.cert } }));
+          },
+          message(ws, message) {
+            events.push(`message:${message}`);
+            if (behindFrames === "nothing") settled.resolve();
+          },
+          close(ws, code) {
+            events.push(`close:${code}`);
+            settled.resolve();
+          },
+        },
+      });
+      using client = await rawClient(server.port!, useTls);
+      client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), text("early")]));
+      if (behindFrames === "FIN") client.socket.once("data", () => client.socket.end());
+      await settled.promise;
+      return [...events];
+    }
+    const opened = ["open", "upgrade() returned true", "open continued"];
+
+    it("wait until it has returned and open()'s microtasks have run", async () => {
+      expect(await upgradeLate(() => {}, "nothing")).toEqual([...opened, "message:early"]);
+    });
+
+    it.each([
+      ["nothing", ["resume()", "message:early"]],
+      ["FIN", ["resume()", "message:early", "close:1006"]],
+    ] as const)("wait for resume() when open() pauses, with %s behind them", async (behindFrames, expected) => {
+      const pauseForAWhile: AfterAwait = async (ws, events, roundTrip) => {
+        ws.pause();
+        await roundTrip();
+        events.push("resume()");
+        ws.resume();
+      };
+      expect(await upgradeLate(pauseForAWhile, behindFrames)).toEqual([...opened, ...expected]);
+    });
+
+    it.each([
+      ["close()", (ws: ServerWebSocket<undefined>) => ws.close(1008), "close:1008"],
+      ["terminate()", (ws: ServerWebSocket<undefined>) => ws.terminate(), "close:1006"],
+    ])("are dropped when open() calls %s after an await", async (_, refuse, closed) => {
+      expect(await upgradeLate(refuse, "nothing")).toEqual([...opened, closed]);
+    });
+  });
 
   // server.upgrade() for one connection can run in a microtask of another
   // connection's request. The bytes after that other request are not frames

@@ -654,7 +654,7 @@ impl<'a> PackageInstaller<'a> {
                 crate::prune::remove_planted_link(&self.root_node_modules_folder, &bin_dir)
         {
             bun_ast::add_error_pretty!(
-                manager.log_mut(),
+                manager.log,
                 None,
                 bun_ast::Loc::EMPTY,
                 "failed to link into <b>{}<r>: {}",
@@ -826,7 +826,7 @@ impl<'a> PackageInstaller<'a> {
                         }
                     } else {
                         bun_ast::add_error_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "failed to link <b>{}<r>: {}",
@@ -1516,13 +1516,16 @@ impl<'a> PackageInstaller<'a> {
             let mut temp_lockfile = Lockfile::default();
             temp_lockfile.init_empty();
             let mut string_builder = temp_lockfile.string_builder();
-            let log = self.manager().log_mut();
+            let log = self.manager().log;
             match temp.fill_from_package_json(&mut string_builder, log, folder_path) {
                 Ok(gypfile) => break 'brk (temp, Some(gypfile)),
                 Err(err) => {
                     if log_level != Options::LogLevel::Silent {
                         Output::err_generic(
-                            "failed to fill lifecycle scripts for <b>{}<r>: {}",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "failed to fill lifecycle scripts for <b>{}<r>: {}"
+                            ),
                             (bstr::BStr::new(alias), err.name()),
                         );
                     }
@@ -1769,7 +1772,10 @@ impl<'a> PackageInstaller<'a> {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
                             "ENAMETOOLONG",
-                            "folder path for package <b>{}<r> is too long",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "folder path for package <b>{}<r> is too long"
+                            ),
                             (bstr::BStr::new(pkg_name.slice(string_buf!())),),
                         );
                     }
@@ -1849,7 +1855,10 @@ impl<'a> PackageInstaller<'a> {
                         if log_level != Options::LogLevel::Silent {
                             Output::err(
                                 "ENAMETOOLONG",
-                                "link path for package <b>{}<r> is too long",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "link path for package <b>{}<r> is too long"
+                                ),
                                 (bstr::BStr::new(pkg_name.slice(string_buf!())),),
                             );
                         }
@@ -2011,7 +2020,10 @@ impl<'a> PackageInstaller<'a> {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
                             err,
-                            "Failed to open node_modules folder for <r><red>{}<r> in {}",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Failed to open node_modules folder for <r><red>{}<r> in {}"
+                            ),
                             (
                                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                                 bun_core::fmt::fmt_path(
@@ -2196,7 +2208,7 @@ impl<'a> PackageInstaller<'a> {
                 && let Ok(dest) = destination_dir.open_at(installer.destination_dir_subpath)
             {
                 for text in package_install::lay_folder_links(installer.cache_dir_subpath, &dest) {
-                    self.manager().log_mut().add_warning_fmt(
+                    self.manager().log.add_warning_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!("{}", bun_core::fmt::escape_control_chars(&text)),
@@ -2413,7 +2425,10 @@ impl<'a> PackageInstaller<'a> {
                                 Err(_) => {
                                     Output::err(
                                         "EACCES",
-                                        "Permission denied while installing <b>{}<r>",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "Permission denied while installing <b>{}<r>"
+                                        ),
                                         (name,),
                                     );
                                     Global::exit(1);
@@ -2445,13 +2460,16 @@ impl<'a> PackageInstaller<'a> {
 
                     Output::err(
                         "EACCES",
-                        "Permission denied while installing <b>{}<r>",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "Permission denied while installing <b>{}<r>"
+                        ),
                         (name,),
                     );
                 } else {
                     Output::err(
                         cause.err,
-                        "failed {} for package <b>{}<r>",
+                        bun_core::pretty_str!(stderr, "failed {} for package <b>{}<r>"),
                         (bstr::BStr::new(cause.step.name()), name),
                     );
                 }
@@ -2568,7 +2586,7 @@ impl<'a> PackageInstaller<'a> {
                 folder_name,
                 resolution,
             );
-        let log = self.manager().log_mut();
+        let log = self.manager().log;
         let scripts_list =
             match scripts.get_list(log, package_path, folder_name, resolution, trusted) {
                 Ok(Some(list)) => list,

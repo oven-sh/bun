@@ -59,6 +59,25 @@ describe("tls.connect hostname verification without explicit servername", () => 
     });
   });
 
+  const withIsServer = { host: "127.0.0.1", ca, isServer: true };
+  const clients: Record<string, (port: number) => EventEmitter> = {
+    "tls.connect(options)": port => tls.connect({ ...withIsServer, port }),
+    "tls.connect({ socket })": port => tls.connect({ ...withIsServer, socket: net.connect(port, "127.0.0.1") }),
+    "https.get(options)": port => https.get({ ...withIsServer, port, agent: false }),
+    "http2.connect(authority, options)": port => http2.connect(`https://127.0.0.1:${port}`, withIsServer),
+  };
+  for (const [name, connect] of Object.entries(clients)) {
+    test(`${name} makes a client, whatever options.isServer says`, async () => {
+      await withServer(async port => {
+        const { promise, resolve } = Promise.withResolvers<string | undefined>();
+        connect(port)
+          .on("error", (err: NodeJS.ErrnoException) => resolve(err.code))
+          .on("close", () => resolve("closed with no error"));
+        assert.strictEqual(await promise, "ERR_TLS_CERT_ALTNAME_INVALID");
+      });
+    });
+  }
+
   test("only a check that can see the issuers has them looked up", async () => {
     await withServer(async port => {
       async function connect(options: tls.ConnectionOptions) {

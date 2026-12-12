@@ -1,5 +1,6 @@
 //! Merges histograms that are alike.
 
+use bun_sort::SortByNumber;
 use core::hint::select_unpredictable;
 
 use bun_highway::brotli::{Description, Sums, reprice, sum_up, tally};
@@ -469,7 +470,7 @@ impl Clusters {
             let total: u32 = items.get(index).iter().map(|entry| entry.count).sum();
             (total != 0).then_some(u64::from(!total) << 32 | index as u64)
         }));
-        order.sort_unstable();
+        order.sort_numbers();
         for index in order.into_iter().map(|key| key as u32 as usize) {
             let choices = limit.max.min(self.count + 1);
             if choices > self.groups.len() * LANES {

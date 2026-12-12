@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::fmt::Write as _;
 use core::marker::ConstParamTy;
 use core::mem::MaybeUninit;
@@ -470,7 +471,7 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) dependencies: &'a [Dependency],
     pub(crate) resolution_lists: &'a [DependencyIDSlice],
     pub(crate) queue: TreeFiller,
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     /// Stored as `ParentRef` (raw
     /// non-null backref) so the construction site (`Lockfile::hoist`) can
     /// split-borrow `resolutions` mutably without borrowck rejecting the
@@ -791,7 +792,7 @@ pub(crate) fn bind_served_peers(
     let mut placed: Vec<DependencyID> = rows
         .filter(|&row| dependencies[row as usize].behavior.is_peer())
         .collect();
-    placed.sort_unstable();
+    placed.sort_numbers();
     served.retain(|&(dep_id, _)| placed.binary_search(&dep_id).is_err());
     for (dep_id, pkg_id) in served.drain(..) {
         resolutions[dep_id as usize] = pkg_id;
@@ -1202,7 +1203,7 @@ impl LinkedRows<'_> {
                 in_the_way.push(name_hash);
             }
         }
-        in_the_way.sort_unstable();
+        in_the_way.sort_numbers();
         !in_the_way.is_empty()
             && kept.rows().any(|(_, row)| {
                 in_the_way

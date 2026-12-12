@@ -27,7 +27,6 @@ use css_values::time::Time;
 use css_values::url::Url;
 
 use crate::properties::animation::AnimationName;
-use crate::rules::supports::SupportsCondition;
 
 use bun_core::strings;
 use bun_wyhash::Wyhash;
@@ -449,16 +448,18 @@ impl<'bump> TokenList<'bump> {
                             }
                         }
                     }
-                    if strings::eql(*f, b"url") && !input.flags.raw_url_tokens() {
+                    let is =
+                        |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(f, name);
+                    if is(b"url") && !input.flags.raw_url_tokens() {
                         input.reset(&state);
                         tokens.push(TokenOrValue::Url(Url::parse(input)?));
-                    } else if strings::eql(*f, b"var") {
+                    } else if is(b"var") {
                         let var = input.parse_nested_block(|input2| {
                             let thevar = Variable::parse(input2, options, depth + 1)?;
                             Ok(TokenOrValue::Var(thevar))
                         })?;
                         tokens.push(var);
-                    } else if strings::eql(*f, b"env") {
+                    } else if is(b"env") {
                         let env = input.parse_nested_block(|input2| {
                             let env =
                                 EnvironmentVariable::parse_nested(input2, options, depth + 1)?;
@@ -573,27 +574,18 @@ impl<'bump> TokenList<'bump> {
         &mut self,
         bump: &'bump Arena,
         targets: &css::targets::Targets,
-    ) -> css::SmallList<Fallbacks<'bump>, 2> {
+    ) -> ColorFallbacks<'bump> {
         // Get the full list of possible fallbacks, and remove the lowest one, which will replace
         // the original declaration. The remaining fallbacks need to be added as @supports rules.
         let mut fallbacks = self.get_necessary_fallbacks(targets);
         let lowest_fallback = fallbacks.lowest();
         fallbacks.remove(lowest_fallback);
 
-        let mut res = css::SmallList::<Fallbacks, 2>::default();
-        if fallbacks.contains(ColorFallbackKind::P3) {
-            res.append((
-                ColorFallbackKind::P3.supports_condition(),
-                self.get_fallback(bump, ColorFallbackKind::P3),
-            ));
-        }
-
-        if fallbacks.contains(ColorFallbackKind::LAB) {
-            res.append((
-                ColorFallbackKind::LAB.supports_condition(),
-                self.get_fallback(bump, ColorFallbackKind::LAB),
-            ));
-        }
+        let res = [ColorFallbackKind::P3, ColorFallbackKind::LAB].map(|kind| {
+            fallbacks
+                .contains(kind)
+                .then(|| self.get_fallback(bump, kind))
+        });
 
         if !lowest_fallback.is_empty() {
             for token_or_value in self.v.iter_mut() {
@@ -652,12 +644,35 @@ impl<'bump> TokenList<'bump> {
         fallbacks
     }
 
+    pub(crate) fn is_any_keyword(&self, keywords: &[&[u8]]) -> bool {
+        matches!(
+            self.v.as_slice(),
+            [TokenOrValue::Token(Token::Ident(ident))]
+                if strings::eql_any_case_insensitive_ascii(ident, keywords)
+        )
+    }
+
+    pub(crate) fn has_var_or_env(&self) -> bool {
+        self.v.iter().any(|token_or_value| match token_or_value {
+            TokenOrValue::Var(_) | TokenOrValue::Env(_) => true,
+            TokenOrValue::Function(f) => f.arguments.has_var_or_env(),
+            TokenOrValue::UnresolvedColor(
+                UnresolvedColor::RGB { alpha, .. } | UnresolvedColor::HSL { alpha, .. },
+            ) => alpha.has_var_or_env(),
+            TokenOrValue::UnresolvedColor(UnresolvedColor::LightDark { light, dark }) => {
+                light.has_var_or_env() || dark.has_var_or_env()
+            }
+            _ => false,
+        })
+    }
+
     // eql / hash / deep_clone — provided by `#[derive(CssEql, CssHash, DeepClone)]`.
 }
 
 pub type TokenListFns<'bump> = TokenList<'bump>;
 
-pub(crate) type Fallbacks<'bump> = (SupportsCondition<'bump>, TokenList<'bump>);
+/// The value for browsers with P3, then for browsers with `lab()`.
+pub(crate) type ColorFallbacks<'bump> = [Option<TokenList<'bump>>; 2];
 
 /// A color value with an unresolved alpha value (e.g. a variable).
 /// These can be converted from the modern slash syntax to older comma syntax.
@@ -1321,6 +1336,19 @@ pub struct UnparsedProperty<'bump> {
 }
 
 impl<'bump> UnparsedProperty<'bump> {
+    /// A browser drops a value that it cannot parse, and uses the declaration before it.
+    pub(crate) fn is_always_valid(&self) -> bool {
+        use css::css_properties::PropertyId;
+        self.value.has_var_or_env()
+            || self
+                .value
+                .is_any_keyword(&[b"initial", b"inherit", b"unset"])
+            || (matches!(
+                self.property_id,
+                PropertyId::TextShadow | PropertyId::BoxShadow(_)
+            ) && self.value.is_any_keyword(&[b"none"]))
+    }
+
     pub(crate) fn parse(
         property_id: css::properties::PropertyId<'bump>,
         input: &mut Parser<'_, 'bump>,

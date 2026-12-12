@@ -28,10 +28,6 @@ bun_bundler::link_impl_DevServerHandle! {
                 .map_err(Into::into)
         },
         put_or_overwrite_asset(path, contents, content_hash) => {
-            // `path` was erased from `&bun_resolver::fs::Path<'_>` at the
-            // `DevServerHandle::put_or_overwrite_asset_erased` call site. Re-wrap
-            // bytes as an owned blob (ownership is transferred).
-            let path = &*path.cast::<bun_resolver::fs::Path<'_>>();
             let blob = crate::webcore::blob::Any::from_owned_slice(contents.to_vec());
             (*this).put_or_overwrite_asset(path, blob, content_hash).map_err(Into::into)
         },
@@ -58,7 +54,7 @@ bun_bundler::link_impl_DevServerHandle! {
             (*this)
                 .current_bundle
                 .as_mut()
-                .map(|c| (&raw mut c.start_data).cast::<()>())
+                .map(|c| &raw mut c.start_data)
                 .unwrap_or(core::ptr::null_mut())
         },
         register_barrel_with_deferrals(path) => {
@@ -87,11 +83,6 @@ impl DevServer {
     #[inline]
     pub(crate) fn bundler_handle(&mut self) -> bun_bundler::dispatch::DevServerHandle {
         // SAFETY: `self` is the single per-process DevServer; outlives all dispatch.
-        unsafe {
-            bun_bundler::dispatch::DevServerHandle::new(
-                bun_bundler::dispatch::DevServerHandleKind::Bake,
-                self,
-            )
-        }
+        unsafe { bun_bundler::dispatch::DevServerHandle::of(self) }
     }
 }

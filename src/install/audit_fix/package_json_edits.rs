@@ -149,7 +149,7 @@ pub(super) fn apply(manager: &mut PackageManager, plan: &super::FixPlan) -> crat
     if edits.is_empty() {
         return Ok(());
     }
-    index_sort::sort_vec_by(&mut edits, |a, b| a.owner.cmp(&b.owner));
+    index_sort::sort_slice_by(&mut edits, |a, b| a.owner.cmp(&b.owner));
 
     let mut start = 0;
     while start < edits.len() {

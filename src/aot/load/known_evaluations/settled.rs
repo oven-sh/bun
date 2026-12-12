@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::rc::Rc;
 
 use bun_core::strings::contains;
@@ -112,7 +113,7 @@ fn collect_identifiers(hir: &File<'_>, bound: &Bound<'_>, atoms: &Interner<'_>) 
     let values = hir.members.iter().filter(|it| it.init.is_some());
     let values = values.map(|it| (hir[it.init].pos, hir[it.init].end, Owner::FieldValue));
     let mut ranges: Vec<(u32, u32, Owner)> = functions.chain(values).collect();
-    ranges.sort_by_key(|it| (it.0, std::cmp::Reverse(it.1)));
+    ranges.sort_by_number(|it| (it.0, std::cmp::Reverse(it.1)));
     let assign_owners = |sorted: &mut dyn Iterator<Item = (u32, &mut Owner)>| {
         let mut next = 0;
         let mut open: Vec<(u32, Owner)> = Vec::new();
@@ -131,12 +132,12 @@ fn collect_identifiers(hir: &File<'_>, bound: &Bound<'_>, atoms: &Interner<'_>) 
     let mut identifiers: Vec<(u32, ExprId, Owner)> = identifiers
         .map(|it| (hir[it].pos, it, Owner::File))
         .collect();
-    identifiers.sort_by_key(|it| (it.0, it.1));
+    identifiers.sort_by_number(|it| (it.0, it.1));
     assign_owners(&mut identifiers.iter_mut().map(|it| (it.0, &mut it.2)));
     let patterns = (0..hir.pats.len() as u32).map(PatId);
     let names = patterns.filter(|&it| matches!(hir[it].kind, PatKind::Ident(_)));
     let mut names: Vec<(u32, PatId)> = names.map(|it| (hir[it].pos, it)).collect();
-    names.sort_unstable();
+    names.sort_numbers();
     let statements = (0..hir.stmts.len() as u32).map(StmtId);
     let jumps = statements.filter(|&it| {
         matches!(
@@ -146,7 +147,7 @@ fn collect_identifiers(hir: &File<'_>, bound: &Bound<'_>, atoms: &Interner<'_>) 
     });
     let mut jumps: Vec<(u32, StmtId, Owner)> =
         jumps.map(|it| (hir[it].loc.pos, it, Owner::File)).collect();
-    jumps.sort_by_key(|it| (it.0, it.1));
+    jumps.sort_by_number(|it| (it.0, it.1));
     assign_owners(&mut jumps.iter_mut().map(|it| (it.0, &mut it.2)));
     let possible_callbacks = find_callbacks(hir, bound, atoms);
     let mut callbacks: FxHashSet<(u32, FnId, FnId)> = FxHashSet::default();
@@ -182,7 +183,7 @@ fn collect_identifiers(hir: &File<'_>, bound: &Bound<'_>, atoms: &Interner<'_>) 
         }
     }
     let mut callbacks: Vec<(u32, FnId, FnId)> = callbacks.into_iter().collect();
-    callbacks.sort_unstable();
+    callbacks.sort_numbers();
     let classes = hir.exprs.iter().filter_map(|it| match it.kind {
         ExprKind::Class(class) if hir[class].start < it.pos => Some((it.pos, hir[class].start)),
         _ => None,
@@ -248,9 +249,9 @@ pub(crate) fn find_settled_evals<'s>(
     let mut settled: Vec<SettledFunction> = Vec::new();
     let mut unsettled: Vec<(Owner, Evals)> = Vec::new();
     let mut by_function: Vec<(Owner, Evals)> = by_function.into_iter().collect();
-    by_function.sort_by_key(|it| it.1.positions.iter().copied().min());
+    by_function.sort_by_number(|it| it.1.positions.iter().copied().min());
     for (owner, mut evals) in by_function {
-        evals.positions.sort_unstable();
+        evals.positions.sort_numbers();
         let Owner::Function(function) = owner else {
             unsettled.push((owner, evals));
             continue;
@@ -315,7 +316,7 @@ pub(crate) fn find_settled_evals<'s>(
             .collect();
     }
     let mut calls: Vec<CallId> = settled.into_iter().flat_map(|it| it.evals.calls).collect();
-    calls.sort_unstable();
+    calls.sort_numbers();
     calls
 }
 
@@ -791,6 +792,10 @@ impl Settler<'_, '_> {
                 }
             }
             StmtKind::ForIn { left, expr, body } => {
+                // `for (var key = value in object)`
+                if let StmtKind::Var(_) = hir[left].kind {
+                    self.statement(left)?;
+                }
                 let Value::Object(id) = self.expression(expr)? else {
                     return None;
                 };
@@ -953,7 +958,7 @@ impl Settler<'_, '_> {
                 let index = self.expression(index)?;
                 match self.to_key(&index) {
                     Some(key) => self.property(&object, &key),
-                    None => Value::Unknown,
+                    None => self.unknown_property(&object),
                 }
             }
             ExprKind::Call(call) => {
@@ -1077,8 +1082,29 @@ impl Settler<'_, '_> {
         Some(object)
     }
 
-    fn property(&self, object: &Value, key: &[u8]) -> Value {
+    /// It may be any value that the object holds, or call a getter that the program has added to arrays.
+    fn unknown_property(&mut self, object: &Value) -> Value {
         match object {
+            Value::Object(id) if self.objects[id.0].is_array => self.lose(object),
+            Value::Object(id) => {
+                for (_, value) in self.objects[id.0].properties.clone() {
+                    self.lose(&value);
+                }
+            }
+            _ => {}
+        }
+        Value::Unknown
+    }
+
+    fn property(&mut self, object: &Value, key: &[u8]) -> Value {
+        match object {
+            Value::Object(id)
+                if self.objects[id.0].is_array
+                    && key != b"length"
+                    && Object::index_of_key(key).is_none() =>
+            {
+                self.unknown_property(object)
+            }
             Value::Object(id) => self.objects[id.0].get(key),
             Value::String(text) if text.is_ascii() && key == b"length" => {
                 Value::Number(text.len() as f64)
@@ -1435,9 +1461,17 @@ impl Settler<'_, '_> {
             _ => (None, None),
         };
         if let Some(receiver) = receiver {
+            let method = name.as_ref().filter(|it| is_locked_method(&receiver, it));
+            if method.is_none() {
+                // A getter runs ahead of the arguments.
+                match &name {
+                    Some(name) => self.property(&receiver, name),
+                    None => self.unknown_property(&receiver),
+                };
+            }
             let args = self.arguments(written)?;
-            if let (Some(name), Some(args)) = (&name, &args)
-                && let Some(value) = self.call_method(&receiver, name, args)?
+            if let (Some(method), Some(args)) = (method, &args)
+                && let Some(value) = self.call_method(&receiver, method, args)?
             {
                 return Some(value);
             }
@@ -1532,14 +1566,6 @@ impl Settler<'_, '_> {
         name: &[u8],
         args: &[Value],
     ) -> Option<Option<Value>> {
-        let holder = match receiver {
-            Value::String(_) => BuiltinId::StringPrototype,
-            _ => BuiltinId::ArrayPrototype,
-        };
-        let method = table::find_name(name).and_then(|name| table::own_member(holder, name));
-        if !method.is_some_and(table::is_locked) {
-            return Some(None);
-        }
         match receiver {
             Value::String(text) => {
                 let value = match name {
@@ -1653,6 +1679,15 @@ impl Settler<'_, '_> {
         };
         Some(Some(value))
     }
+}
+
+fn is_locked_method(receiver: &Value, name: &[u8]) -> bool {
+    let holder = match receiver {
+        Value::String(_) => BuiltinId::StringPrototype,
+        _ => BuiltinId::ArrayPrototype,
+    };
+    let method = table::find_name(name).and_then(|name| table::own_member(holder, name));
+    method.is_some_and(table::is_locked)
 }
 
 fn without_pattern(value: Value) -> Value {

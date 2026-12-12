@@ -6,6 +6,8 @@ pub struct BuiltinName(pub u32);
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct RuntimeFunction(pub u32);
 
+bun_sort::id_key! { BuiltinName, |it| it.0, |number| BuiltinName(number); }
+
 macro_rules! dense_enum {
     ($type:ident, $count:ident) => {
         impl $type {
@@ -21,6 +23,8 @@ macro_rules! dense_enum {
                 Self::ALL.get(word as usize).copied()
             }
         }
+
+        bun_sort::number_key! { $type: u32, |it| it.to_wire(); }
 
         impl Default for $type {
             fn default() -> Self {

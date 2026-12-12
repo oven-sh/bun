@@ -17,6 +17,7 @@ use bun_lint_oxlint::ast_util::{
 };
 use bun_lint_oxlint::module_record::debug;
 use bun_lint_oxlint::regex_flags::rust_regex;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -907,7 +908,7 @@ pub(crate) mod no_identical_title {
                 .iter()
                 .map(|it| (it.argument.span(), it.is_describe, it.parent))
                 .collect();
-            kind_and_spans.sort_unstable_by_key(|it| it.2);
+            kind_and_spans.sort_by_number(|it| it.2);
             for (previous, (span, is_describe, parent)) in
                 kind_and_spans.iter().zip(kind_and_spans.iter().skip(1))
             {

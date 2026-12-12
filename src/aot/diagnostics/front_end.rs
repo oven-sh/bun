@@ -12,6 +12,7 @@ use bun_sema::resolve::CodeFailure;
 use bun_sema_driver::format::plural;
 use bun_sema_driver::host::to_native;
 use bun_sema_driver::{BuildDiagnostic, EntryPointFailure, Incomplete, LoadFailure, log_message};
+use bun_sort::SharedSort;
 
 use super::sink::{append_location, to_driver_diagnostic, to_log_message};
 use super::{
@@ -58,7 +59,7 @@ impl Diagnostics {
                 (package, path)
             })
             .collect();
-        places.sort_unstable();
+        places.shared_sort();
         for of_package in places.chunk_by(|left, right| left.0 == right.0) {
             let count = plural(of_package.len(), b"type error", b"type errors");
             let arguments = [&of_package[0].0[..], &count[..]];

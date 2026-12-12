@@ -39,6 +39,7 @@ impl<'a> SectionWriter<'a> {
         (self.first_indices[list as usize] + self.counts[list as usize]) as u32
     }
 
+    #[inline(never)]
     pub fn push_records(&mut self, list: ProgramList, words: &[u32], count: usize) -> WireSpan {
         debug_assert!(list != ProgramList::Bytes);
         debug_assert_eq!(words.len() * 4, count * list.element_size());

@@ -40,12 +40,8 @@ public:
     enum class Tag : uint8_t {
         HTTPServerRequestContext,
         HTTPSServerRequestContext,
-        DebugHTTPServerRequestContext,
-        DebugHTTPSServerRequestContext,
         HTTPServerMuxRequestContext,
         HTTPSServerMuxRequestContext,
-        DebugHTTPServerMuxRequestContext,
-        DebugHTTPSServerMuxRequestContext,
         HTMLRewriterSuspension,
         // Task-only tag on the Rust side; never stored in a context cell.
         HTMLRewriterPipeFree,

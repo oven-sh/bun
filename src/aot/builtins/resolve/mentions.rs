@@ -47,6 +47,11 @@ pub(super) fn expose_in(called: &mut Vec<BuiltinId>, exposed: &mut Vec<BuiltinId
     }
 }
 
+/// `require.resolve` is a function of one file, not of the realm, and may be replaced too.
+fn may_be_replaced_by_a_method(id: BuiltinId) -> bool {
+    keeps_what_is_laid_over_it(id) || table::is_callable(table::canonical_id(id))
+}
+
 pub(super) fn keeps_what_is_laid_over_it(id: BuiltinId) -> bool {
     let entry = table::entry(table::canonical_id(id));
     entry.kind != BuiltinKind::Accessor && entry.scope == Scope::Realm
@@ -416,7 +421,7 @@ impl Resolver<'_, '_> {
 
     fn is_stored_over_by_what_may_read_this(&self, member: ExprId, id: BuiltinId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        if self.input.dialect != SourceDialect::Program || !keeps_what_is_laid_over_it(id) {
+        if self.input.dialect != SourceDialect::Program || !may_be_replaced_by_a_method(id) {
             return false;
         }
         let stored_to = self.outermost_assertion_of(member);
@@ -447,7 +452,8 @@ impl Resolver<'_, '_> {
         };
         self.input.dialect == SourceDialect::Program
             && member.is_some_and(|member| {
-                table::entry(table::canonical_id(member.id)).scope == Scope::Realm
+                let id = table::canonical_id(member.id);
+                table::entry(id).scope == Scope::Realm || table::is_callable(id)
             })
             && properties.iter().any(|property| {
                 let property = &hir[property];
@@ -724,6 +730,9 @@ impl Resolver<'_, '_> {
             }
             MentionUse::Holder => self.note_names_that_tests_may_lay_above(id, &[expr]),
             MentionUse::Inspected => {
+                if self.is_receiver(expr) {
+                    self.output.receivers.push(table::canonical_id(id));
+                }
                 self.note_imported_replacements(expr, id);
                 let holders = self.find_where_variable_holds_what_is_stored(expr);
                 self.note_names_that_tests_may_lay_above(id, &holders);

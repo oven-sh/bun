@@ -373,6 +373,14 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
+    /// `CloseCode::Failure` with a FIN ahead of the reset where possible: see `us_socket_close_fin_then_reset`.
+    pub fn close_fin_then_reset(&self) {
+        match self.socket {
+            InternalSocket::Connected(s) => s.close_fin_then_reset(),
+            _ => self.close(CloseCode::Failure),
+        }
+    }
+
     /// `CloseCode::Normal` that waits for the peer's FIN over plain TCP too: see `us_socket_close_lingering`.
     pub fn close_lingering(&self) {
         match self.socket {

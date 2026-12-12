@@ -355,12 +355,12 @@ fn find_stations(mocked: &[&str], rest: &str, others: &[(&str, &str)]) -> Vec<St
             .parse()
             .ok()?;
         let path = program.strings.get(program.modules[module].path);
-        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+        let name = bun_core::strings::after_last_char(path, b'/');
         Some(String::from_utf8_lossy(name).into_owned())
     };
     let name_of = |module: ModuleId| {
         let path = program.strings.get(program.modules[module.index()].path);
-        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+        let name = bun_core::strings::after_last_char(path, b'/');
         String::from_utf8_lossy(name).into_owned()
     };
     let number = |line: &str, field: &str| -> Option<usize> {

@@ -9,6 +9,7 @@ use bun_ast::expr::Data;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as ast, Expr, G, Ref, Stmt, StmtOrExpr, b::B};
 use bun_collections::HashMap;
+use bun_sort::SortByNumber;
 use bun_wyhash::Wyhash;
 
 use crate::parse::parse_entry::{ParsedOnly, parse_only_text};
@@ -309,7 +310,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             walker.end_function(&open);
         };
         let mut functions = walker.out;
-        functions.sort_by_key(|function| (function.start, function.kind));
+        functions.sort_by_number(|function| (function.start, function.kind as u8));
         // JavaScriptCore looks a function up by this key, and so does a recording: functions with one key (which there
         // should not be) are functions without a name.
         let key = |function: &FunctionIdentity| (function.start, function.kind);

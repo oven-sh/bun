@@ -12,6 +12,7 @@ use super::scopes;
 use crate::ast::File;
 use bun_sema::bind::{MemberOwner, Parent};
 use bun_sema::hir::{self, ExprKind, ExprTag, MemberKind, ModifierKind, UnOp};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 /// Consecutive parts of the text.
@@ -334,7 +335,7 @@ pub(super) fn in_creation_order<'a>(
     let mut inside_first: Vec<u64> = (found.iter().zip(0..))
         .map(|(it, index)| key(length(it), index))
         .collect();
-    inside_first.sort();
+    inside_first.sort_numbers();
     let first_at = {
         let original_visits = visits.clone();
         move |pos: u32| original_visits.partition_point(|&it| it < pos)

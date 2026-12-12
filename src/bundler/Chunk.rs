@@ -1,6 +1,7 @@
 use crate::mal_prelude::*;
 use core::fmt;
 use core::num::NonZeroU32;
+use core::sync::atomic::Ordering;
 use std::borrow::Cow;
 use std::io::Write as _;
 
@@ -80,8 +81,8 @@ pub struct Chunk<'a> {
     pub(crate) renamer: bun_renamer::ChunkRenamer<'a>,
     /// The nested scopes still to name after `rename_symbols_in_chunk`
     /// (number renamer only), `(source_index, module-scope child)` grouped by
-    /// file; each file becomes a `NestedRenamer` task.
-    pub(crate) nested_scopes_to_rename: Vec<(u32, *const bun_ast::Scope)>,
+    /// file, `None` for the module scope; each file becomes a `NestedRenamer` task.
+    pub(crate) nested_scopes_to_rename: Vec<(u32, Option<u32>)>,
 
     pub compile_results_for_chunk: Box<[CompileResult]>,
 
@@ -109,16 +110,6 @@ impl Default for Content<'_> {
         Content::Javascript(JavaScriptChunk::default())
     }
 }
-
-// SAFETY: `Chunk` is processed across the bundler thread pool (see
-// `computeCrossChunkDependencies`, `generateChunksInParallel`). Raw-pointer
-// fields (`CssAstRef`, `ChunkRenamer` arena)
-// point into the bundle's storage, which outlives the
-// pool join and is only mutated by the owning task; this mirrors
-// `InputFile`'s blanket impls (bundle_v2.rs).
-unsafe impl Send for Chunk<'_> {}
-// SAFETY: workers write only the atomic counters of `files_with_parts_in_chunk` through `&Chunk`.
-unsafe impl Sync for Chunk<'_> {}
 
 impl Default for Chunk<'_> {
     fn default() -> Self {
@@ -461,30 +452,18 @@ impl IntermediateOutput {
         shift_tracking: SourceMapShiftTracking,
     ) -> Result<CodeResult, AllocError> {
         let display_size: Option<&mut usize> = display_size.into();
-        match shift_tracking {
-            SourceMapShiftTracking::Enabled => self.code_with_source_map_shifts::<true>(
-                allocator_to_use,
-                bundle,
-                linker_graph,
-                import_prefix,
-                chunk,
-                chunks,
-                display_size,
-                reference_path_style,
-                None,
-            ),
-            SourceMapShiftTracking::Disabled => self.code_with_source_map_shifts::<false>(
-                allocator_to_use,
-                bundle,
-                linker_graph,
-                import_prefix,
-                chunk,
-                chunks,
-                display_size,
-                reference_path_style,
-                None,
-            ),
-        }
+        self.code_with_source_map_shifts(
+            allocator_to_use,
+            bundle,
+            linker_graph,
+            import_prefix,
+            chunk,
+            chunks,
+            display_size,
+            reference_path_style,
+            shift_tracking,
+            None,
+        )
     }
 
     /// Like `code()` but with standalone HTML support.
@@ -509,34 +488,22 @@ impl IntermediateOutput {
         standalone_chunk_contents: &[Option<Box<[u8]>>],
     ) -> Result<CodeResult, AllocError> {
         let display_size: Option<&mut usize> = display_size.into();
-        match shift_tracking {
-            SourceMapShiftTracking::Enabled => self.code_with_source_map_shifts::<true>(
-                allocator_to_use,
-                bundle,
-                linker_graph,
-                import_prefix,
-                chunk,
-                chunks,
-                display_size,
-                reference_path_style,
-                Some(standalone_chunk_contents),
-            ),
-            SourceMapShiftTracking::Disabled => self.code_with_source_map_shifts::<false>(
-                allocator_to_use,
-                bundle,
-                linker_graph,
-                import_prefix,
-                chunk,
-                chunks,
-                display_size,
-                reference_path_style,
-                Some(standalone_chunk_contents),
-            ),
-        }
+        self.code_with_source_map_shifts(
+            allocator_to_use,
+            bundle,
+            linker_graph,
+            import_prefix,
+            chunk,
+            chunks,
+            display_size,
+            reference_path_style,
+            shift_tracking,
+            Some(standalone_chunk_contents),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn code_with_source_map_shifts<const ENABLE_SOURCE_MAP_SHIFTS: bool>(
+    fn code_with_source_map_shifts(
         &mut self,
         allocator_to_use: Option<&DynAlloc>,
         bundle: &BundleV2<'_>,
@@ -547,8 +514,10 @@ impl IntermediateOutput {
         chunks: &[Chunk],
         display_size: Option<&mut usize>,
         reference_path_style: ReferencePathStyle,
+        shift_tracking: SourceMapShiftTracking,
         standalone_chunk_contents: Option<&[Option<Box<[u8]>>]>,
     ) -> Result<CodeResult, AllocError> {
+        let enable_source_map_shifts = matches!(shift_tracking, SourceMapShiftTracking::Enabled);
         // `Graph.input_files` SoA accessors live in `Graph::InputFileColumns`;
         // `LinkerGraph.files` SoA (`items_entry_point_chunk_index`) lands with
         // the LinkerGraph work. `bun_paths` / `bun_core::fmt::count` /
@@ -565,13 +534,13 @@ impl IntermediateOutput {
                     after: Default::default(),
                     before: Default::default(),
                 };
-                let mut shifts: Vec<source_map::SourceMapShifts> = if ENABLE_SOURCE_MAP_SHIFTS {
+                let mut shifts: Vec<source_map::SourceMapShifts> = if enable_source_map_shifts {
                     Vec::with_capacity(pieces.len() as usize + 1)
                 } else {
                     Vec::new()
                 };
 
-                if ENABLE_SOURCE_MAP_SHIFTS {
+                if enable_source_map_shifts {
                     shifts.push(shift);
                 }
 
@@ -662,7 +631,9 @@ impl IntermediateOutput {
                                 }
                                 QueryKind::Chunk => &chunks[index].final_rel_path,
                                 QueryKind::Scb => {
-                                    &chunks[entry_point_chunks_for_scb[index] as usize]
+                                    &chunks[entry_point_chunks_for_scb[index]
+                                        .load(Ordering::Relaxed)
+                                        as usize]
                                         .final_rel_path
                                 }
 
@@ -691,7 +662,7 @@ impl IntermediateOutput {
                     *amt = count;
                 }
 
-                let debug_id_len = if ENABLE_SOURCE_MAP_SHIFTS && FeatureFlags::SOURCE_MAP_DEBUG_ID
+                let debug_id_len = if enable_source_map_shifts && FeatureFlags::SOURCE_MAP_DEBUG_ID
                 {
                     bun_core::fmt::count(format_args!(
                         "\n//# debugId={}\n",
@@ -710,7 +681,7 @@ impl IntermediateOutput {
                 for piece in pieces.slice() {
                     let data = piece.data();
 
-                    if ENABLE_SOURCE_MAP_SHIFTS {
+                    if enable_source_map_shifts {
                         let mut data_offset = source_map::LineColumnOffset::default();
                         data_offset.advance(data);
                         shift.before.add(data_offset);
@@ -724,7 +695,7 @@ impl IntermediateOutput {
                             let id = chunks[piece.query.index() as usize].id();
                             let (bytes, len) = (id.bytes(), id.len());
                             total_buf.extend_from_slice(&bytes[..len]);
-                            if ENABLE_SOURCE_MAP_SHIFTS {
+                            if enable_source_map_shifts {
                                 shift.before.advance(chunk.unique_key);
                                 shift.after.advance(&bytes[..len]);
                                 shifts.push(shift);
@@ -752,7 +723,7 @@ impl IntermediateOutput {
                                     _ => None,
                                 };
                                 if let Some(content) = inline_content {
-                                    if ENABLE_SOURCE_MAP_SHIFTS {
+                                    if enable_source_map_shifts {
                                         match piece.query.kind() {
                                             QueryKind::Chunk => {
                                                 shift.before.advance(chunks[index].unique_key)
@@ -788,7 +759,7 @@ impl IntermediateOutput {
                                     let output_file =
                                         additional_output_file_index(files.slice().last().unwrap());
 
-                                    if ENABLE_SOURCE_MAP_SHIFTS {
+                                    if enable_source_map_shifts {
                                         shift
                                             .before
                                             .advance(&unique_key_for_additional_files[index]);
@@ -800,17 +771,18 @@ impl IntermediateOutput {
                                 QueryKind::Chunk => 'brk: {
                                     let piece_chunk = &chunks[index];
 
-                                    if ENABLE_SOURCE_MAP_SHIFTS {
+                                    if enable_source_map_shifts {
                                         shift.before.advance(piece_chunk.unique_key);
                                     }
 
                                     break 'brk &piece_chunk.final_rel_path;
                                 }
                                 QueryKind::Scb => 'brk: {
-                                    let piece_chunk =
-                                        &chunks[entry_point_chunks_for_scb[index] as usize];
+                                    let piece_chunk = &chunks[entry_point_chunks_for_scb[index]
+                                        .load(Ordering::Relaxed)
+                                        as usize];
 
-                                    if ENABLE_SOURCE_MAP_SHIFTS {
+                                    if enable_source_map_shifts {
                                         shift.before.advance(piece_chunk.unique_key);
                                     }
 
@@ -828,7 +800,7 @@ impl IntermediateOutput {
                                     )
                                     .expect("unreachable");
 
-                                    if ENABLE_SOURCE_MAP_SHIFTS {
+                                    if enable_source_map_shifts {
                                         // The placeholder was an HtmlImport unique key, which has
                                         // the same UNIQUE_KEY_LEN as this chunk's own key.
                                         shift.before.advance(chunk.unique_key);
@@ -846,19 +818,19 @@ impl IntermediateOutput {
 
                             if !cheap_normalizer[0].is_empty() {
                                 total_buf.extend_from_slice(cheap_normalizer[0]);
-                                if ENABLE_SOURCE_MAP_SHIFTS {
+                                if enable_source_map_shifts {
                                     shift.after.advance(cheap_normalizer[0]);
                                 }
                             }
 
                             if !cheap_normalizer[1].is_empty() {
                                 total_buf.extend_from_slice(cheap_normalizer[1]);
-                                if ENABLE_SOURCE_MAP_SHIFTS {
+                                if enable_source_map_shifts {
                                     shift.after.advance(cheap_normalizer[1]);
                                 }
                             }
 
-                            if ENABLE_SOURCE_MAP_SHIFTS {
+                            if enable_source_map_shifts {
                                 shifts.push(shift);
                             }
                         }
@@ -866,7 +838,7 @@ impl IntermediateOutput {
                     }
                 }
 
-                if ENABLE_SOURCE_MAP_SHIFTS && FeatureFlags::SOURCE_MAP_DEBUG_ID {
+                if enable_source_map_shifts && FeatureFlags::SOURCE_MAP_DEBUG_ID {
                     // This comment must go before the //# sourceMappingURL comment
                     let _ = write!(
                         &mut total_buf,
@@ -881,7 +853,7 @@ impl IntermediateOutput {
 
                 Ok(CodeResult {
                     buffer: total_buf.into_boxed_slice(),
-                    shifts: if ENABLE_SOURCE_MAP_SHIFTS {
+                    shifts: if enable_source_map_shifts {
                         shifts
                     } else {
                         Vec::new()
@@ -897,7 +869,7 @@ impl IntermediateOutput {
                 }
 
                 let buffer = 'brk: {
-                    if ENABLE_SOURCE_MAP_SHIFTS && FeatureFlags::SOURCE_MAP_DEBUG_ID {
+                    if enable_source_map_shifts && FeatureFlags::SOURCE_MAP_DEBUG_ID {
                         // This comment must go before the //# sourceMappingURL comment
                         let mut debug_id_fmt = Vec::new();
                         let _ = write!(

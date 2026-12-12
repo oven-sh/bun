@@ -6,14 +6,16 @@
 //! - One reported inside a query belongs to the query. A hit on the query's entry reports nothing,
 //!   but several tasks may each have evaluated the query. The first task that commits a diagnostic
 //!   under the query reports. Diagnostics that later tasks commit under it are dropped
-//!   (`Program::publish_reported`). For a query about syntax that's decided for each file it reports in (`owned_part`).
+//!   (`Program::publish_reported`). That's decided for each file it reports in.
 //!
 //! `add_diagnostic` pushes onto `Checker::reported`. A frame's diagnostics are the suffix from
 //! `QueryFrame::reported_from`. `Checker::leave` calls `settle_reported` for them:
 //! - If the result is final, they move to `Task::diagnostics`, tagged with the query.
 //! - If the result depends on a cycle, a trial or a rejected query (`drops_reported`), they're
-//!   dropped. The next evaluation reports them again. If a loop that's being analyzed is part of the cycle there's no such
-//!   evaluation, and they stay.
+//!   dropped. The next evaluation reports them again. Under a frame that drops its own, they stay until that frame is
+//!   settled: `keep_type_of_returned_expression_in_cycle` can make it final, and then they're what tsc reports. Those of
+//!   a resolution that's resolved again after the cycle don't stay (`cache_provisionally`).
+//!   If a loop that's being analyzed is part of the cycle there's no such evaluation, and they stay.
 //! - If the result depends on an incomplete flow-loop type (`taint_from`), they stay and belong to
 //!   the enclosing frame.
 //!
@@ -25,7 +27,7 @@
 //!
 //! An `addDeferredDiagnostic` callback whose message prints a type is a `Reported` too, with
 //! `Reported::deferred` in place of the arguments. So it belongs to the task or to a query, and is
-//! dropped with a frame, like a diagnostic. `produce_type_not_iterable_errors` creates the message.
+//! dropped with a frame, like a diagnostic. `call_deferred_diagnostics` creates the message.
 //!
 //! A diagnostic that leaves its task is settled (`Checker::settled`): every field that only its
 //! file's HIR can provide has been filled in. The HIR of a file that nothing imports is freed at
@@ -34,7 +36,9 @@
 use super::aot::{DiagnosticClass, DiagnosticSubject};
 use super::explain::NOWHERE;
 use super::*;
+use crate::content_mapper::ExternalDiagnostic;
 use crate::util::SharedSort;
+use crate::verify::Problem;
 use bun_threading::Guarded;
 
 /// `args ...any` of `NewDiagnostic` and `reportError`.
@@ -73,8 +77,16 @@ pub(super) fn number_text(number: usize) -> Vec<u8> {
 /// `maxSerializationLevel`
 pub(super) const MAX_SERIALIZATION_LEVEL: u32 = 2;
 
+/// Where the error is reported depends on which file computes a type first: a limit, a cycle, or an awaited union.
+pub fn is_reported_once(code: u32) -> bool {
+    matches!(
+        code,
+        1058 | 1062 | 1320 | 2321 | 2589 | 2590 | 2716 | 2799 | 2800 | 2859 | 5114 | 5115
+    ) || is_circularity_error(code)
+}
+
 /// True if only a resolution cycle reports `code`.
-fn is_circularity_error(code: u32) -> bool {
+pub fn is_circularity_error(code: u32) -> bool {
     matches!(
         code,
         2303 | 2310 | 2313 | 2456 | 2502 | 2506 | 2577 | 2615 | 4109 | 4110 | 7022 | 7023 | 7024
@@ -104,16 +116,37 @@ pub(super) struct Reported {
     pub(super) directive: u32,
     /// Once settled, the value of `is_bare` before `end` was filled in.
     pub(super) was_bare: bool,
-    /// `Emit` reported it, before the check (`Options::emits_first`). It's kept even in a range
-    /// that `checkSourceFile` never visits.
-    pub(super) by_emit: bool,
     /// It was reported by the check of a node other than the one it points at:
     /// `checkUnusedIdentifiers` for the container of a declaration, `resolveAlias` for a reference.
     /// It's kept even in a range that `checkSourceFile` never visits.
     pub(super) by_another_node: bool,
+    /// It isn't reported if the check of an earlier file got there first and dropped it. See
+    /// `Program::errors_met_by_earlier_files`.
+    pub(super) is_dropped_by_first: bool,
     /// Set for an `addDeferredDiagnostic` callback that hasn't been called yet. `args` is then
     /// empty.
-    pub(super) deferred: Option<TypeNotIterable>,
+    pub(super) deferred: Option<Deferred>,
+    /// `Source() != ""`: a content mapper wrote it. `args` are its text and its source, and its span is in the original
+    /// text.
+    pub(super) is_external: bool,
+}
+
+/// What an `addDeferredDiagnostic` callback captures besides the error node.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Deferred {
+    TypeNotIterable(TypeNotIterable),
+    NonexistentProperty(NonexistentProperty),
+}
+
+/// The arguments the callback of `checkPropertyAccessExpressionOrQualifiedName` passes to
+/// `reportNonexistentProperty`. The error node is the name.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) struct NonexistentProperty {
+    /// The `a.b`.
+    pub(super) access: ExprId,
+    pub(super) name: Atom,
+    pub(super) containing: TypeId,
+    pub(super) is_unchecked_js: bool,
 }
 
 /// The arguments a `getIterationTypesOfIterableWorker` callback passes to
@@ -124,6 +157,15 @@ pub(super) struct TypeNotIterable {
     pub(super) allows_async: bool,
     /// The error node is the iterated expression of a `for..of`.
     pub(super) is_for_of_expression: bool,
+}
+
+/// Why `checkSourceFile` doesn't check an expression that something else has checked.
+#[derive(Copy, Clone)]
+pub(super) enum CheckedOnce {
+    /// `checkExpressionCached` stores the type of an expression around it, or it's in the callee of a resolved call.
+    Always,
+    /// It's in an argument of this call. `checkDeferredNode` checks the arguments again if no overload fits.
+    UnlessCallFails(ExprId),
 }
 
 pub(super) const NO_DIRECTIVE: u32 = u32::MAX;
@@ -150,10 +192,42 @@ impl Reported {
             skipped_on_no_emit: false,
             directive: NO_DIRECTIVE,
             was_bare: false,
-            by_emit: false,
             by_another_node: false,
+            is_dropped_by_first: false,
             deferred: None,
+            is_external: false,
         }
+    }
+
+    /// `NewExternalDiagnostic`
+    pub(super) fn external(file: FileId, d: &ExternalDiagnostic) -> Reported {
+        let end = match d.end > d.start {
+            true => d.end,
+            false => hir::Diagnostic::NO_LENGTH,
+        };
+        let args = [&d.text[..], &d.source].map(Box::from);
+        Reported {
+            is_external: true,
+            ..Reported::new((file, d.start, end), d.code as u32, args.into())
+        }
+    }
+
+    /// Converts `problem`, which is about the file as a whole, to a diagnostic at the start of `file`.
+    pub(super) fn at_start_of_file(file: FileId, problem: &Problem) -> Reported {
+        let held = |args: &[Vec<u8>]| args.iter().map(|arg| arg.as_slice().into()).collect();
+        let at = (file, 0, hir::Diagnostic::NO_LENGTH);
+        let mut reported = Reported::new(at, problem.code, held(&problem.args));
+        for (level, code, args) in &problem.chain {
+            let mut under = &mut reported.message_chain;
+            for _ in 1..*level {
+                match under.is_empty() {
+                    true => break,
+                    false => under = &mut under.last_mut().unwrap().message_chain,
+                }
+            }
+            under.push(Reported::new(NOWHERE, *code, held(args)));
+        }
+        reported
     }
 
     /// Converts a diagnostic stored in `file`'s HIR.
@@ -176,11 +250,11 @@ impl Reported {
 
     /// Placeholder left in `Task::diagnostics` for a diagnostic that a commit took out while a file was being checked.
     /// The list can't shrink, because `check_file` remembers indexes into it.
-    fn placeholder() -> Reported {
+    pub(super) fn placeholder() -> Reported {
         Reported::bare(NOWHERE, 0)
     }
 
-    fn is_placeholder(&self) -> bool {
+    pub(super) fn is_placeholder(&self) -> bool {
         self.code == 0
     }
 
@@ -250,8 +324,9 @@ pub(super) struct Sink<'s> {
     /// The diagnostics reported in each file. A `Reported` owns regular heap memory, which
     /// `release` frees.
     by_file: ArenaVec<'s, Guarded<Vec<Reported>>>,
-    /// The queries under which a task has reported (`owned_part`), each with the `Task::number` of the first task that did.
-    owners: Guarded<FxHashMap<(Query, Option<FileId>), u64>>,
+    /// The queries under which a task has reported, each with the `Task::number` of the first task that did. Any thread
+    /// can add to it, so it's on the regular heap too.
+    owners: Guarded<FxHashMap<(Query, FileId), u64>>,
 }
 
 impl<'s> Sink<'s> {
@@ -322,18 +397,14 @@ fn is_same_in_every_task(q: Query) -> bool {
     }
 }
 
-/// What the first task to commit a diagnostic in `file` under `q` owns: everything `q` reports, or only what it reports in `file`.
-fn owned_part(q: Query, file: FileId) -> (Query, Option<FileId>) {
-    (q, q.syntax().map(|_| file))
-}
-
 impl super::Program<'_> {
     /// Moves a task's diagnostics to their files' buffers. Called in a commit. `task` is `Task::number`.
     pub(super) fn publish_reported(&self, task: u64, reported: Logged) {
         let mut owners = self.sink.owners.lock();
         for (owner, diagnostic) in reported {
-            let part = owner.map(|q| owned_part(q, diagnostic.file));
-            if part.is_some_and(|part| *owners.entry(part).or_insert(task) != task) {
+            // Per file: a task for a later file doesn't report the diagnostics in an earlier one. That file's task does.
+            let file = diagnostic.file;
+            if owner.is_some_and(|q| *owners.entry((q, file)).or_insert(task) != task) {
                 continue;
             }
             self.push_diagnostic(diagnostic);
@@ -400,6 +471,11 @@ impl super::Program<'_> {
         (self.global_errors.lock()).insert((diagnostic.code, args.collect()));
     }
 
+    /// True if a task has reported a diagnostic in `file` that `finish_file` hasn't taken yet.
+    pub fn has_buffered_diagnostics(&self, file: FileId) -> bool {
+        !self.sink.by_file[file.idx()].lock().is_empty()
+    }
+
     /// Takes the diagnostics the tasks have reported in `file`.
     pub(super) fn take_buffer(&self, file: FileId) -> Vec<Reported> {
         std::mem::take(&mut *self.sink.by_file[file.idx()].lock())
@@ -434,7 +510,7 @@ impl super::Program<'_> {
 
     /// `SortAndDeduplicateDiagnostics`
     pub(super) fn sort_and_deduplicate_diagnostics(&self, reported: &mut Vec<Reported>) {
-        reported.shared_sort_by(|a, b| self.compare_diagnostics(a, b));
+        reported.shared_sort_by_as_go(|a, b| self.compare_diagnostics(a, b));
         // `compactAndMergeRelatedInfos`: diagnostics that differ only in their related information
         // are merged into one that has all of it, sorted.
         reported.dedup_by(|next, first| {
@@ -444,7 +520,7 @@ impl super::Program<'_> {
                 first.subject = first.subject.or(next.subject);
                 let related = &mut first.related_information;
                 related.append(&mut next.related_information);
-                related.shared_sort_by(|a, b| self.compare_diagnostics(a, b));
+                related.shared_sort_by_as_go(|a, b| self.compare_diagnostics(a, b));
                 related.dedup_by(|next, first| equal_diagnostics(next, first));
             }
             is_same
@@ -481,6 +557,7 @@ impl Checker<'_, '_> {
 
     /// `NewDiagnosticForNode`
     #[cold]
+    #[inline(never)]
     pub(super) fn new_diagnostic(
         &mut self,
         at: (FileId, u32, u32),
@@ -579,25 +656,67 @@ impl Checker<'_, '_> {
         self.work_at_last_error = self.work;
     }
 
+    /// Call for an error at `pos` in `file`. `checkSourceFile` doesn't reach `unchecked_jsdoc_types`, so a task that finds a
+    /// result that follows from such a type doesn't report its errors.
+    /// Returns true if `pos` is in such a type.
+    pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) -> bool {
+        if file == NOWHERE.0 || !self.hir(file).is_js || !self.reports_semantic_errors(file) {
+            return false;
+        }
+        let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
+        if !self.stack.iter().any(is_in_file) || !self.unchecked_jsdoc_types(file).contain(pos) {
+            return false;
+        }
+        self.task.commit_only_between_files();
+        let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
+        if self.task.file.is_some_and(is_late)
+            && !self.task.is_trusted_about_every_cycle()
+            && !self.is_reported_for_good(file)
+        {
+            self.task.discard_until_imports_are_checked();
+        }
+        // The check of an earlier file finds what's stored under a record, and then it doesn't get here.
+        if self.stack.iter().any(|q| q.file_that_names_it().is_none()) {
+            self.discard_task_unless_first();
+        }
+        true
+    }
+
     /// True if this task doesn't report an error in `file` because it checks a later file. tsc never collects such an
     /// error, since it's reported after `file` was checked. If the check of `file` or of an earlier file also reaches
     /// the error, that file's own task reports it.
-    /// - An entry under a record is shared no matter which task stores it, so its errors go with it.
+    /// - An entry under a record is shared no matter which task stores it, so its errors go with it. Not if the record
+    ///   is in a cycle that `Task::close_cycle` got: no earlier file reaches that cycle, or the task is discarded. The
+    ///   other exception is the return type of a signature: `close_cycle` keeps a circular one from the checks of
+    ///   earlier files.
     /// - tsc's check of a file resolves every alias the file declares. Here that happens on demand, so the first task
     ///   to resolve the alias reports.
-    fn defers_to_earlier_file(&self, owner: Option<Query>, file: FileId) -> bool {
+    fn defers_to_earlier_file(&self, owner: Option<Query>, diagnostic: &Reported) -> bool {
+        let file = diagnostic.file;
         let is_late = |visited: FileId| !self.is_checked_no_later_than(visited, file);
         self.task.file.is_some_and(is_late)
             && match owner {
                 Some(Query::AliasTarget(alias)) => is_late(alias.file),
-                Some(q) if q.syntax().is_none() => !self.is_reported_in_time(owner, file),
+                // The check of `file` may never request these type arguments.
+                Some(Query::TypeArguments(_)) if matches!(diagnostic.code, 4109 | 4110) => true,
+                Some(Query::ReturnOfSignature(_)) => true,
+                Some(q) if q.syntax().is_none() => {
+                    self.task.has_closed_cycle_with(crate::util::fx_hash(&q))
+                        || !self.is_reported_in_time(owner, file)
+                }
                 _ => true,
             }
     }
 
     /// `c.addDiagnostic`
-    pub(super) fn add_diagnostic(&mut self, diagnostic: Reported) -> &mut Reported {
+    pub(super) fn add_diagnostic(&mut self, mut diagnostic: Reported) -> &mut Reported {
+        self.note_reported_once(diagnostic.code, diagnostic.file);
         self.note_error_in(diagnostic.file);
+        if self.keep_unreached_jsdoc_until_checked(diagnostic.file, diagnostic.start) {
+            diagnostic.is_dropped_by_first = true;
+            let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
+            self.note_error_met_in_later_file(diagnostic.file, diagnostic.start, is_discarded);
+        }
         // "Discard diagnostics created while at the maximum number of recursive TypeToString invocations."
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
             // For a diagnostic in another file, tsgo's result depends on file order. Mark the innermost query non-cacheable so that
@@ -608,31 +727,61 @@ impl Checker<'_, '_> {
                 self.starts_of_discarded_errors.push(diagnostic.start);
                 if let Some(from) = self.expressions_checked_again() {
                     self.mark_tainted_from(from);
+                } else if self.is_parameter_without_argument() {
+                    self.mark_tainted_from(self.frames.len() - 1);
                 }
             }
             return self.discarded.insert(diagnostic);
         }
-        if self.is_reported_too_late(None, diagnostic.file) {
-            self.mark_tainted_from(0);
+        if self.is_reported_too_late(None, (diagnostic.file, diagnostic.start)) {
+            self.store_nothing_in_progress();
             return self.discarded.insert(diagnostic);
         }
         if self.serialization_level != 0 {
             self.discard_task_unless_first();
+            self.keep_errors_of_visit_for_own_message();
         }
         self.note_reported();
         self.reported.push(diagnostic);
         self.reported.last_mut().unwrap()
     }
 
+    /// Printing the message of an expression's error can check that expression again. tsc reports what both visits find,
+    /// and an evaluation after the cycle only stands for the outer one.
+    #[cold]
+    fn keep_errors_of_visit_for_own_message(&mut self) {
+        if let Some(&floor) = self.printing_floors.last()
+            && let Some(([.., outer], [.., inner])) = self.stack.split_at_checked(floor)
+            && outer == inner
+            && self.eager.is_empty()
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.keeps_reported = true;
+        }
+    }
+
     /// Call when `serialization_level` decides whether an error is reported. The check of an earlier file may get there in
     /// another number of messages, but not if it finds what this task has stored.
     #[cold]
     pub(super) fn discard_task_unless_first(&self) {
-        let innermost = self.stack.len().saturating_sub(1);
-        self.task.discard_unless_first(|| {
-            (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
-                && self.is_reachable_only_by_importers(innermost)
-        });
+        self.discard_task_unless_first_at(self.stack.len().saturating_sub(1));
+    }
+
+    /// `discard_task_unless_first`, for the queries in `stack[from..]`.
+    pub(super) fn discard_task_unless_first_at(&self, from: usize) {
+        self.task
+            .discard_unless_first(|| self.is_left_to_importers(from));
+    }
+
+    /// True if no check of an earlier file can still get to the queries in `stack[from..]`.
+    pub(super) fn is_task_first_at(&self, from: usize) -> bool {
+        self.task.is_first(|| self.is_left_to_importers(from))
+    }
+
+    /// True if only the visited file and the files that import it can get to the queries in `stack[from..]`.
+    fn is_left_to_importers(&self, from: usize) -> bool {
+        (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
+            && self.is_reachable_only_by_importers(from..self.stack.len())
     }
 
     /// Call when something is reported that belongs to the innermost query.
@@ -684,6 +833,8 @@ impl Checker<'_, '_> {
             (Query::Expr(file, e), _) if is_return_type_from_body || is_body(file, e) => {
                 let hir = self.hir(file);
                 is_parenthesized(hir, e)
+                    || matches!(requested_by, Some(Query::ReturnAtFirstLook(file, func))
+                        if self.infers_return_type_with_check_mode(file, func))
                     || !matches!(self.bound(file).parent_of_expr(e),
                         Parent::Stmt(s) if matches!(hir[s].kind, StmtKind::Return(_)))
             }
@@ -703,6 +854,28 @@ impl Checker<'_, '_> {
             _ => false,
         };
         is_checked_again.then_some(from)
+    }
+
+    /// True if the innermost query is for the type of an optional parameter that the call below it has no argument for.
+    /// TypeScript doesn't call `getTypeAtPosition` for it then, unless it's a rest parameter.
+    fn is_parameter_without_argument(&self) -> bool {
+        let [.., Query::Call(caller, call), Query::Pat(file, pat)] = self.stack[..] else {
+            return false;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let crate::bind::PatParent::Param(p) = bound.pat_parent[pat.idx()] else {
+            return false;
+        };
+        let arguments = match self.hir(caller)[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => self.hir(caller)[c].args,
+            _ => return false,
+        };
+        let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
+        let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
+        (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+            && !hir[p].flags.contains(Flags::REST)
+            && index as usize >= arguments.len()
+            && !self.hir(caller).ids(arguments).any(is_spread)
     }
 
     /// True if checking `whole` checks `part`, going only through expressions and object literal
@@ -771,17 +944,91 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// For the expression that's being checked. `None` if `checkSourceFile` may check it again.
+    fn checked_once(&self) -> Option<CheckedOnce> {
+        use crate::bind::Parent;
+        let &Query::Expr(file, mut e) = self.stack.last()? else {
+            return None;
+        };
+        if self.is_in_flow_loop() || !self.eager.is_empty() {
+            return None;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        for &q in self.stack.iter().rev().skip(1) {
+            let part = Query::Expr(file, e);
+            match q {
+                Query::Expr(of, whole) | Query::Call(of, whole)
+                    if self.is_part_of(part, Query::Expr(of, whole)) =>
+                {
+                    if let ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) =
+                        hir[whole].kind
+                    {
+                        return Some(match hir[c].callee == e {
+                            true => CheckedOnce::Always,
+                            false => CheckedOnce::UnlessCallFails(whole),
+                        });
+                    }
+                    e = whole;
+                }
+                Query::LiteralProp(..) if self.is_part_of(part, q) => {}
+                _ => {
+                    let is_cached = match (bound.parent_of_expr(e), q) {
+                        (
+                            Parent::VarInit(_) | Parent::MemberInit(_),
+                            Query::Pat(..) | Query::Symbol(_),
+                        ) => true,
+                        (Parent::Stmt(s), _) => match hir[s].kind {
+                            StmtKind::Return(_) => self.expressions_checked_again().is_none(),
+                            StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_) => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    return is_cached.then_some(CheckedOnce::Always);
+                }
+            }
+        }
+        None
+    }
+
+    fn note_callback_of_only_checker(&mut self, file: FileId, start: u32) {
+        if !self.is_producing_deferred_diagnostics {
+            self.note_error_met_in_later_file(file, start, false);
+        } else if (self.task.file).is_some_and(|visited| self.reports_semantic_errors(visited))
+            && let Some(once) = self.checked_once()
+        {
+            self.lost_callbacks.push((file, start, once));
+        }
+    }
+
     /// `c.addDeferredDiagnostic`. For `callback`, see `Reported::deferred`.
     pub(super) fn add_deferred_diagnostic(&mut self, callback: Reported) {
         if self.save_deferred_diagnostics {
+            if self.files().options.has_one_checker {
+                self.note_callback_of_only_checker(callback.file, callback.start);
+            }
             self.reported.push(callback);
+        } else if self.is_type_checked
+            && self.task.file != Some(callback.file)
+            && self.reports_semantic_errors(callback.file)
+            && self.is_error_still_reported_in(callback.file)
+        {
+            // `Emit` runs after every file's check. Here it runs after that of the task's file, and the check of
+            // `callback.file` may still come. Nothing is stored, so it evaluates this itself and calls the callback.
+            self.store_nothing_in_progress();
         }
+    }
+
+    /// Nothing that's in progress is stored, and no loop that's being analyzed gets into `flowLoopCache`.
+    pub(super) fn store_nothing_in_progress(&mut self) {
+        self.mark_tainted_from(0);
+        self.rejected_at = self.work;
     }
 
     /// Takes the diagnostics reported from index `from` on, for a caller that stores or rewrites
     /// them. `addDeferredDiagnostic` callbacks stay.
     pub(super) fn take_reported_from(&mut self, from: usize) -> Vec<Reported> {
-        let drained = self.reported.split_off(from).into_iter();
+        let drained = (self.reported.split_off(from.min(self.reported.len()))).into_iter();
         let (callbacks, reported): (Vec<_>, Vec<_>) = drained.partition(|d| d.deferred.is_some());
         self.reported.extend(callbacks);
         reported
@@ -792,16 +1039,32 @@ impl Checker<'_, '_> {
     #[cold]
     pub(super) fn settle_reported(&mut self, frame: QueryFrame, q: Query) {
         let from = frame.reported_from as usize;
-        // Nothing is checked again with the types that a loop has collected so far. A trial, or a cycle that doesn't go
-        // through the loop, has nothing to do with them.
+        if frame.keeps_reported && frame.marks.tainted() {
+            return self.log_reported_from(from);
+        }
+        // Nothing is checked again with the types that a loop has collected so far. A cycle that doesn't go through the loop
+        // has nothing to do with them. An argument is checked several times, and each time the calls in it are resolved again
+        // and report, because `getResolvedSignature` stores nothing then.
         if frame.marks.drops_reported()
             && let Some(loop_at) = self.flow_loop_pushed_at()
-            && self.lowest_taint_since(frame.serial) <= loop_at
+            && (matches!(q, Query::Expr(..)) || self.lowest_taint_since(frame.serial) <= loop_at)
         {
             return;
         }
-        if frame.marks.drops_reported() {
-            self.reported.truncate(from);
+        // What follows from the types that a loop has collected so far isn't reported again.
+        let drops_reported =
+            frame.marks.drops_reported() && !(frame.incomplete_flow && self.is_in_flow_loop());
+        if drops_reported {
+            // A frame that drops its own drops these too, unless it turns out to be final after all.
+            // Not those of a query that TypeScript wouldn't have made here.
+            if !self
+                .frames
+                .last()
+                .is_some_and(|outer| outer.marks.drops_reported())
+                || self.is_requested_eagerly(self.frames.len())
+            {
+                self.reported.truncate(from);
+            }
         } else if !frame.marks.tainted() {
             for diagnostic in self.reported.split_off(from) {
                 self.log_diagnostic(Some(q), diagnostic);
@@ -811,7 +1074,23 @@ impl Checker<'_, '_> {
         }
         let requests = &self.reported_iteration_requests;
         let since_entered = requests.partition_point(|request| request.0 < frame.serial);
-        self.settle_iteration_requests(since_entered, frame.marks.drops_reported());
+        self.settle_iteration_requests(since_entered, drops_reported);
+    }
+
+    /// Call where the result of `q`, which `leave` has just returned `Err` for, is stored with the permission of
+    /// `stored_in_cycle`. Nothing computes it again, so `reported_in_cycle` belongs to it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn log_reported_in_cycle(&mut self, q: Query) {
+        let (serial, reported) = std::mem::take(&mut self.reported_in_cycle);
+        let Some(frame) = &self.left_frame else {
+            return;
+        };
+        let is_of_frame = frame.serial == serial;
+        self.reported.truncate(frame.reported_from as usize);
+        for diagnostic in reported.into_iter().filter(|_| is_of_frame) {
+            self.log_diagnostic(Some(q), diagnostic);
+        }
     }
 
     /// `settle_reported` for an innermost frame that stores nothing under its query, like an
@@ -841,20 +1120,29 @@ impl Checker<'_, '_> {
     ///   cacheable, and for a cycle that has no query.
     pub(super) fn add_diagnostic_of(&mut self, owner: Option<Query>, mut diagnostic: Reported) {
         self.locate_global_diagnostic(owner, &mut diagnostic);
-        // As in `add_diagnostic`. For a diagnostic in another file, tsgo's result depends on file
-        // order, and the entry is already stored, so the diagnostic stays with it.
+        // As in `add_diagnostic`. A cycle's error is discarded in every file, because the check of its file doesn't find
+        // the cycle again. Any other error in another file stays with the entry, which is already stored.
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL
-            && self.task.file == Some(diagnostic.file)
+            && (self.task.file == Some(diagnostic.file) || is_circularity_error(diagnostic.code))
         {
             return self.discard_task_unless_first();
         }
         // Only the check of that file or an earlier one reports a cycle, and to do that it has to go around the cycle
-        // itself. So it must not find what this task stored along the way.
+        // itself. So it must not find what this task stored along the way. And if the check of an earlier file resolves
+        // the type arguments first, there may be no cycle.
         if let Some(q) = owner
             && is_circularity_error(diagnostic.code)
             && diagnostic.file != NOWHERE.0
             && self.reports_semantic_errors(diagnostic.file)
-            && self.defers_to_earlier_file(owner, diagnostic.file)
+            && (matches!(q, Query::TypeArguments(_))
+                || self.defers_to_earlier_file(owner, &diagnostic)
+                    // A record's cycle is closed already, and that took into account which files can reach it. The
+                    // return type of a signature is left to an earlier file without such a cycle too, and is
+                    // closed here.
+                    && (q.syntax().is_some()
+                        || matches!(q, Query::AliasTarget(_))
+                        || matches!(q, Query::ReturnOfSignature(_))
+                            && !self.task.has_closed_cycle_with(crate::util::fx_hash(&q))))
         {
             let members = std::iter::once(crate::util::fx_hash(&q));
             self.task.close_cycle(|| false, members);
@@ -862,15 +1150,31 @@ impl Checker<'_, '_> {
         self.log_diagnostic(owner, diagnostic);
     }
 
-    /// True if the last logged diagnostic belongs to the task and is `Reported::bare(at, code)`. It's still in the log,
-    /// so whatever reported it wasn't discarded.
-    pub(super) fn is_last_diagnostic_of_task(&self, at: (FileId, u32, u32), code: u32) -> bool {
+    /// True if the last logged diagnostic belongs to the task and has the position, code and arguments of `new`. It's
+    /// still in the log, so whatever reported it wasn't discarded.
+    pub(super) fn is_last_diagnostic_of_task(&self, new: &Reported) -> bool {
         (self.task.diagnostics.last()).is_some_and(|(owner, last)| {
             owner.is_none()
-                && last.code == code
-                && (last.file, last.start, last.end) == at
-                && last.by_emit == self.is_emitting
+                && last.code == new.code
+                && (last.file, last.start, last.end) == (new.file, new.start, new.end)
+                && last.args == new.args
         })
+    }
+
+    /// Keeps the diagnostics reported from index `from` on if `object` only has its early-bound members. A later check
+    /// finds all of them. The diagnostics belong to the innermost query that doesn't drop its own.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_reported_about_early_members(&mut self, object: TypeId, from: usize) {
+        let mut frames = self.frames.iter();
+        let keeps = frames.rposition(|frame| !frame.marks.drops_reported());
+        if keeps.is_some_and(|at| at + 1 == self.frames.len()) || !self.is_late_binding(object) {
+            return;
+        }
+        let owner = keeps.map(|at| self.stack[at]);
+        for diagnostic in self.reported.split_off(from) {
+            self.add_diagnostic_of(owner, diagnostic);
+        }
     }
 
     /// Logs the diagnostics reported from index `from` on as belonging to the task.
@@ -880,39 +1184,65 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// Logs the errors of `reportErrorsFromWidening` that the innermost query has reported. They're reported only while the call
+    /// around a function is being inferred, and a cycle may resolve that call for good.
+    #[cold]
+    pub(super) fn log_widening_errors(&mut self) {
+        let Some(frame) = self.frames.last() else {
+            return;
+        };
+        for diagnostic in self.reported.split_off(frame.reported_from as usize) {
+            if matches!(diagnostic.code, 7010 | 7011 | 7018 | 7025 | 7055) {
+                self.log_diagnostic(None, diagnostic);
+            } else {
+                self.reported.push(diagnostic);
+            }
+        }
+    }
+
     /// Logs the diagnostics reported from index `from` on, so they survive whatever the frames in progress do with
     /// theirs. See `Query::ExprInFlowLoop`.
     pub(super) fn log_reported_in_flow_loop(&mut self, from: usize, file: FileId, e: ExprId) {
+        self.log_reported_of(Query::ExprInFlowLoop(file, e), from);
+    }
+
+    /// Logs the diagnostics reported from index `from` on as belonging to the entry that `owner` stores.
+    pub(super) fn log_reported_of(&mut self, owner: Query, from: usize) {
         for diagnostic in self.reported.split_off(from) {
-            self.log_diagnostic(Some(Query::ExprInFlowLoop(file, e)), diagnostic);
+            self.log_diagnostic(Some(owner), diagnostic);
         }
     }
 
     /// `owner` is the query whose entry the diagnostic belongs to, or `None` if it belongs to the
     /// task.
-    fn log_diagnostic(&mut self, owner: Option<Query>, mut diagnostic: Reported) {
+    fn log_diagnostic(&mut self, owner: Option<Query>, diagnostic: Reported) {
         // A query that runs after a file's `checkSourceFile` reports nothing in that file, because its diagnostics have
         // already been collected. A baseline writer can still be the first to evaluate another file's entry, and then
         // this task owns what that evaluation reports.
         if self.is_type_checked && self.task.file == Some(diagnostic.file) {
             return;
         }
+        if is_circularity_error(diagnostic.code)
+            && diagnostic.file.idx() < self.files().modules.len()
+            && !self.discard_if_ahead()
+        {
+            let cycle = crate::util::fx_hash(&(diagnostic.code, &diagnostic.args));
+            self.cycles_met.push((diagnostic.file, cycle));
+        }
         // `GetGlobalDiagnostics` runs after the last `checkSourceFile` and before `Emit` or a baseline writer. Whatever
         // those two are the first to evaluate isn't stored, so the check of a later file that needs it evaluates it
         // again and reports.
         if self.is_type_checked && diagnostic.file == NOWHERE.0
-            || self.is_reported_too_late(owner, diagnostic.file)
+            || self.is_reported_too_late(owner, (diagnostic.file, diagnostic.start))
         {
-            return self.mark_tainted_from(0);
+            return self.store_nothing_in_progress();
         }
-        diagnostic.by_emit |= self.is_emitting;
-        if diagnostic.file != NOWHERE.0
-            && !diagnostic.by_emit
-            && self.defers_to_earlier_file(owner, diagnostic.file)
-        {
+        if diagnostic.file != NOWHERE.0 && self.defers_to_earlier_file(owner, &diagnostic) {
             // Not every error goes through `add_diagnostic`.
             return self.note_error_in(diagnostic.file);
         }
+        self.note_effect_on_errors_of(diagnostic.file);
+        self.note_reported_once(diagnostic.code, diagnostic.file);
         if self.task.is_planned() {
             self.task.diagnostics.push((owner, diagnostic));
         } else if let Some(diagnostic) = self.settled(diagnostic, &mut Default::default()) {
@@ -996,15 +1326,20 @@ impl Checker<'_, '_> {
 
     /// `GetDiagnosticsOfAnyProgram`: `Emit`, like a baseline writer, runs after every file's
     /// diagnostics are collected. Here it runs after those of the task's file. Returns true if only
-    /// `Emit` or a baseline writer causes a diagnostic in `file`, another checked file, because no
+    /// `Emit` or a baseline writer causes a diagnostic at `start` in `file`, another checked file, because no
     /// check requests `owner` or a query in progress in time. The caller then stores no result, so
     /// the check of a later file that does request it evaluates it and reports.
-    fn is_reported_too_late(&self, owner: Option<Query>, file: FileId) -> bool {
+    pub(super) fn is_reported_too_late(
+        &self,
+        owner: Option<Query>,
+        (file, start): (FileId, u32),
+    ) -> bool {
         self.is_type_checked
             && file != NOWHERE.0
             && self.task.file != Some(file)
             && self.reports_semantic_errors(file)
-            && !self.is_requested_by_check_in_time(owner, &self.stack, file)
+            && (self.bound(file).is_resolved_on_demand(start)
+                || !self.is_requested_by_check_in_time(owner, &self.stack, file))
     }
 
     /// Takes the diagnostics that a commit publishes. A query's diagnostics go with the query's entry, which the commit

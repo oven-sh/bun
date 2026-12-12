@@ -481,11 +481,11 @@ fn loaded_from_value(
     }
 }
 
-fn record_message(message: Msg, log: &mut Log) -> Result<(), Failed> {
+fn record_message(message: Msg, log: &Log) -> Result<(), Failed> {
     let kind = message.kind;
     log.msgs.push(message);
-    log.errors += (kind == Kind::Err) as u32;
-    log.warnings += (kind == Kind::Warn) as u32;
+    log.errors.update(|n| n + (kind == Kind::Err) as u32);
+    log.warnings.update(|n| n + (kind == Kind::Warn) as u32);
     if kind == Kind::Err {
         return Err(Failed);
     }
@@ -513,7 +513,7 @@ mod tests {
     }
 
     fn counts(log: &Log) -> (u32, u32, usize) {
-        (log.errors, log.warnings, log.msgs.len())
+        (log.errors.get(), log.warnings.get(), log.msgs.len())
     }
 
     fn resolve_success(namespace: &[u8], external: bool) -> ResolveValue {

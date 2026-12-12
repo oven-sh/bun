@@ -9,6 +9,7 @@ use bun_lint::types::IdMap;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint_oxlint::codegen::{Codegen, print_expression};
 use bun_lint_oxlint::hash_order::HashOrder;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -517,7 +518,7 @@ fn symbol_sort_keys<'a>(file: &'a File<'a>) -> Vec<(u32, u32)> {
             _ => {}
         }
     }
-    sort_keys.sort_unstable();
+    sort_keys.sort_numbers();
     sort_keys.dedup();
     sort_keys
 }

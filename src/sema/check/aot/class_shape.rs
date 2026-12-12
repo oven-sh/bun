@@ -103,6 +103,56 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         })
     }
 
+    fn find_fields_stored_by_methods(
+        &mut self,
+        FunctionRef { file, function }: FunctionRef,
+        candidates: &StoreCandidates,
+        own_names: &FxHashSet<Atom>,
+    ) -> Vec<StoreCandidate> {
+        let (hir, bound) = (self.c.hir(file), self.c.bound(file));
+        let index = self.store_index(file);
+        let mut known_names = own_names.clone();
+        known_names.extend(candidates.stores.iter().map(|store| store.name));
+        let mut names: FxHashSet<Atom> = FxHashSet::default();
+        let mut stores = Vec::new();
+        for method in &candidates.stores {
+            if method.place != StorePlace::Prototype {
+                continue;
+            }
+            let Some(method) = find_stored_function(hir, bound, method.value) else {
+                continue;
+            };
+            for store in index.this_stores_of(ThisOwner::Function(method)) {
+                if known_names.contains(&store.name) {
+                    continue;
+                }
+                names.insert(store.name);
+                stores.push(StoreCandidate {
+                    name: store.name,
+                    kind: ObjectMemberKind::Field,
+                    place: StorePlace::Instance,
+                    store: store.assign,
+                    value: store.value,
+                    form: store.form,
+                    is_in_every_construction: false,
+                    defined: store.defined,
+                    is_stored_by_callee: true,
+                    birth: u32::MAX,
+                });
+            }
+        }
+        if names.len() > own_names.len() {
+            return Vec::new();
+        }
+        if !stores.is_empty()
+            && let Some(constructor) = bound.declared_symbol(Decl::Fn(function)).some()
+        {
+            let names = self.names_under_computed_prototype_keys_of(file, constructor);
+            stores.retain(|store| !names.contains(&store.name));
+        }
+        stores
+    }
+
     pub(super) fn compute_constructor_function_shape(
         &mut self,
         function: FunctionRef,
@@ -176,6 +226,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 birth: u32::MAX,
             }));
         }
+        let constructor = FunctionRef { file, function };
+        let stores_by_methods =
+            self.find_fields_stored_by_methods(constructor, &candidates, &own_names);
+        candidates.stores.extend(stores_by_methods);
         let stores_like_constructor = candidates
             .stores
             .iter()
@@ -552,7 +606,7 @@ fn is_stored_into(
 fn is_written_as_method(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     function: FnId,
 ) -> bool {
     let FnOwner::Expr(expression) = bound.fns[function.idx()].owner else {

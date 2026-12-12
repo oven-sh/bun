@@ -106,7 +106,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_class_slot(class, ClassSlot::ClassToken, token);
         }
 
-        let own_name = node.name.is_some().then(|| {
+        let own_name = self.file.shows_own_class_name(class).then(|| {
             let binding = self.file.class_binding(class);
             self.file.name_given_by_binding(binding, node.name)
         });

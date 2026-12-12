@@ -11,6 +11,7 @@ use bun_sema::import_sites::ImportSpecifier;
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::{TransformRequest, TreeChange};
 use bun_sema::session::Arena;
+use bun_sort::SortByNumber;
 
 use crate::builtins::resolve::{
     BUN_OF_TEST_FILE as LOCAL_NAME_OF_BUN, GLOBALS_LEFT_ALONE, LOADED_BELOW_VITEST,
@@ -504,7 +505,7 @@ impl NamesOfChai {
             }
             let (start, len) = (import.named.start, import.named.len);
             let names = &mut file.import_specs[start as usize..(start + len) as usize];
-            names.sort_by_key(|name| self.holds(name));
+            names.sort_by_number(|name| self.holds(name));
             let kept = names.partition_point(|name| !self.holds(name)) as u32;
             if kept == len {
                 continue;
@@ -685,7 +686,7 @@ pub(crate) fn import_used_names<'s>(
             ModuleFormat::CommonJs => write_require(&mut file, tables, module, &imported),
         });
     }
-    taken_from_vitest.sort_unstable();
+    taken_from_vitest.sort_numbers();
     taken_from_vitest.dedup();
     if !taken_from_vitest.is_empty() {
         let imported = taken_from_vitest.iter();

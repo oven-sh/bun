@@ -4,6 +4,7 @@
 #![warn(unused_must_use)]
 
 pub mod error;
+use bun_sort::SortByNumber;
 pub use error::{ApplyError, Error, Result};
 
 use core::mem;
@@ -149,7 +150,7 @@ fn apply_patch(patch: &FilePatch<'_>, parent: Fd, base: &ZStr) -> Result<(), App
     // With the hunks sorted by start line, one pass over the old lines is enough. Only a
     // hand-edited patch has them out of order.
     let mut hunks: Vec<(usize, &Hunk<'_>)> = patch.hunks.iter().enumerate().collect();
-    hunks.sort_by_key(|(_, hunk)| hunk.header.original.start);
+    hunks.sort_by_number(|(_, hunk)| hunk.header.original.start);
     let mut patched: Vec<&[u8]> = Vec::with_capacity(lines.len());
     // Index of the first old line that has not yet been copied to `patched` or deleted.
     let mut line_cursor: usize = 0;

@@ -4,6 +4,7 @@
 use super::{CodePathData, Edges, Event, Segment, SegmentData, SegmentIds, Store};
 use crate::ast::{File, Node, StmtKind};
 use bun_sema::atom::Atom;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 /// The context for one step of the analysis.
@@ -72,7 +73,7 @@ impl Store {
     /// Call it once the graphs of the segments from `first` on are finished.
     pub(super) fn finish(&self, first: usize) {
         for segment in self.segments.borrow_mut().iter_mut().skip(first) {
-            segment.looped_prev.sort_unstable();
+            segment.looped_prev.sort_numbers();
         }
     }
 

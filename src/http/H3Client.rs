@@ -14,6 +14,8 @@
 //!   - `encode`         — request header/body framing onto a quic.Stream
 //!   - `callbacks`      — lsquic → Rust glue (on_hsk_done / on_stream_* / …)
 //!   - `PendingConnect` — DNS-pending connect resolution
+//!
+//! `--trim` cuts this module at its functions' symbols (`FetchHttp3` in src/trim/features/web.def), so the ones called from outside are `#[inline(never)]`.
 
 use core::sync::atomic::AtomicU32;
 

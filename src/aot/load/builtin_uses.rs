@@ -11,7 +11,7 @@ use bun_sema::util::SharedSort;
 use crate::builtins::table::{ModuleFlags, module_data};
 use crate::builtins::{
     BuiltinNames, ImportTargets, Platforms, ResolveInput, ResolvedBuiltins, RuntimeFunction,
-    RuntimeModule, SourceDialect, resolve_file,
+    RuntimeModule, RuntimeUses, SourceDialect, resolve_file,
 };
 use crate::load::react_compiler;
 use crate::load::runtime_modules::{RuntimeModules, find_module_named};
@@ -86,10 +86,11 @@ pub(crate) fn finish_runtime_file(
     source: &mut ParsedSource,
 ) -> Vec<HostResolution> {
     let resolved = resolve_builtins(input, request, SourceDialect::Runtime);
+    let of_receivers = RuntimeUses::of_exposed(&resolved.uses().receivers, input.platform);
     let mut answers = collect_implied_answers(
         runtime_modules,
-        resolved.loaded_modules(),
-        resolved.called_functions(),
+        (resolved.loaded_modules()).chain(of_receivers.modules.iter().copied()),
+        (resolved.called_functions()).chain(of_receivers.functions.iter().copied()),
         request.path,
     );
     let declarations = runtime_modules.declarations_of_module(request.path);

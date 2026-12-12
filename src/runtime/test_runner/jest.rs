@@ -513,7 +513,9 @@ fn is_loading_under_vitest(vm: &VirtualMachine) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__AOT__isLoadingUnderVitest(vm: &VirtualMachine) -> bool {
-    is_loading_under_vitest(vm)
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    !is_removed(Feature::Test)
+        && removable_body_behind_value!(Test, { is_loading_under_vitest(vm) })
 }
 
 /// `Bun.jest(path)`

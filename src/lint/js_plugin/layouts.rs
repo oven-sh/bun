@@ -17,6 +17,7 @@ use crate::code_path::estree::Tree;
 use crate::estree::{Field, NodeType, Value};
 use crate::utils::sort;
 use bun_core::strings;
+use bun_sort::SharedSort;
 use rustc_hash::FxHashMap;
 
 /// A property's content, if it isn't a field. Field numbers are below these.
@@ -244,7 +245,7 @@ fn visitor_key_order(layout: Layout) -> Vec<(&'static [u8], u32)> {
     });
     espree.push((b"ExperimentalRestProperty", u32::MAX - ARGUMENT));
     espree.push((b"ExperimentalSpreadProperty", u32::MAX - ARGUMENT));
-    espree.sort_unstable();
+    espree.shared_sort();
     if layout == Layout::TypeScript {
         sort::sort_by_cached_key(&mut typescript, |(name, _)| name.to_ascii_lowercase());
         espree.append(&mut typescript);

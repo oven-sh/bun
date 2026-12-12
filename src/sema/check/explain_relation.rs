@@ -289,10 +289,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         let is_outermost = self.begin_comparison(error_node);
         // `isRelatedToEx` calls `getNormalizedType` before any of the rules `isTypeRelatedTo`
-        // starts with, and `getReducedType` resolves property types.
+        // starts with, and it resolves property types and base types.
         if source != target {
-            self.reduced(source);
-            self.reduced(target);
+            self.normalize_for_comparison(source, target);
         }
         let is_trial = error_node.is_some();
         let is_related = self.try_is_type_related_to(source, target, relation, is_trial);
@@ -319,6 +318,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.end_comparison(is_outermost);
         is_related
+    }
+
+    /// The two calls of `getNormalizedType` in `isRelatedToEx`.
+    fn normalize_for_comparison(&mut self, source: TypeId, target: TypeId) {
+        if !self.is_object_type(source) || !self.has_primitive_flag(target) {
+            self.normalized(source, false);
+            self.normalized(target, true);
+        }
     }
 
     /// `isTypeRelatedTo`. Returns `Err(2859)` if the comparison overflowed (`r.overflow`).
@@ -365,7 +372,7 @@ impl<'p, 's> Checker<'p, 's> {
         error_node: FileSpan,
         head: Option<u32>,
     ) -> (bool, Option<RelationDiagnostic>) {
-        let mut r = Relater::new(relation, self.cycles);
+        let mut r = Relater::new(relation, self.cycles, self.scopes_begun);
         r.error_node = error_node;
         r.set_relation_count(self.initial_relation_count(relation));
         let is_outermost = self.begin_comparison(Some(error_node).filter(|at| at.2 != 0));
@@ -425,23 +432,6 @@ impl<'p, 's> Checker<'p, 's> {
         });
         self.end_comparison(is_outermost);
         (result.holds(), diagnostic)
-    }
-
-    /// Returns the message `reportErrorResults` reports for the pair itself under 2684, without elaboration.
-    pub(super) fn relation_error_without_elaboration(
-        &mut self,
-        source: TypeId,
-        target: TypeId,
-        error_node: FileSpan,
-    ) -> RelationDiagnostic {
-        let mut r = Relater::new(Relation::Assignable, self.cycles);
-        r.error_node = error_node;
-        self.report_error_results_for_pair(&mut r, source, target, Some(2684));
-        RelationDiagnostic {
-            at: error_node,
-            lines: lines_of(&r.error_chain, 0),
-            related: r.related_info,
-        }
     }
 
     fn report_error_results_for_pair(
@@ -728,7 +718,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (mut has_heritage_clause, mut extends_entity_name, mut has_members) =
             (false, true, false);
         for &(file, decl) in self.files().decls_of(target).iter() {
-            let hir = self.hir(file);
+            let hir = &self.trees_of_any_file(file).hir;
             match decl {
                 Decl::Class(c) => {
                     let class = &hir[c];
@@ -1064,7 +1054,14 @@ impl<'p, 's> Checker<'p, 's> {
             && target != TypeId::MARKER_SUPER_FOR_CHECK
             && target != TypeId::MARKER_SUB_FOR_CHECK
         {
-            match self.base_constraint_of(target) {
+            let base_constraint = self.base_constraint_of(target);
+            let non_distributed = self.non_distributed(target);
+            match base_constraint {
+                _ if non_distributed != target
+                    && self.is_assignable(generalized_source, non_distributed) =>
+                {
+                    self.report_error(r, 5113, &[generalized_source_name, target_name]);
+                }
                 Some(constraint) if self.is_assignable(generalized_source, constraint) => {
                     let args = [generalized_source_name, target_name, Arg::Type(constraint)];
                     self.report_error(r, 5075, &args);
@@ -1203,10 +1200,13 @@ impl<'p, 's> Checker<'p, 's> {
         unmatched: &[&Prop],
     ) {
         let first = unmatched[0];
-        // Two `#x` with the same spelling are distinct members.
+        // Two `#x` with the same spelling are distinct members. `getSymbolNameForPrivateIdentifier` has the id of the
+        // class's symbol, which isn't the binder's if a declaration in another file merges with it.
         if self.atoms().is_private_name(first.name)
             && let TypeData::Ref { target: class, .. } = *self.data(source)
-            && self.files().flags(class).contains(SymFlags::CLASS)
+            && let class_flags = self.files().flags(class)
+            && class_flags.contains(SymFlags::CLASS)
+            && !class_flags.contains(SymFlags::TRANSIENT)
         {
             let private_text = self.written_name(first.name);
             let declares_same_private_name = sm.shape().props.iter().any(|p| {

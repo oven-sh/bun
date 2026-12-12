@@ -170,7 +170,7 @@ impl PathOrFileDescriptorSerializeTag {
 
 impl PathOrFileDescriptor<'static> {
     #[inline]
-    pub fn thread_isolated_copy(self) -> Self {
+    pub(crate) fn thread_isolated_copy(self) -> Self {
         match self {
             Self::Path(p) => Self::Path(p.thread_isolated_copy()),
             Self::Fd(fd) => Self::Fd(fd),

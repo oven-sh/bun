@@ -78,6 +78,31 @@ pub(crate) enum ScopeSlot {
     Class(ClassSlot),
 }
 
+impl ScopeSlot {
+    /// The slots are ordered as these are.
+    fn order(self) -> (u8, u32) {
+        match self {
+            ScopeSlot::This => (0, 0),
+            ScopeSlot::NewTarget => (1, 0),
+            ScopeSlot::Callee => (2, 0),
+            ScopeSlot::HomeObject => (3, 0),
+            ScopeSlot::Arguments => (4, 0),
+            ScopeSlot::ArgumentsBinding => (5, 0),
+            ScopeSlot::CommonJs(variable) => (6, variable as u32),
+            ScopeSlot::WithObject => (7, 0),
+            ScopeSlot::EvalVariables => (8, 0),
+            ScopeSlot::ParameterEvalVariables => (9, 0),
+            ScopeSlot::ModuleInstance => (10, 0),
+            ScopeSlot::Class(ClassSlot::ClassObject) => (11, 0),
+            ScopeSlot::Class(ClassSlot::ClassToken) => (12, 0),
+            ScopeSlot::Class(ClassSlot::ComputedKey(member)) => (13, member.0),
+            ScopeSlot::Class(ClassSlot::StaticField(member)) => (14, member.0),
+            ScopeSlot::Class(ClassSlot::PrivateMethod(member)) => (15, member.0),
+            ScopeSlot::Class(ClassSlot::DecoratorState) => (16, 0),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum IdentifierTarget {
     Binding {

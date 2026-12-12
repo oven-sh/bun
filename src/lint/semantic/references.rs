@@ -11,6 +11,7 @@ use crate::ast::File;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Parent, PatParent};
 use bun_sema::hir::{self, ExprId, ExprKind, PatKind, PropKind, StmtKind, TypeNodeKind, UnOp};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 
@@ -119,7 +120,7 @@ fn sort_by_pos(found: &mut [RawReference]) {
     }
     let keys = found.iter().zip(0u64..);
     let mut keys: Vec<u64> = keys.map(|(it, at)| u64::from(it.pos) << 32 | at).collect();
-    keys.sort();
+    keys.sort_numbers();
     let sorted: Vec<RawReference> = (keys.iter())
         .filter_map(|&key| found.get(key as u32 as usize).copied())
         .collect();
@@ -139,7 +140,7 @@ pub(super) fn sort_nearly_sorted(numbers: &mut [u64]) {
         numbers[to] = number;
         moves += at - to;
         if moves > 8 * numbers.len() {
-            return numbers.sort();
+            return numbers.sort_numbers();
         }
     }
     debug_assert!(numbers.is_sorted());
@@ -697,7 +698,7 @@ impl<'f> Collector<'f, '_> {
                     skipped.push(at);
                 }
             }
-            skipped.sort_unstable();
+            skipped.sort_numbers();
         }
         skipped
     }
@@ -1026,7 +1027,7 @@ impl<'f> Collector<'f, '_> {
             let mut in_order: Vec<u64> = identifiers
                 .map(|(i, e)| u64::from(e.pos) << 32 | i as u64)
                 .collect();
-            in_order.sort();
+            in_order.sort_numbers();
             for key in in_order {
                 if let Some(e) = exprs.get(key as u32 as usize)
                     && let ExprKind::Ident(name) = e.kind
@@ -1320,13 +1321,13 @@ impl<'f> Collector<'f, '_> {
                 })
                 .map(|(_, e)| e.pos)
                 .collect();
-            elements.sort_unstable();
+            elements.sort_numbers();
             // A class's name is declared before its decorators are visited, even though they come
             // before it in the source.
             let classes = file.hir.classes.iter().filter(|it| it.name == name);
             let mut decorators: Vec<(u32, u32)> =
                 classes.map(|it| (it.start, it.name_pos)).collect();
-            decorators.sort_unstable();
+            decorators.sort_numbers();
             let is_in_decorators = |pos: u32| {
                 let after = decorators.partition_point(|it| it.0 <= pos);
                 let class = after.checked_sub(1).and_then(|at| decorators.get(at));
@@ -1603,7 +1604,7 @@ impl References {
             let keys =
                 keys.map(|(at, &it)| (u64::from(self.all[it as usize].name.0) << 32) | at as u64);
             let mut keys: Vec<u64> = keys.collect();
-            keys.sort();
+            keys.sort_numbers();
             keys.iter()
                 .map(|&key| unresolved[key as u32 as usize])
                 .collect()

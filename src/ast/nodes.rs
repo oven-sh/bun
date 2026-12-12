@@ -7,7 +7,7 @@ use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
 use crate::char_freq::CHAR_FREQ_COUNT;
-use crate::{Binding, E, Expr, Index, Ref, Scope, Stmt, symbol};
+use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
 
 pub use crate::flags as Flags;
 
@@ -997,7 +997,8 @@ pub type DependencyList = bun_alloc::AstVec<Dependency>;
 /// splitting.
 pub struct Part {
     pub stmts: StoreSlice<Stmt>,
-    pub scopes: StoreSlice<*mut Scope>, // TODO: &'bump mut [&'bump mut Scope]
+    /// `start..end` in the module scope's `children`.
+    pub scopes: [u32; 2],
 
     /// Each is an index into the file-level import record list
     pub import_record_indices: PartImportRecordIndices,
@@ -1074,7 +1075,7 @@ impl Default for Part {
     fn default() -> Self {
         Self {
             stmts: StoreSlice::EMPTY,
-            scopes: StoreSlice::EMPTY,
+            scopes: [0, 0],
             import_record_indices: PartImportRecordIndices::new_in(bun_alloc::AstAlloc),
             declared_symbols: DeclaredSymbolList::default(),
             symbol_uses: PartSymbolUseMap::default(),

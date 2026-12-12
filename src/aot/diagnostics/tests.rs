@@ -28,7 +28,8 @@ fn take_diagnostics(build: &mut Build<'_>) -> Diagnostics {
 }
 
 fn kinds_and_texts(log: &Log) -> Vec<(Kind, String)> {
-    let messages = log.msgs.iter();
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let messages = msgs.iter();
     messages
         .map(|message| (message.kind, text(&message.data.text)))
         .collect()
@@ -42,7 +43,8 @@ fn code_of(message: &Msg) -> u32 {
 }
 
 fn kinds_and_codes(log: &Log) -> Vec<(Kind, u32)> {
-    let messages = log.msgs.iter();
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let messages = msgs.iter();
     messages
         .map(|message| (message.kind, code_of(message)))
         .collect()
@@ -57,7 +59,8 @@ fn describe(log: &Log) -> Vec<String> {
         });
         format!("{position}{:?} {}", message.kind, text(&message.data.text))
     };
-    log.msgs.iter().map(describe_message).collect()
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    msgs.iter().map(describe_message).collect()
 }
 
 fn checker_error(path: &str, position: (u32, u32), code: u32, message: &str) -> driver::Diagnostic {

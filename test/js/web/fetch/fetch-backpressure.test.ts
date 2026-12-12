@@ -2975,9 +2975,10 @@ describe.concurrent("S3 receive backpressure", () => {
     await (async () => {
       const r = bucket.s3.file("k").stream().getReader();
       await r.read();
+      // Collected earlier, by a test beside this one, it would end the download before that settles.
+      await bucket.settled();
       r.releaseLock();
     })();
-    await bucket.settled();
     await collectUntil(bucket.closed);
     expect(bucket.sent()).toBeLessThan(BODY);
   });

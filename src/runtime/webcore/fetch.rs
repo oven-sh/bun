@@ -162,7 +162,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
     };
 
     // Set `Content-Type` now. The lazy copy from the body's Blob is lost once the body is consumed.
-    let mut headers = HeadersRef::create_empty();
+    let headers = HeadersRef::create_empty();
     headers.put(
         HTTPHeaderName::ContentType,
         &StringView::borrow_utf8(&mime_type),
@@ -172,9 +172,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
     let blob = Blob::init(body, global_this);
     // `Blob.type` is lowercase.
     blob.content_type
-        .set(BlobContentType::Owned(std::sync::Arc::from(
-            mime_type.to_ascii_lowercase(),
-        )));
+        .set(BlobContentType::owned(mime_type.to_ascii_lowercase()));
 
     let response = RefPtr::new(Response::init(
         response::Init {
@@ -409,9 +407,7 @@ fn fetch_impl(
     let vm_verbose_fetch = vm.get_verbose_fetch();
 
     let mut idle_timeout_seconds: Option<core::ffi::c_uint> = None;
-    let mut verbose: http::HTTPVerboseLevel = if vm
-        .log_ref()
-        .is_some_and(|l| l.level.at_least(bun_ast::Level::Debug))
+    let mut verbose: http::HTTPVerboseLevel = if vm.log.level.get().at_least(bun_ast::Level::Debug)
     {
         http::HTTPVerboseLevel::Headers
     } else {
@@ -864,7 +860,7 @@ fn fetch_impl(
     let headers_value =
         sources.object_member(|object| object.fast_get(global_this, jsc::BuiltinName::Headers))?;
     let mut headers_init = None;
-    let fetch_headers = match &headers_value {
+    let fetch_headers = match headers_value {
         Some(headers) => {
             headers_init = HeadersInit::from_js(global_this, headers)?;
             headers_init.as_ref().map(HeadersInit::get)
@@ -875,12 +871,12 @@ fn fetch_impl(
         Some(fetch_headers) => {
             if url.is_s3() {
                 if let Some(range_) = fetch_headers.fast_get(HTTPHeaderName::Range) {
-                    range = Some(range_.to_owned_slice_z());
+                    range = Some(bun_core::ZBox::from_bytes(range_.slice()));
                 }
             }
 
             if let Some(upgrade_) = fetch_headers.fast_get(HTTPHeaderName::Upgrade) {
-                if http::upgrade_header_is_not_h2(upgrade_.to_utf8().slice()) {
+                if http::upgrade_header_is_not_h2(upgrade_.slice()) {
                     upgraded_connection = true;
                 }
             }

@@ -90,7 +90,7 @@ impl<'a> UsIoVec<'a> {
     }
 
     pub(crate) fn as_slice(self) -> &'a [u8] {
-        // SAFETY: these are the parts of the slice that `new` took.
+        // SAFETY: `base` and `len` describe the slice passed to `new`, or bytes from C that are valid for `'a`.
         unsafe { core::slice::from_raw_parts(self.base, self.len) }
     }
 }
@@ -133,6 +133,11 @@ impl us_socket_t {
     pub(crate) fn close_now(&self) {
         bun_core::scoped_log!(uws, "us_socket_close_now({:p})", self);
         let _ = c::us_socket_close_now(self);
+    }
+
+    pub(crate) fn close_fin_then_reset(&self) {
+        bun_core::scoped_log!(uws, "us_socket_close_fin_then_reset({:p})", self);
+        let _ = c::us_socket_close_fin_then_reset(self);
     }
 
     pub(crate) fn close_lingering(&self) {
@@ -577,6 +582,7 @@ pub(crate) mod c {
             reason: *mut c_void,
         ) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_now(s: &us_socket_t) -> *mut us_socket_t;
+        pub(super) safe fn us_socket_close_fin_then_reset(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_lingering(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_shutdown(s: &us_socket_t);
         pub(super) safe fn us_socket_is_closed(s: &us_socket_t) -> i32;

@@ -21,6 +21,7 @@ use bun_sema::hir::{
     PropKey, StmtKind, TemplatePart, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::hir_from_data::DataValue;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 
@@ -135,15 +136,11 @@ impl SyntaxOutsideExpressions {
                 _ => {}
             }
         }
-        syntax.marks.sort_unstable_by_key(|mark| mark.0);
-        syntax.dynamic_scopes.sort_unstable();
-        syntax.names_that_spell_constructor.sort_unstable();
-        syntax
-            .object_patterns
-            .sort_unstable_by_key(|pattern| pattern.0);
-        syntax
-            .written_targets
-            .sort_unstable_by_key(|target| target.0);
+        syntax.marks.sort_by_number(|mark| mark.0);
+        syntax.dynamic_scopes.sort_numbers();
+        syntax.names_that_spell_constructor.sort_numbers();
+        syntax.object_patterns.sort_by_number(|pattern| pattern.0);
+        syntax.written_targets.sort_by_number(|target| target.0);
         syntax
     }
 }

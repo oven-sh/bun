@@ -1,7 +1,7 @@
 //! TCP/TLS socket JS bindings (`Bun.connect` / `Bun.listen` socket wrappers).
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_uint};
+use core::ffi::{c_char, c_int, c_uint};
 use core::ptr::{self, NonNull};
 
 use crate::dispatch::fold;
@@ -132,8 +132,8 @@ fn log_event(name: &str, handlers: &Handlers) {
 // ALPN select callback
 // ──────────────────────────────────────────────────────────────────────────
 
-/// The socket `on_open` put on the `SSL`. An `SSL_CTX` is shared, so its ALPN callback has no argument of its own.
-fn alpn_socket(ssl: &bun_boringssl_sys::SSL) -> Option<RefPtr<TLSSocket>> {
+/// The socket `on_open` put on the `SSL`, for a BoringSSL callback that has no argument of its own.
+fn socket_of_ssl(ssl: &bun_boringssl_sys::SSL) -> Option<RefPtr<TLSSocket>> {
     let this_ptr = tls_socket_functions::ffi::us_ssl_bun_socket(ssl);
     if this_ptr.is_null() {
         return None;
@@ -155,7 +155,7 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
     in_: *const u8,
     inlen: c_uint,
 ) -> c_int {
-    let Some(this) = alpn_socket(ssl) else {
+    let Some(this) = socket_of_ssl(ssl) else {
         return 1;
     };
     let refuse = || {
@@ -262,7 +262,7 @@ pub(crate) extern "C" fn us_dispatch_alpn_select(
     in_: *const u8,
     inlen: c_uint,
 ) -> c_int {
-    let Some(this) = alpn_socket(ssl) else {
+    let Some(this) = socket_of_ssl(ssl) else {
         return boringssl_sys::SSL_TLSEXT_ERR_NOACK;
     };
     if this.flags.get().contains(Flags::ALPN_REFUSED) {
@@ -296,6 +296,95 @@ pub(crate) extern "C" fn us_dispatch_alpn_select(
     } else {
         boringssl_sys::SSL_TLSEXT_ERR_NOACK
     }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// PSK callback
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Asks the `pskCallback` handler for the key of this handshake. See internal.h for the arguments.
+///
+/// # Safety
+/// `psk` is writable for `psk_size` bytes, and `identity` is null or writable for `identity_size`.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn us_dispatch_psk(
+    ssl: &bun_boringssl_sys::SSL,
+    peer_name: Option<bun_core::CStrRef<'_>>,
+    identity: *mut c_char,
+    identity_size: c_uint,
+    psk: *mut u8,
+    psk_size: c_uint,
+) -> c_uint {
+    let Some(this) = socket_of_ssl(ssl) else {
+        return 0;
+    };
+    let Some(handlers) = this.dispatch_handlers() else {
+        return 0;
+    };
+    let callback = handlers.on_psk_callback();
+    if callback.is_empty()
+        || handlers.vm.script_execution_status() != jsc::ScriptExecutionStatus::Running
+    {
+        return 0;
+    }
+    let peer_name = peer_name.map(|name| name.to_cstr().to_bytes());
+    // Decoded with replacement, different identities would reach the callback as one string.
+    if identity.is_null() && !peer_name.is_some_and(bun_core::strings::is_valid_utf8) {
+        return 0;
+    }
+
+    // Its exit runs the handler's microtasks, so it outlasts the copy of the key.
+    let _scope = ScopeExit {
+        socket: &this,
+        scope: Some(handlers.enter()),
+    };
+    let global = handlers.global_object;
+    let this_value = this.get_this_value(&global);
+    let ask = || -> JsResult<c_uint> {
+        let peer_name = match peer_name {
+            Some(name) => bun_string_jsc::create_utf8_for_js(&global, name)?,
+            None => JSValue::NULL,
+        };
+        let answer = callback.call(&global, this_value, &[this_value, peer_name])?;
+        if !answer.is_object() {
+            return Ok(0);
+        }
+        if !identity.is_null() {
+            let name = answer.get(&global, "identity")?;
+            let Some(name) = name.filter(|name| name.is_string_literal()) else {
+                return Ok(0);
+            };
+            let name = name.to_utf8(&global)?;
+            let name = name.slice();
+            if name.len() >= identity_size as usize || bun_core::strings::contains_char(name, 0) {
+                return Ok(0);
+            }
+            // SAFETY: fn contract. `name` and its terminator fit.
+            unsafe {
+                ptr::copy_nonoverlapping(name.as_ptr(), identity.cast(), name.len());
+                identity.add(name.len()).write(0);
+            }
+        }
+        // Last: JS could resize or detach the view between its length and its bytes.
+        let key = answer.get(&global, "psk")?;
+        let Some(key) = key.and_then(|key| key.as_array_buffer(&global)) else {
+            return Ok(0);
+        };
+        let key = key.byte_slice();
+        if key.len() > psk_size as usize {
+            return Ok(0);
+        }
+        // SAFETY: fn contract. `key` fits.
+        unsafe { ptr::copy_nonoverlapping(key.as_ptr(), psk, key.len()) };
+        Ok(key.len() as c_uint)
+    };
+    ask().unwrap_or_else(|err| {
+        let err = global.take_error(err);
+        if !err.is_termination_exception() {
+            fold(handlers.call_error_handler(this_value, &[this_value, err]));
+        }
+        0
+    })
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1476,6 +1565,10 @@ impl<const SSL: bool> NewSocket<SSL> {
                 // on_close will call mark_inactive again
                 return;
             }
+            // So will that of a close that waits. Until then the socket is in its listener's group.
+            if !self.closing.get().is_detached() {
+                return;
+            }
 
             self.update_flags(|f| f.remove(Flags::IS_ACTIVE));
             // Allow the JS wrapper to be GC'd now that the socket is idle.
@@ -2508,10 +2601,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// Sends the queue. Returns the errno of a send that failed for good, which drops the queue.
-    fn send_queue(&self) -> c_int {
+    fn send_queue(&self, record: fn(&mut PendingWrites, sys::SystemErrno)) -> c_int {
         let (sent, fatal_errno) = self.send_queued(|bytes| self.send(bytes));
         if fatal_errno != 0 {
-            self.fail_queued_writes(fatal_errno, PendingWrites::fail);
+            self.fail_queued_writes(fatal_errno, record);
             return fatal_errno;
         }
         self.buffered_data_for_node_net
@@ -2634,7 +2727,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return WriteResult::OutOfMemory;
         }
         self.count_written(buffer.slice().len());
-        let fatal_errno = self.send_queue();
+        let fatal_errno = self.send_queue(PendingWrites::fail);
         if fatal_errno != 0 {
             return WriteResult::SendFailed(fatal_errno);
         }
@@ -2893,7 +2986,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         if SSL && self.flags.get().contains(Flags::REJECTED) {
             return true;
         }
-        if self.buffered_data_for_node_net.get().len() > 0 && self.send_queue() != 0 {
+        if self.buffered_data_for_node_net.get().len() > 0
+            && self.send_queue(PendingWrites::fail_retry) != 0
+        {
             return false;
         }
 
@@ -3680,6 +3775,20 @@ pub(crate) fn first_flight_before_fin(socket: SocketHandle<'_>) {
     }
 }
 
+/// node:tls with a `pskCallback`, from the `open` handler. False if the hint is refused.
+pub(crate) fn use_psk(socket: SocketHandle<'_>, identity_hint: &[u8]) -> bool {
+    let SocketHandle::Tls(this) = socket else {
+        return true;
+    };
+    // SAFETY: an attached socket is open, and nothing here runs JS.
+    let Some(ssl) = (unsafe { this.socket.get().ssl_mut() }) else {
+        return true;
+    };
+    let hint = bun_core::ZBox::from_bytes(identity_hint);
+    !bun_core::strings::contains_char(identity_hint, 0)
+        && tls_socket_functions::ffi::us_ssl_on_psk(ssl, hint.as_zstr().into()) != 0
+}
+
 /// node:tls over a stream that has no descriptor to adopt. Returns the TLS socket and the listeners for the stream's 'data', 'end' and 'close'.
 pub(crate) fn upgrade_duplex_to_tls<'a>(
     cx: &mut JsScope<'a>,
@@ -3776,6 +3885,7 @@ pub(crate) fn set_socket_options(
         AnySocket::Tcp(socket) => socket.socket.get().socket.get().map(as_ptr),
         AnySocket::Tls(socket) => socket.socket.get().socket.get().map(as_ptr),
         AnySocket::ServerWebSocket(websocket) => websocket.us_socket(),
+        AnySocket::WebSocket(websocket) => websocket.us_socket(),
         AnySocket::Other(other) => {
             NonNull::new(Bun__usSocketForTesting(other.to_js())).map(NonNull::as_ptr)
         }

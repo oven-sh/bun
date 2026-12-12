@@ -11,19 +11,17 @@ use crate::{JsEventLoop, JsEventLoopKind};
 // LAYERING: `bun_event_loop` is a lower tier than `bun_jsc`, so it cannot name
 // `jsc::EventLoop` / `jsc::VirtualMachine` directly. To keep
 // direct calls with no runtime registration, the concrete bodies live in
-// `bun_jsc::event_loop` as `#[no_mangle]` Rust-ABI functions and are declared
-// here as `extern "Rust"`. The linker resolves them at link time, so there is
-// no vtable, no `AtomicPtr`, and no init-order hazard.
+// `bun_jsc::event_loop`, and the linker resolves them.
 //
 // The `Js` variant stores a [`JsEventLoop`] handle (the `link_interface!`
 // newtype around the erased `*mut jsc::EventLoop`). The single `unsafe` is at
 // handle construction (`JsEventLoop::new`); all dispatch sites are safe method
 // calls.
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// `jsc::VirtualMachine::get().event_loop()` — erased `*mut jsc::EventLoop`
     /// for the current thread. Kept as a bare extern (no owner). No caller-side
     /// preconditions: panics (not UB) if no VM is bound on this thread.
-    pub(crate) safe fn __bun_js_event_loop_current() -> *mut ();
+    pub(crate) fn __bun_js_event_loop_current() -> *mut ();
 }
 
 /// Wrap an erased `*mut jsc::EventLoop` in a
@@ -255,23 +253,17 @@ impl EventLoopHandle {
         }
     }
 
-    /// As [`AnyEventLoop::tick`].
+    /// One turn of a mini loop, which waits if there is nothing to run.
     pub fn tick(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_once(context),
         }
     }
 
     pub fn tick_once(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick_active();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_without_idle(context),
         }
     }

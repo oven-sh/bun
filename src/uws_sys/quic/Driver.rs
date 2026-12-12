@@ -6,12 +6,14 @@ use bun_boringssl_sys::SSL_CTX;
 
 use crate::{Loop, udp};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Owns lsquic engines and their UDP sockets, sends their packets and runs them from the loop.
     pub struct Driver;
     /// A driver's UDP socket. Valid until `Driver::close`.
     pub struct Udp;
 }
+
+bun_opaque::owned_handle! { pub OwnedDriver(Driver) => us_quic_driver_free; }
 
 /// `enum us_quic_pass_point`.
 #[repr(C)]
@@ -25,11 +27,15 @@ pub enum PassPoint {
 
 /// Runs the owner's engines if they have work. Returns the µs until they want the next pass, or -1. It may free the driver.
 /// The poll's timeout predates `BeforePoll`, so a pass that ran the application's code there returns 0.
-pub type Pass = unsafe extern "C" fn(driver: *mut Driver, point: PassPoint) -> c_int;
+pub type Pass = extern "C" fn(driver: &Driver, point: PassPoint) -> c_int;
 
 unsafe extern "C" {
-    fn us_quic_driver_create(loop_: &Loop, pass: Pass, owner: *mut c_void) -> *mut Driver;
-    safe fn us_quic_driver_close(driver: &Driver);
+    safe fn us_quic_driver_create(
+        loop_: &'static Loop,
+        pass: Pass,
+        owner: *mut c_void,
+    ) -> OwnedDriver;
+    fn us_quic_driver_close(driver: &Driver);
     fn us_quic_driver_free(driver: *mut Driver);
     safe fn us_quic_driver_owner(driver: &Driver) -> *mut c_void;
     fn us_quic_driver_remove_engine(driver: *mut Driver, engine: *mut c_void);
@@ -39,14 +45,14 @@ unsafe extern "C" {
     safe fn us_quic_driver_is_pending(driver: &Driver) -> c_int;
     fn us_quic_driver_set_ssl_ctx(driver: *mut Driver, ssl_ctx: *mut SSL_CTX);
     fn us_quic_udp_create(
-        driver: *mut Driver,
+        driver: &Driver,
         host: *const c_char,
         port: c_int,
         flags: c_int,
         err: *mut c_int,
         on_data: udp::DataCb<Udp>,
         on_recv_error: udp::RecvErrorCb<Udp>,
-    ) -> *mut Udp;
+    ) -> Option<&Udp>;
     safe fn us_quic_udp_owner(udp: &Udp) -> *mut c_void;
     safe fn us_quic_udp_socket(udp: &Udp) -> Option<&udp::Socket>;
     safe fn us_quic_udp_local(udp: &Udp) -> &udp::sockaddr_storage;
@@ -63,22 +69,19 @@ unsafe extern "C" {
     ) -> *mut c_void;
 }
 
+impl OwnedDriver {
+    /// `pass` runs before and after each poll of `loop_` and, while the driver is pending, after a microtask drain and at exit.
+    pub fn new(loop_: &'static Loop, pass: Pass, owner: *mut c_void) -> Self {
+        us_quic_driver_create(loop_, pass, owner)
+    }
+}
+
 impl Driver {
-    /// `pass` runs before and after each poll of `loop_` (this thread's), and after a microtask drain while the driver is pending. `owner` must outlive the driver.
-    pub unsafe fn create(loop_: &'static Loop, pass: Pass, owner: *mut c_void) -> *mut Driver {
-        // SAFETY: caller contract.
-        unsafe { us_quic_driver_create(loop_, pass, owner) }
-    }
-
     /// Closes the UDP sockets and destroys the engines. `pass` keeps running.
-    pub fn close(&self) {
-        us_quic_driver_close(self)
-    }
-
-    /// `this` came from `Driver::create` and isn't used again.
-    pub unsafe fn free(this: *mut Driver) {
+    /// SAFETY: no engine is on the stack, and no engine or `Udp` of this driver is used afterwards.
+    pub unsafe fn close(&self) {
         // SAFETY: caller contract.
-        unsafe { us_quic_driver_free(this) }
+        unsafe { us_quic_driver_close(self) }
     }
 
     pub fn owner(&self) -> *mut c_void {
@@ -116,8 +119,8 @@ impl Driver {
         unsafe { us_quic_driver_set_ssl_ctx(self.as_mut_ptr(), ssl_ctx) }
     }
 
-    /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`. Null on failure, with the errno in `err`.
-    /// SAFETY: a callback does not use the `Udp` after `Driver::close`.
+    /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`. `None` on failure, with the errno in `err`.
+    /// SAFETY: a callback does not use the `Udp` after the driver is closed or dropped.
     pub unsafe fn create_udp<H: Fn(&udp::WithUser<Udp>, udp::Packets<'_>) + Copy + 'static>(
         &self,
         host: *const c_char,
@@ -126,11 +129,11 @@ impl Driver {
         err: &mut c_int,
         _on_data: H,
         on_recv_error: udp::RecvErrorCb<Udp>,
-    ) -> *mut Udp {
+    ) -> Option<&Udp> {
         // SAFETY: caller contract. `err` is a valid out-param.
         unsafe {
             us_quic_udp_create(
-                self.as_mut_ptr(),
+                self,
                 host,
                 c_int::from(port),
                 flags,

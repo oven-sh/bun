@@ -2698,14 +2698,22 @@ describe("the timers of builtin modules stay real", () => {
 
 // "ws" is an npm package that Bun replaces, not a builtin module.
 describe("the timers of the ws package follow the fake clock", () => {
-  const url = (server: net.Server) => `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  async function listen(onConnection: (socket: net.Socket) => void) {
+    const sockets: net.Socket[] = [];
+    const server = net.createServer(socket => onConnection(sockets[sockets.push(socket) - 1])).listen(0, "127.0.0.1");
+    // A socket that closes later queues ticks in a test that counts them.
+    onTestFinished(async () => {
+      const open = sockets.filter(socket => !socket.closed);
+      await Promise.all([once(server.close(), "close"), ...open.map(socket => once(socket.destroy(), "close"))]);
+    });
+    await once(server, "listening");
+    return `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
 
   test("handshakeTimeout", async () => {
-    const server = net.createServer(() => {}).listen(0, "127.0.0.1");
-    onTestFinished(() => void server.close());
-    await once(server, "listening");
+    const url = await listen(() => {});
     vi.useFakeTimers();
-    const client = new WebSocket(url(server), { handshakeTimeout: 60_000 });
+    const client = new WebSocket(url, { handshakeTimeout: 60_000 });
     const failed = once(client, "error");
     vi.advanceTimersByTime(60_000);
     expect(await failed).toEqual([expect.objectContaining({ message: "Opening handshake has timed out" })]);
@@ -2713,22 +2721,18 @@ describe("the timers of the ws package follow the fake clock", () => {
 
   test("the wait for the peer's close frame", async () => {
     // Accepts the upgrade, then ignores every frame.
-    const server = net
-      .createServer(socket =>
-        socket.once("data", request => {
-          const key = /^sec-websocket-key: (.+)\r$/im.exec(request.toString())![1];
-          const accept = createHash("sha1")
-            .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-            .digest("base64");
-          socket.write(
-            `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-          );
-        }),
-      )
-      .listen(0, "127.0.0.1");
-    onTestFinished(() => void server.close());
-    await once(server, "listening");
-    const client = new WebSocket(url(server));
+    const url = await listen(socket =>
+      socket.once("data", request => {
+        const key = /^sec-websocket-key: (.+)\r$/im.exec(request.toString())![1];
+        const accept = createHash("sha1")
+          .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+          .digest("base64");
+        socket.write(
+          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        );
+      }),
+    );
+    const client = new WebSocket(url);
     await once(client, "open");
     vi.useFakeTimers();
     client.close();

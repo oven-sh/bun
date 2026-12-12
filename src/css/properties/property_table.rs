@@ -634,6 +634,32 @@ impl<'bump> PropertyId<'bump> {
 }
 
 impl Property<'_> {
+    pub(crate) fn is_all(&self) -> bool {
+        bun_core::strings::eql_case_insensitive_ascii_check_length(
+            self.property_id().name(),
+            b"all",
+        )
+    }
+
+    /// An `all` with a value that browsers take.
+    pub(crate) fn resets_all(&self) -> bool {
+        self.is_all()
+            && match self {
+                Property::Custom(custom) => {
+                    custom.value.has_var_or_env()
+                        || custom.value.is_any_keyword(&[
+                            b"initial",
+                            b"inherit",
+                            b"unset",
+                            b"revert",
+                            b"revert-layer",
+                            b"revert-rule",
+                        ])
+                }
+                _ => true,
+            }
+    }
+
     /// Does not look through `Unparsed`: the tag says which payload `self` has.
     #[inline]
     pub(crate) fn variant_tag(&self) -> PropertyIdTag {

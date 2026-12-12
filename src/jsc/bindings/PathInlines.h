@@ -69,14 +69,3 @@ ALWAYS_INLINE size_t lastPathSeparatorIndex(const WTF::String& path)
     return path.reverseFind(POSIX_PATH_SEP, path.length());
 #endif
 }
-
-extern "C" BunString ResolvePath__joinAbsStringBufCurrentPlatformBunString(JSC::JSGlobalObject*, const BunString*);
-
-/// CWD is determined by the global object's current cwd.
-ALWAYS_INLINE WTF::String pathResolveWTFString(JSC::JSGlobalObject* globalToGetCwdFrom, const WTF::String& input)
-{
-    if (isAbsolutePath(input))
-        return input;
-    BunString in = Bun::toString(input);
-    return ResolvePath__joinAbsStringBufCurrentPlatformBunString(globalToGetCwdFrom, &in).transferToWTFString();
-}

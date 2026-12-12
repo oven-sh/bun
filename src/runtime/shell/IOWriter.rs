@@ -13,16 +13,19 @@
 //! the file descriptor.
 
 use bun_collections::VecExt;
-#[cfg(windows)]
-use core::cell::Cell;
-use core::cell::UnsafeCell;
+use bun_ptr::{CellExt as _, OptionCellExt as _, VecCellExt as _};
+use core::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use bun_io::{
     BufferedWriteHandler, BufferedWriter, IoEvent, Owner, PollTag, WriteHandler, WriteStatus,
 };
 use bun_sys::{self as sys, E, Fd, MaybeOwnedFile};
 
-use crate::shell::interpreter::{EventLoopHandle, Interpreter, NodeId};
+use crate::shell::interpreter::{
+    EventLoopHandle, Interpreter, NodeId, ShellInterpreter, ShellInterpreterPtr,
+};
+use crate::shell::util::OutKind;
 use crate::shell::yield_::Yield;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -32,55 +35,29 @@ use crate::shell::yield_::Yield;
 /// In the NodeId-arena port, a "writer child" is `(NodeId, WriterTag)` — the
 /// id of the owning state node plus a tag saying which `on_io_writer_chunk`
 /// impl to dispatch to.
-///
-/// The one tag that does **not** live in the NodeId arena is
-/// `WriterTag::Subproc` (the `subproc::CapturedWriter` embedded inside a
-/// heap-allocated `PipeReader`); for that variant the dispatch target is
-/// carried in `raw` instead of `node`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ChildPtr {
+pub(crate) struct ChildPtr {
     pub node: NodeId,
     pub(crate) tag: WriterTag,
-    /// Only meaningful when `tag == Subproc` — `*mut subproc::CapturedWriter`.
-    /// `core::ptr::null_mut()` otherwise. Stored untyped to keep this header
-    /// free of a `subproc` dependency.
-    pub(crate) raw: *mut core::ffi::c_void,
 }
 
 impl ChildPtr {
     const NULL: ChildPtr = ChildPtr {
         node: NodeId::NONE,
         tag: WriterTag::Cmd,
-        raw: core::ptr::null_mut(),
     };
 
     #[inline]
     pub(crate) const fn new(node: NodeId, tag: WriterTag) -> ChildPtr {
-        ChildPtr {
-            node,
-            tag,
-            raw: core::ptr::null_mut(),
-        }
-    }
-
-    /// Construct a `ChildPtr` targeting a `subproc::CapturedWriter` (lives
-    /// outside the NodeId arena).
-    #[inline]
-    pub(crate) fn subproc_capture(cw: *mut core::ffi::c_void) -> ChildPtr {
-        ChildPtr {
-            node: NodeId::NONE,
-            tag: WriterTag::Subproc,
-            raw: cw,
-        }
+        ChildPtr { node, tag }
     }
 
     #[inline]
-    fn is_null(&self) -> bool {
-        self.node == NodeId::NONE && self.raw.is_null()
+    fn is_null(self) -> bool {
+        self.node == NodeId::NONE
     }
 }
 
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WriterTag {
     /// Builtin running inside a Cmd — dispatch via `Builtin::on_io_writer_chunk`.
@@ -88,9 +65,8 @@ pub(crate) enum WriterTag {
     Cmd,
     CondExpr,
     Pipeline,
-    /// `subproc::PipeReader::CapturedWriter` — heap-allocated, addressed via
-    /// `ChildPtr::raw` rather than `node`.
-    Subproc,
+    /// A `subproc::PipeReader` of the Cmd.
+    Subproc(OutKind),
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -108,13 +84,11 @@ pub(crate) struct Flags {
 }
 
 /// One queued chunk: which child enqueued it, how many bytes (in `buf`), how
-/// many of those have been written so far, and an optional `Vec<u8>` to tee
-/// into.
+/// many of those have been written so far.
 struct Writer {
     ptr: ChildPtr,
     len: usize,
     written: usize,
-    bytelist: Option<*mut Vec<u8>>,
 }
 
 impl Writer {
@@ -130,19 +104,6 @@ impl Writer {
     fn set_dead(&mut self) {
         self.ptr = ChildPtr::NULL;
     }
-    /// Tee `chunk` into the optional capture buffer.
-    ///
-    /// `bytelist` (when set) points into a live `ShellExecEnv` `Bufio`
-    /// (`OutFd::captured` — see its doc); the root env outlives every queued
-    /// `Writer`. Localises the per-callsite raw deref in
-    /// `do_file_write` / `on_write_pollable`.
-    #[inline]
-    fn tee(&self, chunk: &[u8]) {
-        if let Some(bl) = self.bytelist {
-            // SAFETY: see doc comment.
-            let _ = unsafe { (*bl).append_slice(chunk) };
-        }
-    }
 }
 
 // PERF: an inline small-vec may be worth it — profile if hot; smallvec crate.
@@ -156,100 +117,72 @@ const SHRINK_THRESHOLD: usize = 1024 * 128;
 // IOWriter
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Mutable state. Wrapped in `UnsafeCell` so `Rc<IOWriter>`-shared callers can
-/// mutate via `&self` (single-threaded shell).
-struct State {
-    file: sys::CloseOnDrop,
+#[derive(Default)]
+struct Queue {
     writers: Writers,
     buf: Vec<u8>,
     writer_idx: usize,
     total_bytes_written: usize,
-    /// Set (and never cleared) by `fail_pending_writers`. A writer with a
+}
+
+pub(crate) struct IOWriter {
+    /// Declared before `file`: the poll is unregistered before the fd is closed.
+    writer: BufferedWriter,
+    /// `Some` while a write is in flight.
+    #[cfg(windows)]
+    inflight_write_ref: Cell<Option<Rc<IOWriter>>>,
+    file: sys::CloseOnDrop,
+    queue: RefCell<Queue>,
+    /// Set by `fail_pending_writers`, briefly by `Handler::on_error` on Windows. A writer with a
     /// stored error is dead: `enqueue` must reject new
     /// chunks with this error instead of queueing them (see
     /// `handle_dead_writer`). The syscall error is kept (not the derived
     /// `SystemError`) so each rejected chunk gets its own freshly-derived
     /// `SystemError`.
-    err: Option<sys::Error>,
+    err: Cell<Option<sys::Error>>,
     evtloop: EventLoopHandle,
-    is_writing: bool,
-    started: bool,
-    flags: Flags,
-    /// Weak self-ref so `keepalive()` can bump the strong count from `&self`
-    /// without unsafe Rc-pointer reconstruction. Set via `Rc::new_cyclic` in
-    /// `init()` (the sole constructor).
-    self_weak: std::rc::Weak<IOWriter>,
+    is_writing: Cell<bool>,
+    started: Cell<bool>,
+    flags: Cell<Flags>,
     /// Backref to the owning interpreter for async-poll callbacks (which must
-    /// drive `Yield::run`). Set by the first `enqueue`/`set_interp`; `None`
-    /// until then.
-    interp: Option<bun_ptr::ParentRef<Interpreter>>,
-}
-
-pub(crate) struct IOWriter {
-    /// Dropped before `state`: the poll goes before its fd.
-    writer: BufferedWriter,
-    /// Held while a write is in flight.
-    #[cfg(windows)]
-    inflight_write_ref: Cell<Option<std::rc::Rc<IOWriter>>>,
-    state: UnsafeCell<State>,
+    /// drive `Yield::run`).
+    interp: ShellInterpreterPtr,
+    /// The JS-side captured stdout/stderr.
+    pub(crate) captured: Option<Cell<Vec<u8>>>,
 }
 
 impl IOWriter {
-    /// SAFETY: single-threaded; no overlapping `&mut State` may be live across
-    /// a re-entrant `enqueue` from a child callback (the `Yield` trampoline
-    /// runs child callbacks after the borrow is dropped).
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn state(&self) -> &mut State {
-        // SAFETY: single-threaded; callers uphold the no-overlapping-`&mut State`
-        // invariant documented on this fn (re-derive across re-entrant calls).
-        unsafe { &mut *self.state.get() }
-    }
-
-    /// Bump our own Rc strong count. Held across re-entrant `run_yield` calls
-    /// whose child callback may drop the last external ref and free us
-    /// mid-method; the stack-held strong ref prevents that.
-    #[inline]
-    fn keepalive(&self) -> std::rc::Rc<IOWriter> {
-        self.state()
-            .self_weak
-            .upgrade()
-            .expect("IOWriter::keepalive after last Rc dropped")
-    }
-
     /// Read-only accessor for the `is_socket` flag (used by
     /// `ShellSubprocess::spawn` to decide `no_sigpipe`).
     #[inline]
     #[cfg(not(windows))]
     pub(crate) fn is_socket(&self) -> bool {
-        self.state().flags.is_socket
+        self.flags.get().is_socket
     }
 
+    /// `interp` must outlive this writer (it owns the IO struct that holds this `Rc`).
     pub(crate) fn init(
         file: sys::File,
         flags: Flags,
         evtloop: EventLoopHandle,
-    ) -> std::rc::Rc<IOWriter> {
-        let this = std::rc::Rc::new_cyclic(|w| IOWriter {
+        interp: ShellInterpreterPtr,
+        captured: Option<Cell<Vec<u8>>>,
+    ) -> Rc<IOWriter> {
+        let this = Rc::new(IOWriter {
             writer: BufferedWriter::default(),
             #[cfg(windows)]
             inflight_write_ref: Cell::new(None),
-            state: UnsafeCell::new(State {
-                file: file.into(),
-                writers: Writers::new(),
-                buf: Vec::new(),
-                writer_idx: 0,
-                total_bytes_written: 0,
-                err: None,
-                evtloop,
-                is_writing: false,
-                started: false,
-                flags,
-                self_weak: std::rc::Weak::clone(w),
-                interp: None,
-            }),
+            file: file.into(),
+            queue: RefCell::default(),
+            err: Cell::new(None),
+            evtloop,
+            is_writing: Cell::new(false),
+            started: Cell::new(false),
+            flags: Cell::new(flags),
+            interp,
+            captured,
         });
-        let ptr = std::rc::Rc::as_ptr(&this).cast_mut();
+        let ptr = Rc::as_ptr(&this).cast_mut();
         let owner = Owner::new(PollTag::ShellIoWriter, ptr.cast());
         // SAFETY: `owner` points to the heap allocation that holds this writer.
         unsafe { this.writer.set_owner(owner) };
@@ -257,26 +190,34 @@ impl IOWriter {
         this
     }
 
-    /// Stash the interpreter backref so async poll callbacks can drive
-    /// `Yield::run`. Idempotent.
-    /// `interp` must outlive this writer (it owns the IO struct that holds this `Rc`).
-    #[inline]
-    pub(crate) fn set_interp(&self, interp: &Interpreter) {
-        self.state().interp = Some(bun_ptr::ParentRef::new(interp));
-    }
-
     #[inline]
     pub(crate) fn fd(&self) -> Fd {
-        self.state().file.fd()
+        self.file.fd()
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        let s = self.state();
+        let Ok(s) = self.queue.try_borrow() else {
+            return 0;
+        };
         let mut cost = core::mem::size_of::<IOWriter>();
         cost += s.buf.capacity();
         cost += s.writers.capacity() * core::mem::size_of::<Writer>();
         cost += self.writer.memory_cost();
+        cost += self.captured.as_ref().map_or(0, |it| it.capacity());
         cost
+    }
+
+    pub(crate) fn capture(&self, chunk: &[u8]) {
+        if let Some(captured) = &self.captured {
+            captured.extend_from_slice(chunk);
+        }
+    }
+
+    /// The output of a subprocess is captured when its pipe closes.
+    fn tee(&self, from: ChildPtr, chunk: &[u8]) {
+        if !matches!(from.tag, WriterTag::Subproc(_)) {
+            self.capture(chunk);
+        }
     }
 
     /// `bun_io::EventLoopHandle` is an opaque `*mut c_void` that the io-layer
@@ -287,18 +228,18 @@ impl IOWriter {
     fn io_evtloop(&self) -> bun_io::EventLoopHandle {
         // SAFETY: `bun_io::EventLoopHandle` stores `*mut c_void` purely for
         // type-erasure; vtable consumers treat the pointee as read-only
-        self.state().evtloop.as_event_loop_ctx()
+        self.evtloop.as_event_loop_ctx()
     }
 
     // ── start ────────────────────────────────────────────────────────────
 
-    fn __start(&self) -> sys::Result<()> {
-        let (fd, pollable) = (self.fd(), self.state().flags.pollable);
+    fn __start(self: &Rc<Self>) -> sys::Result<()> {
+        let (fd, pollable) = (self.fd(), self.flags.get().pollable);
         crate::shell_log!("IOWriter(fd={}) __start()", fd);
         let file = MaybeOwnedFile::Borrowed(fd);
-        let started = self.writer.start(self, self.io_evtloop(), file, pollable);
-        #[cfg(not(windows))]
-        let s = self.state();
+        let started = self
+            .writer
+            .start(&self.handler(None), self.io_evtloop(), file, pollable);
         if let Err(e) = started {
             #[cfg(not(windows))]
             {
@@ -312,9 +253,7 @@ impl IOWriter {
                 // _not_ run into that case, but it is possible.
                 if e.get_errno() == E::EINVAL {
                     crate::shell_log!("IOWriter(fd={}) got EINVAL", fd);
-                    s.flags.pollable = false;
-                    s.flags.nonblock = false;
-                    s.flags.is_socket = false;
+                    self.flags.set(Flags::default());
                     return self.__start();
                 }
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -322,9 +261,7 @@ impl IOWriter {
                     // On linux regular files are not pollable and return EPERM,
                     // so restart if that's the case with polling disabled.
                     if e.get_errno() == E::EPERM {
-                        s.flags.pollable = false;
-                        s.flags.nonblock = false;
-                        s.flags.is_socket = false;
+                        self.flags.set(Flags::default());
                         return self.__start();
                     }
                 }
@@ -334,14 +271,15 @@ impl IOWriter {
         #[cfg(not(windows))]
         {
             use bun_io::FilePollFlag;
-            if s.flags.nonblock {
+            let flags = self.flags.get();
+            if flags.nonblock {
                 self.writer.set_poll_flag(FilePollFlag::Nonblocking);
             }
             // On macOS `sendto` with MSG_DONTWAIT can still block, unless the fd is O_NONBLOCK.
             let sendto_msg_nowait_blocks = cfg!(target_os = "macos");
-            if s.flags.is_socket && (!sendto_msg_nowait_blocks || s.flags.nonblock) {
+            if flags.is_socket && (!sendto_msg_nowait_blocks || flags.nonblock) {
                 self.writer.set_poll_flag(FilePollFlag::Socket);
-            } else if s.flags.pollable {
+            } else if flags.pollable {
                 self.writer.set_poll_flag(FilePollFlag::Fifo);
             }
         }
@@ -354,18 +292,14 @@ impl IOWriter {
     /// here: the caller sits inside the enqueuing child's trampoline, so the
     /// error completion has to bounce off it (`on_sync_error`) instead of
     /// re-entering `Yield::run` (see `DbgDepthGuard`).
-    fn write(&self) -> WriteOutcome {
-        let s = self.state();
-        debug_assert!(s.flags.pollable);
+    fn write(self: &Rc<Self>) -> WriteOutcome {
+        debug_assert!(self.flags.get().pollable);
 
-        if !s.started {
-            crate::shell_log!("IOWriter(fd={}) starting", s.file.fd());
+        if !self.started.get() {
+            crate::shell_log!("IOWriter(fd={}) starting", self.fd());
             // Set before the fallible `__start` so a later enqueue does not
             // retry it.
-            s.started = true;
-            // A first write that fails synchronously runs the children, which may drop every other `Rc`.
-            #[cfg(windows)]
-            let _keepalive = self.keepalive();
+            self.started.set(true);
             if let Err(e) = self.__start() {
                 return WriteOutcome::Failed(e);
             }
@@ -374,7 +308,7 @@ impl IOWriter {
                 // no poll means it's a file which does not
                 // support polling for writeability and we should just write to it
                 if !self.writer.has_poll() {
-                    debug_assert!(!self.state().flags.pollable);
+                    debug_assert!(!self.flags.get().pollable);
                     return WriteOutcome::IsActuallyFile;
                 }
                 return WriteOutcome::Suspended;
@@ -387,14 +321,13 @@ impl IOWriter {
         {
             crate::shell_log!(
                 "IOWriter(fd={}) write() is_writing={}",
-                s.file.fd(),
-                s.is_writing
+                self.fd(),
+                self.is_writing.get()
             );
-            if s.is_writing {
+            if self.is_writing.replace(true) {
                 return WriteOutcome::Suspended;
             }
-            s.is_writing = true;
-            self.writer.start_with_current_source(self);
+            self.writer.start_with_current_source(&self.handler(None));
             return WriteOutcome::Suspended;
         }
 
@@ -405,9 +338,14 @@ impl IOWriter {
             if self.writer.is_watching() {
                 return WriteOutcome::Suspended;
             }
-            let file = MaybeOwnedFile::Borrowed(s.file.fd());
-            let pollable = s.flags.pollable;
-            if let Err(e) = self.writer.start(self, self.io_evtloop(), file, pollable) {
+            let (file, pollable) = (
+                MaybeOwnedFile::Borrowed(self.fd()),
+                self.flags.get().pollable,
+            );
+            if let Err(e) =
+                self.writer
+                    .start(&self.handler(None), self.io_evtloop(), file, pollable)
+            {
                 return WriteOutcome::Failed(e);
             }
             WriteOutcome::Suspended
@@ -418,7 +356,7 @@ impl IOWriter {
 
     /// Cancel the chunks enqueued by the given child by marking them as dead.
     pub(crate) fn cancel_chunks(&self, ptr: ChildPtr) {
-        let s = self.state();
+        let s = &mut *self.queue.borrow_mut();
         if s.writers.is_empty() {
             return;
         }
@@ -433,15 +371,26 @@ impl IOWriter {
         }
     }
 
+    /// Only does things on windows.
+    #[inline]
+    fn set_writing(&self, writing: bool) {
+        #[cfg(windows)]
+        {
+            self.is_writing.set(writing);
+        }
+        let _ = writing;
+    }
+}
+
+impl Queue {
     /// Skips over dead children and increments `total_bytes_written` by the
     /// amount they would have written so the buf is skipped as well.
-    fn skip_dead(&self) {
-        let s = self.state();
-        while s.writer_idx < s.writers.len() {
-            let w = &s.writers[s.writer_idx];
+    fn skip_dead(&mut self) {
+        while self.writer_idx < self.writers.len() {
+            let w = &self.writers[self.writer_idx];
             if w.is_dead() {
-                s.total_bytes_written += w.len - w.written;
-                s.writer_idx += 1;
+                self.total_bytes_written += w.len - w.written;
+                self.writer_idx += 1;
                 continue;
             }
             return;
@@ -449,88 +398,57 @@ impl IOWriter {
     }
 
     fn wrote_everything(&self) -> bool {
-        let s = self.state();
-        s.total_bytes_written >= s.buf.len()
-    }
-
-    /// Only does things on windows.
-    #[inline]
-    fn set_writing(&self, writing: bool) {
-        #[cfg(windows)]
-        {
-            self.state().is_writing = writing;
-        }
-        let _ = writing;
+        self.total_bytes_written >= self.buf.len()
     }
 
     // ── buffer slicing ──────────────────────────────────────────────────
 
     /// Returns the buffer of data that needs to be written for the *current*
     /// writer.
-    fn get_buffer(&self) -> &[u8] {
-        // NOTE: reshaped for borrowck — re-derive `state()` after
-        // `skip_dead()` instead of holding one `&mut State` across it.
-        {
-            let s = self.state();
-            if s.writer_idx >= s.writers.len() {
-                return &[];
-            }
-            if s.writers[s.writer_idx].is_dead() {
-                self.skip_dead();
-            }
-        }
-        let s = self.state();
-        if s.writer_idx >= s.writers.len() {
+    fn get_buffer(&mut self) -> &[u8] {
+        self.skip_dead();
+        if self.writer_idx >= self.writers.len() {
             return &[];
         }
         let remaining = {
-            let writer = &s.writers[s.writer_idx];
+            let writer = &self.writers[self.writer_idx];
             debug_assert!(writer.len != writer.written);
             writer.len - writer.written
         };
-        // `state()` already ties `s` to `&self`, so a plain slice borrow has
-        // the right lifetime. `buf` is not reallocated until after the
-        // caller's write syscall completes.
-        let start = s.total_bytes_written;
-        &s.buf[start..start + remaining]
+        let start = self.total_bytes_written;
+        &self.buf[start..start + remaining]
     }
 
     // ── bump (chunk completed) ──────────────────────────────────────────
 
     /// Advance past `current_writer`, shrinking `buf` if appropriate, and
     /// return the `Yield` for the child's `on_io_writer_chunk` callback.
-    fn bump(&self, current_idx: usize) -> Yield {
-        // NOTE: reshaped for borrowck — `skip_dead()` re-derives `state()`,
-        // so we must drop `s` before calling it and re-derive after, otherwise
-        // two `&mut State` are live simultaneously (UB under Stacked Borrows).
+    fn bump(&mut self, current_idx: usize) -> Yield {
         let (is_dead, written, child_ptr) = {
-            let s = self.state();
-            let w = &s.writers[current_idx];
+            let w = &self.writers[current_idx];
             (w.is_dead(), w.written, w.ptr)
         };
 
         if is_dead {
             self.skip_dead();
         } else {
-            let s = self.state();
-            debug_assert!(s.writers[current_idx].written == s.writers[current_idx].len);
-            s.writer_idx += 1;
+            debug_assert!(self.writers[current_idx].written == self.writers[current_idx].len);
+            self.writer_idx += 1;
         }
 
-        let s = self.state();
-        if s.writer_idx >= s.writers.len() {
-            s.buf.clear();
-            s.writer_idx = 0;
-            s.writers.clear();
-            s.total_bytes_written = 0;
-        } else if s.total_bytes_written >= SHRINK_THRESHOLD {
-            s.buf.drain_front(s.total_bytes_written);
-            s.total_bytes_written = 0;
+        if self.writer_idx >= self.writers.len() {
+            self.buf.clear();
+            self.writer_idx = 0;
+            self.writers.clear();
+            self.total_bytes_written = 0;
+        } else if self.total_bytes_written >= SHRINK_THRESHOLD {
+            self.buf.drain_front(self.total_bytes_written);
+            self.total_bytes_written = 0;
             // Drop the *prefix* of the writers queue: Vec::drain(..idx).
-            s.writers.drain(..s.writer_idx);
-            s.writer_idx = 0;
-            if cfg!(debug_assertions) && !s.writers.is_empty() {
-                debug_assert!(s.buf.len() >= s.writers[0].len);
+            self.writers.drain(..self.writer_idx);
+            self.writer_idx = 0;
+            if cfg!(debug_assertions) && !self.writers.is_empty() {
+                debug_assert!(self.buf.len() >= self.writers[0].len);
             }
         }
 
@@ -543,109 +461,113 @@ impl IOWriter {
         }
         Yield::done()
     }
+}
 
+impl IOWriter {
     // ── file write (non-pollable sync path) ─────────────────────────────
 
-    /// Tee `amt` bytes from the current buffer position into `writers[idx]`'s
-    /// capture and advance its `written` / `total_bytes_written` counters.
-    fn record_write_progress(&self, idx: usize, amt: usize) {
-        let s = self.state();
+    /// Tees the `amt` bytes at the current position into the capture, and advances the counters.
+    fn record_write_progress(&self, s: &mut Queue, idx: usize, amt: usize) {
         let lo = s.total_bytes_written;
-        s.writers[idx].tee(&s.buf[lo..lo + amt]);
+        self.tee(s.writers[idx].ptr, &s.buf[lo..lo + amt]);
         s.total_bytes_written += amt;
         s.writers[idx].written += amt;
     }
 
     /// `child` is the writer being enqueued (see `on_sync_error`).
-    fn do_file_write(&self, child: ChildPtr) -> Yield {
-        {
-            let s = self.state();
-            debug_assert!(!s.flags.pollable);
-            debug_assert!(s.writer_idx < s.writers.len());
-        }
+    fn do_file_write(self: &Rc<Self>, child: ChildPtr) -> Yield {
+        let mut s = self.queue.borrow_mut();
+        debug_assert!(!self.flags.get().pollable);
+        debug_assert!(s.writer_idx < s.writers.len());
 
         scopeguard::defer! { self.set_writing(false); }
-        self.skip_dead();
+        s.skip_dead();
 
-        let idx = self.state().writer_idx;
-        debug_assert!(!self.state().writers[idx].is_dead());
+        let idx = s.writer_idx;
+        debug_assert!(!s.writers[idx].is_dead());
 
-        let buf = self.get_buffer();
+        let buf = s.get_buffer();
         debug_assert!(!buf.is_empty());
 
         let result = drain_buffered_data(self, buf, u32::MAX as usize);
-        // NOTE: re-derive `state()` after `drain_buffered_data` instead of
-        // holding a stale `&mut`.
         let amt = match result {
             bun_io::WriteResult::Done(amt) | bun_io::WriteResult::Wrote(amt) => amt,
             #[cfg(windows)]
             bun_io::WriteResult::Pending(_) => {
                 let err = sys::Error::from_code(E::EAGAIN, sys::Tag::write);
-                return self.on_sync_error(child, &err);
+                return self.on_sync_error(child, err);
             }
             #[cfg(not(windows))]
             bun_io::WriteResult::Pending(amt) => {
                 // EAGAIN from a target that was classified non-pollable (a
                 // FIFO or chardev opened by path with O_NONBLOCK). Record the
                 // partial write and restart this writer on the pollable path.
-                self.record_write_progress(idx, amt);
-                let s = self.state();
-                s.flags.pollable = true;
-                s.flags.nonblock = true;
-                s.started = false;
+                self.record_write_progress(&mut s, idx, amt);
+                drop(s);
+                self.flags.update(|f| Flags {
+                    pollable: true,
+                    nonblock: true,
+                    ..f
+                });
+                self.started.set(false);
                 return match self.write() {
                     WriteOutcome::Suspended => Yield::suspended(),
-                    WriteOutcome::IsActuallyFile => self
-                        .on_sync_error(child, &sys::Error::from_code(E::EAGAIN, sys::Tag::write)),
-                    WriteOutcome::Failed(e) => self.on_sync_error(child, &e),
+                    WriteOutcome::IsActuallyFile => {
+                        self.on_sync_error(child, sys::Error::from_code(E::EAGAIN, sys::Tag::write))
+                    }
+                    WriteOutcome::Failed(e) => self.on_sync_error(child, e),
                 };
             }
             // The caller is inside the enqueuing child's trampoline, so the
             // error completion is returned, not `Yield::run` from here.
-            bun_io::WriteResult::Err(e) => return self.on_sync_error(child, &e),
+            bun_io::WriteResult::Err(e) => return self.on_sync_error(child, e),
         };
-        self.record_write_progress(idx, amt);
-        if !self.state().writers[idx].wrote_everything() {
+        self.record_write_progress(&mut s, idx, amt);
+        if !s.writers[idx].wrote_everything() {
             // The only case where we get partial writes is when an error is
             // encountered, which returns above.
             unreachable!(
                 "IOWriter.doFileWrite: child.wroteEverything() is false. This is unexpected behavior and indicates a bug in Bun. Please file a GitHub issue."
             );
         }
-        self.bump(idx)
+        s.bump(idx)
     }
 
     // ── poll callback ───────────────────────────────────────────────────
 
-    pub(crate) fn on_io(&self, event: IoEvent) {
-        self.writer.on_io(self, event);
+    pub(crate) fn on_io(self: &Rc<Self>, event: IoEvent) {
+        // SAFETY: the interpreter owns every `Rc` except that of a write in flight, which a node waits
+        // for. At VM teardown on Windows, the last event is reported before the finalizers run.
+        let interp = unsafe { self.interp.get() };
+        self.writer.on_io(&self.handler(Some(interp)), event);
+    }
+
+    fn handler<'a>(self: &'a Rc<Self>, interp: Option<&'a ShellInterpreter>) -> Handler<'a> {
+        Handler {
+            io_writer: self,
+            interp,
+        }
     }
 
     /// The `BufferedWriter.onWrite` hook. Runs on the event loop when the fd
     /// is writable.
-    fn on_write_pollable(&self, amount: usize, status: WriteStatus) {
-        // NOTE: `set_writing` re-derives `state()` on Windows, which would
-        // invalidate `s` under Stacked Borrows; do it before binding `s`
-        // (matches the ordering in `on_error`).
+    fn on_write_pollable(
+        self: &Rc<Self>,
+        interp: &ShellInterpreter,
+        amount: usize,
+        status: WriteStatus,
+    ) {
         self.set_writing(false);
-        let s = self.state();
-        debug_assert!(s.flags.pollable);
+        let mut s = self.queue.borrow_mut();
+        debug_assert!(self.flags.get().pollable);
 
         if s.writer_idx >= s.writers.len() {
             return;
         }
         let idx = s.writer_idx;
-        if s.writers[idx].is_dead() {
-            self.run_yield(self.bump(idx));
-        } else {
-            let lo = s.total_bytes_written;
-            s.writers[idx].tee(&s.buf[lo..lo + amount]);
-            s.total_bytes_written += amount;
-            s.writers[idx].written += amount;
+        if !s.writers[idx].is_dead() {
+            self.record_write_progress(&mut s, idx, amount);
             if status == WriteStatus::EndOfFile {
-                // NOTE: inline `is_last_idx` instead of calling
-                // `self.is_last_idx(idx)` — that re-derives `state()` while `s`
-                // is still live, which is two simultaneous `&mut State` (UB).
                 let last = idx == s.writers.len().saturating_sub(1);
                 let not_fully_written = if last {
                     true
@@ -656,30 +578,30 @@ impl IOWriter {
                     return;
                 }
                 // The other end of the socket/pipe closed (e.g. `ls | echo`).
-                self.fail_pending_writers(&sys::Error::from_code(E::EPIPE, sys::Tag::write), None);
+                drop(s);
+                let err = sys::Error::from_code(E::EPIPE, sys::Tag::write);
+                self.fail_pending_writers(interp, &err, None);
                 return;
             }
-            if s.writers[idx].written >= s.writers[idx].len {
-                self.run_yield(self.bump(idx));
-            }
+        }
+        if s.writers[idx].is_dead() || s.writers[idx].wrote_everything() {
+            let next = s.bump(idx);
+            drop(s);
+            next.run(interp);
+            s = self.queue.borrow_mut();
         }
 
-        let wrote_everything = self.wrote_everything();
-        let s = self.state();
-        if !wrote_everything && s.writer_idx < s.writers.len() {
+        if !s.wrote_everything() && s.writer_idx < s.writers.len() {
+            drop(s);
             #[cfg(windows)]
             {
-                // NOTE: inline `set_writing(true)` instead of calling the
-                // helper — the helper re-derives `state()` while `s` is live,
-                // which is two simultaneous `&mut State` (UB under Stacked
-                // Borrows). Same discipline as the top of this fn.
-                s.is_writing = true;
-                self.writer.write(self);
+                self.set_writing(true);
+                self.writer.write(&self.handler(Some(interp)));
             }
             #[cfg(not(windows))]
             {
                 debug_assert!(self.writer.has_poll());
-                self.writer.register_poll(self);
+                self.writer.register_poll(&self.handler(Some(interp)));
             }
         }
     }
@@ -689,19 +611,24 @@ impl IOWriter {
     /// completion per chunk. A child that finishes at its first error has to
     /// `cancel_chunks` there. The first chunk of `withhold` is returned
     /// instead of run (see `on_sync_error`).
-    fn fail_pending_writers(&self, err: &sys::Error, withhold: Option<ChildPtr>) -> Option<Yield> {
-        // A completion may drop the last external `Rc` to this writer.
-        let _keepalive = self.keepalive();
+    pub(crate) fn fail_pending_writers(
+        self: &Rc<Self>,
+        interp: &ShellInterpreter,
+        err: &sys::Error,
+        withhold: Option<ChildPtr>,
+    ) -> Option<Yield> {
         self.set_writing(false);
-        let s = self.state();
         if err.get_errno() == E::EPIPE {
-            s.flags.broken_pipe = true;
+            self.flags.update(|f| Flags {
+                broken_pipe: true,
+                ..f
+            });
         }
         // Mark the writer dead before any completion below runs: a child that
         // enqueues from its callback (the next statement, the RHS of `&&`, ...)
         // must be rejected by `handle_dead_writer`, not queued onto a writer
         // whose handle the error path is tearing down.
-        s.err = Some(err.clone());
+        self.err.set(Some(err.clone()));
         // `SystemError` owns `bun_core::String`s by value (no shared refcount
         // yet), so each completion derives a fresh one.
         let completion = |child| Yield::OnIoWriterChunk {
@@ -711,22 +638,24 @@ impl IOWriter {
         };
         // Writers before writer_idx have already had their callback fired and
         // may have been freed; only notify the still-pending ones.
-        let mut idx = s.writer_idx;
+        let mut idx = self.queue.borrow().writer_idx;
         let mut withheld: Option<usize> = None;
-        // Re-derived every iteration: a completion may `cancel_chunks` the entries behind it.
-        while let Some(w) = self.state().writers.get(idx) {
-            let (dead, child) = (w.is_dead(), w.ptr);
+        loop {
+            // Read every iteration: a completion may `cancel_chunks` the entries behind it.
+            let Some(child) = self.queue.borrow().writers.get(idx).map(|w| w.ptr) else {
+                break;
+            };
             idx += 1;
-            if dead {
+            if child.is_null() {
                 continue;
             }
             if withheld.is_none() && withhold == Some(child) {
                 withheld = Some(idx - 1);
                 continue;
             }
-            self.run_yield(completion(child));
+            completion(child).run(interp);
         }
-        let s = self.state();
+        let mut s = self.queue.borrow_mut();
         let withheld = withheld
             .map(|i| &s.writers[i])
             .filter(|w| !w.is_dead())
@@ -747,27 +676,8 @@ impl IOWriter {
     /// synchronous failure is the first write attempt of a batch); if a poll
     /// re-registration fails while other chunks are still queued, those are
     /// dispatched the way the async path dispatches them.
-    fn on_sync_error(&self, child: ChildPtr, err: &sys::Error) -> Yield {
-        // `None`: an inline completion made `child` cancel its chunks, so it has finished.
-        self.fail_pending_writers(err, Some(child))
-            .unwrap_or_else(Yield::done)
-    }
-
-    /// Drive a `Yield` from inside an async poll callback. Requires `interp`
-    /// to have been set; if not, the chunk-complete is dropped (debug-asserts).
-    fn run_yield(&self, y: Yield) {
-        let Some(interp) = self.state().interp else {
-            debug_assert!(
-                matches!(y, Yield::Done),
-                "IOWriter async callback fired without interp backref"
-            );
-            return;
-        };
-        // SAFETY: interp outlives every IOWriter (it owns the IO struct that
-        // holds the Rc). Single-threaded; R-2: `Interpreter::run` takes
-        // `&self` now — `ParentRef: Deref<Target=Interpreter>` yields the
-        // shared borrow without `assume_mut()`.
-        y.run(&interp);
+    fn on_sync_error(self: &Rc<Self>, child: ChildPtr, err: sys::Error) -> Yield {
+        Yield::OnIoWriterError(Rc::clone(self), err, child)
     }
 
     // ── enqueue ─────────────────────────────────────────────────────────
@@ -781,8 +691,7 @@ impl IOWriter {
     /// flavor of the same thing. Report the error to the child instead of
     /// queueing the chunk.
     fn handle_dead_writer(&self, ptr: ChildPtr) -> Option<Yield> {
-        let s = self.state();
-        if s.flags.broken_pipe {
+        if self.flags.get().broken_pipe {
             let err = sys::Error::from_code(E::EPIPE, sys::Tag::write).to_system_error();
             return Some(Yield::OnIoWriterChunk {
                 child: ptr,
@@ -790,54 +699,55 @@ impl IOWriter {
                 err: Some(err),
             });
         }
-        if let Some(err) = &s.err {
+        if self.err.is_some() {
             return Some(Yield::OnIoWriterChunk {
                 child: ptr,
                 written: 0,
                 // `SystemError` owns its `bun_core::String`s by value, so
                 // derive a fresh one per rejected chunk (see `on_error`).
-                err: Some(err.to_shell_system_error()),
+                err: self
+                    .err
+                    .with_taken(|err| err.as_ref().map(sys::Error::to_shell_system_error)),
             });
         }
         None
     }
 
-    fn enqueue_file(&self, child: ChildPtr) -> Yield {
-        let s = self.state();
-        if s.is_writing {
+    fn enqueue_file(self: &Rc<Self>, child: ChildPtr) -> Yield {
+        if self.is_writing.get() {
             return Yield::suspended();
         }
         // The pollable path sets `started` in write(); the non-pollable file
         // path bypasses write() entirely, so set it here.
-        s.started = true;
+        self.started.set(true);
         self.set_writing(true);
         self.do_file_write(child)
     }
 
-    /// You MUST have already added the data to `self.buf`!
+    /// You MUST have already added the data to `self.queue`!
     /// `child` is the writer that was just pushed (see `on_sync_error`).
-    fn enqueue_internal(&self, child: ChildPtr) -> Yield {
-        debug_assert!(!self.state().flags.broken_pipe);
-        debug_assert!(self.state().err.is_none());
-        if !self.state().flags.pollable {
+    fn enqueue_internal(self: &Rc<Self>, child: ChildPtr) -> Yield {
+        debug_assert!(!self.flags.get().broken_pipe);
+        debug_assert!(self.err.is_none());
+        if !self.flags.get().pollable {
             return self.enqueue_file(child);
         }
-        match self.write() {
+        let outcome = self.write();
+        #[cfg(windows)]
+        if let Some(refused) = self.err.take() {
+            return self.on_sync_error(child, refused);
+        }
+        match outcome {
             WriteOutcome::Suspended => Yield::suspended(),
             #[cfg(not(windows))]
             WriteOutcome::IsActuallyFile => self.enqueue_file(child),
-            WriteOutcome::Failed(e) => self.on_sync_error(child, &e),
+            WriteOutcome::Failed(e) => self.on_sync_error(child, e),
         }
     }
 
     /// Queue `buf` for writing; when the chunk completes (or errors),
     /// `child`'s `on_io_writer_chunk` fires.
-    pub(crate) fn enqueue(
-        &self,
-        child: ChildPtr,
-        bytelist: Option<*mut Vec<u8>>,
-        buf: &[u8],
-    ) -> Yield {
+    pub(crate) fn enqueue(self: &Rc<Self>, child: ChildPtr, buf: &[u8]) -> Yield {
         if let Some(y) = self.handle_dead_writer(child) {
             return y;
         }
@@ -848,14 +758,14 @@ impl IOWriter {
                 err: None,
             };
         }
-        let s = self.state();
+        let mut s = self.queue.borrow_mut();
         s.buf.extend_from_slice(buf);
         s.writers.push(Writer {
             ptr: child,
             len: buf.len(),
             written: 0,
-            bytelist,
         });
+        drop(s);
         self.enqueue_internal(child)
     }
 }
@@ -869,29 +779,42 @@ enum WriteOutcome {
     IsActuallyFile,
 }
 
-impl BufferedWriteHandler for IOWriter {
+struct Handler<'a> {
+    io_writer: &'a Rc<IOWriter>,
+    /// `None` when called from `enqueue`, where the interpreter may already be borrowed.
+    interp: Option<&'a ShellInterpreter>,
+}
+
+impl BufferedWriteHandler for Handler<'_> {
     fn with_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(self.get_buffer())
+        f(self.io_writer.queue.borrow_mut().get_buffer())
     }
 }
 
-impl WriteHandler for IOWriter {
+impl WriteHandler for Handler<'_> {
     fn on_write(&self, amount: usize, status: WriteStatus) {
-        self.on_write_pollable(amount, status);
+        debug_assert!(self.interp.is_some());
+        if let Some(interp) = self.interp {
+            self.io_writer.on_write_pollable(interp, amount, status);
+        }
     }
 
-    /// On Windows also from under `write()`, which cannot turn it into a `WriteOutcome::Failed`.
     fn on_error(&self, err: sys::Error) {
-        self.fail_pending_writers(&err, None);
+        match self.interp {
+            Some(interp) => drop(self.io_writer.fail_pending_writers(interp, &err, None)),
+            // Windows: synchronous write error, taken by `enqueue_internal`.
+            None => self.io_writer.err.set(Some(err)),
+        }
     }
 
     fn on_close(&self) {
-        self.set_writing(false);
+        self.io_writer.set_writing(false);
     }
 
     #[cfg(windows)]
     fn set_has_inflight_write(&self, value: bool) {
-        self.inflight_write_ref.set(value.then(|| self.keepalive()));
+        let this = self.io_writer;
+        this.inflight_write_ref.set(value.then(|| Rc::clone(this)));
     }
 }
 
@@ -969,7 +892,7 @@ fn drain_buffered_data(
 /// hot-path). Called by `Yield::OnIoWriterChunk` and by the writer's poll
 /// callback.
 pub(crate) fn on_io_writer_chunk(
-    interp: &Interpreter,
+    interp: &mut Interpreter,
     child: ChildPtr,
     written: usize,
     err: Option<sys::SystemError>,
@@ -985,18 +908,8 @@ pub(crate) fn on_io_writer_chunk(
         WriterTag::Pipeline => {
             pipeline::Pipeline::on_io_writer_chunk(interp, child.node, written, err)
         }
-        // The target is the subprocess PipeReader's `CapturedWriter`; it
-        // lives outside the NodeId arena (heap-allocated PipeReader), so it
-        // is carried in `child.raw` instead of `child.node`.
-        WriterTag::Subproc => {
-            debug_assert!(!child.raw.is_null());
-            // SAFETY: `raw` was set from `&mut CapturedWriter` in
-            // `CapturedWriter::do_write`; the PipeReader (and the embedded
-            // CapturedWriter) is kept alive by the `Readable::Pipe` Rc on
-            // the owning ShellSubprocess until `on_close_io` runs, which only
-            // happens after the writer has finished draining. Single-threaded.
-            let cw = unsafe { &mut *child.raw.cast::<crate::shell::subproc::CapturedWriter>() };
-            cw.on_iowriter_chunk(written, err)
+        WriterTag::Subproc(kind) => {
+            cmd::Cmd::on_captured_writer_chunk(interp, child.node, kind, written, err)
         }
     }
 }

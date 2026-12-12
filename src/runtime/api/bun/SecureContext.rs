@@ -386,6 +386,7 @@ impl SecureContext {
         head.copy_from_slice(name);
         self.session_name.set(padded);
         self.apply_session_id_context();
+        c::us_ssl_ctx_set_has_session_name(&self.ctx, (padded != [0; SESSION_NAME_MAX]).into());
         Ok(())
     }
 

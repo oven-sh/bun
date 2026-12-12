@@ -80,7 +80,7 @@ extern "C" Identifier* Bun__VM__sharedModuleInfoIdentifiers(VM& vm, size_t count
 extern "C" Identifier* JSC__IdentifierArray__create(size_t count)
 {
     static_assert(VectorTraits<Identifier>::canInitializeWithMemset);
-    return static_cast<Identifier*>(WTF::fastZeroedMalloc(count * sizeof(Identifier)));
+    return static_cast<Identifier*>(WTF::StorageMalloc::zeroedMalloc(count * sizeof(Identifier)));
 }
 extern "C" void JSC__IdentifierArray__destroy(Identifier* identifiers, size_t count)
 {

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_ast::Target;
@@ -30,12 +31,27 @@ pub(crate) enum RuntimeResolution {
     HostValue,
 }
 
+#[derive(Copy, Clone)]
+enum Contents {
+    Text(&'static [u8]),
+    Prelude(fn() -> &'static [u8]),
+}
+
+impl Contents {
+    fn text(self) -> &'static [u8] {
+        match self {
+            Contents::Text(text) => text,
+            Contents::Prelude(text) => text(),
+        }
+    }
+}
+
 struct RuntimeFile {
     kind: RuntimeFileKind,
     comes_with_module: bool,
     is_seen_only_by_name: bool,
     archive_name: Box<[u8]>,
-    contents: Option<&'static [u8]>,
+    contents: Option<Contents>,
 }
 
 type DirectoryEntries = (Vec<Vec<u8>>, Vec<Vec<u8>>);
@@ -98,7 +114,7 @@ impl RuntimeModules {
         for (path, text) in sources {
             if let Some(file) = self.files.get_mut(path) {
                 let text: &'static [u8] = text.clone().leak();
-                file.contents = Some(text);
+                file.contents = Some(Contents::Text(text));
                 file.is_seen_only_by_name = false;
             }
         }
@@ -148,7 +164,7 @@ impl RuntimeModules {
     fn read_text_for_compiler(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
         let file = self.files.get(path)?;
         match file.contents {
-            Some(contents) => Some(Cow::Borrowed(contents)),
+            Some(contents) => Some(Cow::Borrowed(contents.text())),
             None => Archive::read(&file.archive_name).map(Cow::Owned),
         }
     }
@@ -168,7 +184,7 @@ impl RuntimeModules {
         let mut text = self.read_text_for_compiler(path)?.into_owned();
         let mut kept: Vec<(u32, u32)> = part.seen.iter().chain(&part.asked).copied().collect();
         kept.push((text.len() as u32, 0));
-        kept.sort_unstable();
+        kept.sort_numbers();
         let mut blank_from = 0;
         for (start, end) in kept {
             leave_blank(&mut text[blank_from..start as usize]);
@@ -411,7 +427,7 @@ fn leave_blank(text: &mut [u8]) {
 fn collect_files(archive: &'static Archive) -> FxHashMap<Vec<u8>, RuntimeFile> {
     let manifest = archive.manifest();
     let mut files = FxHashMap::default();
-    let mut add = |archive_name: &[u8], kind, contents: Option<&'static [u8]>| {
+    let mut add = |archive_name: &[u8], kind, contents: Option<Contents>| {
         let is_code = match kind {
             RuntimeFileKind::Module(_) | RuntimeFileKind::Functions => true,
             RuntimeFileKind::Declarations | RuntimeFileKind::Configuration => false,
@@ -444,10 +460,12 @@ fn collect_files(archive: &'static Archive) -> FxHashMap<Vec<u8>, RuntimeFile> {
     }
     let configuration = RuntimeFileKind::Configuration;
     add(b"tsconfig.json", configuration, None);
-    add(b"package.json", configuration, Some(PACKAGE_JSON));
+    let package_json = Contents::Text(PACKAGE_JSON);
+    add(b"package.json", configuration, Some(package_json));
     for &(name, text) in prelude::FILES {
         let name = prelude_archive_name(name);
-        add(&name, RuntimeFileKind::Functions, Some(text.as_bytes()));
+        let contents = Contents::Prelude(text);
+        add(&name, RuntimeFileKind::Functions, Some(contents));
     }
     for name in manifest.module_declarations() {
         let file = RuntimeFile {

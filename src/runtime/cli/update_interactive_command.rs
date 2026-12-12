@@ -195,7 +195,7 @@ impl UpdateInteractiveCommand {
     fn save_package_json(
         package_json: &mut WorkspacePackageJsonCacheEntry,
         package_json_path: &ZStr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<()> {
         // The install reads this cache entry, not the file.
         if let Err(err) = package_json.save(package_json.root, log) {
@@ -265,7 +265,7 @@ impl UpdateInteractiveCommand {
     fn load_package_json<'a>(
         manager: &'a mut PackageManager,
         package_json_path: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Option<&'a mut WorkspacePackageJsonCacheEntry> {
         match manager.workspace_package_json_cache.get_with_path(
             log,
@@ -311,7 +311,7 @@ impl UpdateInteractiveCommand {
         for (workspace_path, workspace_update_idxs) in workspace_groups.iter() {
             let package_json_path = &Self::build_package_json_path(workspace_path);
 
-            let log = manager.log_mut();
+            let log = manager.log;
             let Some(package_json) = Self::load_package_json(manager, package_json_path, log)
             else {
                 continue;
@@ -369,7 +369,7 @@ impl UpdateInteractiveCommand {
     ) -> crate::Result<()> {
         let package_json_path = &Self::build_package_json_path(b"");
 
-        let log = manager.log_mut();
+        let log = manager.log;
         let Some(package_json) = Self::load_package_json(manager, package_json_path, log) else {
             return Ok(());
         };
@@ -1333,7 +1333,7 @@ impl UpdateInteractiveCommand {
 type DryRunRow = (Box<[u8]>, Box<[u8]>, Box<[u8]>);
 
 fn print_dry_run_rows(rows: &mut Vec<DryRunRow>, start_time: i128) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup();
     let (glyph, arrow) = if Output::enable_ansi_colors_stdout() {
         ("↑", "→")

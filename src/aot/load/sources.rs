@@ -11,8 +11,9 @@ use bun_builtin_sources::{Manifest, VIRTUAL_ROOT};
 use bun_paths::is_absolute;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{CallId, ExprId, ExprKind, File, PropKey, UnOp};
-use bun_sema::program::{CodeView, FileId, Files};
+use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files};
 use bun_sema::resolve::HostPayload;
+use rustc_hash::FxHashSet;
 
 pub(crate) use self::freeze::{
     FreezeInput, FrozenSources, check_unique_paths_across_projects, count_levels_above_root,
@@ -27,7 +28,7 @@ use crate::load::module_paths::compute_display_path;
 #[cfg(test)]
 use crate::load::project::ProjectId;
 use crate::lower;
-use crate::module_keys::is_name_of_text;
+use crate::module_keys::{is_code, is_name_of_text, loader_by_name};
 use crate::test_runs::FileOfRun;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -256,6 +257,7 @@ struct SourceEntry {
     loader: Loader,
     byte_count: u64,
     depends_on_more_than_source: bool,
+    is_second_form: bool,
     public_path: Box<[u8]>,
     display_path: OnceLock<Box<[u8]>>,
     diagnostic_path: Box<[u8]>,
@@ -276,6 +278,11 @@ pub struct Sources {
     entry_points_found_by_computed_names: Vec<FileId>,
     found_entry_point_count: usize,
     manifest: &'static Manifest,
+    /// `--obfuscate`: the program sees the paths that its files have in the executable, and no path of the machine that built it.
+    hides_source_paths: bool,
+    /// Sorted. With hidden paths: the files outside the root that are neither modules nor embedded.
+    files_left_on_disk: Vec<FileId>,
+    replaces_promise: OnceLock<bool>,
     holds_source_paths: Arc<AtomicBool>,
 }
 
@@ -285,12 +292,25 @@ impl Sources {
         self.project
     }
 
+    /// A file of the program gives the global `Promise` another value.
+    pub(crate) fn replaces_promise(&self, files: &Files<'_>) -> bool {
+        let is_replaced_by = |&file: &FileId| {
+            parsed_source(files, file).is_some_and(|it| it.builtins.replaces_promise())
+        };
+        let is_replaced = || files.compiled_files().iter().any(is_replaced_by);
+        *self.replaces_promise.get_or_init(is_replaced)
+    }
+
     pub fn kind(&self, file: FileId) -> SourceKind {
         self.entries[file.idx()].kind
     }
 
     pub fn depends_on_more_than_source(&self, file: FileId) -> bool {
         self.entries[file.idx()].depends_on_more_than_source
+    }
+
+    pub fn is_second_form(&self, file: FileId) -> bool {
+        self.entries[file.idx()].is_second_form
     }
 
     pub fn is_data(&self, file: FileId) -> bool {
@@ -356,7 +376,7 @@ impl Sources {
 
     fn find_source_path(&self, file: FileId) -> Option<Vec<u8>> {
         let entry = &self.entries[file.idx()];
-        if is_name_of_text(&entry.diagnostic_path) {
+        if self.hides_source_paths || is_name_of_text(&entry.diagnostic_path) {
             return None;
         }
         let path = bun_paths::to_native(&entry.diagnostic_path).into_owned();
@@ -373,8 +393,52 @@ impl Sources {
         Some(path)
     }
 
+    pub(crate) fn find_files_left_on_disk(
+        &mut self,
+        files: &Files<'_>,
+        may_be_embedded: &dyn Fn(&[u8]) -> bool,
+    ) {
+        let (true, Some(root)) = (self.hides_source_paths, &self.root_of_executable) else {
+            return;
+        };
+        let path_of = |file: FileId| files.module(file).path.text;
+        // Their `__filename` is their path in the executable. Data is loaded by either path, and `fs` reads it by the one on the disk alone.
+        let mut loaded_as_code = FxHashSet::default();
+        for compiled in (files.compiled_files().iter()).filter_map(|&file| files.compiled(file)) {
+            let sites = (compiled.analysis.import_sites.iter()).zip(compiled.code_answers);
+            for (_, answer) in sites.filter(|(site, _)| site.kind.loads_module()) {
+                let loaded = match answer {
+                    CodeAnswer::File(file) => core::slice::from_ref(file),
+                    CodeAnswer::Computed(ComputedTargets::Modules { files, .. }) => files,
+                    _ => continue,
+                };
+                let code = (loaded.iter()).filter(|&&file| self.kind(file) == SourceKind::Program);
+                loaded_as_code.extend(code.map(|&file| path_of(file)));
+            }
+        }
+        let entries = (0..).map(FileId).zip(self.entries.iter());
+        let left = entries.filter(|&(file, entry)| {
+            let loader = loader_by_name(&entry.diagnostic_path);
+            let has_ending = !bun_paths::extension(&entry.diagnostic_path).is_empty();
+            let is_module = has_ending && (is_code(loader) || loader == Loader::Json);
+            !is_module
+                && !loaded_as_code.contains(path_of(file))
+                && !bun_paths::to_portable(&entry.public_path).starts_with(root)
+                && !may_be_embedded(&entry.diagnostic_path)
+                && !self.entry_points.iter().any(|it| it.file == file)
+        });
+        self.files_left_on_disk = left.map(|(file, _)| file).collect();
+    }
+
+    pub fn is_path_of_file_left_on_disk(&self, name: &[u8], file: FileId) -> bool {
+        self.files_left_on_disk.binary_search(&file).is_ok()
+            && bun_paths::portable::is_absolute(name)
+            && bun_paths::basename(name) == bun_paths::basename(self.diagnostic_path(file))
+    }
+
     pub fn note_source_paths_at_run_time(&self) {
-        self.holds_source_paths.store(true, Ordering::Relaxed);
+        self.holds_source_paths
+            .store(!self.hides_source_paths, Ordering::Relaxed);
     }
 
     pub fn holds_source_paths(&self) -> bool {

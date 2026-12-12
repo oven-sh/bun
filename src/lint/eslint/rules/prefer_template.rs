@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use smallvec::SmallVec;
@@ -231,7 +232,7 @@ impl<'a> TemplateWriter<'a> {
                 string_literals.push(e.span().start);
             }
         }
-        string_literals.sort_unstable();
+        string_literals.sort_numbers();
         TemplateWriter {
             file,
             string_literals,

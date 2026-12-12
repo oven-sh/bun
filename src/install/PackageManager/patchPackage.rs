@@ -333,7 +333,7 @@ fn read_name_and_version(manager: &PackageManager, folder: &[u8]) -> (Vec<u8>, V
         };
 
     initialize_store();
-    let log = manager.log_mut();
+    let log = manager.log;
     let parsed = match JSON::ParsedJson::parse_package_json(&package_json_source, log) {
         Ok(p) => p,
         Err(err) => {
@@ -448,13 +448,16 @@ pub fn do_patch_commit(
     log_level: LogLevel,
 ) -> Result<Option<PatchCommitResult>, crate::Error> {
     let mut lockfile: Box<Lockfile> = Box::default();
-    let log = manager.log_mut();
+    let log = manager.log;
     let load_result = lockfile.load_from_cwd::<true>(Some(manager), log);
     let linker = load_result.node_linker(&lockfile, manager.options.node_linker);
     match load_result {
         lockfile::LoadResult::NotFound => {
             Output::err_generic(
-                "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them.",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them."
+                ),
                 (),
             );
             Global::crash();
@@ -680,8 +683,8 @@ fn patch_applies(
     folder: &[u8],
     patch: &bun_ast::Source,
 ) -> bool {
-    let mut log = bun_ast::Log::init();
-    let patchfile = crate::patch_install::parse_patch_source(patch, &mut log);
+    let log = bun_ast::Log::init();
+    let patchfile = crate::patch_install::parse_patch_source(patch, &log);
     let _ = log.print(Output::error_writer());
     // An install only warns about the sections it skips, because older versions of Bun wrote patch
     // files that have them. A new patch must not have any.
@@ -737,7 +740,7 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
         Err(e) => {
             Output::err(
                 e,
-                "failed to prepare <b>{s}<r> for the diff",
+                bun_core::pretty_str!(stderr, "failed to prepare <b>{s}<r> for the diff"),
                 (bstr::BStr::new(new_folder),),
             );
             return None;
@@ -1065,13 +1068,7 @@ fn has_trusted_scripts(
     }
     // bun.lock does not record a dependency's scripts, so they are read from its package.json.
     let mut scripts = pkg.scripts;
-    let list = scripts.get_list(
-        &mut bun_ast::Log::init(),
-        folder,
-        name,
-        &pkg.resolution,
-        true,
-    );
+    let list = scripts.get_list(&bun_ast::Log::init(), folder, name, &pkg.resolution, true);
     matches!(list, Ok(Some(list)) if list.total > 0)
 }
 
@@ -1095,7 +1092,7 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
         return;
     }
     if download_pinned_packages(manager, Some(pkg.meta.id), false).is_err() || !is_cached(manager) {
-        let _ = manager.log_mut().print(Output::error_writer());
+        let _ = manager.log.print(Output::error_writer());
         bun_core::pretty_errorln!(
             "<r><red>error<r>: <b>{}<r> not in cache, re-download failed",
             bstr::BStr::new(&name),
@@ -1242,7 +1239,11 @@ fn real_folder(
     let resolve = |path: &[u8]| match resolve_links(path) {
         Ok(real) => real,
         Err(e) => {
-            Output::err(e, "failed to resolve <b>{s}<r>", (bstr::BStr::new(folder),));
+            Output::err(
+                e,
+                bun_core::pretty_str!(stderr, "failed to resolve <b>{s}<r>"),
+                (bstr::BStr::new(folder),),
+            );
             Global::crash();
         }
     };

@@ -12,6 +12,7 @@ use crate::mal_prelude::*;
 use bun_alloc::AllocError;
 use bun_ast::{ImportKind, import_record};
 use bun_collections::{ArrayHashMap, AutoBitSet, StringArrayHashMap};
+use bun_sort::SortByNumber;
 
 use crate::Graph::InputFileFlags;
 use crate::bundle_v2::BundleV2;
@@ -916,7 +917,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let went_live = un_defer_record(barrel_ir, record_idx);
         if went_live {
             un_deferred.push(resolution.import_record_index);
-            un_deferred.sort_unstable();
+            un_deferred.sort_numbers();
             // Resolve now: propagation below needs the source index.
             newly_scheduled += resolve_barrel_records(this, barrel_idx, &un_deferred);
         }

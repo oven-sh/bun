@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { cap, readdirRecursive, resolveSyncOrNull } from "./helpers";
+import { cap, readdirRecursive, resolveSyncOrNull } from "./helpers.ts";
 
 export function idToEnumName(id: string) {
   return id

@@ -1,13 +1,13 @@
 // This file implements the global state for the $cpp and $bindgen preprocessor macros
 // as well as all the code they generate.
 //
-// For the actual parsing, see replacements.ts
+// For the actual parsing, see builtin-parser.ts
 
 import path, { basename, sep } from "path";
-import { textOfNativeBinding, type Guard, type Guards } from "./builtins/guards";
-import type { NativeCallKind } from "./builtins/vocabulary";
-import { readdirRecursiveWithExclusionsAndExtensionsSync } from "./helpers";
-import { guardedBindingCreation, recordedPointer, removableFeatures } from "./removable-entry-points";
+import { textOfNativeBinding, type Guard, type Guards } from "./builtins/guards.ts";
+import type { NativeCallKind } from "./builtins/vocabulary.ts";
+import { readdirRecursiveWithExclusionsAndExtensionsSync } from "./helpers.ts";
+import { guardedBindingCreation, recordedPointer, removableFeatures } from "./removable-entry-points.ts";
 
 //
 interface NativeCall {
@@ -39,13 +39,15 @@ type NativeCallType = "cpp" | "bind";
 const nativeCalls: NativeCall[] = [];
 const wrapperCalls: WrapperCall[] = [];
 
-const srcDir = path.join(import.meta.dir, "../");
+const srcDir = path.join(import.meta.dirname, "../");
 
-const sourceFiles = readdirRecursiveWithExclusionsAndExtensionsSync(
-  srcDir,
-  ["deps", "node_modules", "WebKit"],
-  [".cpp", ".bind.ts"],
-);
+let foundSourceFiles: string[] | undefined;
+const sourceFiles = () =>
+  (foundSourceFiles ??= readdirRecursiveWithExclusionsAndExtensionsSync(
+    srcDir,
+    ["deps", "node_modules", "WebKit"],
+    [".cpp", ".bind.ts"],
+  ));
 
 function callBaseName(x: string) {
   return x.split(/[^A-Za-z0-9]/g).pop()!;
@@ -59,7 +61,7 @@ function resolveNativeFileId(call_type: NativeCallType, filename: string) {
 
   filename = filename.replaceAll("/", sep);
 
-  const resolved = sourceFiles.find(file => file.endsWith(sep + filename));
+  const resolved = sourceFiles().find(file => file.endsWith(sep + filename));
   if (!resolved) {
     const fnName = call_type === "bind" ? "bindgen" : call_type;
     throw new Error(`Could not find file ${filename} in $${fnName} call`);
@@ -249,7 +251,7 @@ export function getJS2NativeCPP(guards: Guards) {
 export function getJS2NativeDTS() {
   return [
     "declare type NativeBasenameCPP = " +
-      sourceFiles
+      sourceFiles()
         .filter(x => x.endsWith("cpp"))
         .map(x => JSON.stringify(basename(x)))
         .join("|"),

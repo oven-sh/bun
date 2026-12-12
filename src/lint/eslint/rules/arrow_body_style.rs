@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint_oxlint::ast_util::{get_inner_expression, plain};
 use smallvec::{SmallVec, smallvec};
@@ -81,7 +82,7 @@ impl<'a> State<'a> {
                 _ => None,
             });
             let mut initializers: Vec<_> = initializers.map(|it| (it.start, it.end)).collect();
-            initializers.sort_unstable();
+            initializers.sort_numbers();
             let mut greatest_end = 0;
             for (_, end) in &mut initializers {
                 greatest_end = greatest_end.max(*end);
@@ -102,7 +103,7 @@ impl<'a> State<'a> {
                 _ => None,
             });
             let mut operators: Vec<_> = operators.collect();
-            operators.sort_unstable();
+            operators.sort_numbers();
             operators
         });
         let span = e.span();

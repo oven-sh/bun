@@ -7,6 +7,7 @@ use crate::ir::{
 };
 use crate::statistics::{Stage, StepClock};
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 fn unite_positions(first: DeclaredType, other: DeclaredType, ty: TypeId) -> DeclaredType {
@@ -46,7 +47,7 @@ impl OpenPosition {
     fn new(first: DeclaredType, others: &[DeclaredType]) -> OpenPosition {
         let said = core::iter::once(&first).chain(others);
         let mut members: Vec<TypeId> = said.map(|declared| declared.ty).collect();
-        members.sort_unstable();
+        members.sort_numbers();
         members.dedup();
         OpenPosition {
             members,

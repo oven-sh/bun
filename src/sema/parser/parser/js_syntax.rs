@@ -25,7 +25,7 @@ fn js_declaration_error(
     })
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `jsErrorAtRange`. An end of 0 means the end of the token at the start. `what` is the message's `{0}`, if it has
     /// one. Nothing inside a type is reported.
     #[cold]

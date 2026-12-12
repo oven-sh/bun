@@ -2014,7 +2014,9 @@ impl<'p, 's> Checker<'p, 's> {
                 self.conditional_type(*file, *node, new)
             }
             // `instantiateReverseMappedType`
-            TypeData::ReverseMapped { source, mapped, of } => {
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
                 let (source, mapped, of) = (*source, *mapped, *of);
                 let mapped = self.instantiate(mapped, mapper);
                 if self.mapped_origin(mapped).is_none() {

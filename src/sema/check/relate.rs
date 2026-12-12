@@ -5762,6 +5762,14 @@ impl<'p, 's> Checker<'p, 's> {
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
             return t == last;
         }
+        // `inferFromTypes` makes the intersection without an alias from the members of the one that has it.
+        if let (TypeData::Intersection(x), TypeData::Intersection(y)) =
+            (self.data(t), self.data(last))
+            && x[..] == y[..]
+            && self.stored_alias(last).is_none()
+        {
+            return false;
+        }
         if let Some(callee) = by_request
             && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks, callee)
         {

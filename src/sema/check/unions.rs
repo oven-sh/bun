@@ -3415,11 +3415,13 @@ impl<'p, 's> Checker<'p, 's> {
                     source: s,
                     mapped: m,
                     of: c,
+                    ..
                 },
                 TypeData::ReverseMapped {
                     source: t,
                     mapped: n,
                     of: d,
+                    ..
                 },
             ) => types(*s, *t)
                 .then_with(|| types(*m, *n))

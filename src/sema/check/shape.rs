@@ -2056,7 +2056,9 @@ impl<'p, 's> Checker<'p, 's> {
                 let resolved = self.members_of_synthesized_type(ty, shape);
                 Some((resolved, MapperId::IDENTITY))
             }
-            &TypeData::ReverseMapped { source, mapped, of } => {
+            &TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
                 let resolved =
                     self.shape_memo(ty, |c| c.build_reverse_mapped_shape(ty, source, mapped, of));
                 Some((resolved, MapperId::IDENTITY))

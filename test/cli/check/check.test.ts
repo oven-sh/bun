@@ -5566,6 +5566,96 @@ export { n, area, u };
   });
 
   describe("cases not covered by TypeScript's test suite", () => {
+    test.each([
+      ["{ [K in keyof S]: Entry<S[K]> }", "{ n: ENTRY }"],
+      ["{ queries?: { [K in keyof S]: Entry<S[K]> } }", "{ queries: { n: ENTRY } }"],
+      ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "{ m: { n: ENTRY } }"],
+      ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "[{ n: ENTRY }]"],
+      [
+        "{ all: { [K in keyof S]: Entry<S[K]> }; use(s: S): void }",
+        "{ all: { n: ENTRY, m: { query: q, args: (..._) => q.a } }, use(s) {} }",
+      ],
+    ])("a later overload infers through %s from a function that returns a literal", async (parameter, argument) => {
+      using dir = project({
+        "a.ts": `type Args<R> = R extends { a: infer A } ? A : never;
+declare const q: { a: { id: number } };
+declare function f<T>(o: { other: T }): T;
+declare function f<S>(o: ${parameter.replace(/Entry<(.*)>/, "{ query: $1; args: () => Args<$1> }")}): S;
+f(${argument.replace("ENTRY", "{ query: q, args: () => ({ id: 1 }) }")});
+f(${argument.replace("ENTRY", `{ query: q, args: () => ({ id: "" }) }`)});`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/^a\.ts\(\d+/gm)).toEqual(["a.ts(6"]);
+      expect(stdout).toContain("Type 'string' is not assignable to type 'number'.");
+      expect(exitCode).toBe(1);
+    });
+
+    test.each(withAndWithoutSecondFile)(
+      "infers through an alias of a recursive intersection, %s",
+      async (_, second) => {
+        using dir = project({
+          ...second,
+          "a.ts": `type Schema = Record<string, { type: string }>;
+type One<C extends { type: string }> = { type?: C["type"] };
+type All<B extends Schema> = { [K in keyof B]: One<B[K]> };
+type Inner<B extends Schema> = All<B>[keyof All<B>] & Partial<{ children: Inner<B>[] }>;
+type Outer<B extends Schema> = Inner<B>;
+declare function u<B extends Schema>(b: Outer<B>): [B];
+declare const r: Inner<any>;
+u(r) satisfies never;`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout.trim()).toBe("a.ts(8,6): error TS1360: Type '[any]' does not satisfy the expected type 'never'.");
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test.each(["inc() { this.n; }", "inc: (by = 1) => {}"])(
+      "infers through a mapped type from a returned literal with %s",
+      async member => {
+        using dir = project({
+          "a.ts": `type Valid<T> = { [K in keyof T]: T[K] extends number | ((...args: any[]) => any) ? T[K] : "invalid" };
+declare function create<T>(factory: () => Valid<T>): T;
+create(() => ({ n: 0, ${member} })).inc();`,
+        });
+        expect(await check(dir)).toMatchObject({ stdout: "", exitCode: 0 });
+      },
+    );
+
+    test.each([
+      ["static A = 1", []],
+      ["static A() {}", []],
+      ["private static A = 1", ["TS4081"]],
+    ])("a type of a namespace that's merged with `%s` is as visible as that", async (member, codes) => {
+      using dir = project({
+        "a.ts": `export declare namespace S { type A = 1; type T = A; }\nexport class S { ${member} }`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--declaration"]);
+      expect(stdout.match(/TS\d+/g) ?? []).toEqual(codes);
+      expect(exitCode).toBe(codes.length);
+    });
+
+    test.each([
+      ["f(list[0])", "{ n: number; m: unknown; }"],
+      ["f({ x: list[0] })", "{ x: unknown; }"],
+      ["const widened = list[0]; f(widened)", "unknown"],
+      ["const widened = a.n ? list[0] : { z: 1 }; if (widened.m) f(widened)", "unknown"],
+    ])("a literal in an evolving array is partially inferable until it's widened: %s", async (call, inferred) => {
+      using dir = project({
+        "a.ts": `declare function f<T>(o: { [K in keyof T]: T[K] }): [T];
+export function g(a: { n: number }) {
+  const list = [];
+  list.push({ n: a.n, m: (x = 1) => x });
+  ${call} satisfies never;
+}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/TS\d+.*/g)).toEqual([
+        `TS1360: Type '[${inferred}]' does not satisfy the expected type 'never'.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     test("which of two mutual subtypes stays in a union doesn't depend on unrelated files", async () => {
       const source = `export function f<T extends Record<string, string>, K extends keyof T>(obj: T, k: K, b: boolean, fallback: T[K]) {
   const x = b ? obj[k] : fallback;

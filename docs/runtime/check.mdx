@@ -291,6 +291,7 @@ As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` o
 | Nothing                                                                  | Nothing                                            |
 | The body of a function that has a return type or returns JSX elements    | That file                                          |
 | An export, or a declaration that it refers to                            | That file, and the files that depend on the export |
+| An import that changes the order in which files load                     | Every file                                         |
 | A global declaration, a module augmentation, an option, or Bun's version | Every file                                         |
 
 Pass `--timing` to see how many files Bun checked. Pass `--force` to check all of them.
@@ -300,6 +301,14 @@ TypeScript's result for some recursive types depends on which file uses them fir
 Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. With `-b` alone, and no `incremental` or `composite`, it goes on without the file. `bun check -b --incremental false` saves nothing. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
 
 A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, or use `--check` with another command. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
+
+### Reuse results in another checkout
+
+Copy `tsconfig.bun-check.tsbuildinfo` to the same place in another checkout, for example from a CI cache. The checkout can be at any path. The first run there loads every file. It checks the files that the differences affect, and the files that had errors.
+
+Bun checks every file if its version, a compiler option, `--threads`, the working directory within the checkout, or the file system's case sensitivity differs.
+
+Bun trusts the saved results, so a forged file can hide errors. Pass `--force` when you check code that you don't trust.
 
 ## Monorepos
 

@@ -1096,8 +1096,8 @@ pub struct Files<'s> {
     disputed_synthetic_defaults: &'s [Sym],
     /// The files that import those modules, sorted.
     files_disputing_synthetic_defaults: &'s [FileId],
-    /// Hash of those modules and of what each import says of them, in program order. 0 if nothing is disputed.
-    pub hash_of_disputed_synthetic_defaults: u64,
+    /// The `uses_of_synthetic_defaults` of those modules.
+    uses_of_disputed_synthetic_defaults: &'s [(Sym, FileId, SyntheticDefaultUse)],
     /// Some module has `ModuleSymbolLinks::asks_for_types`.
     resolves_exports_by_types: AtomicBool,
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
@@ -8060,7 +8060,7 @@ impl<'s> Files<'s> {
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],
             files_disputing_synthetic_defaults: &[],
-            hash_of_disputed_synthetic_defaults: 0,
+            uses_of_disputed_synthetic_defaults: &[],
             resolves_exports_by_types: AtomicBool::new(false),
             memo,
             order: &[],
@@ -12042,6 +12042,21 @@ impl<'s> Files<'s> {
         self.files_disputing_synthetic_defaults
     }
 
+    /// Hash of the disputed modules and of what each import says of them, in program order. 0 if nothing is disputed.
+    /// `other_path` replaces a file's path.
+    pub fn hash_of_disputed_synthetic_defaults(
+        &self,
+        other_path: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> u64 {
+        let path = |file: FileId| {
+            let path = self.module(file).file_name();
+            surface::hash_of_bytes(other_path(path).as_deref().unwrap_or(path))
+        };
+        (self.uses_of_disputed_synthetic_defaults.iter()).fold(0, |hash, &(value, file, answer)| {
+            surface::hash_of(&(hash, path(value.file), path(file), answer))
+        })
+    }
+
     fn find_disputed_synthetic_defaults(&mut self) {
         let mut uses = self.uses_of_synthetic_defaults();
         let mut answers: FxHashMap<Sym, SyntheticDefaultUse> = FxHashMap::default();
@@ -12055,12 +12070,7 @@ impl<'s> Files<'s> {
         disputed.shared_sort_unstable();
         disputed.dedup();
         uses.retain(|it| disputed.binary_search(&it.0).is_ok());
-        let path = |file: FileId| self.module(file).file_name();
-        let described: Vec<_> = uses
-            .iter()
-            .map(|&(value, file, answer)| (path(value.file), path(file), answer))
-            .collect();
-        self.hash_of_disputed_synthetic_defaults = surface::hash_of(&described);
+        self.uses_of_disputed_synthetic_defaults = slice_in(&uses, self.arena);
         let mut files: Vec<FileId> = uses.iter().map(|it| it.1).collect();
         files.shared_sort_unstable();
         files.dedup();

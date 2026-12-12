@@ -2953,6 +2953,10 @@ impl<'p, 's> Checker<'p, 's> {
             shape.pattern_at = widened.pattern_at();
             shape.default_of = widened.default_of();
             (shape.literal, shape.is_regular) = widened.literal.widened();
+            // See `is_partially_inferable`.
+            if shape.is_regular {
+                (shape.props.iter_mut()).for_each(|it| it.flags.remove(PropFlags::REGULAR));
+            }
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
         let result = self.synth(shape);

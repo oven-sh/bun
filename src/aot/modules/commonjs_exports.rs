@@ -161,6 +161,7 @@ struct Star {
     statement: StmtId,
     start: u32,
     is_in_line: bool,
+    is_onto_first_exports: bool,
     redefines_names: bool,
     leaves_listed_names: bool,
     copies_hidden_names: bool,
@@ -262,6 +263,7 @@ struct ModuleText {
     /// The body uses its exports, and ends with a function or a class in place of them.
     exports_function: bool,
     replaced_by: Option<ExprId>,
+    first_exports_are_unread: bool,
 }
 
 impl ModuleText {
@@ -1763,6 +1765,8 @@ impl Scan<'_, '_, '_> {
             statement,
             start: hir[call_node].pos,
             is_in_line: false,
+            is_onto_first_exports: matches!(hir[exports].kind, ExprKind::Ident(_))
+                && shape != HelperShape::ReExportCopiesAllButDefault,
             redefines_names: false,
             leaves_listed_names: false,
             copies_hidden_names: shape == HelperShape::ReExportCopiesAllButDefault,
@@ -1832,6 +1836,7 @@ impl Scan<'_, '_, '_> {
             statement: star.statement,
             start: star.start,
             is_in_line: true,
+            is_onto_first_exports: false,
             redefines_names: star.redefines_names,
             leaves_listed_names: star.list.is_some(),
             copies_hidden_names: false,
@@ -2654,6 +2659,7 @@ fn begin_scan<'t, 'a, 's>(
             exports_ordinary_object: false,
             exports_function: false,
             replaced_by: summary.replaced_by,
+            first_exports_are_unread: summary.first_exports_are_unread,
         },
         accesses: Vec::new(),
         mentions: Vec::new(),
@@ -4086,11 +4092,21 @@ impl CommonJsExports {
         alias.is_some_and(|alias| !alias.is_enumerable)
     }
 
+    /// The call that loads the module of a star which only has to be loaded.
     pub fn find_require_of_star(&self, file: FileId, call: ExprId) -> Option<ExprId> {
         let number = self.number_of(ModuleRef::File(file))?;
-        let mut stars = self.modules[number].stars.iter();
+        let text = &self.modules[number];
+        let mut stars = text.stars.iter();
         let star = stars.find(|star| !star.is_in_line && star.call == call)?;
-        self.keeps_names(number).then_some(star.required)
+        let brings_unread_names = text.first_exports_are_unread
+            && star.is_onto_first_exports
+            && self.lists_names_without_effects(star.module);
+        (self.keeps_names(number) || brings_unread_names).then_some(star.required)
+    }
+
+    fn lists_names_without_effects(&self, module: ModuleRef) -> bool {
+        self.text_of(module)
+            .is_some_and(|text| text.has_names || text.exports_ordinary_object)
     }
 
     /// `{ ...required }` in the literal that the body of `file` stores as its exports: the module and its names, in their order.

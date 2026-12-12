@@ -205,6 +205,10 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         if parser.is_body_until_eof || parser.body != Body::None {
             (connection, rest) = self.continue_body(connection, rest)?;
         } else if parser.has_partial_head() {
+            // The head began before the connection started to park.
+            if parser.is_parking::<IS_NODE>() {
+                return Err(Outcome::Parked { consumed: 0 });
+            }
             (connection, rest) = self.continue_head(connection)?;
         }
 

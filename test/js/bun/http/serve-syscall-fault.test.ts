@@ -1,7 +1,10 @@
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isLinux, isWindows, tempDir } from "harness";
+import { once } from "node:events";
+import net from "node:net";
 import { join } from "node:path";
+import nodeTls from "node:tls";
 
 const skip = !fault.available() || isWindows;
 
@@ -261,5 +264,154 @@ describe.skipIf(skip || !isLinux)("Bun.serve: resuming a request socket fails in
       stderr: "",
     });
     expect(exitCode).toBe(0);
+  });
+});
+
+// A response can end while uWS, or the TLS layer under it, still holds bytes that the kernel did not take. The
+// connection belongs to that response until they are out: what arrives behind it waits, and an error response goes
+// out behind it.
+describe.skipIf(skip).each([
+  ["http", false],
+  ["https", true],
+] as const)("%s: the kernel takes a part of a response that has ended", (_, secure) => {
+  const env = { KEY: certs.key, CERT: certs.cert, SECURE: secure ? "1" : "" };
+  // "/js" arms `rule` before it answers, so a TLS handshake is over by then. "/small" runs no JavaScript.
+  // "/stop" closes the connection, with what it has not sent.
+  const serverSource = (rule: string) => /* js */ `
+    const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: process.env.SECURE ? { key: process.env.KEY, cert: process.env.CERT } : undefined,
+      routes: { "/small": new Response("small-ok") },
+      fetch(req) {
+        if (req.url.endsWith("/stop")) {
+          server.stop(true);
+          return new Response("stopped");
+        }
+        fault.set(${rule});
+        return new Response("js-ok");
+      },
+    });
+    console.log(server.port);
+    process.on("SIGTERM", () => { fault.clear(); server.stop(true); process.exit(0); });
+  `;
+  const get = (path: string) => `GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`;
+  const ok = (body: string) => ({ status: "HTTP/1.1 200 OK", body });
+  const badRequest = { status: "HTTP/1.1 400 Bad Request", body: "" };
+
+  // The whole responses of a reply, framed by Content-Length, and the number of bytes behind them.
+  function parseReply(reply: string) {
+    const responses: { status: string; body: string }[] = [];
+    for (let headEnd: number; (headEnd = reply.indexOf("\r\n\r\n")) !== -1;) {
+      const head = reply.slice(0, headEnd);
+      const length = Number(/^content-length: (\d+)$/im.exec(head)?.[1] ?? 0);
+      if (reply.length < headEnd + 4 + length) break;
+      responses.push({
+        status: head.slice(0, head.indexOf("\r\n")),
+        body: reply.slice(headEnd + 4, headEnd + 4 + length),
+      });
+      reply = reply.slice(headEnd + 4 + length);
+    }
+    return { responses, rest: reply.length };
+  }
+
+  async function connect(port: number) {
+    const socket = secure
+      ? nodeTls.connect({ port, host: "127.0.0.1", ca: certs.cert })
+      : net.connect(port, "127.0.0.1");
+    let reply = "";
+    let error: string | undefined;
+    socket.on("data", chunk => (reply += chunk.toString("latin1")));
+    socket.on("error", (e: NodeJS.ErrnoException) => (error = e.code));
+    const closed = Promise.withResolvers<void>();
+    socket.on("close", () => closed.resolve());
+    await once(socket, secure ? "secureConnect" : "connect");
+    return {
+      socket,
+      // Reads to the end of the connection. `error` is the code of a socket error: a reset, for one.
+      reply: async () => (await closed.promise, { ...parseReply(reply), error }),
+    };
+  }
+
+  async function withServer(source: string, run: (port: number) => Promise<void>) {
+    const { proc, port } = await spawnServer(source, env);
+    try {
+      await run(port);
+    } finally {
+      proc.kill("SIGTERM");
+      await proc.exited;
+    }
+    expect(proc.signalCode).toBeNull();
+    expect(proc.exitCode).toBe(0);
+  }
+
+  // The response of "/js" leaves the cork when its handler returns. The rest of the read waits for its bytes.
+  test.each([
+    ["takes 10 bytes of it", `{ syscall: "send", action: "short", bytes: 10, repeat: 1 }`],
+    ["takes 10 bytes at a time", `{ syscall: "send", action: "short", bytes: 10, repeat: -1 }`],
+    ["takes none of it at first", `{ syscall: "send", action: "errno", errno: "EAGAIN", repeat: 3 }`],
+  ])("the error response for the bytes behind it follows all of it: the kernel %s", async (_, rule) => {
+    await withServer(serverSource(rule), async port => {
+      const client = await connect(port);
+      client.socket.write(get("/js") + "garbage\r\n\r\n");
+      expect(await client.reply()).toEqual({ responses: [ok("js-ok"), badRequest], rest: 0, error: undefined });
+    });
+  });
+
+  // The response of the static route is still in the cork buffer when the parser fails.
+  test.each([
+    ["10 bytes, twice", `{ syscall: "send", action: "short", bytes: 10, repeat: 2 }`],
+    ["10 bytes at a time", `{ syscall: "send", action: "short", bytes: 10, repeat: -1 }`],
+  ])("a request and the error response behind it follow all of it: the kernel takes %s", async (_, rule) => {
+    await withServer(serverSource(rule), async port => {
+      const client = await connect(port);
+      client.socket.write(get("/js") + get("/small") + "garbage\r\n\r\n");
+      expect(await client.reply()).toEqual({
+        responses: [ok("js-ok"), ok("small-ok"), badRequest],
+        rest: 0,
+        error: undefined,
+      });
+    });
+  });
+
+  // "/stop" would close the connection over what "/js" has not sent. Over TLS that is ciphertext that the TLS layer holds.
+  test("a request behind it waits for all of it: the kernel takes none of it at first", async () => {
+    await withServer(serverSource(`{ syscall: "send", action: "errno", errno: "EAGAIN", repeat: 4 }`), async port => {
+      const client = await connect(port);
+      client.socket.write(get("/js") + get("/stop"));
+      // A forced stop() can reset the connection, so the socket error is not compared.
+      const { responses, rest } = await client.reply();
+      expect({ responses, rest }).toEqual({ responses: [ok("js-ok")], rest: 0 });
+    });
+  });
+
+  // The first read ends inside the head of "/stop". The response of "/small" leaves the cork at the end of that read,
+  // and the kernel refuses it, so the rest of the head finds it unsent. Over TLS a short read splits a record and
+  // not the head.
+  test.skipIf(secure)("a request whose head started before its bytes were refused waits for them", async () => {
+    const source = /* js */ `
+      const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        routes: { "/small": new Response("small-ok") },
+        fetch() {
+          // Closes the connection, with what it has not sent.
+          server.stop(true);
+          return new Response("stopped");
+        },
+      });
+      fault.set({ syscall: "recv", action: "short", bytes: ${get("/small").length + 8}, repeat: 1 });
+      fault.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: 4 });
+      console.log(server.port);
+      process.on("SIGTERM", () => { fault.clear(); server.stop(true); process.exit(0); });
+    `;
+    await withServer(source, async port => {
+      const client = await connect(port);
+      client.socket.write(get("/small") + get("/stop"));
+      const { responses, rest } = await client.reply();
+      expect({ responses, rest }).toEqual({ responses: [ok("small-ok")], rest: 0 });
+    });
   });
 });

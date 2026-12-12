@@ -6673,7 +6673,7 @@ it("serves a TLS connection whose handshake completes after a graceful stop()", 
 // completes.
 // RFC 9112 9.3.2: a client can send its next request before the response to the last one. The server
 // has one response slot per connection, so it parses that request once the response ahead is out.
-describe("requests pipelined behind a pending response", () => {
+describe("requests pipelined behind a response", () => {
   const get = (path: string, extraHeaders = "") => `GET ${path} HTTP/1.1\r\nHost: x\r\n${extraHeaders}\r\n`;
   const ok = (body: string) => ({ status: "HTTP/1.1 200 OK", body });
   const echoPath = (req: Request) => new Response(new URL(req.url).pathname);
@@ -7135,6 +7135,29 @@ describe("requests pipelined behind a pending response", () => {
     expect(hits).toEqual(["/first"]);
   });
 
+  // The held requests are parsed with the client's FIN already in. "/medium" is larger than the cork buffer, so its
+  // response completes outside the cork, with "/last" still unparsed behind it.
+  it("answers every held request that came before the client's FIN", async () => {
+    const sizes: Record<string, number> = { "/large": 8 * 1024 * 1024, "/medium": 20 * 1024 };
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        return path in sizes ? new Response(Buffer.alloc(sizes[path], "x")) : new Response(path);
+      },
+    });
+    using client = await connectRaw(server);
+    client.write(get("/large") + get("/medium") + get("/last"));
+    client.end();
+    await client.untilClosed();
+    expect(parseResponses(client.reply).map(({ status, body }) => ({ status, length: body.length }))).toEqual([
+      { status: "HTTP/1.1 200 OK", length: sizes["/large"] },
+      { status: "HTTP/1.1 200 OK", length: sizes["/medium"] },
+      { status: "HTTP/1.1 200 OK", length: "/last".length },
+    ]);
+  });
+
   it("upgrades a held WebSocket request and gives it the frame behind the handshake", async () => {
     const handler = holdingHandler();
     using server = serve({
@@ -7163,6 +7186,349 @@ describe("requests pipelined behind a pending response", () => {
     await client.until(() => client.reply.endsWith("\x81\x02hi"));
     expect(client.reply.match(/HTTP\/1\.1 [^\r]*/g)).toEqual(["HTTP/1.1 200 OK", "HTTP/1.1 101 Switching Protocols"]);
     expect(client.reply).toEndWith("\r\n\r\n\x81\x02hi");
+  });
+
+  // A response can end while uWS still holds bytes that the socket didn't take: a direct stream that doesn't wait
+  // for its writes does, and so does a response that fits the cork buffer. The connection belongs to that response
+  // until they are out. What arrives behind it waits, and an error response goes out behind it too.
+  describe("behind a response that has ended and still has bytes to send", () => {
+    const whole = (length: number) => ({ status: "HTTP/1.1 200 OK", length });
+    const badRequest = { status: "HTTP/1.1 400 Bad Request", length: 0 };
+
+    // Answers "/stream" with a direct stream of 16 MiB that ends without waiting for the client, which is more
+    // than a client that isn't reading takes. Every other request gets its path.
+    function backedUpHandler() {
+      const chunk = Buffer.alloc(256 * 1024, "s");
+      const length = 64 * chunk.length;
+      const hits: string[] = [];
+      const ended = Promise.withResolvers<void>();
+      return {
+        hits,
+        length,
+        // The first "/stream" response has ended.
+        ended: ended.promise,
+        fetch(req: Request) {
+          const path = new URL(req.url).pathname;
+          hits.push(path);
+          if (path !== "/stream") return new Response(path);
+          return new Response(
+            new ReadableStream({
+              type: "direct",
+              pull(controller: any) {
+                // Many writes, because Windows takes a first send of any size whole.
+                for (let sent = 0; sent < length; sent += chunk.length) controller.write(chunk);
+                controller.close();
+                ended.resolve();
+              },
+            } as any),
+          );
+        },
+      };
+    }
+
+    // Splits a reply into responses, framed by chunks or by Content-Length. `rest` counts the bytes behind the last whole one.
+    function parseReply(reply: string) {
+      const responses: { status: string; length: number }[] = [];
+      let at = 0;
+      parse: for (let headEnd: number; (headEnd = reply.indexOf("\r\n\r\n", at)) !== -1;) {
+        const head = reply.slice(at, headEnd);
+        let end = headEnd + 4;
+        let length = 0;
+        if (/^transfer-encoding: chunked$/im.test(head)) {
+          for (let size = -1; size !== 0;) {
+            const lineEnd = reply.indexOf("\r\n", end);
+            size = lineEnd === -1 ? NaN : parseInt(reply.slice(end, lineEnd), 16);
+            end = lineEnd + 2 + size + 2;
+            if (!(end <= reply.length)) break parse;
+            length += size;
+          }
+        } else {
+          length = Number(/^content-length: (\d+)$/im.exec(head)?.[1] ?? 0);
+          end += length;
+          if (end > reply.length) break;
+        }
+        responses.push({ status: head.slice(0, head.indexOf("\r\n")), length });
+        at = end;
+      }
+      return { responses, rest: reply.length - at };
+    }
+
+    // A client that reads nothing until it is told to, so the kernel's buffers are all that takes a response.
+    async function connectQuiet(server: Server<undefined>, secure: boolean) {
+      const socket = secure
+        ? nodeTls.connect({ port: server.port, host: "127.0.0.1", ca: tls.cert })
+        : net.connect(server.port!, "127.0.0.1");
+      const chunks: Buffer[] = [];
+      let closed = false;
+      const client = {
+        // The code of a socket error: a reset, for one.
+        error: undefined as string | undefined,
+        write: (data: string) => void socket.write(data),
+        // Sends the FIN. The client can still read.
+        end: () => void socket.end(),
+        // Reads until `done()` returns true, or until the connection closes.
+        async readUntil(done: () => boolean) {
+          socket.resume();
+          // once() rejects when the socket emits "error". The tests report that as `error`.
+          while (!closed && !done()) await once(socket, "progress").catch(() => {});
+          socket.pause();
+        },
+        text: () => Buffer.concat(chunks).toString("latin1"),
+        // Reads to the end of the connection.
+        async reply() {
+          await client.readUntil(() => false);
+          return { ...parseReply(client.text()), error: client.error };
+        },
+        [Symbol.dispose]: () => void socket.destroy(),
+      };
+      socket.on("data", chunk => {
+        chunks.push(chunk);
+        socket.emit("progress");
+      });
+      socket.on("error", (error: NodeJS.ErrnoException) => {
+        client.error = error.code;
+      });
+      socket.on("close", () => {
+        closed = true;
+        socket.emit("progress");
+      });
+      await once(socket, secure ? "secureConnect" : "connect");
+      socket.pause();
+      return client;
+    }
+
+    describe.each([
+      ["http", false],
+      ["https", true],
+    ] as const)("%s", (_, secure) => {
+      const options = { port: 0, hostname: "127.0.0.1", tls: secure ? tls : undefined };
+      // Winsock takes a send of any size whole when its send buffer has room. Over plain TCP, what uWS holds of the
+      // response then leaves in one send with the next writable event, whether the client reads or not.
+      const takenWhole = isWindows && !secure;
+
+      it.each([
+        ["bytes that are no request", "garbage\r\n\r\n", badRequest.status],
+        ["an empty line", "\r\n", badRequest.status],
+        [
+          "a version that isn't supported",
+          "GET / HTTP/9.9\r\nHost: x\r\n\r\n",
+          "HTTP/1.1 505 HTTP Version Not Supported",
+        ],
+        [
+          "a head that is too large",
+          get("/", `Cookie: ${Buffer.alloc(70 * 1024, "c")}\r\n`),
+          "HTTP/1.1 431 Request Header Fields Too Large",
+        ],
+      ])("sends all of it, then the error response for %s", async (_, bytes, status) => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream"));
+        await handler.ended;
+        client.write(bytes);
+        await probe(server);
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), { status, length: 0 }],
+          rest: 0,
+          error: undefined,
+        });
+      });
+
+      it("sends all of it first when the bytes behind it came in the same read as its request", async () => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream") + "garbage\r\n\r\n");
+        await handler.ended;
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), badRequest],
+          rest: 0,
+          error: undefined,
+        });
+      });
+
+      // The parser never gets to a request boundary here, so nothing holds these bytes back.
+      it("sends all of it first when the rest of its own request body is malformed", async () => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write("POST /stream HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+        await handler.ended;
+        client.write("not a chunk size\r\n");
+        await probe(server);
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), badRequest],
+          rest: 0,
+          error: undefined,
+        });
+      });
+
+      it.skipIf(takenWhole)("holds a request that arrives behind it until its bytes are out", async () => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream"));
+        await handler.ended;
+        client.write(get("/after", "Connection: close\r\n"));
+        await probe(server);
+        expect(handler.hits).toEqual(["/stream", "/probe"]);
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), whole("/after".length)],
+          rest: 0,
+          error: undefined,
+        });
+        expect(handler.hits).toEqual(["/stream", "/probe", "/after"]);
+      });
+
+      it.skipIf(takenWhole)("holds the requests that came in the same read as its request", async () => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream") + get("/1") + get("/2") + get("/3", "Connection: close\r\n"));
+        await handler.ended;
+        await probe(server);
+        expect(handler.hits).toEqual(["/stream", "/probe"]);
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), whole(2), whole(2), whole(2)],
+          rest: 0,
+          error: undefined,
+        });
+        expect(handler.hits).toEqual(["/stream", "/probe", "/1", "/2", "/3"]);
+      });
+
+      // The second stream is dispatched from the requests that were held, and holds the rest of them in turn.
+      it.skipIf(takenWhole)("holds a request behind each of two such responses", async () => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream") + get("/stream") + get("/after", "Connection: close\r\n"));
+        await handler.ended;
+        await probe(server);
+        expect(handler.hits).toEqual(["/stream", "/probe"]);
+        await client.readUntil(() => handler.hits.length > 2);
+        await probe(server);
+        expect(handler.hits).toEqual(["/stream", "/probe", "/stream", "/probe"]);
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), whole(handler.length), whole("/after".length)],
+          rest: 0,
+          error: undefined,
+        });
+      });
+
+      // Bun.serve holds less than 512 KiB behind a request that isn't answered. Behind a response that has ended it
+      // reads once and stops, so what follows the request behind it arrives after that request has started.
+      describe.each([
+        ["an upload", undefined],
+        ["a request that answers at once, and an upload", () => {}],
+        ["a request that answers an event loop turn later, and an upload", () => new Promise(setImmediate)],
+      ] as const)("answers %s", (_, follower) => {
+        it.each([512 * 1024 - 1, 512 * 1024, 900_000])("of %d bytes", async size => {
+          const handler = backedUpHandler();
+          using server = serve({
+            ...options,
+            async fetch(req) {
+              if (req.method === "POST") return new Response(String((await req.bytes()).length));
+              if (req.url.endsWith("/follower")) await follower!();
+              return handler.fetch(req);
+            },
+          });
+          using client = await connectQuiet(server, secure);
+          client.write(get("/stream"));
+          await handler.ended;
+          const upload = Buffer.alloc(size, "u").toString();
+          client.write(
+            (follower ? get("/follower") : "") +
+              `POST /upload HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: ${size}\r\n\r\n${upload}`,
+          );
+          expect(await client.reply()).toEqual({
+            responses: [
+              whole(handler.length),
+              ...(follower ? [whole("/follower".length)] : []),
+              whole(String(size).length),
+            ],
+            rest: 0,
+            error: undefined,
+          });
+        });
+      });
+
+      // The first of them is larger than the cork buffer, so its response completes outside the cork.
+      it("answers every request that came before the client's FIN", async () => {
+        const big = Buffer.alloc(300 * 1024, "b");
+        const handler = backedUpHandler();
+        using server = serve({
+          ...options,
+          fetch: req => (req.url.endsWith("/big") ? new Response(big) : handler.fetch(req)),
+        });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream") + get("/big") + get("/after"));
+        await handler.ended;
+        client.end();
+        await probe(server);
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), whole(big.length), whole("/after".length)],
+          rest: 0,
+          error: undefined,
+        });
+      });
+
+      // A graceful stop() gives a connection one more request, as behind a pending response.
+      it.skipIf(takenWhole)("answers one request behind it after a graceful stop()", async () => {
+        const handler = backedUpHandler();
+        using server = serve({ ...options, fetch: handler.fetch });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream") + get("/1") + get("/2"));
+        await handler.ended;
+        await probe(server);
+        const stopped = server.stop();
+        expect(await client.reply()).toEqual({
+          responses: [whole(handler.length), whole("/1".length)],
+          rest: 0,
+          error: undefined,
+        });
+        expect(handler.hits).toEqual(["/stream", "/probe", "/1"]);
+        expect(
+          client
+            .text()
+            .split("HTTP/1.1 ")
+            .map(response => response.includes("Connection: close")),
+        ).toEqual([false, false, true]);
+        await stopped;
+      });
+
+      it.skipIf(takenWhole)("opens a WebSocket behind it once its bytes are out", async () => {
+        const handler = backedUpHandler();
+        let bufferedAtOpen: number | undefined;
+        using server = serve({
+          ...options,
+          fetch: (req, server) => (req.url.endsWith("/ws") && server.upgrade(req) ? undefined : handler.fetch(req)),
+          websocket: {
+            open(ws) {
+              bufferedAtOpen = ws.getBufferedAmount();
+              ws.send("hi");
+            },
+            message() {},
+          },
+        });
+        using client = await connectQuiet(server, secure);
+        client.write(get("/stream"));
+        await handler.ended;
+        client.write(
+          get(
+            "/ws",
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+          ),
+        );
+        await probe(server);
+        expect(bufferedAtOpen).toBeUndefined();
+        await client.readUntil(() => bufferedAtOpen !== undefined && client.text().endsWith("\x81\x02hi"));
+        expect({ bufferedAtOpen, ...parseReply(client.text()) }).toEqual({
+          bufferedAtOpen: 0,
+          responses: [whole(handler.length), { status: "HTTP/1.1 101 Switching Protocols", length: 0 }],
+          rest: "\x81\x02hi".length,
+        });
+      });
+    });
   });
 });
 
@@ -8088,45 +8454,63 @@ describe.each([
     },
   );
 
-  it.each([
-    ["never answers", "GET /behind HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+  describe.each([
+    ["a Buffer", (payload: Buffer) => new Response(payload)],
     [
-      "waits for the rest of its body",
-      `POST /behind HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n${Buffer.alloc(500, "b")}`,
+      // Complete once it ends, while uWS still holds what the socket didn't take.
+      "a direct stream",
+      (payload: Buffer) =>
+        new Response(
+          new ReadableStream({
+            type: "direct",
+            pull(controller: any) {
+              controller.write(payload);
+              controller.end();
+            },
+          } as any),
+        ),
     ],
-  ])("releases a request that %s and starts after its client ended its side", async (_label, second) => {
-    const payload = Buffer.alloc(8 * 1024 * 1024, "r");
-    const aborted = Promise.withResolvers<void>();
-    using server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      tls: secure ? tls : undefined,
-      async fetch(req, server) {
-        server.timeout(req, 0);
-        if (new URL(req.url).pathname !== "/behind") return new Response(payload);
-        req.signal.addEventListener("abort", () => aborted.resolve());
-        await req.text().catch(() => {});
-        return new Promise<Response>(() => {});
-      },
-    });
-    const client = await connectTo(server);
-    try {
-      // Not read yet, so the first response is still on its way when the client's FIN arrives.
-      client.pause();
-      await send(client, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n", second);
-      client.end();
-      await turns(50);
-      let received = 0;
-      client.on("data", chunk => void (received += chunk.length));
-      await once(client.resume(), "close");
-      await aborted.promise;
-      expect({ wholeFirstResponse: received >= payload.length, pendingRequests: await released(server) }).toEqual({
-        wholeFirstResponse: true,
-        pendingRequests: 0,
+  ])("behind %s", (_body, first) => {
+    it.each([
+      ["never answers", "GET /behind HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+      [
+        "waits for the rest of its body",
+        `POST /behind HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n${Buffer.alloc(500, "b")}`,
+      ],
+    ])("releases a request that %s and starts after its client ended its side", async (_label, second) => {
+      const payload = Buffer.alloc(8 * 1024 * 1024, "r");
+      const aborted = Promise.withResolvers<void>();
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        async fetch(req, server) {
+          server.timeout(req, 0);
+          if (new URL(req.url).pathname !== "/behind") return first(payload);
+          req.signal.addEventListener("abort", () => aborted.resolve());
+          await req.text().catch(() => {});
+          return new Promise<Response>(() => {});
+        },
       });
-    } finally {
-      client.destroy();
-    }
+      const client = await connectTo(server);
+      try {
+        // Not read yet, so the first response is still on its way when the client's FIN arrives.
+        client.pause();
+        await send(client, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n", second);
+        client.end();
+        await turns(50);
+        let received = 0;
+        client.on("data", chunk => void (received += chunk.length));
+        await once(client.resume(), "close");
+        await aborted.promise;
+        expect({ wholeFirstResponse: received >= payload.length, pendingRequests: await released(server) }).toEqual({
+          wholeFirstResponse: true,
+          pendingRequests: 0,
+        });
+      } finally {
+        client.destroy();
+      }
+    });
   });
 
   it("closes a WebSocket that starts after its client ended its side", async () => {

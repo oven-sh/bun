@@ -448,7 +448,7 @@ private:
 
         /* Bun.serve: a connection has one response slot. While it's taken, the parser parks the next request instead of parsing it. */
         if constexpr (!IsNodeHttp) {
-            httpResponseData->updateParkAtNextBoundary();
+            httpResponseData->updateParkAtNextBoundary(((AsyncSocket<SSL> *) s)->hasFullyDrained());
         }
 
         /* node:http compat: maintain the headers/request timeout window (see
@@ -714,7 +714,7 @@ private:
                     return stopBehindClosingResponse((us_socket_t *) user, httpResponseData);
                 }
                 if (fin) {
-                    httpResponseData->updateParkAtNextBoundary();
+                    httpResponseData->updateParkAtNextBoundary(((AsyncSocket<SSL> *) user)->hasFullyDrained());
                 }
             }
             return user;
@@ -774,14 +774,24 @@ private:
              * valid requests earlier in this read can still sit there, so send
              * them first. */
             ((AsyncSocket<SSL> *) s)->uncork();
-            /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
-            us_socket_write(s, result.errorResponse.data, (int) result.errorResponse.length);
-            /* Close any socket on HTTP errors */
-            constexpr uint32_t halfSent = HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
-            if (SSL && !us_socket_is_closed(s) && ((httpResponseData->state & halfSent) == halfSent || ((AsyncSocket<SSL> *) s)->getBufferedAmount())) {
-                ((AsyncSocket<SSL> *) s)->close(true);
+            if (!IsNodeHttp && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)) {
+                /* No response is in flight, so the error response is the last one. It goes out behind what a finished response
+                 * still has to send, and the connection closes behind it: now, or from onWritable. */
+                ((AsyncSocket<SSL> *) s)->write(result.errorResponse.data, result.errorResponse.length);
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+                if (!((HttpResponse<SSL> *) s)->closeIfDoneAndMarked(httpResponseData)) {
+                    ((HttpResponse<SSL> *) s)->resetTimeout();
+                }
             } else {
-                ((HttpResponse<SSL> *) s)->closeAfterLastByte();
+                /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
+                us_socket_write(s, result.errorResponse.data, (int) result.errorResponse.length);
+                /* Close any socket on HTTP errors */
+                constexpr uint32_t halfSent = HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+                if (SSL && !us_socket_is_closed(s) && ((httpResponseData->state & halfSent) == halfSent || ((AsyncSocket<SSL> *) s)->getBufferedAmount())) {
+                    ((AsyncSocket<SSL> *) s)->close(true);
+                } else {
+                    ((HttpResponse<SSL> *) s)->closeAfterLastByte();
+                }
             }
         }
 
@@ -844,19 +854,21 @@ private:
                 ((HttpResponse<SSL> *) s)->resetTimeout();
             }
 
-            /* markDone() requests the replay, unless the response completed before the park. */
             if constexpr (!IsNodeHttp) {
                 if (!httpResponseData->parkedRequestBytes.isEmpty()) [[unlikely]] {
-                    /* Keep reading until a read's worth is parked, so the peer's FIN still reaches onEnd and aborts the pending response. */
-                    if (httpResponseData->parkedRequestBytes.size() - httpResponseData->parkedRequestBytesStart >= LIBUS_RECV_BUFFER_LENGTH) {
-                        /* Nothing would end a pause behind a response that may never come. */
+                    if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+                        /* Behind a response that has ended: no handler waits for the peer's FIN, so reads pause until the replay.
+                         * markDone() requests that, unless the response ended before the park. It also called the connection idle, and these bytes are owed a dispatch. */
+                        ((HttpResponse<SSL> *) s)->pauseReads(HttpResponseData<SSL>::READ_PAUSE_PARKED);
+                        httpResponseData->isIdle = false;
+                        us_socket_request_writable(s);
+                    } else if (httpResponseData->parkedRequestBytes.size() - httpResponseData->parkedRequestBytesStart >= LIBUS_RECV_BUFFER_LENGTH) {
+                        /* Behind a pending response, keep reading until a read's worth is parked, so the peer's FIN still reaches onEnd and aborts it.
+                         * Nothing would end a pause behind a response that may never come. */
                         if (isResponseUndetermined(httpResponseData->state)) {
                             return closeOverUnfinishedResponse(s);
                         }
                         ((HttpResponse<SSL> *) s)->pauseReads(HttpResponseData<SSL>::READ_PAUSE_PARKED);
-                    }
-                    if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
-                        us_socket_request_writable(s);
                     }
                 }
             }
@@ -1055,6 +1067,8 @@ private:
         size_t length = replayed.size() - start;
         httpResponseData->replayedRequestBytes = &replayed;
         const bool peerEnded = (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN) != 0;
+        /* The FIN is dispatched again below. With the mark, the first of these responses to complete outside the cork would close ahead of the requests behind it. */
+        httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN;
         us_socket_t *returned = onData<false>(s, replayed.mutableSpan().data() + start, (int) length);
         if (!isClosedOrUpgraded(s)) {
             httpResponseData->replayedRequestBytes = nullptr;

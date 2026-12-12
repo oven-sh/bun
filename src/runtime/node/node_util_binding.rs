@@ -77,10 +77,16 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
         true => Cow::Borrowed(path),
         false => Cow::Owned([b"./", path].concat()),
     };
-    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier).or_else(|| {
+    let find_by_source_path = |path: &[u8]| {
         let entry = bun_jsc::compiled_program::find_entry_point_by_source_path(path)?;
         Some(bun_jsc::compiled_program::module_key(entry))
-    });
+    };
+    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
+        .or_else(|| find_by_source_path(path))
+        .or_else(|| {
+            let directory = bun_sys::getcwd_alloc().ok()?;
+            find_by_source_path(&bun_paths::Path::resolve(&[directory.as_bytes(), path]).to_vec())
+        });
     if let Some(module) = module {
         return Some(BunString::clone_utf8(module));
     }

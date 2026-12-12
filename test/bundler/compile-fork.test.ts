@@ -135,6 +135,12 @@ test.skipIf(!!unsupported).concurrent.each<string[]>([
   ["a path", "main.mjs", `fork("./kid.js")`],
   ["a path from its own folder", "main.mjs", `fork(path.join(import.meta.dirname, "kid.js"))`],
   [
+    "a path from the working directory of a module that stays on disk",
+    "main.mjs",
+    `fork("./kid.js")`,
+    "--compile-in-place",
+  ],
+  [
     "a path of a module that stays on disk",
     "main.mjs",
     `fork(path.join(import.meta.dirname, "kid.js"))`,
@@ -168,7 +174,7 @@ test.skipIf(!!unsupported).concurrent.each<string[]>([
     if (code !== 0) throw new Error(built + warned);
     await using proc = Bun.spawn({
       cmd: [executable],
-      cwd: String(elsewhere),
+      cwd: String(flags.length ? source : elsewhere),
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",

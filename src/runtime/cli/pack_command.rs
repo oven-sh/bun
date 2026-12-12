@@ -1545,6 +1545,10 @@ pub(crate) fn package_json_entry<'a>(
     }
 }
 
+fn property_key(property: &bun_ast::G::Property) -> Option<&[u8]> {
+    property.key.as_ref().and_then(Expr::as_utf8_string_literal)
+}
+
 /// When an object has several properties with the same key, `JSON.parse` keeps the last one. This
 /// removes the earlier ones in place, so that all readers of the package.json agree.
 pub(crate) fn drop_shadowed_properties(json: Expr) {
@@ -1555,8 +1559,8 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
     // Built from the last property to the first, so that `pop` returns the flags in property order.
     let mut is_last: Vec<bool> = (object.properties.slice().iter().rev())
         .map(|property| {
-            let key = property.key.as_ref().and_then(Expr::as_utf8_string_literal);
-            key.is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
+            property_key(property)
+                .is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
         })
         .collect();
     object.properties.retain(|_| is_last.pop().unwrap_or(true));

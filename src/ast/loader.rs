@@ -284,8 +284,14 @@ impl Loader {
     /// `export ... from` leaves a file that is parsed anyway to its own loader, which may allow comments.
     pub fn is_ignored_by_re_export_of(self, specifier: &[u8]) -> bool {
         self == Loader::Json
-            && Self::of_specifier(specifier)
-                .is_none_or(|it| it.is_data() || it.is_javascript_like())
+            && Self::of_specifier(specifier).is_none_or(|it| match it {
+                // The end of "pkg/conf.base" or "./a.jsonc?v=1.2" may be no extension.
+                Loader::File => {
+                    bun_paths::is_package_path(specifier)
+                        || bun_core::strings::contains_char(specifier, b'?')
+                }
+                _ => it.is_data() || it.is_javascript_like(),
+            })
     }
 
     /// The import of a copied file keeps its attributes, like an external one.

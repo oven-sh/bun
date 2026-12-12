@@ -1173,7 +1173,8 @@ export * as all from "old";
 export * from "./gone";
 export type Imported = [import("./gone").A.B, typeof import("old"), Array<import("old").C<1>>];
 export type Used = [whole, renamed<string>, types, required, typeof wasm];
-/** Augments it. */ declare module "./gone" {
+/** Augments
+ * it. */ declare module "./gone" {
   interface A {}
 }
 `,
@@ -1194,7 +1195,8 @@ export { untyped as all } from "./_untyped.js";
 export {} from "./_untyped.js";
 export type Imported = [any, any, Array<any>];
 export type Used = [whole, renamed<string>, types, required, typeof wasm];
-/** Augments it. */ // @ts-ignore
+/** Augments
+ * it. */ // @ts-ignore
 declare module "./gone" {
   interface A {}
 }
@@ -1231,7 +1233,7 @@ export * from "peer" with { type: import("./gone") };
         "_untyped-value.d.cts": untypedValue,
         "_untyped.d.ts": untyped,
         "augments.d.ts": `export {};\ndeclare module "./index.js" {\n  interface augmented {}\n}\n`,
-        "index.d.ts": `import { untypedValue as local, untypedValue as tested } from "./_untyped.js";
+        "index.d.ts": `import { untypedValue as local, untyped as tested } from "./_untyped.js";
 import required = require("./_untyped-value.cjs");
 import "./augments.js";
 export { untypedValue as augmented } from "./_untyped.js";
@@ -1316,6 +1318,8 @@ export type Optional = import("../../node_modules/optional").A;
 export type Missing = import("../../node_modules/missing").A;
 /** @ts-ignore */
 export { a } from "../node_modules/old/index.js";
+/** @ts-ignore */ /* prettier-ignore */
+export type Moved = import("../../node_modules/optional").A;
 `,
       },
       {
@@ -1325,6 +1329,8 @@ export type Optional = import("../../node_modules/optional").A;
 export type Missing = any;
 /** @ts-ignore */
 export { untyped as a } from "./_untyped.js";
+// @ts-ignore
+/** @ts-ignore */ export type Moved = import("../../node_modules/optional").A;
 `,
       },
       "",

@@ -7,7 +7,7 @@ use bun_sema::check::spans::skip_trivia;
 use bun_sema::check::{Bundling, Checker, DeclaredImport, NamedGlobal};
 use bun_sema::hir::{
     CommentDirective, CommentDirectiveKind, ExprKind, File, Flags, ImportEqualsTarget, ModuleName,
-    ResolutionMode, SpecifierKind, StmtId, StmtKind, TypeNode, TypeNodeKind,
+    ResolutionMode, SpecifierKind, StmtId, StmtKind, TypeNodeKind,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
@@ -69,7 +69,10 @@ pub struct Import {
     pub statement: Option<(u32, u32)>,
     /// Nothing but statements like this one makes the file a module.
     pub makes_module: bool,
-    before: Before,
+    /// Replaces the text from this position to the specifier.
+    clause: Option<(u32, Vec<u8>)>,
+    /// The lines that get a `// @ts-ignore`, because `any` can't say the same. Each can be split at this position.
+    ignored: Vec<u32>,
     pub default: ImportedDefault,
     pub target: Target,
 }
@@ -84,16 +87,6 @@ pub enum ImportKind {
     Other,
     /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
     Reference,
-}
-
-/// What changes in front of the specifier of an [`Import`].
-#[derive(Debug, PartialEq, Eq)]
-enum Before {
-    Nothing,
-    /// Replaces the text from this position to the specifier.
-    Clause(u32, Vec<u8>),
-    /// `// @ts-ignore`, if nothing that resolves says the same. The line can be split at this position.
-    Ignore(u32),
 }
 
 /// What an [`Import`] gets for the name `default`.
@@ -210,7 +203,8 @@ impl Import {
             kind,
             statement: None,
             makes_module: false,
-            before: Before::Nothing,
+            clause: None,
+            ignored: Vec::new(),
             default: ImportedDefault::None,
             target,
         }
@@ -238,11 +232,8 @@ impl Import {
             end: self.end + offset,
             end_of_attributes: self.end_of_attributes + offset,
             statement: (self.statement).map(|(start, end)| (start + offset, end + offset)),
-            before: match self.before {
-                Before::Nothing => Before::Nothing,
-                Before::Clause(start, clause) => Before::Clause(start + offset, clause),
-                Before::Ignore(at) => Before::Ignore(at + offset),
-            },
+            clause: self.clause.map(|(start, clause)| (start + offset, clause)),
+            ignored: self.ignored.iter().map(|it| it + offset).collect(),
             ..self
         }
     }
@@ -390,13 +381,11 @@ fn resolve_imports_in(
             }
         };
         let is_missing = matches!(declared, DeclaredImport::Unresolved) && statement.is_none();
-        let directive = is_missing.then(|| directive_before(start, (&parsed, text)));
-        let directive = directive.flatten();
         let augmentation = at_top.filter(augments);
         if is_missing
             && (kind.is_source_phase()
                 || augmentation.is_some()
-                || directive.is_some_and(is_meant_to_fail))
+                || directive_before(start, (&parsed, text)).is_some_and(is_meant_to_fail))
         {
             declared = DeclaredImport::Package(None);
         }
@@ -424,8 +413,8 @@ fn resolve_imports_in(
             }
             _ => None,
         });
-        let at_top = at_top.filter(|_| kind == SpecifierKind::Import);
-        let clause = at_top.and_then(|it| match parsed[it].kind {
+        let imports_at_top = at_top.filter(|_| kind == SpecifierKind::Import);
+        let clause = imports_at_top.and_then(|it| match parsed[it].kind {
             // JavaScript can have `export *` of a module with `export =`, which is an error here (TS2498).
             StmtKind::ExportStar {
                 alias, star_pos, ..
@@ -443,15 +432,17 @@ fn resolve_imports_in(
         let any = (is_untyped && import_kind == ImportKind::Type)
             .then(|| range_of_any(&parsed, start))
             .flatten();
-        let is_above = |it: &CommentDirective| {
-            strings::contains_char(&text[it.end as usize..start as usize], b'\n')
+        let is_renamed = clause.is_some() || required.is_some();
+        let mut ignored = match at_top {
+            _ if !is_missing || any.is_some() || kind.is_source_phase() => Vec::new(),
+            Some(statement) if is_renamed => unresolved_types(&parsed, statement),
+            _ => vec![augmentation.map_or(start, |it| range(it).0)],
         };
-        let before = match clause {
-            Some((start, clause)) => Before::Clause(start, clause),
-            None if !is_missing || required.is_some() || any.is_some() => Before::Nothing,
-            None if kind.is_source_phase() || directive.is_some_and(is_above) => Before::Nothing,
-            None => Before::Ignore(augmentation.map_or(start, |it| range(it).0)),
-        };
+        ignored.retain(|&at| {
+            let between = |it: &CommentDirective| &text[it.end as usize..at as usize];
+            let directive = directive_before(at, (&parsed, text));
+            !directive.is_some_and(|it| strings::contains_char(between(it), b'\n'))
+        });
         let has_to_stay = makes_module && exports_implicitly;
         let target = match target_of(checker, specifier, declared) {
             _ if keeps_its_name => Target::Package(None),
@@ -461,9 +452,7 @@ fn resolve_imports_in(
                     .to_vec(),
             ),
             Target::Unresolved
-                if matches!(before, Before::Clause(..))
-                    || required.is_some()
-                    || import_kind == ImportKind::Type && any.is_none() =>
+                if is_renamed || import_kind == ImportKind::Type && any.is_none() =>
             {
                 let source: &[u8] = match required {
                     None => b"_untyped.ts",
@@ -482,7 +471,8 @@ fn resolve_imports_in(
             kind: import_kind,
             statement: statement.map(range).filter(|_| !has_to_stay).or(any),
             makes_module,
-            before,
+            clause,
+            ignored,
             default,
             target,
         });
@@ -527,19 +517,10 @@ fn directive_before<'a>(
     (parsed, text): (&'a File<'_>, &[u8]),
 ) -> Option<&'a CommentDirective> {
     let last = parsed.comment_directives.iter().rfind(|it| it.end <= pos)?;
-    let lines = strings::split(&text[last.end as usize..pos as usize], b"\n").skip(1);
+    let lines = strings::split(text.get(last.end as usize..=pos as usize)?, b"\n").skip(1);
     let lines = lines.map(<[u8]>::trim_ascii);
     let mut code = lines.filter(|it| !it.is_empty() && !it.starts_with(b"//"));
     code.nth(1).is_none().then_some(last)
-}
-
-/// What conditional types test. A type that doesn't resolve makes the result `any`, but all types extend `any`.
-fn tested_types<'a>(parsed: &'a File<'_>) -> impl Iterator<Item = &'a TypeNode> {
-    let operands = parsed.types.iter().filter_map(|it| match it.kind {
-        TypeNodeKind::Cond { check, extends, .. } => Some([check, extends]),
-        _ => None,
-    });
-    operands.flatten().map(|it| &parsed[it])
 }
 
 /// The import type that has the specifier at `pos`. `None`: `any` doesn't say the same.
@@ -553,8 +534,14 @@ fn range_of_any(parsed: &File<'_>, pos: u32) -> Option<(u32, u32)> {
     let infers = (parsed.types.iter()).any(|it| {
         matches!(it.kind, TypeNodeKind::Infer(_)) && (range.0..range.1).contains(&it.pos)
     });
-    let is_tested = || tested_types(parsed).any(|it| (it.pos, it.end) == range);
-    (!infers && (is_typeof || !is_tested())).then_some(range)
+    // An import type that doesn't resolve makes the result `any`, but all types extend `any`.
+    let is_tested = parsed.types.iter().any(|it| match it.kind {
+        TypeNodeKind::Cond { check, extends, .. } => [check, extends]
+            .iter()
+            .any(|&it| (parsed[it].pos, parsed[it].end) == range),
+        _ => false,
+    });
+    (!infers && (is_typeof || !is_tested)).then_some(range)
 }
 
 /// `export { A } from "a"; export interface A {}` only takes the value. `clashes_with`: what such a type is marked with.
@@ -568,14 +555,28 @@ fn meaning_in(parsed: &File<'_>, name: Atom, clashes_with: Flags) -> Meaning {
         let modifiers = parsed.modifiers_to_flags(parsed.stmt_modifiers(it));
         declared == name && modifiers.contains(clashes_with)
     };
-    let is_named = |it: &TypeNode| match it.kind {
-        TypeNodeKind::Ref { name: it, .. } => it.iter().map(|it| parsed[it].text).eq([name]),
-        _ => false,
-    };
-    match parsed.ids(parsed.body).any(declares_type) || tested_types(parsed).any(is_named) {
+    match parsed.ids(parsed.body).any(declares_type) {
         true => Meaning::Value,
         false => Meaning::ValueAndType,
     }
+}
+
+/// Where a name that `statement` imports as `any` is an error: `a.B` and `A<1, 2, 3, 4, 5>`.
+fn unresolved_types(parsed: &File<'_>, statement: StmtId) -> Vec<u32> {
+    let names: Vec<Atom> = match parsed[statement].kind {
+        StmtKind::Import(it) => (parsed[it].named.iter().map(|it| parsed[it].local))
+            .chain([parsed[it].default, parsed[it].namespace])
+            .collect(),
+        StmtKind::ImportEquals(it) => vec![parsed[it].name],
+        _ => return Vec::new(),
+    };
+    let positions = parsed.types.iter().filter_map(|it| match it.kind {
+        TypeNodeKind::Ref { name, args } if name.len() > 1 || args.len() > 4 => {
+            (names.contains(&parsed[name.iter().next()?].text)).then_some(it.pos)
+        }
+        _ => None,
+    });
+    positions.collect()
 }
 
 /// `import a, { b } from` is `import { untyped as a, untyped as b } from`.
@@ -793,6 +794,18 @@ pub fn write_imports(
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
     let mut copied = 0;
     let mut has_empty_export = false;
+    let mut ignored: Vec<u32> = imports.iter().flat_map(|it| &it.ignored).copied().collect();
+    ignored.sort_by_number(|&it| it);
+    let mut ignored = ignored.into_iter().map(|it| it as usize).peekable();
+    let mut ignore_until = |end: usize, copied: &mut usize, out: &mut Vec<u8>| {
+        while let Some(at) = ignored.next_if(|&it| it <= end) {
+            if let Some(before) = text.get(*copied..at) {
+                out.extend_from_slice(before);
+                *copied = at;
+                ignore_last_line(out);
+            }
+        }
+    };
     for import in imports {
         let (start, end) = (import.start as usize, import.end as usize);
         if start < copied || start >= end || end > text.len() {
@@ -803,27 +816,16 @@ pub fn write_imports(
             true => end,
             false => end.max(import.end_of_attributes as usize),
         };
-        if let Before::Ignore(at) = import.before
-            && let Some(before) = text.get(copied..at as usize)
-        {
-            out.extend_from_slice(before);
-            copied = at as usize;
-            ignore_last_line(&mut out);
-        }
+        ignore_until(start, &mut copied, &mut out);
         match written {
             Written::Keep => {
                 out.extend_from_slice(&text[copied..end]);
                 copied = rest;
             }
             Written::Package(it) | Written::File(it) | Written::JsonFile(it) => {
-                let (until, clause) = match &import.before {
-                    Before::Clause(at, clause) if *at as usize >= copied => {
-                        (*at as usize, &clause[..])
-                    }
-                    _ => (start, &b""[..]),
-                };
-                out.extend_from_slice(&text[copied..until]);
-                out.extend_from_slice(clause);
+                let clause = (import.clause.as_ref()).filter(|it| it.0 as usize >= copied);
+                out.extend_from_slice(&text[copied..clause.map_or(start, |it| it.0 as usize)]);
+                out.extend(clause.iter().flat_map(|it| &it.1));
                 write_quoted(&it, text[start], import.kind, &mut out);
                 copied = rest;
             }
@@ -851,6 +853,7 @@ pub fn write_imports(
             }
         }
     }
+    ignore_until(text.len(), &mut copied, &mut out);
     out.extend_from_slice(&text[copied.min(text.len())..]);
     out
 }
@@ -862,12 +865,15 @@ fn ignore_last_line(out: &mut Vec<u8>) {
     if above.ends_with(b"// @ts-ignore") {
         return;
     }
-    let ends = [&b"*/"[..], b"`", b"${"];
-    let (at, indent) =
-        match above.ends_with(b"\\") || ends.iter().any(|it| strings::contains(last, it)) {
-            true => (out.len(), &b""[..]),
-            false => (line, &last[..last.len() - last.trim_ascii_start().len()]),
-        };
+    let before_comment = strings::split_once(last, b"/*").map_or(last, |it| it.0);
+    let starts_inside = above.ends_with(b"\\")
+        || strings::contains(before_comment, b"*/")
+        || strings::contains_char(last, b'`')
+        || strings::contains(last, b"${");
+    let (at, indent) = match starts_inside {
+        true => (out.len(), &b""[..]),
+        false => (line, &last[..last.len() - last.trim_ascii_start().len()]),
+    };
     let directive = [indent, b"// @ts-ignore\n"].concat();
     out.splice(at..at, directive);
 }

@@ -706,6 +706,18 @@ export { default as again } from "./inner/one.json" with { type: "text" };`,
     "((a: ns.A, b: ns.A<string>): number => a * b)(ns.A, ns.all.a)",
   ],
   "untyped-with-type.ts": [`// @ts-expect-error\nexport { a } from "untyped";\nexport type a = 1;`, "ns.a as ns.a"],
+  "untyped-in-types.ts": [
+    `// @ts-expect-error
+import * as all from "untyped";
+// @ts-expect-error
+import { a, b } from "untyped";
+export type A = all.A;
+export type B<T> = T extends a ? 1 : 2;
+export type C = b<1, 2, 3, 4, 5>;
+export class D extends all.a.constructor {}`,
+    "((a: ns.A, b: ns.B<1>, c: ns.C): number => a * b * c)(1, 1, 1)",
+    "new ns.D().toFixed.length as number",
+  ],
   "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
   "global-value.ts": [`Object.assign(globalThis, { count: 1 });\nexport default count;`, "DEFAULT"],
   "stems.ts": [`export { a } from "./inner/stem.js";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],

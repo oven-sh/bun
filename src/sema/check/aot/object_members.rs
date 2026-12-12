@@ -195,7 +195,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 (to.name, from.checked, to.checked)
                 && from != checked
             {
-                let Some(place) = self.c.place_in_list_of_plain_class(above, in_base) else {
+                let Some(place) = self.c.place_in_list_of_plain_class(above, name) else {
                     return Ok(None);
                 };
                 let member = MemberTypedOtherwise {
@@ -204,7 +204,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     in_base: checked,
                     is_method_above: methods.contains(&name),
                 };
-                found.push(((place, self.atom_bytes(name)), member));
+                found.push((place, member));
             }
         }
         found.shared_sort_by_key(|member| member.0);

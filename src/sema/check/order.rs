@@ -16,7 +16,24 @@ impl Checker<'_, '_> {
     /// True if no query is in progress, so the current query is a top-level query.
     #[inline]
     pub(super) fn is_top_level_query(&self) -> bool {
-        self.stack.is_empty() && self.contextual.is_empty()
+        self.stack.is_empty() && self.contextual.is_empty() && !self.is_asked_before_check()
+    }
+
+    /// See `Visits::AfterQuestions`. They're asked in the visit of the first file.
+    pub(super) fn ask_before_check(&mut self) {
+        #[cfg(feature = "baselines")]
+        if let crate::resolve::Visits::AfterQuestions(ask) = self.files().options.visits {
+            ask(self);
+        }
+    }
+
+    /// True while TypeScript's test harness asks about a program that isn't checked yet. Then tsgo starts anywhere too.
+    #[inline]
+    pub(super) fn is_asked_before_check(&self) -> bool {
+        #[cfg(feature = "baselines")]
+        return self.questions.are_in_progress;
+        #[cfg(not(feature = "baselines"))]
+        false
     }
 
     #[inline]

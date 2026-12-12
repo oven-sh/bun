@@ -80,7 +80,7 @@ impl NarrowingSubjects for TestRoots {
         }
     }
 
-    fn bails_on_computed_key(&mut self, _: ExprId, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self, _: ExprId) -> bool {
         self.concerns_anything = true;
         true
     }
@@ -219,6 +219,16 @@ impl Checker<'_, '_> {
 
     pub fn count_kept_walks(&self) -> usize {
         self.flow_memo.evolved_arrays.len()
+    }
+
+    /// `is_never_narrowed` answers false from here on.
+    pub fn walk_every_reference(&mut self) {
+        self.flow_memo.walks_every_reference = true;
+    }
+
+    /// How many times `getFlowTypeOfReference` has walked.
+    pub fn count_walks(&self) -> u64 {
+        self.flow_invocation_count
     }
 
     pub fn count_cached_loop_types(&self) -> usize {
@@ -666,8 +676,10 @@ impl Checker<'_, '_> {
         };
         let (last_assignment, _) =
             (self.flow_memo.runs).nodes_about(root, reference, FlowId(up_to));
-        let last_key = self.find_last_unsettled_key(file, !reference.path.is_empty(), up_to);
-        let last_assignment = last_assignment.max(last_key);
+        let last_assignment = match reference.path.is_empty() {
+            true => last_assignment,
+            false => last_assignment.max(self.find_last_unsettled_key(file, up_to)),
+        };
         let is_automatic = self.is_automatic_type(walk.declared);
         let last_change = match is_automatic {
             true => last_assignment.max(self.flow_memo.runs.last_mutation_about(root, up_to)),

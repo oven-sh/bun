@@ -36,6 +36,28 @@ devTest("source map emitted for primary chunk", {
     });
   },
 });
+devTest("source map of the primary chunk lists the modules in import order", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import "./a";
+      import "./b";
+      import "./c";
+    `,
+    "a.ts": `console.log("a");`,
+    "b.ts": `console.log("b");`,
+    "c.ts": `console.log("c");`,
+  },
+  async test(dev) {
+    const html = await dev.fetch("/").text();
+    using sourceMap = await extractSourceMapHtml(dev, html);
+    expect(sourceMap.sources.slice(1).map(Bun.fileURLToPath)).toEqual(
+      ["index.html", "index.ts", "a.ts", "b.ts", "c.ts"].map(file => dev.join(file)),
+    );
+  },
+});
 devTest("source map emitted for hmr chunk", {
   files: {
     "index.html": emptyHtmlFile({

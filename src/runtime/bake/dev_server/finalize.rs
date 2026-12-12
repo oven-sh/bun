@@ -881,13 +881,8 @@ fn finalize_bundle_inner(
         // List 2
         while let Some(i) = it.next() {
             let route_bundle = &mut dev.route_bundles[i];
-            if had_adjusted_edges {
-                match &mut route_bundle.data {
-                    route_bundle::Data::Framework(fw_bundle) => {
-                        fw_bundle.cached_css_file_array.clear_without_deallocation()
-                    }
-                    route_bundle::Data::Html(html) => html.cached_response = None,
-                }
+            if had_adjusted_edges && let route_bundle::Data::Html(html) = &mut route_bundle.data {
+                html.cached_response = None;
             }
             if route_bundle.active_viewers == 0 || !will_hear_hot_update {
                 continue;
@@ -895,7 +890,7 @@ fn finalize_bundle_inner(
             w_int!(i32, i32::try_from(i).expect("int cast"));
 
             // If no edges were changed, then it is impossible to
-            // change the list of CSS files.
+            // change the set of CSS files.
             if had_adjusted_edges {
                 ctx.gts.clear();
                 dev.graphs.client.current_css_files.clear();

@@ -30,6 +30,9 @@ pub(crate) struct Framework {
     pub(crate) cached_module_list: jsc::StrongOptional,
     pub(crate) cached_client_bundle_url: jsc::StrongOptional,
     pub(crate) cached_css_file_array: jsc::StrongOptional,
+    /// `DevServer::generation` when `cached_css_file_array` was traced. Each bundle can change
+    /// what the trace reaches, so the array is valid for that generation only.
+    pub(crate) cached_css_generation: usize,
 }
 
 pub(crate) struct Html {

@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
+import { Dev, devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -810,7 +810,107 @@ devTest("css import before create project relative", {
     await dev.fetch("/").expect.toContain("HELLO");
   },
 });
+// The stylesheets that an HTML route links. Each stylesheet has one rule, and the class of that rule names the file.
+const linkedStyles = async (dev: Dev, route: string) => {
+  const html = await dev.fetch(route).text();
+  const hrefs = Array.from(html.matchAll(/<link rel="stylesheet" href="(\/_bun\/asset\/[^"]+)">/g), m => m[1]);
+  return Promise.all(hrefs.map(async href => (await dev.fetch(href).text()).match(/\.(\w+) \{/)?.[1]));
+};
+// A page with its script between its stylesheets. It links the first stylesheet again at the end.
+const pageWithStylesheets = (first: string, second: string, last: string) => `
+  <!DOCTYPE html>
+  <html>
+    <head>
+      <link rel="stylesheet" href="${first}.css">
+      <link rel="stylesheet" href="${second}.css">
+      <script type="module" src="index.ts"></script>
+      <link rel="stylesheet" href="${last}.css">
+      <link rel="stylesheet" href="${first}.css">
+    </head>
+    <body></body>
+  </html>
+`;
+// The cascade breaks ties by stylesheet order. `bun build` concatenates these
+// files in the same order: depth first, each file at its first reference.
+devTest("html route links its stylesheets in source order", {
+  files: {
+    "index.html": pageWithStylesheets("one", "two", "seven"),
+    "index.ts": `
+      import "./three.css";
+      import "./dep.ts";
+      import "./six.css";
+      import "./four.css";
+      import "./one.css";
+    `,
+    "dep.ts": `
+      import "./four.css";
+      import "./five.css";
+      import "./three.css";
+    `,
+    ...Object.fromEntries(
+      ["one", "two", "three", "four", "five", "six", "seven", "eight"].map(name => [
+        `${name}.css`,
+        `.${name} { color: red; }`,
+      ]),
+    ),
+  },
+  async test(dev) {
+    const linked = () => linkedStyles(dev, "/");
+    expect(await linked()).toEqual(["one", "two", "three", "four", "five", "six", "seven"]);
 
+    // A rebuild links again the imports that a file already had.
+    await dev.writeNoChanges("index.html");
+    await dev.writeNoChanges("index.ts");
+    expect(await linked()).toEqual(["one", "two", "three", "four", "five", "six", "seven"]);
+
+    // A swap adds no import and removes none.
+    await dev.write("index.html", pageWithStylesheets("seven", "one", "two"));
+    expect(await linked()).toEqual(["seven", "one", "three", "four", "five", "six", "two"]);
+    await dev.write(
+      "index.ts",
+      `
+        import "./six.css";
+        import "./dep.ts";
+        import "./three.css";
+        import "./four.css";
+        import "./one.css";
+      `,
+    );
+    expect(await linked()).toEqual(["seven", "one", "six", "four", "five", "three", "two"]);
+
+    // A new import between two old imports, and imports that are removed.
+    await dev.write(
+      "index.ts",
+      `
+        import "./six.css";
+        import "./eight.css";
+        import "./three.css";
+      `,
+    );
+    expect(await linked()).toEqual(["seven", "one", "six", "eight", "three", "two"]);
+  },
+});
+
+// https://github.com/oven-sh/bun/issues/49709
+devTest("html route links the stylesheet of a dynamic import after the static imports", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./base.css";
+      import "./other.css";
+      if (location.search === "?never") import("./page.ts");
+    `,
+    "page.ts": `
+      import "./page.css";
+    `,
+    "base.css": `.base { color: red; }`,
+    "other.css": `.other { color: blue; }`,
+    "page.css": `.page { color: green; }`,
+  },
+  async test(dev) {
+    expect(await linkedStyles(dev, "/")).toEqual(["base", "other", "page"]);
+  },
+});
 function extractCssUrl(backgroundImage: string): string {
   const url = backgroundImage.match(/url\((['"])(.*?)\1\)/);
   if (!url) {

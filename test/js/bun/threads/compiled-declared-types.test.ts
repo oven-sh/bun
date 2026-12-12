@@ -25,6 +25,14 @@ test("streams and await with typed fields that hold other types", async () => {
   expect(await run(executable)).toEqual({ stdout: "7 7,7,8 8,8\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
+test("a field that is leaving its slot still hides a setter of its name", async () => {
+  using dir = tempDir("threads-compiled-declared-types-setter", {});
+  const executable = join(String(dir), isWindows ? "program.exe" : "program");
+  const source = join(import.meta.dir, "compiled-declared-types-setter-fixture.ts");
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual({ stdout: "0 calls of the setter\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 describe.each([
   ["as analyzed", []],
   ["with everything shared", validatedAndShared],

@@ -542,6 +542,8 @@ function attachClientTLS(self, connection, tls, upgradeDuplex) {
     self.destroy(error);
   }
 }
+// The socket whose upgradeTLS() is feeding `initialData`.
+let adoptedByUpgrade;
 function adoptServerTLS(self, connection, options) {
   if (self.destroyed) return;
   const handle = connection._handle;
@@ -559,7 +561,14 @@ function adoptServerTLS(self, connection, options) {
       options.initialData = connection.read(connection.readableLength) || undefined;
       // Stands in for the raw half until upgradeTLS() returns: the handshake callbacks can run under it.
       handle[kAdoptedTLSRaw] = self;
-      const pair = handle.upgradeTLS(options);
+      const outer = adoptedByUpgrade;
+      adoptedByUpgrade = self;
+      let pair;
+      try {
+        pair = handle.upgradeTLS(options);
+      } finally {
+        adoptedByUpgrade = outer;
+      }
       if (self.destroyed) return;
       adoptTLSPair(self, connection, pair);
     }
@@ -1075,8 +1084,8 @@ const SocketHandlers = {
   pskCallback(socket: Socket<TLSSocketInstance>, peerName) {
     const self = socket.data;
     const psk = self[kPsk];
-    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
-    if (self.destroyed || !psk || !self._handle) return;
+    // While upgradeTLS() is feeding `initialData`, the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (self.destroyed || !psk || !self._handle || adoptedByUpgrade === self) return;
     if (self.isServer) self.servername = socket.getServername();
     const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
     // The close of a transport comes later. A client's can be that of an earlier connection.

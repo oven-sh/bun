@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1ccb431d89d540deba8cc3855fc614c250d1cded2b6807072c4f7c44db323df7.
+// Written against that file with the SHA-256 aa2ed6c492f793d4f45f84c7b2cf1718a9af5887e799e9f93707e37ede385a77.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -916,6 +916,8 @@ function attachClientTLS(
     self.destroy(error as Error);
   }
 }
+// The socket whose upgradeTLS() is feeding `initialData`.
+let adoptedByUpgrade: $Node.Socket | undefined;
 function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
   if (self.destroyed) return;
   const handle = connection._handle;
@@ -933,7 +935,14 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
       options.initialData = connection.read(connection.readableLength) || undefined;
       // Stands in for the raw half until upgradeTLS() returns: the handshake callbacks can run under it.
       handle[kAdoptedTLSRaw] = self;
-      const pair = handle.upgradeTLS(options);
+      const outer = adoptedByUpgrade;
+      adoptedByUpgrade = self;
+      let pair;
+      try {
+        pair = handle.upgradeTLS(options);
+      } finally {
+        adoptedByUpgrade = outer;
+      }
       if (self.destroyed) return;
       adoptTLSPair(self, connection, pair);
     }
@@ -1461,8 +1470,8 @@ const SocketHandlers = {
   pskCallback(socket: $Node.SocketHandle<$Node.TLSSocket>, peerName) {
     const self = socket.data;
     const psk = self[kPsk];
-    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
-    if (self.destroyed || !psk || !self._handle) return;
+    // While upgradeTLS() is feeding `initialData`, the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (self.destroyed || !psk || !self._handle || adoptedByUpgrade === self) return;
     if (self.isServer) self.servername = socket.getServername();
     const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
     // The close of a transport comes later. A client's can be that of an earlier connection.

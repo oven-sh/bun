@@ -35,7 +35,7 @@ describe.each([
 
   // Otherwise the races below would pass for want of typed slots.
   test("each field is held to its declared type", async () => {
-    expect(await countStops("breaksFewTypes")).toBe(7);
+    expect(await countStops("breaksFewTypes")).toBe(8);
   });
 
   test("values of other types stop the other threads only at first", async () => {
@@ -48,6 +48,8 @@ describe.each([
     "readsReferenceOrUndefined",
     "readsOptionalField",
     "readsAmongOthers",
+    "readsFieldInExtension",
+    "comparesStringsFirst",
     "readsInLoop",
     "readsInLoopOverList",
     "readsOffAnything",
@@ -73,6 +75,8 @@ describe.each([
     "storesOptionalFieldInLoop",
     "constructsAgain",
     "storesByKey",
+    "storesFieldInExtension",
+    "swapsInteger",
     "storesAtomically",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });

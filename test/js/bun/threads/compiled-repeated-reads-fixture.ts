@@ -29,7 +29,7 @@ function whileCounting(isInOrder: (counter: Counter, same: Counter) => boolean, 
   });
   try {
     while (!Atomics.load(word, 0));
-    for (const end = performance.now() + 200; performance.now() < end; )
+    for (const end = performance.now() + 200; performance.now() < end;)
       for (let i = 0; i < checksPerTurn; i++) if (!isInOrder(counter, same)) throw new Error("an older value");
   } finally {
     Atomics.store(word, 64, 1);

@@ -30,11 +30,15 @@ class Item {
 interface Pair {
   left: Leaf;
   right: Leaf;
+  title: string;
   extra?: Leaf;
+  added?: Leaf;
+  rare?: Leaf;
 }
 function Pair(this: Pair, leaf: Leaf) {
   this.left = leaf;
   this.right = leaf;
+  this.title = process.argv[2];
   if (list.length) this.extra = leaf;
 }
 type Both = { item: Item; pair: Pair };
@@ -44,8 +48,24 @@ const otherLeaf = opaque<Leaf>(new Leaf());
 const list = opaque<number[]>(JSON.parse("[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]"));
 const lie = 0.5;
 
-function make(): Both {
-  return { item: opaque(new Item(leaf)), pair: opaque(new (Pair as any)(leaf)) };
+function addFields(pair: Pair) {
+  if (list[0] === 2) pair.added = leaf;
+  if (list[1] === 1) pair.rare = leaf;
+}
+
+function hasRareField(pair: Pair, other: Pair) {
+  if (pair.added || other.added) return false;
+  if (pair.title === other.title && pair.rare) return true;
+  return false;
+}
+
+function make(name: Name): Both {
+  const item = opaque<Item>(new Item(leaf));
+  if (name !== "rare") return { item, pair: opaque(new (Pair as any)(leaf)) };
+  // A literal has its optional fields in the extension.
+  const literal: Pair = { left: leaf, right: leaf, title: process.argv[2] };
+  addFields(opaque(literal));
+  return { item, pair: opaque(literal) };
 }
 
 type Name = keyof Item | keyof Pair;
@@ -63,7 +83,7 @@ function race(name: Name, use: (item: Item, pair: Pair, holder: any, name: strin
   const user = new Thread(() => {
     try {
       for (let round = 1, end = performance.now() + 150; round < 4 || performance.now() < end; round++) {
-        const made = make();
+        const made = make(name);
         const holder = (box.holder = holderOf(made, name));
         Atomics.store(word, 0, round);
         do expectOldOrNew(use(made.item, made.pair, holder, name));
@@ -76,7 +96,7 @@ function race(name: Name, use: (item: Item, pair: Pair, holder: any, name: strin
     }
   });
   try {
-    for (let round = 1; !Atomics.load(word, 64); ) {
+    for (let round = 1; !Atomics.load(word, 64);) {
       if (Atomics.load(word, 0) !== round) continue;
       for (let i = (round * 37) % 100; i > 0; i--) Atomics.load(word, 96);
       breakType(box.holder, name);
@@ -89,10 +109,10 @@ function race(name: Name, use: (item: Item, pair: Pair, holder: any, name: strin
 }
 
 function breakManyTypes(count: number) {
-  const names: Name[] = ["kind", "leaf", "maybe", "flag", "right", "left", "extra"];
+  const names: Name[] = ["kind", "leaf", "maybe", "flag", "right", "left", "extra", "rare"];
   for (let i = 0; i < count; i++) {
     const name = names[i % names.length];
-    const holder = holderOf(make(), name);
+    const holder = holderOf(make(name), name);
     breakType(holder, name);
     if (holder[name] !== lie) throw new Error("the store is lost");
   }
@@ -111,6 +131,8 @@ const uses: Record<string, [Name, Parameters<typeof race>[1]]> = {
       return true;
     },
   ],
+  readsFieldInExtension: ["rare", (_, pair) => pair.rare],
+  comparesStringsFirst: ["rare", (_, pair, holder) => hasRareField(pair, holder)],
   readsInLoopOverList: [
     "kind",
     item => {
@@ -183,6 +205,8 @@ const uses: Record<string, [Name, Parameters<typeof race>[1]]> = {
   ],
   constructsAgain: ["extra", (_, pair) => (Pair.call(pair, otherLeaf), true)],
   storesByKey: ["leaf", (_, __, holder, name) => !!(holder[name] = otherLeaf)],
+  storesFieldInExtension: ["rare", (_, pair) => !!(pair.rare = otherLeaf)],
+  swapsInteger: ["kind", (_, __, holder) => Atomics.compareExchange(holder, "kind", Kind.First, Kind.First)],
   storesAtomically: ["flag", item => Atomics.store(item, "flag", true)],
 };
 
@@ -193,7 +217,7 @@ if (name === "breaksFewTypes" || name === "breaksManyTypes") {
     while (!Atomics.load(word, 64));
   });
   while (!Atomics.load(word, 0));
-  breakManyTypes(name === "breaksFewTypes" ? 7 : 20_000);
+  breakManyTypes(name === "breaksFewTypes" ? 8 : 20_000);
   Atomics.store(word, 64, 1);
   waiting.join();
 } else {

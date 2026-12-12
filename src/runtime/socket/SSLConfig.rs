@@ -192,7 +192,7 @@ impl ParsedTls {
         });
 
         result.ca = certificates(global, &generated.ca)
-            .map_err(|error| throw_read_error(global, "ca", error))?;
+            .map_err(|error| throw_read_error(global, "ca", &error))?;
         result.cert = handle_file_for_field(global, "cert", &generated.cert)?;
         result.key = handle_file_for_field(global, "key", &generated.key)?;
         result.crl = handle_file_for_field(global, "crl", &generated.crl)?;
@@ -332,16 +332,16 @@ fn handle_file_for_field(
     field: &'static str,
     file: &generated::TLSOptionsFile,
 ) -> JsResult<CStrSlice> {
-    handle_file(global, file).map_err(|error| throw_read_error(global, field, error))
+    handle_file(global, file).map_err(|error| throw_read_error(global, field, &error))
 }
 
 fn throw_read_error(
     global: &JSGlobalObject,
     field: &'static str,
-    error: ReadFromBlobError,
+    error: &ReadFromBlobError,
 ) -> JsError {
     match error {
-        ReadFromBlobError::Js(e) => e,
+        ReadFromBlobError::Js(e) => *e,
         ReadFromBlobError::EmptyFile => {
             global.throw_invalid_arguments(format_args!("TLSOptions.{field} is an empty file"))
         }

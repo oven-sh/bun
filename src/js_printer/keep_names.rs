@@ -8,11 +8,51 @@ use crate::{ExprFlag, ExprFlagSet, WriterTrait};
 use bun_ast::b::B;
 use bun_ast::op::Level;
 use bun_ast::{
-    Ast, Binding, Case, Expr, ExprData, G, Part, Ref, Scope, Stmt, StmtData, StmtOrExpr, flags,
-    symbol,
+    Ast, Binding, Case, Expr, ExprData, G, Part, Ref, Scope, Stmt, StmtData, StmtOrExpr,
+    StrictModeKind, flags, symbol,
 };
 
 pub(crate) const NAMING_GLOBALS: [&[u8]; 2] = [b"Object", b"Reflect"];
+
+fn declared_naming_globals<'s, 'a>(
+    scope: &Scope,
+    symbols: &'s symbol::Map<'a>,
+) -> impl Iterator<Item = &'s symbol::Symbol<'a>> {
+    (NAMING_GLOBALS.into_iter())
+        .filter_map(|name| symbols.get_const(scope.members.get(name)?.ref_))
+        .filter(|symbol| symbol.kind != symbol::Kind::Unbound)
+}
+
+/// Whether `scope` declares an `Object` or a `Reflect` that the renamer cannot move out of the way.
+#[inline(never)]
+pub fn pins_naming_global(scope: &Scope, symbols: &symbol::Map) -> bool {
+    (scope.contains_direct_eval || scope.contains_with)
+        && declared_naming_globals(scope, symbols).any(|symbol| symbol.must_not_be_renamed())
+}
+
+/// Whether `with` or a direct `eval` can give `Object` or `Reflect` another meaning in the file.
+#[cold]
+pub fn may_capture_naming_global(
+    file: &Scope,
+    symbols: &symbol::Map,
+    is_output_strict: bool,
+) -> bool {
+    if !file.contains_direct_eval || file.contains_with {
+        return file.contains_with;
+    }
+    // The evaluated code can declare them.
+    if !is_output_strict && file.strict_mode == StrictModeKind::SloppyMode {
+        return true;
+    }
+    let mut scopes = vec![file];
+    while let Some(scope) = scopes.pop() {
+        if pins_naming_global(scope, symbols) {
+            return true;
+        }
+        scopes.extend(scope.children().filter(|it| it.contains_direct_eval));
+    }
+    false
+}
 
 impl<'a, W: WriterTrait> Printer<'a, W> {
     #[inline]
@@ -174,13 +214,13 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
     /// Starts a file that is not bundled.
     #[cold]
     pub(crate) fn print_top_level_function_names(&mut self, tree: &Ast) {
+        if may_capture_naming_global(&tree.module_scope, self.symbols(), false) {
+            self.options.keep_names = false;
+            return;
+        }
         // The renamer reserves them, but here an export keeps its name.
-        self.shadows_naming_global = NAMING_GLOBALS.into_iter().any(|name| {
-            let hash = Scope::get_member_hash(name);
-            (tree.module_scope.get_member_with_hash(name, hash))
-                .and_then(|member| self.symbols().get_const(member.ref_))
-                .is_some_and(|symbol| symbol.kind != symbol::Kind::Unbound)
-        });
+        self.shadows_naming_global =
+            declared_naming_globals(&tree.module_scope, self.symbols()).count() > 0;
         self.print_function_names_of_parts(&tree.parts);
     }
 

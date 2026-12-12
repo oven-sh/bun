@@ -1022,7 +1022,7 @@ macro_rules! ws {
     }};
 }
 
-mod keep_names;
+pub mod keep_names;
 
 // PERF: `ascii_only`/`quote_char` are runtime args — collapses
 // the monomorphization fan-out; the inner branches are cheap and well-predicted.

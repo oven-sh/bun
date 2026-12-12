@@ -615,6 +615,33 @@ describe("bundler", () => {
       minifyIdentifiers: true,
       run: { stdout: "worker arrow inner Local Processor" },
     });
+    for (const [name, prologue, shadow, stdout] of [
+      ["PinnedByEval", `"use strict";`, `var Object, Reflect, globalThis; eval("");`, "false"],
+      ["DeclaredByEval", "", `eval("var Object, Reflect, globalThis");`, "false"],
+      ["InterceptedByWith", "", `with (new Proxy({}, { has: () => true }))`, "false"],
+      ["OutOfReachOfEval", `"use strict";`, `{ let Object; } eval("var Reflect");`, "true"],
+    ]) {
+      itBundled(`minify/KeepNamesWithGlobals${name}${bundling ? "" : "NoBundle"}`, {
+        files: {
+          "/entry.cjs": /* js */ `
+            ${prologue}
+            function sandbox() {
+              ${shadow} return function () {
+                const arrow = () => {};
+                function inner() {}
+                return [arrow.name, inner.name, class Local {}.name];
+              };
+            }
+            console.log(sandbox()().join() === "arrow,inner,Local");
+          `,
+        },
+        outfile: "/out.cjs",
+        ...(bundling ? { format: "cjs" } : { bundling }),
+        keepNames: true,
+        minifyIdentifiers: true,
+        run: { stdout },
+      });
+    }
   }
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`minify/KeepNamesOfHoistedFunctions_${format}`, {
@@ -670,6 +697,17 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     keepNames: true,
     run: { stdout: "plugin at other" },
+  });
+  itBundled("minify/KeepNamesWithGlobalsPinnedByAnotherFile", {
+    files: {
+      "/entry.js": `import "./with.js"; function declared() {} console.log(typeof declared);`,
+      "/with.js": `var Reflect = 1; with ({}) console.log(Reflect);`,
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "1\nfunction" },
   });
   itBundled("minify/KeepNamesInCycleOfOutputFiles", {
     files: {

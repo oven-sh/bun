@@ -27,7 +27,7 @@ use crate::Index;
 use bun_ast::{E, G, S};
 use bun_js_parser::lexer as lex;
 use bun_js_parser::parse::parse_entry::{ModuleSyntax, parse_only_text};
-use bun_js_printer::{self as js_printer, renamer};
+use bun_js_printer::{self as js_printer, keep_names, renamer};
 
 use crate::bun_node_fallbacks as NodeFallbackModules;
 use bun_ast::SideEffects;
@@ -648,6 +648,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         self.tree_shaking_and_code_splitting()?;
         self.warn_about_ignored_bare_imports(log);
+        if self.options.keep_names {
+            self.check_for_pinned_naming_globals();
+        }
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();
@@ -672,6 +675,17 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         self.graph.symbols.follow_all();
 
         Ok(chunks)
+    }
+
+    #[cold]
+    fn check_for_pinned_naming_globals(&mut self) {
+        let graph = &self.graph;
+        // Files without a CommonJS wrapper share their top-level scope.
+        self.options.keep_names = !(graph.ast.items_module_scope().iter())
+            .zip(graph.meta.items_flags())
+            .any(|(scope, flags)| {
+                flags.wrap != WrapKind::Cjs && keep_names::pins_naming_global(scope, &graph.symbols)
+            });
     }
 
     fn warn_about_ignored_bare_imports(&self, log: &Log) {
@@ -1739,7 +1753,13 @@ impl<'a> LinkerContext<'_, 'a> {
                 && !self.options.keep_function_text
                 && self.options.output_format != Format::InternalBakeDev)
                 .then_some(&self.graph.const_values),
-            keep_names: self.options.keep_names && !source_index.is_runtime(),
+            keep_names: self.options.keep_names
+                && !source_index.is_runtime()
+                && !keep_names::may_capture_naming_global(
+                    &ast.module_scope,
+                    &self.graph.symbols,
+                    self.options.output_format == Format::Esm,
+                ),
             keep_function_text: self.options.keep_function_text,
             ts_enums: Some(&self.graph.ts_enums),
             import_member_bindings: Some(&self.graph.import_member_bindings),

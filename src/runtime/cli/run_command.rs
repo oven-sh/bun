@@ -3036,7 +3036,6 @@ impl RunCommand {
                 b"",
                 b"",
                 None,
-                None,
                 bun_http::FetchRedirect::Follow,
             )
         }));

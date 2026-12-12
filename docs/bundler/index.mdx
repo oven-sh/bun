@@ -1381,6 +1381,8 @@ Writes the types of a library beside its JavaScript, without running `tsc`. Bun 
 | `index.d.ts`   | The types of what the source file exports          | One for each source file | Editors, `tsc`, `bun check`    |
 | `index.aot.ts` | `index.js` with the types of your sources put back | One for each entry point | [`bun compile`](/compiler/aot) |
 
+<Warning>The `.aot.ts` files are experimental.</Warning>
+
 Bun writes the `.d.ts` file of an entry point beside its bundle. Every other `.d.ts` file is where its source file is relative to [`root`](#root). Where one imports another, Bun writes the file name that Node.js would need, so `"./area"` becomes `"./area.js"`. TypeScript finds `area.d.ts` under that name with every `moduleResolution`.
 
 Bun copies the hand-written `.d.ts` files that your types import. It adds these files when your types need them:

@@ -27,7 +27,11 @@ pub(crate) struct UserOptions {
 }
 
 impl UserOptions {
-    pub(crate) fn from_js(config: JSValue, global: &JSGlobalObject) -> JsResult<UserOptions> {
+    pub(crate) fn from_js(
+        config: JSValue,
+        global: &JSGlobalObject,
+        is_dev_server: bool,
+    ) -> JsResult<UserOptions> {
         let arena = Arena::new();
         let mut bundler_options = SplitBundlerOptions::default();
 
@@ -85,6 +89,7 @@ impl UserOptions {
             },
             global,
             &mut bundler_options,
+            is_dev_server,
         )?;
 
         let root = if let Some(slice) = config.get_optional_slice(global, "root")? {
@@ -109,7 +114,7 @@ impl UserOptions {
         };
 
         if let Some(plugin_array) = config.get(global, "plugins")? {
-            bundler_options.parse_plugin_array(plugin_array, global)?;
+            bundler_options.parse_plugin_array(plugin_array, global, is_dev_server)?;
         }
 
         Ok(UserOptions {

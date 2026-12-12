@@ -520,7 +520,10 @@ pub(crate) enum GetOrStartLoadResult<'a> {
 pub(crate) enum ServePluginsCallback<'a> {
     HtmlBundleRoute(&'a RefPtr<html_bundle::Route>),
     /// The calling server's DevServer.
-    DevServer,
+    DevServer {
+        react_fast_refresh: bool,
+        jsx_development: bool,
+    },
 }
 
 impl ServePlugins {
@@ -580,7 +583,7 @@ impl ServePlugins {
                         ServePluginsCallback::HtmlBundleRoute(route) => {
                             html_bundle_routes.push(html_bundle::PendingBuild::new(route.clone()));
                         }
-                        ServePluginsCallback::DevServer => {
+                        ServePluginsCallback::DevServer { .. } => {
                             // one dev server per server
                             debug_assert!(this.dev_server.get().is_none_or(|s| s == server));
                             this.dev_server.set(Some(server));
@@ -596,11 +599,31 @@ impl ServePlugins {
                 }
             }
             // could jump to any branch if synchronously resolved
-            this_ref.load_and_resolve_plugins(global)?;
+            let (is_dev_server, react_fast_refresh, jsx_development) = match cb {
+                ServePluginsCallback::HtmlBundleRoute(_) => {
+                    (false, false, server.config().is_development())
+                }
+                ServePluginsCallback::DevServer {
+                    react_fast_refresh,
+                    jsx_development,
+                } => (true, react_fast_refresh, jsx_development),
+            };
+            this_ref.load_and_resolve_plugins(
+                global,
+                is_dev_server,
+                react_fast_refresh,
+                jsx_development,
+            )?;
         }
     }
 
-    fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
+    fn load_and_resolve_plugins(
+        self: &RefPtr<Self>,
+        global: &JSGlobalObject,
+        is_dev_server: bool,
+        react_fast_refresh: bool,
+        jsx_development: bool,
+    ) -> JsResult<()> {
         let state = self.state.borrow();
         let ServePluginsState::Unqueued(plugin_list) = &*state else {
             unreachable!()
@@ -639,7 +662,13 @@ impl ServePlugins {
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
             jsc::host_fn::from_js_host_call(global, || {
-                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
+                plugin.load_and_resolve_plugins_for_serve(
+                    plugin_js_array,
+                    bunfig_folder_bunstr,
+                    is_dev_server,
+                    react_fast_refresh,
+                    jsx_development,
+                )
             })?
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {

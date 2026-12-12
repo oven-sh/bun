@@ -48,6 +48,7 @@ impl SplitBundlerOptions {
         &mut self,
         plugin_array: JSValue,
         global: &JSGlobalObject,
+        is_dev_server: bool,
     ) -> JsResult<()> {
         // Create the Plugin and assign it to `opts.plugin` BEFORE iterating,
         // so `plugins: []` still leaves `self.plugin = Some(_)`.
@@ -86,7 +87,8 @@ impl SplitBundlerOptions {
             };
 
             let previous = self.plugin_setup.get().unwrap_or(JSValue::NULL);
-            let setup = plugin.add_plugin(function, empty_object, previous, false, true)?;
+            let setup =
+                plugin.add_plugin(function, empty_object, previous, false, true, is_dev_server)?;
             if setup.as_promise().is_some() {
                 self.plugin_setup.set(global, setup);
             }

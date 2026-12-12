@@ -19,24 +19,21 @@ groupForEmitter("single emit", ({ EventEmitter, name }) => {
   });
 });
 
-groupForEmitter("on x 10_000 (handler)", ({ EventEmitter, name }) => {
-  const emitter = new EventEmitter();
-
+groupForEmitter("1 on + 10_000 emits", ({ EventEmitter, name }) => {
   bench(name, () => {
-    var cb = event => {
+    const emitter = new EventEmitter();
+    let calls = 0;
+    emitter.on("hey", event => {
       event.preventDefault();
-    };
-    emitter.on("hey", cb);
-    var called = false;
+    });
     for (let i = 0; i < 10_000; i++)
       emitter.emit("hey", {
         preventDefault() {
-          id++;
-          called = true;
+          calls++;
         },
       });
 
-    if (!called) throw new Error("not called");
+    if (calls !== 10_000) throw new Error(`Expected 10,000 calls, got ${calls}`);
   });
 });
 

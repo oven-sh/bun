@@ -6,8 +6,8 @@ use bun_lint::types::tsutils::{
     is_type_reference, union_constituents,
 };
 use bun_lint::types::utils::{
-    get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
-    get_declaration, is_nullable_type, is_type_flag_set,
+    MAX_TYPE_DEPTH, get_constrained_type_at_location, get_constraint_of_type_parameter,
+    get_contextual_type, get_declaration, is_nullable_type, is_type_flag_set,
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
 use bun_lint::utils::ast_utils::is_member_expression;
@@ -263,14 +263,26 @@ struct Visited<'a> {
     seen: IdSet<Type<'a>>,
     /// The declarations of the signatures currently being examined. Only used for tsgolint.
     active_signatures: SmallVec<[TsNode<'a>; 8]>,
+    depth: u32,
 }
 
 /// `None` if the type is infinite. Upstream runs out of stack, which ends the walk. Continuing with the rest of each
 /// level instead would take exponential time.
 fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
-    if !bun_core::StackCheck::init().is_safe_to_recurse() {
+    if visited.depth == MAX_TYPE_DEPTH {
         return None;
     }
+    visited.depth += 1;
+    let result = type_contains_at_this_depth(ty, predicate, visited);
+    visited.depth -= 1;
+    result
+}
+
+fn type_contains_at_this_depth<'a>(
+    ty: Type<'a>,
+    predicate: fn(Type<'a>) -> bool,
+    visited: &mut Visited<'a>,
+) -> Option<bool> {
     if !visited.seen.insert(ty) {
         return Some(false);
     }

@@ -1,7 +1,7 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::is_type_reference;
-use bun_lint::types::{IdMap, IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags, TypeStructure};
+use bun_lint::types::{IdMap, IdSet, Signature, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags, TypeStructure};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
@@ -178,6 +178,9 @@ pub struct State<'a> {
 /// whatever was visited before, and many functions mention the same large types.
 type TypesWithoutTypeParameters<'a> = IdSet<Type<'a>>;
 
+/// If this many instantiations of one declaration nest, the type is infinite, like `type A<T> = { a: A<T[]> }`.
+const MAX_NESTED_INSTANTIATIONS: u32 = 500;
+
 /// Upstream's `collectTypeParameterUsageCounts`: how often each type parameter appears in a type.
 struct UsageCounter<'a, 'c> {
     found_identifier_usages: &'c mut Counts<'a>,
@@ -191,6 +194,10 @@ struct UsageCounter<'a, 'c> {
     without_type_parameters: &'c mut TypesWithoutTypeParameters<'a>,
     /// The number of type parameters found, plus the number of times something wasn't walked.
     found_or_skipped: u32,
+    /// The symbols of the types currently being walked, each with how many of the types have it. A tuple has none.
+    open: FxHashMap<Option<TsSymbol<'a>>, u32>,
+    /// True if a type turned out to be infinite. Nothing else is walked then.
+    is_infinite: bool,
 }
 
 /// Upstream's `assumeMultipleUses`: how much one appearance of a type parameter counts.
@@ -223,12 +230,21 @@ impl<'a> UsageCounter<'a, '_> {
         let usages = self.type_usages.get_or_insert_with(ty, || 0);
         *usages += 1;
         let usages = *usages;
-        if usages > 9 || !bun_core::StackCheck::init().is_safe_to_recurse() {
+        if usages > 9 || self.is_infinite || !bun_core::StackCheck::init().is_safe_to_recurse() {
             self.found_or_skipped += 1;
             return;
         }
         let before = self.found_or_skipped;
+        let symbol = (usages == 1).then(|| ty.alias_symbol().or_else(|| ty.symbol()));
+        if let Some(symbol) = symbol {
+            let instantiations = self.open.entry(symbol).or_insert(0);
+            *instantiations += 1;
+            self.is_infinite |= *instantiations == MAX_NESTED_INSTANTIATIONS;
+        }
         self.visit_parts(ty, uses, position);
+        if let Some(instantiations) = symbol.and_then(|it| self.open.get_mut(&it)) {
+            *instantiations -= 1;
+        }
         if self.found_or_skipped == before {
             self.without_type_parameters.insert(ty);
         }
@@ -388,12 +404,13 @@ impl<'a> UsageCounter<'a, '_> {
     }
 }
 
+/// False if the type is infinite, because the counts aren't complete then. Upstream overflows its stack.
 fn collect_type_parameter_usage_counts<'a>(
     node: TsNode<'a>,
     found_identifier_usages: &mut Counts<'a>,
     from_class: bool,
     without_type_parameters: &mut TypesWithoutTypeParameters<'a>,
-) {
+) -> bool {
     let mut counter = UsageCounter {
         found_identifier_usages,
         from_class,
@@ -403,6 +420,8 @@ fn collect_type_parameter_usage_counts<'a>(
         visited_default: false,
         without_type_parameters,
         found_or_skipped: 0,
+        open: FxHashMap::default(),
+        is_infinite: false,
     };
     match node.kind() {
         SyntaxKind::CallSignature | SyntaxKind::Constructor => {
@@ -412,6 +431,7 @@ fn collect_type_parameter_usage_counts<'a>(
         }
         _ => counter.visit_type(node.get_type_at_location(), Uses::One, TypePosition::Other),
     }
+    !counter.is_infinite
 }
 
 fn replace_usages_with_constraint<'a>(
@@ -592,8 +612,9 @@ impl Rule for NoUnnecessaryTypeParameters {
             let State { counts_by_type, without_type_parameters } = known;
             let mut count = || {
                 let mut counts = Counts::default();
-                collect_type_parameter_usage_counts(ts_node, &mut counts, false, without_type_parameters);
-                Rc::new(counts)
+                let is_finite =
+                    collect_type_parameter_usage_counts(ts_node, &mut counts, false, without_type_parameters);
+                Rc::new(if is_finite { counts } else { Counts::default() })
             };
             match ts_node.kind() {
                 SyntaxKind::CallSignature | SyntaxKind::Constructor => count(),
@@ -614,20 +635,16 @@ impl Rule for NoUnnecessaryTypeParameters {
         let is_oxlint = cx.language().is_oxlint;
         check_node(cx, node.ts_node(), type_parameters, node.body_span().start, "class", |known| {
             let (mut counts, known) = (Counts::default(), &mut known.without_type_parameters);
-            for type_parameter in type_parameters {
-                collect_type_parameter_usage_counts(type_parameter.ts_node(), &mut counts, true, known);
-            }
+            let mut collect = |node| collect_type_parameter_usage_counts(node, &mut counts, true, known);
             // tsgolint also looks at the `extends` and `implements` clauses. Upstream has already exempted a type
             // parameter that's used as a type argument.
-            let clauses = node.ts_node().children().filter(|it| is_oxlint && it.kind() == SyntaxKind::HeritageClause);
-            for heritage_type in clauses.flat_map(|clause| clause.children()) {
-                collect_type_parameter_usage_counts(heritage_type, &mut counts, true, known);
-            }
+            let mut clauses = node.ts_node().children().filter(|it| is_oxlint && it.kind() == SyntaxKind::HeritageClause);
             // A static block has no type.
-            for member in node.members().iter().filter(|member| member.kind() != MemberKind::StaticBlock) {
-                collect_type_parameter_usage_counts(member.ts_node(), &mut counts, true, known);
-            }
-            Rc::new(counts)
+            let mut members = node.members().iter().filter(|member| member.kind() != MemberKind::StaticBlock);
+            let is_finite = type_parameters.iter().all(|it| collect(it.ts_node()))
+                && clauses.all(|clause| clause.children().all(&mut collect))
+                && members.all(|it| collect(it.ts_node()));
+            Rc::new(if is_finite { counts } else { Counts::default() })
         });
     }
 }

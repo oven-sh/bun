@@ -33,6 +33,9 @@ pub enum Usefulness {
     Sometimes,
 }
 
+/// An array or tuple type with more arrays and tuples inside it than this is infinite.
+const MAX_PARTS: usize = 1000;
+
 /// State for computing one expression's certainty.
 #[derive(Default)]
 struct Walk<'a> {
@@ -67,6 +70,10 @@ pub struct Certainties<'a> {
     known: [IdMap<Type<'a>, Usefulness>; 2],
     /// tsgolint's `resolving`: the types whose `toStringMemo` entry is being computed.
     resolving: IdSet<Type<'a>>,
+    /// The number of types in `resolving`.
+    depth: usize,
+    /// True if a type turned out to be infinite. Nothing else in the expression's type is examined then.
+    is_infinite: bool,
 }
 
 /// tsgolint's `isBuiltInStringCall` checks the callee's type, not what its scope declares.
@@ -263,6 +270,14 @@ impl NoBaseToString {
         let mut assumed = Vec::new();
         let mut others = Vec::new();
         while let Some(t) = walk.pending.pop() {
+            // An infinite type, like `type A<T> = readonly [A<[T]>]`. Upstream overflows its stack.
+            if assumed.len() == MAX_PARTS {
+                walk.pending.clear();
+                walk.reached_from.clear();
+                walk.assumed = None;
+                walk.is_always.insert(ty, true);
+                return true;
+            }
             assumed.push(t);
             walk.examining = Some(t);
             walk.found_non_always = false;
@@ -414,11 +429,21 @@ impl NoBaseToString {
         if let Some(&certainty) = memo.known[0].get(ty) {
             return certainty;
         }
-        if !bun_core::StackCheck::init().is_safe_to_recurse() || !memo.resolving.insert(ty) {
+        match memo.depth {
+            0 => memo.is_infinite = false,
+            MAX_PARTS => memo.is_infinite = true,
+            _ => {}
+        }
+        if memo.is_infinite || !bun_core::StackCheck::init().is_safe_to_recurse() || !memo.resolving.insert(ty) {
             return Usefulness::Always;
         }
+        memo.depth += 1;
         let certainty = self.tsgolint_to_string_certainty(ty, visited, memo);
+        memo.depth -= 1;
         memo.resolving.remove(ty);
+        if memo.is_infinite {
+            return Usefulness::Always;
+        }
         memo.known[0].insert(ty, certainty);
         certainty
     }

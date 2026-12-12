@@ -1,6 +1,6 @@
 //! `isUnsafeAssignment.ts`
 
-use super::{has_room_on_the_stack, is_type_any_type, is_type_unknown_type};
+use super::{MAX_TYPE_DEPTH, is_type_any_type, is_type_unknown_type};
 use crate::ast::{Expr, ExprKind};
 use crate::types::Type;
 use crate::types::tsutils::is_type_reference;
@@ -22,14 +22,26 @@ pub fn is_unsafe_assignment<'a>(
     receiver: Type<'a>,
     sender_node: impl Into<Option<Expr<'a>>>,
 ) -> Option<UnsafeAssignment<'a>> {
-    is_unsafe_assignment_worker(ty, receiver, sender_node.into(), &mut SmallVec::new())
+    let mut visited = Visited {
+        pairs: SmallVec::new(),
+        depth: 0,
+        is_infinite: false,
+    };
+    is_unsafe_assignment_worker(ty, receiver, sender_node.into(), &mut visited)
+}
+
+struct Visited<'a> {
+    pairs: SmallVec<[(Type<'a>, Type<'a>); 8]>,
+    depth: u32,
+    /// True if a type turned out to be infinite. Nothing else is compared then.
+    is_infinite: bool,
 }
 
 fn is_unsafe_assignment_worker<'a>(
     ty: Type<'a>,
     receiver: Type<'a>,
     sender_node: Option<Expr<'a>>,
-    visited: &mut SmallVec<[(Type<'a>, Type<'a>); 8]>,
+    visited: &mut Visited<'a>,
 ) -> Option<UnsafeAssignment<'a>> {
     if is_type_any_type(ty) {
         // Allow assignment of any ==> unknown.
@@ -49,16 +61,14 @@ fn is_unsafe_assignment_worker<'a>(
         true => it.is_non_deferred_type_reference(),
         false => is_type_reference(it),
     };
-    if !has_room_on_the_stack()
-        || !compares_type_arguments(ty)
-        || !compares_type_arguments(receiver)
-    {
+    visited.is_infinite |= visited.depth == MAX_TYPE_DEPTH;
+    if visited.is_infinite || !compares_type_arguments(ty) || !compares_type_arguments(receiver) {
         return None;
     }
-    if visited.contains(&(ty, receiver)) {
+    if visited.pairs.contains(&(ty, receiver)) {
         return None;
     }
-    visited.push((ty, receiver));
+    visited.pairs.push((ty, receiver));
 
     // References to different types are assumed to be safe, since their type arguments don't have to correspond.
     if !have_same_target(ty, receiver) {
@@ -72,7 +82,10 @@ fn is_unsafe_assignment_worker<'a>(
         let Some(receiver_arg) = receiver_type_arguments.get(i) else {
             break;
         };
-        if is_unsafe_assignment_worker(arg, receiver_arg, sender_node, visited).is_some() {
+        visited.depth += 1;
+        let found = is_unsafe_assignment_worker(arg, receiver_arg, sender_node, visited);
+        visited.depth -= 1;
+        if found.is_some() {
             return Some(UnsafeAssignment {
                 receiver,
                 sender: ty,

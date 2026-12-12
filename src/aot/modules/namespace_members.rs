@@ -54,6 +54,12 @@ impl StandsFor {
     }
 }
 
+struct FunctionCalled {
+    file: FileId,
+    function: FnId,
+    library: Option<ModuleRef>,
+}
+
 impl FileBinder<'_, '_> {
     pub(super) fn bind_namespace_members(&mut self) {
         let mut roots = self.collect_imported_roots();
@@ -476,7 +482,8 @@ impl FileBinder<'_, '_> {
         if (self.context.is_required_by_star)(self.file, call) {
             return self.imports.unread_sites.push((call, false));
         }
-        if let Some(symbol) = self.find_holder_of_marked_module(call, answer) {
+        if let Some((symbol, library)) = self.find_holder_of_marked_module(call, answer) {
+            self.imports.libraries_relied_on.extend(library);
             self.imports.unread_sites.push((call, false));
             return add_holder(roots, holders, symbol, call, view, answer, None);
         }
@@ -551,7 +558,7 @@ impl FileBinder<'_, '_> {
         &self,
         required: ExprId,
         answer: StandsFor,
-    ) -> Option<SymbolId> {
+    ) -> Option<(SymbolId, Option<ModuleRef>)> {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         let operand = find_outermost_type_assertion(hir, bound, required);
         let written = parent_expression(bound, operand)?;
@@ -574,26 +581,28 @@ impl FileBinder<'_, '_> {
                 Helper::ImportStar | Helper::ImportDefault
             )
         });
-        let returns_it = || {
-            self.find_function_called(call.callee)
-                .is_some_and(|(file, function)| {
-                    let (hir, bound) = (context.files.hir(file), context.files.bound(file));
-                    returns_marked_argument(hir, bound, function)
-                })
+        let library = match is_known {
+            true => None,
+            false => {
+                let called = self.find_function_called(call.callee)?;
+                let files = context.files;
+                let (hir, bound) = (files.hir(called.file), files.bound(called.file));
+                if !returns_marked_argument(hir, bound, called.function) {
+                    return None;
+                }
+                called.library
+            }
         };
-        if !is_known && !returns_it() {
-            return None;
-        }
         let Parent::VarInit(declaration) =
             bound.parent_of_expr(find_outermost_type_assertion(hir, bound, written))
         else {
             return None;
         };
-        self.find_holder_declared_by(declaration)
+        Some((self.find_holder_declared_by(declaration)?, library))
     }
 
     /// `help(...)` of a function of the file, and `library.help(...)` of one that a CommonJS file exports.
-    fn find_function_called(&self, callee: ExprId) -> Option<(FileId, FnId)> {
+    fn find_function_called(&self, callee: ExprId) -> Option<FunctionCalled> {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         let mut callee = hir.skip_type_assertions(callee);
         if let ExprKind::Binary {
@@ -617,7 +626,11 @@ impl FileBinder<'_, '_> {
         };
         let Some((library, MemberKey::Name(name))) = hir.member_key(callee) else {
             return match initializer_of(callee)? {
-                BindingInitializer::Function(function) => Some((self.file, function)),
+                BindingInitializer::Function(function) => Some(FunctionCalled {
+                    file: self.file,
+                    function,
+                    library: None,
+                }),
                 _ => None,
             };
         };
@@ -637,11 +650,17 @@ impl FileBinder<'_, '_> {
         if !is_loaded_first
             || may_answer_another_object
             || context.runs_tests
+            || context.libraries_used_whole.contains(&target)
             || may_be_stored_on_object(context, name)
         {
             return None;
         }
-        (context.find_function_exported)(target, name)
+        let (file, function) = (context.find_function_exported)(target, name)?;
+        Some(FunctionCalled {
+            file,
+            function,
+            library: Some(target),
+        })
     }
 
     fn bind_copy(

@@ -26,6 +26,11 @@ import { globAllSources } from "../../../scripts/glob-sources.ts";
 // A callee that works in place takes one pointer (`highway_bswap16`), or is
 // safe Rust over one slice (`bun_websocket::reader::unmask`). For an
 // overlapping copy inside one buffer use `copy_within`.
+//
+// The scan reads text, not types. It follows a pointer through one `let` in
+// the same block. It does not see a pointer that passes through a field, a
+// cast chain or another function, and it does not look at `buf[a..b]`: two
+// ranges of one buffer can be apart.
 
 const root = path.resolve(import.meta.dir, "..", "..", "..");
 const rustSources = globAllSources().rust.filter(p => p.endsWith(".rs"));
@@ -41,7 +46,19 @@ const tracked: Set<string> | null = (() => {
   return new Set(r.stdout.toString().split("\0").filter(Boolean));
 })();
 
-const MUT_PTR = /((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)\.as_mut_ptr\(\)/g;
+const RECEIVER = String.raw`((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)`;
+const MUT_PTR = new RegExp(String.raw`${RECEIVER}\.as_mut_ptr\(\)`, "g");
+// `let p = buf.as_mut_ptr();` or `let p = buf.as_ptr();`, with a type or one cast.
+const LET_PTR = new RegExp(
+  String.raw`\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=;]+)?=\s*${RECEIVER}\.as_(mut_)?ptr\(\)` +
+    String.raw`\s*(?:\.cast(?:::<[^>]*>)?\(\)\s*|as\s+\*(?:mut|const)\s+[\w:]+\s*)?;`,
+  "g",
+);
+
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// `name` as a whole path: not a field of something else, and not the start of a longer name.
+const whole = (name: string, flags = "") => new RegExp(String.raw`(?<![\w.])${escaped(name)}(?![\w(])`, flags);
+const pointerOf = (receiver: string, mutable: boolean) => whole(`${receiver}.as_${mutable ? "mut_" : ""}ptr()`);
 
 // The argument list that encloses the text at `at`: from its `(` to its `)`.
 function enclosingCall(source: string, at: number): string | null {
@@ -65,19 +82,43 @@ function enclosingCall(source: string, at: number): string | null {
   return null;
 }
 
+// The rest of the block that `at` is in.
+function restOfBlock(source: string, at: number): string {
+  let depth = 0;
+  for (let i = at; i < source.length; i++) {
+    const c = source[i];
+    if (c === "{") depth++;
+    else if (c === "}" && depth-- === 0) return source.slice(at, i);
+  }
+  return source.slice(at);
+}
+
 function offendersIn(source: string): string[] {
   // Drop full-line comments so that prose does not count.
   const stripped = source.replace(/^\s*\/\/.*$/gm, "");
-  const found: string[] = [];
+  const found = new Set<string>();
+  const check = (text: string, at: number, others: RegExp[]) => {
+    const call = enclosingCall(text, at);
+    if (call !== null && others.some(other => other.test(call))) found.add(call.replace(/\s+/g, " "));
+  };
+
+  // f(buf.as_mut_ptr(), buf.as_ptr())
   for (const match of stripped.matchAll(MUT_PTR)) {
-    const call = enclosingCall(stripped, match.index);
-    if (call === null) continue;
-    const receiver = match[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (new RegExp(`(?<![\\w.])${receiver}\\.as_ptr\\(\\)`).test(call)) {
-      found.push(call.replace(/\s+/g, " "));
-    }
+    check(stripped, match.index, [pointerOf(match[1], false)]);
   }
-  return found;
+
+  // let p = buf.as_mut_ptr(); f(p, buf.as_ptr())
+  for (const binding of stripped.matchAll(LET_PTR)) {
+    const [statement, name, receiver, mut] = binding;
+    const scope = restOfBlock(stripped, binding.index + statement.length);
+    // The other kind of pointer to the same buffer: direct, or through a `let` of its own.
+    const others = [pointerOf(receiver, !mut)];
+    for (const other of scope.matchAll(LET_PTR)) {
+      if (other[2] === receiver && !other[3] !== !mut) others.push(whole(other[1]));
+    }
+    for (const use of scope.matchAll(whole(name, "g"))) check(scope, use.index, others);
+  }
+  return [...found];
 }
 
 const offenders: string[] = [];
@@ -102,8 +143,13 @@ test("the scan finds the pattern it looks for", () => {
     offendersIn("unsafe {\n    f(\n        buf.as_mut_ptr(),\n        buf.as_ptr(),\n        buf.len(),\n    );\n}"),
   ).toEqual(["( buf.as_mut_ptr(), buf.as_ptr(), buf.len(), )"]);
   expect(offendersIn("g(self.out.as_ptr().add(1), self.out.as_mut_ptr(), n);")).toHaveLength(1);
+  expect(offendersIn("let p = buf.as_mut_ptr();\nf(p, buf.as_ptr());")).toEqual(["(p, buf.as_ptr())"]);
+  expect(offendersIn("let src = buf.as_ptr();\nlet dst: *mut u8 = buf.as_mut_ptr().cast();\nf(dst, src, n);")).toEqual([
+    "(dst, src, n)",
+  ]);
   expect(offendersIn("f(dst.as_mut_ptr(), src.as_ptr(), src.len());")).toEqual([]);
-  expect(offendersIn("let p = buf.as_mut_ptr();\nf(p, buf.as_ptr());")).toEqual([]);
+  expect(offendersIn("let p = buf.as_mut_ptr();\nf(p, p.add(1), buf.len());")).toEqual([]);
+  expect(offendersIn("{\n    let p = buf.as_mut_ptr();\n    g(p);\n}\nf(q, buf.as_ptr());")).toEqual([]);
 });
 
 test("no call takes as_mut_ptr() and as_ptr() of the same buffer", () => {

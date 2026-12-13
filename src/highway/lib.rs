@@ -1292,6 +1292,7 @@ pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_
     let output = &mut output[..input.len()];
 
     // SAFETY: mask is 4 bytes; input.ptr/len readable; output.ptr writable for input.len() bytes.
+    // The kernel needs `output` and `input` apart: a `&mut` and a `&` slice do not overlap.
     unsafe {
         highway_fill_with_skip_mask(
             mask.as_ptr(),

@@ -26,7 +26,7 @@ use vlq::{decode as decode_vlq, decode_assume_valid as decode_vlq_assume_valid};
 
 pub use line_offset_table::{LineOffsetTable, LineOffsetTableColumns};
 pub use mapping::Mapping;
-pub use parsed_source_map::{ParsedSourceMap, SourceContentPtr};
+pub use parsed_source_map::{AnySourceProvider, ParsedSourceMap, SourceContentPtr};
 
 // SAFETY: only `mappings` is not `Sync`, for its `MultiArrayList`. `&mapping::List` only reads it.
 unsafe impl Sync for ParsedSourceMap {}
@@ -325,39 +325,57 @@ unsafe extern "C" {
     // bytes of it), so `&SourceProviderMap` carries no `readonly`/`noalias` —
     // the foreign side owns all state behind the handle and may mutate it. The
     // only param is that handle reference, so this is a `safe fn`.
-    safe fn ZigSourceProvider__getSourceSlice(this: &SourceProviderMap)
-    -> bun_core::StringView<'_>;
+    safe fn ZigSourceProvider__getSource(this: &SourceProviderMap) -> bun_core::String;
 }
 
-impl SourceProviderMap {
-    /// `Bun::toStringView` — a view into the provider's source.
-    pub(crate) fn get_source_slice(&self) -> bun_core::StringView<'_> {
-        ZigSourceProvider__getSourceSlice(self)
+/// What a [`SourceProviderMap`] is read from. With `Thread`s, one can look for a position in a file while another destroys
+/// the provider, so this owns its text and never dereferences it.
+#[derive(Clone)]
+pub struct BundledSource {
+    provider: *const SourceProviderMap,
+    text: bun_core::String,
+}
+
+// SAFETY: `provider` is only compared, and the references to a string are counted atomically.
+unsafe impl Send for BundledSource {}
+// SAFETY: as above. Nothing changes the text of a provider.
+unsafe impl Sync for BundledSource {}
+
+impl BundledSource {
+    pub fn new(provider: &SourceProviderMap) -> BundledSource {
+        BundledSource {
+            provider,
+            text: ZigSourceProvider__getSource(provider),
+        }
     }
 
-    pub(crate) fn to_source_content_ptr(&self) -> SourceContentPtr {
-        SourceContentPtr::from_source_provider::<Self>(self)
+    pub(crate) fn provider(&self) -> *const SourceProviderMap {
+        self.provider
+    }
+
+    pub(crate) fn has_text_of(&self, other: &BundledSource) -> bool {
+        core::ptr::eq(self.text.byte_slice(), other.text.byte_slice())
     }
 }
 
-impl SourceProvider for SourceProviderMap {
+impl SourceProvider for BundledSource {
     fn get_source_slice(&self) -> bun_core::StringView<'_> {
-        SourceProviderMap::get_source_slice(self)
+        bun_core::StringView::new(&self.text)
     }
     fn to_source_content_ptr(&self) -> SourceContentPtr {
-        SourceProviderMap::to_source_content_ptr(self)
+        SourceContentPtr::new(AnySourceProvider::Bundled(self.clone()))
     }
 }
 
 // ── SourceProvider trait + get_source_map_impl ─────────────────────────────
 
-/// Abstraction over the JSC-runtime provider ([`SourceProviderMap`]) and the
+/// Abstraction over the JSC-runtime provider ([`BundledSource`]) and the
 /// externally-implemented providers that higher tiers pack into a
 /// [`SourceContentPtr`] via `from_source_provider` — a trait with
 /// default-`None` optional capabilities so each provider only overrides what
 /// it actually has.
 pub trait SourceProvider {
-    /// `Bun::toStringView`: a `StringView` into the provider's source.
+    /// The provider's source.
     fn get_source_slice(&self) -> bun_core::StringView<'_>;
     fn to_source_content_ptr(&self) -> SourceContentPtr;
 
@@ -416,8 +434,6 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
         if load_hint != SourceMapLoadHint::IsExternalMap {
             'try_inline: {
                 let source = provider.get_source_slice();
-                debug_assert!(source.tag() == bun_core::Tag::EncodedSlice);
-
                 let maybe_found_url = if source.is_8bit() {
                     find_source_mapping_url_u8(source.latin1())
                 } else {

@@ -55,7 +55,6 @@ mod parallel_vecs;
 mod param_wider_than_callers;
 mod pointer_origin;
 pub mod protocol;
-mod reimplemented_helper;
 mod return_wider_than_body;
 mod runtime_typestate;
 mod safe_fn_returns_shared_mut;
@@ -114,9 +113,6 @@ pub struct MordantConfig {
     pub validator_resource_errors: Vec<String>,
     /// `wildcard_over_own_enum` stays silent above this many variants.
     pub wildcard_over_own_enum_max_variants: usize = 12,
-    /// Expression nodes below which `reimplemented_helper` does not compare
-    /// a body, so one-line accessors and constructors never pair up.
-    pub reimplemented_helper_min_nodes: usize = 12,
     /// Ratchet file name, resolved upward from each crate's manifest dir. Runs
     /// suppress up to the recorded count per (lint, file) and surface only new
     /// findings. Regenerate with `MORDANT_BASELINE_WRITE=1`.
@@ -352,9 +348,6 @@ fn register(
     r.add(true, || ArgNamedLikeOtherParam);
     r.add(true, move || CastBypassesFrom::new(config));
     r.add(true, same_match_twice::SameMatchTwice::default);
-    r.add(true, move || {
-        reimplemented_helper::ReimplementedHelper::new(config)
-    });
     r.add(true, ErrorCollapsedToBool::default);
     r.add(true, NarrowedTwoWays::default);
     r.add(true, || IndexOfOtherKind);
@@ -506,7 +499,6 @@ fn unknown_names(disabled: &[String], known: &[String]) -> Vec<String> {
 fn config_default_thresholds_match_docs() {
     let c = MordantConfig::default();
     assert_eq!(c.wildcard_over_own_enum_max_variants, 12);
-    assert_eq!(c.reimplemented_helper_min_nodes, 12);
     assert!(!c.stale_safety_comment_enabled);
     assert!(!c.unchecked_input_len_enabled);
     assert!(!c.parallel_params_enabled);
@@ -663,9 +655,10 @@ fn disabled_expands_a_group_to_its_members() {
             disabled,
             [
                 "same_match_twice",
-                "reimplemented_helper",
                 "const_param_copies_code",
+                "duplicate_body",
                 "generic_body_not_generic",
+                "reimplemented_helper",
                 "group:nope"
             ]
         );

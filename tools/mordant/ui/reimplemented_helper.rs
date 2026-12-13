@@ -44,7 +44,7 @@ impl Row {
         self.cells.iter().sum::<u32>() + self.pad * 2 + 1
     }
 
-    // Fine: too small to compare (under `reimplemented-helper-min-nodes`).
+    // Fine: too small to compare (under `reimplemented-helper-min-statements`).
     pub fn pad(&self) -> u32 {
         self.pad
     }
@@ -142,19 +142,84 @@ pub fn walk_far<T: Far>(t: &T, from: u32, budget: u32) -> u32 {
     from.saturating_add(hop.saturating_mul(budget)) / hop + 1
 }
 
-// Quiet: closures are never compared structurally, so two bodies built
-// around one never pair up even when they are copies.
 pub fn doubled_evens(xs: &[u32]) -> Vec<u32> {
     xs.iter().filter(|x| **x % 2 == 0).map(|x| x * 2).collect()
 }
 
-// Quiet: the copy of `doubled_evens`.
+// Flagged: the copy of `doubled_evens`, closures included.
 pub fn twice_the_evens(values: &[u32]) -> Vec<u32> {
     values
         .iter()
         .filter(|v| **v % 2 == 0)
         .map(|v| v * 2)
         .collect()
+}
+
+// Fine: the second closure differs.
+pub fn tripled_evens(xs: &[u32]) -> Vec<u32> {
+    xs.iter().filter(|x| **x % 2 == 0).map(|x| x * 3).collect()
+}
+
+mod first {
+    pub enum Indent {
+        None,
+        Spaces(u32),
+    }
+
+    pub fn indent(width: u32, limit: u32) -> Indent {
+        if width == 0 || limit == 0 { Indent::None } else { Indent::Spaces(width.min(limit) + 1) }
+    }
+}
+
+mod second {
+    pub enum Indent {
+        None,
+        Spaces(u32),
+    }
+
+    // Flagged: the type is a copy too.
+    pub fn indent(width: u32, limit: u32) -> Indent {
+        if width == 0 || limit == 0 { Indent::None } else { Indent::Spaces(width.min(limit) + 1) }
+    }
+}
+
+mod third {
+    pub enum Indent {
+        None,
+        Spaces(u32),
+        Tab,
+    }
+
+    // Fine: another type of the same name.
+    pub fn indent(width: u32, limit: u32) -> Indent {
+        if width == 0 || limit == 0 { Indent::None } else { Indent::Spaces(width.min(limit) + 1) }
+    }
+}
+
+const READ_LIMIT: u32 = 64;
+const WRITE_LIMIT: u32 = 64;
+
+pub fn read_size(wanted: u32, used: u32) -> u32 {
+    wanted.saturating_sub(used).min(READ_LIMIT) / 8 * 8 + used % 8
+}
+
+// Fine: another constant, though it has the same value.
+pub fn write_size(wanted: u32, used: u32) -> u32 {
+    wanted.saturating_sub(used).min(WRITE_LIMIT) / 8 * 8 + used % 8
+}
+
+pub fn depth(n: u32) -> u32 {
+    if n < 2 { n } else { depth(n / 2) + n % 2 + 1 }
+}
+
+// Flagged: each of the two calls itself.
+pub fn height(n: u32) -> u32 {
+    if n < 2 { n } else { height(n / 2) + n % 2 + 1 }
+}
+
+// Flagged: the trait needs the other one.
+pub fn widen(row: &Row, from: u32, to: u32) -> u32 {
+    row.remap(from.min(to), to.max(from)) + row.cells.len() as u32
 }
 
 fn main() {}

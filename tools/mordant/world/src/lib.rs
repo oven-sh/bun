@@ -19,6 +19,7 @@ pub mod flow;
 pub mod ir;
 mod lints;
 mod may_call;
+mod outline;
 mod patterns;
 pub mod print;
 pub mod reentry;

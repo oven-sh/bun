@@ -5,6 +5,7 @@ mod bool_tags_result;
 mod bools;
 mod const_param_copies_code;
 mod derived_constant;
+mod duplicate_body;
 mod enum_collapsed_to_bool;
 mod generic_body_not_generic;
 mod impossible_state;
@@ -53,6 +54,10 @@ config! {
     copied_code_min_statements: Option<u64>,
     /// Macros and functions that do nothing in an optimized build.
     debug_only_code: Patterns,
+    /// MIR statements below which `reimplemented_helper` does not compare a function.
+    reimplemented_helper_min_statements: Option<usize>,
+    /// The bytes of source that copies have to add for `duplicate_body` to report them.
+    duplicate_body_min_bytes: Option<usize>,
 }
 
 impl Config {
@@ -73,11 +78,13 @@ pub const LINTS: &[Lint] = &[
     bool_tags_result::LINT,
     const_param_copies_code::LINT,
     impossible_state::DERIVED_FIELD,
+    duplicate_body::DUPLICATE_BODY,
     enum_collapsed_to_bool::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
     generic_body_not_generic::LINT,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
+    duplicate_body::REIMPLEMENTED_HELPER,
 ];
 
 /// The analyses that report for a lint that is on.
@@ -111,6 +118,13 @@ pub(crate) fn passes<'a>(
     add(
         &[generic_body_not_generic::LINT],
         Box::new(generic_body_not_generic::GenericBodyNotGeneric { min, debug_only }),
+    );
+    add(
+        duplicate_body::LINTS,
+        Box::new(duplicate_body::DuplicateBody {
+            config,
+            seen: Default::default(),
+        }),
     );
     passes
 }

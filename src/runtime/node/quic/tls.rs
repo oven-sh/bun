@@ -197,23 +197,36 @@ impl TlsConfig {
     }
 }
 
-pub(super) fn early_data_info(ssl: &ssl::SSL) -> (bool, bool) {
+/// RFC 8446 §2.3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EarlyData {
+    NotAttempted,
+    Rejected,
+    Accepted,
+}
+
+pub(super) fn early_data_info(ssl: &ssl::SSL) -> EarlyData {
     const SSL_EARLY_DATA_UNKNOWN: c_int = 0;
     const SSL_EARLY_DATA_DISABLED: c_int = 1;
     const SSL_EARLY_DATA_NO_SESSION_OFFERED: c_int = 5;
-    let accepted = ssl::SSL_early_data_accepted(ssl) != 0;
-    let reason = ssl::SSL_get_early_data_reason(ssl);
-    let attempted = accepted
-        || !matches!(
-            reason,
-            SSL_EARLY_DATA_UNKNOWN | SSL_EARLY_DATA_DISABLED | SSL_EARLY_DATA_NO_SESSION_OFFERED
-        );
-    (attempted, accepted)
+    if ssl::SSL_early_data_accepted(ssl) != 0 {
+        return EarlyData::Accepted;
+    }
+    match ssl::SSL_get_early_data_reason(ssl) {
+        SSL_EARLY_DATA_UNKNOWN | SSL_EARLY_DATA_DISABLED | SSL_EARLY_DATA_NO_SESSION_OFFERED => {
+            EarlyData::NotAttempted
+        }
+        _ => EarlyData::Rejected,
+    }
 }
 
 /// lsquic borrows the raw pointer; this struct owns it.
 pub(super) struct TlsContext {
     ctx: ssl::OwnedSslCtx,
+    side: Side,
+}
+
+enum Side {
     /// Keep the wire-format ALPN alive at a stable heap address: BoringSSL
     /// stores the `arg` pointer we pass to `SSL_CTX_set_alpn_select_cb` and
     /// the callback dereferences it on every ClientHello.
@@ -221,9 +234,9 @@ pub(super) struct TlsContext {
         clippy::box_collection,
         reason = "BoringSSL keeps the `arg` pointer (this Vec's header address) across ClientHellos, so the Vec must not move; the Box pins it"
     )]
-    _alpn: Option<Box<Vec<u8>>>,
-    /// A client's. Its tickets carry it.
-    session_id_context: Option<[u8; 32]>,
+    Server { _alpn: Option<Box<Vec<u8>>> },
+    /// Its tickets carry it.
+    Client { session_id_context: [u8; 32] },
 }
 
 /// A resumed handshake checks no certificate, so this covers all that decides which server is accepted.
@@ -331,11 +344,17 @@ impl TlsContext {
             ssl_max_version: ssl::TLS1_3_VERSION.into(),
             ..Default::default()
         };
-        let session_id_context =
-            (config.role == TlsRole::Client).then(|| client_session_id_context(&options, config));
-        let built = match &session_id_context {
-            Some(id) => options.create_ssl_context_with_digest(id, &mut err),
-            None => options.create_ssl_context(&mut err),
+        let side = match config.role {
+            TlsRole::Server => Side::Server { _alpn: None },
+            TlsRole::Client => Side::Client {
+                session_id_context: client_session_id_context(&options, config),
+            },
+        };
+        let built = match &side {
+            Side::Server { .. } => options.create_ssl_context(&mut err),
+            Side::Client { session_id_context } => {
+                options.create_ssl_context_with_digest(session_id_context, &mut err)
+            }
         };
         let Some(owned) = built else {
             // SAFETY: the options name no file, so it is no system error, and the other reasons are static.
@@ -346,11 +365,7 @@ impl TlsContext {
             return Err(core::str::from_utf8(reason).unwrap_or_default());
         };
         let ctx = owned.as_ptr();
-        let mut this = TlsContext {
-            ctx: owned,
-            _alpn: None,
-            session_id_context,
-        };
+        let mut this = TlsContext { ctx: owned, side };
         // SAFETY: `ctx` is live and nothing else has it yet. The pointers it's given are NUL-terminated or come with a length.
         unsafe {
             if let Some(policy) = config.ciphers.as_deref().and_then(tls13_policy_for_ciphers) {
@@ -388,7 +403,7 @@ impl TlsContext {
                         Some(alpn_select_cb),
                         (&raw const *alpn).cast_mut().cast(),
                     );
-                    this._alpn = Some(alpn);
+                    this.side = Side::Server { _alpn: Some(alpn) };
                 }
             } else {
                 if !config.alpn.is_empty()
@@ -448,9 +463,12 @@ impl TlsContext {
             .get(..len as usize)
             .and_then(ssl::OwnedSslSession::from_der);
         ssl::ERR_clear_error();
-        session
-            .zip(self.session_id_context)
-            .is_some_and(|(session, id)| session.id_context() == id)
+        match &self.side {
+            Side::Server { .. } => false,
+            Side::Client { session_id_context } => {
+                session.is_some_and(|session| session.id_context() == session_id_context)
+            }
+        }
     }
 }
 

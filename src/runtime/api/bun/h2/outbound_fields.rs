@@ -117,15 +117,19 @@ enum Pass {
     All,
 }
 
+pub(crate) struct Staging<'a> {
+    pub block: &'a mut HeaderFields,
+    /// An object whose keys are the lowercase names that are never indexed.
+    pub sensitive: JSValue,
+}
+
 struct Walk<'a> {
     global: &'a JSGlobalObject,
-    /// An object whose keys are the lowercase names that are never indexed.
-    sensitive: JSValue,
     role: BlockRole,
     strict_single_value: bool,
     seen_single_value: [bool; SINGLE_VALUE_HEADERS_LEN],
     name_buffer: [u8; MAX_NAME_LEN],
-    block: Option<&'a mut HeaderFields>,
+    staging: Option<Staging<'a>>,
 }
 
 pub(super) fn takes_one_value(lowercase_name: &[u8]) -> bool {
@@ -190,13 +194,13 @@ impl Walk<'_> {
             self.seen_single_value[slot] = true;
         }
         // Validation stops here, before a value's toString() runs.
-        let Some(block) = self.block.as_deref_mut() else {
+        let Some(Staging { block, sensitive }) = &mut self.staging else {
             return Ok(());
         };
 
         // A property lookup by an index-like name asserts, and such a name is never sensitive.
         let never_index = !lowered.iter().all(u8::is_ascii_digit)
-            && self.sensitive.get_truthy(global, lowered)?.is_some();
+            && sensitive.get_truthy(global, lowered)?.is_some();
         let mut push = |item: JSValue| -> JsResult<()> {
             let view = item.to_js_string_view(global)?;
             let value = header_value_bytes(&view);
@@ -224,23 +228,21 @@ impl Walk<'_> {
     }
 }
 
-/// Stages the fields of `headers`, an object or a flat `[name, value, ...]` array, pseudo-headers first. Without a `block` it only checks the names.
+/// Stages the fields of `headers`, an object or a flat `[name, value, ...]` array, pseudo-headers first. Without `staging` it only checks the names.
 pub(crate) fn collect_fields(
     global: &JSGlobalObject,
     headers: JSValue,
-    sensitive: JSValue,
     role: BlockRole,
     strict_single_value: bool,
-    block: Option<&mut HeaderFields>,
+    staging: Option<Staging<'_>>,
 ) -> JsResult<()> {
     let mut walk = Walk {
         global,
-        sensitive,
         role,
         strict_single_value,
         seen_single_value: [false; SINGLE_VALUE_HEADERS_LEN],
         name_buffer: [0; MAX_NAME_LEN],
-        block,
+        staging,
     };
     let passes: &[Pass] = if role == BlockRole::Trailers {
         &[Pass::All]

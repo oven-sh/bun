@@ -207,7 +207,7 @@ impl ReadableStream {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
                 // it should be lazy, file shouldn't have opened yet.
-                debug_assert!(!blobby.started.get());
+                debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
                 webcore::blob::Any::Blob(blob)
             }
             Source::Bytes(bytes) => {

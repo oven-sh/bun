@@ -31,6 +31,13 @@ pub use x509::*;
 
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
+/// Which side of the TLS handshake a socket takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TlsRole {
+    Client,
+    Server,
+}
+
 /// Fill `buf` with cryptographically-secure random bytes via BoringSSL `RAND_bytes`.
 ///
 /// BoringSSL's `RAND_bytes` is a thread-local AES-CTR DRBG seeded once from the

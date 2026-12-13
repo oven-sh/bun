@@ -277,6 +277,11 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         auto* exception = exceptionPtr.get();
 
         if (exception) [[unlikely]] {
+            // call() has cleared the termination, which the script that emits has yet to unwind with.
+            if (JSC::threadsEnabled() && vm.entryScope && vm.isTerminationException(exception) && WebCore::clientData(vm)->isStoppingOrStopped(vm)) {
+                vm.notifyNeedTermination();
+                break;
+            }
             auto errorIdentifier = vm.propertyNames->error;
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {

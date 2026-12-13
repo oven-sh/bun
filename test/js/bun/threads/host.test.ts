@@ -539,6 +539,50 @@ describe.each([
     }
   }
 
+  for (const [event, emit] of [
+    ["x", `process.emit("x")`],
+    ["newListener", `process.on("x", fail)`],
+    ["uncaughtException", "reportError(1)"],
+  ]) {
+    prints(
+      `process.exit() in a thread while the main thread is in a listener of process: ${event}`,
+      `${logsExit}
+       new Thread(() => (isReady.wait(), process.exit(3)));
+       process.on("${event}", () => (isReady.open(), gate().wait()));
+       ${emit};
+       process.exitCode = 0;`,
+      ["exit 3"],
+      { env, exitCode: 3 },
+    );
+  }
+
+  check(
+    "a timeout of node:vm in a listener of process does not hide an error",
+    `${logsExit}
+     let didSpin = false;
+     process.on("uncaughtExceptionMonitor", () => { for (didSpin = true; ; ); }).on("x", fail);
+     for (let timeout = 20; !didSpin; timeout *= 2)
+       try { require("node:vm").runInThisContext("process.emit('x')", { timeout }); } catch {}`,
+    failed(["exit 1"]),
+    { env: { ...env } },
+  );
+
+  for (const [order, steps] of [
+    ["before", "failToo(), process.exitCode = 0"],
+    ["after", "process.exitCode = 0, failToo()"],
+  ]) {
+    check(
+      `a failed thread's reset of the code covers another thread's error ${order} it`,
+      `${logsExit}
+       const error = Object.defineProperty(new Error(), "message", { get: () => (isReady.open(), gate().wait()) });
+       const failToo = () => (new Thread(() => void setTimeout(() => { throw error; })), isReady.wait());
+       process.on("exit", () => (${steps}));
+       new Thread(() => void setTimeout(fail));`,
+      failed(["exit 1"], 0),
+      { env },
+    );
+  }
+
   for (const [who, reset, exitCode] of [
     ["its own listener can", "process.exitCode = 0", 0],
     ["another thread cannot", "new Thread(() => (process.exitCode = 0)).join()", 1],
@@ -715,6 +759,30 @@ describe("Workers", () => {
   );
 
   prints("terminate()", parent, ["exit 1"], worker(`${busyThreads} parentPort.postMessage("terminate");`));
+
+  for (const [name, source, code] of [
+    [
+      "terminate() while a thread is",
+      `new Thread(emit, block); entered.wait(); parentPort.postMessage("terminate")`,
+      1,
+    ],
+    ["process.exit() of a thread while the Worker is", "new Thread(() => (entered.wait(), exit())); emit(block)", 9],
+    ["process.exit() of a thread that is", "new Thread(emit, exit)", 9],
+  ]) {
+    prints(
+      `${name} in a listener of process`,
+      `${parent} worker.on("exit", () => console.log(wentOn[0]));
+       const wentOn = new Int8Array(new SharedArrayBuffer(1));
+       worker.postMessage(wentOn);`,
+      [`exit ${code}`, "0"],
+      worker(`${gate}
+              parentPort.once("message", wentOn => {
+                const entered = gate(), block = () => (entered.open(), gate().wait()), exit = () => process.exit(9);
+                const emit = listener => { for (process.on("x", listener); ; wentOn[0] = 1) process.emit("x"); };
+                ${source};
+              });`),
+    );
+  }
 
   prints(
     "terminate() during join()",

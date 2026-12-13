@@ -1,5 +1,5 @@
 import { shellInternals } from "bun:internal-for-testing";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { createTestBuilder, redirect } from "./util";
 const { parse } = shellInternals;
 const TestBuilder = createTestBuilder(import.meta.path);
@@ -1105,7 +1105,7 @@ describe("parse shell invalid input", () => {
         `
         const { parse } = require("bun:internal-for-testing").shellInternals;
         try {
-          parse\`\${{ raw: Buffer.alloc(200_000 * 5, "a && ").toString() + "a" }}\`;
+          parse\`\${{ raw: Buffer.alloc(${isDebug || isASAN ? 200_000 : 1_000_000} * 5, "a && ").toString() + "a" }}\`;
           console.log("printed");
         } catch (e) {
           console.log(e.name);

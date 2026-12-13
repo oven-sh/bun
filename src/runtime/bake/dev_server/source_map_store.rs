@@ -129,42 +129,18 @@ impl Entry {
                     } else {
                         path // invalid but must not crash
                     };
-                    match Self::encode_source_map_path(side, unc_path, &mut source_map_strings) {
-                        Ok(()) => {}
-                        Err(EncodeSourceMapPathError::IncompleteUTF8) => {
-                            panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                        }
-                        Err(EncodeSourceMapPathError::OutOfMemory) => {
-                            return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                        }
-                    }
+                    Self::encode_source_map_path(side, unc_path, &mut source_map_strings)?;
                 } else {
                     // posix paths always start with '/'
                     // -> file:///path/to/file.js
                     // windows drive letter paths have the extra slash added
                     // -> file:///C:/path/to/file.js
-                    match Self::encode_source_map_path(side, path, &mut source_map_strings) {
-                        Ok(()) => {}
-                        Err(EncodeSourceMapPathError::IncompleteUTF8) => {
-                            panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                        }
-                        Err(EncodeSourceMapPathError::OutOfMemory) => {
-                            return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                        }
-                    }
+                    Self::encode_source_map_path(side, path, &mut source_map_strings)?;
                 }
                 source_map_strings.extend_from_slice(b"\"");
             } else {
                 source_map_strings.extend_from_slice(b"\"bun://");
-                match bun_core::percent_encode_write(path, &mut source_map_strings) {
-                    Ok(()) => {}
-                    Err(bun_core::PercentEncodeError::IncompleteUTF8) => {
-                        panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                    }
-                    Err(bun_core::PercentEncodeError::OutOfMemory) => {
-                        return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                    }
-                }
+                bun_core::percent_encode_write(path, &mut source_map_strings);
                 source_map_strings.extend_from_slice(b"\"");
             }
         }
@@ -214,8 +190,8 @@ impl Entry {
     ) -> Result<(), EncodeSourceMapPathError> {
         // On the client, percent encode everything so it works in the browser
         if side == Side::Client {
-            return bun_core::percent_encode_write(utf8_input, out)
-                .map_err(EncodeSourceMapPathError::from);
+            bun_core::percent_encode_write(utf8_input, out);
+            return Ok(());
         }
         bun_js_printer::write_pre_quoted_string::<
             _,
@@ -312,14 +288,10 @@ impl Entry {
 #[derive(Debug)]
 pub(crate) enum EncodeSourceMapPathError {
     OutOfMemory,
-    IncompleteUTF8,
 }
-impl From<bun_core::PercentEncodeError> for EncodeSourceMapPathError {
-    fn from(e: bun_core::PercentEncodeError) -> Self {
-        match e {
-            bun_core::PercentEncodeError::IncompleteUTF8 => Self::IncompleteUTF8,
-            bun_core::PercentEncodeError::OutOfMemory => Self::OutOfMemory,
-        }
+impl From<EncodeSourceMapPathError> for crate::Error {
+    fn from(EncodeSourceMapPathError::OutOfMemory: EncodeSourceMapPathError) -> Self {
+        Self::Alloc(bun_alloc::AllocError)
     }
 }
 

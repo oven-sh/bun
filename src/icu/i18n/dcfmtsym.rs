@@ -17,6 +17,7 @@ use crate::common::uresimp::*;
 use crate::common::utf16;
 use crate::common::utypes::*;
 use crate::i18n::measunit::{CurrencyCode, NO_CURRENCY};
+use crate::i18n::number_modifiers::Affix;
 use crate::i18n::numsys::{LATN, Name, NumberingSystem};
 
 #[derive(Clone, Copy)]
@@ -335,11 +336,11 @@ impl DecimalFormatSymbols {
         (self.zero_of_consecutive_digits()).filter(|&zero| zero <= u16::MAX - 9)
     }
 
-    pub(crate) fn currency_spacing(&self, before_currency: bool) -> &Spacing {
-        if before_currency {
-            &self.before_currency
-        } else {
-            &self.after_currency
+    /// Returns the spacing between the number and a currency symbol in `affix`.
+    pub(crate) fn currency_spacing(&self, affix: Affix) -> &Spacing {
+        match affix {
+            Affix::Prefix => &self.after_currency,
+            Affix::Suffix => &self.before_currency,
         }
     }
 

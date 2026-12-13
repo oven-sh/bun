@@ -7,12 +7,21 @@ use crate::common::unistr::{UStr, strip_prefix_str};
 use crate::common::utf16::from_latin1;
 use crate::common::utypes::*;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum StyleType {
     Choice,
     /// Also "selectordinal"
-    Plural,
-    Select,
+    Plural {
+        has_other: bool,
+    },
+    Select {
+        has_other: bool,
+    },
+}
+
+impl StyleType {
+    const PLURAL: Self = Self::Plural { has_other: false };
+    const SELECT: Self = Self::Select { has_other: false };
 }
 
 /// `nested` is the number of following parts that the part contains.
@@ -215,7 +224,6 @@ struct Style {
     /// Index of the `MsgStart` part of the current message.
     msg_start: usize,
     is_empty: bool,
-    has_other: bool,
 }
 
 impl Style {
@@ -225,7 +233,6 @@ impl Style {
             arg,
             msg_start: 0,
             is_empty: true,
-            has_other: false,
         }
     }
 }
@@ -249,15 +256,11 @@ impl Parser<'_> {
     /// The unfinished styles are in a `Vec`, so that nesting takes no stack.
     fn parse(&mut self) -> Result<(), UErrorCode> {
         let (mut styles, mut index) = (Vec::new(), 0);
-        try_push(&mut styles, Style::new(StyleType::Plural, None))?;
+        try_push(&mut styles, Style::new(StyleType::PLURAL, None))?;
         loop {
             let nesting_level = styles.len();
             let style = styles.last_mut().ok_or(U_INTERNAL_PROGRAM_ERROR)?;
-            let next = match style.style_type {
-                StyleType::Choice => self.parse_choice(style, index)?,
-                _ => self.parse_plural_or_select(style, index)?,
-            };
-            match next {
+            match self.parse_style(style, index)? {
                 StyleStep::Message(start) => {
                     check(nesting_level <= MAX_NESTED_LEVELS)?;
                     (style.msg_start, style.is_empty) = (self.parts.len(), false);
@@ -283,8 +286,8 @@ impl Parser<'_> {
     ) -> Result<usize, UErrorCode> {
         let parent = styles.last().ok_or(U_INTERNAL_PROGRAM_ERROR)?;
         let msg_start = parent.msg_start;
-        let in_choice = parent.style_type == StyleType::Choice;
-        let in_plural = parent.style_type == StyleType::Plural;
+        let in_choice = matches!(parent.style_type, StyleType::Choice);
+        let in_plural = matches!(parent.style_type, StyleType::Plural { .. });
         while let Some(&unit) = self.text.get(index) {
             index += 1;
             if unit == APOS {
@@ -405,18 +408,22 @@ impl Parser<'_> {
         Ok(StyleStep::Message(index + 1))
     }
 
-    /// Parses up to the next message. `index` is the start of the style, or follows the '}' of a message.
-    fn parse_plural_or_select(
+    /// Parses up to the next message. `index` is the start of the style, or where `parse_message` has stopped.
+    fn parse_style(
         &mut self,
         style: &mut Style,
         mut index: usize,
     ) -> Result<StyleStep, UErrorCode> {
-        let is_plural = style.style_type == StyleType::Plural;
+        let is_plural = matches!(style.style_type, StyleType::Plural { .. });
+        let has_other = match &mut style.style_type {
+            StyleType::Choice => return self.parse_choice(style, index),
+            StyleType::Plural { has_other } | StyleType::Select { has_other } => has_other,
+        };
         loop {
             let selector_index = self.skip_white_space(index);
             let rest = self.text.slice(selector_index..);
             if let [] | [RIGHT_CURLY_BRACE, ..] = rest {
-                check(rest.is_empty() == style.arg.is_none() && style.has_other)?;
+                check(rest.is_empty() == style.arg.is_none() && *has_other)?;
                 return Ok(StyleStep::End(selector_index));
             }
             if is_plural && strip_prefix_str(rest, "offset:").is_some() {
@@ -439,7 +446,7 @@ impl Parser<'_> {
             if is_explicit {
                 self.parse_double(start, index, false)?;
             }
-            style.has_other |= self.text.slice(selector_index..index) == OTHER;
+            *has_other |= self.text.slice(selector_index..index) == OTHER;
             index = self.skip_white_space(index);
             check(self.text.char_at(index) == LEFT_CURLY_BRACE)?;
             return Ok(StyleStep::Message(index + 1));
@@ -514,9 +521,9 @@ fn is_name_or_number(name: &[u16]) -> bool {
 fn style_type_of(name: &[u16]) -> Option<StyleType> {
     const TYPES: [(&[u8], StyleType); 4] = [
         (b"choice", StyleType::Choice),
-        (b"plural", StyleType::Plural),
-        (b"select", StyleType::Select),
-        (b"selectordinal", StyleType::Plural),
+        (b"plural", StyleType::PLURAL),
+        (b"select", StyleType::SELECT),
+        (b"selectordinal", StyleType::PLURAL),
     ];
     let is_name = |letters: &[u8]| {
         (name.iter().map(|unit| unit | 0x20)).eq(letters.iter().map(|&letter| u16::from(letter)))

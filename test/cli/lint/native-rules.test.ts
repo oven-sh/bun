@@ -2025,4 +2025,20 @@ describe.concurrent("ESLint and oxlint configs keep their own behavior", () => {
     expect(stdout).toContain("[Error/unicorn(no-null)]");
     expect(exitCode).toBe(1);
   });
+
+  test("with an oxlint config, no-dupe-else-if lists the last branch that one test covers first", async () => {
+    const { stdout, exitCode } = await lint(
+      {
+        "a.js": "if (a || b) {x} else if (a) {y} else if (b) {z}\n",
+        ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-dupe-else-if": "error" } }),
+      },
+      ["-f", "json"],
+    );
+    const offsets = JSON.parse(stdout).diagnostics.map((it: any) => it.labels.map((label: any) => label.span.offset));
+    expect(offsets).toEqual([
+      [4, 41],
+      [4, 25],
+    ]);
+    expect(exitCode).toBe(1);
+  });
 });

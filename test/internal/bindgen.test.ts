@@ -3118,7 +3118,7 @@ describe("classes", () => {
     it("estimated_size is reported to the GC", () => {
       Bun.gc(true);
       // More than everything else together, of which the next collection can free a part.
-      const size = heapStats().extraMemorySize + 64 * 1024 * 1024;
+      const size = heapStats().extraMemorySize + 512 * 1024 * 1024;
       const note = new Note("text", size);
       Bun.gc(true);
       expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);

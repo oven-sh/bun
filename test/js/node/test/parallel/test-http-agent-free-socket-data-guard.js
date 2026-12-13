@@ -22,6 +22,8 @@ const server = http.createServer(common.mustCall((req, res) => {
   serverSocket ||= req.socket;
   res.end(req.url);
 }, 2));  // Expect request1 and request2
+// Bun: nothing but the guard closes the idle socket.
+server.keepAliveTimeout = 0;
 
 server.listen(0, common.mustCall(() => {
   const agent = new http.Agent({ keepAlive: true });

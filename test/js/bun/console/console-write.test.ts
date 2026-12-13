@@ -180,6 +180,7 @@ try {
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
+      lazy: true,
     });
 
     const reader = proc.stdout.getReader();

@@ -108,25 +108,6 @@
 "safe_fn_returns_shared_mut:src/http/h3_client/ClientSession.rs" = 3
 "safe_fn_returns_shared_mut:src/http/lib.rs" = 3
 
-[bun_icu]
-"bool_cluster:src/icu/i18n/calendar.rs" = 1
-"bool_cluster:src/icu/i18n/plurrule.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/collationfcd.rs" = 4
-"bool_picks_one_of_two:src/icu/i18n/dcfmtsym.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/dtfmtsym.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_compact.rs" = 2
-"bool_picks_one_of_two:src/icu/i18n/number_fluent.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_patternstring.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_rounding.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/smpdtfmt.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/timezone.rs" = 2
-"bool_picks_one_of_two:src/icu/i18n/tzfmt.rs" = 6
-"bool_picks_one_of_two:src/icu/i18n/tzgnames.rs" = 2
-"bool_picks_one_of_two:src/icu/i18n/utf16collationiterator.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/utf8collationiterator.rs" = 2
-"field_valid_only_when:src/icu/common/messagepattern.rs" = 1
-"options_as_enum:src/icu/i18n/number_formatimpl.rs" = 1
-
 [bun_install]
 "bare_bool_args:src/install/windows-shim/BinLinkingShim.rs" = 1
 "bool_cluster:src/install/lockfile/reachable.rs" = 1

@@ -6,9 +6,9 @@ use crate::common::slice_ext::SliceExt;
 use crate::common::utypes::*;
 use crate::i18n::measunit::MeasureUnit;
 use crate::i18n::number_decimalquantity::RoundingMode;
-use crate::i18n::number_fluent::{MacroProps, Notation, SignDisplay, UnitWidth};
+use crate::i18n::number_fluent::{CompactStyle, MacroProps, Notation, SignDisplay, UnitWidth};
 use crate::i18n::number_grouping::Grouper;
-use crate::i18n::number_rounding::{Digits, Rounding};
+use crate::i18n::number_rounding::{Digits, Rounding, RoundingPriority};
 use crate::i18n::number_scientific::ScientificHandler;
 use bun_core::strings;
 
@@ -52,13 +52,15 @@ fn parse_precision(stem: &[u8], option: Option<&[u8]>) -> Option<Rounding> {
             option.map(|option| parse_digits(option, b'@')),
         ) {
             ((fraction, []), None) => Some(Rounding::Fraction(fraction)),
-            ((fraction, []), Some((significant, &[priority @ (b'r' | b's')])))
-                if significant.min > 0 =>
-            {
+            ((fraction, []), Some((significant, priority))) if significant.min > 0 => {
                 Some(Rounding::FractionSignificant {
                     fraction,
                     significant,
-                    relaxed: priority == b'r',
+                    priority: match priority {
+                        b"r" => RoundingPriority::Relaxed,
+                        b"s" => RoundingPriority::Strict,
+                        _ => return None,
+                    },
                 })
             }
             _ => None,
@@ -154,8 +156,8 @@ fn parse_token(token: &[u8], macros: &mut MacroProps) -> Option<Setting> {
         return Some(Setting::Width);
     }
     macros.notation = match token {
-        b"compact-short" => Notation::Compact { is_long: false },
-        b"compact-long" => Notation::Compact { is_long: true },
+        b"compact-short" => Notation::Compact(CompactStyle::Short),
+        b"compact-long" => Notation::Compact(CompactStyle::Long),
         b"scientific" => Notation::Scientific(ScientificHandler::with_interval(1)),
         b"engineering" => Notation::Scientific(ScientificHandler::with_interval(3)),
         b"scale/100" => {
@@ -186,7 +188,7 @@ fn parse_tokens(text: &[u8], macros: &mut MacroProps) -> Option<()> {
         seen |= setting;
     }
     let lacks = |setting| seen & 1 << setting as u16 == 0;
-    let is_compact = matches!(macros.notation, Notation::Compact { .. });
+    let is_compact = matches!(macros.notation, Notation::Compact(_));
     let is_currency = matches!(macros.unit, MeasureUnit::Currency(_));
     if is_compact && lacks(Setting::Group) {
         macros.grouper = Grouper::MIN2;

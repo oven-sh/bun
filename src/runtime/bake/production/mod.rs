@@ -5,9 +5,7 @@
 use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_paths::Path;
-use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 
 use bstr::BStr;
 
@@ -68,16 +66,6 @@ fn side_name(s: bun_bundler::options::Side) -> &'static str {
     }
 }
 
-/// Process-lifetime backing storage for the dotenv singleton; `OnceLock` owns
-/// the allocation.
-struct DotenvSingleton {
-    loader: UnsafeCell<dotenv::Loader>,
-}
-// SAFETY: `build_command` runs single-threaded during CLI init; the singleton
-// is set exactly once before any reader exists.
-unsafe impl Sync for DotenvSingleton {}
-static DOTENV_SINGLETON: OnceLock<DotenvSingleton> = OnceLock::new();
-
 pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     bake::print_warning();
 
@@ -119,11 +107,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     vm.event_loop().ensure_waker();
     vm.preload.set(ctx.preloads.clone());
     vm.transpiler.with_mut(|b| {
-        // `BundleOptions.install` is `Option<NonNull<_>>`, so no
-        // lifetime-extension cast is needed.
-        let install_ptr = ctx.install.as_deref().map(NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         b.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
@@ -364,16 +348,9 @@ fn build_with_vm(
         .unwrap_or(false);
 
     // this is probably wrong
-    // Note: process-lifetime dotenv singleton owned via `OnceLock`
-    // (PORTING.md §Forbidden: no leaking).
-    let backing = DOTENV_SINGLETON.get_or_init(|| DotenvSingleton {
-        loader: UnsafeCell::new(dotenv::Loader::init()),
-    });
-    // SAFETY: single-threaded CLI init; `get_or_init` guarantees one-time
-    // setup and `backing` is never moved (static storage).
-    let loader = unsafe { &mut *backing.loader.get() };
+    let mut loader = Box::new(dotenv::Loader::init());
     loader.map.put(b"NODE_ENV", b"production")?;
-    dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
+    dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
     let init_transpiler = |renderer, bundler_options| {

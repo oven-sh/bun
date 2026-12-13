@@ -197,10 +197,6 @@ impl PmVersionCommand {
 
         let (version_type, new_version) = Self::parse_version_argument(positionals[1]);
 
-        // Bun's shell runs the scripts with the global `MiniEventLoop`'s environment, which only
-        // the first `init_global` call sets. On Windows, spawning git would otherwise be that call.
-        bun_event_loop::MiniEventLoop::init_global(Some(pm.env_mut()));
-
         Self::verify_git(&package_json_dir, pm);
 
         let package_json_path = &Path::from_parts(&[&package_json_dir, b"package.json"]);

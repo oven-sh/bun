@@ -417,7 +417,8 @@ fn is_same_directory(a: &[u8], b: &[u8]) -> bool {
     let (Some(a), Some(b)) = (stat(a), stat(b)) else {
         return false;
     };
-    a.st_ino == b.st_ino && a.st_dev == b.st_dev
+    // A filesystem without file ids reports 0, or all ones on Windows.
+    a.st_ino != 0 && a.st_ino != !0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev
 }
 
 fn read_package_info(dir: &[u8], log: &Log) -> Option<PackageInfo> {
@@ -590,7 +591,7 @@ impl BunStore {
     }
 
     /// Calls `each` with the `node_modules` that a package with `bundleDependencies` has in its
-    /// tarball, for each such package that has an entry.
+    /// tarball, for each such package that has an entry. The copy of a `file:` folder has none.
     fn for_each_shipped_node_modules(
         &mut self,
         top_level_dir: &[u8],
@@ -604,11 +605,14 @@ impl BunStore {
         let names = lockfile.packages.items_name();
         let resolutions = lockfile.packages.items_resolution();
         for pkg_id in 0..lockfile.packages.len() {
-            if !has_bundled_dependencies(lockfile, pkg_id) {
+            let resolution = &resolutions[pkg_id];
+            if resolution.tag == ResolutionTag::Folder
+                || !has_bundled_dependencies(lockfile, pkg_id)
+            {
                 continue;
             }
             let name = names[pkg_id];
-            let Some(entry) = self.lookup(top_level_dir, name, &resolutions[pkg_id], buf) else {
+            let Some(entry) = self.lookup(top_level_dir, name, resolution, buf) else {
                 continue;
             };
             each(&mut Path::from_parts(&[

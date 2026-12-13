@@ -69,6 +69,11 @@ static String stringFromUTF8(BunAOTBytes bytes)
     return String::fromUTF8ReplacingInvalidSequences(std::span { bytes.ptr, bytes.len });
 }
 
+static BunAOTBytes bytesFromLiteral(ASCIILiteral literal)
+{
+    return { reinterpret_cast<const uint8_t*>(literal.characters()), literal.length() };
+}
+
 extern "C" void Bun__AOT__initializeOptions(Wire::CompileOptions* options)
 {
     WTF::initialize();
@@ -192,13 +197,13 @@ extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t* buffer, siz
 }
 
 // What the parser of JavaScript says of a regular expression literal, which it refuses the whole file for. How deep a pattern may be nested depends on the thread, so that is left to where the literal is evaluated. The front end reads the flags itself.
-extern "C" const char* Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags)
+extern "C" BunAOTBytes Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags)
 {
     WTF::initialize();
     JSC::Yarr::ErrorCode error = JSC::Yarr::checkSyntax(stringFromUTF8(pattern), stringFromUTF8(flags));
     if (!JSC::Yarr::hasHardError(error) || error == JSC::Yarr::ErrorCode::InvalidRegularExpressionFlags)
-        return nullptr;
-    return JSC::Yarr::errorMessage(error).characters();
+        return noBytes;
+    return bytesFromLiteral(JSC::Yarr::errorMessage(error));
 }
 
 static JSC::Yarr::ErrorCode errorOfRegExpPattern(StringView pattern, OptionSet<JSC::Yarr::Flags> flags)
@@ -242,8 +247,8 @@ extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(BunAOTBytes pattern, BunAOTB
 }
 
 // The message of the SyntaxError that a literal of class 1 throws wherever it is evaluated. Nothing for the other two.
-extern "C" const char* Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags)
+extern "C" BunAOTBytes Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags)
 {
     JSC::Yarr::ErrorCode error = errorOfRegExpLiteral(pattern, flags);
-    return JSC::Yarr::hasHardError(error) ? JSC::Yarr::errorMessage(error).characters() : nullptr;
+    return JSC::Yarr::hasHardError(error) ? bytesFromLiteral(JSC::Yarr::errorMessage(error)) : noBytes;
 }

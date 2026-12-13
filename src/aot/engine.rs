@@ -254,36 +254,36 @@ pub fn compile(
     texts: &mut SourceTexts,
     order_file: &[u8],
 ) -> EngineResult {
-    let record = options.record;
     let bytes = BunAOTBytes::from_slice(program.as_slice());
-    let list_of_bodies = program
+    let external_bodies = program
         .external_bodies()
         .map(ExternalBodies::as_engine_argument);
     let mut owner = ProgramOwner {
         program: Some(program),
-        frees_on_pool_thread: record.thread_count > 1,
+        drops_on_region_thread: options.record.thread_count > 1,
     };
     // SAFETY: the engine stops reading `bytes` before it calls `release_bytes_of_program`, and `bytes` and the bodies
-    // before it calls `release_program` or returns. These two calls don't overlap. It calls `release_function_sources`
-    // after the other three function source callbacks have returned and after its last read through a pointer from
-    // `view_function_source`. It passes `copy_function_source` a buffer of the size that `function_source_size`
-    // returned. It keeps none of `list_of_bodies`, `owner`, `record`, `texts` and `order_file` after it returns, and
-    // its result has no other owner. The callbacks can run on other threads, and their arguments are `Send`.
+    // before it calls `release_program` or returns. It calls these two with `owner`, never concurrently, and the other
+    // four with `texts`. It calls `release_function_sources` after the other three function source callbacks have
+    // returned and after its last read through a pointer from `view_function_source`. It passes `copy_function_source`
+    // a buffer of the size that `function_source_size` returned. It keeps none of `external_bodies`, `owner`,
+    // `options`, `texts` and `order_file` after it returns, and its result has no other owner. The callbacks can run
+    // on other threads: `assert_send` checks the references they take.
     let result = unsafe {
         Bun__AOT__compile(
             bytes,
-            list_of_bodies.as_ref(),
+            external_bodies.as_ref(),
             release_program,
             release_bytes_of_program,
             &mut owner,
-            &record,
+            &options.record,
             &REGION_THREADS,
             function_source_size,
             copy_function_source,
             view_function_source,
             release_function_sources,
             texts,
-            FfiSlice::new(order_file),
+            order_file.into(),
         )
     };
     EngineResult::new(result.expect("Bun__AOT__compile returned null"))
@@ -291,7 +291,7 @@ pub fn compile(
 
 struct ProgramOwner {
     program: Option<ProgramBytes>,
-    frees_on_pool_thread: bool,
+    drops_on_region_thread: bool,
 }
 
 const fn assert_send<T: Send>() {}
@@ -329,14 +329,13 @@ extern "C" fn release_program(owner: &mut ProgramOwner) {
     let Some(program) = owner.program.take() else {
         return;
     };
-    if owner.frees_on_pool_thread {
+    if owner.drops_on_region_thread {
         bun_sema_driver::drop_on_region_thread(program);
     } else {
         drop(program);
     }
 }
 
-/// The external bodies stay allocated.
 extern "C" fn release_bytes_of_program(owner: &mut ProgramOwner) {
     if let Some(program) = &mut owner.program {
         program.free_bytes();
@@ -344,13 +343,14 @@ extern "C" fn release_bytes_of_program(owner: &mut ProgramOwner) {
 }
 
 pub struct EngineResult {
-    _result: OwnedResult,
+    _result: OwnedBunAOTResult,
     sections: [BunAOTBytes; ResultSection::COUNT],
 }
 
 impl EngineResult {
-    fn new(result: OwnedResult) -> EngineResult {
-        let sections = ResultSection::ALL.map(|it| Bun__AOT__resultSection(&result, it.to_wire()));
+    fn new(result: OwnedBunAOTResult) -> EngineResult {
+        let sections =
+            ResultSection::ALL.map(|section| Bun__AOT__resultSection(&result, section.to_wire()));
         EngineResult {
             _result: result,
             sections,
@@ -391,7 +391,7 @@ impl EngineResult {
     }
 
     fn elements<T>(&self, section: ResultSection) -> &[T] {
-        // SAFETY: the section is readable until `drop`, and the engine, built from the same schema, wrote the `T` of each caller.
+        // SAFETY: `_result` owns the section, and the engine, built from the same schema, wrote the `T` of each caller.
         unsafe { self.sections[section as usize].as_slice() }
     }
 }
@@ -427,7 +427,7 @@ impl BunAOTBytes {
 }
 
 bun_opaque::opaque_handle! { struct BunAOTResult; }
-bun_opaque::owned_handle! { OwnedResult(BunAOTResult) => Bun__AOT__freeResult; }
+bun_opaque::owned_handle! { OwnedBunAOTResult(BunAOTResult) => Bun__AOT__freeResult; }
 
 #[repr(C)]
 struct HostThreadPool {
@@ -448,7 +448,7 @@ unsafe extern "C" {
         message: *mut u8,
         capacity: usize,
     ) -> usize;
-    #[allow(improper_ctypes)] // C++ only passes `program_owner` and `texts` to the callbacks.
+    #[expect(improper_ctypes, reason = "C++ only passes the owners back to Rust")]
     fn Bun__AOT__compile(
         program: BunAOTBytes,
         external_bodies: Option<&ExternalFunctionBodies>,
@@ -461,9 +461,9 @@ unsafe extern "C" {
         copy_function_source: unsafe extern "C" fn(&SourceTexts, u32, *mut u8),
         view_function_source: extern "C" fn(&SourceTexts, u32) -> *const u8,
         release_function_sources: extern "C" fn(&mut SourceTexts),
-        texts: &mut SourceTexts,
+        function_source_owner: &mut SourceTexts,
         order_file: FfiSlice<'_>,
-    ) -> Option<OwnedResult>;
+    ) -> Option<OwnedBunAOTResult>;
     safe fn Bun__AOT__resultSection(result: &BunAOTResult, section: u32) -> BunAOTBytes;
     fn Bun__AOT__freeResult(result: *mut BunAOTResult);
 }

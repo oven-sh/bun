@@ -1,4 +1,3 @@
-use bun_core::CStrRef;
 use bun_core::ffi::FfiSlice;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -87,8 +86,8 @@ pub fn describe_regexp_syntax_error(pattern: &[u8], flags: &[u8]) -> Option<&'st
     if !has_compiler() {
         return None;
     }
-    let sentence = Bun__AOT__describeRegExpSyntaxError(pattern.into(), flags.into())?;
-    Some(sentence.to_cstr().to_bytes())
+    let sentence = Bun__AOT__describeRegExpSyntaxError(pattern.into(), flags.into()).as_slice();
+    (!sentence.is_empty()).then_some(sentence)
 }
 
 pub fn classify_regexp_literal(pattern: &[u8], flags: &[u8]) -> RegExpLiteralCreation {
@@ -108,8 +107,9 @@ pub fn describe_regexp_construction_error(pattern: &[u8], flags: &[u8]) -> Optio
     if !has_compiler() {
         return None;
     }
-    let sentence = Bun__AOT__describeRegExpConstructionError(pattern.into(), flags.into())?;
-    Some(sentence.to_cstr().to_bytes())
+    let sentence =
+        Bun__AOT__describeRegExpConstructionError(pattern.into(), flags.into()).as_slice();
+    (!sentence.is_empty()).then_some(sentence)
 }
 
 pub fn relocate_image(image: &mut [u8], address: u64) {
@@ -138,10 +138,10 @@ unsafe extern "C" {
     safe fn Bun__AOT__describeRegExpSyntaxError(
         pattern: FfiSlice<'_>,
         flags: FfiSlice<'_>,
-    ) -> Option<CStrRef<'static>>;
+    ) -> FfiSlice<'static>;
     safe fn Bun__AOT__classifyRegExpLiteral(pattern: FfiSlice<'_>, flags: FfiSlice<'_>) -> u32;
     safe fn Bun__AOT__describeRegExpConstructionError(
         pattern: FfiSlice<'_>,
         flags: FfiSlice<'_>,
-    ) -> Option<CStrRef<'static>>;
+    ) -> FfiSlice<'static>;
 }

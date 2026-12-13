@@ -50,9 +50,9 @@ extern "C" size_t Bun__AOT__imageAlignment();
 extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address);
 #endif
 extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* description, size_t size, uint8_t* message, size_t capacity);
-extern "C" const char* Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags);
+extern "C" BunAOTBytes Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags);
 extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(BunAOTBytes pattern, BunAOTBytes flags);
-extern "C" const char* Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags);
+extern "C" BunAOTBytes Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags);
 extern "C" size_t Bun__AOT__peakResidentMegabytesOfProcess();
 extern "C" size_t Bun__AOT__describeWhereThisThreadStopped(uint8_t* buffer, size_t capacity);
 extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t* buffer, size_t capacity);

@@ -3206,6 +3206,23 @@ void GlobalObject::didCreateDOMStructure(JSC::Structure* structure)
         JSC::AOT::hostDidCreateStructure(this, structure);
 }
 
+// Making the value has run JavaScript, so another thread may have made, replaced or deleted the member meanwhile.
+static JSValue keepLazyMemberOfConsole(VM& vm, JSObject* console, PropertyName property, JSValue made, unsigned attributes)
+{
+    CellLocker threadLocker { console };
+    if (threadsEnabled()) [[unlikely]] {
+        JSValue current = console->getDirect(vm, property);
+        if (!current || current.isGetterSetter())
+            return made;
+        if (!current.isCustomGetterSetter())
+            return current;
+    }
+    // A program compiled ahead of time may have made the member immutable.
+    AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
+    console->putDirect(vm, property, made, attributes);
+    return made;
+}
+
 // `console.Console` or `import { Console } from 'console';`
 JSC_DEFINE_CUSTOM_GETTER(getConsoleConstructor, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName property))
 {
@@ -3222,10 +3239,7 @@ JSC_DEFINE_CUSTOM_GETTER(getConsoleConstructor, (JSGlobalObject * globalObject, 
         throwException(globalObject, scope, returnedException.get());
         return {};
     }
-    // A program compiled ahead of time may have made the member immutable.
-    AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
-    console->putDirect(vm, property, result, 0);
-    return JSValue::encode(result);
+    return JSValue::encode(keepLazyMemberOfConsole(vm, console, property, result, 0));
 }
 
 // `console._stdout` is equal to `process.stdout`
@@ -3240,9 +3254,7 @@ JSC_DEFINE_CUSTOM_GETTER(getConsoleStdout, (JSGlobalObject * globalObject, Encod
     auto stdoutValue = global->processObject()->get(globalObject, Identifier::fromString(vm, "stdout"_s));
     RETURN_IF_EXCEPTION(scope, {});
 
-    AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
-    console->putDirect(vm, property, stdoutValue, PropertyAttribute::DontEnum | 0);
-    return JSValue::encode(stdoutValue);
+    return JSValue::encode(keepLazyMemberOfConsole(vm, console, property, stdoutValue, PropertyAttribute::DontEnum | 0));
 }
 
 // `console._stderr` is equal to `process.stderr`
@@ -3257,9 +3269,7 @@ JSC_DEFINE_CUSTOM_GETTER(getConsoleStderr, (JSGlobalObject * globalObject, Encod
     auto stderrValue = global->processObject()->get(globalObject, Identifier::fromString(vm, "stderr"_s));
     RETURN_IF_EXCEPTION(scope, {});
 
-    AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
-    console->putDirect(vm, property, stderrValue, PropertyAttribute::DontEnum | 0);
-    return JSValue::encode(stderrValue);
+    return JSValue::encode(keepLazyMemberOfConsole(vm, console, property, stderrValue, PropertyAttribute::DontEnum | 0));
 }
 
 // The CommonJS `require()` machinery (`@requireESM`, `@loadEsmIntoCjs`,

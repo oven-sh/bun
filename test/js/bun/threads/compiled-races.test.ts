@@ -481,6 +481,44 @@ test.concurrent.each(["Map", "Set"])(
   120_000,
 );
 
+// A class is made once, and a thread that comes early waits for it. So the others aim at the end, going by how long the class before took.
+test("a built-in that another thread is making refuses changes", async () => {
+  const views = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float16 Float32 Float64 BigInt64 BigUint64";
+  const classes = [...views.split(" ").map(name => name + "Array"), "WeakSet", "Boolean", "Number"];
+  const text = `
+    const prototypes = [${classes.map(name => `() => ${name}.prototype`)}], gate = { arrived: 0, took: 0 };
+    function accepted(prototype) {
+      const { constructor } = prototype;
+      let count = 0;
+      try { count += Reflect.deleteProperty(constructor, "length"); } catch {}
+      try { count += Reflect.deleteProperty(prototype, "constructor"); } catch {}
+      return count;
+    }
+    const threads = [0, 1, 2, 3].map(id => new Thread(() => {
+      accepted(function () {}.prototype);
+      let count = accepted(Object.getPrototypeOf([]));
+      prototypes.forEach((get, round) => {
+        for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 4 * (round + 1); );
+        const start = Bun.nanoseconds(), delay = id && gate.took * (id + (start % 97) / 97) / 4;
+        while (Bun.nanoseconds() < start + delay);
+        const prototype = get();
+        if (!id) gate.took = Bun.nanoseconds() - start;
+        count += accepted(prototype);
+      });
+      return count;
+    }));
+    console.log(threads.map(thread => thread.join()).join());
+  `;
+  using dir = await dirForExecutable("threads-compiled-races", { "races.js": text });
+  const executable = join(String(dir), isWindows ? "races.exe" : "races");
+  const source = join(String(dir), "races.js");
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  for (let i = 0; i < 12; i++) {
+    const result = await runWith({ BUN_JSC_sleepAroundThreadLocks: "16" }, executable);
+    expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  }
+}, 120_000);
+
 test.concurrent(
   "the check of sharing lets pass what a locked built-in refuses",
   async () => {
@@ -1191,3 +1229,31 @@ describe("the old member of a prototype is not used once the new one has been se
     120_000,
   );
 });
+
+// Each loop fills its cache once for each structure, so there are many loops.
+test("a row that is only read becomes a prototype while a loop caches its places", async () => {
+  const loop = (k: number) =>
+    `list => { let sum = ${k}; for (let i = 0; i < list.length; i++) sum += list[i].p * list[i].q; return sum - ${k}; }`;
+  const text = `
+    const loops = [${Array.from({ length: 200 }, (_, k) => loop(k))}], step = new Int32Array(new SharedArrayBuffer(512)), rounds = 4 * loops.length;
+    const lists = Array.from({ length: rounds }, (_, i) => [JSON.parse('{"p":2,"q":3,"' + "abcd"[i & 3] + '":0}')]);
+    const reader = new Thread(() => {
+      let wrong = 0;
+      for (let i = 0; i < rounds; i++) {
+        Atomics.store(step, 0, i + 1);
+        for (let k = (i * 7) & 511; k--; ) Atomics.load(step, 100);
+        wrong += loops[i >> 2](lists[i]) !== 6;
+        while (Atomics.load(step, 32) <= i);
+      }
+      return wrong;
+    });
+    let heir;
+    for (let i = 0; i < rounds; i++) {
+      while (Atomics.load(step, 0) <= i);
+      heir = Object.create(lists[i][0]);
+      Atomics.store(step, 32, i + 1);
+    }
+    console.log(reader.join(), heir.p);
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "0 2\n", stderr: "", exitCode: 0 });
+}, 120_000);

@@ -354,3 +354,66 @@ test.concurrent(
       console.log(lists.every(list => list.constructor === 2));`),
   120_000,
 );
+
+async function compileAndRunEach(text: string, names: string[]) {
+  using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  const results = [];
+  for (const name of names) results.push(await run([executable, name]));
+  return results;
+}
+
+// One thread lists Crypto.prototype, which holds up a second in the first read of `crypto`. The store waits for the second, behind its tests.
+test.concurrent.each(["Object.freeze", "Thread.restrict"])(
+  "a store that is the first to use a built-in is not made after %s() has returned",
+  async change => {
+    const text = `
+      class Box { value = null; }
+      for (let i = 0; i < 20000; i++) Crypto.prototype["p" + i] = i;
+      const box = new Box(), arrived = new Int32Array(new SharedArrayBuffer(4)), name = process.argv[2], n = process.argv.length;
+      function beginAfter(milliseconds) {
+        for (Atomics.add(arrived, 0, 1); Atomics.load(arrived, 0) < 4; );
+        for (const end = performance.now() + milliseconds; performance.now() < end; );
+      }
+      function replaces() { for (let i = 0; i < 100 * n; i++) if (i === n) box.value = crypto; }
+      function adds() { for (let i = 0; i < 100 * n; i++) if (i === n) box.added = crypto; }
+      const threads = [
+        new Thread(() => { beginAfter(0); return Object.getOwnPropertyDescriptors(Crypto.prototype); }),
+        new Thread(() => { beginAfter(0.5); return crypto; }),
+        new Thread(() => { beginAfter(1); try { name === "adds" ? adds() : replaces(); } catch {} }),
+      ];
+      const untyped = JSON.parse("0", () => box), count = () => Object.values(box).filter(Boolean).length;
+      beginAfter(2);
+      ${change}(untyped);
+      const before = count();
+      for (const thread of threads) thread.join();
+      console.log(name, count() - before);`;
+    const names = ["replaces", "adds"].flatMap(name => Array(5).fill(name));
+    expect(await compileAndRunEach(text, names)).toEqual(
+      names.map(name => ({ stdout: name + " 0\n", stderr: "", exitCode: 0 })),
+    );
+  },
+  120_000,
+);
+
+// The cell for the test of the key is made under a lock. A build with assertions refuses any lock while a list is held.
+test.concurrent(
+  "a loop over a list is the first to test for a symbol",
+  async () => {
+    const text = `
+      const keys = { weight: Symbol.for("weight"), tag: Symbol.toStringTag }, items = [], n = process.argv.length;
+      for (let i = 0; i < 1024; i++) items.push({ i, [Symbol.for("weight")]: 1, [Symbol.toStringTag]: 2 });
+      function sum() {
+        let total = 0;
+        for (let round = 0; round < n; round++) for (let i = 0; i < items.length; i++) total += items[i][keys.tag];
+        return total;
+      }
+      const thread = new Thread(sum);
+      if (n > 9) items.push(items[0]);
+      console.log(thread.join());`;
+    expect(await compileAndRunEach(text, ["sum"])).toEqual([{ stdout: "6144\n", stderr: "", exitCode: 0 }]);
+  },
+  120_000,
+);

@@ -42,6 +42,7 @@ use crate::options::{EntryText, Options, PathOptions};
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum FoundBecause {
     StartsWorker,
+    StartsProcess,
     MayStartWorker,
     NamedByData,
     PassedForParameter,
@@ -53,7 +54,16 @@ impl FoundBecause {
     pub(crate) fn is_for_worker(self) -> bool {
         matches!(
             self,
-            FoundBecause::StartsWorker | FoundBecause::MayStartWorker
+            FoundBecause::StartsWorker
+                | FoundBecause::StartsProcess
+                | FoundBecause::MayStartWorker
+        )
+    }
+
+    fn is_sure_start(self) -> bool {
+        matches!(
+            self,
+            FoundBecause::StartsWorker | FoundBecause::StartsProcess
         )
     }
 }
@@ -429,10 +439,14 @@ fn describe_embedded_file(code: &dyn CodeView<'_>, copy: FileId) -> Option<Named
     })
 }
 
-fn count_as_sure(entry_points: &mut [(Vec<u8>, FoundEntryPoint)], key: &[u8]) {
+fn count_as_sure(
+    entry_points: &mut [(Vec<u8>, FoundEntryPoint)],
+    key: &[u8],
+    because: FoundBecause,
+) {
     for (_, entry_point) in entry_points.iter_mut().filter(|it| it.0 == key) {
-        if entry_point.because == FoundBecause::MayStartWorker {
-            entry_point.because = FoundBecause::StartsWorker;
+        if entry_point.because.is_for_worker() {
+            entry_point.because = entry_point.because.min(because);
         }
     }
 }
@@ -507,9 +521,8 @@ impl Mention {
         Some(Mention {
             named: named?,
             because: match start.place {
-                PlaceOfName::Constructor | PlaceOfName::Preload | PlaceOfName::ForkedProcess => {
-                    FoundBecause::StartsWorker
-                }
+                PlaceOfName::Constructor | PlaceOfName::Preload => FoundBecause::StartsWorker,
+                PlaceOfName::ForkedProcess => FoundBecause::StartsProcess,
                 PlaceOfName::Elsewhere => FoundBecause::MayStartWorker,
             },
             started_at: Some((code.file_name(file).to_vec(), start.at.0)),
@@ -1536,7 +1549,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     };
                     let is_whole = question.names.iter().all(|name| name.1.is_none());
                     starts_worker_by_whole_name =
-                        because == FoundBecause::StartsWorker && is_whole && !question.is_guess;
+                        because.is_sure_start() && is_whole && !question.is_guess;
                     let whole = starts_worker_by_whole_name;
                     let written = &mut found.names_written;
                     let paths = self.write_down_names(files, because, whole, written);
@@ -1612,8 +1625,8 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     named.insert(self.key_of(&path));
                 }
                 if known.contains(&self.key_of(&path)) {
-                    if because == FoundBecause::StartsWorker {
-                        count_as_sure(&mut found.entry_points, &self.key_of(&path));
+                    if because.is_sure_start() {
+                        count_as_sure(&mut found.entry_points, &self.key_of(&path), because);
                     }
                     loads.push((path, named_by));
                     continue;
@@ -1689,7 +1702,12 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         further.dedup_by(|repeated, kept| repeated.0 == kept.0);
         let mut paths = Vec::with_capacity(further.len());
         let mut may_start = further.iter().map(|it| it.2.because);
-        if may_start.any(|because| because == FoundBecause::MayStartWorker) {
+        if may_start.any(|because| {
+            matches!(
+                because,
+                FoundBecause::StartsProcess | FoundBecause::MayStartWorker
+            )
+        }) {
             self.input.host.hold_failed_loads();
         }
         for (key, path, entry_point) in further {

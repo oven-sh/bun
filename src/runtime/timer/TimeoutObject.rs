@@ -240,12 +240,14 @@ impl TimeoutObject {
 
     /// A timeout repeats once script has set `_repeat`.
     fn promote_to_interval(&self, this: JSValue, vm: &VirtualMachine) {
-        let Some(repeat) = repeat(this) else { return };
+        let Some(repeat) = repeat(this).filter(|repeat| repeat.to_boolean()) else {
+            return;
+        };
         if idle_timeout(this).is_none_or(|ms| ms == -1.0) {
             return;
         }
         let ms = repeat.get_number();
-        let interval = ms.filter(|&ms| !(ms < 1.0 || ms > f64::from(i32::MAX)));
+        let interval = ms.filter(|ms| (1.0..=f64::from(i32::MAX)).contains(ms));
         js::idle_timeout_set_cached(this, vm.global(), repeat);
         self.kind.set(Kind::SetInterval);
         self.interval.set(interval.map_or(1, |ms| ms as u32));

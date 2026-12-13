@@ -948,7 +948,9 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
     let (resp_tx, resp_rx) = mpsc::sync_channel(1);
     {
         let mut guard = WORKER.lock();
-        if guard.is_none() {
+        let tx = if let Some(tx) = &*guard {
+            tx
+        } else {
             let (tx, rx) = mpsc::channel::<GenJob>();
             let spawned = std::thread::Builder::new()
                 .name("BunCompileCache".to_string())
@@ -965,11 +967,10 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
                     }
                 });
             match spawned {
-                Ok(_) => *guard = Some(tx),
+                Ok(_) => guard.insert(tx),
                 Err(_) => return None,
             }
-        }
-        let tx = guard.as_ref().expect("set above");
+        };
         if tx
             .send(GenJob {
                 format,

@@ -1770,15 +1770,15 @@ impl<'a> Serializer<'_, 'a> {
             return Ok(array.skip_holes(left.start, end));
         }
         let (epoch, names) = (self.world.epoch, &mut self.lists.names[TEMPORARY]);
-        if self.lists.sparse.last().is_none_or(|it| it.array != number) {
-            self.lists.sparse.push(Sparse {
+        let sparse = match self.lists.sparse.last_mut() {
+            Some(sparse) if sparse.array == number => sparse,
+            _ => self.lists.sparse.push_mut(Sparse {
                 array: number,
                 start: names.indices.len() as u32,
                 listed_in: None,
                 steps: 0,
-            });
-        }
-        let sparse = self.lists.sparse.last_mut().unwrap();
+            }),
+        };
         if sparse.listed_in != Some(epoch) {
             let next = array.skip_holes(left.start, left.end);
             let count = array.upcast::<OrdinaryElements>().sparse_element_count();

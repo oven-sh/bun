@@ -735,11 +735,10 @@ fn tokenize_args(
                 }
             }
 
-            TokenSubtype::LongOptionAndValue => {
+            TokenSubtype::LongOptionAndValue { equal_index } => {
                 // e.g. --foo=barconst
-                let equal_index = arg.index_of_ascii_char(b'=');
-                let long_option = arg.substring_with_len(2, equal_index.unwrap());
-                let value = arg.substring(equal_index.unwrap() + 1);
+                let long_option = arg.substring_with_len(2, equal_index);
+                let value = arg.substring(equal_index + 1);
 
                 ctx.handle_token(&Token::Option(OptionToken {
                     index,

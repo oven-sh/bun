@@ -263,16 +263,14 @@ impl DevServer {
         debug_assert!(route_bundle.server_state == route_bundle::State::Loaded);
         debug_assert!(html.html_bundle.dev_server_id.get() == Some(route_bundle_index));
         debug_assert!(html.cached_response.is_none());
-        // `report_html_routes_without_html` keeps a route without it out of the loaded state.
-        let bundled = (html.bundled.as_ref()).expect("loaded html route has no bundled html");
-        let script_injection_offset = bundled.script_injection_offset.get_usize();
-        let bundled_html = &bundled.text;
+        // `report_html_routes_without_html` keeps a route without this out of the loaded state.
+        let bundled = (html.bundled_html.as_ref()).expect("loaded html route has no bundled html");
 
         // The bundler records an offsets in development mode, splitting the HTML
         // file into two chunks. DevServer is able to insert style/script tags
         // using the information available in IncrementalGraph.
-        let before_head_end = &bundled_html[..script_injection_offset];
-        let after_head_end = &bundled_html[script_injection_offset..];
+        let (before_head_end, after_head_end) =
+            (bundled.text).split_at(bundled.script_injection_offset.get_usize());
 
         let mut display_name = strings::without_suffix_comptime(
             paths::basename(&html.html_bundle.bundle.path),
@@ -293,7 +291,7 @@ impl DevServer {
 
         let css_ids: &[u64] = &graphs.client.current_css_files;
 
-        let payload_size = bundled_html.len()
+        let payload_size = bundled.text.len()
             + ("<link rel=\"stylesheet\" href=\"".len()
                 + ASSET_PREFIX.len()
                 + "/0000000000000000.css\">".len())

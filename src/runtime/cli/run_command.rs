@@ -2302,18 +2302,18 @@ impl RunCommand {
                         let code = exit_code.code;
                         if code != 0 {
                             if !silent {
-                                let is_probably_trying_to_run_a_pkg_script =
-                                    original_script_for_bun_run.is_some()
-                                        && ((code == 1
-                                            && original_script_for_bun_run.unwrap() == b"test")
+                                let probably_a_pkg_script =
+                                    original_script_for_bun_run.filter(|&script| {
+                                        (code == 1 && script == b"test")
                                             || (code == 2
                                                 && strings::eql_any_comptime(
-                                                    original_script_for_bun_run.unwrap(),
+                                                    script,
                                                     &[b"install", b"kill", b"link"],
                                                 )
-                                                && ctx.positionals.len() == 1));
+                                                && ctx.positionals.len() == 1)
+                                    });
 
-                                if is_probably_trying_to_run_a_pkg_script {
+                                if let Some(script) = probably_a_pkg_script {
                                     // if you run something like `bun run test`,
                                     // you get a confusing message because you
                                     // don't usually think about your global
@@ -2333,7 +2333,7 @@ impl RunCommand {
                                     );
                                     bun_core::note!(
                                         "a package.json script \"{}\" was not found",
-                                        bstr::BStr::new(original_script_for_bun_run.unwrap()),
+                                        bstr::BStr::new(script),
                                     );
                                 }
                                 // 128 + 2 is the exit code of a process killed
@@ -3722,11 +3722,8 @@ impl RunCommand {
                         }
                     }
 
-                    let keys = scripts.keys();
-                    let mut key_i: usize = 0;
-                    'loop_: while key_i < keys.len() {
-                        let key: &[u8] = &keys[key_i];
-                        key_i += 1;
+                    'loop_: for (key, &command) in scripts.keys().iter().zip(scripts.values()) {
+                        let key: &[u8] = key;
 
                         if FILTER == Filter::ScriptExclude {
                             for default in reject_list {
@@ -3756,7 +3753,7 @@ impl RunCommand {
                         let entry_item = results.get_or_put_assume_capacity(Box::from(key));
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
-                            let mut description: &[u8] = *scripts.get(key).unwrap();
+                            let mut description: &[u8] = command;
 
                             // When the command starts with something like
                             // NODE_OPTIONS='--max-heap-size foo' bar

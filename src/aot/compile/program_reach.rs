@@ -2701,11 +2701,12 @@ impl<'a, 's> Walk<'a, 's> {
         Some((file, index))
     }
 
+    fn scanned_units(&self, file: FileId) -> &FileUnits {
+        self.files[file.idx()].as_ref().expect("a scanned file")
+    }
+
     fn module_units(&self, (file, index): (FileId, usize)) -> &ModuleUnits {
-        let units = self.files[file.idx()]
-            .as_ref()
-            .expect("a module of a scanned file");
-        &units.modules[index]
+        &self.scanned_units(file).modules[index]
     }
 
     fn has_stored_names(&self, module: ModuleRef) -> bool {
@@ -2852,9 +2853,7 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn is_body_reached(&self, found: (FileId, usize)) -> bool {
-        let units = self.files[found.0.idx()]
-            .as_ref()
-            .expect("a module of a scanned file");
+        let units = self.scanned_units(found.0);
         is_marked(&units.is_region_reached[units.modules[found.1].body as usize])
     }
 
@@ -3242,9 +3241,7 @@ impl Reacher<'_, '_, '_> {
 
     fn enter_region(&mut self, file: FileId, region: u32) {
         let walk = self.walk;
-        let units = walk.files[file.idx()]
-            .as_ref()
-            .expect("a region of a scanned file");
+        let units = walk.scanned_units(file);
         for &interest in &units.interests[region as usize] {
             self.follow(file, interest);
         }
@@ -3825,7 +3822,7 @@ impl Reacher<'_, '_, '_> {
 
     fn keep_module_object(&mut self, file: FileId) {
         let walk = self.walk;
-        let units = walk.files[file.idx()].as_ref().expect("a scanned file");
+        let units = walk.scanned_units(file);
         if set_mark(&units.keeps_module_object) {
             self.look_at(ModuleRef::File(file));
         }
@@ -4222,9 +4219,10 @@ impl<'a> FilesNamedAtRunTime<'a> {
             }
             touched.sort_numbers();
             touched.dedup();
-            let count = *touched.last().expect("its own") as usize + 1;
-            if files_beside.len() < count {
-                files_beside.resize_with(count, Vec::new);
+            if let Some(&highest) = touched.last()
+                && files_beside.len() <= highest as usize
+            {
+                files_beside.resize_with(highest as usize + 1, Vec::new);
             }
             for &package in &touched {
                 files_beside[package as usize].push(packages_beside.len() as u32);

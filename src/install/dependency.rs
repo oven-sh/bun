@@ -1233,7 +1233,7 @@ pub(crate) fn parse_with_tag(
                 alias
             };
 
-            is_alias = is_alias && alias_hash.is_some();
+            let alias_hash = alias_hash.filter(|_| is_alias);
 
             // Strip single leading v
             // v1.0.0 -> 1.0.0
@@ -1253,16 +1253,17 @@ pub(crate) fn parse_with_tag(
             let result = Version {
                 literal: sliced.value(),
                 value: Value::Npm(NpmInfo {
-                    is_alias,
+                    is_alias: alias_hash.is_some(),
                     name,
                     version,
                 }),
             };
 
-            if is_alias && nameless_npm_alias(dependency).is_none() {
-                if let Some(pm) = package_manager {
-                    pm.record_npm_alias(alias_hash.unwrap(), dependency);
-                }
+            if let Some(alias_hash) = alias_hash
+                && nameless_npm_alias(dependency).is_none()
+                && let Some(pm) = package_manager
+            {
+                pm.record_npm_alias(alias_hash, dependency);
             }
 
             Some(result)

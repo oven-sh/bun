@@ -1612,7 +1612,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         // are parsed twice by `update`, `link` and `unlink`: the first `Args` stays.
         static PARSED_ARGS: OnceLock<clap::Args<clap::Help>> = OnceLock::new();
         static REWRITES: OnceLock<Vec<(&'static [u8], &'static [u8])>> = OnceLock::new();
-        let first_parse;
+        let mut first_parse = false;
         let args: &'static clap::Args<clap::Help> = match clap::parse::<clap::Help>(
             params,
             clap::ParseOptions {
@@ -1628,10 +1628,10 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 ..Default::default()
             },
         ) {
-            Ok(a) => {
-                first_parse = PARSED_ARGS.set(a).is_ok();
-                PARSED_ARGS.get().unwrap()
-            }
+            Ok(a) => PARSED_ARGS.get_or_init(|| {
+                first_parse = true;
+                a
+            }),
             Err(err) => {
                 if let (clap::Error::InvalidArgument, Some(flag)) = (err, diag.long()) {
                     let command: &'static str = subcommand.into();

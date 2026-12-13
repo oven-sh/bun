@@ -3287,7 +3287,7 @@ impl SensitiveBytes {
         }
     }
 
-    /// Reallocates to fit if more than half of the capacity is unused.
+    /// Reallocates to fit if more than half of the capacity is unused, and there is memory for the copy.
     pub fn shrink(&mut self) {
         if self.0.len() < self.0.capacity() / 2
             && let Ok(copy) = Self::try_copy(&self.0[..])

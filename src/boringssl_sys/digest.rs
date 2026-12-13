@@ -97,7 +97,7 @@ impl core::ops::Deref for DigestBytes {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
-        // SAFETY: that is the contract of `new`.
+        // SAFETY: that is the contract of `new_with`.
         unsafe { core::slice::from_raw_parts(self.bytes.as_ptr().cast(), self.len as usize) }
     }
 }

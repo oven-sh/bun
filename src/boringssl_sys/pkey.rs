@@ -716,7 +716,7 @@ impl PrehashVerifier {
     }
 }
 
-/// Always has an `EVP_PKEY_CTX`.
+/// Has an `EVP_PKEY_CTX` once `new` has returned it.
 struct MessageCtx(EVP_MD_CTX);
 
 #[derive(Clone, Copy)]

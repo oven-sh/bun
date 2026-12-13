@@ -5,6 +5,7 @@ use bun_boringssl_sys::{
     EVP_sha3_256, EVP_sha3_384, EVP_sha3_512, EVP_sha224, EVP_sha256, EVP_sha384, EVP_sha512,
     MLKEM_SHARED_SECRET_BYTES,
 };
+use bun_core::SensitiveBytes;
 use strum::VariantArray as _;
 
 use super::error::ensure;
@@ -313,7 +314,7 @@ impl Algorithm {
             .with_message(format!("Unsupported key usage for {article}{name} key")))
     }
 
-    /// `None` for ECDSA (see `NamedCurve::jwk_alg`) and AKP keys (see `AsymmetricAlgorithm::jwk_name`).
+    /// `None` if there is none, and for ECDSA (`NamedCurve::jwk_alg`) and AKP keys (`AsymmetricAlgorithm::jwk_name`).
     pub(super) fn jwk_alg(
         self,
         hash: Option<HashAlgorithm>,
@@ -356,7 +357,7 @@ pub enum Params {
     None,
     RsaKeyGen {
         modulus_length: u32,
-        public_exponent: Vec<u8>,
+        public_exponent: SensitiveBytes,
         hash: HashAlgorithm,
     },
     /// For ECDSA, and to import an RSA key.
@@ -365,20 +366,20 @@ pub enum Params {
         salt_length: u32,
     },
     RsaOaep {
-        label: Vec<u8>,
+        label: SensitiveBytes,
     },
     /// `None` for an unknown name.
     NamedCurve(Option<NamedCurve>),
     PublicKey(CryptoKey),
     AesLength(u16),
     AesCtr {
-        counter: Vec<u8>,
+        counter: SensitiveBytes,
         length: u8,
     },
-    Iv(Vec<u8>),
+    Iv(SensitiveBytes),
     Aead {
-        additional_data: Vec<u8>,
-        iv: Vec<u8>,
+        additional_data: SensitiveBytes,
+        iv: SensitiveBytes,
         tag_length: Option<u8>,
     },
     HmacKeyGen {
@@ -391,15 +392,15 @@ pub enum Params {
     },
     Hkdf {
         hash: HashAlgorithm,
-        info: Vec<u8>,
-        salt: Vec<u8>,
+        info: SensitiveBytes,
+        salt: SensitiveBytes,
     },
     Pbkdf2 {
         hash: HashAlgorithm,
         iterations: u32,
-        salt: Vec<u8>,
+        salt: SensitiveBytes,
     },
-    Context(Vec<u8>),
+    Context(SensitiveBytes),
 }
 
 pub struct NormalizedAlgorithm {

@@ -80,7 +80,7 @@ pub(super) fn crypto_error_or_operation_failed<'a>(
     cx.crypto_error(queue, message)
 }
 
-/// Much of BoringSSL takes lengths as `int`.
+/// Much of BoringSSL takes lengths as `int`. Node says "big", "long" or "large", depending on the function.
 #[inline]
 pub(super) fn check_size_int32<'a>(heap: &JsHeap<'a>, len: usize, message: &str) -> Result<'a, ()> {
     if i32::try_from(len).is_ok() {
@@ -414,7 +414,7 @@ pub(super) fn bignum_from_bytes<'a>(
     })?
 }
 
-/// From a BigInt or a buffer. `None` if BoringSSL refuses that many bytes.
+/// From a BigInt or a buffer. `None` if BoringSSL refuses that many bytes, with the reason in the error queue.
 pub(super) fn bignum_from_js<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,

@@ -12,6 +12,7 @@ use super::{
     Algorithm, Cause, CryptoKey, Error, ErrorKind, KeyClass, KeyUsage, KeyUsages,
     NormalizedAlgorithm, Params, Result,
 };
+use crate::decode_base64_strict;
 use crate::jwk::{self, Member, Members, Value};
 use crate::key::{Key, OKP_PRIVATE_KEY_LENGTH};
 
@@ -87,13 +88,20 @@ fn member_equals(member: Option<&String>, expected: &str) -> bool {
 }
 
 fn decode_member(member: Option<&String>) -> Option<SensitiveBytes> {
+    decode_base64_strict(member?.to_encoded_slice()).ok()?
+}
+
+fn decode_member_lenient(member: Option<&String>) -> Option<SensitiveBytes> {
     jwk::decode_base64url(member?.to_encoded_slice()).ok()
 }
 
 /// `None` if it is present but invalid.
-fn decode_optional_member(member: Option<&String>) -> Option<Option<SensitiveBytes>> {
+fn decode_optional_member(
+    member: Option<&String>,
+    decode: fn(Option<&String>) -> Option<SensitiveBytes>,
+) -> Option<Option<SensitiveBytes>> {
     match member {
-        Some(_) => decode_member(member).map(Some),
+        Some(_) => decode(member).map(Some),
         None => Some(None),
     }
 }
@@ -164,8 +172,10 @@ impl JsonWebKey {
         ensure(matches, ErrorKind::DataError, message)
     }
 
-    pub(super) fn to_secret(&self) -> Result<SensitiveBytes> {
-        decode_member(self.k.as_ref()).ok_or_else(Error::operation_failed)
+    /// `None` if it is not base64.
+    pub(super) fn to_secret(&self) -> Result<Option<SensitiveBytes>> {
+        let k = self.k.as_ref().ok_or_else(Error::operation_failed)?;
+        Ok(decode_base64_strict(k.to_encoded_slice())?)
     }
 
     fn to_rsa_key(&self) -> Option<Key> {
@@ -220,8 +230,8 @@ impl JsonWebKey {
                 }
                 let import = || {
                     let (x, d) = (
-                        decode_member(self.x.as_ref())?,
-                        decode_optional_member(self.d.as_ref())?,
+                        decode_member_lenient(self.x.as_ref())?,
+                        decode_optional_member(self.d.as_ref(), decode_member_lenient)?,
                     );
                     // Other libraries append the public key to the seed.
                     let seed = (d.as_deref()).and_then(|it| it.strip_suffix(&x[..]));
@@ -242,7 +252,7 @@ impl JsonWebKey {
                 let import = || {
                     let (public, seed) = (
                         decode_member(self.r#pub.as_ref())?,
-                        decode_optional_member(self.r#priv.as_ref())?,
+                        decode_optional_member(self.r#priv.as_ref(), decode_member)?,
                     );
                     jwk::import_okp_or_akp(key_algorithm, &public, seed.as_deref())
                 };
@@ -262,7 +272,7 @@ impl JsonWebKey {
                     let (x, y, d) = (
                         decode_member(self.x.as_ref())?,
                         decode_member(self.y.as_ref())?,
-                        decode_optional_member(self.d.as_ref())?,
+                        decode_optional_member(self.d.as_ref(), decode_member)?,
                     );
                     jwk::import_ec(curve.nid(), &x, &y, d.as_deref())
                 };

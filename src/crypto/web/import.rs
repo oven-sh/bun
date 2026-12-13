@@ -252,13 +252,14 @@ fn import_secret(
         (KeyData::Jwk(jwk), _) => {
             jwk.validate(algorithm, is_extractable, usages)?;
             let k = jwk.to_secret()?;
+            let len = k.as_ref().map_or(0, |it| it.len());
             // The `alg` of AES depends on the length, so check the length first.
             if matches!(class, KeyClass::Aes) {
-                check_key_length(k.len())?;
+                check_key_length(len)?;
             }
-            jwk.check_alg(algorithm.jwk_alg(normalized.hash(), k.len()))?;
-            check_key_length(k.len())?;
-            Ok(Some(Key::new_secret(k)))
+            jwk.check_alg(algorithm.jwk_alg(normalized.hash(), len))?;
+            check_key_length(len)?;
+            Ok(k.map(Key::new_secret))
         }
         _ => Ok(None),
     }

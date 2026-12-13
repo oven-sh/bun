@@ -477,6 +477,22 @@ impl<'a> JsHeap<'a> {
         })
     }
 
+    /// As [`type_error_of_parts`](Self::type_error_of_parts), with an own `code`: what Node's Web IDL conversions throw.
+    #[cold]
+    pub(crate) fn coded_type_error<const N: usize>(
+        &self,
+        code: ErrorCode,
+        parts: [bun_core::EncodedSlice<'_>; N],
+    ) -> Error<'a> {
+        Error::with_message_of_parts(&parts, |message| {
+            let error = crate::StringJsc::to_type_error_instance(message, self.global_object());
+            let name = self.create_latin1_atom_string(b"code");
+            let code = self.create_latin1_string(code.code_str().as_bytes());
+            extern_types::JSC__ErrorInstance__putUnderAtom(error, self, name, code.as_value());
+            error
+        })
+    }
+
     /// As [`type_error`](Self::type_error), with these properties. Aborts if a name is an index.
     #[cold]
     pub fn type_error_with(
@@ -1492,6 +1508,9 @@ pub unsafe trait JsPayload: Sized + 'static {
     /// It is [`JsDerived`], so an object takes two payloads.
     #[doc(hidden)]
     const FOLLOWS_PAYLOAD_OF_BASE: bool = false;
+    /// Left to JavaScriptCore, `Object.keys()` lists them first and `Object.values()` after what was added.
+    #[doc(hidden)]
+    const DEFINES_OWN_ACCESSORS_AT_CREATION: bool = false;
     /// # Safety
     /// The caller writes the payload before anything else runs. A null `structure` is the class's own.
     #[doc(hidden)]
@@ -1783,6 +1802,9 @@ impl<'a, T: JsPayload> JsWrapper<'a, T> {
                     self.0.as_ptr(),
                     size,
                 );
+            }
+            if T::DEFINES_OWN_ACCESSORS_AT_CREATION {
+                extern_types::Bun__Bindgen__defineOwnAccessors(heap.global_ptr(), self.0.as_ptr());
             }
         }
         self

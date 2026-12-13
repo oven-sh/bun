@@ -334,7 +334,7 @@ pub(crate) fn one_shot_digest<'a>(
     match algorithm {
         HashBackend::Evp(md) => encode(heap, &md.digest(input.into()), encoding),
         HashBackend::RustCrypto(mut hasher) => {
-            hasher.update(input);
+            for_each_copied_chunk(input.into(), |chunk| hasher.update(chunk));
             encode(heap, &finish_to_bytes(&mut hasher, length)?, encoding)
         }
     }

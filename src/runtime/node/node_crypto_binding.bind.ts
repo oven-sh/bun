@@ -31,10 +31,9 @@ const queuesCallback = {
 
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
-const stringOrBuffer = b.bytes({ from: ["string", "buffer"], held: "handle" });
-/** For a job: the body copies the bytes once nothing more can run JavaScript. */
-const stringOrBufferForJob = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
-const passwordAndSaltForJob = { password: stringOrBufferForJob, salt: stringOrBufferForJob };
+/** The body copies the bytes once nothing more can run JavaScript. */
+const stringOrBuffer = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
+const passwordAndSalt = { password: stringOrBuffer, salt: stringOrBuffer };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
 /** Setting the properties of an error from BoringSSL can run a setter. */
 const syncKdf = { returns: b.bufferSource, ...js } as const;
@@ -314,21 +313,21 @@ export const crypto = b.namespace({
   pbkdf2: [
     /** `callback` is optional so that a call without one is this overload and reports `digest` first. The body reports the missing `callback`. */
     {
-      args: { ...passwordAndSaltForJob, ...pbkdf2Parameters, digest: b.string.local, callback: b.callable.optional },
+      args: { ...passwordAndSalt, ...pbkdf2Parameters, digest: b.string.local, callback: b.callable.optional },
       expected: { ...passwordAndSaltNames, digest: ["string"], callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::pbkdf2",
       length: 6,
       ...js,
     },
     {
-      args: { ...passwordAndSaltForJob, ...pbkdf2Parameters, callback: b.callable },
+      args: { ...passwordAndSalt, ...pbkdf2Parameters, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::pbkdf2_without_digest",
       ...js,
     },
   ],
   pbkdf2Sync: {
-    args: { password: stringOrBuffer, salt: stringOrBuffer, ...pbkdf2Parameters, digest: b.string.local },
+    args: { ...passwordAndSalt, ...pbkdf2Parameters, digest: b.string.local },
     expected: { ...passwordAndSaltNames, digest: ["string"] },
     rustPath: "crate::node::crypto::kdf::pbkdf2_sync",
     ...syncKdf,
@@ -400,21 +399,21 @@ export const crypto = b.namespace({
   setEngine: { length: 2, capability: "heap", throws: true },
   scrypt: [
     {
-      args: { ...passwordAndSaltForJob, keylen, options: ScryptOptions, callback: b.callable },
+      args: { ...passwordAndSalt, keylen, options: ScryptOptions, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::scrypt",
       length: 5,
       ...js,
     },
     {
-      args: { ...passwordAndSaltForJob, keylen, callback: b.callable },
+      args: { ...passwordAndSalt, keylen, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::scrypt_with_defaults",
       ...js,
     },
   ],
   scryptSync: {
-    args: { password: stringOrBuffer, salt: stringOrBuffer, keylen, options: ScryptOptions },
+    args: { ...passwordAndSalt, keylen, options: ScryptOptions },
     expected: passwordAndSaltNames,
     rustPath: "crate::node::crypto::kdf::scrypt_sync",
     ...syncKdf,

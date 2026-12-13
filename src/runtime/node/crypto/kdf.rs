@@ -186,7 +186,7 @@ enum PasswordKdf {
     Scrypt(ScryptParams),
 }
 
-fn copy_for_job<'a>(
+fn copy_input<'a>(
     heap: &JsHeap<'a>,
     input: StringOrJsBytes<'a>,
     size_error: &str,
@@ -226,17 +226,18 @@ impl PasswordKdf {
     fn run_sync<'a>(
         self,
         cx: &mut JsScope<'a>,
-        password: JsBytes<'a>,
-        salt: JsBytes<'a>,
+        password: StringOrJsBytes<'a>,
+        salt: StringOrJsBytes<'a>,
         keylen: u32,
     ) -> Result<'a, Buffer<'a>> {
         let heap = &cx.heap;
-        let (password, salt) = (password.get(heap), salt.get(heap));
-        check_size_int32(heap, password.len(), "pass is too large")?;
-        check_size_int32(heap, salt.len(), "salt is too large")?;
+        let password = copy_input(heap, password, "pass is too large")?;
+        let salt = copy_input(heap, salt, "salt is too large")?;
         let _clear = ClearErrorOnReturn::new();
-        heap.create_sensitive_buffer_with(keylen as usize, |out| self.derive(password, salt, out))?
-            .ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
+        heap.create_sensitive_buffer_with(keylen as usize, |out| {
+            self.derive(&password, &salt, out)
+        })?
+        .ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
     }
 
     fn schedule<'a>(
@@ -249,8 +250,8 @@ impl PasswordKdf {
     ) -> Result<'a, ()> {
         let job = PasswordKdfJob {
             kdf: self,
-            password: copy_for_job(&cx.heap, password, "pass is too large")?,
-            salt: copy_for_job(&cx.heap, salt, "salt is too large")?,
+            password: copy_input(&cx.heap, password, "pass is too large")?,
+            salt: copy_input(&cx.heap, salt, "salt is too large")?,
             length: keylen as usize,
         };
         job.schedule(cx, callback);
@@ -310,8 +311,8 @@ pub(crate) fn pbkdf2_without_digest<'a>(
 
 pub(crate) fn pbkdf2_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: JsBytes<'a>,
-    salt: JsBytes<'a>,
+    password: StringOrJsBytes<'a>,
+    salt: StringOrJsBytes<'a>,
     iterations: u32,
     keylen: u32,
     digest: Text<'a>,
@@ -389,8 +390,8 @@ pub(crate) fn scrypt_with_defaults<'a>(
 
 pub(crate) fn scrypt_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: JsBytes<'a>,
-    salt: JsBytes<'a>,
+    password: StringOrJsBytes<'a>,
+    salt: StringOrJsBytes<'a>,
     keylen: u32,
     options: &ScryptOptions,
 ) -> Result<'a, Buffer<'a>> {

@@ -1793,6 +1793,26 @@ describe("JWK import validation", () => {
     });
   });
 
+  describe.each([
+    ["padding inside", (text: string) => text.slice(0, 8) + "=" + text.slice(8)],
+    ["a character of neither alphabet", (text: string) => text.slice(0, 8) + "!" + text.slice(8)],
+    ["a character above U+00FF", (text: string) => String.fromCharCode(0x100 + text.charCodeAt(0)) + text.slice(1)],
+    ["a lone last digit", (text: string) => text + "AAA".slice((text.length + 2) % 4)],
+  ])("a JWK member with %s", (_, change) => {
+    it.each([
+      [{ name: "AES-GCM", length: 192 }, "encrypt", "k"],
+      [{ name: "HMAC", hash: "SHA-256" }, "sign", "k"],
+      [rsaParams("RSA-PSS"), "verify", "n"],
+      [{ name: "ECDSA", namedCurve: "P-384" }, "verify", "x"],
+      [{ name: "ML-DSA-44" }, "verify", "pub"],
+    ])("is refused for %j", async (algorithm, usage, member) => {
+      const generated = await subtle.generateKey(algorithm, true, usage === "encrypt" ? [usage] : ["sign", "verify"]);
+      const jwk = await subtle.exportKey("jwk", generated.publicKey ?? generated);
+      jwk[member] = change(jwk[member]);
+      expect(await rejection(subtle.importKey("jwk", jwk, algorithm, true, [usage]))).toBe("DataError");
+    });
+  });
+
   it("RSA private keys need the n that is p times q, and no oth", async () => {
     const algorithm = {
       name: "RSASSA-PKCS1-v1_5",
@@ -2293,6 +2313,29 @@ describe("SubtleCrypto errors", () => {
     expect(error.cause).toBeInstanceOf(Error);
     expect(error.cause.message).toBe(message);
     expect(Object.keys(error)).not.toContain("cause");
+  });
+
+  it.each([
+    ["pkcs8", "sign"],
+    ["spki", "verify"],
+  ])("a failed unwrapKey of %s has no cause", async (format, usage) => {
+    const gcm = { name: "AES-GCM", iv: filled(12) };
+    const key = await subtle.importKey("raw", filled(16), gcm, false, ["encrypt", "unwrapKey"]);
+    const wrapped = await subtle.encrypt(gcm, key, filled(8));
+    const error = await subtle.unwrapKey(format, wrapped, key, gcm, "Ed25519", true, [usage]).catch((e: any) => e);
+    expect([error.name, error.cause]).toEqual(["DataError", undefined]);
+  });
+
+  it.each([
+    ["ERR_MISSING_ARGS", "digest", []],
+    ["ERR_INVALID_ARG_TYPE", "digest", ["SHA-1", "text"]],
+    ["ERR_INVALID_ARG_VALUE", "generateKey", ["X25519", true, ["Sign"]]],
+    ["ERR_MISSING_OPTION", "generateKey", [{ name: "AES-GCM" }, true, ["encrypt"]]],
+    ["ERR_OUT_OF_RANGE", "generateKey", [{ name: "AES-GCM", length: -1 }, true, ["encrypt"]]],
+  ])("%s is an own property of a plain TypeError", async (code, method, args) => {
+    const error = await subtle[method](...args).catch((e: any) => e);
+    expect(Object.getPrototypeOf(error)).toBe(TypeError.prototype);
+    expect({ ...error }).toEqual({ code });
   });
 
   const notABuffer = "2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.";

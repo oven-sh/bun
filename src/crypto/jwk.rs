@@ -50,6 +50,7 @@ pub enum Value<'k> {
     Text(&'static str),
     /// To be encoded as base64url.
     Bytes(SensitiveBytes),
+    /// A secret key, encoded like `Bytes`.
     BorrowedBytes(&'k [u8]),
     /// `ext`: only extractable keys are exported.
     True,

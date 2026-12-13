@@ -90,6 +90,7 @@ impl ErrorQueue {
         Self::capture(0)
     }
 
+    /// Does not clear the thread's queue.
     pub(crate) fn from_packed_error(packed_error: u32) -> Self {
         let stack = Vec::new();
         Self {

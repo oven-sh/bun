@@ -166,15 +166,10 @@ pub(super) fn with_input_bytes<'a, R>(
 pub(super) fn copy_bytes<'a>(
     heap: &JsHeap<'a>,
     buffer: JsLocal<'a, BufferSource>,
-) -> Result<'a, Vec<u8>> {
-    Ok(with_input_bytes(heap, buffer, |it| it.try_to_vec())??)
-}
-
-pub(super) fn copy_sensitive_bytes<'a>(
-    heap: &JsHeap<'a>,
-    buffer: JsLocal<'a, BufferSource>,
 ) -> Result<'a, SensitiveBytes> {
-    copy_bytes(heap, buffer).map(Into::into)
+    Ok(with_input_bytes(heap, buffer, |it| {
+        SensitiveBytes::try_copy(it)
+    })??)
 }
 
 impl<'a> IdlValue<'a, '_> {
@@ -192,19 +187,19 @@ impl<'a> IdlValue<'a, '_> {
     }
 
     #[cold]
-    fn error_with_code(
+    fn coded_type_error(
         self,
         heap: &JsHeap<'a>,
         code: ErrorCode,
         reason: &dyn Display,
     ) -> Error<'a> {
-        let (source, context) = (self.source, self.context);
-        heap.error_with_code(code, format_args!("{source}{context} {reason}"))
+        let message = format!("{}{} {reason}", self.source, self.context);
+        heap.coded_type_error(code, [EncodedSlice::latin1(message.as_bytes())])
     }
 
     #[cold]
     fn invalid_arg_type(self, heap: &JsHeap<'a>, reason: &str) -> Error<'a> {
-        self.error_with_code(heap, ErrorCode::INVALID_ARG_TYPE, &reason)
+        self.coded_type_error(heap, ErrorCode::INVALID_ARG_TYPE, &reason)
     }
 
     pub(super) fn to_boolean(self) -> bool {
@@ -252,15 +247,8 @@ impl<'a> IdlValue<'a, '_> {
         if !number.is_finite() {
             return Err(self.invalid_arg_type(&cx.heap, "is not a finite number."));
         }
-        let (source, context, heap) = (self.source, self.context, &cx.heap);
-        // Node's is a `TypeError`, and `ErrorCode::OUT_OF_RANGE` makes a `RangeError`.
-        Err(heap.type_error_with(
-            format_args!("{source}{context} is outside the expected range of 0 to {max}."),
-            [(
-                heap.create_latin1_atom_string(b"code"),
-                heap.create_latin1_string(b"ERR_OUT_OF_RANGE").as_value(),
-            )],
-        ))
+        let reason = format_args!("is outside the expected range of 0 to {max}.");
+        Err(self.coded_type_error(&cx.heap, ErrorCode::OUT_OF_RANGE, &reason))
     }
 
     pub(super) fn to_unsigned_long(self, cx: &mut JsScope<'a>) -> Result<'a, u32> {
@@ -285,7 +273,7 @@ impl<'a> IdlValue<'a, '_> {
         from_name(&text).ok_or_else(|| {
             let prefix = format!("{}{} '", self.source, self.context);
             let suffix = format!("' is not a valid enum value of type {name}.");
-            cx.heap.error_with_code_of_parts(
+            cx.heap.coded_type_error(
                 ErrorCode::INVALID_ARG_VALUE,
                 [
                     EncodedSlice::latin1(prefix.as_bytes()),
@@ -434,7 +422,7 @@ impl<'a> IdlValue<'a, '_> {
         key: &str,
     ) -> Error<'a> {
         let name = dictionary_type.name();
-        self.error_with_code(
+        self.coded_type_error(
             heap,
             ErrorCode::MISSING_OPTION,
             &format_args!(
@@ -560,10 +548,9 @@ impl<'a> ArgumentReader<'a> {
             });
         }
         let (source, present) = (ValueSource::Method(method), args.len());
-        Err(heap.error_with_code(
-            ErrorCode::MISSING_ARGS,
-            format_args!("{source}{required} arguments required, but only {present} present."),
-        ))
+        let message = format!("{source}{required} arguments required, but only {present} present.");
+        let message = EncodedSlice::latin1(message.as_bytes());
+        Err(heap.coded_type_error(ErrorCode::MISSING_ARGS, [message]))
     }
 
     pub(super) fn next(&mut self) -> IdlValue<'a, 'static> {
@@ -631,7 +618,10 @@ impl<'a> IdlDictionary<'a> {
     /// All members are read before a hash is normalized. That can run script, so buffers are copied last.
     fn to_params(&self, cx: &mut JsScope<'a>) -> Result<'a, Params> {
         let copy_optional = |heap: &JsHeap<'a>, buffer: Option<JsLocal<'a, BufferSource>>| {
-            buffer.map_or_else(|| Ok(Vec::new()), |buffer| copy_bytes(heap, buffer))
+            buffer.map_or_else(
+                || Ok(SensitiveBytes::default()),
+                |buffer| copy_bytes(heap, buffer),
+            )
         };
         Ok(match self.dictionary_type {
             DictionaryType::Algorithm => Params::None,

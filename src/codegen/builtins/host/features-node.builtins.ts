@@ -81,6 +81,8 @@ export default b.declarations(
   extendAll(
     ["NodeCrypto", "X509", "Buffer"],
     ...nativeBindings("Bindgen", "node_crypto_binding.bind.ts", "crypto", ...nodeCryptoClasses),
+    ...nativeBindings("Bindgen", "key_object.bind.ts", "KeyObject"),
+    ...nativeBindings("Bindgen", "x509_certificate.bind.ts", "X509Certificate"),
   ),
   extendAll(["NodeCrypto"], "node:crypto", ...nodeCryptoClasses.map(name => `%${name}%`)),
   extendAll(
@@ -91,8 +93,6 @@ export default b.declarations(
     "%PublicKeyObject%",
     "%PrivateKeyObject%",
     "%X509Certificate%",
-    ...nativeBindings("Bindgen", "key_object.bind.ts", "KeyObject"),
-    ...nativeBindings("Bindgen", "x509_certificate.bind.ts", "X509Certificate"),
   ),
 
   extendAll(

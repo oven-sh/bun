@@ -251,6 +251,8 @@ const modulesWithNativeBindings: [specifier: string, remove: string, call: strin
   ["bun:sqlite", "sqlite", `new imported.Database(":memory:")`],
   ["node:vm", "node-vm", `imported.runInNewContext("1")`],
   ["node:crypto", "node-crypto", `imported.createHash("sha256")`],
+  ["node:crypto", "node-crypto", `imported.KeyObject.from()`],
+  ["node:crypto", "node-crypto", `new imported.X509Certificate("")`],
   ["node:worker_threads", "worker", `new imported.Worker("./none.js")`],
   ["node:dns", "dns", `new imported.Resolver()`],
   ["node:dns", "dns", `imported.lookup("localhost", () => {})`],

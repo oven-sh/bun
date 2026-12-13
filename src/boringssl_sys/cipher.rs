@@ -11,7 +11,7 @@ use crate::{ENGINE, ERR_clear_error, EVP_CIPHER, EVP_CIPHER_CTX, output};
 
 pub const AES_BLOCK_SIZE: usize = 16;
 const AES_MAXNR: usize = 14;
-/// RFC 3394: the input is a multiple of this, and the output is one block longer.
+/// RFC 3394: the input is a multiple of this, and the output is longer by this.
 pub const AES_KEY_WRAP_BLOCK_SIZE: usize = 8;
 pub const CHACHA20_POLY1305_KEY_LENGTH: usize = 32;
 pub const CHACHA20_POLY1305_NONCE_LENGTH: usize = 12;
@@ -66,7 +66,7 @@ bun_opaque::opaque_handle! {
 }
 
 bun_opaque::owned_handle! {
-    /// Always has a cipher.
+    /// Has a cipher once it is initialized.
     OwnedEvpCipherCtx(EVP_CIPHER_CTX) => EVP_CIPHER_CTX_free;
     OwnedEvpAeadCtx(EVP_AEAD_CTX) => EVP_AEAD_CTX_free;
 }
@@ -516,7 +516,7 @@ impl AesKey {
         unsafe { AES_encrypt(block, out, self.0.as_ptr()) }
     }
 
-    /// RFC 3394. `out` needs one block more than `data`.
+    /// RFC 3394. `out` needs [`AES_KEY_WRAP_BLOCK_SIZE`] bytes more than `data`.
     pub fn wrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: `with` has set the key, and there is room for what it writes.
         unsafe {
@@ -528,7 +528,7 @@ impl AesKey {
         }
     }
 
-    /// RFC 3394. `out` needs one block less than `data`, and is written to even on failure.
+    /// RFC 3394. `out` needs [`AES_KEY_WRAP_BLOCK_SIZE`] bytes less than `data`, and is written to even on failure.
     pub fn unwrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: `with` has set the key, and there is room for what it writes.
         unsafe {

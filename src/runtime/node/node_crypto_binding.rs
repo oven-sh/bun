@@ -126,11 +126,14 @@ impl JobContext for RandomFillJob {
         {
             let target = js.memory.as_ref().unwrap_or(&js.value).value();
             if !ArrayBuffer::write_to_live(target, offset, &scratch) {
-                let error = global.err(
-                    jsc::ErrorCode::CRYPTO_OPERATION_FAILED,
-                    format_args!("The buffer was detached or resized before it was filled"),
-                );
-                args = [error.to_js(), JSValue::UNDEFINED];
+                let error = JsScope::of(global, |cx| {
+                    let buffer = JsLocal::new(&cx.heap, js.value.value()).downcast();
+                    let cx =
+                        (buffer.and_then(|it| cx.in_realm_of(it))).expect("a buffer has a realm");
+                    let message = "The buffer was detached or resized before it was filled";
+                    (util::operation_failed(&cx.heap, message).into_value(cx)).map(JsLocal::to_js)
+                });
+                args = [error?, JSValue::UNDEFINED];
             }
         }
         global.bun_vm().event_loop().run_callback(

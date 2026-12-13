@@ -38,7 +38,7 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>>
         ErrorKind::InvalidAccessError,
         "key is not extractable",
     )?;
-    // A zero-modulus RSA key imports from JWK, but cannot be exported. The raw formats get their own error below.
+    // A zero-modulus RSA key imports from JWK, but cannot be exported. These three formats get their own error below.
     if !matches!(
         format,
         KeyFormat::RawPublic | KeyFormat::RawPrivate | KeyFormat::RawSeed

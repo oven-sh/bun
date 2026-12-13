@@ -2,7 +2,6 @@
 
 use core::cmp::Ordering;
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use core::num::NonZeroU16;
 use core::ptr::{NonNull, null, null_mut};
 
 use bun_core::vec::BorrowedCursor;
@@ -63,7 +62,6 @@ unsafe extern "C" {
     fn BN_gcd(r: &BIGNUM, a: &BIGNUM, b: &BIGNUM, ctx: &BN_CTX) -> c_int;
     fn BN_set_bit(a: &BIGNUM, n: c_int) -> c_int;
     fn BN_rshift1(r: &BIGNUM, a: &BIGNUM) -> c_int;
-    safe fn BN_mod_word(a: &BIGNUM, w: u64) -> u64;
     fn BN_rand(rnd: &BIGNUM, bits: c_int, top: c_int, bottom: c_int) -> c_int;
     safe fn BN_CTX_new() -> Option<OwnedBnCtx>;
     fn BN_CTX_free(ctx: *mut BN_CTX);
@@ -126,7 +124,10 @@ impl OwnedBignum {
         BN_new()
     }
 
+    /// `BN_bin2bn` keeps leading zero words, and other functions compute on them.
     pub fn from_be_bytes(bytes: RacyBytes<'_>) -> Option<Self> {
+        let zero_words = bytes.chunks::<u64>().take_while(|&it| it == 0).count();
+        let (_, bytes) = bytes.split_at(zero_words * size_of::<u64>())?;
         // SAFETY: BoringSSL reads `bytes.len()` bytes, whatever they are.
         unsafe { BN_bin2bn(bytes.as_ptr(), bytes.len(), null_mut()) }
     }
@@ -239,10 +240,6 @@ impl BIGNUM {
         let ctx = BN_CTX_new()?;
         // SAFETY: nothing else has the result or the context.
         BN_new().filter(|gcd| unsafe { BN_gcd(gcd, self, other, &ctx) } == 1)
-    }
-
-    pub fn rem_u16(&self, divisor: NonZeroU16) -> u16 {
-        BN_mod_word(self, divisor.get().into()) as u16
     }
 
     pub fn rshift1(&self) -> Option<OwnedBignum> {

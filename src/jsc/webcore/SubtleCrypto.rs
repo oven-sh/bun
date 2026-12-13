@@ -14,7 +14,7 @@ use bun_crypto::web::{
 
 use super::crypto_webidl::{
     AlgorithmIdentifier, ArgumentReader, MapWebError as _, catch_exception, check_size, copy_bytes,
-    copy_sensitive_bytes, parse_jwk, with_input_bytes,
+    parse_jwk, with_input_bytes,
 };
 use super::{CryptoKey, DomContext};
 use crate::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result};
@@ -74,7 +74,14 @@ impl JobOutput {
             Some(import_params) if import_params.format == KeyFormat::Jwk => {
                 Self::WrappedJwk(bytes, import_params)
             }
-            Some(import_params) => Self::Key(import_params.import_bytes(bytes[..].into())?),
+            Some(import_params) => {
+                let key = import_params.import_bytes(bytes[..].into());
+                // Why the parser failed depends on the bytes, which are secret.
+                Self::Key(key.map_err(|error| web::Error {
+                    cause: None,
+                    ..error
+                })?)
+            }
         })
     }
 
@@ -112,7 +119,7 @@ enum SubtleJob {
     Sign(SignOperation, SensitiveBytes),
     Verify {
         operation: SignOperation,
-        signature: Vec<u8>,
+        signature: SensitiveBytes,
         data: SensitiveBytes,
     },
     DeriveBits(DeriveBitsOperation, Option<ImportParams>),
@@ -288,7 +295,7 @@ fn run_cipher_on_buffer<'a>(
 ) -> MethodResult<'a> {
     let len = data.with_racy_bytes(&cx.heap, |it| it.len());
     let cipher = CipherOperation::new(direction, algorithm, key, len).map_web_err(cx)?;
-    let data = copy_sensitive_bytes(&cx.heap, data)?;
+    let data = copy_bytes(&cx.heap, data)?;
     run_cipher(cx, cipher, data, import_params)
 }
 
@@ -327,7 +334,7 @@ impl SubtleCrypto {
         let data = args.next().to_buffer_source(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Sign)?;
         let operation = SignOperation::new(SignMode::Sign, algorithm, &key).map_web_err(cx)?;
-        SubtleJob::Sign(operation, copy_sensitive_bytes(&cx.heap, data)?).schedule(cx)
+        SubtleJob::Sign(operation, copy_bytes(&cx.heap, data)?).schedule(cx)
     }
 
     pub(crate) fn verify<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> MethodResult<'a> {
@@ -340,7 +347,7 @@ impl SubtleCrypto {
         SubtleJob::Verify {
             operation: SignOperation::new(SignMode::Verify, algorithm, &key).map_web_err(cx)?,
             signature: copy_bytes(&cx.heap, signature)?,
-            data: copy_sensitive_bytes(&cx.heap, data)?,
+            data: copy_bytes(&cx.heap, data)?,
         }
         .schedule(cx)
     }
@@ -358,7 +365,7 @@ impl SubtleCrypto {
         match digest.map_web_err(cx)? {
             // It settles in a task of its own, however short the input is.
             Some(digest) => SubtleJob::Done(Ok(digest)),
-            None => SubtleJob::Digest(hash, copy_sensitive_bytes(&cx.heap, data)?),
+            None => SubtleJob::Digest(hash, copy_bytes(&cx.heap, data)?),
         }
         .schedule(cx)
     }

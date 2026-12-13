@@ -1153,6 +1153,18 @@ it("verifyError should not be on the prototype of DiffieHellman and DiffieHellma
   expect("verifyError" in dhg).toBeTrue();
   expect(dhg.verifyError).toBe(0);
 });
+it("verifyError comes before the properties that are added", () => {
+  class Group extends crypto.DiffieHellmanGroup {
+    added = 1;
+  }
+  const prime = crypto.getDiffieHellman("modp5").getPrime();
+  for (const dh of [new Group("modp5"), Object.assign(crypto.createDiffieHellman(prime, 2), { added: 1 })]) {
+    expect([Object.keys(dh), Object.values(dh)]).toEqual([
+      ["verifyError", "added"],
+      [dh.verifyError, 1],
+    ]);
+  }
+});
 it("verifyError can be redefined with Object.defineProperty()", () => {
   const dh = crypto.createDiffieHellmanGroup("modp5");
   expect(Object.defineProperty(dh, "verifyError", { value: dh.verifyError }).verifyError).toBe(0);
@@ -1332,6 +1344,11 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
   await promise;
 });
 
+it("leading zeros do not count for the size of a number", () => {
+  const moreThanBoringSSLTakes = 64 * 1024 ** 2 + 8;
+  expect(crypto.checkPrimeSync(Buffer.alloc(moreThanBoringSSLTakes).fill(7, moreThanBoringSSLTakes - 1))).toBe(true);
+});
+
 describe("generatePrimeSync()", () => {
   // A concurrent test that times out leaves its process running.
   const controller = new AbortController();
@@ -1363,6 +1380,11 @@ describe("generatePrimeSync()", () => {
 
   it.concurrent.each([
     [128, { add: 5n }, 1n],
+    [128, { add: 1n, rem: 0n }, 0n],
+    [128, { add: 12n, rem: 11n, safe: true }, 11n],
+    [128, { add: 2n ** 63n + 1n, rem: 2n ** 63n, safe: true }, 2n ** 63n],
+    [128, { add: 2n ** 64n + 1n, rem: 2n ** 64n, safe: true }, 2n ** 64n],
+    [130, { add: 8191n, rem: 8190n }, 8190n],
     [64, { add: 10n }, 1n],
     [64, { add: 30n, rem: 7n }, 7n],
     [64, { add: 2n ** 63n, rem: 29n }, 29n],
@@ -1407,39 +1429,17 @@ describe("generatePrimeSync()", () => {
     expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(expected));
   });
 
-  // In a process of its own, where nothing else of these sizes is freed, so the allocator soon hands out what `call` frees.
-  function countResiduesInFreedMemory(call) {
-    const script = `
-      const crypto = require("node:crypto"), add = 2n * crypto.generatePrimeSync(64, { bigint: true }), buffers = [];
-      // The search keeps a residue for each of the 1027 odd primes below 8192, which fits either width.
-      const patterns = [Uint16Array, Uint32Array].map(Type => ({
-        size: 1027 * Type.BYTES_PER_ELEMENT,
-        needle: Buffer.from(Type.from([29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n], prime => Number(add % prime)).buffer),
-      }));
-      for (let i = 0; i < 20; i++) {
-        ${call};
-        for (const { size } of [...patterns, ...patterns, ...patterns]) buffers.push(Buffer.allocUnsafeSlow(size));
-      }
-      console.log(buffers.filter(buffer => patterns.some(({ needle }) => buffer.includes(needle))).length);
-    `;
-    return bunRun(["-e", script]);
-  }
-
-  it.concurrent("clears the residues of options.add before it frees them", async () => {
-    expect(await countResiduesInFreedMemory(`crypto.generatePrimeSync(96, { add })`)).toSpawn("0");
-  });
-
-  // Sanitizer and debug builds do not hand freed memory back as it was.
-  it.concurrent.skipIf(isDebug || isASAN).each([
-    [16, 0],
-    [32, 1],
-  ])("residues of %p bits are found if they are not cleared", async (_, index) => {
-    const call = `Buffer.allocUnsafeSlow(patterns[${index}].size).fill(patterns[${index}].needle).buffer.transfer(0)`;
-    expect(await countResiduesInFreedMemory(call)).toMatchObject({
-      stdout: expect.stringMatching(/^[1-9]\d*$/),
-      stderr: "",
-      exitCode: 0,
-    });
+  // A search that goes on from a candidate to its neighbor finds those more often, and doubles the mean.
+  it("does not prefer primes that follow a long gap", () => {
+    const [bits, add, totient, samples] = [80, 30030n, 5760, 200];
+    let steps = 0;
+    for (let i = 0; i < samples; i++) {
+      let candidate = crypto.generatePrimeSync(bits, { add, rem: add - 1n, bigint: true });
+      do steps++;
+      while (!crypto.checkPrimeSync((candidate -= add)));
+    }
+    const meanGap = (bits * Math.LN2 * totient) / Number(add);
+    expect(steps / samples).toBeLessThan(1.5 * meanGap);
   });
 
   it("treats a detached buffer as empty", () => {
@@ -2676,6 +2676,8 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
     ["createCipheriv()", 5, 300, `[rc4(original), rc4(flipped)].includes(rc4(bytes))`],
     // A key that is longer than a block, which is 128 bytes here, is hashed first.
     ["createHmac()", 200, 300, `[hmac(original), hmac(flipped)].includes(hmac(bytes))`],
+    ["pbkdf2Sync()", 5, 300, `[pbkdf2(original), pbkdf2(flipped)].includes(pbkdf2(bytes))`],
+    ["scryptSync()", 5, 300, `[scrypt(original), scrypt(flipped)].includes(scrypt(bytes))`],
   ])("%s", async (_, offset, rounds, invariant) => {
     using dir = tempDir("read-once", {
       "writer.js": `
@@ -2697,6 +2699,8 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
         const validSignatures = [original, flipped].map(message => crypto.sign(null, message, signer).toString("hex"));
         const rc4 = key => crypto.createCipheriv("rc4", key.subarray(0, 16), null).update(zeros, null, "hex");
         const hmac = key => crypto.createHmac("blake2b512", key.subarray(0, 400)).digest("hex");
+        const pbkdf2 = salt => crypto.pbkdf2Sync(zeros, salt.subarray(0, 16), 1, 200, "sha1").toString("hex");
+        const scrypt = password => crypto.scryptSync(password.subarray(0, 16), zeros, 16, { N: 2 }).toString("hex");
         function decrypt(data) {
           const decipher = crypto.createDecipheriv("aes-128-gcm", zeros, zeros).setAuthTag(cipher.getAuthTag());
           const plain = decipher.update(data);
@@ -2745,12 +2749,17 @@ it("callbacks receive objects of the caller's realm", async () => {
         generateKey: await promisify(crypto.generateKey)("hmac", { length: 8 }),
         generatePrime: await promisify(crypto.generatePrime)(8),
         error: await promisify(crypto.generatePrime)(1).catch(error => error),
+        randomFill: await new Promise(resolve => {
+          const buffer = new ArrayBuffer(8);
+          crypto.randomFill(buffer, resolve);
+          buffer.transfer();
+        }),
       };
       done(Object.keys(results).map(name => name + ":" + (results[name] instanceof Object)).join());
     }).catch(error => fail(String(error)));
   }`)(resolve, reject);
   expect(await promise).toBe(
-    "scrypt:true,pbkdf2:true,hkdf:true,sign:true,generateKey:true,generatePrime:true,error:true",
+    "scrypt:true,pbkdf2:true,hkdf:true,sign:true,generateKey:true,generatePrime:true,error:true,randomFill:true",
   );
 });
 
@@ -2802,13 +2811,15 @@ describe.concurrent("temporary copies", () => {
       const key = crypto.createPrivateKey(require("node:fs").readFileSync("rsa_private_2048.pem"));
       // From the middle, since the allocator writes at the start of what it frees.
       const secret = key.export({ format: "der", type: "pkcs8" }), needle = secret.subarray(600, 632);
+      const text = secret.toString("hex", 0, secret.length >> 1), textNeedle = Buffer.from(text.slice(600, 632));
+      const hkdf = await subtle.importKey("raw", zeros, "HKDF", false, ["deriveBits"]);
       const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), retained = [], buffers = [];
       for (let i = 0; i < 20; i++) {
         ${call};
-        // The sizes of a copy, of one with a header, and of one in a buffer that has doubled to 2 KiB.
-        for (const extra of [0, 0, 16, 16, 800, 800]) buffers.push(Buffer.allocUnsafeSlow(secret.length + extra));
+        // The sizes of a copy, of one with a header, of one in a buffer that has doubled to 2 KiB, and of two bytes for each character.
+        for (const extra of [0, 0, 16, 16, 800, 800, 1300, 1300]) buffers.push(Buffer.allocUnsafeSlow(secret.length + extra));
       }
-      console.log(buffers.filter(buffer => buffer.includes(needle)).length);
+      console.log(buffers.filter(buffer => buffer.includes(needle) || buffer.includes(textNeedle)).length);
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
@@ -2823,8 +2834,16 @@ describe.concurrent("temporary copies", () => {
   it.each([
     `crypto.createHmac("sha256", secret).digest()`,
     `crypto.hkdfSync("sha256", secret, "", "", 16)`,
+    `crypto.pbkdf2Sync(secret, "", 1, 16, "sha256")`,
+    `crypto.pbkdf2Sync("\\xe9" + text, "", 1, 16, "sha256")`,
+    `crypto.scryptSync("\\xe9" + text, "", 16, { N: 2 })`,
     `await promisify(crypto.pbkdf2)(secret, "", 1, 16, "sha256")`,
     `await promisify(crypto.scrypt)(secret, "", 16, { N: 2 })`,
+    `await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: secret, info: zeros }, hkdf, 128)`,
+    // The parameters have been copied when the key is refused.
+    `await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: secret, info: zeros }, aes, 128).catch(() => {})`,
+    `await subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt: secret, iterations: 1 }, aes, 128).catch(() => {})`,
+    `await subtle.encrypt({ name: "AES-GCM", iv: zeros, additionalData: secret }, aes, zeros).catch(() => {})`,
     `retained.push(structuredClone(crypto.createSecretKey(secret)))`,
     `retained.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
     `retained.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,

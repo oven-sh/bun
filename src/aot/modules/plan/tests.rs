@@ -1153,10 +1153,32 @@ init_y();
         assert_eq!(targets_of(plan.module("main.mjs")), [y]);
         assert_eq!(targets_of(y), [x]);
         assert!(targets_of(x).is_empty());
-        assert!(!plan.graph.caches_evaluation_error(x));
+        assert!(plan.graph.caches_evaluation_error(x));
         let mut holders = plan.graph.wrapped().of_file(file).iter();
         assert!(holders.all(|inner| plan.graph.erased(file, inner.statement)));
     });
+}
+
+#[test]
+fn a_wrapped_module_whose_error_may_be_caught_can_be_required_again() {
+    let calls = [
+        ("require_x();", true),
+        ("if (globalThis.x) require_x();", true),
+        ("try { require_x(); } catch {}", false),
+        ("export function f() { return require_x(); }", false),
+        ("var require_y = __commonJS(() => { require_x(); }); try { require_y(); } catch {}", false),
+    ];
+    for (call, expected) in calls {
+        let main = format!(
+            "{WRAPPERS}var require_x = __commonJS((exports) => {{ exports.n = 1; }});\n{call}\n"
+        );
+        with_plan(&[("main.mjs", main.as_str())], |plan| {
+            let file = plan.file("main.mjs");
+            let callback = plan.graph.inner_modules(file)[0];
+            let x = ModuleRef::Inner { file, callback };
+            assert_eq!(plan.graph.caches_evaluation_error(x), expected, "{call}");
+        });
+    }
 }
 
 #[test]

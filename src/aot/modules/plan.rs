@@ -1621,10 +1621,22 @@ impl ModuleGraph {
             ModuleRef::Facade(_) | ModuleRef::Check(_) => true,
             ModuleRef::Inner { file, callback } => {
                 let inner = self.wrapped().of_callback(file, callback);
-                inner.is_some_and(|inner| inner.caches_evaluation_error)
+                inner.is_some_and(|inner| {
+                    inner.caches_evaluation_error || self.is_never_required_behind_throw(module)
+                })
             }
             ModuleRef::Runtime(_) | ModuleRef::External { .. } => false,
         }
+    }
+
+    /// Every call that evaluates the wrapped module stands in the top-level code of a body, where nothing catches what the module throws.
+    fn is_never_required_behind_throw(&self, module: ModuleRef) -> bool {
+        let ModuleRef::Inner { file, .. } = module else {
+            return false;
+        };
+        !self.runs_tests()
+            && !self.may_be_reevaluated(file)
+            && !self.plan.has(&self.plan.order.is_required_at_any_time, module)
     }
 
     pub fn find_commonjs_main(&self, entry_points: &[EntryPoint]) -> Option<FileId> {

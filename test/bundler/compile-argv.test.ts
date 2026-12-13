@@ -8,6 +8,13 @@ function jscOption(stderr: string, name: string): string | undefined {
 }
 
 describe("bundler", () => {
+  itBundled("compile/CompileExecArgvDnsResultOrder", {
+    compile: { execArgv: ["--dns-result-order=ipv4first"] },
+    backend: "cli",
+    files: { "/entry.ts": `console.log(require("node:dns").getDefaultResultOrder());` },
+    run: { stdout: "ipv4first" },
+  });
+
   // --disallow-code-generation-from-strings=strict baked into the executable: it is on with no
   // arguments, a Worker has it and reports it, BUN_OPTIONS cannot lower it, its own command line is
   // not read as flags, and BUN_JSC_useDollarVM does not bring back $vm (which evaluates strings).

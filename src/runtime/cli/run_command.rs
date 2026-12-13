@@ -1182,15 +1182,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             argv: std::mem::take(&mut ctx.passthrough).leak(),
             graph: Some(graph),
             smol: ctx.runtime_options.smol,
-            // `Options::dns_result_order` is `u8` until the
-            // b2-cycle widens it to `bun_dns::Order`; the enum is
-            // `#[repr(u8)]` so `as u8` is exact.
-            dns_result_order: bun_dns::Order::from_string_or_die(
-                &ctx.runtime_options.dns_result_order,
-            ) as u8,
             ..Default::default()
         };
         let vm = VirtualMachine::init_with_module_graph(ctx.log, options)?;
+        vm.dns_result_order
+            .set(bun_dns::Order::from_string_or_die(&ctx.runtime_options.dns_result_order) as u8);
         crate::cli::run_compiled::decode_requested_crash_report();
         if graph.runtime_options.jit_policy > 1.0 {
             vm.jsc_vm()

@@ -3494,9 +3494,6 @@ pub struct Options {
     // outlives the VM, so the inner lifetime is erased to `'static`.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
     pub smol: bool,
-    // LAYERING: real type is `bun_runtime::dns_jsc::Order` (forward
-    // dep); stored as its `u8` repr.
-    pub dns_result_order: u8,
     /// `--print` needs the result from evaluating the main module.
     pub eval: bool,
     pub graph: Option<&'static bun_standalone_graph::Graph>,

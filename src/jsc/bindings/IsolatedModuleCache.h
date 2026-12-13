@@ -38,9 +38,8 @@ public:
     // the same path → not cacheable by path alone).
     static bool canUse(JSC::VM&, void* bunVM, const BunString* typeAttribute = nullptr);
 
-    // The gate for require(), with the loader that require.extensions chooses, or BunLoaderTypeNone if that makes what the file's own loader makes.
-    // Empty too if a function of the program loads the file, until that calls one of the built-in ones.
-    static std::optional<BunLoaderType> loaderForRequire(Zig::GlobalObject*, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called);
+    // canUse() for require(): the loader that require.extensions chooses, None for the file's own, empty too for a function of the program.
+    static std::optional<BunLoaderType> loaderForRequire(Zig::GlobalObject*, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called, const CodeString* pluginContents = nullptr);
 
     // Only tags whose provider holds transpiled JS, from the on-disk file at the
     // cache key or from a plugin's contents. Loader-specific outputs (File, JSON,
@@ -65,11 +64,14 @@ public:
 
     // A key holds only the last provider inserted for it. It's a hit only if that provider was made from the same input:
     // the file or the same `pluginContents` and loader, with the same test globals ("bun:test" or "vitest").
-    // And with the same loader from loaderForRequire().
+    // And if the loader from loaderForRequire() has made its text, which is also the mappedText().
     static Zig::SourceProvider* lookup(JSC::VM&, const WTF::String& key, const CodeString* pluginContents = nullptr, BunLoaderType chosen = BunLoaderTypeNone);
 
+    // The provider that the key holds, a hit or not.
+    static Zig::SourceProvider* entry(JSC::VM&, const WTF::String& key);
+
     // No-op unless isTagCacheable(provider.m_tag) and !provider.m_dependsOnMoreThanSource.
-    // Replaces any existing entry, since two in-flight fetches of a key both miss and both insert.
+    // Replaces any existing entry, since two in-flight fetches of a key both miss and both insert. Two loaders share the entry of one text.
     static void insert(JSC::VM&, const WTF::String& key, Zig::SourceProvider&, const CodeString* pluginContents = nullptr, BunLoaderType chosen = BunLoaderTypeNone);
 
     // By the module's id in InternalModuleRegistry. The functions a global has compiled hang off the executable,
@@ -83,8 +85,8 @@ public:
     // provider that is cached for the key stays.
     static void insertIfAbsent(JSC::VM&, const WTF::String& key, Zig::SourceProvider&, const CodeString* pluginContents = nullptr, BunLoaderType chosen = BunLoaderTypeNone);
 
-    // A path has one source map, that of its last transpile. After one with a chosen loader, evicts what no longer fits it.
-    static void didTranspileForRequire(Zig::GlobalObject*, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called, const ResolvedSource&);
+    // The text that the one source map of the key's path is for, to be set by each transpile. Null until one with a chosen loader.
+    static WTF::String* mappedText(JSC::VM&, const WTF::String& key, BunLoaderType chosen = BunLoaderTypeNone);
 
     static void evict(JSC::VM&, const WTF::String& key);
     static void clear(JSC::VM&);

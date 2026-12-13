@@ -27,34 +27,38 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
 
 extern "C" BunLoaderType NodeModuleModule__loaderForRequire(JSC::JSGlobalObject*, const BunString* filename, BunLoaderType called);
 
-std::optional<BunLoaderType> IsolatedModuleCache::loaderForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called)
+std::optional<BunLoaderType> IsolatedModuleCache::loaderForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called, const CodeString* pluginContents)
 {
     if (!canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
         return std::nullopt;
     BunString borrowedKey = Bun::toString(key);
-    BunLoaderType loader = NodeModuleModule__loaderForRequire(globalObject, &borrowedKey, called);
+    BunLoaderType loader = pluginContents ? BunLoaderTypeNone : NodeModuleModule__loaderForRequire(globalObject, &borrowedKey, called);
     if (loader != BunLoaderTypeNone && loader != BunLoaderTypeJS && loader != BunLoaderTypeTS)
         return std::nullopt;
     return loader;
 }
 
-void IsolatedModuleCache::didTranspileForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called, const ResolvedSource& source)
+WTF::String* IsolatedModuleCache::mappedText(JSC::VM& vm, const WTF::String& key, BunLoaderType chosen)
 {
-    if (!isTagCacheable(static_cast<SyntheticModuleType>(source.tag)) || loaderForRequire(globalObject, key, typeAttribute, called).value_or(BunLoaderTypeNone) == BunLoaderTypeNone)
-        return;
-    auto path = StringView(key).left(key.find('?'));
-    WebCore::clientData(globalObject->vm())->isolationSourceProviderCache.removeIf([&](auto& entry) {
-        return entry.key.startsWith(path) && (entry.key.length() == path.length() || entry.key[path.length()] == '?');
-    });
+    auto& texts = WebCore::clientData(vm)->isolationMappedTexts;
+    if (chosen != BunLoaderTypeNone)
+        return &texts.add(key.left(key.find('?')), WTF::String()).iterator->value;
+    auto it = texts.isEmpty() ? texts.end() : texts.find(key.left(key.find('?')));
+    return it == texts.end() ? nullptr : &it->value;
+}
+
+static uint8_t bitOf(BunLoaderType chosen)
+{
+    return chosen == BunLoaderTypeNone ? 1 : 1 << chosen;
 }
 
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
 extern "C" bool Bun__VM__hasGlobalsOfVitest(void* bunVM);
 
-static uint64_t madeFromHash(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents, BunLoaderType chosen)
+static uint64_t madeFromHash(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents)
 {
     void* bunVM = WebCore::clientData(vm)->bunVM;
-    uint64_t hash = pluginContents ? Bun__hashPluginContents(&pluginContents->string, pluginContents->loader) : chosen;
+    uint64_t hash = pluginContents ? Bun__hashPluginContents(&pluginContents->string, pluginContents->loader) : 0;
     // An entry point is transpiled differently from an import of the same file.
     BunString borrowedKey = Bun::toString(key);
     if (Bun__VM__isTestEntryPoint(bunVM, &borrowedKey))
@@ -62,22 +66,33 @@ static uint64_t madeFromHash(JSC::VM& vm, const WTF::String& key, const CodeStri
     return Bun__VM__hasGlobalsOfVitest(bunVM) ? ~hash : hash;
 }
 
+Zig::SourceProvider* IsolatedModuleCache::entry(JSC::VM& vm, const WTF::String& key)
+{
+    return static_cast<Zig::SourceProvider*>(WebCore::clientData(vm)->isolationSourceProviderCache.get(key));
+}
+
 Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents, BunLoaderType chosen)
 {
-    auto& cache = WebCore::clientData(vm)->isolationSourceProviderCache;
-    auto it = cache.find(key);
-    if (it == cache.end())
+    auto* provider = entry(vm, key);
+    if (!provider || !(provider->m_madeByLoaders & bitOf(chosen)) || provider->m_madeFromHash != madeFromHash(vm, key, pluginContents))
         return nullptr;
-    ASSERT(it->value);
-    auto* provider = static_cast<Zig::SourceProvider*>(it->value.get());
-    return provider->m_madeFromHash == madeFromHash(vm, key, pluginContents, chosen) ? provider : nullptr;
+    // The module of "?raw" is a string, so it has no frame to map.
+    auto* text = !pluginContents && chosen == BunLoaderTypeNone && key.endsWith("?raw"_s) ? nullptr : mappedText(vm, key);
+    return !text || provider->source() == *text ? provider : nullptr;
 }
 
 void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::SourceProvider& provider, const CodeString* pluginContents, BunLoaderType chosen)
 {
     if (!isTagCacheable(static_cast<SyntheticModuleType>(provider.m_tag)) || provider.m_dependsOnMoreThanSource)
         return;
-    provider.m_madeFromHash = madeFromHash(vm, key, pluginContents, chosen);
+    provider.m_madeFromHash = madeFromHash(vm, key, pluginContents);
+    provider.m_madeByLoaders = bitOf(chosen);
+    if (auto* held = entry(vm, key); held && held->m_madeByLoaders != provider.m_madeByLoaders && held->m_madeFromHash == provider.m_madeFromHash && held->source() == provider.source()) {
+        provider.m_madeByLoaders = held->m_madeByLoaders |= provider.m_madeByLoaders;
+        // The source map of a bundle lives as long as the provider that was made last.
+        if (!provider.m_alreadyBundled)
+            return;
+    }
     WebCore::clientData(vm)->isolationSourceProviderCache.set(key, &provider);
 #if ENABLE(AOT)
     didCacheSource(vm, key, !!pluginContents);

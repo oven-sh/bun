@@ -303,6 +303,118 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["--isolate", "again", `try { load(module, path); } catch { write(); load(module, path); }`],
+    [
+      "--isolate",
+      "after a load of its own",
+      `try { load(new Module(path), path); } catch {} write(); load(module, path);`,
+    ],
+    ["--isolate=modules", "again", `try { load(module, path); } catch { write(); load(module, path); }`],
+  ])(
+    "with %s, a loader in require.extensions that is called %s reads the file as it is now",
+    async (mode, _, entry) => {
+      using dir = tempDir("isolate-require-extension-reads-again", {
+        "a.test.js": `
+        const { test, expect } = require("bun:test");
+        const Module = require("node:module");
+        const load = require.extensions[".js"];
+        const write = () => require("node:fs").writeFileSync(__dirname + "/data.js", "module.exports = 'new';");
+        require.extensions[".js"] = (module, path) => { ${entry} };
+        test("loads", () => expect(require("./data.js")).toBe("new"));
+      `,
+        "data.js": `module.exports = /(/;`,
+      });
+      const { stderr, exitCode } = await runTests(String(dir), [mode], ["./a.test.js"]);
+      expect(stderr).toContain(" 1 pass\n 0 fail\n");
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test.each([
+    ["--isolate", ".js", `module.exports = <a />;`, `expect(() => load()).toThrow("Unexpected <")`],
+    ["--isolate=modules", ".ts", `module.exports = String < Object > (1);`, `expect(load()).toBe("1")`],
+  ])("with %s, a require() with a type gets what the loader of %s makes", async (mode, extension, source, check) => {
+    using dir = tempDir("isolate-require-extension-type", {
+      "a.test.js": `
+        const { test } = require("bun:test");
+        test("loads", () => void require("./data.js"));
+      `,
+      "b.test.js": `
+        const { test, expect } = require("bun:test");
+        const loader = require.extensions["${extension}"];
+        require.extensions[".js"] = (...args) => loader(...args);
+        const load = () => require("./data.js", { type: "js" });
+        test("loads", () => ${check});
+      `,
+      "data.js": `/** @jsxRuntime classic @jsx String */\n${source}`,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), [mode], ["./a.test.js", "./b.test.js"]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    [
+      "an import()",
+      `require.extensions[".js"] = require.extensions[".ts"]; require("./data.js"); await import("./data.js");`,
+    ],
+    ["a query", `require("./data.js?query");`],
+    [
+      "_compile",
+      `const load = require.extensions[".js"];
+       require.extensions[".js"] = (module, path) => ((module._compile = module._compile), load(module, path));
+       require("./data.js");`,
+    ],
+  ])("with --isolate, a frame has its line after %s made the file with another loader", async (_, load) => {
+    const file = `
+      const { test, expect } = require("bun:test");
+      require.extensions[".js"] = require.extensions[".ts"];
+      test("loads", () => expect(require("./data.js")).toContain("data.js:6:"));
+    `;
+    using dir = tempDir("isolate-require-extension-source-map", {
+      "a.test.js": file,
+      "b.test.js": `require("bun:test").test("loads", async () => { ${load} });`,
+      "c.test.js": file,
+      // The loader of .ts drops the fields.
+      "data.js": `class A {\n  x;\n  y;\n  z;\n}\nmodule.exports = new Error(A.name).stack;`,
+      "tsconfig.json": `{ "compilerOptions": { "useDefineForClassFields": false } }`,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a.test.js", "./b.test.js", "./c.test.js"],
+    );
+    expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["makes the same text", `module.exports = 1;`, "Program"],
+    ["makes another text", `module.exports = String < Object > (1);`, null],
+  ])("with --isolate, the cache keeps a path if a loader in require.extensions %s", async (_, source, meanwhile) => {
+    using dir = tempDir("isolate-require-extension-keeps", {
+      "a.test.js": `
+        const { test, expect } = require("bun:test");
+        const { isolatedModuleCacheSourceType } = require("bun:internal-for-testing");
+        const path = require.resolve("./data.js");
+        const cached = () => [path, path + "?query"].map(isolatedModuleCacheSourceType);
+        test("loads", () => {
+          require(path + "?raw"), require(path), require(path + "?query");
+          require.extensions[".ts"](new (require("node:module"))(path), path);
+          expect(cached()).toEqual([${JSON.stringify(meanwhile)}, ${JSON.stringify(meanwhile)}]);
+          expect(isolatedModuleCacheSourceType(path + "?raw")).toBe("Module");
+          require(path + "?other");
+          expect(cached()).toEqual([${JSON.stringify(meanwhile)}, "Program"]);
+        });
+      `,
+      "data.js": source,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], ["./a.test.js"]);
+    expect(stderr).toContain(" 1 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate=modules, what a file loads with a loader in require.extensions is there for the next file", async () => {
     using dir = tempDir("isolate-modules-called-require-extension", {
       "a.test.js": `

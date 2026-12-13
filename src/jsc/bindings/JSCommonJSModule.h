@@ -188,8 +188,8 @@ public:
     }
 
     bool hasEvaluated = false;
-    // require() is running a function of require.extensions for it.
-    bool isWithExtension = false;
+    // What IsolatedModuleCache held for it when require() called a function of require.extensions.
+    RefPtr<JSC::SourceProvider> cachedBeforeExtension;
 
     JSCommonJSModule(JSC::VM& vm, JSC::Structure* structure, JSC::JSString* id, JSC::JSValue filename, JSC::JSString* dirname)
         : Base(vm, structure)

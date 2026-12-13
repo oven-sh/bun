@@ -611,6 +611,12 @@ extern "C" void Bun__onFulfillAsyncModule(
     auto* specifierValue = Bun::toJS(globalObject, *specifier);
     RETURN_IF_EXCEPTION(scope, );
 
+    // Null since the thread was given the file. If another text was made meanwhile, either may have the source map.
+    if (auto* text = Bun::IsolatedModuleCache::mappedText(vm, specifier->toWTFString(BunString::ZeroCopy))) {
+        auto made = res->result.value.source_code.toWTFString();
+        *text = text->isNull() || *text == made ? made : emptyString();
+    }
+
     // The new C++ module loader does not create a registry entry until *after*
     // this fetch promise resolves (provideFetch runs inside the
     // ModuleLoadTopSettled microtask). Two concurrent dynamic imports of the
@@ -772,6 +778,7 @@ void evaluateCommonJSCustomExtension(
     JSCommonJSModule* target,
     String filename,
     JSValue filenameValue,
+    const BunString* typeAttribute,
     JSValue extension)
 {
     auto& vm = globalObject->vm();
@@ -788,7 +795,7 @@ void evaluateCommonJSCustomExtension(
     MarkedArgumentBuffer arguments;
     arguments.append(target);
     arguments.append(filenameValue);
-    SetForScope isWithExtension(target->isWithExtension, true);
+    SetForScope cachedBeforeExtension(target->cachedBeforeExtension, Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM(), typeAttribute) ? Bun::IsolatedModuleCache::entry(vm, filename) : nullptr);
     JSC::profiledCall(globalObject, ProfilingReason::API, extension, callData, target, arguments);
     RETURN_IF_EXCEPTION(scope, );
 }
@@ -804,20 +811,19 @@ static RefPtr<JSC::SourceProvider> commonJSProviderOfPluginContents(Zig::GlobalO
     return RefPtr<JSC::SourceProvider>(WTF::move(provider));
 }
 
-static std::optional<BunLoaderType> loaderInIsolatedModuleCache(Zig::GlobalObject* globalObject, const String& key, const BunString* typeAttribute, const CodeString* pluginContents, BunLoaderType calledLoader)
+static void didTranspile(JSC::VM& vm, const String& key, ErrorableResolvedSource* res, BunLoaderType chosen = BunLoaderTypeNone)
 {
-    if (!pluginContents)
-        return Bun::IsolatedModuleCache::loaderForRequire(globalObject, key, typeAttribute, calledLoader);
-    if (!Bun::IsolatedModuleCache::canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
-        return std::nullopt;
-    return BunLoaderTypeNone;
+    if (!res->success || !Bun::IsolatedModuleCache::isTagCacheable(static_cast<SyntheticModuleType>(res->result.value.tag)))
+        return;
+    if (auto* text = Bun::IsolatedModuleCache::mappedText(vm, key, chosen))
+        *text = res->result.value.source_code.toWTFString();
 }
 
 static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSCommonJSModule* target, const String& key, const BunString* typeAttribute, const CodeString* pluginContents, BunLoaderType calledLoader = BunLoaderTypeNone)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto chosen = loaderInIsolatedModuleCache(globalObject, key, typeAttribute, pluginContents, calledLoader);
+    auto chosen = Bun::IsolatedModuleCache::loaderForRequire(globalObject, key, typeAttribute, calledLoader, pluginContents);
     if (!chosen)
         return {};
     auto* cached = Bun::IsolatedModuleCache::lookup(vm, key, pluginContents, *chosen);
@@ -1016,18 +1022,16 @@ JSValue fetchCommonJSModuleNonBuiltin(
         JSC::callRemovable<Bun::Feature::RuntimeTranspiler, JSC::RemovedFeatureStub::Abort, Bun__transpileVirtualModule>(globalObject, specifier, referrer, &pluginContents->string, pluginContents->loader, res);
     } else {
         if constexpr (isExtension) {
-            // A program that calls the loader on its own reads the file as it is now.
-            bool isForRequire = target->isWithExtension && !target->hasEvaluated && requireMapOf(globalObject, target->moduleGraph())->get(globalObject, specifierValue) == target;
-            RETURN_IF_EXCEPTION(scope, {});
-            JSValue cached = isForRequire ? requireFromIsolatedModuleCache(globalObject, loader, target, specifierWtfString, typeAttribute, nullptr, forceLoaderType) : JSValue();
+            // Once, and only what require() found. Any other call reads the file as it is now.
+            RefPtr found = std::exchange(target->cachedBeforeExtension, nullptr);
+            JSValue cached = found && found == Bun::IsolatedModuleCache::entry(vm, specifierWtfString) ? requireFromIsolatedModuleCache(globalObject, loader, target, specifierWtfString, typeAttribute, nullptr, forceLoaderType) : JSValue();
             RETURN_IF_EXCEPTION(scope, {});
             if (cached)
                 return cached;
         }
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, !isExtension, forceLoaderType);
-        if (res->success)
-            Bun::IsolatedModuleCache::didTranspileForRequire(globalObject, specifierWtfString, typeAttribute, forceLoaderType, res->result.value);
     }
+    didTranspile(vm, specifierWtfString, res, Bun::IsolatedModuleCache::loaderForRequire(globalObject, specifierWtfString, nullptr, forceLoaderType, pluginContents).value_or(BunLoaderTypeNone));
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {
             target->evaluateWithPotentiallyOverriddenCompile(globalObject, specifierWtfString, specifierValue, res->result.value, forceLoaderType);
@@ -1083,7 +1087,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
             JSC::throwException(globalObject, scope, JSC::createSyntaxError(globalObject, "Recursive extension. This is a bug in Bun"_s));
             RELEASE_AND_RETURN(scope, {});
         }
-        evaluateCommonJSCustomExtension(globalObject, target, specifierWtfString, specifierValue, JSC::JSValue::decode(res->result.value.cjsCustomExtension));
+        evaluateCommonJSCustomExtension(globalObject, target, specifierWtfString, specifierValue, typeAttribute, JSC::JSValue::decode(res->result.value.cjsCustomExtension));
         RETURN_IF_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, target);
     }
@@ -1103,7 +1107,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     }
 
     auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value);
-    if (auto chosen = loaderInIsolatedModuleCache(globalObject, specifierWtfString, typeAttribute, pluginContents, forceLoaderType))
+    if (auto chosen = Bun::IsolatedModuleCache::loaderForRequire(globalObject, specifierWtfString, typeAttribute, forceLoaderType, pluginContents))
         Bun::IsolatedModuleCache::insertIfAbsent(vm, specifierWtfString, provider.get(), pluginContents, *chosen);
     // provideFetch() now drives the C++ loader pipeline (parse -> module record)
     // via internal microtasks. We're about to hand this entry to require(esm)'s
@@ -1432,11 +1436,14 @@ static JSValue fetchESMSourceCode(
     } else if constexpr (allowPromise) {
         auto* pendingCtx = Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, true, false, BunLoaderTypeNone, graph ? JSValue::encode(graph->loader()) : JSC::EncodedJSValue {});
         if (pendingCtx) {
+            if (auto* text = Bun::IsolatedModuleCache::mappedText(vm, specifier->toWTFString(BunString::ZeroCopy)))
+                *text = String();
             return pendingCtx;
         }
     } else {
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, false, BunLoaderTypeNone);
     }
+    didTranspile(vm, specifier->toWTFString(BunString::ZeroCopy), res);
 
     if (res->success && res->result.value.isCommonJSModule) {
         auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);

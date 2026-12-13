@@ -50,6 +50,7 @@ public:
     bool m_dependsOnMoreThanSource { false };
     // Set by IsolatedModuleCache::insert() and compared by lookup().
     uint64_t m_madeFromHash { 0 };
+    uint8_t m_madeByLoaders { 0 };
 
 private:
     SourceProvider(void* bunVM, ResolvedSource& resolvedSource, Ref<WTF::StringImpl>&& sourceImpl,

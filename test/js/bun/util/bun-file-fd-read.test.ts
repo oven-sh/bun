@@ -1,10 +1,25 @@
 import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, existsSync, openSync, readSync, renameSync, writeSync } from "fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync } from "fs";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
 import { openFifo, untilWatched } from "../io/fifo-helpers";
+
+test.skipIf(!isLinux)("the eventfd of the thread that waits on descriptors is close-on-exec", async () => {
+  using dir = tempDir("fd-wait-cloexec", {});
+  using fifo = openFifo(String(dir));
+  const text = Bun.file(fifo.reader).slice(0, 1).text();
+  await untilWatched(fifo.reader);
+  const inherited = readdirSync("/proc/self/fdinfo").filter(fd => {
+    if (!existsSync(`/proc/self/fdinfo/${fd}`)) return false;
+    const info = readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
+    return info.includes("eventfd-count") && !(parseInt(info.match(/^flags:\s*(\d+)/m)![1], 8) & 0o2000000);
+  });
+  writeSync(fifo.writer, "x");
+  expect(await text).toBe("x");
+  expect(inherited).toEqual([]);
+});
 
 // Reading a Bun.file() backed by a file descriptor goes through
 // ReadFile::open, which derives the expected size from fstat. That

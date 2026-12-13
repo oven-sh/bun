@@ -348,7 +348,7 @@ mod waker {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     impl LinuxWaker {
         pub(crate) fn init() -> crate::error::Result<Self> {
-            match bun_sys::eventfd(0, 0) {
+            match bun_sys::eventfd(0, libc::EFD_CLOEXEC) {
                 Ok(fd) => Ok(Self {
                     eventfd: File::from_fd(fd),
                 }),

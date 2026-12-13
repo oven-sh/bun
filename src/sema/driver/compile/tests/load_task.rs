@@ -115,7 +115,7 @@ fn with_shapes_package(
 fn file_under_the_aot_condition_is_compiled() {
     with_shapes_package(INSTALLED_SHAPES, TYPED_SHAPES, |files, shapes| {
         assert_eq!(files.role(shapes), FileRole::Checked);
-        assert!(!files.hir(shapes).is_js);
+        assert!(!files.hir(shapes).is_js());
         assert_eq!(&*files.hir(shapes).text, TYPED_SHAPES.as_bytes());
         let compiled = files.compiled(shapes).expect("a file with code");
         assert!(compiled.is_aot_source);

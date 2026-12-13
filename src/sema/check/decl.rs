@@ -29,6 +29,23 @@ impl Predicate {
     pub const NO_PARAMETER: usize = usize::MAX;
 }
 
+/// What `fillMissingTypeArguments` gives a parameter without a default.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum MissingTypeArgument {
+    Unknown,
+    /// `isJavaScriptImplicitAny`. Also in place of a default identical to `unknown` or `{}`.
+    Any,
+}
+
+impl MissingTypeArgument {
+    pub(super) fn in_file(hir: &File) -> Self {
+        match hir.is_js() {
+            true => MissingTypeArgument::Any,
+            false => MissingTypeArgument::Unknown,
+        }
+    }
+}
+
 /// `signature.thisParameter` in `Checker::resolved_parameter_types`.
 const THIS_PARAMETER: u32 = u32::MAX;
 
@@ -861,14 +878,13 @@ pub(super) fn is_variadic_tuple_element(hir: &hir::File, elem: &TupleElem) -> bo
 
 /// `getTupleElementInfo`
 fn tuple_element_info(file: FileId, hir: &hir::File, elem: &TupleElem) -> ElemFlags {
-    let flags = if elem.is_rest() && array_element_type_node(hir, elem.ty).is_none() {
-        ElemFlags::VARIADIC
-    } else if elem.is_rest() {
-        ElemFlags::REST
-    } else if elem.optional {
-        ElemFlags::OPTIONAL
-    } else {
-        ElemFlags::REQUIRED
+    let flags = match elem.form {
+        TupleElemForm::Rest if array_element_type_node(hir, elem.ty).is_none() => {
+            ElemFlags::VARIADIC
+        }
+        TupleElemForm::Rest => ElemFlags::REST,
+        TupleElemForm::Optional | TupleElemForm::OptionalAfterDots => ElemFlags::OPTIONAL,
+        TupleElemForm::Required => ElemFlags::REQUIRED,
     };
     flags.with_label(LabeledDeclaration {
         name: elem.name,
@@ -1795,8 +1811,10 @@ impl<'p, 's> Checker<'p, 's> {
             TypeNodeKind::Heritage { args, .. } => list(self, args, out),
             TypeNodeKind::Keyword(keyword) => out.this |= keyword == Keyword::This,
             TypeNodeKind::Ref { name, args } => {
-                if name.len() == 1 && args.is_empty() {
-                    let name = hir.texts(name).next().unwrap();
+                if name.len() == 1
+                    && args.is_empty()
+                    && let Some(name) = hir.texts(name).next()
+                {
                     // `getSymbolFromTypeReference`: an inner type parameter can shadow an outer one
                     // of the same name.
                     if out.candidates.contains(&name) {
@@ -2645,18 +2663,17 @@ impl<'p, 's> Checker<'p, 's> {
         params: &[TypeId],
         args: &[TypeId],
     ) -> Vec<TypeId> {
-        self.fill_sig_type_args_as(sig, params, args, false)
+        self.fill_sig_type_args_as(sig, params, args, MissingTypeArgument::Unknown)
     }
 
-    /// For `is_js`, see `fill_type_args_as`.
-    pub fn fill_sig_type_args_as(
+    pub(super) fn fill_sig_type_args_as(
         &mut self,
         sig: SigId,
         params: &[TypeId],
         args: &[TypeId],
-        is_js: bool,
+        missing: MissingTypeArgument,
     ) -> Vec<TypeId> {
-        let mut filled = self.fill_type_args_as(params, args, is_js);
+        let mut filled = self.fill_type_args_as(params, args, missing);
         let outer = self.outer_mapper_of_sig(sig);
         for (ty, &param) in filled.iter_mut().zip(params).skip(args.len()) {
             // A cloned type parameter's default is already instantiated with them.
@@ -2671,16 +2688,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// `fillMissingTypeArguments`: returns `args`, with defaults for the parameters that weren't
     /// given one.
     pub fn fill_type_args(&mut self, params: &[TypeId], args: &[TypeId]) -> Vec<TypeId> {
-        self.fill_type_args_as(params, args, false)
+        self.fill_type_args_as(params, args, MissingTypeArgument::Unknown)
     }
 
-    /// With `is_js` (`isJavaScriptImplicitAny`), a missing argument is `any` if its parameter has
-    /// no default, or a default identical to `unknown` or `{}`.
-    pub fn fill_type_args_as(
+    pub(super) fn fill_type_args_as(
         &mut self,
         params: &[TypeId],
         args: &[TypeId],
-        is_js: bool,
+        missing: MissingTypeArgument,
     ) -> Vec<TypeId> {
         let actual = args.len().min(params.len());
         let mut filled: Vec<TypeId> = Vec::with_capacity(params.len());
@@ -2692,7 +2707,7 @@ impl<'p, 's> Checker<'p, 's> {
         for i in actual..params.len() {
             filled[i] = match self.default_of_type_param(params[i]) {
                 Some(default)
-                    if is_js
+                    if missing == MissingTypeArgument::Any
                         && (default == TypeId::UNKNOWN
                             || self.is_identical(default, TypeId::EMPTY_OBJECT)) =>
                 {
@@ -2718,8 +2733,10 @@ impl<'p, 's> Checker<'p, 's> {
                         self.instantiate(default, mapper)
                     }
                 },
-                None if is_js => TypeId::ANY,
-                None => TypeId::UNKNOWN,
+                None => match missing {
+                    MissingTypeArgument::Any => TypeId::ANY,
+                    MissingTypeArgument::Unknown => TypeId::UNKNOWN,
+                },
             };
         }
         filled
@@ -3802,7 +3819,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.instantiate_mapped(file, node, mapper)
             }
             TypeNodeKind::Cond { .. } => {
-                if hir.is_js {
+                if hir.is_js() {
                     self.resolve_names_in_conditional_type(file, scope, node);
                 }
                 let mapper = self.identity_mapper_for_node(file, scope, node);
@@ -4084,7 +4101,7 @@ impl<'p, 's> Checker<'p, 's> {
             let range = hir[node].pos..hir[node].end;
             let mut uses = hir.specifier_uses.iter();
             if reports_errors
-                && hir.is_js
+                && hir.is_js()
                 && let Some(&used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
             {
                 if self.unchecked_jsdoc_types(file).contain(used.pos) {
@@ -4125,7 +4142,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             // `getPropertyOfType` resolves the members of the module's type, and with them the aliases that it exports. An alias
             // in a JavaScript file may need types.
-            if is_typeof && container.is_some_and(|it| files.module(it.file).facts.is_js) {
+            if is_typeof && container.is_some_and(|it| files.module(it.file).facts.kind.is_js()) {
                 let ty = self.type_of_alias_target(merged_resolved_symbol);
                 let _ = self.members(ty);
             }
@@ -4232,9 +4249,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut args = self.types_from_nodes(file, args);
         // In a JavaScript file a generic class or interface accepts any number of type arguments.
-        if hir.is_js && is_class_or_interface && most != 0 {
+        if hir.is_js() && is_class_or_interface && most != 0 {
             let params = self.local_type_params_of_symbol(sym);
-            args = self.fill_type_args_as(&params, &args, true);
+            args = self.fill_type_args_as(&params, &args, MissingTypeArgument::Any);
         }
         if most != 0 && !is_class_or_interface && flags.contains(SymFlags::TYPE_ALIAS) {
             self.type_from_type_alias_reference(file, node, sym, &args)
@@ -4293,7 +4310,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(most);
         }
         let hir = self.hir(file);
-        let is_js = hir.is_js && is_class_or_interface && most != 0;
+        let is_js = hir.is_js() && is_class_or_interface && most != 0;
         // `isJsImplicitAny`
         if is_js && !self.module_options(file).no_implicit_any {
             return Some(most);
@@ -4779,9 +4796,9 @@ impl<'p, 's> Checker<'p, 's> {
             // `append(n.OuterTypeParameters(), c.getEffectiveTypeArguments(node, n.LocalTypeParameters())...)`
             (&TypeData::Ref { target, .. }, TypeNodeKind::Ref { args, .. }) => {
                 let mut args = self.types_from_nodes(file, args);
-                if hir.is_js {
+                if hir.is_js() {
                     let params = self.local_type_params_of_symbol(target);
-                    args = self.fill_type_args_as(&params, &args, true);
+                    args = self.fill_type_args_as(&params, &args, MissingTypeArgument::Any);
                 }
                 let reference = self.type_reference(target, &args);
                 self.type_arguments(reference).to_vec()
@@ -5187,7 +5204,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// when the function is first checked, and the flag stays no matter what's in progress.
     pub(super) fn is_untyped_signature_in_js_file(&mut self, file: FileId, func: FnId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !hir.is_js
+        if !hir.is_js()
             || !matches!(
                 hir[func].kind,
                 FnKind::Decl

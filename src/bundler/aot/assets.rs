@@ -312,13 +312,14 @@ fn retain_distinct_names(
     for &index in order {
         let file = &files[index as usize];
         let final_index = &mut final_indices[index as usize];
-        let last = retained.last().map(|&last| &files[last as usize]);
-        let same_name = last.filter(|last| last.dest_path == file.dest_path);
-        if let Some(last) = same_name {
+        if let Some(last_index) = retained.last_mut()
+            && let last = &files[*last_index as usize]
+            && last.dest_path == file.dest_path
+        {
             // A build that loads a file more than once embeds it more than once. It is still one file, and a copy whose contents are read later is empty.
             if last.src_path == file.src_path {
                 if last.value.as_slice().is_empty() {
-                    *retained.last_mut().expect("there is a last file") = index;
+                    *last_index = index;
                 }
             } else if last.value.as_slice() != file.value.as_slice() {
                 has_collision = true;

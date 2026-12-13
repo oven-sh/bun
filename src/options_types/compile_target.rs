@@ -284,17 +284,18 @@ impl CompileTarget {
             } else if strings::has_prefix(token, b"v1.") || strings::has_prefix(token, b"v0.") {
                 let version = Version::parse(SlicedString::init(&token[1..], &token[1..]));
                 if version.is_valid() {
-                    if version.version.major.is_none()
-                        || version.version.minor.is_none()
-                        || version.version.patch.is_none()
-                    {
+                    let (Some(major), Some(minor), Some(patch)) = (
+                        version.version.major,
+                        version.version.minor,
+                        version.version.patch,
+                    ) else {
                         return Err(ParseError::InvalidTarget);
-                    }
+                    };
 
                     this.version = Version {
-                        major: version.version.major.unwrap(),
-                        minor: version.version.minor.unwrap(),
-                        patch: version.version.patch.unwrap(),
+                        major,
+                        minor,
+                        patch,
                         tag: Default::default(),
                         _tag_padding: Default::default(),
                     };

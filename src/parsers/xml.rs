@@ -692,6 +692,13 @@ enum Literal {
     Pubid,
 }
 
+/// Whether a system identifier has to follow a public one.
+#[derive(Copy, Clone)]
+enum SystemId {
+    Required,
+    Optional,
+}
+
 // ── entities and input frames ───────────────────────────────────────────────
 
 #[derive(Copy, Clone)]
@@ -1566,12 +1573,11 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         end: usize,
         buf: &'b mut Option<ArenaVec<'a, U>>,
     ) -> &'b mut ArenaVec<'a, U> {
-        if buf.is_none() {
+        buf.get_or_insert_with(|| {
             let mut b: ArenaVec<'a, U> = ArenaVec::with_capacity_in(end - start + 32, bump);
             b.extend_from_slice(&src[start..end]);
-            *buf = Some(b);
-        }
-        buf.as_mut().expect("just set")
+            b
+        })
     }
 
     /// A `Plain`, `System` or `Pubid` literal after the opening quote: no
@@ -3556,7 +3562,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         if matches!(self.scanner.tok.kind, Kind::Name(n) if eq_ascii(n, b"SYSTEM") || eq_ascii(n, b"PUBLIC"))
         {
             self.require_spaced()?;
-            self.parse_external_id(false)?;
+            self.parse_external_id(SystemId::Required)?;
             self.scanner.has_external_subset = true;
         }
         match self.scanner.tok.kind {
@@ -3576,11 +3582,11 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         Ok(())
     }
 
-    /// `ExternalID` (§4.2.2 [75]) — or, for a NOTATION (`notation`, [83]),
-    /// also a `PublicID` without system identifier; the current token is
+    /// `ExternalID` (§4.2.2 [75]) — or, for a NOTATION ([83]), also a
+    /// `PublicID` without system identifier; the current token is
     /// `SYSTEM` or `PUBLIC`. The identifiers are checked and dropped (nothing
     /// external is read). Ends on the token after the last literal.
-    fn parse_external_id(&mut self, notation: bool) -> PResult<()> {
+    fn parse_external_id(&mut self, system_id: SystemId) -> PResult<()> {
         if matches!(self.scanner.tok.kind, Kind::Name(n) if eq_ascii(n, b"SYSTEM")) {
             self.advance_literal(Literal::System)?;
             if !matches!(self.scanner.tok.kind, Kind::Literal(_)) {
@@ -3599,10 +3605,12 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             self.require_spaced()?;
             return self.advance();
         }
-        if notation {
-            return Ok(());
+        match system_id {
+            SystemId::Optional => Ok(()),
+            SystemId::Required => {
+                Err(self.unexpected("a quoted system identifier after the public identifier"))
+            }
         }
-        Err(self.unexpected("a quoted system identifier after the public identifier"))
     }
 
     /// Whether ENTITY and ATTLIST declarations are still processed: not
@@ -3947,7 +3955,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             }
             Kind::Name(n) if eq_ascii(n, b"SYSTEM") || eq_ascii(n, b"PUBLIC") => {
                 self.require_spaced()?;
-                self.parse_external_id(false)?;
+                self.parse_external_id(SystemId::Required)?;
                 if matches!(self.scanner.tok.kind, Kind::Name(n) if eq_ascii(n, b"NDATA")) {
                     self.require_spaced()?;
                     if parameter {
@@ -3992,7 +4000,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             return Err(self.unexpected("SYSTEM or PUBLIC in the notation declaration"));
         }
         self.require_spaced()?;
-        self.parse_external_id(true)?;
+        self.parse_external_id(SystemId::Optional)?;
         self.expect_gt("'>' to end the notation declaration")
     }
 

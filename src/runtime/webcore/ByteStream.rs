@@ -410,8 +410,9 @@ impl readable_stream::SourceContext for ByteStream {
             return blob.to_promise(cx, action);
         }
 
-        self.buffer_action.set(Some(BufferAction::new(action, cx)));
-        let promise = self.buffer_action.get().as_ref().unwrap().value();
+        let action = BufferAction::new(action, cx);
+        let promise = action.value();
+        self.buffer_action.set(Some(action));
         // Signal after the action is installed so a backpressure-gated
         // producer observes it; a synchronous producer may fulfil it inline.
         self.signal_drained();
@@ -627,26 +628,24 @@ impl ByteStream {
             return Ok(());
         }
 
+        // R-2: the action leaves the cell first; `signal_drained` and `reject` can re-enter and consume the slot.
+        if let streams::Result::Err(err) = &stream
+            && let Some(mut action) = self.buffer_action.replace(None)
+        {
+            bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
+
+            let global = &*self.global_this();
+            self.signal_drained();
+            action.reject(global, err);
+
+            self.buffered.clear();
+            self.pending_error.set(None);
+            self.buffer_action.set(None);
+
+            return Ok(());
+        }
+
         if self.buffer_action.get().is_some() {
-            if let streams::Result::Err(err) = &stream {
-                // Explicit post-reject cleanup; runs after `action.reject`
-                // (`?` would skip it).
-                bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
-
-                let global = &*self.global_this();
-                // R-2: move the action out of the cell *before* `signal_drained`
-                // and `reject`; both can re-enter and consume the slot.
-                let mut action = self.buffer_action.replace(None).unwrap();
-                self.signal_drained();
-                action.reject(global, err);
-
-                self.buffered.clear();
-                self.pending_error.set(None);
-                self.buffer_action.set(None);
-
-                return Ok(());
-            }
-
             // R-2: the drain signal can re-enter and consume `buffer_action`,
             // so the paths below re-take it with `let`-`else`.
             self.signal_drained();

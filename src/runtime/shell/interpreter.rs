@@ -417,8 +417,7 @@ impl Interpreter<'_> {
             *out_lex_result = Some(lex_result);
             return Err(ParseError::Lex.into());
         }
-        *out_parser = Some(Parser::new(arena, lex_result));
-        Ok(out_parser.as_mut().unwrap().parse()?)
+        Ok(out_parser.insert(Parser::new(arena, lex_result)).parse()?)
     }
 }
 
@@ -1321,11 +1320,7 @@ impl ShellInterpreter {
         if let Err(e) = self.setup_io_before_run() {
             self.drop_interp();
             let shellerr = ShellErr::new_sys(&e);
-            return Err(throw_shell_err(
-                shellerr,
-                self.event_loop,
-                Some(global_this),
-            ));
+            return Err(throw_shell_err(shellerr, self.event_loop, global_this));
         }
         self.this_value.with_mut(|r| r.upgrade(global_this));
         let vm = global_this.bun_vm();
@@ -1468,18 +1463,14 @@ impl Drop for ShellInterpreter {
 /// loop this prints to stderr and `exit(1)`s (diverges); on the JS event loop
 /// it raises a JS exception via [`ShellErr::throw_js`] and returns
 /// `JsError::Thrown`.
-// `global` is `Option` because the mini arm has no global; on the JS arm
-// callers always pass `Some`.
 pub(crate) fn throw_shell_err(
     e: ShellErr,
     event_loop: EventLoopHandle,
-    global: Option<&crate::jsc::JSGlobalObject>,
+    global: &crate::jsc::JSGlobalObject,
 ) -> crate::jsc::JsError {
     match event_loop {
         EventLoopHandle::Mini(_) => e.throw_mini(),
-        EventLoopHandle::Js { .. } => {
-            e.throw_js(global.expect("JS event loop requires a JSGlobalObject"))
-        }
+        EventLoopHandle::Js { .. } => e.throw_js(global),
     }
 }
 

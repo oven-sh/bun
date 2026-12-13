@@ -243,17 +243,25 @@ fn is_first_in_case(name: &[u8], is_in_case: fn(&[u8]) -> bool) -> bool {
     }
 }
 
-fn has_strict_camel_humps(name: &[u8], mut is_upper: bool) -> bool {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CharCase {
+    Upper,
+    LowerOrNone,
+}
+
+/// `first` is what the first character counts as.
+fn has_strict_camel_humps(name: &[u8], first: CharCase) -> bool {
     if name.starts_with(b"_") {
         return false;
     }
+    let mut previous = first;
     let mut points = strings::wtf8_codepoints(name).peekable();
     let mut is_first = true;
     while let Some((at, c)) = points.next() {
         let end = points.peek().map_or(name.len(), |next| next.0);
-        let is_uppercase_char = match c > 0xFFFF {
+        let case = match c > 0xFFFF {
             // From the second character on, upstream works on UTF-16 code units.
-            true => false,
+            true => CharCase::LowerOrNone,
             false if is_first => {
                 is_first = false;
                 continue;
@@ -263,15 +271,17 @@ fn has_strict_camel_humps(name: &[u8], mut is_upper: bool) -> bool {
                 if unit == b"_" {
                     return false;
                 }
-                text::is_upper_case(unit) && !text::is_lower_case(unit)
+                match text::is_upper_case(unit) && !text::is_lower_case(unit) {
+                    true => CharCase::Upper,
+                    false => CharCase::LowerOrNone,
+                }
             }
         };
         is_first = false;
-        if is_upper != is_uppercase_char {
-            is_upper = !is_upper;
-        } else if is_upper {
+        if (previous, case) == (CharCase::Upper, CharCase::Upper) {
             return false;
         }
+        previous = case;
     }
     true
 }
@@ -313,13 +323,13 @@ impl PredefinedFormat {
                     is_first_in_case(name, text::is_lower_case) && !strings::contains_char(name, b'_')
                 }
                 PredefinedFormat::StrictCamelCase => {
-                    is_first_in_case(name, text::is_lower_case) && has_strict_camel_humps(name, false)
+                    is_first_in_case(name, text::is_lower_case) && has_strict_camel_humps(name, CharCase::LowerOrNone)
                 }
                 PredefinedFormat::PascalCase => {
                     is_first_in_case(name, text::is_upper_case) && !strings::contains_char(name, b'_')
                 }
                 PredefinedFormat::StrictPascalCase => {
-                    is_first_in_case(name, text::is_upper_case) && has_strict_camel_humps(name, true)
+                    is_first_in_case(name, text::is_upper_case) && has_strict_camel_humps(name, CharCase::Upper)
                 }
                 PredefinedFormat::SnakeCase => text::is_lower_case(name) && validate_underscores(name),
                 PredefinedFormat::UpperCase => text::is_upper_case(name) && validate_underscores(name),

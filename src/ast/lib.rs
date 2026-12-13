@@ -584,7 +584,7 @@ impl Location {
     /// Writes `at file:line:column` on its own line, under a message of `kind`. Writes nothing if there's no file.
     pub fn write_place<const ENABLE_ANSI_COLORS: bool>(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
         kind: Kind,
     ) -> fmt::Result {
         if self.file.is_empty() {
@@ -726,7 +726,7 @@ impl Data {
     /// Laid out like a message of `kind`, under another label.
     pub fn write_labeled<const ENABLE_ANSI_COLORS: bool>(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
         kind: Kind,
         label: Label,
         redact_sensitive_information: bool,
@@ -877,7 +877,7 @@ fn width_before(line: &[u8], units: usize) -> usize {
     strings::visible::width::exclude_ansi_colors::utf8(&before) + tabs + past_the_end
 }
 
-fn write_n_bytes(to: &mut impl fmt::Write, b: u8, n: usize) -> fmt::Result {
+fn write_n_bytes(to: &mut dyn fmt::Write, b: u8, n: usize) -> fmt::Result {
     // `to` can be unbuffered
     to.write_str(&char::from(b).encode_utf8(&mut [0; 4]).repeat(n))
 }

@@ -16,7 +16,6 @@
 "bound_checked_only_in_debug:src/ast/lib.rs" = 1
 "bound_checked_only_in_debug:src/ast/nodes.rs" = 2
 "field_valid_only_when:src/ast/ast_memory_allocator.rs" = 1
-"reimplemented_helper:src/ast/lib.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
 [bun_brotli]

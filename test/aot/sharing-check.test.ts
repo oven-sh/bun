@@ -131,3 +131,23 @@ describe.concurrent("code for the main thread does not run on another", () => {
     expectStop(name, "ForceStraightCompilation"),
   );
 });
+
+describe.concurrent("a module that is taken to start before any thread does not start after one", () => {
+  test.each([
+    ["a module", `console.log("ran");`, ""],
+    ["a module that awaits", `console.log("ran"); await null;`, ""],
+    ["a module that is written straight", `console.log("ran");`, ",ForceStraightCompilation"],
+  ])("%s", async (_, body, more) => {
+    using dir = tempDir("starts-alone-check", {
+      "main.mjs": `import "./first.mjs"; ${body}`,
+      "first.mjs": `new Thread(() => {}).join(); console.log("first");`,
+    });
+    const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
+    const flag = `--aot-testing=AssumeModulesStartAlone${more}`;
+    expect(await spawn(bunExe(), "compile", "main.mjs", flag, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
+    const { stdout, stderr, exitCode } = await spawn(...withoutCoreDump([join(String(dir), "main.exe")]));
+    expect(stdout).toBe("first\n");
+    expect(stderr).toMatch(/check failed in \S*main.mjs.*\s+a module that was compiled to start before any Thread/);
+    expect(exitCode).not.toBe(0);
+  });
+});

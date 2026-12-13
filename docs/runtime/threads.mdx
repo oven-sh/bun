@@ -51,6 +51,8 @@ The compiler doesn't track values through `node:` modules, `globalThis`, `eval` 
 
 In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
 
+Once a thread uses those APIs or loads a module, what a module's top-level code changes counts as shared too, unless the compiler can prove that no thread starts before that module does. It often can't: an imported module or a listener may start one, or the program has a `Worker` or loads code from disk. To avoid the cost, keep the data of hot loops in local variables.
+
 For types, add this line to one file of your project:
 
 ```ts

@@ -122,6 +122,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         let id = self.instantiate_define_expr(loc, value, UsedAs::Value);
         let name = self.arena.alloc_slice_copy(self.unbound_name(&id)?);
+        let is_shadowed = (self
+            .open_scopes()
+            .find_map(|scope| scope.members.get(b"globalThis")))
+        .is_some_and(|it| {
+            self.symbols[it.ref_.inner_index() as usize].kind != symbol::Kind::Unbound
+        });
+        if is_shadowed {
+            let is_strict = match self.options.bundle {
+                true => self.options.output_format == Format::Esm,
+                false => self.is_strict_mode(),
+            };
+            return (!is_strict).then_some(id);
+        }
         Some(self.instantiate_define_parts(loc, &[b"globalThis", name], UsedAs::DeleteTarget))
     }
 

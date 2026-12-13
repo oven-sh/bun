@@ -5041,6 +5041,21 @@ describe.concurrent("bundler", () => {
       ]);
     },
   });
+  for (const format of ["cjs", "esm"] as const) {
+    itBundled(`default/DefineDeleteTargetWithLocalGlobalThis_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const local = { foo: globalThis.foo = 1 }
+          function remove(globalThis) { return delete window.foo }
+          console.log(remove(local), local.foo, typeof foo)
+        `,
+      },
+      define: { "window.foo": "foo" },
+      format,
+      target: "bun",
+      run: { stdout: format === "cjs" ? "true 1 undefined" : "true 1 number" },
+    });
+  }
   itBundled("default/DefineDeleteTargetInStrictMode", {
     files: {
       "/entry.js": /* js */ `

@@ -70,8 +70,6 @@ pub(crate) struct Parser<'a> {
     // The lines of `blocks`, in their order, then those of `current_block`.
     pub(crate) block_lines: Vec<VerbatimLine>,
     pub(crate) buffer: Vec<u8>,
-    // Where `emit_code_text` writes the text of a code span with a space for each line ending.
-    pub(crate) code_text: Vec<u8>,
     pub(crate) emph_delims: Vec<EmphDelim>,
     // Scratch storage recycled by resolve_emphasis_delimiters (inlines.rs).
     pub(crate) prev_candidate: Vec<usize>,
@@ -290,7 +288,6 @@ impl<'a> Parser<'a> {
             blocks: Vec::new(),
             block_lines: Vec::new(),
             buffer: Vec::new(),
-            code_text: Vec::new(),
             emph_delims: Vec::new(),
             prev_candidate: Vec::new(),
             bracket_pairs: Vec::new(),

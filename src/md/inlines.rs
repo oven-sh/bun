@@ -790,17 +790,17 @@ impl Parser<'_> {
         written: &[u8],
         first: usize,
     ) -> crate::types::JsResult<()> {
-        self.code_text.clear();
-        if self.code_text.try_reserve(written.len()).is_err() {
+        let mut code_text = Vec::new();
+        if code_text.try_reserve(written.len()).is_err() {
             return Err(parser::Error::OutOfMemory);
         }
-        self.code_text.extend_from_slice(written);
+        code_text.extend_from_slice(written);
         let mut line_end = Some(first);
         while let Some(at) = line_end {
-            self.code_text[at] = b' ';
-            line_end = bun_core::strings::index_of_char_pos(&self.code_text, b'\n', at + 1);
+            code_text[at] = b' ';
+            line_end = bun_core::strings::index_of_char_pos(&code_text, b'\n', at + 1);
         }
-        self.renderer.text(TextType::Code, &self.code_text)
+        self.renderer.text(TextType::Code, &code_text)
     }
 
     /// Fills `marks` for `content`.

@@ -76,6 +76,22 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     ["thrown", "thrown"],
   ],
   [
+    "a thread that waits for a file of a cycle does not make a module run early",
+    {
+      "main.mjs": `
+        new Thread(() => (until("setup"), signal("asks"), require("./setup.cjs")));
+        export default await import("./app.mjs").then(app => app.port, String);`,
+      "app.mjs": `import "./boot.cjs"; export const port = config.port;`,
+      "boot.cjs": `require("./wire.mjs");`,
+      "wire.mjs": `import "./setup.cjs"; import "./app.mjs";`,
+      "setup.cjs": `
+        signal("setup"); until("asks"); letOthersBlock();
+        try { require("./app.mjs"); } catch {}
+        globalThis.config = { port: 80 };`,
+    },
+    80,
+  ],
+  [
     "threads first import an export of a built-in module that has a getter",
     {
       "main.mjs": `
@@ -197,6 +213,20 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     true,
   ],
   [
+    "a deferred module waits for a dependency that another thread evaluates",
+    {
+      "main.mjs": `
+        import defer * as deferred from "./deferred.mjs";
+        new Thread(() => require("./slow.mjs"));
+        until("slow");
+        signal("asks");
+        export default outcome(() => deferred.copy);`,
+      "deferred.mjs": `import { value } from "./slow.mjs"; export const copy = value;`,
+      "slow.mjs": `signal("slow"); until("asks"); letOthersBlock(); export const value = Number("3");`,
+    },
+    3,
+  ],
+  [
     "after the first Thread, a module awaits a helper that imports its importer",
     {
       "main.mjs": `new Thread(() => {}).join(); await import("./a.mjs"); export default runs;`,
@@ -220,6 +250,35 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     },
     7,
   ]),
+  ...["* as file", "{ value as file }"].map((clause): (typeof cases)[number] => [
+    `two threads that load its importer both get the error of a file: ${clause}`,
+    {
+      "main.mjs": `
+        const thread = new Thread(() => (until("runs"), signal("asks"), outcome(() => require("./root.mjs").default)));
+        export default [await import("./root.mjs").then(root => root.default, error => error.name), await thread.asyncJoin(), runs];`,
+      "root.mjs": `import ${clause} from "./file.cjs"; ran("root"); export default typeof file.value;`,
+      "file.cjs": `
+        ran("file"); signal("runs"); until("asks"); letOthersBlock();
+        if (!globalThis.never) throw new RangeError();
+        exports.value = require("./root.mjs");`,
+    },
+    ["RangeError", "RangeError", { file: 1 }],
+  ]),
+  [
+    "a file keeps its error when a thread that it started has imported it",
+    {
+      "main.mjs": `export default await import("./root.mjs").then(() => "lost", error => error.name);`,
+      "root.mjs": `import * as file from "./file.cjs"; export default typeof file.value;`,
+      "other.mjs": `import * as file from "./file.cjs"; export const get = () => file.value;`,
+      "file.cjs": `
+        exports.early = 1;
+        new Thread(() => (signal("asks"), import("./other.mjs").catch(() => {})));
+        until("asks"); letOthersBlock();
+        if (!globalThis.never) throw new RangeError();
+        exports.value = 1;`,
+    },
+    "RangeError",
+  ],
   [
     "a thread waits for the rest of a cycle",
     {
@@ -548,6 +607,12 @@ test.concurrent(
           order: await onThread(() => import("./order.mjs")),
           builtins: await onThread(() => import("./builtins.mjs")),
           preloaded: (await onThread(() => import("package/plain.mjs")), await onThread(() => import("./cycle.mjs")), globalThis.didFinish),
+          partOfFailedLoad: [
+            await value(() => import("./loaded.mjs")),
+            await onThread(async () => require("./whole.mjs")),
+            await value(() => import("./whole.mjs")),
+            await value(async () => require("./part.mjs")),
+          ],
           failed: (provide("import 'package/missing.mjs'; export const value = 1;"), await onThread(() => import("./retried.mjs"))),
           retried: (provide("export const value = 2;"), await value(() => import("./retried.mjs"))),
           evicted: (Bun.plugin({ setup: build => void build.module("package/evicts", evict) }), await onThread(() => import("./evicted.mjs"))),
@@ -571,6 +636,10 @@ test.concurrent(
       "cycle.mjs": `import "./back.cjs"; import "package/plain.mjs";`,
       "back.cjs": `require("./cycle.mjs"); globalThis.didFinish = true;`,
       "node_modules/package/plain.mjs": `export const value = 1;`,
+      "loaded.mjs": `export { value } from "package/plain.mjs";`,
+      "whole.mjs": `import "./part.mjs"; import "./throws.cjs";`,
+      "part.mjs": `import "./throws.cjs"; import "./loaded.mjs"; export const value = Date.now();`,
+      "throws.cjs": `exports.value = 1; if (!globalThis.never) throw new Error("thrown");`,
       "evicted.mjs": `export { value } from "package/counts.cjs"; import "package/evicts";`,
       "node_modules/package/counts.cjs": `exports.value = globalThis.count = (globalThis.count ?? 0) + 1;`,
       "retried.mjs": `export { value } from "package/virtual";`,
@@ -587,6 +656,7 @@ test.concurrent(
       order: ["near", "deep", "between", "last"],
       builtins: ["hostname", "patched"],
       preloaded: true,
+      partOfFailedLoad: [1, "thrown", "thrown", "thrown"],
       failed: expect.stringContaining("Cannot find package 'package'"),
       retried: 2,
       evicted: 1,

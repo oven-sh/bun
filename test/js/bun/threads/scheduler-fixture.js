@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
@@ -259,6 +259,33 @@ const cases = {
     Bun.gc(true);
     meet();
     joinAll(threads).forEach((own, index) => assert.strictEqual(own[0], `thread ${index}`));
+  },
+
+  // Only the holder of that lock is neither preempted nor terminated.
+  "a getter waits under the lock of an emitter"() {
+    const state = { waits: 0, spins: 0, isDone: 0 };
+    const set = key => (Atomics.store(state, key, 1), Atomics.notify(state, key));
+    let isArmed = false;
+    class Emitter extends EventEmitter {
+      get _eventsCount() {
+        if (isArmed) (set("waits"), Atomics.wait(state, "isDone", 0));
+        return 0;
+      }
+      set _eventsCount(count) {}
+    }
+    const emitter = new Emitter();
+    const holder = new Thread(() => {
+      // By then the getter is called without native frames.
+      for (let i = 0; i <= 10; i++) ((isArmed = i === 10), emitter.on(`event ${i}`, () => {}));
+    });
+    Atomics.wait(state, "waits", 0);
+    const spinner = new Thread(() => {
+      set("spins");
+      for (const end = performance.now() + 4000; !Atomics.load(state, "isDone") && performance.now() < end;);
+      return state.isDone;
+    });
+    Atomics.wait(state, "spins", 0);
+    assert.strictEqual(joinAll([spinner, new Thread(set, "isDone"), holder])[0], 1);
   },
 
   "a child does not wait for its parent's timer"() {

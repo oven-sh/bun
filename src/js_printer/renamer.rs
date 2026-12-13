@@ -39,7 +39,7 @@ const SLOT_NAMESPACES: [SlotNamespace; 4] = [
 /// Lifetime-erased name slice used as the `NumberRenamer` interner key. Every
 /// key points either at `Symbol::original_name` (an AST-arena slice that
 /// strictly outlives the renamer), at a pinned name (`'a`) or at bytes from the
-/// renamer's own `arena`, so the borrow contract documented on
+/// renamer's own `arena` or `reserved_names`, so the borrow contract documented on
 /// `StoreStr::slice` is always satisfied.
 #[derive(Clone, Copy)]
 pub struct NameKey(NameStr);

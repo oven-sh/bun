@@ -147,7 +147,7 @@ pub(super) fn list_inputs_of_pages(
     let graph = linker.parse_graph();
     let sources = graph.input_files.items_source();
     let loaders = graph.input_files.items_loader();
-    let import_records = graph.ast.items_import_records();
+    let import_records = linker.graph.ast.items_import_records();
     let exports_kinds = linker.graph.ast.items_exports_kind();
 
     let input_of = |file: u32| linker.css_source_index(file).map_or(file, Index::get);

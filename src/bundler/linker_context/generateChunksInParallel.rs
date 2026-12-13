@@ -146,7 +146,6 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             }
 
             debug!(" START {} compiling part ranges", total_count);
-            let per_task = crate::thread_pool::files_per_task(total_count);
             c.worker_pool().each_iter(
                 (&*c, &*chunks),
                 |&(c, chunks), (chunk, first, results)| {
@@ -159,8 +158,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                     .iter()
                     .zip(&mut compile_results)
                     .flat_map(|(chunk, results)| {
-                        let results = results.chunks_mut(per_task).enumerate();
-                        results.map(move |(i, results)| (chunk, i * per_task, results))
+                        let (c, len) = (&*c, results.len());
+                        let mut rest = &mut **results;
+                        core::iter::from_fn(move || {
+                            let first = len - rest.len();
+                            let mut files =
+                                (first..len).map_while(|i| file_of_compile_result(chunk, i));
+                            let count = c.files_in_task(total_count, &mut files);
+                            Some((chunk, first, rest.split_off_mut(..count)?))
+                        })
                     }),
             );
             for (chunk, results) in chunks.iter_mut().zip(compile_results) {
@@ -1703,6 +1709,19 @@ fn generate_compile_result<'a>(
             generate_compile_result_for_css_chunk(&mut worker, c, order, i, None)
         }
         crate::chunk::Content::Html => generate_compile_result_for_html_chunk(c, chunk, chunks),
+    }
+}
+
+fn file_of_compile_result(chunk: &Chunk<'_>, i: usize) -> Option<Index> {
+    match &chunk.content {
+        crate::chunk::Content::Javascript(js) => {
+            Some(js.parts_in_chunk_in_order.get(i)?.source_index)
+        }
+        crate::chunk::Content::Css(css) => match css.imports_in_chunk_in_order.get(i)?.kind {
+            crate::chunk::CssImportOrderKind::SourceIndex(file) => Some(file),
+            _ => None,
+        },
+        crate::chunk::Content::Html => None,
     }
 }
 

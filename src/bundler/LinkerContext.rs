@@ -122,8 +122,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
-// framework, and get their `Worker` from the pool, which locks its map. What the rows of
-// `bundle.graph.ast` point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
+// framework, and get their `Worker` from the pool, which locks its map. `bundle.graph.ast` is empty,
+// or what its rows point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
 // Workers do not access the transpilers' log.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
@@ -203,6 +203,29 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     /// The CSS file that `source_index` is the JavaScript stub of.
     pub(crate) fn css_source_index(&self, source_index: u32) -> Option<Index> {
         self.parse_graph().input_files.items_css_source_index()[source_index as usize]
+    }
+
+    /// How many of the next `files` (out of `total`) one task takes, and at least one. Thousands of
+    /// tiny tasks contend for the queue and for neighboring rows, but a large file gets its own.
+    #[inline(never)]
+    pub(crate) fn files_in_task(
+        &self,
+        total: usize,
+        files: &mut dyn Iterator<Item = Index>,
+    ) -> usize {
+        const MAX_BYTES: usize = 16 * 1024;
+        // A short `export *` can stand for thousands of them.
+        const BYTES_PER_EXPORT: usize = 32;
+
+        let mut bytes = 0;
+        let fitting = files.take((total / 512).min(16)).take_while(|&file| {
+            let input = self.css_source_index(file.get()).unwrap_or(file);
+            let exports = &self.graph.meta.items_resolved_exports()[file.get() as usize];
+            bytes +=
+                self.get_source(input.get()).contents.len() + exports.count() * BYTES_PER_EXPORT;
+            bytes <= MAX_BYTES
+        });
+        fitting.count().max(1)
     }
 
     /// Calls `each` with every other file that loading `source_index` loads first:

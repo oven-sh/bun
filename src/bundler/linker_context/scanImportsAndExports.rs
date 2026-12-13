@@ -647,7 +647,11 @@ pub(crate) fn scan_imports_and_exports(
             let mut files = reachable.clone();
             files.retain(|file| !ctx.is_css_without_exports(file.get()));
             let worker_pool = this.worker_pool();
-            let batches = files.chunks(crate::thread_pool::files_per_task(files.len()));
+            let mut rest = files.as_slice();
+            let batches = core::iter::from_fn(|| {
+                let count = ctx.files_in_task(files.len(), &mut rest.iter().rev().copied());
+                rest.split_off(rest.len().checked_sub(count)?..)
+            });
             worker_pool.each_iter(
                 ctx,
                 |ctx, batch| {
@@ -656,8 +660,8 @@ pub(crate) fn scan_imports_and_exports(
                         unsafe { ctx.do_step5(source_index) };
                     }
                 },
-                batches.len(),
-                batches.rev(),
+                files.len(),
+                batches,
             );
         }
 

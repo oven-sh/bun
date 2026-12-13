@@ -34,11 +34,6 @@ bun_core::declare_scope!(ThreadPool, visible);
 /// every platform (`gettid`/`pthread_threadid_np`/`GetCurrentThreadId`).
 type ThreadId = u64;
 
-/// How many of `count` files one task takes. Thousands of tiny tasks contend for the queue and for neighboring rows.
-pub(crate) fn files_per_task(count: usize) -> usize {
-    (count / 512).clamp(1, 16)
-}
-
 pub struct ThreadPool {
     /// macOS holds an IORWLock on every file open.
     /// This causes massive contention after about 4 threads as of macOS 15.2

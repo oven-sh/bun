@@ -879,15 +879,14 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 continue;
             }
 
-            if want_tunnel {
+            if let Some(tunnel) = &socket.proxy_tunnel {
                 if socket.target_port != target_port {
                     continue;
                 }
                 if !strings::eql_long(&socket.target_hostname, target_hostname) {
                     continue;
                 }
-                // proxy_tunnel.is_some() guaranteed by want_tunnel match above.
-                if !required_for_target.admits(socket.proxy_tunnel.as_ref().unwrap().verification) {
+                if !required_for_target.admits(tunnel.verification) {
                     continue;
                 }
             } else if transport == Transport::Unix

@@ -584,9 +584,10 @@ impl BlobExt for Blob {
             self.do_read_file_internal(ctx, cx);
             return Ok(());
         }
-        if self.is_s3() {
-            let store = self.store().expect("infallible: store present");
-            let (s3, store) = (store.data.as_s3(), store.clone());
+        if let Some(store) = self.store()
+            && let store::Data::S3(s3) = &store.data
+        {
+            let store = store.clone();
             let callback = Box::new(move |result: S3DownloadResult<'_>| {
                 let result = match result {
                     // `body` is owned by us (simple_request.rs); take the Vec's items as-is.
@@ -817,32 +818,9 @@ impl BlobExt for Blob {
         F: jsc::ConsoleFormatter,
         W: core::fmt::Write,
     {
-        if self.is_detached() {
-            // A blob with no store and size > 0 was genuinely detached (e.g. after
-            // transferring its contents). An empty `new Blob([])` or `new File([])`
-            // also has no store but is a valid zero-byte blob — render it like a
-            // normal zero-sized blob instead of calling it "detached".
-            if self.size.get() > 0 {
-                if self.interface.get() == BlobInterface::File {
-                    bun_core::write_pretty!(
-                        writer,
-                        ENABLE_ANSI_COLORS,
-                        "<d>[<r>File<r> detached<d>]<r>"
-                    )?;
-                } else {
-                    bun_core::write_pretty!(
-                        writer,
-                        ENABLE_ANSI_COLORS,
-                        "<d>[<r>Blob<r> detached<d>]<r>"
-                    )?;
-                }
-                return Ok(());
-            }
-            write_format_for_size::<W, ENABLE_ANSI_COLORS>(self.interface.get(), 0, writer)?;
-        } else {
+        if let Some(store) = self.store() {
             let content_type = self.content_type_slice();
             let offset = self.offset.get();
-            let store = self.store().expect("infallible: store present");
             match &store.data {
                 store::Data::S3(s3) => {
                     S3File::write_format::<F, W, ENABLE_ANSI_COLORS>(
@@ -908,16 +886,36 @@ impl BlobExt for Blob {
                     )?;
                 }
             }
+        } else {
+            // A blob with no store and size > 0 was genuinely detached (e.g. after
+            // transferring its contents). An empty `new Blob([])` or `new File([])`
+            // also has no store but is a valid zero-byte blob — render it like a
+            // normal zero-sized blob instead of calling it "detached".
+            if self.size.get() > 0 {
+                if self.interface.get() == BlobInterface::File {
+                    bun_core::write_pretty!(
+                        writer,
+                        ENABLE_ANSI_COLORS,
+                        "<d>[<r>File<r> detached<d>]<r>"
+                    )?;
+                } else {
+                    bun_core::write_pretty!(
+                        writer,
+                        ENABLE_ANSI_COLORS,
+                        "<d>[<r>Blob<r> detached<d>]<r>"
+                    )?;
+                }
+                return Ok(());
+            }
+            write_format_for_size::<W, ENABLE_ANSI_COLORS>(self.interface.get(), 0, writer)?;
         }
 
         let show_name = (self.interface.get() == BlobInterface::File
             && self.get_name_string().is_some())
             || (!self.name.get().is_empty()
-                && self.store.get().is_some()
-                && matches!(
-                    self.store().expect("infallible: store present").data,
-                    store::Data::Bytes(_)
-                ));
+                && self
+                    .store()
+                    .is_some_and(|store| matches!(store.data, store::Data::Bytes(_))));
         if !self.is_s3()
             && (!self.content_type_slice().is_empty()
                 || self.offset.get() > 0
@@ -1171,9 +1169,7 @@ impl BlobExt for Blob {
     fn unlink(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
         let cx = cx.js_thread();
 
-        validate_writable_blob(cx.global(), self)?;
-
-        let store = self.store().expect("infallible: store present").clone();
+        let store = validate_writable_blob(cx.global(), self)?.clone();
         match &store.data {
             store::Data::S3(s3) => s3.unlink(store.clone(), &cx, Some(options.to_js())),
             store::Data::File(file) => file.unlink(&cx),
@@ -1294,9 +1290,7 @@ impl BlobExt for Blob {
                 .throw_invalid_arguments(format_args!("options must be an object or undefined")));
         }
 
-        validate_writable_blob(global_this, self)?;
-
-        let store = self.store().expect("infallible: store present").clone();
+        let store = validate_writable_blob(global_this, self)?.clone();
         if self.is_s3() {
             // Borrow `s3` through the
             // cloned `store: RefPtr<Store>` (independent of `self`) so the
@@ -1619,46 +1613,33 @@ impl BlobExt for Blob {
         let global_this = cx.global();
         // TODO: make this async for files
         check_file_permission(global_this, Scope::FileSystemRead, self)?;
-        let tag = match self.store.get() {
-            None => return Ok(JSValue::UNDEFINED),
-            Some(s) => s.data.tag(),
+        let Some(store) = self.store() else {
+            return Ok(JSValue::UNDEFINED);
         };
-        match tag {
-            store::DataTag::File => {
-                let file = self
-                    .store()
-                    .expect("infallible: store present")
-                    .data
-                    .as_file();
-                match &file.pathlike {
-                    PathOrFileDescriptor::Path(path_like) => {
-                        let vm = global_this.bun_vm();
-                        Ok(crate::node::fs::async_::Stat::schedule(
-                            &cx,
-                            crate::node::fs::args::Stat::owned_copy_of(path_like),
-                            vm,
-                            None,
-                        ))
-                    }
-                    PathOrFileDescriptor::Fd(fd) => {
-                        let vm = global_this.bun_vm();
-                        Ok(crate::node::fs::async_::Fstat::schedule(
-                            &cx,
-                            crate::node::fs::args::Fstat::for_fd(*fd),
-                            vm,
-                            None,
-                        ))
-                    }
+        match &store.data {
+            store::Data::File(file) => match &file.pathlike {
+                PathOrFileDescriptor::Path(path_like) => {
+                    let vm = global_this.bun_vm();
+                    Ok(crate::node::fs::async_::Stat::schedule(
+                        &cx,
+                        crate::node::fs::args::Stat::owned_copy_of(path_like),
+                        vm,
+                        None,
+                    ))
                 }
-            }
-            store::DataTag::S3 => crate::webcore::s3_file::S3BlobStatTask::stat(&cx, self),
-            store::DataTag::Bytes => {
-                let name = &self
-                    .store()
-                    .expect("infallible: store present")
-                    .data
-                    .as_bytes()
-                    .stored_name;
+                PathOrFileDescriptor::Fd(fd) => {
+                    let vm = global_this.bun_vm();
+                    Ok(crate::node::fs::async_::Fstat::schedule(
+                        &cx,
+                        crate::node::fs::args::Fstat::for_fd(*fd),
+                        vm,
+                        None,
+                    ))
+                }
+            },
+            store::Data::S3(_) => crate::webcore::s3_file::S3BlobStatTask::stat(&cx, self),
+            store::Data::Bytes(bytes) => {
+                let name = &bytes.stored_name;
                 if !bun_standalone_graph::Graph::get_ref().is_some_and(|graph| {
                     graph.compiled_program.is_some() && graph.contains_file(name)
                 }) {
@@ -1683,14 +1664,13 @@ impl BlobExt for Blob {
             self.resolve_size();
             if self.size.get() == MAX_SIZE && self.store.get().is_some() {
                 return f64::INFINITY;
-            } else if self.size.get() == 0 && self.store.get().is_some() {
-                if let store::Data::File(file) =
-                    &self.store().expect("infallible: store present").data
-                {
-                    if !file.seekable().unwrap_or(true) && file.max_size() == MAX_SIZE {
-                        return f64::INFINITY;
-                    }
-                }
+            } else if self.size.get() == 0
+                && let Some(store) = self.store()
+                && let store::Data::File(file) = &store.data
+                && !file.seekable().unwrap_or(true)
+                && file.max_size() == MAX_SIZE
+            {
+                return f64::INFINITY;
             }
         }
         self.size.get() as f64
@@ -2143,11 +2123,11 @@ impl BlobExt for Blob {
             jsc::JSType::Array | jsc::JSType::DerivedArray => {
                 let mut top_iter = jsc::JSArrayIterator::init(current, global)?;
                 might_only_be_one_thing = top_iter.len == 1;
-                if top_iter.len == 0 {
-                    return Ok(Blob::init_empty(global));
-                }
-                if might_only_be_one_thing {
-                    top_value = top_iter.next()?.unwrap();
+                if top_iter.len <= 1 {
+                    let Some(only) = top_iter.next()? else {
+                        return Ok(Blob::init_empty(global));
+                    };
+                    top_value = only;
                 }
             }
             _ => {
@@ -2750,16 +2730,11 @@ impl<'a> FormDataContext<'a> {
                 joiner.push(content_type);
                 joiner.push_static(b"\r\n\r\n");
 
-                if blob.store.get().is_some() {
+                if let Some(store) = blob.store() {
                     // `read_file` reads a file of unknown size to EOF. macOS reports only the buffered bytes as a pipe's `st_size`.
                     if blob.size.get() == MAX_SIZE && !blob.needs_to_read_file() {
                         blob.resolve_size();
                     }
-                    let store = blob
-                        .store
-                        .get()
-                        .as_deref()
-                        .expect("infallible: store present");
                     match &store.data {
                         store::Data::S3(_) => {
                             // TODO: s3
@@ -3580,10 +3555,9 @@ pub(crate) fn write_file_internal(
 
     if let Some(mkdir) = options.mkdirp_if_not_exists {
         if mkdir
-            && matches!(*path_or_blob, PathOrBlob::Blob(ref b)
-                if b.store.get().is_some()
-                    && matches!(b.store().expect("infallible: store present").data, store::Data::File(ref f)
-                        if matches!(f.pathlike, PathOrFileDescriptor::Fd(_))))
+            && let PathOrBlob::Blob(blob) = &*path_or_blob
+            && let Some(store::Data::File(file)) = blob.store().map(|store| &store.data)
+            && file.pathlike.is_fd()
         {
             return Err(cx.global().throw_invalid_arguments(format_args!(
                 "Cannot create a directory for a file descriptor"
@@ -3600,21 +3574,11 @@ pub(crate) fn write_file_internal(
                     && !(b.store.get().is_some()
                         && matches!(b.store().expect("infallible: store present").data, store::Data::File(ref f)
                             if bun_core::kind_from_mode(f.mode()) == bun_core::FileKind::File))));
-        if fast_path_ok {
+        if fast_path_ok && let Some(pathlike) = destination {
             if data.is_string() {
                 let len = data.get_length(cx.global())?;
                 if len < 256 * 1024 {
                     let str = data.to_bun_string(cx.global())?;
-                    let pathlike: &PathOrFileDescriptor = match &*path_or_blob {
-                        PathOrBlob::Path(p) => p,
-                        PathOrBlob::Blob(b) => {
-                            &b.store()
-                                .expect("infallible: store present")
-                                .data
-                                .as_file()
-                                .pathlike
-                        }
-                    };
                     let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
                         write_string_to_file_fast::<true>(cx.global(), pathlike, &str)
                     } else {
@@ -3626,16 +3590,6 @@ pub(crate) fn write_file_internal(
                 }
             } else if let Some(buffer_view) = data.as_array_buffer(cx.global()) {
                 if buffer_view.byte_len < 256 * 1024 {
-                    let pathlike: &PathOrFileDescriptor = match &*path_or_blob {
-                        PathOrBlob::Path(p) => p,
-                        PathOrBlob::Blob(b) => {
-                            &b.store()
-                                .expect("infallible: store present")
-                                .data
-                                .as_file()
-                                .pathlike
-                        }
-                    };
                     let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
                         write_bytes_to_file_fast::<true>(
                             cx.global(),
@@ -3747,11 +3701,10 @@ pub(crate) fn write_file_internal(
                     ))
                 }
                 BodyTag::Locked => {
-                    if destination_blob.is_s3() {
-                        let dest_store = destination_blob
-                            .store()
-                            .expect("infallible: store present")
-                            .clone();
+                    if let Some(dest_store) = destination_blob.store()
+                        && destination_blob.is_s3()
+                    {
+                        let dest_store = dest_store.clone();
                         let s3 = dest_store.data.as_s3();
                         let aws_options =
                             s3.get_credentials_with_options(options.extra_options, cx.global())?;
@@ -3922,7 +3875,10 @@ pub(crate) fn write_file_internal(
     write_file_with_source_destination(cx, &mut source_blob, &mut destination_blob, &options)
 }
 
-fn validate_writable_blob(global_this: &JSGlobalObject, blob: &Blob) -> JsResult<()> {
+fn validate_writable_blob<'a>(
+    global_this: &JSGlobalObject,
+    blob: &'a Blob,
+) -> JsResult<&'a RefPtr<Store>> {
     let Some(store) = blob.store.get() else {
         return Err(global_this.throw(format_args!("Cannot write to a detached Blob")));
     };
@@ -3931,7 +3887,8 @@ fn validate_writable_blob(global_this: &JSGlobalObject, blob: &Blob) -> JsResult
             "Cannot write to a Blob backed by bytes, which are always read-only"
         )));
     }
-    check_file_permission(global_this, Scope::FileSystemWrite, blob)
+    check_file_permission(global_this, Scope::FileSystemWrite, blob)?;
+    Ok(store)
 }
 
 fn check_permission_to_name_file(global: &JSGlobalObject, path: &PathLike<'_>) -> JsResult<()> {
@@ -4511,8 +4468,7 @@ impl S3BlobDownloadTask {
         let promise = this.promise.value();
         let callback =
             Box::new(move |result: S3DownloadResult<'_>| this.on_s3_download_resolved(result));
-        let store::Data::S3(s3_store) = &blob.store().expect("infallible: store present").data
-        else {
+        let Some(store::Data::S3(s3_store)) = blob.store().map(|store| &store.data) else {
             unreachable!("S3BlobDownloadTask::init on non-S3 blob")
         };
         let credentials = s3_store.get_credentials();

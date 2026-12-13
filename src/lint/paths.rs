@@ -7,6 +7,7 @@
 //! Path operations go through `bun_node_path`, so they behave like `node:path`, which ESLint and Prettier use.
 
 use bun_core::strings;
+pub use bun_node_path::Style;
 use bun_node_path::{posix, utf8, win32};
 use bun_paths::{to_native_in_place, to_portable_in_place};
 use bun_sema::resolve::CaseSensitivity;
@@ -18,25 +19,6 @@ use std::borrow::Cow;
 pub enum PathKind {
     File,
     Directory,
-}
-
-/// The platform whose path rules apply. Windows paths begin with a drive or a share and are case-insensitive.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum Style {
-    Posix,
-    Windows,
-}
-
-impl Style {
-    /// The style of the absolute path `path`. It's detected from the path itself, like `getPathImpl` in
-    /// `@eslint/config-array`, not from the host platform. That way Windows paths can be tested on every platform.
-    pub fn of(path: &[u8]) -> Style {
-        match path {
-            [b'/', b'/', ..] => Style::Windows,
-            [drive, b':', ..] if drive.is_ascii_alphabetic() => Style::Windows,
-            _ => Style::Posix,
-        }
-    }
 }
 
 /// Converts a native path or a command-line argument. Replaces `\` with `/` on platforms where `\` is a separator.
@@ -68,14 +50,7 @@ fn from_node_path(style: Style, mut path: Vec<u8>) -> Vec<u8> {
 
 /// `path.isAbsolute(path)`, on this system.
 pub fn is_absolute(path: &[u8]) -> bool {
-    is_absolute_as(
-        if cfg!(windows) {
-            Style::Windows
-        } else {
-            Style::Posix
-        },
-        path,
-    )
+    is_absolute_as(Style::HOST, path)
 }
 
 pub(crate) fn is_absolute_as(style: Style, path: &[u8]) -> bool {

@@ -982,7 +982,9 @@ impl Terminal {
                 TermiosField::Lflag => termios_data.c_lflag = bits,
                 TermiosField::Cflag => termios_data.c_cflag = bits,
             }
-            let _ = set_termios(self.master_fd(), &termios_data);
+            // Like a closed terminal, one that refuses the flags keeps its own, which the getter shows.
+            let fd = self.master_fd().native();
+            let _ = sys::posix::tcsetattr(fd, sys::posix::TCSA::Now, &termios_data);
             Ok(())
         }
     }
@@ -1226,12 +1228,6 @@ type Termios = sys::posix::Termios;
 #[cfg(unix)]
 fn get_termios(fd: Fd) -> Option<Termios> {
     sys::posix::tcgetattr(fd.native()).ok()
-}
-
-/// Set terminal attributes using tcsetattr (TCSANOW = immediate)
-#[cfg(unix)]
-fn set_termios(fd: Fd, termios_p: &Termios) -> bool {
-    sys::posix::tcsetattr(fd.native(), sys::posix::TCSA::Now, termios_p).is_ok()
 }
 
 impl Terminal {

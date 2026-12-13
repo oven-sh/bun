@@ -233,7 +233,7 @@ impl HostedGitInfo {
         //  - It aliases `git_url`, in which case it must not be freed.
         //  - It actually points to a new allocation, in which case it must be freed.
         // Modeled as a Cow-like local; Drop handles the owned case.
-        let git_url_owned: Option<Box<[u8]>>;
+        let git_url_owned: Box<[u8]>;
         let mut git_url_mut: &[u8] = git_url;
 
         if is_github_shorthand(git_url) {
@@ -243,13 +243,9 @@ impl HostedGitInfo {
             //
             // TODO(markovejnovic): Perhaps we can avoid this allocation...
             // This one seems quite easy to get rid of.
-            let concatenated = strings::concat(&[b"github:", git_url]);
-            git_url_owned = Some(concatenated);
-            git_url_mut = git_url_owned.as_deref().unwrap();
-        } else {
-            git_url_owned = None;
+            git_url_owned = strings::concat(&[b"github:", git_url]);
+            git_url_mut = &git_url_owned;
         }
-        let _ = &git_url_owned;
 
         let Ok(parsed) = parse_url(git_url_mut) else {
             return Ok(None);

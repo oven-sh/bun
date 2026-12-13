@@ -6,7 +6,7 @@ use bun_core;
 use crate::lexer as js_lexer;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, Placement,
+    AwaitOrYield, ClassSide, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, Placement,
     PropertyOpts, SkipTypeParameterResult, TypeParameterFlag,
 };
 use crate::ts_strip::EntryKind;
@@ -397,12 +397,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         }
                                     }
                                     PropertyModifierKeyword::PStatic => {
-                                        if opts.placement == Placement::Instance
+                                        if let Placement::Class { side, .. } = &mut opts.placement
+                                            && *side == ClassSide::Instance
                                             && !opts.is_async
                                             && PropertyModifierKeyword::find(raw)
                                                 == Some(PropertyModifierKeyword::PStatic)
                                         {
-                                            opts.placement = Placement::Static;
+                                            *side = ClassSide::Static;
                                             kind = PropertyKind::Normal;
                                             errors = None;
                                             continue 'restart;
@@ -436,13 +437,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         }
                                     }
                                     PropertyModifierKeyword::PAbstract => {
-                                        if opts.is_class()
+                                        if let Placement::Class { is_ts_abstract, .. } =
+                                            &mut opts.placement
                                             && Self::IS_TYPESCRIPT_ENABLED
                                             && !p.lexer.has_newline_before
-                                            && !opts.is_ts_abstract
+                                            && !*is_ts_abstract
                                             && raw == b"abstract"
                                         {
-                                            opts.is_ts_abstract = true;
+                                            *is_ts_abstract = true;
                                             let scope_index = p.current_scope.children.len();
                                             if let Some(prop) =
                                                 p.parse_property(kind, opts, None)?

@@ -1291,9 +1291,15 @@ pub(crate) enum TypeArgumentsIn {
 pub(crate) enum Placement {
     /// An object literal.
     Object,
-    /// The instances of a class.
+    Class {
+        side: ClassSide,
+        is_ts_abstract: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassSide {
     Instance,
-    /// A class itself.
     Static,
 }
 
@@ -1306,7 +1312,6 @@ pub struct PropertyOpts {
     // Class-related options
     pub(crate) class_has_extends: bool,
     pub(crate) allow_ts_decorators: bool,
-    pub(crate) is_ts_abstract: bool,
     pub(crate) ts_decorators: js_ast::StoreSlice<Expr>,
     pub(crate) has_argument_decorators: bool,
     pub(crate) has_class_decorators: bool,
@@ -1325,7 +1330,6 @@ impl Default for PropertyOpts {
             placement: Placement::Object,
             class_has_extends: false,
             allow_ts_decorators: false,
-            is_ts_abstract: false,
             ts_decorators: js_ast::StoreSlice::EMPTY,
             has_argument_decorators: false,
             has_class_decorators: false,
@@ -1342,7 +1346,13 @@ impl PropertyOpts {
 
     #[inline]
     pub(crate) fn is_static(&self) -> bool {
-        self.placement == Placement::Static
+        matches!(
+            self.placement,
+            Placement::Class {
+                side: ClassSide::Static,
+                ..
+            }
+        )
     }
 }
 

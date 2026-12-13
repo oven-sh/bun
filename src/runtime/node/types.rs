@@ -925,8 +925,10 @@ impl PathLikeExt for PathLike<'_> {
                 let copies = (cfg!(windows) && will_be_async) || crate::permission::is_enabled();
                 let is_ok = if copies && buffer.slice().len() < MAX_PATH_BYTES {
                     buffer.snapshot(ctx)
-                } else {
+                } else if will_be_async {
                     buffer.copy_if_freeable_while_pinned(ctx)
+                } else {
+                    buffer.copy_for_call_if_freeable_while_pinned()
                 };
                 if !is_ok {
                     return Err(ctx.throw_out_of_memory());

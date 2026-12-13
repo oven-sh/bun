@@ -18,6 +18,12 @@ use std::ptr;
 
 const CURRENCY_FIELD: Field = Field::number(UNUM_CURRENCY_FIELD);
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Affix {
+    Prefix,
+    Suffix,
+}
+
 pub(crate) trait Modifier {
     /// Applies the modifier to `output[left..right]`. Returns the new end, which can be less than `right`.
     fn apply(&self, output: &mut FormattedStringBuilder, left: usize, right: usize) -> usize;
@@ -149,12 +155,12 @@ impl CurrencySpacing {
     fn new(
         adjacent: Option<(u32, &Field)>,
         symbols: &DecimalFormatSymbols,
-        is_suffix: bool,
+        affix: Affix,
     ) -> Result<Option<Self>, UErrorCode> {
         let Some((c, &CURRENCY_FIELD)) = adjacent else {
             return Ok(None);
         };
-        let spacing = symbols.currency_spacing(is_suffix);
+        let spacing = symbols.currency_spacing(affix);
         if !SpacingSet::from_pattern(spacing.currency_match)?.contains(c) {
             return Ok(None);
         }
@@ -206,8 +212,8 @@ impl ConstantMultiFieldModifier {
             .suffix
             .first_code_point()
             .zip(self.suffix.fields().first());
-        self.after_prefix = CurrencySpacing::new(last, symbols, false)?;
-        self.before_suffix = CurrencySpacing::new(first, symbols, true)?;
+        self.after_prefix = CurrencySpacing::new(last, symbols, Affix::Prefix)?;
+        self.before_suffix = CurrencySpacing::new(first, symbols, Affix::Suffix)?;
         Ok(())
     }
 

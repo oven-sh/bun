@@ -100,6 +100,9 @@ fn tabs(tabs: bool) -> bool {
 }
 
 fn main() {
+    // Fine: a closure converts like a function.
+    let parity_of = |odd: bool| if odd { Parity::Odd } else { Parity::Even };
+    let _ = (parity_of(true), parity_of(false));
     let _ = [fill(Indent::Tabs.is_tabs()), fill(true), fill(false), tabs(Indent::Tabs.is_tabs())];
     let count = std::env::args().count();
     let indent = if count > 1 { Indent::Tabs } else { Indent::Spaces };

@@ -270,7 +270,7 @@ where
 
             // `SSL` may be true for an HTTPS proxy even with a ws:// target.
             let proxy =
-                WebSocketProxy::init(target_host_dup, request.is_secure, body.into_boxed_slice());
+                WebSocketProxy::init(target_host_dup, request.scheme, body.into_boxed_slice());
             (Some(proxy), connect_request)
         } else {
             (None, body)
@@ -1377,7 +1377,7 @@ fn build_request_body(
         Some(user_host) => write_header_line(&mut body, b"Host", user_host),
         None => {
             let host_fmt = HostFormatter {
-                is_https: request.is_secure,
+                default_port: request.scheme.default_port(),
                 host: &request.host,
                 port: Some(request.port),
             };

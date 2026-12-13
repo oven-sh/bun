@@ -15,6 +15,7 @@ use bun_ptr::{BackRef, RefPtr};
 use bun_sys::net::Address;
 use bun_sys_jsc::SystemErrorJsc as _;
 use bun_uws as uws;
+use bun_uws::AddressFamily;
 use bun_uws_sys::udp::SocketBuffer;
 
 use super::context::{Context, wrong_role};
@@ -24,7 +25,6 @@ use super::{Event, add, now_ns, uv_message};
 use crate::api::SocketAddress;
 use crate::generated_bindgen::dtls::{DTLSEndpointOptions, js_DTLSEndpointHandle as js};
 use crate::permission::{self, Scope};
-use crate::socket::socket_address::AF;
 use crate::socket::udp_socket::get_us_error;
 
 /// In the order of `endpointStats` in src/js/internal/dtls/stats.ts.
@@ -63,7 +63,7 @@ pub(crate) struct Endpoint {
     sessions: JsCell<BTreeMap<PeerKey, RefPtr<Session>>>,
     /// What the socket had no room for.
     unsent: JsCell<VecDeque<(SocketAddr, Box<[u8]>)>>,
-    family: Cell<AF>,
+    family: Cell<AddressFamily>,
     busy: Cell<bool>,
     destroyed: Cell<bool>,
     stats: [Cell<u64>; 11],
@@ -191,7 +191,14 @@ pub(super) fn address_to_js(global: &JSGlobalObject, address: SocketAddr) -> JsR
         text.push(b'%');
         push_zone(&mut text, address.scope_id());
     }
-    SocketAddress::create_dto(global, &text, address.port(), address.is_ipv6())
+    SocketAddress::create_dto(global, &text, address.port(), family_of(address))
+}
+
+fn family_of(address: SocketAddr) -> AddressFamily {
+    match address {
+        SocketAddr::V4(_) => AddressFamily::Ipv4,
+        SocketAddr::V6(_) => AddressFamily::Ipv6,
+    }
 }
 
 impl Endpoint {
@@ -215,7 +222,7 @@ impl Endpoint {
             cookie_secret: CookieSecret::random(),
             sessions: JsCell::new(BTreeMap::new()),
             unsent: JsCell::new(VecDeque::new()),
-            family: Cell::new(AF::INET),
+            family: Cell::new(AddressFamily::Ipv4),
             busy: Cell::new(false),
             destroyed: Cell::new(false),
             stats: Default::default(),
@@ -288,7 +295,9 @@ impl Endpoint {
             ));
         };
         let ip = match peer.ip() {
-            IpAddr::V4(ip) if self.family.get() == AF::INET6 => ip.to_ipv6_mapped().into(),
+            IpAddr::V4(ip) if self.family.get() == AddressFamily::Ipv6 => {
+                ip.to_ipv6_mapped().into()
+            }
             ip => ip,
         };
         let mut address = Address::from_ip(ip, peer.port());
@@ -498,10 +507,7 @@ impl Endpoint {
         if let Some(ttl) = options.udp_ttl {
             check(socket.set_unicast_ttl(ttl as i32))?;
         }
-        self.family.set(match address {
-            SocketAddr::V4(_) => AF::INET,
-            SocketAddr::V6(_) => AF::INET6,
-        });
+        self.family.set(family_of(address));
         self.socket.set(Some(socket));
         Ok(())
     }

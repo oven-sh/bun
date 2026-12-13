@@ -775,24 +775,20 @@ impl Subprocess<'_> {
                         did_update_has_pending_activity = true;
                     }
 
+                    let promise = promise.as_any_promise().unwrap();
                     match status {
                         Status::Exited(exited) => {
                             let _ = promise
-                                .as_any_promise()
-                                .unwrap()
                                 .resolve(global_this, JSValue::js_number(exited.code as f64));
                             // TODO: properly propagate exception upwards
                         }
                         Status::Err(err) => {
                             let js_err = err.to_js(global_this);
-                            let _ = promise
-                                .as_any_promise()
-                                .unwrap()
-                                .reject_with_async_stack(global_this, js_err);
+                            let _ = promise.reject_with_async_stack(global_this, js_err);
                             // TODO: properly propagate exception upwards
                         }
                         Status::Signaled(signaled) => {
-                            let _ = promise.as_any_promise().unwrap().resolve(
+                            let _ = promise.resolve(
                                 global_this,
                                 JSValue::js_number(
                                     bun_sys::SignalCode(*signaled).to_exit_code() as f64

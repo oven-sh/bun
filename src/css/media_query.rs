@@ -1630,7 +1630,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
     ) -> Result<'bump, Self> {
         let (name, legacy_op) = MediaFeatureName::<FeatureId>::parse(input)?;
 
-        let operator = match input.try_parse(|i| consume_operation_or_colon(i, true)) {
+        let operator = match input.try_parse(consume_operation_or_colon) {
             Ok(operator) => operator,
             Err(_) => return Ok(QueryFeature::Boolean { name }),
         };
@@ -1684,7 +1684,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
 
         // Now we can parse the first value.
         let value = MediaFeatureValue::parse(input, name.value_type(), options)?;
-        let operator = consume_operation_or_colon(input, false)?;
+        let start_operator = consume_operation(input)?;
 
         // Skip over the feature name again.
         {
@@ -1696,9 +1696,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
             return Err(input.new_custom_error(css::ParserError::invalid_media_query));
         }
 
-        if let Ok(end_operator_) = input.try_parse(|i| consume_operation_or_colon(i, false)) {
-            let start_operator = operator.unwrap();
-            let end_operator = end_operator_.unwrap();
+        if let Ok(end_operator) = input.try_parse(consume_operation) {
             // Start and end operators must be matching.
             // Discriminants are bitflags (1/2/4/8/16) — see the
             // comment on `MediaFeatureComparison`.
@@ -1733,48 +1731,58 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
                 end_operator,
             })
         } else {
-            let final_operator = operator.unwrap().opposite();
             Ok(QueryFeature::Range {
                 name,
-                operator: final_operator,
+                operator: start_operator.opposite(),
                 value,
             })
         }
     }
 }
 
-/// Consumes an operation or a colon, or returns an error.
-///
-/// Returns `Ok(None)`
-/// when a colon was consumed (and `allow_colon`); `Ok(Some(op))` for `<`/`>`/`=`.
+/// `Ok(None)` for a colon.
 fn consume_operation_or_colon<'bump>(
     input: &mut Parser<'_, 'bump>,
-    allow_colon: bool,
 ) -> Result<'bump, Option<MediaFeatureComparison>> {
     let location = input.current_source_location();
-    let first_delim: u32 = {
-        let loc = input.current_source_location();
-        let next_token = *input.next()?;
-        match next_token {
-            css::Token::Colon if allow_colon => return Ok(None),
-            css::Token::Delim(oper) => oper,
-            _ => return Err(loc.new_unexpected_token_error(next_token)),
-        }
+    let token = *input.next()?;
+    if matches!(token, css::Token::Colon) {
+        return Ok(None);
+    }
+    finish_operation(input, location, token).map(Some)
+}
+
+/// Consumes `<`, `<=`, `>`, `>=` or `=`, or returns an error.
+fn consume_operation<'bump>(
+    input: &mut Parser<'_, 'bump>,
+) -> Result<'bump, MediaFeatureComparison> {
+    let location = input.current_source_location();
+    let token = *input.next()?;
+    finish_operation(input, location, token)
+}
+
+fn finish_operation<'bump>(
+    input: &mut Parser<'_, 'bump>,
+    location: css::SourceLocation,
+    token: css::Token<'bump>,
+) -> Result<'bump, MediaFeatureComparison> {
+    let css::Token::Delim(first_delim) = token else {
+        return Err(location.new_unexpected_token_error(token));
     };
 
     match first_delim {
-        d if d == u32::from(b'=') => Ok(Some(MediaFeatureComparison::Equal)),
+        d if d == u32::from(b'=') => Ok(MediaFeatureComparison::Equal),
         d if d == u32::from(b'>') => {
             if input.try_parse(|i| i.expect_delim(b'=')).is_ok() {
-                return Ok(Some(MediaFeatureComparison::GreaterThanEqual));
+                return Ok(MediaFeatureComparison::GreaterThanEqual);
             }
-            Ok(Some(MediaFeatureComparison::GreaterThan))
+            Ok(MediaFeatureComparison::GreaterThan)
         }
         d if d == u32::from(b'<') => {
             if input.try_parse(|i| i.expect_delim(b'=')).is_ok() {
-                return Ok(Some(MediaFeatureComparison::LessThanEqual));
+                return Ok(MediaFeatureComparison::LessThanEqual);
             }
-            Ok(Some(MediaFeatureComparison::LessThan))
+            Ok(MediaFeatureComparison::LessThan)
         }
         _ => Err(location.new_unexpected_token_error(css::Token::Delim(first_delim))),
     }

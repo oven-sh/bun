@@ -171,7 +171,7 @@ fn find_files_of_expected_names(
         for name in &names_of_file {
             unexplained.remove(name);
         }
-        if !module.is_lib && !is_host_path(module.file_name()) {
+        if !module.is_lib() && !is_host_path(module.file_name()) {
             found.push((file, text.len() as u64, !names_of_file.is_empty()));
         }
     }

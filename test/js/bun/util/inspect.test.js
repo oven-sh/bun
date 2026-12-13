@@ -1425,10 +1425,12 @@ it("object property enumeration scales linearly with property count", () => {
 
     // Per-property cost must stay roughly constant as n grows 10x. The previous
     // Vector-based visited-property dedup was O(n^2), giving a ~9x ratio here.
-    // A busy machine gets more rounds.
-    let ratio = Infinity;
-    for (let i = 0; i < 5 && ratio >= 3; i++) ratio = timeInspect(large, 1) / timeInspect(small, 10);
-    expect(ratio).toBeLessThan(3);
+    const fastest = { large: Infinity, small: Infinity };
+    for (let i = 0; i < 3; i++) {
+      fastest.large = Math.min(fastest.large, timeInspect(large, 1));
+      fastest.small = Math.min(fastest.small, timeInspect(small, 10));
+    }
+    expect(fastest.large / fastest.small).toBeLessThan(3);
   });
 });
 

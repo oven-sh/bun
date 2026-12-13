@@ -10,8 +10,8 @@ use super::sort::stable_sort_by;
 use crate::text::CommentKind;
 use bun_core::strings;
 use bun_lint::ast::{
-    Export, ExportSpec, ExprKind, ExprTag, File, Ident, Import, ImportSpec, List, ModuleName, Node,
-    Stmt, StmtKind,
+    Export, ExportSpec, ExprKind, ExprTag, File, Ident, Import, ImportPhase, ImportSpec, List,
+    ModuleName, Node, Stmt, StmtKind, import_phase_text,
 };
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
@@ -267,9 +267,11 @@ impl<'a> NewImport<'a> {
         self.has_clause() && self.base.import().is_some_and(|it| it.is_type_only())
     }
 
-    /// `"defer"` or `"source"`
-    fn phase(&self) -> Option<&'static str> {
-        self.base.import().filter(|_| self.has_clause())?.phase()
+    fn phase(&self) -> ImportPhase {
+        match self.base.import() {
+            Some(import) if self.has_clause() => import.phase(),
+            _ => ImportPhase::Evaluation,
+        }
     }
 
     /// `getImportKindOrder`
@@ -714,7 +716,7 @@ impl<'a> Organizer<'a, '_> {
         for (_, group) in by_attributes {
             coalesced.extend(group.iter().find(|it| !it.has_clause()).cloned());
             // `getCategorizedImports`: an import in the source phase is combined with nothing.
-            let is_source = |it: &&NewImport<'a>| it.phase() == Some("source");
+            let is_source = |it: &&NewImport<'a>| it.phase() == ImportPhase::Source;
             let mut sources: Vec<&NewImport> = group.iter().filter(is_source).collect();
             let default_of = |it: &NewImport<'a>| it.name.map_or(&[][..], |name| name.bytes());
             let comparer = self.named_comparer.unwrap_or(Comparer::IgnoringCase);
@@ -736,7 +738,7 @@ impl<'a> Organizer<'a, '_> {
                 // TypeScript combines `import a` and `import defer * as b` too, which drops the `defer`.
                 if let (false, [default], [namespace], []) =
                     (is_type_only, &defaults[..], &namespaces[..], &named[..])
-                    && namespace.phase().is_none()
+                    && namespace.phase() == ImportPhase::Evaluation
                 {
                     coalesced.push(NewImport {
                         namespace: namespace.namespace,
@@ -1071,7 +1073,7 @@ impl<'a> Organizer<'a, '_> {
                 let mut out = b"import ".to_vec();
                 if import.is_type_only() {
                     out.extend_from_slice(b"type ");
-                } else if let Some(phase) = import.phase() {
+                } else if let Some(phase) = import_phase_text(import.phase()) {
                     out.extend_from_slice(phase.as_bytes());
                     out.push(b' ');
                 }

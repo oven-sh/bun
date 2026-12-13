@@ -296,7 +296,6 @@ pub struct VirtualMachine {
     pub auto_killer: ProcessAutoKiller::ProcessAutoKiller,
 
     pub has_any_macro_remappings: Cell<bool>,
-    pub(crate) is_from_devserver: bool,
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
@@ -2875,7 +2874,6 @@ impl VirtualMachine {
             macro_entry_points: JsCell::default(),
             auto_killer: Default::default(),
             has_any_macro_remappings: Cell::new(false),
-            is_from_devserver: false,
             is_in_preload: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
@@ -5572,8 +5570,7 @@ impl VirtualMachine {
                     let _ = Self::print_stack_trace(writer, &zig_exception.stack, allow_ansi_color);
                 }
                 if let Some(list) = exception_list {
-                    let origin = self.is_from_devserver.then_some(&self.origin);
-                    zig_exception.add_to_error_list(list, self.top_level_dir(), origin);
+                    zig_exception.add_to_error_list(list, self.top_level_dir());
                 }
             }
         }
@@ -5668,13 +5665,7 @@ impl VirtualMachine {
         if stack.is_empty() {
             return Ok(());
         }
-        let vm = VirtualMachine::get();
-        let origin = if vm.is_from_devserver {
-            Some(&vm.origin)
-        } else {
-            None
-        };
-        let dir = vm.top_level_dir();
+        let dir = VirtualMachine::get().top_level_dir();
 
         for frame in stack {
             let file_slice = frame.source_url.to_utf8();
@@ -5708,12 +5699,12 @@ impl VirtualMachine {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d> (<r>{}<d>)<r>\n",
                     frame.name_formatter(allow_ansi_colors),
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if !frame.position.is_invalid() {
                 pretty_write!(
                     "<r>      <d>at <r>{}\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if has_name {
                 pretty_write!(
@@ -5723,7 +5714,7 @@ impl VirtualMachine {
             } else {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d>\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             }
         }
@@ -5818,8 +5809,7 @@ impl VirtualMachine {
             }
         }
         if let Some(list) = exception_list {
-            let origin = self.is_from_devserver.then_some(&self.origin);
-            exception.add_to_error_list(list, self.top_level_dir(), origin);
+            exception.add_to_error_list(list, self.top_level_dir());
         }
         arena_reset
     }
@@ -6881,13 +6871,6 @@ impl VirtualMachine {
         }
 
         if top_frame.is_some() {
-            // SAFETY: per-thread VM.
-            let vm = VirtualMachine::get();
-            let origin = if vm.is_from_devserver {
-                Some(&vm.origin)
-            } else {
-                None
-            };
             for frame in frames {
                 let source_url = frame.source_url.to_utf8();
                 let file: &[u8] =
@@ -6904,7 +6887,7 @@ impl VirtualMachine {
                     let _ = write!(
                         loc_str,
                         "{}",
-                        frame.source_url_formatter(file, origin, LineColumn::Include, false)
+                        frame.source_url_formatter(file, LineColumn::Include, false)
                     );
                     (name_str, loc_str)
                 };

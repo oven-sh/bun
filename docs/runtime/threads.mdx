@@ -19,6 +19,10 @@ description: Run a function on another core, with the same globals, modules and 
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
 - **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
+- **Express** also keeps the parameters of the last match on each route. When threads share one app or router, a request can get the `req.params` of another. Create the app and its routers on each thread.
+- **TypeScript** has one scanner and one set of parser variables, so parsing throws. **Prettier** does the same on TypeScript, including code blocks in Markdown.
+- **css-tree** has one parser object, so it returns wrong results or throws. So do **stylelint** and **svgo**, which use it. svgo also parses transforms with one [`/g` regular expression](#regular-expressions), so it can misplace shapes.
+- **d3** keeps its timers in one list, so `forceSimulation()` can loop forever. `Delaunay` has one edge stack, so it can return a wrong result.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
@@ -403,6 +407,8 @@ const thread = new Thread(() => {
 ```
 
 The copies still share anything that the package stores on `globalThis` or a built-in prototype.
+
+This doesn't work for a package that imports its own files by a computed name, such as stylelint. Give each thread its own copy of `node_modules` to import from instead.
 
 ## Files, network and processes
 

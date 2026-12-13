@@ -7267,6 +7267,46 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  test.each([
+    [
+      "names in a pattern with `quoteProps: consistent`",
+      "a.js",
+      { quoteProps: "consistent" },
+      30_000,
+      (list: (item: (i: number) => string) => string) => [
+        `const {\n${list(i => `  "a${i}": b${i},\n`)}} = o;\n({\n${list(i => `  c${i}: d${i},\n`)}  "e-f": g,\n} = o);\n`,
+        `const {\n${list(i => `  a${i}: b${i},\n`)}} = o;\n({\n${list(i => `  "c${i}": d${i},\n`)}  "e-f": g,\n} = o);\n`,
+      ],
+    ],
+    [
+      "groups of unused imports with prettier-plugin-organize-imports",
+      "a.ts",
+      { plugins: ["prettier-plugin-organize-imports"] },
+      100_000,
+      (list: (item: (i: number) => string) => string) => [
+        `${list(i => `import a${i} from "m${i}";\n\n`)}declare module "m7" {}\n`,
+        `import a7 from "m7";\n\ndeclare module "m7" {}\n`,
+      ],
+    ],
+    [
+      "dots in a Markdown link",
+      "a.md",
+      {},
+      300_000,
+      (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+  ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
+    const length = isDebug || isASAN ? count / 10 : count;
+    const [before, after] = texts(item => Array.from({ length }, (_, i) => item(i)).join(""));
+    const result = await format({ [name]: before, ".prettierrc": JSON.stringify(options) }, [name], {
+      reads: [name],
+      env: formatsAll,
+    });
+    expect(result.files[name] === after).toBe(true);
+    expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 5);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("12,000 nested labels don't take quadratic time", async () => {
     const count = isDebug || isASAN ? 1_000 : 12_000;
     const code = `${Array.from({ length: count }, (_, i) => `l${i}`).join(": ")}:;\n`;

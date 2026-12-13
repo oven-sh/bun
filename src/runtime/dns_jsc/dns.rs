@@ -36,7 +36,7 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 use bun_sys::{self as sys};
-use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, PromiseSpan, Record, SpanKind};
+use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, PromiseSpan, Record};
 use bun_threading::{Guarded, ThreadPool, WorkPool};
 use bun_uws::{ConnectingSocket, Loop};
 use bun_wyhash::hash as wyhash;
@@ -2286,7 +2286,7 @@ impl Resolver {
             }
         };
 
-        let span = PromiseSpan::start(global_this, Instrument::Dns, SpanKind::Client, |r| {
+        let span = PromiseSpan::start(global_this, Instrument::Dns, |r| {
             describe_lookup(r, name);
         });
         let (lookup, promise) = DNSLookup::with_promise(global_this);
@@ -2306,7 +2306,7 @@ impl Resolver {
         const DNS_ORDER_IPV4_FIRST: i32 = 1;
         const DNS_ORDER_IPV6_FIRST: i32 = 2;
 
-        let span = NativeSpan::start(cx.global(), Instrument::Dns, SpanKind::Client, |r| {
+        let span = NativeSpan::start(cx.global(), Instrument::Dns, |r| {
             describe_lookup(r, hostname);
         });
         // https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/getaddrinfo.c#L144-L170

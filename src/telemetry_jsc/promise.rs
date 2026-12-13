@@ -2,7 +2,7 @@ use bun_jsc::bindgen::{JsHeap, JsLocal};
 use bun_jsc::js_promise::Status;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_removable_features::{removable_body_behind_value, removable_definition};
-use bun_telemetry::{Instrument, Record, SpanKind};
+use bun_telemetry::{Instrument, Record};
 
 use crate::engine;
 use crate::generated_bindgen::telemetry_internals::{
@@ -68,14 +68,13 @@ impl PromiseSpan {
     pub fn start(
         global: &JSGlobalObject,
         instrument: Instrument,
-        kind: SpanKind,
         describe: impl FnOnce(&mut Record),
     ) -> PromiseSpan {
         if !bun_telemetry::enabled(instrument) {
             return PromiseSpan::default();
         }
         removable_body_behind_value!(Telemetry, {
-            let Some(data) = native::start_leaf(global, instrument, kind) else {
+            let Some(data) = native::start_leaf(global, instrument) else {
                 return PromiseSpan::default();
             };
             let span = Span::create(global, data, None);

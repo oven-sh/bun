@@ -4,6 +4,7 @@ use bun_jsc::JSGlobalObject;
 use bun_ptr::JsCell;
 use bun_removable_features::removable_body_behind_value;
 use bun_telemetry::{Instrument, SpanContext, SpanKind, StatusCode};
+use bun_uws_sys::Opcode;
 
 use crate::context::Parent;
 use crate::held::HeldSpan;
@@ -54,7 +55,7 @@ impl TracedSocket {
     }
 
     #[inline(always)]
-    pub fn begin_message(&self, global: &JSGlobalObject, is_binary: bool, len: usize) -> HeldSpan {
+    pub fn begin_message(&self, global: &JSGlobalObject, opcode: Opcode, len: usize) -> HeldSpan {
         let Some(traced) = self.0.get() else {
             return HeldSpan::default();
         };
@@ -76,7 +77,10 @@ impl TracedSocket {
                 // There is no semantic convention yet. These are the names of dd-trace's plugin for ws.
                 r.attr(
                     "websocket.message.type",
-                    if is_binary { "binary" } else { "text" },
+                    match opcode {
+                        Opcode::Binary => "binary",
+                        _ => "text",
+                    },
                 );
                 r.attr("websocket.message.length", len as i64);
                 if let Some(upgrade) = &traced.upgrade {

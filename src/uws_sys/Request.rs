@@ -40,7 +40,6 @@ impl AnyRequest<'_> {
                 baggage: r.header(b"baggage"),
                 forwarded: r.header(b"forwarded"),
                 x_forwarded_for: r.header(b"x-forwarded-for"),
-                is_http_1_0: false,
                 tracestate_may_repeat: true,
                 baggage_may_repeat: true,
                 // A valid one has no comma.
@@ -116,7 +115,6 @@ pub struct TelemetryHeaders<'a> {
     pub baggage: Option<&'a [u8]>,
     pub forwarded: Option<&'a [u8]>,
     pub x_forwarded_for: Option<&'a [u8]>,
-    pub is_http_1_0: bool,
     pub tracestate_may_repeat: bool,
     pub baggage_may_repeat: bool,
     pub traceparent_repeats: bool,
@@ -155,12 +153,8 @@ impl Request {
     }
     #[inline]
     fn telemetry_headers(&self) -> TelemetryHeaders<'_> {
-        let request = self.parsed();
-        let mut headers = TelemetryHeaders {
-            is_http_1_0: request.is_http_1_0(),
-            ..Default::default()
-        };
-        for Field { name, value } in request.fields() {
+        let mut headers = TelemetryHeaders::default();
+        for Field { name, value } in self.parsed().fields() {
             let first = match name.len() {
                 4 if is_named(name, b"host") => &mut headers.host,
                 7 if is_named(name, b"baggage") => {

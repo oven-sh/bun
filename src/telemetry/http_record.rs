@@ -2,6 +2,7 @@
 //! encodes it: the queue holds a third of the bytes, and the names of the attributes are not among them.
 
 use bun_core::fmt::split_host_port;
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
 
 use crate::otlp::{self, SpanWriter, Value};
@@ -164,7 +165,7 @@ pub struct Exchange {
     pub(crate) user_keys: UserSetKeys,
     pub method: SemconvMethod,
     pub version: HttpVersion,
-    pub https: bool,
+    pub scheme: HttpScheme,
     /// The response was never completed.
     pub is_aborted: bool,
 }
@@ -177,7 +178,7 @@ impl Exchange {
         user_keys: UserSetKeys::NONE,
         method: SemconvMethod::Other,
         version: HttpVersion::Unknown,
-        https: false,
+        scheme: HttpScheme::Http,
         is_aborted: false,
     };
 
@@ -573,11 +574,11 @@ impl Queued {
         // In the order in which they are worth keeping under `attributeCountLimit`.
         a.put(K::METHOD, "http.request.method", x.method.attr_value());
         a.put(K::URL_PATH, "url.path", path);
-        a.put(
-            K::SCHEME,
-            "url.scheme",
-            if x.https { "https" } else { "http" },
-        );
+        let (scheme, default_port) = match x.scheme {
+            HttpScheme::Http => ("http", 80),
+            HttpScheme::Https => ("https", 443),
+        };
+        a.put(K::SCHEME, "url.scheme", scheme);
         if x.status != 0 {
             a.put(K::STATUS_CODE, "http.response.status_code", x.status);
         }
@@ -605,8 +606,7 @@ impl Queued {
             let (address, port) = split_host_port(&host[userinfo.map_or(0, |at| at + 1)..]);
             let address = bun_core::ip_address::strip_ipv6_brackets(address);
             a.put(K::SERVER_ADDRESS, "server.address", address);
-            let port = port.unwrap_or(if x.https { 443 } else { 80 });
-            a.put(K::SERVER_PORT, "server.port", port);
+            a.put(K::SERVER_PORT, "server.port", port.unwrap_or(default_port));
         }
         // semconv: the client behind any proxies.
         let client = if client.is_empty() { peer } else { client };

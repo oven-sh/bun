@@ -1260,7 +1260,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     ) -> Dispatch<SSL_ENABLED, MUX> {
         let range = RangeRequest::raw_from_request(&req);
         let if_range = RangeRequest::if_range_from_request(&req, range);
-        let span = HandledRequest::begin(server.global_this(), &req, resp, SSL_ENABLED);
+        let scheme = NewServer::<SSL_ENABLED>::SCHEME;
+        let span = HandledRequest::begin(server.global_this(), &req, resp, scheme);
         let root = slot.addr().as_ptr();
         // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };

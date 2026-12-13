@@ -38,13 +38,9 @@ pub(crate) fn start_under(
 /// Under the active span. `None` unless it records: it has no child to pass its ids on to.
 #[inline(never)]
 #[optimize(speed)]
-pub(crate) fn start_leaf(
-    global: &JSGlobalObject,
-    instrument: Instrument,
-    kind: SpanKind,
-) -> Option<SpanData> {
+pub(crate) fn start_leaf(global: &JSGlobalObject, instrument: Instrument) -> Option<SpanData> {
     parent_for(instrument, &Binding::of(&context::active_binding(global)))
-        .and_then(|parent| start_under(global, parent, instrument, kind))
+        .and_then(|parent| start_under(global, parent, instrument, instrument.leaf_kind()))
         .filter(SpanData::is_recording)
 }
 
@@ -100,14 +96,13 @@ impl NativeSpan {
     pub fn start(
         global: &JSGlobalObject,
         instrument: Instrument,
-        kind: SpanKind,
         describe: impl FnOnce(&mut Record),
     ) -> NativeSpan {
         if !bun_telemetry::enabled(instrument) {
             return NativeSpan::NONE;
         }
         removable_body_behind_value!(Telemetry, {
-            let Some(data) = start_leaf(global, instrument, kind) else {
+            let Some(data) = start_leaf(global, instrument) else {
                 return NativeSpan::NONE;
             };
             let mut started = Box::new(Started { data, end_ns: 0 });

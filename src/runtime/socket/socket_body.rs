@@ -33,7 +33,7 @@ use bun_boringssl_sys as boringssl_sys;
 use bun_core::String as BunString;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys as sys;
-use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, SpanCell, SpanKind};
+use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, SpanCell};
 use bun_uws::vtable::SocketWithExt;
 use bun_uws::{self as uws, SocketOwner, SocketOwnerRef, SocketWithOwner, TlsRole};
 use bun_uws_sys::udp::SocketBuffer;
@@ -877,7 +877,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             Some(UnixOrHost::Host { host, port }) => ("tcp.connect", "tcp", host, *port),
             Some(UnixOrHost::Fd(_)) | None => return NativeSpan::NONE,
         };
-        NativeSpan::start(global, Instrument::Net, SpanKind::Client, |r| {
+        NativeSpan::start(global, Instrument::Net, |r| {
             r.set_name(if SSL { "tls.connect" } else { name }.as_bytes());
             r.attr("network.transport", transport).server(host, port);
         })

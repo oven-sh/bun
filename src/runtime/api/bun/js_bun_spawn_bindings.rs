@@ -19,9 +19,7 @@ use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_sys::Fd;
 use bun_sys::UV_E;
 use bun_sys::{self as sys, SignalCode};
-use bun_telemetry_jsc::{
-    Failed, Instrument, NativeSpan, Outcome, PendingException, Record, SpanKind,
-};
+use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, Outcome, PendingException, Record};
 
 // Process / spawn machinery is local to this crate (api/bun/process.rs).
 use crate::api::bun_process::ExtraPipe;
@@ -1754,7 +1752,7 @@ fn throw_spawn_sync_loop_init_failed(global_this: &JSGlobalObject) -> JsError {
 /// Without the arguments, which carry secrets.
 #[inline]
 fn begin_span(global: &JSGlobalObject, executable: &[u8]) -> NativeSpan {
-    NativeSpan::start(global, Instrument::ChildProcess, SpanKind::Internal, |r| {
+    NativeSpan::start(global, Instrument::ChildProcess, |r| {
         name_span(r, executable);
     })
 }

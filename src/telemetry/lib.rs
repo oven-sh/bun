@@ -141,7 +141,7 @@ impl Local {
 }
 
 macro_rules! instruments {
-    ($($variant:ident => $name:literal, $scope:literal, $policy:ident;)*) => {
+    ($($variant:ident => $name:literal, $scope:literal, $kind:ident, $policy:ident;)*) => {
         /// The discriminant is the bit in the enable mask and the index of the scope.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         #[repr(u8)]
@@ -157,6 +157,11 @@ macro_rules! instruments {
 
             pub const fn scope_name(self) -> &'static str {
                 match self { $(Instrument::$variant => $scope),* }
+            }
+
+            /// Of a span that has no child.
+            pub const fn leaf_kind(self) -> SpanKind {
+                match self { $(Instrument::$variant => SpanKind::$kind),* }
             }
 
             const fn default_policy(self) -> Policy {
@@ -175,17 +180,17 @@ enum Policy {
 
 // packages/bun-types/telemetry.d.ts and docs/runtime/opentelemetry.mdx list the names.
 instruments! {
-    HttpServer   => "http",      "bun.http.server",   Always;
-    HttpClient   => "fetch",     "bun.http.client",   Always;
-    Sql          => "sql",       "bun.sql",           Always;
-    Sqlite       => "sqlite",    "bun.sqlite",        Nested;
-    Redis        => "redis",     "bun.redis",         Always;
-    Net          => "net",       "bun.net",           Nested;
-    WebSocket    => "websocket", "bun.websocket",     Always;
-    Fs           => "fs",        "bun.fs",            Nested;
-    ChildProcess => "spawn",     "bun.child_process", Nested;
-    Dns          => "dns",       "bun.dns",           Nested;
-    User         => "user",      "bun",               Always;
+    HttpServer   => "http",      "bun.http.server",   Server,   Always;
+    HttpClient   => "fetch",     "bun.http.client",   Client,   Always;
+    Sql          => "sql",       "bun.sql",           Client,   Always;
+    Sqlite       => "sqlite",    "bun.sqlite",        Client,   Nested;
+    Redis        => "redis",     "bun.redis",         Client,   Always;
+    Net          => "net",       "bun.net",           Client,   Nested;
+    WebSocket    => "websocket", "bun.websocket",     Client,   Always;
+    Fs           => "fs",        "bun.fs",            Internal, Nested;
+    ChildProcess => "spawn",     "bun.child_process", Internal, Nested;
+    Dns          => "dns",       "bun.dns",           Client,   Nested;
+    User         => "user",      "bun",               Internal, Always;
 }
 
 impl Instrument {

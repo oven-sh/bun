@@ -1,7 +1,7 @@
 //! node:fs, `Bun.file()` and `Bun.write()`.
 
 use bun_jsc::JSGlobalObject;
-use bun_telemetry::{Instrument, Record, SpanKind};
+use bun_telemetry::{Instrument, Record};
 
 use crate::native::NativeSpan;
 use crate::promise::PromiseSpan;
@@ -19,7 +19,7 @@ pub fn begin<'a>(
     suffix: &str,
     path: impl FnOnce() -> Option<&'a [u8]>,
 ) -> NativeSpan {
-    NativeSpan::start(global, Instrument::Fs, SpanKind::Internal, |r| {
+    NativeSpan::start(global, Instrument::Fs, |r| {
         describe(r, ["fs.", operation, suffix], path());
     })
 }
@@ -30,7 +30,7 @@ pub fn begin_promise<'a>(
     operation: &str,
     path: impl FnOnce() -> Option<&'a [u8]>,
 ) -> PromiseSpan {
-    PromiseSpan::start(global, Instrument::Fs, SpanKind::Internal, |r| {
+    PromiseSpan::start(global, Instrument::Fs, |r| {
         describe(r, ["fs.", operation, ""], path());
     })
 }

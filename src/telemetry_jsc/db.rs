@@ -5,7 +5,7 @@ use core::ffi::{CStr, c_char};
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_removable_features::removable_definition;
 use bun_telemetry::db::{self, QUERY_TEXT_MAX, sql_operation};
-use bun_telemetry::{Instrument, Record, SpanKind, capture_db_statement};
+use bun_telemetry::{Instrument, Record, capture_db_statement};
 
 pub use bun_telemetry::db::{ConnectionInfo, DbError, System, describe_redis_command};
 
@@ -20,7 +20,7 @@ pub fn begin<'a>(
     connection: impl FnOnce() -> ConnectionInfo<'a>,
     describe_statement: impl FnOnce(&mut Record),
 ) -> NativeSpan {
-    NativeSpan::start(global, system.instrument(), SpanKind::Client, |r| {
+    NativeSpan::start(global, system.instrument(), |r| {
         db::describe_system(r, system);
         db::describe_connection(r, &connection());
         describe_statement(r);
@@ -74,10 +74,8 @@ impl QuerySpan {
     /// Where the query is made: the pool may run it from an event of a socket, which has no active span.
     #[inline(always)]
     pub fn begin(global: &JSGlobalObject, system: System) -> QuerySpan {
-        let (instrument, kind) = (system.instrument(), SpanKind::Client);
-        QuerySpan(
-            NativeSpan::start(global, instrument, kind, |r| db::describe_system(r, system)).into(),
-        )
+        let instrument = system.instrument();
+        QuerySpan(NativeSpan::start(global, instrument, |r| db::describe_system(r, system)).into())
     }
 
     #[inline(always)]

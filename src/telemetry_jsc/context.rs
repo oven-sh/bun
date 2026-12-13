@@ -32,11 +32,12 @@ pub(crate) struct Context {
     /// Script knows this context as `foreign`.
     is_stand_in: bool,
     /// See [`active_binding`].
-    is_left_when_ended: bool,
+    bound: Bound,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Bound {
+    #[default]
     ForScope,
     /// By `enter()`.
     UntilEnded,
@@ -129,7 +130,7 @@ impl Context {
     fn derive(&self) -> Context {
         Context {
             is_stand_in: false,
-            is_left_when_ended: false,
+            bound: Bound::ForScope,
             ..self.clone()
         }
     }
@@ -177,7 +178,7 @@ impl Context {
             suppresses_tracing: get_foreign_value(global, value, keys.suppress_tracing.get())?
                 == JSValue::TRUE,
             is_stand_in: true,
-            is_left_when_ended: false,
+            bound: Bound::ForScope,
         };
         let fields = Fields {
             span: Some(span).filter(|span| !span.is_undefined()),
@@ -249,7 +250,7 @@ impl Context {
         let replaced = replaced
             .filter(|old| Span::of(old).data().baggage() != Span::of(&span).data().baggage());
         let mut context = context.keeping_baggage_of(replaced);
-        context.is_left_when_ended = how == Bound::UntilEnded;
+        context.bound = how;
         if fields.foreign.is_none()
             && fields.entries.is_none()
             && !context.suppresses_tracing
@@ -418,7 +419,7 @@ impl<'a> Binding<'a> {
     fn displaced_if_left(&self) -> Option<JSValue> {
         let displaced = Span::displaced_if_ended(self.span?)?;
         (self.context.as_ref())
-            .is_none_or(|c| c.is_left_when_ended)
+            .is_none_or(|c| c.bound == Bound::UntilEnded)
             .then_some(displaced)
     }
 

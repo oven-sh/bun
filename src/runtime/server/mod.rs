@@ -8,6 +8,7 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::Ordering;
 
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
 use bun_io::KeepAlive;
 use bun_removable_features::{Feature, is_removed};
@@ -475,6 +476,12 @@ impl DispatchedRequest<'_> {
 }
 
 impl<const SSL: bool> NewServer<SSL> {
+    const SCHEME: HttpScheme = if SSL {
+        HttpScheme::Https
+    } else {
+        HttpScheme::Http
+    };
+
     pub(crate) const HAS_H3: bool = SSL;
 
     // ── raw-field accessors ──────────────────────────────────────────────────
@@ -766,7 +773,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // Computed once in `init()` (stable heap address) — just load it.
         let any_server_packed = self.any_server_packed;
 
-        let span = HandledRequest::begin(global, &req.into(), resp.into(), SSL);
+        let span = HandledRequest::begin(global, &req.into(), resp.into(), Self::SCHEME);
         let active = span.enter(global);
         let callback = active.adopt(callback);
         let mut creation = node_http_response::Creation {
@@ -2527,8 +2534,11 @@ impl AnyServer {
         resp: uws::AnyResponse,
         route: *const (),
     ) -> AnsweredRequest {
-        let https = matches!(self.tag, AnyServerTag::HTTPSServer);
-        AnsweredRequest::begin(self.global_this(), req, resp, https, || {
+        let scheme = match self.tag {
+            AnyServerTag::HTTPServer => HttpScheme::Http,
+            AnyServerTag::HTTPSServer => HttpScheme::Https,
+        };
+        AnsweredRequest::begin(self.global_this(), req, resp, scheme, || {
             let url = req.url();
             let path = bun_core::strings::split(url, b"?").next().unwrap_or(url);
             let mut patterns = (self.config().static_routes.iter())

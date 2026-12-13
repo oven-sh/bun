@@ -23,7 +23,7 @@ Add a row to `instruments!` in `src/telemetry/lib.rs` if none fits. Then pick a 
 | queries a database                      | `db::begin`                                                | `js_valkey.rs`, `SqliteSpan.h`       |
 
 ```rust
-let span = NativeSpan::start(global, Instrument::Net, SpanKind::Client, |r| {
+let span = NativeSpan::start(global, Instrument::Net, |r| {
     r.set_name(b"tcp.connect");
     r.server(host, port);
 });

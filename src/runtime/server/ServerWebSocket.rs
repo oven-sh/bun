@@ -657,8 +657,7 @@ impl ServerWebSocket {
         };
         let arguments = [self.js_value().unwrap_or(JSValue::UNDEFINED), data];
 
-        let is_binary = opcode == Opcode::Binary;
-        let span = (self.traced).begin_message(global_object, is_binary, message.len());
+        let span = (self.traced).begin_message(global_object, opcode, message.len());
         let active = span.enter(global_object);
         let result = call_corked(
             ws,

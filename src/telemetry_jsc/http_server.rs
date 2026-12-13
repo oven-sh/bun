@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_removable_features::removable_body_behind_value;
@@ -59,7 +60,7 @@ fn describe_request(
     req: &AnyRequest,
     h: &TelemetryHeaders<'_>,
     resp: AnyResponse,
-    https: bool,
+    scheme: HttpScheme,
 ) {
     let known = Method::find(req.method());
     let method = SemconvMethod::of(known);
@@ -69,13 +70,13 @@ fn describe_request(
         record.attr("http.request.method_original", original);
     }
     let facts = record.begin_http_server();
-    facts.https = https;
+    facts.scheme = scheme;
     facts.method = method;
-    facts.version = match resp {
-        AnyResponse::H3(_) => HttpVersion::Http3,
-        AnyResponse::H2(_) => HttpVersion::Http2,
-        AnyResponse::TCP(_) | AnyResponse::SSL(_) if h.is_http_1_0 => HttpVersion::Http10,
-        AnyResponse::TCP(_) | AnyResponse::SSL(_) => HttpVersion::Http11,
+    facts.version = match (resp, req) {
+        (AnyResponse::H3(_), _) => HttpVersion::Http3,
+        (AnyResponse::H2(_), _) => HttpVersion::Http2,
+        (_, AnyRequest::H1(req)) if req.parsed().is_http_1_0() => HttpVersion::Http10,
+        _ => HttpVersion::Http11,
     };
     let ask = || match resp.get_remote_socket_info() {
         Some(a) => Peer::new(a.ip(), u16::try_from(a.port).unwrap_or(0)),
@@ -103,13 +104,13 @@ fn describe_request(
     }
 }
 
-/// `https`: the listener terminates TLS. The response cannot tell, HTTP/2 also runs in cleartext.
+/// `scheme` is that of the listener. The response cannot tell, HTTP/2 also runs in cleartext.
 #[optimize(speed)]
 fn start(
     global: &JSGlobalObject,
     req: &AnyRequest,
     resp: AnyResponse,
-    https: bool,
+    scheme: HttpScheme,
 ) -> Option<SpanData> {
     let h = req.telemetry_headers();
     let parent = remote_parent(req, &h);
@@ -119,7 +120,7 @@ fn start(
     let mut data = native::start_under(global, parent, Instrument::HttpServer, SpanKind::Server)?;
     let Local { records, peers, .. } = &mut *VmState::current()?.local();
     if let Some(record) = data.record_mut(|| Some(records.take())) {
-        describe_request(record, peers, req, &h, resp, https);
+        describe_request(record, peers, req, &h, resp, scheme);
     }
     Some(data)
 }
@@ -140,13 +141,13 @@ impl HandledRequest {
         global: &JSGlobalObject,
         req: &AnyRequest,
         resp: AnyResponse,
-        https: bool,
+        scheme: HttpScheme,
     ) -> HandledRequest {
         if !bun_telemetry::enabled(Instrument::HttpServer) {
             return HandledRequest::default();
         }
         removable_body_behind_value!(Telemetry, {
-            let span = start(global, req, resp, https).map(|data| HeldSpan::new(global, data));
+            let span = start(global, req, resp, scheme).map(|data| HeldSpan::new(global, data));
             HandledRequest(span.unwrap_or_default())
         })
     }
@@ -230,7 +231,7 @@ impl AnsweredRequest {
         global: &JSGlobalObject,
         req: &AnyRequest,
         resp: AnyResponse,
-        https: bool,
+        scheme: HttpScheme,
         route: impl FnOnce() -> &'a [u8],
     ) -> AnsweredRequest {
         if !bun_telemetry::enabled(Instrument::HttpServer) {
@@ -238,7 +239,7 @@ impl AnsweredRequest {
         }
         removable_body_behind_value!(Telemetry, {
             let mut span =
-                start(global, req, resp, https).map_or(NativeSpan::NONE, NativeSpan::if_recording);
+                start(global, req, resp, scheme).map_or(NativeSpan::NONE, NativeSpan::if_recording);
             span.describe(facts(|f| f.set_route(route())));
             AnsweredRequest { span, status: 0 }
         })

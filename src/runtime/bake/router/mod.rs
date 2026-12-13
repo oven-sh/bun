@@ -276,7 +276,7 @@ impl FrameworkRouter {
                         route_index = current;
                         continue 'outer;
                     }
-                    next = match self.route_ptr(next.unwrap()).next_sibling {
+                    next = match self.route_ptr(current).next_sibling {
                         Some(s) => Some(s),
                         None => break,
                     };
@@ -508,7 +508,7 @@ impl bun_collections::zig_hash_map::HashContext<Box<[u8]>> for ZigStringHashCont
 fn entries_in_route_order(
     dir_info: &DirInfo,
 ) -> std::vec::IntoIter<&'static bun_resolver::fs::Entry> {
-    let fs_ref = bun_resolver::fs::FileSystem::get();
+    let fs = bun_resolver::fs::FileSystem::get();
     // Note: `entries.data` is backed by `std::collections::HashMap`,
     // whose iteration order is unspecified. The route-tree child order
     // is this iteration order (see `insert`), and
@@ -523,11 +523,11 @@ fn entries_in_route_order(
         ZigStringHashContext,
     > = Default::default();
     {
-        // Copy under `entries_mutex`: other threads rewrite the cached
+        // Copy under the `entries` lock: other threads rewrite the cached
         // `DirEntry` map in place under that lock. Dropped before the
         // walk so that `read_dir_info_ignore_error` can re-lock.
-        let _entries_lock = fs_ref.fs.entries_mutex.lock_guard();
-        if let Some(entries) = dir_info.get_entries_const() {
+        let mut entries_map = fs.fs.entries.lock();
+        if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
             for (k, &v) in entries.data.iter() {
                 let _ = zig_order.put(Box::from(&**k), v);
             }
@@ -549,7 +549,7 @@ impl FrameworkRouter {
             return Ok(());
         };
         let arena_state = &mut Arena::new();
-        let fs_ref = bun_resolver::fs::FileSystem::get();
+        let fs = bun_resolver::fs::FileSystem::get();
 
         {
             // One iterator for each directory that is open, innermost last.
@@ -561,7 +561,7 @@ impl FrameworkRouter {
                 };
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
-                match file.kind(&fs_ref.fs, false) {
+                match file.kind(&fs.fs, false) {
                     bun_resolver::fs::EntryKind::Dir => {
                         let t = &self.types[t_index.get() as usize];
                         if t.ignore_underscores && base.starts_with(b"_") {

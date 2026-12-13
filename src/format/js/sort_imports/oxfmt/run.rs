@@ -541,23 +541,26 @@ fn count_about_the_file<'a>(comments: CommentList<'a>, f: &Formatter<'a>) -> usi
 /// to print.
 pub(crate) struct ImportRun<'a> {
     how: Arc<SortImports>,
-    place: Place,
     /// True if the next statement can be part of a run, if that's known yet.
     is_next_sortable: Option<bool>,
+    /// `None` before the first import.
+    runs: Option<Runs<'a>>,
+}
+
+#[derive(Default)]
+struct Runs<'a> {
+    /// `None` between runs.
+    capture: Option<Capture>,
     lines: Vec<Line>,
     imports: Vec<PrintedImport<'a>>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Place {
-    BeforeFirstImport,
-    InRun {
-        /// Where the capture of the run starts.
-        slot: usize,
-        /// Where the current line starts.
-        line_start: usize,
-    },
-    BetweenRuns,
+#[derive(Copy, Clone)]
+struct Capture {
+    /// Where the capture of the run starts.
+    slot: usize,
+    /// Where the current line starts.
+    line_start: usize,
 }
 
 fn line_between(start: usize, end: usize) -> Interned {
@@ -574,10 +577,8 @@ impl<'a> ImportRun<'a> {
         let how = (f.options().sort_imports.as_ref()).filter(|how| how.as_oxfmt().is_some())?;
         Some(ImportRun {
             how: Arc::clone(how),
-            place: Place::BeforeFirstImport,
             is_next_sortable: None,
-            lines: Vec::new(),
-            imports: Vec::new(),
+            runs: None,
         })
     }
 
@@ -609,28 +610,31 @@ impl<'a> ImportRun<'a> {
     fn end_statement(&mut self, next: Option<Stmt<'a>>, f: &mut Formatter<'a>) {
         let is_next_sortable = next.is_some_and(|next| Self::is_sortable(next, f));
         self.is_next_sortable = Some(is_next_sortable);
-        let Place::InRun { slot, line_start } = self.place else {
+        let Some(runs) = &mut self.runs else {
             return;
         };
-        self.lines.push(Line::Import {
+        let Some(Capture { slot, line_start }) = runs.capture else {
+            return;
+        };
+        runs.lines.push(Line::Import {
             range: line_between(line_start, f.elements().len()),
-            index: (self.imports.len() as u32).saturating_sub(1),
+            index: (runs.imports.len() as u32).saturating_sub(1),
         });
         if is_next_sortable {
             return;
         }
-        self.place = Place::BetweenRuns;
+        runs.capture = None;
         let run = f.end_capture(slot);
-        if let (true, Some(options)) = (self.imports.len() >= 2, self.how.as_oxfmt()) {
+        if let (true, Some(options)) = (runs.imports.len() >= 2, self.how.as_oxfmt()) {
             let mut out = f.take_vec();
-            transform(&self.lines, &self.imports, options, &mut out);
+            transform(&runs.lines, &runs.imports, options, &mut out);
             out.iter().for_each(|element| f.write_element(*element));
             f.recycle_vec(out);
         } else {
             f.write_element(FormatElement::Interned(run));
         }
-        self.lines.clear();
-        self.imports.clear();
+        runs.lines.clear();
+        runs.imports.clear();
     }
 
     /// Call this before printing `statement` and the comments before it.
@@ -643,11 +647,8 @@ impl<'a> ImportRun<'a> {
         let StmtKind::Import(import) = statement.kind() else {
             return;
         };
-        let is_first = self.place == Place::BeforeFirstImport;
-        if is_first {
-            self.place = Place::BetweenRuns;
-        }
-        let is_first_of_file = is_first && matches!(statement.parent(), Node::File(_));
+        let is_first_of_file = self.runs.is_none() && matches!(statement.parent(), Node::File(_));
+        let runs = self.runs.get_or_insert_default();
         if !is_sortable {
             return;
         }
@@ -660,16 +661,16 @@ impl<'a> ImportRun<'a> {
             write!(f, FormatLeadingComments::Comments(about_the_file));
             comments = others;
         }
-        let slot = match self.place {
-            Place::BeforeFirstImport | Place::BetweenRuns => f.start_capture(),
-            Place::InRun { slot, .. } => {
+        let slot = match runs.capture {
+            None => f.start_capture(),
+            Some(Capture { slot, .. }) => {
                 if f.elements().last() == Some(&FormatElement::Line(LineMode::Empty)) {
-                    self.lines.push(Line::Empty);
+                    runs.lines.push(Line::Empty);
                 }
                 slot
             }
         };
-        self.imports.push(PrintedImport::new(statement, import, f));
+        runs.imports.push(PrintedImport::new(statement, import, f));
         let mut line_start = f.elements().len();
 
         // One line at a time. What's left for the statement to print is its own line.
@@ -702,13 +703,13 @@ impl<'a> ImportRun<'a> {
                 f.elements().last()
             {
                 let line = line_between(line_start, f.elements().len() - 1);
-                self.lines.push(Line::Comment(line));
+                runs.lines.push(Line::Comment(line));
                 if mode == LineMode::Empty {
-                    self.lines.push(Line::Empty);
+                    runs.lines.push(Line::Empty);
                 }
                 line_start = f.elements().len();
             }
         }
-        self.place = Place::InRun { slot, line_start };
+        runs.capture = Some(Capture { slot, line_start });
     }
 }

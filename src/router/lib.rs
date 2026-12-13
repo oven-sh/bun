@@ -13,6 +13,7 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use bun_collections::{ArrayHashMap, StringHashMap};
+use bun_core::UnwrapOrOom as _;
 use bun_core::{StringPointer, strings};
 use bun_paths::{self, MAX_PATH_BYTES, Path, SEP, SEP_STR};
 
@@ -460,18 +461,18 @@ impl<'a> RouteLoader<'a> {
     ) {
         let fs = self.fs;
 
-        // Snapshot the cached `DirEntry`'s entries under `entries_mutex`:
+        // Snapshot the cached `DirEntry`'s entries under the `entries` lock:
         // another thread (e.g. the bundler's resolver) rewrites this map in place
         // under that lock, so iterating it live would walk freed buckets.
         let entries: Vec<&Fs::Entry> = {
-            let _entries_lock = fs.fs.entries_mutex.lock_guard();
-            match root_dir_info.get_entries_const() {
+            let mut entries_map = fs.fs.entries.lock();
+            match root_dir_info.get_cached_entries(&mut entries_map) {
                 Some(entries) => entries.data.values().copied().collect(),
                 None => return,
             }
         };
         // NOTE: the guard is dropped before this loop on purpose — the
-        // `read_dir_info_ignore_error` recursion below re-acquires `entries_mutex`.
+        // `read_dir_info_ignore_error` recursion below re-acquires the `entries` lock.
         'outer: for entry in entries {
             if entry.base()[0] == b'.' {
                 continue 'outer;
@@ -680,13 +681,10 @@ impl Route {
             let name_len = name.len();
 
             let dirname_store = FileSystem::get().dirname_store();
-            let public_path: &'static [u8] =
-                dirname_store.append(public_path).expect("unreachable");
+            let public_path: &'static [u8] = dirname_store.append(public_path).unwrap_or_oom();
             let name: &'static [u8] = &public_path[name_offset..][0..name_len];
             let match_name: &'static [u8] = if has_uppercase {
-                dirname_store
-                    .append_lower_case(&name[1..])
-                    .expect("unreachable")
+                dirname_store.append_lower_case(&name[1..]).unwrap_or_oom()
             } else {
                 &name[1..]
             };
@@ -745,7 +743,7 @@ impl Route {
                 FileSystem::get()
                     .dirname_store()
                     .append(_abs)
-                    .expect("unreachable"),
+                    .unwrap_or_oom(),
             ))
         }) else {
             return None;
@@ -754,7 +752,7 @@ impl Route {
             Cow::Borrowed(path) => path,
             Cow::Owned(path) => (FileSystem::get().dirname_store())
                 .append(&path)
-                .expect("unreachable"),
+                .unwrap_or_oom(),
         };
         let abs_path: AbsPath = Interned::from_static(abs_path);
 
@@ -1131,7 +1129,12 @@ pub mod pattern {
                             });
                         }
 
-                        let mut tag = Tag::Dynamic;
+                        enum Kind {
+                            Dynamic,
+                            CatchAll,
+                            OptionalCatchAll,
+                        }
+                        let mut kind = Kind::Dynamic;
 
                         let mut param = TinyPtr::default();
 
@@ -1146,7 +1149,7 @@ pub mod pattern {
                         match input[i as usize] {
                             b'/' | b']' => return Err(PatternParseError::MissingParamName),
                             b'[' => {
-                                tag = Tag::OptionalCatchAll;
+                                kind = Kind::OptionalCatchAll;
 
                                 if end < i + 4 {
                                     return Err(PatternParseError::InvalidOptionalCatchAllRoute);
@@ -1161,7 +1164,7 @@ pub mod pattern {
                                 param.set_offset(i);
                             }
                             b'.' => {
-                                tag = Tag::CatchAll;
+                                kind = Kind::CatchAll;
                                 i += 1;
 
                                 if end < i + 2 {
@@ -1194,24 +1197,23 @@ pub mod pattern {
 
                         i += 1;
 
-                        if matches!(tag, Tag::OptionalCatchAll) {
+                        if matches!(kind, Kind::OptionalCatchAll) {
                             if i > end || input[i as usize] != b']' {
                                 return Err(PatternParseError::PatternMissingClosingBracket);
                             }
                             i += 1;
                         }
 
-                        if (tag as u8) > (Tag::Dynamic as u8) && i <= end {
+                        if !matches!(kind, Kind::Dynamic) && i <= end {
                             return Err(PatternParseError::CatchAllMustBeAtTheEnd);
                         }
 
                         return Ok(Pattern {
                             len: (i + 1).min(end),
-                            value: match tag {
-                                Tag::Dynamic => Value::Dynamic(param),
-                                Tag::CatchAll => Value::CatchAll(param),
-                                Tag::OptionalCatchAll => Value::OptionalCatchAll(param),
-                                _ => unreachable!(),
+                            value: match kind {
+                                Kind::Dynamic => Value::Dynamic(param),
+                                Kind::CatchAll => Value::CatchAll(param),
+                                Kind::OptionalCatchAll => Value::OptionalCatchAll(param),
                             },
                         });
                     }

@@ -18,7 +18,7 @@ use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
-use bun_core::{self, Utf8Bytes, ZStr, strings};
+use bun_core::{self, LosslessFrom, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::webcore_types::BlobInterface;
@@ -1464,7 +1464,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
             }
         }
         let path = Box::from(path);
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
         let mut data = Vec::new();

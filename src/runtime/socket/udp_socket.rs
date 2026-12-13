@@ -1156,8 +1156,7 @@ impl UDPSocket {
                     break 'brk array_buffer.slice();
                 }
                 // Phase 1 stored the primitive JSString, so this runs no user JS.
-                string_slices.push(val.to_utf8(global_this)?);
-                break 'brk string_slices.last().unwrap().slice();
+                break 'brk string_slices.push_mut(val.to_utf8(global_this)?).slice();
             };
             // SAFETY: the bytes are not stored inline in the view or the `Utf8Bytes`. `payload_roots` and
             // `string_slices` keep them alive, and no script runs until `socket.send` has returned.

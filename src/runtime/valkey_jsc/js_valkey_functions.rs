@@ -312,7 +312,7 @@ impl JSValkeyClient {
         if let Varargs::KeyThenSkipNullish(name) | Varargs::KeyThenTrimNullish(name) = command.args
             && values.first().is_none_or(|key| key.is_undefined_or_null())
         {
-            return Err(global.throw_missing_arguments_value(&[name]));
+            return Err(global.throw_missing_argument(name));
         }
         if let Varargs::KeyThenTrimNullish(_) = command.args {
             values = trim_nullish_end(values);

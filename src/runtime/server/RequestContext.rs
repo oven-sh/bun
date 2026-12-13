@@ -929,11 +929,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     #[optimize(size)]
     fn handle_reject(&self, value: JSValue) {
-        if self.is_aborted_or_ended() {
+        let Some(resp) = self.resp_unless_aborted_or_ended() else {
             return;
-        }
-
-        let resp = self.resp.get().expect("infallible: resp bound");
+        };
         let has_responded = resp.has_responded();
 
         // The status line is already committed (a direct stream's pull() threw
@@ -1261,7 +1259,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };
         let flags = Flags::default();
-        flags.set_is_development(server.is_development);
+        flags.set_is_development(server.development.is_development());
         // SAFETY: unchecked invariant of this type: code that ends, aborts or upgrades the response must clear the
         // `resp` field. A sink that ends it with `end` or `try_end` sets `ResponseEnd::Ended` instead. After `to_async`,
         // a close invokes the abort handler, or the call that disabled that handler also ends the response.
@@ -1672,19 +1670,21 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     pub(crate) fn do_sendfile(&self, blob: Blob) {
-        if self.is_aborted_or_ended() {
+        let Some(resp) = self.resp_unless_aborted_or_ended() else {
             return;
-        }
+        };
         if self.flags.has_sendfile_ctx() {
             return;
         }
 
         let global_this = self.server().global_this();
-        let resp = self.resp.get().expect("infallible: resp bound");
 
+        let (original_size, blob_offset) = (blob.size.get(), blob.offset.get());
         self.blob.set(AnyBlob::Blob(blob));
         let blob_ref = self.blob.get();
-        let crate::webcore::blob::store::Data::File(file) = &blob_ref.store().unwrap().data else {
+        let Some(crate::webcore::blob::store::Data::File(file)) =
+            blob_ref.store().map(|store| &store.data)
+        else {
             unreachable!("do_sendfile called with non-file blob");
         };
         let BodyFile {
@@ -1698,11 +1698,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 let status = errno.map_or(500, |errno| self.file_open_error_status(errno));
                 return self.fail_sendfile(js_err, status);
             }
-        };
-
-        let (original_size, blob_offset) = match blob_ref {
-            AnyBlob::Blob(b) => (b.size.get(), b.offset.get()),
-            _ => unreachable!(),
         };
 
         self.flags.set_needs_content_length(regular_size.is_some());
@@ -1759,8 +1754,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 RangeRequest::Result::None => {}
                 RangeRequest::Result::Satisfiable { start, end } => {
                     let mut sendfile = self.sendfile.get();
-                    sendfile.offset = BlobSizeType::try_from(start).unwrap();
-                    sendfile.remain = BlobSizeType::try_from(end - start + 1).unwrap();
+                    sendfile.offset = start;
+                    sendfile.remain = end - start + 1;
                     sendfile.total = stat_size;
                     self.sendfile.set(sendfile);
                     self.flags.set_needs_content_range(true);
@@ -1928,14 +1923,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         // Armed here, not in `to_async()`: `stop(true)` inside `pull()` must reach `on_abort`; see `end_already_responded_stream`.
         this.set_abort_handler();
-        if this.is_aborted_or_ended() {
+        let Some(resp) = this.resp_unless_aborted_or_ended() else {
             // No reader yet: `cancel()` would skip the stream.
             crate::dispatch::fold(stream.cancel_with_reason(global_this, JSValue::UNDEFINED));
             this.response_body_readable_stream_ref
                 .set(readable_stream::Strong::Empty);
             return;
-        }
-        let resp = this.resp.get().expect("infallible: resp bound");
+        };
 
         stream.value().ensure_still_alive();
 
@@ -2244,17 +2238,20 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             || self.server().terminated()
     }
 
+    fn resp_unless_aborted_or_ended(&self) -> Option<uws::AnyResponse<'_>> {
+        self.resp.get().filter(|_| !self.is_aborted_or_ended())
+    }
+
     fn do_render_head_response(pair: &HeaderResponsePair<'_, SSL_ENABLED, MUX>) {
         let this = pair.this;
         let response = &pair.response;
-        if this.resp.get().is_none() {
+        let Some(resp) = this.resp.get() else {
             return;
-        }
+        };
         // we will render the content-length header later manually so we set this to false
         this.flags.set_needs_content_length(false);
         // Always this.renderMetadata() before sending the content-length or transfer-encoding header so status is sent first
 
-        let resp = this.resp.get().expect("infallible: resp bound");
         this.set_response(response);
 
         // `render` drops the body for a null-body status on GET, so HEAD must
@@ -2862,14 +2859,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         readable_stream::Source::Bytes(byte_stream) => {
                             debug_assert!(byte_stream.sink.get().is_none());
                             debug_assert!(this.byte_stream.get().is_none());
-                            if this.resp.get().is_none() {
+                            let Some(resp) = this.resp.get() else {
                                 // we don't have a response, so we can discard the stream
                                 stream.done();
                                 this.response_body_readable_stream_ref
                                     .set(readable_stream::Strong::Empty);
                                 return;
-                            }
-                            let resp = this.resp.get().expect("infallible: resp bound");
+                            };
                             // If we've received the complete body by the time this function is called
                             // we can avoid streaming it and just send it all at once.
                             // (A stored error goes through the attach path below instead.)
@@ -2976,10 +2972,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         stream: &WebCore::streams::Result<'_>,
     ) -> WebCore::streams::Writable<'static> {
         let this = self;
-        if this.is_aborted_or_ended() {
+        let Some(resp) = this.resp_unless_aborted_or_ended() else {
             return WebCore::streams::Writable::Done;
-        }
-        let resp = this.resp.get().expect("infallible: resp bound");
+        };
 
         // A rewriter or S3 `Source::Bytes` body defers metadata until the
         // first chunk so a pre-first-byte failure can still reach the
@@ -3288,14 +3283,14 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let vm = server.vm();
         // A missing or unreadable `Bun.file()` isn't an unhandled error, so it gets no dev error page and leaves the exit code alone.
         if matches!(status, 403 | 404) {
-            if server.is_development {
+            if server.development.is_development() {
                 vm.run_error_handler(value, None);
             }
             self.render_production_error(status);
             vm.log.reset();
             return;
         }
-        if server.is_development {
+        if server.development.is_development() {
             let mut exception_list: jsc::ExceptionList = Vec::new();
             let prev_exception_list = vm.on_unhandled_rejection_exception_list.get();
             vm.on_unhandled_rejection_exception_list
@@ -3949,7 +3944,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         Some(uws::SocketAddress {
             ip: info.ip().to_vec().into_boxed_slice(),
             port: info.port,
-            is_ipv6: info.is_ipv6,
+            family: info.family,
         })
     }
 
@@ -4119,7 +4114,7 @@ impl BodyFile {
             opened,
             file_type,
             regular_size: bun_sys::S::ISREG(mode)
-                .then(|| BlobSizeType::try_from(stat.st_size.max(0)).unwrap()),
+                .then(|| BlobSizeType::try_from(stat.st_size).unwrap_or(0)),
         })
     }
 }

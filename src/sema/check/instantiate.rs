@@ -1024,9 +1024,9 @@ impl<'p, 's> Checker<'p, 's> {
             return known;
         }
         let mut signatures: SmallVec<[SigId; 4]> = SmallVec::new();
-        let mut walk = vec![self.begin_listing_type_parameters(t, &mut signatures)];
+        let mut innermost = self.begin_listing_type_parameters(t, &mut signatures);
+        let mut enclosing = Vec::new();
         loop {
-            let innermost = walk.last_mut().unwrap();
             // The last listed first, like `any_type_in`.
             let range = if let Some(part) = innermost.parts.pop() {
                 if let Some(&known) = self.type_parameters_in.ranges.get(&part) {
@@ -1038,27 +1038,30 @@ impl<'p, 's> Checker<'p, 's> {
                 } else if self.may_mention_type_parameter(part)
                     || matches!(self.data(part), TypeData::Synth(_))
                 {
-                    walk.push(self.begin_listing_type_parameters(part, &mut signatures));
+                    let inner = self.begin_listing_type_parameters(part, &mut signatures);
+                    enclosing.push(std::mem::replace(&mut innermost, inner));
                     continue;
                 } else {
                     continue;
                 }
             } else {
-                let done = walk.pop().unwrap();
-                let range = self.type_parameters_in.keep(&done);
-                if walk.is_empty() {
+                let range = self.type_parameters_in.keep(&innermost);
+                let Some(outer) = enclosing.pop() else {
                     #[cfg(debug_assertions)]
                     self.assert_lists_what_the_walk_meets(t, range);
                     return range;
-                }
+                };
+                innermost = outer;
                 range
             };
             let (from, middle, to) = (range.0 as usize, range.1 as usize, range.2 as usize);
-            let (outer, pool) = (walk.last_mut().unwrap(), &self.type_parameters_in.pool);
+            let pool = &self.type_parameters_in.pool;
             pool[from..middle]
                 .iter()
-                .for_each(|&it| outer.note_mentioned(it));
-            pool[middle..to].iter().for_each(|&it| outer.note_own(it));
+                .for_each(|&it| innermost.note_mentioned(it));
+            pool[middle..to]
+                .iter()
+                .for_each(|&it| innermost.note_own(it));
         }
     }
 

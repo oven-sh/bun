@@ -19,7 +19,7 @@ use bun_ptr::{AsCtxPtr as _, RefPtr};
 // `const SSL: bool` generic param in `NewSocket<SSL>` below, making rustc
 // resolve `<SSL>` as a type arg (E0747). Use the qualified path instead.
 use bun_boringssl_sys::SSL_CTX;
-use bun_core::{self, fmt as bun_fmt};
+use bun_core::{self, LosslessFrom, fmt as bun_fmt};
 use bun_jsc::SysErrorJsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsRef, JsResult, SystemError};
 // `bun_jsc::VirtualMachine` is the *module* (alias of `virtual_machine`); name the
@@ -619,17 +619,6 @@ impl<const SSL: bool> Drop for CloseTeardown<'_, SSL> {
             this.update_flags(|f| f.remove(Flags::IS_ACTIVE));
             self.entered.mark_inactive();
         }
-    }
-}
-
-/// The extra `SystemError` ref taken for the promise. `to_error_instance*`
-/// consumes one ref of every string, so the promise needs its own copy; this
-/// releases that copy on the paths that never build an error out of it.
-struct PendingSystemError(Option<jsc::SystemError>);
-
-impl PendingSystemError {
-    fn take(&mut self) -> jsc::SystemError {
-        self.0.take().expect("PendingSystemError consumed twice")
     }
 }
 
@@ -1361,7 +1350,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         // callback returns. The on-stack `this_value` keeps it alive for the call.
         self.this_value.with_mut(|r| r.downgrade());
 
-        let mut err_for_promise = PendingSystemError(Some(err.clone()));
+        let err_for_promise = err.clone();
         let err_value = err.to_error_instance(&global);
         // What the handler throws is treated as the error it reports (below);
         // what it leaves pending beyond that (a termination) is the `Err`.
@@ -1384,9 +1373,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // They've defined a `connectError` callback
             // The error is effectively handled, but we should still reject the promise.
             let promise = val.as_promise().unwrap();
-            let err_ = err_for_promise
-                .take()
-                .to_error_instance_with_async_stack(&global, promise);
+            let err_ = err_for_promise.to_error_instance_with_async_stack(&global, promise);
             promise.reject_as_handled(&global, err_)?;
         }
 
@@ -2394,13 +2381,11 @@ impl<const SSL: bool> NewSocket<SSL> {
         if self.socket.get().is_detached() {
             return Ok(());
         }
-        let t = seconds.to_js().coerce::<i32>(global)?;
-        if t < 0 {
+        let Ok(seconds) = c_uint::try_from(seconds.to_js().coerce::<i32>(global)?) else {
             return Err(global.throw(format_args!("Timeout must be a positive integer")));
-        }
-        log!("timeout({})", t);
+        };
+        log!("timeout({})", seconds);
 
-        let seconds = c_uint::try_from(t).expect("int cast");
         self.timeout_seconds.set(seconds);
         self.socket.get().set_timeout(seconds);
 
@@ -2535,7 +2520,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return -1;
         }
         let res = self.socket.get().raw_writev(iov);
-        self.count_written(usize::try_from(res.max(0)).expect("int cast"));
+        self.count_written(usize::lossless_from(res.max(0).unsigned_abs()));
         res
     }
 
@@ -2570,7 +2555,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         log!("write({}) = {}", buffer.len(), res);
         match fatal_errno {
-            0 => Ok(usize::try_from(res.max(0)).expect("int cast")),
+            0 => Ok(usize::lossless_from(res.max(0).unsigned_abs())),
             errno => Err(errno),
         }
     }
@@ -2684,9 +2669,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
             WriteResult::Success { wrote, total } => (wrote, total),
         };
-        if usize::try_from(wrote.max(0)).expect("int cast") == total
-            && !self.holds_unsent_tls_records()
-        {
+        if wrote.max(0).unsigned_abs() == total && !self.holds_unsent_tls_records() {
             return Ok(JSValue::TRUE);
         }
         if self.socket.get().is_detached() {
@@ -2841,7 +2824,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 return WriteResult::Fail;
             }
             let i = offset_value.to_int64();
-            if i < 0 {
+            let Ok(offset) = usize::try_from(i) else {
                 let _ = global.throw_range_error(
                     i,
                     jsc::RangeErrorOptions {
@@ -2852,8 +2835,8 @@ impl<const SSL: bool> NewSocket<SSL> {
                     },
                 );
                 return WriteResult::Fail;
-            }
-            usize::try_from(i).expect("int cast")
+            };
+            offset
         };
 
         let byte_length: usize = 'brk: {
@@ -2867,7 +2850,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
             let l = length_value.to_int64();
 
-            if l < 0 {
+            let Ok(length) = usize::try_from(l) else {
                 let _ = global.throw_range_error(
                     l,
                     jsc::RangeErrorOptions {
@@ -2878,8 +2861,8 @@ impl<const SSL: bool> NewSocket<SSL> {
                     },
                 );
                 return WriteResult::Fail;
-            }
-            usize::try_from(l).expect("int cast")
+            };
+            length
         };
 
         let mut bytes = buffer.slice();
@@ -3131,7 +3114,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 JSValue::js_number(-1.0)
             }
             WriteResult::Success { wrote, total } => {
-                if wrote >= 0 && usize::try_from(wrote).expect("int cast") == total {
+                if usize::try_from(wrote) == Ok(total) {
                     if total > 0 && self.holds_unsent_tls_records() {
                         self.update_flags(|f| f.insert(Flags::QUEUED_TAIL));
                     }

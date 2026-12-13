@@ -14,10 +14,12 @@ mod body;
 mod bools;
 pub mod calls;
 mod codec;
+mod copies;
 pub mod flow;
 pub mod ir;
 mod lints;
 mod may_call;
+mod outline;
 mod patterns;
 pub mod print;
 pub mod reentry;
@@ -27,7 +29,7 @@ pub mod unit;
 mod world;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub use lints::{Config, LINTS};
@@ -92,10 +94,16 @@ pub fn judge(
     is_on: &dyn Fn(&Lint) -> bool,
 ) -> Vec<Judged> {
     let mut passes = lints::passes(config, is_on);
-    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    let (mut found, mut seen, mut known) = (Vec::new(), Vec::new(), BTreeSet::new());
     for mut world in worlds {
         world.foreign = config.foreign();
-        (passes.iter_mut()).for_each(|pass| pass.check(&world, &mut found));
+        let mut more = Vec::new();
+        (passes.iter_mut()).for_each(|pass| pass.check(&world, &mut more));
+        // The numbers and names in a message can differ between targets.
+        let key = |it: &Finding| (it.lint, it.at.clone(), it.help.clone());
+        more.retain(|it| !known.contains(&key(it)));
+        known.extend(more.iter().map(key));
+        found.append(&mut more);
         world.forget_bodies();
         seen.push(world);
     }

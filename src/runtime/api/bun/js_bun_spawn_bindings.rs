@@ -149,10 +149,6 @@ fn get_argv(
 
     let mut cmds_array = args.array_iterator(global_this)?;
 
-    if cmds_array.len == 0 {
-        return Err(global_this.throw_invalid_arguments(format_args!("cmd must not be empty")));
-    }
-
     if cmds_array.len > u32::MAX - 2 {
         return Err(global_this.throw_invalid_arguments(format_args!("cmd array is too large")));
     }
@@ -160,13 +156,10 @@ fn get_argv(
     let mut argv = Vec::new();
     cmds_array.reserve_in(&mut argv)?;
 
-    let argv0_result = get_argv0(
-        global_this,
-        path,
-        cwd,
-        pretend_argv0,
-        cmds_array.next()?.unwrap(),
-    )?;
+    let Some(first_cmd) = cmds_array.next()? else {
+        return Err(global_this.throw_invalid_arguments(format_args!("cmd must not be empty")));
+    };
+    let argv0_result = get_argv0(global_this, path, cwd, pretend_argv0, first_cmd)?;
 
     // See `bun_which::is_batch_file`.
     let is_batch_file = cfg!(windows) && bun_which::is_batch_file(argv0_result.argv0.as_bytes());

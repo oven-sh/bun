@@ -8,8 +8,8 @@ let chai: Record<string, Function> | undefined;
 
 const requireFrom = (file: string) => require("node:module").createRequire(file);
 
-function resolveChai(): string | undefined {
-  const fromTest = requireFrom(Bun.main);
+function resolveChai(main: string): string | undefined {
+  const fromTest = requireFrom(main);
   try {
     return fromTest.resolve("chai");
   } catch {}
@@ -23,10 +23,11 @@ function resolveChai(): string | undefined {
 
 /** Without chai, it is `target` itself, which throws if it is called. */
 function exportOfChai(target: Function) {
-  if (testFile !== Bun.main) {
-    const path = resolveChai();
+  const { main } = Bun;
+  if (testFile !== main) {
+    const path = resolveChai(main);
     chai = path ? requireFrom(path)(path) : undefined;
-    testFile = Bun.main;
+    testFile = main;
   }
   const found = chai?.[target.name];
   return $isCallable(found) ? found : target;

@@ -126,7 +126,7 @@ test.concurrent(
 );
 
 // The first read of `crypto` adds to Crypto.prototype. While one thread lists that, a second is held up in this read, and the loop waits for the second.
-// A build with assertions needs none of that timing: it refuses to make any built-in inside a burst.
+// While a list is held, a build with assertions needs none of that timing: it refuses to make any built-in.
 test.concurrent(
   "a loop that is the first to use a built-in does not store to a buffer that is transferred meanwhile",
   async () => {
@@ -180,5 +180,22 @@ test.concurrent(
     for (const name of names) results.push(await run([executable, name]));
     expect(results).toEqual(names.map(name => ({ stdout: name + " 0\n", stderr: "", exitCode: 0 })));
   },
+  120_000,
+);
+
+test.concurrent(
+  "a loop runs no code of the library for a built-in that it never gets to compare with",
+  () =>
+    expectTrue(`
+      const one = process.argv.length - 1, buffer = new ArrayBuffer(4096), view = new Int32Array(buffer);
+      let lazy = null, kind = Reflect;
+      function load() { kind = lazy = Bun.$; return lazy; }
+      if (one > 9) load();
+      function loop(at) { let count = 0; for (let i = 0; i < view.length; i++) { const held = lazy; if (i === at && held !== null && kind === held) count++; view[i] = 1; } return count; }
+      new Thread(() => { if (one > 5) buffer.transfer(); }).join();
+      const count = loop(-one);
+      // The shell takes the environment when it is made.
+      process.env = { WHEN: "late" };
+      console.log(count + (await load()\`echo $WHEN\`.text()).trim() === "0late");`),
   120_000,
 );

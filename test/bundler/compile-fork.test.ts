@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { rm } from "node:fs/promises";
 import { join } from "path";
 import { unsupported } from "../aot/harness/compiler";
 
@@ -254,4 +255,39 @@ ${text}.on("exit", code => console.log("exit", code));
       TIMEOUT,
     );
   },
+);
+
+// `__dirname` is the folder of the sources at the build.
+test.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+  "fork() in an executable with { cwd: __dirname } starts a file that the executable holds %p",
+  async (...flags: string[]) => {
+    using source = tempDir("compile-fork-dirname", {
+      "main.cjs": `const child = require("node:child_process").fork("./kid.cjs", [], { cwd: __dirname });
+child.on("exit", code => console.log("exit", code));
+`,
+      "kid.cjs": `console.log("kid");\nprocess.disconnect();\n`,
+    });
+    using elsewhere = tempDir("compile-fork-elsewhere", {});
+    const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", ...flags, "./main.cjs", "./kid.cjs", "--outfile", executable],
+      cwd: String(source),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    await rm(join(String(source), "kid.cjs"));
+    await using proc = Bun.spawn({
+      cmd: [executable],
+      cwd: String(elsewhere),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
+  },
+  TIMEOUT,
 );

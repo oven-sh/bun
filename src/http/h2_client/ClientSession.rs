@@ -874,7 +874,6 @@ impl State {
                 None,
                 b"",
                 0,
-                0,
                 registry_ref,
                 b"",
                 self.conn.pool,

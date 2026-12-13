@@ -3920,11 +3920,6 @@ impl<'a> HTTPClient<'a> {
                     self.unix_tls_hostname::<IS_SSL>()
                 },
                 if had_tunnel {
-                    self.url.get().get_port_auto()
-                } else {
-                    0
-                },
-                if had_tunnel {
                     self.proxy_auth_hash()
                 } else {
                     0
@@ -3958,7 +3953,6 @@ impl<'a> HTTPClient<'a> {
             self.tls_props.as_ref(),
             None,
             b"",
-            0,
             0,
             None,
             b"",

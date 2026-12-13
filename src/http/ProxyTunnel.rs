@@ -17,6 +17,8 @@ bun_core::declare_scope!(http_proxy_tunnel, visible);
 pub struct ProxyTunnel {
     /// `None` while `start` or `receive` runs it. They pass it on as `lent_wrapper`.
     wrapper: Option<SSLWrapper>,
+    /// The origin port that CONNECT named.
+    pub(crate) target_port: u16,
     /// Property of the inner TLS session, not the owning client. Captured from
     /// the client in record_verification() and restored to the next client in adopt()
     /// so the pool's did_have_handshaking_error_while_reject_unauthorized_is_false
@@ -378,6 +380,7 @@ impl ProxyTunnel {
         LIVE_TUNNELS.fetch_add(1, Ordering::Relaxed);
         this.proxy_tunnel = Some(Box::new(ProxyTunnel {
             wrapper: None,
+            target_port: this.url.get().get_port_auto(),
             did_have_handshaking_error: false,
             verification: PeerVerification::None,
         }));

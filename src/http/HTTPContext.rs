@@ -294,7 +294,6 @@ pub struct PooledSocket<const SSL: bool> {
     /// Tunnel: the origin hostname (`hostname_buf` is the proxy). Unix TLS:
     /// the hostname the handshake verified (`hostname_buf` is the path).
     pub(crate) target_hostname: Box<[u8]>,
-    pub(crate) target_port: u16,
     /// Hash of the effective Proxy-Authorization value so that tunnels
     /// established with different credentials are not cross-shared.
     /// 0 = no proxy auth.
@@ -660,7 +659,6 @@ impl<const SSL: bool> HTTPContext<SSL> {
         ssl_config: Option<&ssl_config::SharedPtr>,
         tunnel: Option<Box<ProxyTunnel>>,
         target_hostname: &[u8],
-        target_port: u16,
         proxy_auth_hash: u64,
         h2_session: Option<RefPtr<h2::ClientSession>>,
         unix_path: &[u8],
@@ -685,6 +683,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             && socket.is_established()
         {
             let had_tunnel = tunnel.is_some();
+            let target_port = tunnel.as_ref().map_or(0, |t| t.target_port);
             let mut hostname_buf = [0u8; MAX_KEEPALIVE_HOSTNAME];
             hostname_buf[..hostname.len()].copy_from_slice(hostname);
             let pooled = PooledSocket {
@@ -706,7 +705,6 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 } else {
                     Box::default()
                 },
-                target_port,
                 proxy_auth_hash,
                 h2_session,
                 pool_id: pool.id,
@@ -869,7 +867,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             }
 
             if let Some(tunnel) = &socket.proxy_tunnel {
-                if socket.target_port != target_port {
+                if tunnel.target_port != target_port {
                     continue;
                 }
                 if !strings::eql_long(&socket.target_hostname, target_hostname) {

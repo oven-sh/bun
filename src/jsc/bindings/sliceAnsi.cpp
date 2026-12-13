@@ -1116,7 +1116,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                     if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
                     flushPending(/*filterCloseOnly=*/false);
                     enterSpecZone(lengthBefore(result));
-                } else
+                } else if (!pending.isEmpty()) // flushPending is a call: most clusters have nothing waiting and skip it
                     flushPending(/*filterCloseOnly=*/false);
                 result.append(std::span { p, charLen });
             } else {
@@ -1130,7 +1130,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                 if (fit.enabled) {
                     if (gs.count == 1) fit.clusterMark = lengthBefore(result, U16_LENGTH(gs.firstCp));
                     if (!pending.isEmpty()) appendInsideCluster(result, pending);
-                } else
+                } else if (!pending.isEmpty())
                     flushPending(/*filterCloseOnly=*/false);
                 result.append(std::span { p, charLen });
             } else if (!include) {

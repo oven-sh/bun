@@ -724,7 +724,7 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
     // the seven functions that make a generator, and their seven bodies. A line that is not a report stays as it is.
     const scopesResolved = built.stderr
       .trim()
-      .split("\n")
+      .split(/\r?\n/)
       .map(line => /^BytecodeOptimizer: .* static scope resolutions (\d+), static loads \d+$/.exec(line)?.[1] ?? line)
       .sort((a, b) => Number(a) - Number(b));
     expect({ scopesResolved, exitCode: built.exitCode }).toEqual({

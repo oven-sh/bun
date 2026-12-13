@@ -920,7 +920,7 @@ function icuBuild(wk: WebKitBuild): string[] {
   const libs = [...data, ...code];
   gen(wk, {
     outputs: libs,
-    inputs: [script],
+    inputs: [script, join(wk.W, "icu", "source.json")],
     cwd: wk.W,
     cmd: [
       // pwsh, which build.ts already runs under on Windows: Windows PowerShell

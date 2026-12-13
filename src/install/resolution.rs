@@ -213,7 +213,7 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
                     version_literal.sliced(string_buf.bytes.as_slice()),
                 );
 
-                if !parsed.valid {
+                if !parsed.is_valid() {
                     return Err(FromTextLockfileError::UnexpectedResolution);
                 }
 
@@ -333,7 +333,7 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
                 let parsed =
                     semver::Version::parse(version_literal.sliced(string_buf.bytes.as_slice()));
 
-                if !parsed.valid {
+                if !parsed.is_valid() {
                     return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
                 }
 

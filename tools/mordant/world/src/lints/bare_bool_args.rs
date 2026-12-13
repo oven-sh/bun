@@ -37,6 +37,13 @@ pub(super) fn check(cx: &Cx<'_>, found: &mut BTreeMap<Location, Finding>) {
         let as_written = |(&at, &count): (&Span, &usize)| {
             let text = (count > 1 && at.expn == Expn::default()).then(|| world.source(at));
             let mut args = arguments(&text??);
+            // The receiver of a method call is not between the parentheses.
+            let before = world.func(*def)?.inputs.len().checked_sub(args.len())?;
+            for (local, arg) in (1 + before as u32..).zip(&mut args) {
+                if !params.contains_key(&local) {
+                    *arg = "..";
+                }
+            }
             let bare = args.iter().filter(|&&it| it != "..").count();
             args.dedup_by(|a, b| *a == ".." && a == b);
             (bare > 1).then(|| (world.location(at), args.join(", ")))
@@ -85,11 +92,16 @@ fn arguments(call: &str) -> Vec<&'static str> {
                 .map_or(rest.len(), |it| it + 1 + end.len())
         };
         let is_comment = rest.starts_with("//") || rest.starts_with("/*");
+        let so_far = (args.last()).map(|it| it.trim_start_matches(['(', ',', '&', '#']));
+        let starts = depth == 1 && matches!(so_far, Some("" | "mut" | "move" | "mutmove"));
         let len = match rest.as_bytes() {
+            [b'|', ..] if starts => through("|"),
+            [b'<', ..] if starts => generics_len(rest),
+            [b':', b':', b'<', ..] => generics_len(rest),
             [b'/', b'/', ..] => through("\n"),
             [b'/', b'*', ..] => through("*/"),
             [b'\\', next, ..] | [b'\'', next, b'\'', ..] if next.is_ascii() => 2,
-            _ => first.len_utf8(),
+            _ => string_len(rest).unwrap_or(first.len_utf8()),
         };
         let (token, after) = rest.split_at(len);
         let ends_line = token.ends_with('\n') || after.trim_start_matches(' ').starts_with('\n');
@@ -116,15 +128,6 @@ fn arguments(call: &str) -> Vec<&'static str> {
         is_on_line_of_comma =
             first == ',' || is_on_line_of_comma && !is_code && !token.ends_with('\n');
         rest = after;
-        if first == '"' {
-            let mut is_escaped = false;
-            let end = rest.find(|it| {
-                let ends = it == '"' && !is_escaped;
-                is_escaped = it == '\\' && !is_escaped;
-                ends
-            });
-            rest = &rest[end.map_or(rest.len(), |it| it + 1)..];
-        }
     }
     let word = |arg: &String| match arg.trim_start_matches(['(', ',']) {
         "" => None,
@@ -133,6 +136,52 @@ fn arguments(call: &str) -> Vec<&'static str> {
         _ => Some(".."),
     };
     args.iter().filter_map(word).collect()
+}
+
+/// Through the `>` that closes the first `<`.
+fn generics_len(text: &str) -> usize {
+    let mut depth = 0;
+    let closes = |&(at, it): &(usize, char)| {
+        let is_close = it == '>' && !text[..at].ends_with('-');
+        depth += i32::from(it == '<') - i32::from(is_close);
+        is_close && depth == 0
+    };
+    (text.char_indices().find(closes)).map_or(text.len(), |it| it.0 + 1)
+}
+
+/// The length of the string literal that starts the text, after its `b` or `c`.
+fn string_len(text: &str) -> Option<usize> {
+    let raw = text.strip_prefix('r').map(|it| it.trim_start_matches('#'));
+    let body = raw.unwrap_or(text).strip_prefix('"')?;
+    let after = match raw {
+        Some(raw) => (body.split_once(&format!("\"{}", &text[1..text.len() - raw.len()])))?.1,
+        None => {
+            let mut is_escaped = false;
+            let ends = |it| {
+                let ends = it == '"' && !is_escaped;
+                is_escaped = it == '\\' && !is_escaped;
+                ends
+            };
+            body.split_once(ends)?.1
+        }
+    };
+    Some(text.len() - after.len())
+}
+
+#[test]
+fn strings_are_skipped_whole() {
+    let all = [
+        r###"r#"a"b"#"###,
+        r#"r"\""#,
+        r#"b"\",""#,
+        r###"br##"a"#,"##"###,
+    ];
+    for it in all {
+        assert_eq!(
+            arguments(&format!("f(true, {it}, false)")),
+            ["true", "..", "false"]
+        );
+    }
 }
 
 #[test]
@@ -153,4 +202,17 @@ fn comments_name_literals() {
         arguments("f(g(true, false), true /* a */, false)"),
         ["..", "..", "false"]
     );
+}
+
+#[test]
+fn only_a_comma_between_arguments_separates_them() {
+    let three = ["..", "true", "false"];
+    assert_eq!(arguments("f(|a, b| a | b, true, false)"), three);
+    assert_eq!(arguments("f(&mut move |a, b| a, true, false)"), three);
+    assert_eq!(
+        arguments("f(M::<fn() -> K, V<A, B>>::new(), true, false)"),
+        three
+    );
+    assert_eq!(arguments("f(<M<K, V>>::new(), true, false)"), three);
+    assert_eq!(arguments("x.f::<A, B>(a < b, true, false)"), three);
 }

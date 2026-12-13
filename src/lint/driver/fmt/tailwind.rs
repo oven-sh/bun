@@ -108,7 +108,7 @@ pub(crate) fn version_in(package: &Json) -> Option<[u64; 3]> {
     let parsed = bun_semver::Version::parse_utf8(package.get(b"version")?.as_str()?);
     let version = parsed.version.min();
     parsed
-        .valid
+        .is_valid()
         .then_some([version.major, version.minor, version.patch])
 }
 

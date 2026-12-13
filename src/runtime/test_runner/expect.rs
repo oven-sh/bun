@@ -66,7 +66,6 @@ pub(crate) fn make_formatter(global: &JSGlobalObject) -> ConsoleObject::Formatte
     let mut formatter = ConsoleObject::Formatter::new(global);
     formatter.quote_strings = true;
     formatter.dom_printer = Some(super::dom_format::print_in_message);
-    formatter.call_own_getters = true;
     formatter
 }
 
@@ -1256,23 +1255,21 @@ impl Expect {
         if let Some(promise) = returned.as_any_promise() {
             let vm = global_this.vm();
             promise.set_handled(vm);
-            if promise.status() == js_promise::Status::Pending {
-                return Err(Pass::wait_for(global_this, promise));
-            }
+            let is_rejected = match promise.status() {
+                js_promise::Status::Pending => return Err(Pass::wait_for(global_this, promise)),
+                js_promise::Status::Fulfilled => false,
+                js_promise::Status::Rejected => true,
+            };
 
             result = promise.result(vm);
             result.ensure_still_alive();
             debug_assert!(!result.is_empty());
-            match promise.status() {
-                js_promise::Status::Pending => unreachable!(),
-                js_promise::Status::Fulfilled => {}
-                js_promise::Status::Rejected => {
-                    bun_test::print_error(VirtualMachine::get(), global_this, result, None);
-                    return Err(global_this.throw(format_args!(
-                        "Matcher `{}` returned a promise that rejected",
-                        matcher_name,
-                    )));
-                }
+            if is_rejected {
+                bun_test::print_error(VirtualMachine::get(), global_this, result, None);
+                return Err(global_this.throw(format_args!(
+                    "Matcher `{}` returned a promise that rejected",
+                    matcher_name,
+                )));
             }
         }
 
@@ -1525,31 +1522,29 @@ impl ExpectStatic {
     }
 
     pub(crate) fn get_resolves_to<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
-        let mut flags = self.flags;
-        if flags.promise() != Promise::None {
-            return Err(Self::async_chaining_error(heap, flags, "resolvesTo"));
-        }
-        flags.set_promise(Promise::Resolves);
-        Ok(ExpectStatic { flags }.into_js(heap))
+        self.chain_async(heap, Promise::Resolves, "resolvesTo")
     }
 
     pub(crate) fn get_rejects_to<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
-        let mut flags = self.flags;
-        if flags.promise() != Promise::None {
-            return Err(Self::async_chaining_error(heap, flags, "rejectsTo"));
-        }
-        flags.set_promise(Promise::Rejects);
-        Ok(ExpectStatic { flags }.into_js(heap))
+        self.chain_async(heap, Promise::Rejects, "rejectsTo")
     }
 
-    #[cold]
-    fn async_chaining_error<'a>(heap: &JsHeap<'a>, flags: Flags, name: &str) -> bindgen::Error<'a> {
-        let str = match flags.promise() {
+    fn chain_async<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        promise: Promise,
+        name: &str,
+    ) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        let mut flags = self.flags;
+        let called = match flags.promise() {
+            Promise::None => {
+                flags.set_promise(promise);
+                return Ok(ExpectStatic { flags }.into_js(heap));
+            }
             Promise::Resolves => "resolvesTo",
             Promise::Rejects => "rejectsTo",
-            _ => unreachable!(),
         };
-        heap.error(format_args!("expect.{name}: already called expect.{str} on this chain"))
+        Err(heap.error(format_args!("expect.{name}: already called expect.{called} on this chain")))
     }
 
     pub(crate) fn anything(&self, cx: &mut JsScope<'_>) -> JSValue {

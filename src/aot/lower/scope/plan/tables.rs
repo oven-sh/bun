@@ -99,8 +99,7 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         functions_that_name_arguments_once: walk.functions_that_name_arguments_once.clone(),
         initialized_holders,
         registries: parts.registries,
-        has_wrapper_parameters: walk.has_wrapper_parameters,
-        wrapper_slots: walk.wrapper_slots,
+        wrapper: walk.wrapper,
     }
 }
 
@@ -317,7 +316,7 @@ fn compute_entry_flags(
         FunctionKey::ModuleBody(_) => {
             let has = |slot: ScopeSlot| has_slot(&parts.placements, context.file_scope, slot);
             let mut flags = compute_arguments_entry_flags(parts, CodeUnit::File);
-            if has(ScopeSlot::This) && context.walk.has_wrapper_parameters {
+            if has(ScopeSlot::This) && context.walk.wrapper.has_parameters() {
                 flags |= FunctionFlags::HAS_THIS;
             }
             if has(ScopeSlot::Callee) {

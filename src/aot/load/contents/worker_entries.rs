@@ -25,10 +25,10 @@ use bun_sema::resolve::{
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::host::to_native;
 
-use super::NodeWorkerOutOfSight;
 use super::entry_points::is_relative_path;
 use super::load_names::{is_made_of_texts, is_part_of_longer_text, is_written_as_value};
 use super::scan::ContentsScan;
+use super::{NodeWorkerOutOfSight, WorkerConstructorUse};
 use crate::builtins::table::{self, BuiltinFlags, Origin};
 use crate::builtins::{BuiltinId, BuiltinName, Intrinsic, Resolved, RuntimeModule};
 use crate::load::is_in_node_modules;
@@ -44,6 +44,14 @@ pub(crate) enum WorkerNameForm {
     OwnFile,
     Resolved(ResolvedForm),
     EmbeddedFile(u32),
+}
+
+#[derive(Copy, Clone)]
+enum NameWrittenElsewhere {
+    AsWritten(Atom),
+    FromOwnFolder(Atom),
+    Resolved(Atom, ResolvedForm),
+    OwnFile,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -268,9 +276,8 @@ impl ContentsScan<'_, '_> {
             Some(Constructor::Worker) => self.add_start_of_worker(expression, call, callee),
             Some(Constructor::Url) if !self.is_worker_argument(expression) => {
                 if let Some((name_node, name)) = self.find_file_named_by_own_url(call) {
-                    let name = ImportSpecifier::Constant(name);
-                    let form = WorkerNameForm::FromOwnFolder;
-                    self.add_name_written_elsewhere(expression, name_node, name, form);
+                    let name = NameWrittenElsewhere::FromOwnFolder(name);
+                    self.add_name_written_elsewhere(expression, name_node, name);
                 }
             }
             Some(Constructor::Url) | None => {}
@@ -413,8 +420,7 @@ impl ContentsScan<'_, '_> {
         &mut self,
         at: ExprId,
         name_node: ExprId,
-        name: ImportSpecifier,
-        form: WorkerNameForm,
+        written: NameWrittenElsewhere,
     ) {
         let request = self.request;
         if is_in_node_modules(request.path)
@@ -425,6 +431,20 @@ impl ContentsScan<'_, '_> {
         {
             return;
         }
+        let (name, form) = match written {
+            NameWrittenElsewhere::AsWritten(name) => {
+                (ImportSpecifier::Constant(name), WorkerNameForm::AsWritten)
+            }
+            NameWrittenElsewhere::FromOwnFolder(name) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::FromOwnFolder,
+            ),
+            NameWrittenElsewhere::Resolved(name, form) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::Resolved(form),
+            ),
+            NameWrittenElsewhere::OwnFile => (ImportSpecifier::Unknown, WorkerNameForm::OwnFile),
+        };
         self.found.worker_starts.push(WorkerStart {
             at,
             name_node,
@@ -439,8 +459,8 @@ impl ContentsScan<'_, '_> {
         let decisions = &request.analysis.decisions;
         for &(path, name) in decisions.paths_written_from_own_directory() {
             if !is_part_of_longer_text(request, path) {
-                let name = ImportSpecifier::Constant(name);
-                self.add_name_written_elsewhere(path, path, name, WorkerNameForm::FromOwnFolder);
+                let name = NameWrittenElsewhere::FromOwnFolder(name);
+                self.add_name_written_elsewhere(path, path, name);
             }
         }
     }
@@ -464,8 +484,8 @@ impl ContentsScan<'_, '_> {
             return;
         };
         if hir[written].args.len() == 1 && is_relative_path(atoms.bytes(name)) {
-            let form = WorkerNameForm::Resolved(form);
-            self.add_name_written_elsewhere(call, site.specifier_node, site.specifier, form);
+            let name = NameWrittenElsewhere::Resolved(name, form);
+            self.add_name_written_elsewhere(call, site.specifier_node, name);
         }
     }
 
@@ -478,8 +498,8 @@ impl ContentsScan<'_, '_> {
             && is_made_of_texts(request, expression)
             && !is_part_of_longer_text(request, expression)
         {
-            let (name, form) = (ImportSpecifier::Constant(text), WorkerNameForm::AsWritten);
-            self.add_name_written_elsewhere(expression, expression, name, form);
+            let name = NameWrittenElsewhere::AsWritten(text);
+            self.add_name_written_elsewhere(expression, expression, name);
         }
     }
 
@@ -556,10 +576,7 @@ impl ContentsScan<'_, '_> {
         let holder = holder.filter(|&name| self.is_stable_unexported_name(name));
         match holder.map(|name| bound.initialized_binding(name)) {
             Some(Binding::Symbol(symbol)) => self.holders_of_own_file.push(symbol),
-            _ => {
-                let (name, form) = (ImportSpecifier::Unknown, WorkerNameForm::OwnFile);
-                self.add_name_written_elsewhere(value, held, name, form);
-            }
+            _ => self.add_name_written_elsewhere(value, held, NameWrittenElsewhere::OwnFile),
         }
     }
 
@@ -699,8 +716,11 @@ impl ContentsScan<'_, '_> {
         if self.request.bound.parent_of_expr(expression) == Parent::None {
             return;
         }
-        self.found.names_worker_constructor = true;
-        self.found.hands_worker_constructor_on |= !self.is_constructed_or_only_tested(expression);
+        let seen = match self.is_constructed_or_only_tested(expression) {
+            true => WorkerConstructorUse::Named,
+            false => WorkerConstructorUse::HandedOn,
+        };
+        self.found.worker_constructor.raise_to(seen);
     }
 
     fn find_node_of_site(&self, kind: ImportSiteKind) -> NodeData {
@@ -715,8 +735,7 @@ impl ContentsScan<'_, '_> {
     }
 
     fn note_node_worker_handed_on(&mut self, at: NodeData) {
-        self.found.names_worker_constructor = true;
-        self.found.hands_worker_constructor_on = true;
+        self.found.worker_constructor = WorkerConstructorUse::HandedOn;
         self.found
             .node_workers_out_of_sight
             .push(NodeWorkerOutOfSight {
@@ -799,8 +818,7 @@ impl ContentsScan<'_, '_> {
             escapes_at = escapes.then_some(bound_at);
         }
         if is_loaded_by_uncertain_name {
-            self.found.names_worker_constructor = true;
-            self.found.hands_worker_constructor_on = true;
+            self.found.worker_constructor = WorkerConstructorUse::HandedOn;
         }
         if let Some(at) = escapes_at {
             return self.note_node_worker_handed_on(at);
@@ -824,7 +842,7 @@ impl ContentsScan<'_, '_> {
             }
             let is_handed_on = match self.is_node_worker(expression) {
                 true => {
-                    self.found.names_worker_constructor = true;
+                    (self.found.worker_constructor).raise_to(WorkerConstructorUse::Named);
                     !self.is_constructed_or_only_tested(expression)
                 }
                 false => {
@@ -869,7 +887,7 @@ impl ContentsScan<'_, '_> {
             analysis,
             ..
         } = self.request;
-        if !self.found.hands_worker_constructor_on {
+        if !self.found.worker_constructor.is_handed_on() {
             return;
         }
         for expression in (0..hir.exprs.len() as u32).map(ExprId) {
@@ -937,7 +955,7 @@ impl ContentsScan<'_, '_> {
 
     fn add_start_of_worker(&mut self, construction: ExprId, call: CallId, callee: ExprId) {
         let hir = self.request.hir;
-        self.found.names_worker_constructor = true;
+        (self.found.worker_constructor).raise_to(WorkerConstructorUse::Named);
         let mut arguments = hir.ids(hir[call].args);
         let Some(argument) = arguments.next() else {
             return;

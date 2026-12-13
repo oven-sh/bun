@@ -322,29 +322,25 @@ fn resolve_sides(pm: &mut PackageManager, args: &[Vec<u8>], original_cwd: &[u8])
             }
             // Matches `2`, `^2`, `>=2 <4` and `latest`: what package.json would read as a version
             // or range. Other dist-tags do not match, because a word like `next` is also a package.
-            let is_bare_version = |s: &Spec| matches!(s, Spec::Registry { name, version } if version.is_empty() && (dependency::Tag::infer(name) == dependency::Tag::Npm || name == b"latest"));
-            let right = match (classify(b), &left) {
-                // `name@1 2` — a bare second version reuses the first name.
-                (r, Spec::Registry { name, .. }) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
+            let is_version = |word: &[u8]| {
+                dependency::Tag::infer(word) == dependency::Tag::Npm || word == b"latest"
+            };
+            let right = match classify(b) {
+                Spec::Registry {
+                    name: bare,
+                    version,
+                } if version.is_empty() && is_version(&bare) => {
                     Spec::Registry {
-                        name: name.clone(),
+                        name: match &left {
+                            // `name@1 2` — a bare second version reuses the first name.
+                            Spec::Registry { name, .. } => name.clone(),
+                            // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
+                            Spec::Dir(_) | Spec::Tarball(_) => Vec::new(),
+                        },
                         version: bare,
                     }
                 }
-                // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
-                (r, Spec::Dir(_) | Spec::Tarball(_)) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
-                    Spec::Registry {
-                        name: Vec::new(),
-                        version: bare,
-                    }
-                }
-                (other, _) => other,
+                other => other,
             };
             (left, right)
         }
@@ -722,7 +718,7 @@ fn read_dir_tree(
             rel.extend_from_slice(name);
             // Some filesystems leave d_type blank: ask lstat what the entry itself is first.
             #[cfg(not(windows))]
-            let own_kind = match entry.kind {
+            let own_kind = match entry.kind() {
                 bun_sys::FileKind::Unknown => match bun_sys::lstatat(dir, entry.name.as_zstr()) {
                     Ok(st) => bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode),
                     Err(err) => fail(err, &rel),
@@ -730,7 +726,7 @@ fn read_dir_tree(
                 k => k,
             };
             #[cfg(windows)]
-            let own_kind = entry.kind;
+            let own_kind = entry.kind();
             // A symlink is read through to a file; a dangling one has nothing to show and a linked folder could loop.
             #[cfg(not(windows))]
             let kind = if own_kind == bun_sys::FileKind::SymLink {
@@ -958,7 +954,7 @@ fn fetch_registry_tree(
         versions.properties.slice().iter().find_map(|entry| {
             let key = entry.key.as_ref()?.as_string(&bump)?;
             let parsed = bun_semver::Version::parse(bun_semver::SlicedString::init(key, key));
-            if !parsed.valid || !parsed.version.min().eql(found.version) {
+            if !parsed.is_valid() || !parsed.version.min().eql(found.version) {
                 return None;
             }
             Some(json_text(entry.value.as_ref()?, true))
@@ -3793,7 +3789,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }

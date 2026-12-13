@@ -65,7 +65,7 @@ pub struct ConfiguredRule {
     pub(super) instance: OnceLock<Instance>,
     /// The error ESLint's rule throws for these options even though its schema accepts them, from
     /// [`Rule::validate`](crate::rule::Rule::validate). ESLint stops at the first file the rule runs on (see
-    /// [`LintResult::thrown`](super::LintResult::thrown)). Computed the first time a linter runs the rule.
+    /// [`LintStatus::Thrown`](super::LintStatus::Thrown)). Computed the first time a linter runs the rule.
     pub(super) options_error: OnceLock<Option<Arc<[u8]>>>,
     /// See [`ConfiguredRule::reported_as`].
     reported_as: &'static Meta,
@@ -216,6 +216,8 @@ pub(crate) fn find_js_rule<'p>(
 pub(super) struct Prepared {
     /// The enabled rules.
     pub(super) on: RuleBits,
+    /// [`LanguageOptions::rules_missing_in_oxlint`]
+    pub(super) missing_in_oxlint: RuleBits,
     /// The enabled rules in config order. With an oxlint config, they're sorted by oxlint's rule numbers instead.
     pub(super) order: Box<[Slot]>,
     /// Each rule's listeners, indexed like `order`.
@@ -316,8 +318,6 @@ pub struct ResolvedConfig {
     pub processor: Option<Box<[u8]>>,
     /// Where to load the processor from, if the config is an `eslint.config.js`.
     pub processor_location: Option<Arc<js_plugin::Processor>>,
-    /// The name of `languageOptions.parser`, if one is configured.
-    pub parser_name: Option<Box<[u8]>>,
     /// True if one of the plugins is eslint-plugin-html. Loading it patches ESLint's `Linter` to extract the scripts
     /// from an HTML file.
     pub changes_linter: bool,

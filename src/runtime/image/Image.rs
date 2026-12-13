@@ -1113,8 +1113,8 @@ impl Image {
     ) -> JsResult<JSValue> {
         let pending = PendingTask::new(self, this_value, cx.global());
         let pipeline = self.pipeline.get();
-        if matches!(self.source.get(), Source::Blob(_)) {
-            return BlobReadChain::start(self, cx, pending, pipeline, kind, deliver);
+        if let Source::Blob(blob) = self.source.get() {
+            return BlobReadChain::start(blob.get(), cx, pending, pipeline, kind, deliver);
         }
         Self::schedule_pipeline(cx, pending, pipeline, kind, deliver)
     }
@@ -1272,7 +1272,7 @@ struct BlobReadChain {
 
 impl BlobReadChain {
     fn start(
-        image: &Image,
+        blob_js: JSValue,
         cx: &bun_jsc::JsThread<'_>,
         pending: PendingTask,
         pipeline: Pipeline,
@@ -1282,10 +1282,6 @@ impl BlobReadChain {
         // `deliver` may carry a `.write_dest` Strong; on these defensive
         // early-returns the chain is never created so its Drop can't free it.
         // (Same contract as schedule()'s detached-buffer branch.)
-        let Source::Blob(strong) = image.source.get() else {
-            unreachable!()
-        };
-        let blob_js = strong.get();
         let Some(blob) = blob_js.as_class_ref::<Blob>() else {
             drop(deliver);
             return Err(cx
@@ -1610,7 +1606,13 @@ impl PipelineTask {
         // can be over-shrunk and then upscaled, throwing away detail.
         // (flip/flop are pure mirrors that never change w/h, so the hint
         //  stays valid through them.)
-        let hint: codecs::DecodeHint = if let Some(r) = self.pipeline.resize {
+        let hint: codecs::DecodeHint = if matches!(self.kind, Kind::Placeholder) {
+            // It is of the source, whatever the pipeline does.
+            codecs::DecodeHint {
+                target_w: MAX_PLACEHOLDER_INPUT,
+                target_h: MAX_PLACEHOLDER_INPUT,
+            }
+        } else if let Some(r) = self.pipeline.resize {
             let mut tw = r.w;
             // r.h==0 means "preserve aspect" — constrain on width only.
             let mut th = if r.h != 0 { r.h } else { r.w };
@@ -1653,23 +1655,25 @@ impl PipelineTask {
             }
         }
 
-        if matches!(self.kind, Kind::Metadata) {
-            // Reached only for HEIC/AVIF (probe fell through).
-            self.result = TaskResult::Meta {
-                w: decoded.width,
-                h: decoded.height,
-                format: src_format,
-            };
-            return;
-        }
-
-        if matches!(self.kind, Kind::Placeholder) {
-            self.result = match make_placeholder(&decoded.rgba, decoded.width, decoded.height) {
-                Ok(r) => r,
-                Err(e) => TaskResult::Err(e),
-            };
-            return;
-        }
+        let enc_opt = match self.kind {
+            Kind::Metadata => {
+                // Reached only for HEIC/AVIF (probe fell through).
+                self.result = TaskResult::Meta {
+                    w: decoded.width,
+                    h: decoded.height,
+                    format: src_format,
+                };
+                return;
+            }
+            Kind::Placeholder => {
+                self.result = match make_placeholder(&decoded.rgba, decoded.width, decoded.height) {
+                    Ok(r) => r,
+                    Err(e) => TaskResult::Err(e),
+                };
+                return;
+            }
+            Kind::Encode(enc_opt) => enc_opt,
+        };
 
         if let Err(e) = self.apply_pipeline(&mut decoded) {
             self.result = TaskResult::Err(e);
@@ -1681,10 +1685,7 @@ impl PipelineTask {
         // "HEIC/AVIF require macOS or Windows" message, which is wrong twice
         // over. Emit PNG instead — it's the lossless, everywhere-supported
         // default Sharp uses for the same case.
-        let Kind::Encode(enc_opt) = &self.kind else {
-            unreachable!()
-        };
-        let enc: codecs::EncodeOptions = enc_opt.unwrap_or(codecs::EncodeOptions {
+        let enc = enc_opt.unwrap_or_else(|| codecs::EncodeOptions {
             format: match src_format {
                 codecs::Format::Bmp | codecs::Format::Tiff | codecs::Format::Gif => {
                     codecs::Format::Png
@@ -1888,6 +1889,9 @@ impl PipelineTask {
     }
 }
 
+/// ThumbHash takes no more than this on a side.
+const MAX_PLACEHOLDER_INPUT: u32 = 100;
+
 /// `.placeholder()` body — runs on the worker. Input is the decoded RGBA
 /// at source size; output is a PNG of the ThumbHash render, ready for the
 /// `.dataurl` deliver. ThumbHash needs ≤100×100, so first downscale with
@@ -1895,19 +1899,18 @@ impl PipelineTask {
 /// cell" — Lanczos would ring into the DCT). The hash itself stays on
 /// the worker stack; only the rendered PNG crosses back.
 fn make_placeholder(rgba: &[u8], sw: u32, sh: u32) -> Result<TaskResult, codecs::Error> {
-    const MAX_IN: u32 = 100;
     let mut w = sw;
     let mut h = sh;
     let mut owned: Option<Vec<u8>> = None;
     let mut pixels: &[u8] = rgba;
-    if w > MAX_IN || h > MAX_IN {
+    if w > MAX_PLACEHOLDER_INPUT || h > MAX_PLACEHOLDER_INPUT {
         let r = (w as f32) / (h as f32);
         if r > 1.0 {
-            w = MAX_IN;
-            h = 1u32.max(((MAX_IN as f32) / r).round() as u32);
+            w = MAX_PLACEHOLDER_INPUT;
+            h = 1u32.max(((MAX_PLACEHOLDER_INPUT as f32) / r).round() as u32);
         } else {
-            h = MAX_IN;
-            w = 1u32.max(((MAX_IN as f32) * r).round() as u32);
+            h = MAX_PLACEHOLDER_INPUT;
+            w = 1u32.max(((MAX_PLACEHOLDER_INPUT as f32) * r).round() as u32);
         }
         owned = Some(codecs::resize(rgba, sw, sh, w, h, codecs::Filter::Box)?);
         pixels = owned.as_deref().unwrap();

@@ -289,7 +289,7 @@ impl Writer<'_, '_, '_, '_> {
         let (source, position) = match member.source {
             ClassMemberSource::Member(id) => ("Member", hir[id].start),
             ClassMemberSource::ParameterProperty(id) => ("ParameterProperty", hir[id].pos),
-            ClassMemberSource::ThisStore(store) => ("ThisStore", start_of(hir, store)),
+            ClassMemberSource::ThisStore { store, .. } => ("ThisStore", start_of(hir, store)),
             ClassMemberSource::PrototypeStore(store) => ("PrototypeStore", start_of(hir, store)),
             ClassMemberSource::StaticStore(store) => ("StaticStore", start_of(hir, store)),
         };

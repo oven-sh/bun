@@ -142,8 +142,12 @@ impl Server {
 
 /// Dropping it cancels the attempt without running the callback.
 pub struct PipeConnect {
-    _deferred_result: Option<Request>,
-    _waiter: Option<Rc<ConnectWaiter>>,
+    _attempt: ConnectAttempt,
+}
+
+enum ConnectAttempt {
+    Queued { _waiter: Rc<ConnectWaiter> },
+    Decided { _deferred_result: Request },
 }
 
 struct ConnectWaiter {
@@ -202,16 +206,15 @@ impl PipeConnect {
             },
             result => Err(result),
         };
-        Ok(match queue {
-            Ok(queue) => PipeConnect {
-                _deferred_result: None,
-                _waiter: Some(queue.enqueue(Box::new(on_connect))),
+        let attempt = match queue {
+            Ok(queue) => ConnectAttempt::Queued {
+                _waiter: queue.enqueue(Box::new(on_connect)),
             },
-            Err(result) => PipeConnect {
-                _deferred_result: Some(Request::defer(port, move || on_connect(result))),
-                _waiter: None,
+            Err(result) => ConnectAttempt::Decided {
+                _deferred_result: Request::defer(port, move || on_connect(result)),
             },
-        })
+        };
+        Ok(PipeConnect { _attempt: attempt })
     }
 }
 

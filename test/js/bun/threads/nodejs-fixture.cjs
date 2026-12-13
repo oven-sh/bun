@@ -431,9 +431,29 @@ const cases = {
     process.stdin.pause().read();
   },
 
-  async "open stdin: a thread takes it in the tick in which another destroys it"() {
+  async "open stdin: a thread unrefs and reads it in the tick in which another destroys it"() {
     process.stdin.destroy();
     new Thread(() => void process.stdin.unref().read()).join();
+  },
+
+  async "open stdin: a thread takes it by ref() in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.ref().unref()).join();
+  },
+
+  async "open stdin: a thread destroys it while read() opens it"() {
+    const { stdin } = process;
+    Bun.stdin.stream = function () {
+      new Thread(() => void stdin.destroy()).join();
+      return Blob.prototype.stream.call(this);
+    };
+    stdin.read();
+  },
+
+  async "open stdin: another thread's read() does not take it in the tick of destroy()"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.read()).join();
+    assert.strictEqual(process.stdin.read(), null);
   },
 
   async "open stdin: pause() releases a reader after threads have raced to look at it"() {
@@ -444,6 +464,12 @@ const cases = {
 
   async "a thread reads stdin"() {
     assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+  },
+
+  async "process.stdin keeps its input when Bun.stdin is replaced"() {
+    const { stdin } = process;
+    Bun.stdin = new Blob(["replaced"]);
+    assert.strictEqual(await text(stdin), "input");
   },
 
   async "an emitter loses no listener"() {

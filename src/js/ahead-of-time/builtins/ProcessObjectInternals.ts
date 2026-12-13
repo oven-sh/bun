@@ -298,7 +298,10 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a
     // throwing size never refs stdin; read(0) kicks never own (pause() relies on it).
     if (size !== 0 && reader === undefined && !stream_destroyed) {
+      // Another thread that destroys it, before own() or meanwhile, cannot release this thread's reader.
+      if (USES_THREADS && stream.destroyed) return ret;
       own();
+      if (USES_THREADS && stream.destroyed && reader) disown();
     }
     return ret;
   };

@@ -1680,6 +1680,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let global_this = self.server().global_this();
         let resp = self.resp.get().expect("infallible: resp bound");
 
+        let (original_size, blob_offset) = (blob.size.get(), blob.offset.get());
         self.blob.set(AnyBlob::Blob(blob));
         let blob_ref = self.blob.get();
         let crate::webcore::blob::store::Data::File(file) = &blob_ref.store().unwrap().data else {
@@ -1696,11 +1697,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 let status = errno.map_or(500, |errno| self.file_open_error_status(errno));
                 return self.fail_sendfile(js_err, status);
             }
-        };
-
-        let (original_size, blob_offset) = match blob_ref {
-            AnyBlob::Blob(b) => (b.size.get(), b.offset.get()),
-            _ => unreachable!(),
         };
 
         self.flags.set_needs_content_length(regular_size.is_some());

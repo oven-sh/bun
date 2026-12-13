@@ -15,6 +15,8 @@ bun pm pack
 
 `bun pm pack` creates a `.tgz` file containing all files that would be published to npm, following the same rules as `npm pack`.
 
+The tarball's `package.json` is the one `bun publish` publishes: [fields in `publishConfig`](/pm/cli/publish#fields-in-publishconfig) such as `main` and `exports` replace the package's own.
+
 ## Examples
 
 Basic usage:

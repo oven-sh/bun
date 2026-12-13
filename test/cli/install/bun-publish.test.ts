@@ -2057,6 +2057,43 @@ describe.concurrent("`private` that is not a boolean", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/19205
+test.concurrent("the fields of publishConfig replace the package's own in what is published", async () => {
+  using mock = mockRegistry();
+  using dir = tempDir("publish-config-fields", {
+    "package.json": JSON.stringify({
+      name: "publish-config-fields",
+      version: "1.0.0",
+      main: "./src/index.ts",
+      exports: { ".": "./src/index.ts" },
+      publishConfig: { tag: "next", main: "./dist/index.js", exports: { ".": "./dist/index.js" } },
+    }),
+    "dist/index.js": "module.exports = 1;",
+    "bunfig.toml": mockBunfig(mock),
+  });
+
+  const { err, exitCode } = await publish(env, String(dir));
+  expect(err).toBe("");
+  expect(mock.requests).toEqual([request("PUT", "/publish-config-fields")]);
+  const [{ manifest }] = mock.requests;
+  expect(manifest["dist-tags"]).toEqual({ next: "1.0.0" });
+  const published = manifest.versions["1.0.0"];
+  expect(published).toMatchObject({ main: "./dist/index.js", exports: { ".": "./dist/index.js" } });
+  // The fields it replaced are no longer in it.
+  expect(published.publishConfig).toEqual({ tag: "next" });
+  const tarball = Buffer.from(manifest._attachments["publish-config-fields-1.0.0.tgz"].data, "base64");
+  const packed = new Bun.Archive(tarball);
+  const packageJson = JSON.parse(await (await packed.files()).get("package/package.json")!.text());
+  expect(packageJson).toEqual({
+    name: "publish-config-fields",
+    version: "1.0.0",
+    main: "./dist/index.js",
+    exports: { ".": "./dist/index.js" },
+    publishConfig: { tag: "next" },
+  });
+  expect(exitCode).toBe(0);
+});
+
 // Same as `JSON.parse`, which is how every other tool reads the package.json in the tarball.
 describe.concurrent("the last of two equal keys in package.json wins", () => {
   const equalKeys = `{

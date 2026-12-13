@@ -486,6 +486,121 @@ describe.concurrent("package.json names and versions", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/19205
+describe.concurrent("publishConfig", () => {
+  test("its fields replace the package's own in the packed package.json", async () => {
+    using dir = tempDir("pack-publish-config", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config",
+        version: "1.0.0",
+        type: "commonjs",
+        main: "./src/index.ts",
+        exports: { ".": "./src/index.ts" },
+        types: "./src/index.ts",
+        publishConfig: {
+          access: "public",
+          type: "module",
+          main: "./dist/index.js",
+          module: "./dist/index.mjs",
+          exports: { ".": { import: "./dist/index.mjs", require: "./dist/index.js" } },
+          types: "./dist/index.d.ts",
+          typesVersions: { "*": { "*": ["./dist/*"] } },
+          name: "not-the-name",
+          description: "not replaced",
+        },
+      }),
+      "src/index.ts": "export {}",
+      "dist/index.js": indexJs,
+    });
+
+    await pack(dir, bunEnv);
+
+    const tarball = readTarball(join(dir, "pack-publish-config-1.0.0.tgz"));
+    expect(tarball.entries[0].pathname).toBe("package/package.json");
+    const packed = JSON.parse(tarball.entries[0].contents);
+    expect(packed).toEqual({
+      name: "pack-publish-config",
+      version: "1.0.0",
+      type: "module",
+      main: "./dist/index.js",
+      exports: { ".": { import: "./dist/index.mjs", require: "./dist/index.js" } },
+      types: "./dist/index.d.ts",
+      module: "./dist/index.mjs",
+      typesVersions: { "*": { "*": ["./dist/*"] } },
+      publishConfig: { access: "public", name: "not-the-name", description: "not replaced" },
+    });
+    // A replaced field keeps its place; a new one comes after the package's own fields.
+    expect(Object.keys(packed)).toEqual([
+      "name",
+      "version",
+      "type",
+      "main",
+      "exports",
+      "types",
+      "publishConfig",
+      "module",
+      "typesVersions",
+    ]);
+  });
+
+  test("goes away when every field in it replaced one of the package's", async () => {
+    using dir = tempDir("pack-publish-config-emptied", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config-emptied",
+        version: "1.0.0",
+        main: "./src/index.ts",
+        publishConfig: { main: "./dist/index.js" },
+      }),
+      "dist/index.js": indexJs,
+    });
+
+    await pack(dir, bunEnv);
+
+    const tarball = readTarball(join(dir, "pack-publish-config-emptied-1.0.0.tgz"));
+    expect(JSON.parse(tarball.entries[0].contents)).toEqual({
+      name: "pack-publish-config-emptied",
+      version: "1.0.0",
+      main: "./dist/index.js",
+    });
+  });
+
+  test("its bin is the one packed and made executable", async () => {
+    using dir = tempDir("pack-publish-config-bin", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config-bin",
+        version: "1.0.0",
+        files: ["index.js"],
+        bin: { cli: "./src/cli.ts" },
+        publishConfig: { bin: { cli: "./dist/cli.js" } },
+      }),
+      "index.js": indexJs,
+      "src/cli.ts": "#!/usr/bin/env bun\n",
+      "dist/cli.js": "#!/usr/bin/env node\n",
+    });
+
+    await pack(dir, bunEnv);
+
+    const tarball = readTarball(join(dir, "pack-publish-config-bin-1.0.0.tgz"));
+    expect(entryNames(tarball)).toEqual(["package/package.json", "package/dist/cli.js", "package/index.js"]);
+    expect(JSON.parse(tarball.entries[0].contents).bin).toEqual({ cli: "./dist/cli.js" });
+    expect(tarball.entries[1].perm & 0o111).toBe(0o111);
+  });
+
+  test("leaves package.json on disk as it is", async () => {
+    const packageJson = JSON.stringify({
+      name: "pack-publish-config-on-disk",
+      version: "1.0.0",
+      main: "./src/index.ts",
+      publishConfig: { main: "./dist/index.js" },
+    });
+    using dir = tempDir("pack-publish-config-on-disk", { "package.json": packageJson });
+
+    await pack(dir, bunEnv);
+
+    expect(await file(join(dir, "package.json")).text()).toBe(packageJson);
+  });
+});
+
 describe.concurrent("flags", () => {
   test("--dry-run", async () => {
     using dir = tempDir("pack-dry-run", {

@@ -1742,11 +1742,17 @@ describe("inputs the parser cannot address", () => {
     expect(exitCode).toBe(0);
   }, 30_000);
 
-  test("render and react reject a WebAssembly.Memory past the limit without copying it", async () => {
-    const script = `
-      let memory;
+  test.each([
+    ["a WebAssembly.Memory", `new WebAssembly.Memory({ initial: 65536 }).buffer`],
+    ["a shared WebAssembly.Memory", `new WebAssembly.Memory({ initial: 65536, maximum: 65536, shared: true }).buffer`],
+    ["a resizable ArrayBuffer", `new ArrayBuffer(2 ** 32, { maxByteLength: 2 ** 32 })`],
+  ])(
+    "render and react reject %s past the limit without copying it",
+    async (_, create) => {
+      const script = `
+      let buffer;
       try {
-        memory = new WebAssembly.Memory({ initial: 65536 });
+        buffer = ${create};
       } catch {
         console.log(JSON.stringify("SKIP"));
         process.exit(0);
@@ -1754,20 +1760,22 @@ describe("inputs the parser cannot address", () => {
       const before = process.resourceUsage().maxRSS;
       const codes = [Bun.markdown.render, Bun.markdown.react].map(run => {
         try {
-          run(memory.buffer);
+          run(buffer);
         } catch (e) {
           return e.code;
         }
       });
       console.log(JSON.stringify({ codes, grewByGiB: (process.resourceUsage().maxRSS - before) >> 20 }));
     `;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(["SKIP", { codes: ["ERR_OUT_OF_RANGE", "ERR_OUT_OF_RANGE"], grewByGiB: 0 }]).toContainEqual(
-      JSON.parse(stdout.trim() || '"NO_OUTPUT"'),
-    );
-    expect(exitCode).toBe(0);
-  }, 30_000);
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(["SKIP", { codes: ["ERR_OUT_OF_RANGE", "ERR_OUT_OF_RANGE"], grewByGiB: 0 }]).toContainEqual(
+        JSON.parse(stdout.trim() || '"NO_OUTPUT"'),
+      );
+      expect(exitCode).toBe(0);
+    },
+    30_000,
+  );
 });
 
 describe("documents whose block metadata the parser cannot address", () => {

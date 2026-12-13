@@ -2548,6 +2548,13 @@ impl Found {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MayBeMain {
+    NoCommonJsFile,
+    CommonJsEntryPoint,
+    AnyFile,
+}
+
 struct Walk<'a, 's> {
     input: &'a ProgramReachInput<'a, 's>,
     files: Vec<Option<FileUnits>>,
@@ -2556,8 +2563,7 @@ struct Walk<'a, 's> {
     is_run_by_call: Vec<bool>,
     waits_for_call: Vec<bool>,
     takers: FxHashMap<ModuleRef, SmallVec<[ModuleRef; 2]>>,
-    commonjs_file_may_be_main: bool,
-    any_file_may_be_main: bool,
+    may_be_main: MayBeMain,
     every_file_has_module_object: bool,
     run_by_statements: SharedSet<(FileId, FileId)>,
     followed_imports: SharedSet<(FileId, ExportedItem)>,
@@ -2641,11 +2647,13 @@ impl<'a, 's> Walk<'a, 's> {
         let mut entry_points = input.sources.entry_points().iter();
         let mut sources = (input.files.compiled_files().iter())
             .filter_map(|&file| parsed_source(input.files, file));
-        let any_file_may_be_main =
-            sources.any(|source| source.builtins.may_store_path_of_main_module());
-        let commonjs_file_may_be_main = any_file_may_be_main
-            || entry_points
-                .any(|entry_point| input.graph.kind(entry_point.file) == ModuleKind::CommonJs);
+        let may_be_main = if sources.any(|source| source.builtins.may_store_path_of_main_module()) {
+            MayBeMain::AnyFile
+        } else if entry_points.any(|it| input.graph.kind(it.file) == ModuleKind::CommonJs) {
+            MayBeMain::CommonJsEntryPoint
+        } else {
+            MayBeMain::NoCommonJsFile
+        };
         let every_file_has_module_object = input.graph.lists_files_in_cache();
         Walk {
             input,
@@ -2655,8 +2663,7 @@ impl<'a, 's> Walk<'a, 's> {
             is_run_by_call,
             waits_for_call,
             takers,
-            commonjs_file_may_be_main,
-            any_file_may_be_main,
+            may_be_main,
             every_file_has_module_object,
             run_by_statements: SharedSet::default(),
             followed_imports: SharedSet::default(),
@@ -3845,7 +3852,9 @@ impl Reacher<'_, '_, '_> {
 
     fn note_answer_of_require(&mut self, referrer: ModuleRef, target: ModuleRef) {
         let walk = self.walk;
-        if walk.any_file_may_be_main || walk.input.graph.shape(referrer) != Shape::EsModule {
+        if walk.may_be_main == MayBeMain::AnyFile
+            || walk.input.graph.shape(referrer) != Shape::EsModule
+        {
             self.give_module_object(target);
         }
     }
@@ -3892,7 +3901,9 @@ impl Reacher<'_, '_, '_> {
         owner: ModuleObjectOwner,
         object_use: ModuleObjectUse,
     ) {
-        if owner == ModuleObjectOwner::EntryPoint && !self.walk.commonjs_file_may_be_main {
+        if owner == ModuleObjectOwner::EntryPoint
+            && self.walk.may_be_main == MayBeMain::NoCommonJsFile
+        {
             return;
         }
         match (owner, object_use) {

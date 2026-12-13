@@ -162,22 +162,30 @@ fn is_single_jsx_statement_in_markdown<'a>(
         && f.file().body().len() == 1
 }
 
-/// Prettier's `shouldPrintSemicolon` for a statement that's the whole value of an HTML attribute. Returns `None` if it
-/// isn't, so the statement ends like any other.
-fn semicolon_for_only_statement_in_html<'a>(
+/// How an expression statement ends.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StatementEnd {
+    /// Like any other statement.
+    Usual,
+    Semicolon,
+    Nothing,
+}
+
+/// Prettier's `shouldPrintSemicolon`, which has its own rules for a statement that's the whole value of an HTML attribute.
+fn end_of_expression_statement<'a>(
     statement: Stmt<'a>,
     expression: Expr<'a>,
     f: &Formatter<'a>,
-) -> Option<bool> {
+) -> StatementEnd {
     let in_html = f.options().in_html;
     if !(in_html.place == HtmlPlace::EventHandler || in_html.root == HtmlRoot::VueEventBinding)
         || f.file().body().len() != 1
         || !matches!(statement.ast_parent(), AstNodes::Program(_))
     {
-        return None;
+        return StatementEnd::Usual;
     }
     if in_html.place == HtmlPlace::EventHandler {
-        return Some(false);
+        return StatementEnd::Nothing;
     }
     // `unwrapVueEventBindingTsNode`
     let mut expression = expression;
@@ -190,11 +198,11 @@ fn semicolon_for_only_statement_in_html<'a>(
         expression = expr;
     }
     // A function, or a path to one, which Vue calls.
-    Some(match expression.kind() {
-        ExprKind::Fn(_) | ExprKind::Dot { .. } | ExprKind::Index { .. } => true,
-        ExprKind::Ident(_) => expression.text() != b"undefined",
-        _ => false,
-    })
+    match expression.kind() {
+        ExprKind::Fn(_) | ExprKind::Dot { .. } | ExprKind::Index { .. } => StatementEnd::Semicolon,
+        ExprKind::Ident(_) if expression.text() != b"undefined" => StatementEnd::Semicolon,
+        _ => StatementEnd::Nothing,
+    }
 }
 
 #[inline(never)]
@@ -206,20 +214,20 @@ pub(crate) fn write_expression_statement<'a>(
     if is_single_jsx_statement_in_markdown(statement, expression, f) {
         return write!(f, expression);
     }
-    let semicolon_in_html = semicolon_for_only_statement_in_html(statement, expression, f);
+    let end = end_of_expression_statement(statement, expression, f);
     // Before a type cast comment, `FormatStatements` has already printed the `;`.
     if f.options().semicolons.is_as_needed()
-        && semicolon_in_html.is_none()
+        && end == StatementEnd::Usual
         && expression_statement_needs_semicolon(statement, expression, f)
         && !follows_type_cast_comment(statement.span().start, f)
     {
         write!(f, ";");
     }
     write!(f, expression);
-    match semicolon_in_html {
-        None => write!(f, OptionalSemicolon),
-        Some(true) => write!(f, ";"),
-        Some(false) => {}
+    match end {
+        StatementEnd::Usual => write!(f, OptionalSemicolon),
+        StatementEnd::Semicolon => write!(f, ";"),
+        StatementEnd::Nothing => {}
     }
 }
 

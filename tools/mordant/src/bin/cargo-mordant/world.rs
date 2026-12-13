@@ -13,6 +13,7 @@ use crate::report::{Finding, Records, RunUnit};
 /// `judged` names the members whose baseline entries the run decides, and `closed` the ones that
 /// have no users outside the records.
 pub(crate) fn judge<'a>(
+    root: &Path,
     facts: &Path,
     units: &'a [RunUnit],
     judged: &HashSet<&str>,
@@ -48,6 +49,10 @@ pub(crate) fn judge<'a>(
     }
     let worlds = World::load(recorded, |it| {
         !closed.contains(recorded_by[it].package_id.as_str())
+    });
+    let worlds = worlds.map(|mut world| {
+        world.root = root.to_path_buf();
+        world
     });
     let found = mordant_world::judge(worlds, config, &|it| !it.is_in(disabled));
     let found = found.into_iter().map(|judged| {

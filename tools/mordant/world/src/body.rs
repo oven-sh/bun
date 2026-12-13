@@ -88,6 +88,10 @@ impl Place {
         }
     }
 
+    pub fn starts_with(&self, prefix: &Place) -> bool {
+        self.local == prefix.local && self.proj.starts_with(&prefix.proj)
+    }
+
     pub fn is_indirect(&self) -> bool {
         self.proj.contains(&Proj::Deref)
     }
@@ -154,6 +158,14 @@ impl Rvalue {
             Rvalue::Binary(_, left, right) => vec![left, right],
             Rvalue::Aggregate(_, items) => items.iter().collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The place that it borrows or inspects without reading all of it.
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Rvalue::Ref(_, it) | Rvalue::RawPtr(_, it) | Rvalue::Discriminant(it) => Some(it),
+            _ => None,
         }
     }
 }

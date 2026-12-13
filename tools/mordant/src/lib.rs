@@ -23,7 +23,6 @@ use rustc_structures::LintName;
 mod adt_facts;
 mod always_unwrapped_option;
 mod arg_named_like_other_param;
-mod bare_bool_args;
 mod baseline;
 mod baseline_file;
 mod bound_checked_only_in_debug;
@@ -329,14 +328,14 @@ fn register(
 ) -> Vec<String> {
     use {
         always_unwrapped_option::AlwaysUnwrappedOption,
-        arg_named_like_other_param::ArgNamedLikeOtherParam, bare_bool_args::BareBoolArgs,
-        baseline::BaselineWriter, cast_bypasses_from::CastBypassesFrom,
-        defaulted_failure::DefaultedFailure, discarded_error::DiscardedError,
-        error_collapsed_to_bool::ErrorCollapsedToBool, forbidden_reach::ForbiddenReach,
-        generic_body_not_generic::GenericBodyNotGeneric, guard_blind_to_action::GuardBlindToAction,
-        index_of_other_kind::IndexOfOtherKind, insert_then_unwrap::InsertThenUnwrap,
-        interchangeable_aliases::InterchangeableAliases, key_not_identity::KeyNotIdentity,
-        lock_order::LockOrder, narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
+        arg_named_like_other_param::ArgNamedLikeOtherParam, baseline::BaselineWriter,
+        cast_bypasses_from::CastBypassesFrom, defaulted_failure::DefaultedFailure,
+        discarded_error::DiscardedError, error_collapsed_to_bool::ErrorCollapsedToBool,
+        forbidden_reach::ForbiddenReach, generic_body_not_generic::GenericBodyNotGeneric,
+        guard_blind_to_action::GuardBlindToAction, index_of_other_kind::IndexOfOtherKind,
+        insert_then_unwrap::InsertThenUnwrap, interchangeable_aliases::InterchangeableAliases,
+        key_not_identity::KeyNotIdentity, lock_order::LockOrder,
+        narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
         parallel_vecs::ParallelVecs, param_wider_than_callers::ParamWiderThanCallers,
         return_wider_than_body::ReturnWiderThanBody, runtime_typestate::RuntimeTypestate,
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
@@ -397,7 +396,6 @@ fn register(
     r.add(config.parallel_params_enabled, move || {
         ParallelParams::new(config)
     });
-    r.add(true, BareBoolArgs::default);
     r.add(true, move || freed_while_borrowed::FreedWhileBorrowed {
         config,
     });

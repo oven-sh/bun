@@ -744,13 +744,13 @@ impl<'h> Graph<'h> {
             let found = (by.resolve)(self, typescript_path(from), specifier, module_system)?;
             return Some((Cow::Owned(join(&self.store.cwd, &found)), false));
         }
-        self.resolve_any_path(|| self.config_of(from), from, specifier, module_system)
+        self.resolve_any_path(&|| self.config_of(from), from, specifier, module_system)
             .filter(|it| !self.flavor().resolves_as_node() || is_read_by_oxlint(&it.0))
     }
 
     fn resolve_any_path<'c>(
         &self,
-        config: impl Fn() -> &'c [u8],
+        config: &dyn Fn() -> &'c [u8],
         from: &[u8],
         specifier: &[u8],
         module_system: ModuleSystem,
@@ -1422,7 +1422,7 @@ impl Modules for Graph<'_> {
                     if let Some(exact_file) = exact_file.filter(is_exact_name) {
                         return Some((Cow::Owned(exact_file), false));
                     }
-                    let found = self.resolve_any_path(|| config, &real, specifier, module_system);
+                    let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
                     let added: &[&[u8]] = match is_script {
                         true => &[b".json", b".node"],
                         false => &[

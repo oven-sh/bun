@@ -2899,9 +2899,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             self.strpool.push(u8::try_from(char).expect("int cast"));
             self.j += 1;
         } else {
-            if char <= 0x7F
-                && let Ok(ascii) = u8::try_from(char)
-            {
+            if let Ok(ascii @ ..=0x7F) = u8::try_from(char) {
                 self.strpool.push(ascii);
                 self.j += 1;
                 return Ok(());

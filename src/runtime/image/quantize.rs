@@ -194,12 +194,12 @@ fn map_floyd_steinberg(
     let mut y: u32 = 0;
     while y < h {
         let ltr = (y & 1) == 0;
-        let step: i32 = if ltr { 1 } else { -1 };
-        // Left of column 0 wraps to `u32::MAX`, so `< w` tests both edges.
-        let mut x: u32 = if ltr { 0 } else { w.wrapping_sub(1) };
-        while x < w {
+        for visited in 0..w {
+            let x = if ltr { visited } else { w - 1 - visited };
             let px: usize = y as usize * w as usize + x as usize;
             let off: usize = x as usize * 4;
+            let (left, right) = (off.checked_sub(4), Some(off + 4).filter(|&it| it < stride));
+            let (ahead, behind) = if ltr { (right, left) } else { (left, right) };
 
             // Candidate colour = source + accumulated error (clamped for the
             // search; the *unclamped* error is what propagates so rounding
@@ -214,23 +214,16 @@ fn map_floyd_steinberg(
 
             for c in 0..4usize {
                 let err: i32 = cand[c] - i32::from(palette[idx as usize * 4 + c]);
-                // Push to the four neighbours. `dir` is +1 for L→R, −1 for R→L.
-                let dir = step;
-                let xr = x.wrapping_add_signed(dir);
-                let xl = x.wrapping_sub_signed(dir);
-                if xr < w {
-                    cur[xr as usize * 4 + c] += (err * 7) >> 4;
+                // Push to the four neighbours.
+                if let Some(ahead) = ahead {
+                    cur[ahead + c] += (err * 7) >> 4;
+                    nxt[ahead + c] += err >> 4;
                 }
-                if xl < w {
-                    nxt[xl as usize * 4 + c] += (err * 3) >> 4;
+                if let Some(behind) = behind {
+                    nxt[behind + c] += (err * 3) >> 4;
                 }
                 nxt[off + c] += (err * 5) >> 4;
-                if xr < w {
-                    nxt[xr as usize * 4 + c] += err >> 4;
-                }
             }
-
-            x = x.wrapping_add_signed(step);
         }
         // Slide: next row's error becomes current; clear next.
         core::mem::swap(&mut cur, &mut nxt);

@@ -445,7 +445,7 @@ impl Members<'_> {
 
         let array = JSValue::create_empty_array(global, usize::try_from(nsig).expect("int cast"))?;
 
-        for i in 0..nsig {
+        for (i, array_index) in (0..nsig).zip(0u32..) {
             let mut hash_nid: c_int = 0;
             let mut sign_nid: c_int = 0;
             let sig_with_md: &[u8];
@@ -505,7 +505,7 @@ impl Members<'_> {
                 buffer.extend_from_slice(hash_slice);
                 array.put_index(
                     global,
-                    i.unsigned_abs(),
+                    array_index,
                     bun_string_jsc::create_utf8_for_js(global, &buffer)?,
                 )?;
             } else {
@@ -514,7 +514,7 @@ impl Members<'_> {
                 buffer.extend_from_slice(b"+UNDEF");
                 array.put_index(
                     global,
-                    i.unsigned_abs(),
+                    array_index,
                     bun_string_jsc::create_utf8_for_js(global, &buffer)?,
                 )?;
             }

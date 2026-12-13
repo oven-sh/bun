@@ -62,9 +62,7 @@ pub(crate) fn is_unicode_whitespace(codepoint: u32) -> bool {
 
 /// Check if a Unicode codepoint is punctuation per CommonMark spec.
 pub fn is_unicode_punctuation(codepoint: u32) -> bool {
-    if codepoint < 128
-        && let Ok(ascii) = u8::try_from(codepoint)
-    {
+    if let Ok(ascii @ ..=0x7F) = u8::try_from(codepoint) {
         return is_ascii_punctuation(ascii);
     }
     // Unicode categories Pc, Pd, Pe, Pf, Pi, Po, Ps, Sc, Sk, Sm, So

@@ -40,12 +40,14 @@ pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
     if ih_size < 40 || 14 + ih_size as usize > b.len() {
         return Err(codecs::Error::DecodeFailed);
     }
-    let w_raw = i32::from_le_bytes(bytes_at(b, 18));
+    let Ok(width @ 1..) = u32::try_from(i32::from_le_bytes(bytes_at(b, 18))) else {
+        return Err(codecs::Error::DecodeFailed);
+    };
     let h_raw = i32::from_le_bytes(bytes_at(b, 22));
     // i32::MIN biHeight would make `@abs` yield 2³¹, which then doesn't fit
     // back into i32 anywhere downstream — reject it as the corrupt header it
     // is rather than letting safety-checked casts trap.
-    if w_raw <= 0 || h_raw == 0 || h_raw == i32::MIN {
+    if h_raw == 0 || h_raw == i32::MIN {
         return Err(codecs::Error::DecodeFailed);
     }
     let bpp = u16::from_le_bytes(bytes_at(b, 28));
@@ -59,7 +61,7 @@ pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
     }
 
     let mut h = Header {
-        width: w_raw.unsigned_abs(),
+        width,
         height: h_raw.unsigned_abs(),
         top_down: h_raw < 0,
         bpp,

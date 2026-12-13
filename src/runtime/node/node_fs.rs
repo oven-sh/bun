@@ -3628,13 +3628,13 @@ pub(crate) mod args {
                         if current.is_undefined_or_null() || current.is_function() {
                             break 'parse;
                         }
-                        args.offset = validators::validate_integer(
+                        args.offset = u64::try_from(validators::validate_integer(
                             ctx,
                             current,
                             "offset",
                             0..=9007199254740991,
-                        )?
-                        .unsigned_abs();
+                        )?)
+                        .expect("infallible: validated range");
                         arguments.eat();
                         // Node bounds `offset` by the buffer whether or not a
                         // `length` follows (`length` defaults to the rest).
@@ -3788,13 +3788,13 @@ pub(crate) mod args {
             let mut offset: u64 = if offset_value.is_undefined_or_null() {
                 0
             } else {
-                validators::validate_integer(
+                u64::try_from(validators::validate_integer(
                     ctx,
                     offset_value,
                     "offset",
                     0..=bun_jsc::MAX_SAFE_INTEGER,
-                )?
-                .unsigned_abs()
+                )?)
+                .expect("infallible: validated range")
             };
 
             // length |= 0;

@@ -310,16 +310,8 @@ impl Terminal {
             slave: JsCell::new(Some(pty_result.slave)),
             #[cfg(windows)]
             hpcon: JsCell::new(Some(pty_result.hpcon)),
-            cols: Cell::new(if cfg!(windows) {
-                clamp_to_coord(options.cols).unsigned_abs()
-            } else {
-                options.cols
-            }),
-            rows: Cell::new(if cfg!(windows) {
-                clamp_to_coord(options.rows).unsigned_abs()
-            } else {
-                options.rows
-            }),
+            cols: Cell::new(granted_size(options.cols)),
+            rows: Cell::new(granted_size(options.rows)),
             vm: global_object.bun_vm(),
             global_this: bun_ptr::BackRef::new(global_object),
             writer: StreamingWriter::default(),
@@ -906,9 +898,18 @@ fn create_pty_windows(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError>
 }
 
 /// COORD.X/Y are i16; clamp the u16 cols/rows to its range.
-#[inline]
+#[cfg(windows)]
 fn clamp_to_coord(v: u16) -> i16 {
     i16::try_from(v).unwrap_or(i16::MAX)
+}
+
+/// The cols or rows that a terminal has after `v` were asked for.
+fn granted_size(v: u16) -> u16 {
+    if cfg!(windows) {
+        v.min(i16::MAX as u16)
+    } else {
+        v
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -1163,16 +1164,8 @@ impl Terminal {
             }
         }
 
-        self.cols.set(if cfg!(windows) {
-            clamp_to_coord(new_cols).unsigned_abs()
-        } else {
-            new_cols
-        });
-        self.rows.set(if cfg!(windows) {
-            clamp_to_coord(new_rows).unsigned_abs()
-        } else {
-            new_rows
-        });
+        self.cols.set(granted_size(new_cols));
+        self.rows.set(granted_size(new_rows));
 
         Ok(())
     }

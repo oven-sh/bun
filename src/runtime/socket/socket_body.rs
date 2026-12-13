@@ -918,7 +918,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = cx.global();
 
         // `initialDelay` is documented in milliseconds; TCP_KEEPIDLE is seconds.
-        let initial_delay_ms = global.validate_integer_range(
+        let initial_delay_ms = u32::try_from(global.validate_integer_range(
             initial_delay.to_js(),
             0i32,
             bun_sql_jsc::jsc::IntegerRange {
@@ -926,8 +926,9 @@ impl<const SSL: bool> NewSocket<SSL> {
                 field_name: b"initialDelay",
                 ..Default::default()
             },
-        )?;
-        let initial_delay = initial_delay_ms.unsigned_abs() / 1000;
+        )?)
+        .unwrap();
+        let initial_delay = initial_delay_ms / 1000;
         log!("setKeepAlive({}, {})", enable, initial_delay);
 
         Ok(self.socket.get().set_keep_alive(enable, initial_delay))

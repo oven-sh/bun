@@ -142,6 +142,10 @@ describe("minified syntax", () => {
     expect(Math.max(...code.split(";").map(run => run.split("||").length))).toBe(200);
   });
 
+  test("only so many nested tests are joined", () => {
+    expect(minify(`function f(a) { ${Buffer.alloc(8 * 50, "if (a())")} throw a }`).match(/\bif\b/g)).toHaveLength(2);
+  });
+
   test("deeply nested branches do not become one expression", () => {
     const code = minify(`function f(a) { ${Buffer.alloc(15 * 70, "if (a()) { a();")} ${Buffer.alloc(70, "}")} }`);
     expect(code).toMatch(/\bif ?\(/);
@@ -3125,6 +3129,23 @@ describe("bundler", () => {
       run: { stdout: Object.values(cases).join("\n") },
     });
   }
+
+  itBundled("minify/InlinedValueThatPicksACallIsBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [
+          log => { const load = require, a = load("./x.cjs").a; a ? log("bundled") : log("run time"); },
+          log => { const load = require, a = load("./x.cjs").a; if (!a) log("run time"); else log("bundled"); },
+          async log => { let path = "./x.cjs"; const a = (await import(path)).a; a ? log("bundled") : log("run time"); },
+        ]) await f(console.log);
+      `,
+      "/x.cjs": `exports.a = true;`,
+    },
+    runtimeFiles: { "/x.cjs": `exports.a = false;` },
+    target: "bun",
+    minifySyntax: true,
+    run: { stdout: "bundled\nbundled\nbundled" },
+  });
 
   itBundled("minify/InlinedPathBehindNullCheck", {
     files: {

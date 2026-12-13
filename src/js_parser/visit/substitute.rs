@@ -5,6 +5,7 @@ use crate::p::P;
 use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
+use bun_ast::symbol::Kind;
 use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
 
@@ -68,7 +69,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         &mut self,
         mut stmt: Stmt,
         ref_: Ref,
-        decl: &mut G::Decl,
+        decl: &G::Decl,
         steps: &mut usize,
     ) -> bool {
         let replacement =
@@ -128,17 +129,6 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             && branch.test == Test::Variable(ref_)
         {
             branch.test = Test::of(replacement);
-        }
-
-        // The value would have been inlined under the operator, had the call not moved in front of that
-        if status != SUCCESS
-            && resolves
-            && self.options.bundle
-            && let Some(value) = &mut decl.value
-            && core::iter::successors(merged_call_arg(original, *expr), first_operand)
-                .any(|it| self.is_use_of(&it, ref_))
-        {
-            self.resolve_inlined_operand(value);
         }
         status == SUCCESS
     }
@@ -228,6 +218,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             *expr = resolved;
         }
         has_inlined
+    }
+
+    /// Only the uses that have been visited count.
+    pub(crate) fn starts_with_single_use_local(&self, expr: Expr) -> bool {
+        let first = core::iter::successors(Some(expr), first_operand).last();
+        let Some(id) = first.and_then(|it| it.data.e_identifier()) else {
+            return false;
+        };
+        (self.symbols.get(id.ref_.inner_index() as usize)).is_some_and(|symbol| {
+            matches!(symbol.kind, Kind::Constant | Kind::Other)
+                && symbol.use_count_estimate == 1
+                && (self.module_scope().members.get(symbol.original_name))
+                    .is_none_or(|it| !it.ref_.eql(id.ref_))
+        })
     }
 
     fn is_use_of(&self, expr: &Expr, ref_: Ref) -> bool {

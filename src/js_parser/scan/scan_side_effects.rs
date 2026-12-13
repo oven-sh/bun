@@ -33,6 +33,10 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
         (self.symbols.get(ref_.inner_index() as usize)).is_some_and(|it| it.is_only_arg())
     }
 
+    fn awaits_inlining(&self, expr: Expr) -> bool {
+        self.options.bundle && self.starts_with_single_use_local(expr)
+    }
+
     #[inline]
     fn can_be_removed_if_unused(&mut self, expr: &Expr) -> bool {
         self.can_skip_evaluating(expr)

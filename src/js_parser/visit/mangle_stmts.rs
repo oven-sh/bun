@@ -252,7 +252,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Ignore destructuring bindings since that's not the simple case.
         // Destructuring bindings could potentially execute side-effecting
         // code which would invalidate reordering.
-        let Some(last) = local.decls.last_mut() else {
+        let Some(last) = local.decls.last() else {
             return false;
         };
         let B::BIdentifier(binding) = last.binding.data else {
@@ -573,7 +573,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // "if (!a) return b; else return c;" => "if (a) return c; else return b;"
             (_, Some(other), Some(a)) => (test, yes, no) = (a, other, Some(yes)),
             // "if (a) if (b) return c;" => "if (a && b) return c;"
-            (StmtData::SIf(inner), None, _) if inner.no.is_none() => {
+            (StmtData::SIf(inner), None, _) if inner.no.is_none() && !is_long_chain(inner.test) => {
                 (test, yes) = (join_with_and(test, inner.test), inner.yes)
             }
             _ => {}
@@ -867,6 +867,12 @@ fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool
             ExprData::EFunction(_)
         )))
         .any(|it| it.data.e_identifier().is_some_and(|id| id.ref_.eql(ref_)))
+}
+
+/// Putting an operand in front of "a && b && c" copies all of it.
+fn is_long_chain(expr: Expr) -> bool {
+    let left = |&it: &Expr| Some(operands_of(it, OpCode::BinLogicalAnd)?.0);
+    core::iter::successors(Some(expr), left).nth(32).is_some()
 }
 
 /// "a(), b()"

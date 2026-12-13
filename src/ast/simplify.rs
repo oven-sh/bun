@@ -23,6 +23,10 @@ pub trait HelperContext<'a> {
         false
     }
     fn is_only_arg(&self, ref_: Ref) -> bool;
+    /// Whether `expr` starts with a variable whose value may yet be inlined there, and bundled as a result.
+    fn awaits_inlining(&self, _expr: Expr) -> bool {
+        false
+    }
     fn can_be_removed_if_unused(&mut self, expr: &Expr) -> bool;
     /// False leaves out the rules that only save bytes. `bun run` uses the others to remove dead code.
     fn should_mangle(&self) -> bool;
@@ -932,6 +936,7 @@ pub fn mangle_if_expr<'a>(
         // The test moves past the target
         && ctx.can_be_removed_if_unused(&test)
         && ctx.can_be_removed_if_unused(&y.target)
+        && !ctx.awaits_inlining(test)
     {
         let first = match (yes_arg.data, no_arg.data) {
             // "a ? b(...c) : b(...e)" => "b(...a ? c : e)"

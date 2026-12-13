@@ -1017,7 +1017,8 @@ static std::optional<WTF::String> emitSliceStreaming(
     unsigned clusterMark = 0; // resultMark() before the open cluster's first codepoint
     unsigned stylesSavedForCluster = std::numeric_limits<unsigned>::max(); // clusterMark whose pre-ANSI snapshot is in spec*
     auto checkClusterFit = [&]() { // `position` just passed `contentEnd`; `gs` still holds the cluster that did it
-        if (inSpecZone || position - gs.width() >= end) return;
+        if (position - gs.width() >= end) return;
+        ASSERT(!inSpecZone); // once the zone is open, every cluster starts at or past `end`
         inSpecZone = true;
         specZoneMark = clusterMark;
         if (stylesSavedForCluster != clusterMark) snapshotStyles();

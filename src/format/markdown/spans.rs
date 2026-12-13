@@ -54,8 +54,13 @@ fn is_whitespace_at(bytes: &[u8], index: usize) -> bool {
 }
 
 /// `tokenizeTrail`: true if the text at `index` is punctuation at the end of a link, which isn't part of it.
-fn is_trail(bytes: &[u8], mut index: usize) -> bool {
+/// `no_trail_before` is how far the last call that returned `false` has looked.
+fn is_trail(bytes: &[u8], mut index: usize, no_trail_before: &mut usize) -> bool {
+    if index < *no_trail_before {
+        return false;
+    }
     loop {
+        *no_trail_before = index;
         match bytes.get(index) {
             Some(
                 b'!' | b'"' | b'\'' | b')' | b'*' | b',' | b'.' | b':' | b';' | b'?' | b'_' | b'~',
@@ -87,11 +92,11 @@ fn is_trail(bytes: &[u8], mut index: usize) -> bool {
 /// `tokenizeDomain`: the end of the domain at `start`.
 fn parse_domain(bytes: &[u8], start: usize) -> Option<usize> {
     let (mut in_last, mut in_last_but_one, mut has_data) = (false, false, false);
-    let mut index = start;
+    let (mut index, mut no_trail_before) = (start, 0);
     loop {
         match bytes.get(index) {
             Some(&byte @ (b'.' | b'_')) => {
-                if is_trail(bytes, index) {
+                if is_trail(bytes, index, &mut no_trail_before) {
                     break;
                 }
                 match byte {
@@ -119,7 +124,7 @@ fn parse_domain(bytes: &[u8], start: usize) -> Option<usize> {
 /// `tokenizePath`: the end of the path at `start`.
 fn parse_path(bytes: &[u8], start: usize) -> usize {
     let (mut open, mut close) = (0, 0);
-    let mut index = start;
+    let (mut index, mut no_trail_before) = (start, 0);
     loop {
         match bytes.get(index) {
             Some(b'(') => {
@@ -134,7 +139,7 @@ fn parse_path(bytes: &[u8], start: usize) -> usize {
                 &byte @ (b'!' | b'"' | b'&' | b'\'' | b')' | b'*' | b',' | b'.' | b':' | b';'
                 | b'<' | b'?' | b']' | b'_' | b'~'),
             ) => {
-                if is_trail(bytes, index) {
+                if is_trail(bytes, index, &mut no_trail_before) {
                     return index;
                 }
                 close += usize::from(byte == b')');

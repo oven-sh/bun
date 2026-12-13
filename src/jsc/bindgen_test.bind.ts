@@ -456,6 +456,8 @@ export const TestBoundThis = b.class({
     /** Says how many times it was computed. */
     label: { getter: b.string, cache: true },
     plus: { args: { other: b.i32 }, returns: b.i32 },
+    /** What `passThis` passes. */
+    instance: { returns: b.any, passThis: true },
   },
 });
 

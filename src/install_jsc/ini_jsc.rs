@@ -195,7 +195,11 @@ pub(crate) fn parse(heap: &JsHeap<'_>, source: &[u8]) -> JsResult<JSValue> {
     let mut parser = Parser::init(&source, env);
     parser.parse(&arena)?;
 
-    match bun_js_parser_jsc::expr_to_js(&parser.out, global) {
+    let out = bun_ast::Expr {
+        loc: bun_ast::Loc::EMPTY,
+        data: bun_ast::ExprData::EObject(parser.out),
+    };
+    match bun_js_parser_jsc::expr_to_js(&out, global) {
         Ok(v) => Ok(v),
         Err(ToJSError::OutOfMemory) => Err(JsError::OutOfMemory),
         Err(ToJSError::JSError) => Err(JsError::Thrown),

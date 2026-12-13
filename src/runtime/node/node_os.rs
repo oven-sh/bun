@@ -202,7 +202,7 @@ mod _impl {
                 // CPU lines are formatted as `cpu0 user nice sys idle iowait irq softirq`
                 let mut toks = strings::tokenize_any(line, b" \t");
                 let cpu_name = toks.next();
-                if cpu_name.is_none() || !cpu_name.unwrap().starts_with(b"cpu") {
+                if !cpu_name.is_some_and(|name| name.starts_with(b"cpu")) {
                     break; // done with CPUs
                 }
 

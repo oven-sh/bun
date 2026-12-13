@@ -21,8 +21,15 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
 }
 
 function testCases(command: () => string[]) {
-  test.concurrent.each(cases.filter(name => !/stdout|stderr/.test(name)))("%s", async name => {
+  test.concurrent.each(cases.filter(name => !/stdout|stderr|^open stdin/.test(name)))("%s", async name => {
     expect(await run([...command(), name])).toEqual(silent);
+  });
+
+  test.concurrent.each(cases.filter(name => name.startsWith("open stdin")))("%s", async name => {
+    await using proc = Bun.spawn({ cmd: [...command(), name], env: bunEnv, stdin: "pipe", stderr: "pipe" });
+    proc.stdin.write("x");
+    await proc.stdin.flush();
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["", "", 0]);
   });
 
   test.concurrent("stdout outlives the thread that made it", async () => {
@@ -166,6 +173,51 @@ describe("bun --useJSThreads", () => {
       if (chunk.includes("<".charCodeAt(0))) proc.stdin.end();
     }
     expect([stdout.replace(/q+/g, "q"), stdout.length, await proc.exited]).toEqual(["q<>q", 4_000_002, 0]);
+  });
+
+  test.concurrent.skipIf(isWindows).each([
+    ["has ended", "", "close"],
+    ["ends without a turn", "postMessage(0); require('node:fs').readSync(0, Buffer.alloc(1));", "message"],
+  ])("queued output does not wait for a Worker that %s", async (_, beforeExit, event) => {
+    const source = `
+      const fs = require("node:fs");
+      const code = "process.stdout.write(Buffer.alloc(4_000_000, 'abcdefg')); ${beforeExit} process.exit()";
+      await require("node:events").once(new Worker(URL.createObjectURL(new Blob([code]))), "${event}");
+      setInterval(() => {}, 1e6);
+      fs.writeSync(2, "queued");`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", source],
+      env: bunEnv,
+      stdin: "pipe",
+      stderr: "pipe",
+      lazy: true,
+    });
+    expect(Buffer.from((await proc.stderr.getReader().read()).value!).toString()).toBe("queued");
+    let stdout = "";
+    for await (const chunk of proc.stdout) {
+      if (!stdout) proc.stdin.end();
+      if ((stdout += Buffer.from(chunk).toString()).length >= 4_000_000) break;
+    }
+    expect([stdout.replaceAll("abcdefg", ""), stdout.length]).toEqual(["abcd", 4_000_000]);
+  });
+
+  test.concurrent("a refused unref() of stdin leaves its reader alive", async () => {
+    const source = `
+      process.stdin.on("data", data => console.log(String(data)));
+      new Thread(() => require("node:assert").throws(() => process.stdin.unref(), ConcurrentAccessError)).join();
+      process.stdin.resume();
+      process.on("beforeExit", () => console.log("ended:", process.stdin.readableEnded));
+      setImmediate(() => console.error("ready"));`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", source],
+      env: bunEnv,
+      stdin: "pipe",
+      stderr: "pipe",
+    });
+    expect(Buffer.from((await proc.stderr.getReader().read()).value!).toString()).toBe("ready\n");
+    proc.stdin.write("input");
+    await proc.stdin.end();
+    expect([await proc.stdout.text(), await proc.exited]).toEqual(["input\nended: true\n", 0]);
   });
 
   test.concurrent("node:cluster is the main thread's", async () => {

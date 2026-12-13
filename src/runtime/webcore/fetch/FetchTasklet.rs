@@ -283,7 +283,7 @@ impl Default for HTTPRequestBody {
 }
 
 impl HTTPRequestBody {
-    /// The `Blob` of a body that `is_s3()` or `needs_to_read_file()`.
+    /// The `Blob` of a body that `is_s3()` or is a file.
     pub(crate) fn blob(&self) -> &Blob {
         match self {
             HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob)) => blob,
@@ -339,13 +339,6 @@ impl HTTPRequestBody {
             )));
         }
         Ok(HTTPRequestBody::AnyBlob(body_value.use_as_any_blob()))
-    }
-
-    pub(crate) fn needs_to_read_file(&self) -> bool {
-        match self {
-            HTTPRequestBody::AnyBlob(blob) => blob.needs_to_read_file(),
-            _ => false,
-        }
     }
 
     pub(crate) fn is_s3(&self) -> bool {

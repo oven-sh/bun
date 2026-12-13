@@ -263,6 +263,8 @@ Any thread can `import()` and `require()`. A module is evaluated once, and other
 
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
+Await an `import()` of a module that has an async `mock.module()` factory before other threads load it. While the factory is pending, another thread's `import()` of the module from the test file waits for it, unless a factory started that thread or the module was loaded earlier. Other ways to reach the module can give the original, in more cases with `--aot`. The test hangs if the factory awaits an import that waits for it, and can hang if the factory's thread waits for that import with `join()`.
+
 ### Give each thread a copy of a package
 
 Bundle the package into a function, and call the function once on each thread. Each call evaluates the package again, which costs time and memory.

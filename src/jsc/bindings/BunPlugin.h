@@ -111,6 +111,8 @@ public:
             WTF::BitVector compiledImportChain = {};
             // givenTheOriginal for compiled files that required the mocked file.
             WTF::Vector<uint32_t, 2> compiledRequirersGivenOriginal = {};
+            // The sequence numbers, ascending, of other threads' import() calls of the mocked module. Any thread may retry a held one.
+            WTF::Vector<uint32_t> compiledImportsOfOtherThreads = {};
         };
         // givenTheOriginal for compiled modules, by the specifier of the mock. They are evicted when the mock ends.
         WTF::HashMap<String, WTF::Vector<uint32_t, 2>> compiledModulesGivenOriginal = {};

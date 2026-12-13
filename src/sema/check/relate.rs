@@ -7130,10 +7130,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            TypeData::Template { .. } => {
-                let TypeData::Template { texts, types } = self.data(target) else {
-                    unreachable!()
-                };
+            TypeData::Template {
+                ref texts,
+                ref types,
+            } => {
                 if let TypeData::Template { texts: st, .. } = self.data(source) {
                     if relation == Relation::Comparable {
                         return Ternary::of(!self.templates_definitely_unrelated(st, texts));

@@ -600,30 +600,31 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if let Some(rest) = text.strip_prefix(crate::atom::SYMBOL_NAME_PREFIX) {
             // `property_name_of_type` produces this format.
-            let mut parts = rest.splitn(2, |&c| c == b'@');
-            let symbol = self.atoms().intern(parts.next().unwrap());
+            let (symbol, place) = match bun_core::strings::split_once_char(rest, b'@') {
+                Some((symbol, place)) => (symbol, Some(place)),
+                None => (rest, None),
+            };
+            let symbol = self.atoms().intern(symbol);
             let number = |b: &[u8]| {
                 std::str::from_utf8(b)
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
             };
-            let declaration = match parts
-                .next()
-                .map(|w| w.splitn(2, |&c| c == b'.').collect::<Vec<_>>())
-            {
-                Some(w) if w.len() == 2 => {
-                    let file = FileId(number(w[0])?);
-                    match w[1].strip_prefix(b"m") {
+            let place = place.and_then(|place| bun_core::strings::split_once_char(place, b'.'));
+            let declaration = match place {
+                Some((file, id)) => {
+                    let file = FileId(number(file)?);
+                    match id.strip_prefix(b"m") {
                         Some(member) => {
                             UniqueSymbolDeclaration::Member(file, MemberId(number(member)?))
                         }
                         None => UniqueSymbolDeclaration::Variable(Sym {
                             file,
-                            id: crate::bind::SymbolId(number(w[1])?),
+                            id: crate::bind::SymbolId(number(id)?),
                         }),
                     }
                 }
-                _ => UniqueSymbolDeclaration::SymbolConstructor,
+                None => UniqueSymbolDeclaration::SymbolConstructor,
             };
             return Some(self.intern(TypeData::UniqueSymbol {
                 symbol: declaration,
@@ -3802,9 +3803,10 @@ impl<'p, 's> Checker<'p, 's> {
         if types.contains(&TypeId::WILDCARD) {
             return TypeId::WILDCARD;
         }
-        let mut new_texts: Vec<Vec<u8>> = vec![self.atoms().bytes(texts[0]).to_vec()];
+        let mut new_texts: Vec<Vec<u8>> = Vec::new();
+        let mut last_text = self.atoms().bytes(texts[0]).to_vec();
         let mut new_types: Vec<TypeId> = Vec::new();
-        let mut text_length = new_texts[0].len();
+        let mut text_length = last_text.len();
         for (i, &ty) in types.iter().enumerate() {
             let literal: Option<Vec<u8>> = match *self.data(ty.plain()) {
                 TypeData::StringLit { value, .. }
@@ -3839,9 +3841,8 @@ impl<'p, 's> Checker<'p, 's> {
             match literal {
                 Some(text) => {
                     text_length += text.len();
-                    let last = new_texts.last_mut().unwrap();
-                    last.extend_from_slice(&text);
-                    last.extend_from_slice(next);
+                    last_text.extend_from_slice(&text);
+                    last_text.extend_from_slice(next);
                 }
                 None => {
                     if let TypeData::Template {
@@ -3849,22 +3850,20 @@ impl<'p, 's> Checker<'p, 's> {
                         types: inner_types,
                     } = self.data(ty)
                     {
-                        new_texts
-                            .last_mut()
-                            .unwrap()
-                            .extend_from_slice(self.atoms().bytes(inner_texts[0]));
+                        last_text.extend_from_slice(self.atoms().bytes(inner_texts[0]));
                         text_length += self.atoms().bytes(inner_texts[0]).len();
                         for (j, &t) in inner_types.iter().enumerate() {
                             new_types.push(t);
-                            new_texts.push(self.atoms().bytes(inner_texts[j + 1]).to_vec());
-                            text_length += self.atoms().bytes(inner_texts[j + 1]).len();
+                            let text = self.atoms().bytes(inner_texts[j + 1]);
+                            new_texts.push(std::mem::replace(&mut last_text, text.to_vec()));
+                            text_length += text.len();
                         }
-                        new_texts.last_mut().unwrap().extend_from_slice(next);
+                        last_text.extend_from_slice(next);
                     } else if self.is_generic_index_type(ty)
                         || self.is_pattern_literal_placeholder(ty)
                     {
                         new_types.push(ty);
-                        new_texts.push(next.to_vec());
+                        new_texts.push(std::mem::replace(&mut last_text, next.to_vec()));
                     } else {
                         // With anything else in it, like a symbol or an object, the result is just `string`.
                         return TypeId::STRING;
@@ -3878,6 +3877,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return TypeId::ERROR;
             }
         }
+        new_texts.push(last_text);
         for text in &mut new_texts {
             combine_surrogate_pairs(text);
         }

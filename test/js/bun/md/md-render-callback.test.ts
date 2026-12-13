@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 
 const Markdown = Bun.markdown;
@@ -542,6 +543,16 @@ describe("Bun.markdown buffer input", () => {
       },
     });
     expect(result).toBe(Markdown.render(source, {}));
+  });
+
+  test("the copy of a WebAssembly.Memory does not bring the next collection closer", () => {
+    const view = new Uint8Array(new WebAssembly.Memory({ initial: 32 }).buffer).fill(0x0a);
+    view.set(Buffer.from("# a"));
+    Bun.gc(true);
+    const before = heapStats().extraMemorySize;
+    let during: number | undefined;
+    Markdown.render(view, { heading: () => ((during = heapStats().extraMemorySize), "") });
+    expect(during! - before).toBeLessThan(view.length / 2);
   });
 
   // A pin prevents a detach but not a shrink, and `resize()` unmaps the trimmed pages.

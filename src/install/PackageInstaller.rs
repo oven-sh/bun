@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 use crate::resolvers::folder_resolver::is_whole_file_system;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::scoped::SetForScope;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
@@ -549,7 +550,7 @@ fn print_package_version<'a>(
     if let Ok(label) = bun_core::fmt::buf_print(buf, args) {
         return label;
     }
-    std::io::Write::write_fmt(spill, args).expect("formatting into a Vec is infallible");
+    spill.push_fmt(args);
     spill
 }
 
@@ -1125,18 +1126,18 @@ impl<'a> PackageInstaller<'a> {
         });
         let open = match kept {
             Some(open) => open,
-            None => {
-                if (tree_dir.as_ref()).is_none_or(|open| open.tree_id != tree_id) {
+            None => match tree_dir {
+                Some(open) if open.tree_id == tree_id => open,
+                _ => {
                     // Closes the other tree's first.
                     *tree_dir = None;
-                    *tree_dir = Some(TreeDir {
+                    tree_dir.insert(TreeDir {
                         tree_id,
                         dir: node_modules.make_and_open_dir(root_node_modules_folder, lockfile)?,
                         scope: Vec::new(),
-                    });
+                    })
                 }
-                tree_dir.as_mut().expect("opened above")
-            }
+            },
         };
 
         if let Some((scope, _)) = strings::split_once_char(alias, b'/')
@@ -1655,21 +1656,18 @@ impl<'a> PackageInstaller<'a> {
             b""
         };
 
-        let (patch_contents_hash, patch_name_and_version_hash, remove_patch) = 'brk: {
+        let (patch_hashes, remove_patch) = 'brk: {
             if self.manager().lockfile.patched_dependencies.count() == 0
                 && self.manager().patched_dependencies_to_remove.count() == 0
             {
-                break 'brk (None, None, false);
+                break 'brk (None, false);
             }
-            let mut name_and_version: Vec<u8> = Vec::new();
-            use std::io::Write;
-            write!(
-                &mut name_and_version,
+            let name_and_version = format!(
                 "{}@{}",
                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                 bstr::BStr::new(package_version),
             )
-            .expect("unreachable");
+            .into_bytes();
 
             let name_and_version_hash = bun_semver::string::Builder::string_hash(&name_and_version);
 
@@ -1679,7 +1677,7 @@ impl<'a> PackageInstaller<'a> {
                 .get(&name_and_version_hash)
             else {
                 let to_remove = &self.manager().patched_dependencies_to_remove;
-                break 'brk (None, None, to_remove.contains(&name_and_version_hash));
+                break 'brk (None, to_remove.contains(&name_and_version_hash));
             };
             let Some(patch_contents_hash) = patchdep.patchfile_hash() else {
                 if log_level != Options::LogLevel::Silent {
@@ -1691,12 +1689,9 @@ impl<'a> PackageInstaller<'a> {
                 }
                 return self.fail(is_pending_package_install, log_level);
             };
-            (
-                Some(patch_contents_hash),
-                Some(name_and_version_hash),
-                false,
-            )
+            (Some((patch_contents_hash, name_and_version_hash)), false)
         };
+        let (patch_contents_hash, patch_name_and_version_hash) = patch_hashes.unzip();
 
         // reshaped for borrowck — `PackageInstall` borrows several `self.*`
         // fields while subsequent code also accesses `self.manager` / `self.node_modules`
@@ -1981,13 +1976,13 @@ impl<'a> PackageInstaller<'a> {
 
             // above checks if unpatched package is in cache, if not null apply patch in temp directory, copy
             // into cache, then install into node_modules
-            if let Some(patch_contents_hash) = installer.patch.as_ref().map(|p| p.contents_hash) {
+            if let Some((patch_contents_hash, name_and_version_hash)) = patch_hashes {
                 if installer.patched_package_missing_from_cache(self.manager_mut(), package_id) {
                     let mut task = PatchTask::new_apply_patch_hash(
                         self.manager_mut(),
                         package_id,
                         patch_contents_hash,
-                        patch_name_and_version_hash.unwrap(),
+                        name_and_version_hash,
                     );
                     if let patch_install::Callback::Apply(apply) = &mut task.callback {
                         apply.install_context = Some(patch_install::InstallContext {

@@ -171,14 +171,39 @@ impl From<js_plugin::Suggested> for Suggestion {
     }
 }
 
-/// ESLint's `LintMessage`, and with [`LintMessage::suppressions`] its `SuppressedLintMessage`.
+/// What few messages have.
+#[derive(Clone, Debug, Default)]
+pub struct Extras {
+    /// [`Report::claims`](crate::context::Report::claims). See [`LintMessage::hide_claimed`].
+    pub claim: Option<crate::context::Claim>,
+    pub suggestions: Vec<Suggestion>,
+    pub suppressions: Vec<Suppression>,
+    /// The start and end that comments which disable rules see, if they differ from the position that's shown:
+    /// [`Report::comments_apply_at`](crate::context::Report::comments_apply_at). Only oxlint has such messages, and
+    /// it's only used with an oxlint config.
+    pub comments_apply_at: Option<((u32, u32), (u32, u32))>,
+}
+
+impl Extras {
+    /// For [`LintMessage::extras`].
+    pub fn boxed(self) -> Option<Box<Extras>> {
+        let is_empty = self.claim.is_none()
+            && self.suggestions.is_empty()
+            && self.suppressions.is_empty()
+            && self.comments_apply_at.is_none();
+        (!is_empty).then(|| Box::new(self))
+    }
+}
+
+/// ESLint's `LintMessage`, and with [`LintMessage::suppressions`] its `SuppressedLintMessage`. A run keeps all of them
+/// until it prints the report.
 #[derive(Clone, Debug)]
 pub struct LintMessage {
     /// `None` if it comes from the linter itself.
     pub rule_id: Option<RuleId>,
     /// Never [`Severity::Off`].
     pub severity: Severity,
-    pub message: Vec<u8>,
+    pub message: Cow<'static, [u8]>,
     /// `None` if it comes from the linter itself. Empty if it comes from a rule whose messages have no ids.
     pub message_id: Option<Cow<'static, str>>,
     /// 1-based. 0 in a fatal message means it has no position, and ESLint has neither `line` nor `column`. A JavaScript
@@ -190,15 +215,8 @@ pub struct LintMessage {
     pub end: Option<(u32, u32)>,
     /// The file isn't linted because of it.
     pub is_fatal: bool,
-    /// [`Report::claims`](crate::context::Report::claims). See [`LintMessage::hide_claimed`].
-    pub claim: Option<crate::context::Claim>,
     pub fix: Option<Fix>,
-    pub suggestions: Vec<Suggestion>,
-    pub suppressions: Vec<Suppression>,
-    /// The start and end that comments which disable rules see, if they differ from the position that's shown:
-    /// [`Report::comments_apply_at`](crate::context::Report::comments_apply_at). Only oxlint has such messages, and
-    /// it's only used with an oxlint config.
-    pub comments_apply_at: Option<((u32, u32), (u32, u32))>,
+    pub extras: Option<Box<Extras>>,
     pub not_numbers: NotNumbers,
     pub details: Option<Box<Details>>,
     /// [`Diagnostic::constant_help`](crate::context::Diagnostic::constant_help)
@@ -210,7 +228,37 @@ pub struct LintMessage {
     pub reported: u32,
 }
 
+// A field that few messages have goes in `Extras`.
+const _: () = assert!(size_of::<LintMessage>() <= 160);
+
 impl LintMessage {
+    pub fn suggestions(&self) -> &[Suggestion] {
+        self.extras.as_deref().map_or(&[], |it| &it.suggestions)
+    }
+
+    pub fn take_suggestions(&mut self) -> Vec<Suggestion> {
+        let extras = self.extras.as_deref_mut();
+        extras.map_or_else(Vec::new, |it| std::mem::take(&mut it.suggestions))
+    }
+
+    /// The fix, and those of the suggestions.
+    pub fn fixes_mut(&mut self) -> impl Iterator<Item = &mut Fix> {
+        let suggestions = self.extras.iter_mut().flat_map(|it| &mut it.suggestions);
+        self.fix.iter_mut().chain(suggestions.map(|it| &mut it.fix))
+    }
+
+    pub fn suppressions(&self) -> &[Suppression] {
+        self.extras.as_deref().map_or(&[], |it| &it.suppressions)
+    }
+
+    pub fn extras_mut(&mut self) -> &mut Extras {
+        self.extras.get_or_insert_default()
+    }
+
+    fn claim(&self) -> Option<crate::context::Claim> {
+        self.extras.as_deref()?.claim
+    }
+
     /// Removes from `messages` what a rule without types reports about a node that the typed rule of its
     /// [pair](crate::rule_set::Pairs) also reports. Its fix and suggestions move to the typed rule's report. Returns
     /// true if anything was removed.
@@ -221,7 +269,7 @@ impl LintMessage {
         let claims = messages
             .iter()
             .zip(0..)
-            .filter_map(|(it, at)| Some((it.claim?, at)));
+            .filter_map(|(it, at)| Some((it.claim()?, at)));
         let mut with_types: Vec<(crate::context::Claim, usize)> =
             claims.filter(|it| it.0.with_types).collect();
         if with_types.is_empty() {
@@ -230,7 +278,7 @@ impl LintMessage {
         with_types.shared_sort();
         let mut is_hidden = vec![false; messages.len()];
         for from in 0..messages.len() {
-            let Some(claim) = messages[from].claim.filter(|it| !it.with_types) else {
+            let Some(claim) = messages[from].claim().filter(|it| !it.with_types) else {
                 continue;
             };
             let Ok(found) = with_types.binary_search_by_key(&claim.with_types(), |it| it.0) else {
@@ -238,16 +286,12 @@ impl LintMessage {
             };
             is_hidden[from] = true;
             let fix = messages[from].fix.take();
-            let suggestions = std::mem::take(&mut messages[from].suggestions);
+            let suggestions = messages[from].take_suggestions();
             let typed_report = &mut messages[with_types[found].1];
             typed_report.fix = typed_report.fix.take().or(fix);
             for suggestion in suggestions {
-                if !typed_report
-                    .suggestions
-                    .iter()
-                    .any(|it| it.fix == suggestion.fix)
-                {
-                    typed_report.suggestions.push(suggestion);
+                if !(typed_report.suggestions().iter()).any(|it| it.fix == suggestion.fix) {
+                    typed_report.extras_mut().suggestions.push(suggestion);
                 }
             }
         }
@@ -308,17 +352,14 @@ impl Default for LintMessage {
         LintMessage {
             rule_id: None,
             severity: Severity::Error,
-            message: Vec::new(),
+            message: Cow::Borrowed(b""),
             message_id: None,
             line: 0,
             column: 0,
             end: None,
             is_fatal: false,
-            claim: None,
             fix: None,
-            suggestions: Vec::new(),
-            suppressions: Vec::new(),
-            comments_apply_at: None,
+            extras: None,
             not_numbers: NotNumbers::default(),
             details: None,
             constant_help: None,
@@ -362,17 +403,14 @@ impl<'a> Locator<'a> {
         LintMessage {
             rule_id,
             severity,
-            message,
+            message: message.into(),
             message_id: None,
             line,
             column,
             end: Some(self.position(span.end)),
             is_fatal: false,
-            claim: None,
             fix: None,
-            suggestions: Vec::new(),
-            suppressions: Vec::new(),
-            comments_apply_at: None,
+            extras: None,
             not_numbers: NotNumbers::default(),
             details: None,
             constant_help: None,
@@ -664,9 +702,9 @@ impl LintMessage {
             out.extend_from_slice(b",\"fix\":");
             write_fix(out, fix, offsets);
         }
-        if !self.suggestions.is_empty() {
+        if !self.suggestions().is_empty() {
             out.extend_from_slice(b",\"suggestions\":[");
-            for (i, suggestion) in self.suggestions.iter().enumerate() {
+            for (i, suggestion) in self.suggestions().iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
                 }
@@ -691,9 +729,9 @@ impl LintMessage {
             }
             out.push(b']');
         }
-        if !self.suppressions.is_empty() {
+        if !self.suppressions().is_empty() {
             out.extend_from_slice(b",\"suppressions\":[");
-            for (i, suppression) in self.suppressions.iter().enumerate() {
+            for (i, suppression) in self.suppressions().iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
                 }

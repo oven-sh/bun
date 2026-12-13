@@ -697,7 +697,7 @@ impl Parser<'_> {
                         &mut container
                     };
                     task_container.task_mark = Some(self.text[(tmp + 1) as usize]);
-                    off = OFF::try_from(tmp + 3).expect("int cast");
+                    off = tmp + 3;
                     while off < self.size && helpers::is_blank(self.text[off as usize]) {
                         off += 1;
                     }

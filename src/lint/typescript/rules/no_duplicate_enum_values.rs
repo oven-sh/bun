@@ -1,6 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::utils::text::number_to_string;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 /// Disallow duplicate enum member values.
@@ -108,11 +108,12 @@ impl Rule for NoDuplicateEnumValues {
             return check_as_oxlint(declaration, cx);
         }
         let mut seen: SmallVec<[(bool, u64); 8]> = SmallVec::new();
+        let mut listed = FxHashSet::default();
         for member in declaration.members() {
             let Some(value) = member.init().and_then(member_value) else {
                 continue;
             };
-            if !seen.contains(&value.key()) {
+            if !utils::is_listed(&seen, &mut listed, value.key()) {
                 seen.push(value.key());
                 continue;
             }

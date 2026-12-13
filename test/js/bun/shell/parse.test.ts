@@ -1096,4 +1096,27 @@ describe("parse shell invalid input", () => {
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
   });
+
+  test("printing a long chain of && throws a RangeError", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { parse } = require("bun:internal-for-testing").shellInternals;
+        try {
+          parse\`\${{ raw: Buffer.alloc(200_000 * 5, "a && ").toString() + "a" }}\`;
+          console.log("printed");
+        } catch (e) {
+          console.log(e.name);
+        }
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "RangeError\n", stderr: "", exitCode: 0 });
+  });
 });

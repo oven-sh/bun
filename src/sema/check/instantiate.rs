@@ -984,7 +984,10 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> (TypeId, MapperId) {
         let (from, middle, to) = self.type_parameters_in(t);
         if from == middle {
-            return (t, MapperId::IDENTITY);
+            // tsgo's mapper maps nothing in `t`, and `instantiateType` still gets to what has
+            // `ObjectFlags::HAS_OTHER_INSTANTIATION`.
+            let mapper = self.mapper_of_context_not_mentioned_in(t);
+            return (self.instantiate(t, mapper), MapperId::IDENTITY);
         }
         let pool = &self.type_parameters_in.pool;
         let mentioned = &pool[from as usize..middle as usize];
@@ -1002,7 +1005,10 @@ impl<'p, 's> Checker<'p, 's> {
         if pairs.is_empty() {
             let instantiated = match self.data(t) {
                 TypeData::Cond { .. } => self.non_distributed_conditional_type(t),
-                _ => t,
+                _ => {
+                    let mapper = self.mapper_of_context_not_mentioned_in(t);
+                    self.instantiate(t, mapper)
+                }
             };
             return (instantiated, MapperId::IDENTITY);
         }
@@ -1872,9 +1878,14 @@ impl<'p, 's> Checker<'p, 's> {
                             crate::bind::FnOwner::Type(node)
                                 if self.resolves_names_at_first_instantiation(file, node) =>
                             {
-                                self.instantiate_below_import_type_arguments(
+                                let new = self.instantiate_below_import_type_arguments(
                                     file, node, *own, mapper,
-                                )
+                                );
+                                // Its key alone isn't the declared type (`provenance_of_node`).
+                                if *own == MapperId::IDENTITY && new == *own {
+                                    return ty;
+                                }
+                                new
                             }
                             _ => self.map_mapper(*own, mapper),
                         }

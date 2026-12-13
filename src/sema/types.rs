@@ -1761,7 +1761,9 @@ bitflags::bitflags! {
         /// has another type. The same goes for a conditional type that stores an alias, because
         /// `getConditionalTypeInstantiation` looks it up under the key without one, for a conditional
         /// type with `TypeData::Cond::tail_of`, and for a union with
-        /// `Provenance::has_other_instantiation`.
+        /// `Provenance::has_other_instantiation`. Instantiation doesn't change a type literal, a
+        /// function type or a mapped type with `Provenance::has_other_instantiation`, but the first
+        /// one resolves names in it (`Checker::instantiate_below_import_type_arguments`).
         const HAS_OTHER_INSTANTIATION = 256;
         /// An intersection of object types that are each their own apparent type. That covers every object type except
         /// a mapped type with type variables, which `getResolvedApparentTypeOfMappedType` may replace. They don't all
@@ -1796,7 +1798,8 @@ pub struct Provenance<'s> {
     /// return it unchanged, because it doesn't compare any alias with `alias`, and `getUnionTypeEx`
     /// of the one type is that type. Also for a union or an intersection with a constituent that has
     /// `ObjectFlags::HAS_OTHER_INSTANTIATION`, if `alias` has no type arguments and isn't declared at
-    /// the top level of a file (`isNonGenericTopLevelType`).
+    /// the top level of a file (`isNonGenericTopLevelType`). Also for a type below the type arguments
+    /// of an import type that references none of the type parameters in scope.
     pub has_other_instantiation: bool,
 }
 
@@ -2170,8 +2173,8 @@ impl FirstRequest {
 pub struct TypeRecord<'s> {
     created: OwnedTypeKey<'s>,
     /// A union or an intersection without type variables whose alias type arguments could contain
-    /// some: `type Brand<T> = number & {}`. `instantiateTypeWithAlias` instantiates it, and
-    /// `couldContainTypeVariables` is false for it.
+    /// some, or have `ObjectFlags::HAS_OTHER_INSTANTIATION`: `type Brand<T> = number & {}`.
+    /// `instantiateTypeWithAlias` instantiates it, and `couldContainTypeVariables` is false for it.
     has_type_variables_in_alias_only: bool,
     /// See `Types::mark_from_type_node`.
     is_from_type_node: AtomicBool,
@@ -4591,7 +4594,15 @@ impl<'p, 's> Types<'p, 's> {
         if has_type_variables_in_alias && !is_union_or_intersection {
             flags |= ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES;
         }
+        let mut has_other_instantiation_in_alias = false;
         if let Some(provenance) = created.1.as_deref() {
+            // `couldContainTypeVariables` holds for a type argument with the flag, as `instantiateTypeWithAlias` asks.
+            if let Some((_, type_arguments)) = &provenance.alias {
+                has_other_instantiation_in_alias = type_arguments.iter().any(|&t| {
+                    self.object_flags(t)
+                        .contains(ObjectFlags::HAS_OTHER_INSTANTIATION)
+                });
+            }
             // `instantiateTypeWorker` instantiates a union through its origin.
             if let UnionOrigin::Union(types) | UnionOrigin::Intersection(types) = &provenance.origin
             {
@@ -4612,7 +4623,10 @@ impl<'p, 's> Types<'p, 's> {
             {
                 flags.remove(ObjectFlags::HAS_OTHER_INSTANTIATION);
             }
-            if provenance.has_other_instantiation {
+            // `getObjectTypeInstantiation` instantiates the alias type arguments of any other target.
+            if provenance.has_other_instantiation
+                || has_other_instantiation_in_alias && !is_union_or_intersection
+            {
                 flags |= ObjectFlags::HAS_OTHER_INSTANTIATION;
             }
             if provenance.alias.is_some() && matches!(data, TypeData::Cond { .. }) {
@@ -4645,7 +4659,8 @@ impl<'p, 's> Types<'p, 's> {
                 u8::from(first_request.has(FirstRequest::NO_CONSTRAINED_TYPE_VARIABLE))
             };
         let record = TypeRecord {
-            has_type_variables_in_alias_only: has_type_variables_in_alias
+            has_type_variables_in_alias_only: (has_type_variables_in_alias
+                || has_other_instantiation_in_alias)
                 && is_union_or_intersection
                 && !flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES),
             is_from_type_node: AtomicBool::new(first_request.has(FirstRequest::FROM_TYPE_NODE)),

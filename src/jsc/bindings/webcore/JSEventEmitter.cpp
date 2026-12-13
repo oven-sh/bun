@@ -348,7 +348,7 @@ static inline JSC::EncodedJSValue jsEventEmitterPrototypeFunction_emitBody(JSC::
     }
     bool fired = impl.emitForBindings(eventType, args);
     // This also throws a termination that is only requested.
-    if (JSC::threadsEnabled()) [[unlikely]]
+    if (JSC::threadsEnabled() && EventEmitter::passesTerminationOn(vm)) [[unlikely]]
         RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(jsBoolean(fired)));
 }

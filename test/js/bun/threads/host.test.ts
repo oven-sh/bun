@@ -539,20 +539,38 @@ describe.each([
     }
   }
 
-  for (const [event, emit] of [
-    ["x", `process.emit("x")`],
-    ["newListener", `process.on("x", fail)`],
-    ["uncaughtException", "reportError(1)"],
+  for (const [event, start] of [
+    ["uncaughtException", "process.nextTick(fail)"],
+    ["unhandledRejection", "Promise.resolve().then(fail)"],
   ]) {
     prints(
-      `process.exit() in a thread while the main thread is in a listener of process: ${event}`,
+      `a thread's process.exit(0) while the main thread emits in a handler of ${event} does not hide its code`,
       `${logsExit}
-       new Thread(() => (isReady.wait(), process.exit(3)));
-       process.on("${event}", () => (isReady.open(), gate().wait()));
-       ${emit};
-       process.exitCode = 0;`,
-      ["exit 3"],
-      { env, exitCode: 3 },
+       new Thread(() => (isReady.wait(), process.exit(0)));
+       process.on("cleanup", () => (isReady.open(), gate().wait()));
+       process.on("${event}", () => (process.emit("cleanup"), process.exit(1)));
+       ${start};`,
+      ["exit 0"],
+      // Not compiled, where the exit that is under way wins.
+      { env: { ...env }, exitCode: 1 },
+    );
+  }
+
+  for (const [cause, start] of Object.entries({
+    "a tick": "process.nextTick(fail)",
+    "a microtask": "queueMicrotask(fail)",
+    "a timer": "setTimeout(fail)",
+    "a listener": `process.on("x", fail).emit("x")`,
+    "reportError()": "try { fail(); } catch (error) { reportError(error); }",
+  })) {
+    check(
+      `a thread's process.exit(0) while the main thread monitors the error of ${cause} fails the process`,
+      `${logsExit}
+       new Thread(() => (isReady.wait(), process.exit(0)));
+       process.on("uncaughtExceptionMonitor", () => (isReady.open(), gate().wait()));
+       ${start};`,
+      failed(["exit 0"]),
+      { env },
     );
   }
 
@@ -767,6 +785,16 @@ describe("Workers", () => {
       1,
     ],
     ["process.exit() of a thread while the Worker is", "new Thread(() => (entered.wait(), exit())); emit(block)", 9],
+    [
+      "process.exit() of a thread while the Worker's on() is",
+      `new Thread(() => (entered.wait(), exit())); process.on("newListener", block).on("x", exit); wentOn[0] = 1`,
+      9,
+    ],
+    [
+      "process.exit() of a thread while the Worker's reportError() is",
+      `new Thread(() => (entered.wait(), exit())); process.on("uncaughtException", block); reportError(1); wentOn[0] = 1`,
+      9,
+    ],
     ["process.exit() of a thread that is", "new Thread(emit, exit)", 9],
   ]) {
     prints(

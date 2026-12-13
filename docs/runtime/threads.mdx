@@ -262,7 +262,11 @@ A top-level `await` usually needs the event loop of the thread that began it. If
 
 An `import()` settles on the thread that called it, so it can't settle while that thread is blocked. If the main thread calls `join()` or `Atomics.wait()` for a thread that needs one of its pending imports, neither can continue, and the program can hang without an error. `await` the import before you block, or use `asyncJoin()`.
 
-In a compiled program, two things about `import()` change on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. And an import of a CommonJS file that threw can reject with the same error instead of running the file again.
+During a `require()` of an ES module, a CommonJS file can throw, have its error caught, and then be imported. Once the first `Thread` has started, that import runs the file again. Before that, it gets a module without exports.
+
+In a compiled program, `import()` changes on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. An import of a CommonJS file that threw can reject with the same error instead of running the file again, and `module.id` and `module.parent` can differ around such a file.
+
+Cycles that mix ES modules and CommonJS are an exception in a compiled program. If a CommonJS file can `require()` or `import()` an ES module that imports it, and several threads import those modules at once, the code after `await import()` can continue on the thread that finished the load, as it does after any other promise. That includes the code of the main thread. Such an import can also reject with the `Deadlock` error while another importer is in `join()`. Each module is still evaluated once. To avoid both, import such modules before you start the threads.
 
 ### Give each thread a copy of a package
 

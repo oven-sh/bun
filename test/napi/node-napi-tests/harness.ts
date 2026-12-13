@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "bun";
-import { existsSync, renameSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, statSync, symlinkSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -246,6 +246,17 @@ export async function buildWithNodeGyp(dir: string) {
   if (exitCode !== 0) {
     throw new Error(`node-gyp build in ${dir} failed:\n${printed}`);
   }
+}
+
+// For the other tests that run node-gyp, which then download no headers.
+export function linkWindowsImageCache(localAppData: string) {
+  const headers = join(windowsImageCache, NODE_HEADERS_VERSION);
+  const link = join(localAppData, "node-gyp", "Cache", NODE_HEADERS_VERSION);
+  if (existsSync(headers) && !existsSync(link)) {
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(headers, link, "junction");
+  }
+  return link;
 }
 
 async function parseBindingGyp(dir: string): Promise<GypTarget[] | null> {

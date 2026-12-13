@@ -91,13 +91,10 @@ pub(crate) fn write_alt_svc(server: Option<AnyServer>, resp: AnyResponse) {
 enum Serve {
     /// The response is finished.
     Done,
-    /// Hand the fd to a `FileResponseStream`.
-    Stream {
-        file_type: FileType,
-        pollable: bool,
-        offset: u64,
-        length: Option<u64>,
-    },
+    /// Stream these bytes of a file.
+    File { offset: u64, length: u64 },
+    /// Stream a pipe or a socket, which has no length.
+    UntilEof(FileType),
 }
 
 impl FileRoute {
@@ -263,28 +260,23 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        match route.serve(fd.get(), path, &req, resp, method, &mut span) {
-            Serve::Done => {}
-            Serve::Stream {
-                file_type,
-                pollable,
-                offset,
-                length,
-            } => {
-                let server = route.server.get().unwrap();
-                FileResponseStream::start(FileResponseStreamOptions {
-                    fd,
-                    // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
-                    resp: unsafe { StoredResponse::new(resp) },
-                    vm: bun_ptr::BackRef::new(server.vm()),
-                    file_type,
-                    pollable,
-                    offset,
-                    length,
-                    owner: StreamOwner::FileRoute(route, span),
-                });
-            }
-        }
+        let served = route.serve(fd.get(), path, &req, resp, method, &mut span);
+        let (file_type, offset, length) = match served {
+            Serve::Done => return,
+            Serve::File { offset, length } => (FileType::File, offset, Some(length)),
+            Serve::UntilEof(file_type) => (file_type, 0, None),
+        };
+        let server = route.server.get().unwrap();
+        FileResponseStream::start(FileResponseStreamOptions {
+            fd,
+            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+            resp: unsafe { StoredResponse::new(resp) },
+            vm: bun_ptr::BackRef::new(server.vm()),
+            file_type,
+            offset,
+            length,
+            owner: StreamOwner::FileRoute(route, span),
+        });
     }
 
     fn serve(
@@ -296,11 +288,11 @@ impl FileRoute {
         method: Method,
         span: &mut AnsweredRequest,
     ) -> Serve {
-        let (can_serve_file, offset, size, file_type, pollable) = 'brk: {
+        let (can_serve_file, offset, size, file_type) = 'brk: {
             let stat = match bun_sys::fstat(fd) {
                 Ok(s) => s,
                 // file_type is never read because can_serve_file == false
-                Err(_) => break 'brk (false, 0, 0, FileType::File, false),
+                Err(_) => break 'brk (false, 0, 0, FileType::File),
             };
 
             let stat_size: u64 = u64::try_from(stat.st_size.max(0)).expect("int cast");
@@ -309,7 +301,7 @@ impl FileRoute {
 
             let mode = stat.st_mode as bun_sys::Mode;
             if bun_sys::S::ISDIR(mode) {
-                break 'brk (false, 0, 0, FileType::File, false);
+                break 'brk (false, 0, 0, FileType::File);
             }
 
             // `Cell::take` → mutate → `set`: single-threaded event loop, no
@@ -319,14 +311,14 @@ impl FileRoute {
             self.stat_hash.set(sh);
 
             if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
-                break 'brk (true, offset, size, FileType::Pipe, true);
+                break 'brk (true, offset, size, FileType::Pipe);
             }
 
             if bun_sys::S::ISSOCK(mode) {
-                break 'brk (true, offset, size, FileType::Socket, true);
+                break 'brk (true, offset, size, FileType::Socket);
             }
 
-            break 'brk (true, offset, size, FileType::File, false);
+            break 'brk (true, offset, size, FileType::File);
         };
 
         if !can_serve_file {
@@ -387,28 +379,28 @@ impl FileRoute {
             return Serve::Done;
         }
 
-        // `None` (read to EOF) is only for pipes and sockets; a file's body is its Content-Length.
-        let (body_offset, body_len): (u64, Option<u64>) = match range {
+        let body = match range {
             RangeRequest::Result::Satisfiable { .. } => {
-                let (start, len) = write_content_range(resp, range, size).unwrap();
-                (offset + start, Some(len))
+                let (start, length) = write_content_range(resp, range, size).unwrap();
+                Serve::File {
+                    offset: offset + start,
+                    length,
+                }
             }
             RangeRequest::Result::Unsatisfiable => {
                 write_content_range(resp, range, size);
                 resp.end(b"", resp.should_close_connection());
                 return Serve::Done;
             }
-            RangeRequest::Result::None => {
-                if file_type == FileType::File {
-                    (offset, Some(size))
-                } else {
-                    (0, None)
-                }
-            }
+            RangeRequest::Result::None if file_type == FileType::File => Serve::File {
+                offset,
+                length: size,
+            },
+            RangeRequest::Result::None => Serve::UntilEof(file_type),
         };
 
-        if let Some(len) = body_len {
-            resp.write_header_int(b"content-length", len);
+        if let Serve::File { length, .. } = body {
+            resp.write_header_int(b"content-length", length);
         }
 
         if method == Method::HEAD {
@@ -416,17 +408,12 @@ impl FileRoute {
             return Serve::Done;
         }
 
-        if body_len == Some(0) {
+        if let Serve::File { length: 0, .. } = body {
             resp.end(b"", resp.should_close_connection());
             return Serve::Done;
         }
 
-        Serve::Stream {
-            file_type,
-            pollable,
-            offset: body_offset,
-            length: body_len,
-        }
+        body
     }
 }
 

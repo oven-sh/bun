@@ -2450,7 +2450,6 @@ impl FetchTasklet {
             return;
         };
         sink.ended.set(true);
-        sink.done.set(true);
         let is_native = matches!(
             sink.source.get(),
             SourceHandle::ByteStream(_) | SourceHandle::FileReader(_)
@@ -2477,7 +2476,6 @@ impl FetchTasklet {
             return None;
         }
         sink.ended.set(true);
-        sink.done.set(true);
         sink.source.take().detach(&self.global_this);
         sink.task.take()
     }

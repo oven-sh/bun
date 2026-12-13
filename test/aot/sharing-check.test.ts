@@ -3,7 +3,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
-import { slot, spawned, withoutCrashReport } from "./harness/commands";
+import { slot, spawned, withoutCoreDump, withoutCrashReport } from "./harness/commands";
 import { describe, test } from "./supported";
 
 async function check(...lines: string[]) {
@@ -11,7 +11,7 @@ async function check(...lines: string[]) {
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
   const flag = "--aot-testing=CheckSharingAtRunTime,ReportNoAccessAsShared";
   expect(await spawn(bunExe(), "compile", "main.mjs", flag, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
-  const { stderr, exitCode } = await spawn(join(String(dir), "main.exe"));
+  const { stderr, exitCode } = await spawn(...withoutCoreDump([join(String(dir), "main.exe")]));
   const failure = /sharing check failed: (.*)/.exec(stderr)?.[1];
   expect(exitCode === 0).toBe(!failure);
   return failure?.replace(/ compiled for one thread at \S*main.mjs:(\d+):\d+/g, " in line $1");
@@ -51,4 +51,83 @@ describe.concurrent("the check of sharing", () => {
       ),
     ).toBeUndefined();
   });
+});
+
+// AssumeMainSideStaysOnMainThread stands for an analysis that misses the way by which the code gets to a thread.
+describe.concurrent("code for the main thread does not run on another", () => {
+  const ran = `console.log("ran on", Thread.current.id)`;
+  const pending = `const { promise, resolve, reject } = Promise.withResolvers();`;
+  const imports = (name: string) => `await new Thread(() => import("./${name}")).asyncJoin();`;
+  const cases: Record<string, [stopsIn: string, main: string, others?: Record<string, string>]> = {
+    "a module": ["late.mjs", imports("late.mjs"), { "late.mjs": ran }],
+    "a module that awaits": ["late.mjs", imports("late.mjs"), { "late.mjs": `${ran}; await null;` }],
+    "a CommonJS file": ["late.cjs", `new Thread(() => require("./late.cjs")).join();`, { "late.cjs": ran }],
+    "a module behind an await": [
+      "main.mjs",
+      `${pending} setTimeout(() => new Thread(() => resolve())); await promise; ${ran};`,
+    ],
+    "a function behind an await": [
+      "late",
+      `${pending} async function late() { await promise; ${ran}; } late(); new Thread(() => resolve()).join();`,
+    ],
+    "the handler of an await": [
+      "late",
+      `${pending} async function late() { try { await promise; } catch { ${ran}; } } late(); new Thread(() => reject()).join();`,
+    ],
+    "an async generator behind an await": [
+      "late",
+      `${pending} async function* late() { await promise; ${ran}; } late().next(); new Thread(() => resolve()).join();`,
+    ],
+    "an async generator at its first step": [
+      "late",
+      `async function* late() { ${ran}; yield 1; } const it = late(); new Thread(() => void it.next()).join();`,
+    ],
+    "a listener that may use its rest parameter": [
+      "late",
+      `process.on("it", function late(a, ...rest) { ${ran}; if (a) console.log(rest); }); new Thread(() => process.emit("it")).join();`,
+    ],
+    "a listener whose parameters are not as declared": [
+      "late",
+      `import { late } from "./late.ts"; process.on("it", late); new Thread(() => process.emit("it", 1, null)).join();`,
+      {
+        "late.ts": `export function late(a: number, b: number) { ${ran}; let s = 0; for (let i = 0; i < a; i++) s += a * b + i; return s; }`,
+      },
+    ],
+    "a reaction": ["late", `${pending} promise.then(function late() { ${ran}; }); new Thread(() => resolve()).join();`],
+    "a listener": [
+      "late",
+      `process.on("it", function late() { ${ran}; }); new Thread(() => process.emit("it")).join();`,
+    ],
+  };
+
+  async function run(name: string, ...switches: string[]) {
+    const [, main, others] = cases[name];
+    using dir = tempDir("main-thread-check", { "main.mjs": main, ...others });
+    const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
+    const flags = switches.length ? [`--aot-testing=${switches}`] : [];
+    expect(await spawn(bunExe(), "compile", "main.mjs", ...flags, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
+    return await spawn(...withoutCoreDump([join(String(dir), "main.exe")]));
+  }
+
+  async function expectStop(name: string, ...switches: string[]) {
+    const { stdout, stderr, exitCode } = await run(name, "AssumeMainSideStaysOnMainThread", ...switches);
+    expect(stdout).toBe("");
+    expect(/main-thread check failed in (.*)/.exec(stderr)?.[1]).toContain(cases[name][0]);
+    expect(stderr).toContain("Build with --aot-testing=ShareEverything to work around it");
+    expect(exitCode).not.toBe(0);
+  }
+
+  test.each(Object.keys(cases))("%s", async name => {
+    await expectStop(name);
+    expect(await run(name)).toMatchObject({ stdout: "ran on 1\n", stderr: "", exitCode: 0 });
+  });
+
+  test("unless it is built as the message says", async () => {
+    const result = await run("a module", "AssumeMainSideStaysOnMainThread", "ShareEverything");
+    expect(result).toMatchObject({ stdout: "ran on 1\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(["a module", "a listener"])("%s that is written straight", name =>
+    expectStop(name, "ForceStraightCompilation"),
+  );
 });

@@ -2,6 +2,7 @@
 // proof-checks: what the compiler has proven about a value is tested where the value arrives, and no cell lives in a frame or is given back for reuse.
 // How an element is reached is such a proof too: each access reads where the storage is, how long it is and what its indexing type is, and crashes if the compiler expected otherwise.
 // bounds-checks: the compiler tells no access that its index is in bounds. Each access tests its index in place, against the length that it reads there.
+// memory-safety: each access has a guard that only a second prover may remove, whatever the optimizer has concluded.
 // Each name is tested against a fault that an --aot-testing switch injects into the compiler. With the name, the process crashes at the fault and says so.
 // Without the name nothing crashes, except at what every build checks: no build trusts unchecked what comes out of code that the compiler does not see.
 import { expect } from "bun:test";
@@ -496,6 +497,158 @@ async function countsOf(source: string, flags: string[]) {
   ) as Record<(typeof names)[number], number>;
 }
 
+describe.concurrent("--aot-harden=memory-safety", () => {
+  const harden = "--aot-harden=memory-safety";
+  // A debug build prints its backtrace to stdout.
+  const outputOfProgram = /^\d/;
+  // hide() keeps a value from the compiler.
+  const hidden = `const hide = <T>(value: T): T => [value, 0][JSON.parse("0")] as T;\n`;
+  const faults: [name: string, fault: string, source: string, right: string, stop: string][] = [
+    [
+      "a store past the end of a typed array",
+      falseBound,
+      `const buffer = new ArrayBuffer(64);
+const view = new Int32Array(buffer, 0, 4);
+const neighbor = new Int32Array(buffer, 16, 4);
+function put(view: Int32Array, at: number) { view[at & 7] = 1234; }
+for (let i = 0; i < 5; i++) put(view, hide(i));
+console.log(neighbor[0]);`,
+      "0\n",
+      "an index is outside its typed array",
+    ],
+    [
+      "a read past the end of a typed array that tracks its buffer",
+      falseBound,
+      `const buffer = new ArrayBuffer(16, { maxByteLength: 64 });
+const view = new Int32Array(buffer, 8);
+buffer.resize(24);
+function get(view: Int32Array, at: number) { return view[at & 7]; }
+let found = "";
+for (let i = 0; i < 5; i++) found += get(view, hide(i)) + ";";
+console.log(found);`,
+      "0;0;0;0;undefined;\n",
+      "an index is outside its typed array",
+    ],
+    [
+      "a read past the capacity of an array",
+      falseBound,
+      `const lists: number[][] = [];
+for (let i = 0; i < 64; i++) lists.push([i + 0.5, i + 0.5, i + 0.5]);
+function count(list: number[], end: number) {
+  let found = 0;
+  for (let i = 0; i < end; i++) if (list[i & 31]! > 0.25) found++;
+  return found;
+}
+console.log(count(lists[8]!, hide(32)));`,
+      "3\n",
+      "an index is outside its array",
+    ],
+    [
+      "a number stored into the wrong kind of storage",
+      "--aot-testing=SkipStorageChecks",
+      `function fill(list: number[], end: number) { for (let i = 0; i < end; i++) list[i] = i + 0.5; }
+const lists = JSON.parse('[[1.5, 2.5], ["a", "b"]]');
+for (const list of lists) hide(fill)(list, 2);
+console.log(lists.join());`,
+      "0.5,1.5,0.5,1.5\n",
+      "an array does not hold the kind of elements that it is accessed for",
+    ],
+    [
+      "a string stored between the length and the capacity",
+      falseBound,
+      `const list: string[] = [];
+for (let i = 0; i < 8; i++) list.push("s" + i);
+list.length = 3;
+function fill(end: number) { for (let i = 0; i < end; i++) list[i & 7] = "t" + i; }
+fill(Number(hide(4)));
+console.log(list.length);`,
+      "4\n",
+      "an index is outside its array",
+    ],
+    [
+      "a field read with the layout of another class",
+      "--aot-testing=SkipUnrolledShapeChecks",
+      `class Square { constructor(public side: number) {} area() { return this.side * this.side; } }
+class Disk { constructor(public radius: number) {} area() { return 3 * this.radius * this.radius; } }
+function total(n: number) {
+  const shapes = [new Square(2), new Disk(1), new Square(3)];
+  let sum = 0;
+  for (let k = 0; k < n; k++) sum += shapes[k % 3].area();
+  return sum;
+}
+let sum = 0;
+for (let i = 0; i < 6; i++) sum += total(i * 6);
+console.log(sum);`,
+      "480\n",
+      "an object does not have the layout that it is accessed with",
+    ],
+  ];
+
+  async function buildAndRun(source: string, flags: string[]) {
+    using folder = tempDir("aot-harden", { "program.ts": hidden + source });
+    await build(String(folder), flags);
+    return await runBuilt(String(folder));
+  }
+
+  test.each(faults)(
+    "stops %s",
+    async (_, fault, source, right, stop) => {
+      const [unguarded, guarded, sound] = await Promise.all([
+        buildAndRun(source, [fault]),
+        buildAndRun(source, [fault, harden]),
+        buildAndRun(source, [harden, "--aot-check=ProvenGuards"]),
+      ]);
+      expect(unguarded.stdout).not.toBe(right);
+      expect(guarded.stderr).toContain("internal AOT error: memory safety check failed");
+      expect(guarded.stderr).toContain(stop);
+      expect(guarded.stdout).not.toMatch(outputOfProgram);
+      expect(guarded.exitCode).not.toBe(0);
+      expect(sound).toMatchObject({ stdout: right, exitCode: 0 });
+    },
+    120_000,
+  );
+
+  test("stops a read of a buffer that a callee has transferred", async () => {
+    const [, source] = movedInTurns.find(([name]) => name.includes("hands away"))!;
+    const { stdout, stderr, exitCode } = await buildAndRun(source, [asInFront, harden]);
+    expect(stderr).toContain("an access does not go to the current storage of its array");
+    expect(stdout).not.toMatch(outputOfProgram);
+    expect(exitCode).not.toBe(0);
+  }, 120_000);
+
+  test("proves nearly every guard of a counted loop", async () => {
+    using folder = tempDir("aot-harden", {
+      "program.ts": `${hidden}function hash(view: Int32Array) {
+  let hash = 0;
+  for (let i = 0; i < view.length; i++) hash = (hash * 3 + view[i]!) | 0;
+  return hash;
+}
+for (let i = 0; i < 3; i++) console.log(hash(new Int32Array(Number(hide(9)))));`,
+    });
+    const said = await build(String(folder), [harden, "--explain=statistics"]);
+    const count = (name: string) => Number(said.match(new RegExp(`^${name} (\\d+)$`, "m"))![1]);
+    expect(count("MemoryGuardsProven")).toBeGreaterThan(4 * count("MemoryGuardsKept"));
+  }, 120_000);
+
+  test("reads all of a view that tracks a resizable or growable buffer", async () => {
+    const source = `function sum(view: Int32Array) {
+  let total = 0;
+  for (let i = 0; i < view.length; i++) total += view[i]!;
+  return total;
+}
+const resizable = new ArrayBuffer(16, { maxByteLength: 256 });
+const growable = new SharedArrayBuffer(16, { maxByteLength: 256 });
+const views = [new Int32Array(resizable, 8), new Int32Array(growable, 8)];
+resizable.resize(128);
+growable.grow(128);
+for (const view of views) console.log(sum(view.fill(1)));`;
+    expect(await buildAndRun(source, [harden, "--aot-check=ProvenGuards"])).toMatchObject({
+      stdout: "30\n30\n",
+      exitCode: 0,
+    });
+  }, 120_000);
+});
+
 describe.concurrent("--aot-harden=proof-checks", () => {
   test("stops the program at a proof that is false", async () => {
     using folder = tempDir("aot-harden", { "program.ts": program });
@@ -933,7 +1086,7 @@ describe.concurrent("compile.aotHarden", () => {
       using folder = tempDir("aot-harden", { "program.ts": program });
       const { stdout } = await buildByCall(String(folder), `aotHarden: ${value}`);
       expect(stdout).toContain(
-        `Invalid value for compile.aotHarden: "${name}". Must be a list of these names: proof-checks, bounds-checks`,
+        `Invalid value for compile.aotHarden: "${name}". Must be a list of these names: memory-safety, proof-checks, bounds-checks`,
       );
     },
     120_000,
@@ -1021,7 +1174,7 @@ test.concurrent(
     using folder = tempDir("aot-harden", { "program.ts": program });
     const { stderr, exitCode } = await spawned(commandLine(["--aot-harden=nonsense"]), String(folder));
     expect(stderr).toContain(
-      `Invalid value for --aot-harden: "nonsense". Must be a list of these names: proof-checks, bounds-checks`,
+      `Invalid value for --aot-harden: "nonsense". Must be a list of these names: memory-safety, proof-checks, bounds-checks`,
     );
     expect(exitCode).not.toBe(0);
   },

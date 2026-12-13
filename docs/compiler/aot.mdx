@@ -135,7 +135,9 @@ bun compile ./server.ts --aot-harden=proof-checks,bounds-checks
 | `proof-checks`  | Checks types again at every read, re-checks facts from earlier code, and keeps objects on the heap instead of the stack | Runs about 5 times slower       |
 | `bounds-checks` | Checks every index against the length where it's used                                                                   | Runs about 1.7 times slower     |
 
-Both are off by default, and neither changes what a correct program does. They don't catch every compiler bug.
+A third name, `memory-safety`, checks the type and the bounds where your code accesses an array, typed array, string or object property. The optimizer can't remove these checks. Only a small, independent prover can, when it shows that a check can't fail. CPU-bound programs typically run up to 20% slower, and tight numeric loops can run 2 to 3 times slower.
+
+All three are off by default, and none changes what a correct program does. They don't catch every compiler bug.
 
 When a check fails, the process prints `internal AOT error` with the location in your code and a crash report, then aborts. Your program can't catch it.
 

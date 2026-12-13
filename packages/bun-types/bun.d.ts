@@ -4231,6 +4231,8 @@ declare module "bun" {
      * With `aot`: add run-time checks, so that a bug in the compiler is harder to turn into a memory
      * bug. Each name costs speed, and none is on unless it is listed here.
      *
+     * - `"memory-safety"`: check the type and the bounds where code accesses an array, typed array,
+     *   string or object property, unless a second, independent prover shows that the check can't fail.
      * - `"proof-checks"`: check the type that the compiler has proven of a value again at each read,
      *   and check again what the compiler remembers from earlier code. Objects stay on the heap, not
      *   on the stack. The build also runs the compiler's own verifier.

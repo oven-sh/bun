@@ -1364,7 +1364,7 @@ interface CompileBuildOptions {
   obfuscate?: boolean; // With aot: strip function names and source locations, and write them to <outfile>.map (default: false)
   aotAllowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
   inspector?: boolean; // With aot: let a debugger attach to the executable (default: false)
-  aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "bounds-checks" (default: none)
+  aotHarden?: string | string[]; // With aot: add run-time checks, "memory-safety", "proof-checks" and "bounds-checks" (default: none)
   aotOrder?: string | string[]; // With aot: order file(s) to lay the executable out by, most important first
   aotRecordOrder?: boolean; // With aot: build an executable that writes an order file when it runs (default: false)
   trim?: boolean | TrimOptions; // Remove the Bun and Node.js APIs your code never calls (default: false)

@@ -64,10 +64,12 @@ const OTHER_COMPILE_KEYS: &[&str] = &[
 const EXPLAIN_ALLOWED: &str =
     "one of text, json, guards, guards-json, trim, allocations, forms, statistics";
 const LOCALES_ALLOWED: &str = "a list of locale tags, like en,de-AT";
-const HARDENING_ALLOWED: &str = "a list of these names: proof-checks, bounds-checks";
+const HARDENING_ALLOWED: &str = "a list of these names: memory-safety, proof-checks, bounds-checks";
 
 /// Each name that `--aot-harden` takes, and the words of the engine that it stands for. None is on by default.
 const HARDENING_NAMES: &[(&[u8], &[&[u8]])] = &[
+    // An access keeps its check unless a second prover, which knows nothing of what the optimizer has inferred, shows that the check cannot fail.
+    (b"memory-safety", &[b"testing=GuardMemoryAccesses"]),
     // What the compiler has proven of a value is tested where the value arrives. That nobody keeps a cell is a proof that no test can repeat: every cell stays in the heap.
     // Hoisted calls are repeated and compared, and results declared as fresh are checked. The build also verifies the output of each stage, which adds nothing to the program.
     (

@@ -154,8 +154,8 @@ describe.skipIf(isWindows || !systemCC)("in-tree N-API headers", () => {
   });
 });
 
-it.skipIf(isWindows || !systemCC)(
-  "napi_create_threadsafe_function() takes any size_t as the thread count",
+it.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "napi_create_threadsafe_function() takes any size_t but 0 as the thread count",
   async () => {
     using dir = tempDir("napi-thread-count", {
       "addon.c": `
@@ -170,6 +170,8 @@ it.skipIf(isWindows || !systemCC)(
         napi_value name;
         napi_create_string_utf8(env, "name", NAPI_AUTO_LENGTH, &name);
         setbuf(stdout, NULL);
+        printf("create %d\\n", napi_create_threadsafe_function(env, NULL, NULL, name, 0, 0, NULL, finalize, NULL,
+                                                              call_js, &functions[0]));
         for (int i = 0; i < 3; i++) {
           printf("create %d", napi_create_threadsafe_function(env, NULL, NULL, name, 0, counts[i], NULL, finalize,
                                                               NULL, call_js, &functions[i]));
@@ -196,6 +198,7 @@ it.skipIf(isWindows || !systemCC)(
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
       stdout: [
+        "create 1",
         "create 0 acquire 0 release 0 abort 0",
         "create 0 acquire 0 release 0 abort 0",
         // napi_generic_failure. Node wraps the count around to 0.

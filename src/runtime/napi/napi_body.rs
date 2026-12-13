@@ -3179,6 +3179,9 @@ unsafe extern "C" fn napi_create_threadsafe_function(
     let result = get_out!(env, result_);
     let func = func_.get();
 
+    if initial_thread_count == 0 {
+        return env.invalid_arg();
+    }
     if call_js_cb.is_none()
         && (func.is_empty_or_undefined_or_null()
             || (!func.is_callable() && !func.is_async_context_frame()))

@@ -5363,6 +5363,8 @@ impl VirtualMachine {
             return;
         }
 
+        crate::node_module_module::forget_require_extensions(self);
+
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);

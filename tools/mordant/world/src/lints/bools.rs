@@ -76,7 +76,7 @@ impl Cx<'_> {
     }
 
     /// Whether it is a `bool` in a type or a signature that the workspace can change, and not
-    /// what a function converts to an enum or is named after.
+    /// what a function converts to an enum.
     pub(super) fn is_flag(&self, slot: Slot, facts: &Facts) -> bool {
         if let Slot::ReturnItem(def, _) = slot {
             return !facts.is_dictated && self.world.def(def).kind != DefKind::Closure;
@@ -99,8 +99,7 @@ impl Cx<'_> {
             made.is_some() && func.inputs.iter().all(|&it| is_bool(it))
                 || facts.uses.iter().any(picks_it) && !facts.sources.iter().any(is_literal)
         };
-        let is_setter = self.world.name(slot.owner()) == self.world.str(facts.name);
-        if is_setter || self.world.func(slot.owner()).is_some_and(converts) {
+        if self.world.func(slot.owner()).is_some_and(converts) {
             return false;
         }
         matches!(slot, Slot::Field(_) | Slot::Param(..))

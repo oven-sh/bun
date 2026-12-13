@@ -134,6 +134,7 @@
 "enum_collapsed_to_bool:src/format/css/misc.rs" = 3
 "enum_collapsed_to_bool:src/format/css/printer.rs" = 1
 "enum_collapsed_to_bool:src/format/handlebars/printer.rs" = 1
+"enum_collapsed_to_bool:src/format/ir/builders.rs" = 1
 "enum_collapsed_to_bool:src/format/js/settled/emit/follow.rs" = 1
 "enum_collapsed_to_bool:src/format/js/settled/emit/mod.rs" = 1
 "enum_collapsed_to_bool:src/format/js/settled/parser/mod.rs" = 3

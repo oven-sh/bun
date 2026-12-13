@@ -89,12 +89,12 @@ extern "C" fn callback(tabs: bool) -> usize {
     usize::from(tabs)
 }
 
-// Fine: callers also say yes and no without an `Indent`.
+// Flagged: the callers that pass a literal can name the variant.
 fn fill(with_tabs: bool) -> bool {
     with_tabs
 }
 
-// Fine: a setter.
+// Flagged: a setter can take the enum.
 fn tabs(tabs: bool) -> bool {
     tabs
 }

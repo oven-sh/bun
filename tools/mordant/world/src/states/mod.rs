@@ -44,7 +44,7 @@ fn writes_through_raw(world: &World, body: &Body) -> bool {
 /// `cells` are types like `Cell`. `columns` store the fields of their first type argument apart.
 fn analyse(world: &World, cells: &Patterns, columns: &Patterns) -> FastMap<Node, Table> {
     let shapes = Shapes::new(world, cells);
-    let calls = world.calls();
+    let calls = world.may_call();
     let through_raw =
         world.each_body(|func, body| writes_through_raw(world, body).then_some(func.def));
     let through_raw: FastSet<Def> = through_raw.into_iter().flatten().collect();

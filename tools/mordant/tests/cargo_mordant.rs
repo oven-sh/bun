@@ -5,6 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use mordant_world::calls::{Edge, Instance};
+use mordant_world::ir::{Def, Term};
+use mordant_world::reentry::Reentry;
+use mordant_world::{Config, Patterns, World};
+
 const CARGO_MORDANT: &str = env!("CARGO_BIN_EXE_cargo-mordant");
 
 const MAIN: &str = "fn fallible() -> Result<u32, u32> {\n    Err(1)\n}\n\n\
@@ -2241,6 +2246,29 @@ fn the_entries_of_a_workspace_lint_that_is_off_are_not_stale() {
 }
 
 #[test]
+fn an_allow_does_not_let_another_bool_lint_hold_on_one_target_alone() {
+    let main = "#[derive(PartialEq)]\nenum Role {\n    Port,\n    Starboard,\n}\n\
+                #[allow(unknown_lints, enum_collapsed_to_bool, bool_named_like_variant)]\n\
+                fn side(is_port: bool) -> bool {\n    #[cfg(windows)]\n    \
+                println!(\"{}\", if is_port { \"port\" } else { \"starboard\" });\n    is_port\n}\n\
+                fn main() {\n    let roles = [Role::Port, Role::Starboard];\n    \
+                side(roles[0] == Role::Port);\n}\n";
+    let toml = "[mordant]\nopposite-names = [\"(port)/(starboard)\"]\n";
+    let files = [("src/main.rs", main), ("mordant.toml", toml)];
+    let root = workspace("world_allow_other_lint", &files);
+    let windows = ["--target", "x86_64-pc-windows-msvc"];
+    let alone = [&LINUX[..1], &windows].concat();
+    let out = stderr(&cargo_mordant_with(&root, &alone, &[]));
+    assert!(out.contains("stands for one of two things"), "{out}");
+    let out = stderr(&cargo_mordant_with(
+        &root,
+        &[&LINUX[..], &windows].concat(),
+        &[],
+    ));
+    assert!(!out.contains("`is_port`"), "{out}");
+}
+
+#[test]
 fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
     let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
                 fn side(is_server: bool) -> &'static str {\n    \
@@ -2250,4 +2278,197 @@ fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
     let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
     let out = stderr(&cargo_mordant_with(&root, &both, &[]));
     assert!(out.contains("stands for one of two things"), "{out}");
+}
+
+/// The world of `main` on Linux, as the keys in `config` describe it.
+fn world_of(name: &str, main: &str, config: &str) -> (World, Config) {
+    let toml = format!("[mordant]\n{}", config.replace("[[", "[[mordant."));
+    let root = workspace(name, &[("src/main.rs", main), ("mordant.toml", &toml)]);
+    stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    let files = fs::read_dir(root.join("target/mordant/world")).expect("list the records");
+    let units = (files.flatten().map(|it| it.path()))
+        .filter(|it| it.extension().is_some_and(|it| it == "facts"))
+        .map(|it| fs::read(it).expect("read a record"));
+    let mut world = (World::load(units.collect(), |_| false).next()).expect("one target");
+    let config: Config = toml::from_str(config).expect("the keys of the workspace lints");
+    world.foreign = config.foreign();
+    (world, config)
+}
+
+const CALLS: &str = include_str!("fixtures/calls.rs");
+
+const CALLS_CONFIG: &str = r#"
+reentry-points = ["run_script", "!barrier"]
+foreign-callback-runners = "each_now"
+
+[[foreign-calls]]
+from = "close_socket"
+to = ["on_close"]
+"#;
+
+#[test]
+fn the_call_graph_gets_to_a_reentry_point_from_yes_and_not_from_no() {
+    let (world, config) = world_of("calls_reentry", CALLS, CALLS_CONFIG);
+    let reentry = Reentry::new(&world, &config.reentry_points);
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for func in world.funcs() {
+        let name = world.name(func.def);
+        if name.starts_with("yes_") || name.starts_with("no_") {
+            checked += 1;
+            let body = world.body(func.def).expect("a body");
+            let mut blocks = 0..body.blocks.len() as u32;
+            let answers = [
+                reentry.from(func.def),
+                blocks.any(|it| reentry.at(&world, func.def, it)),
+            ];
+            if answers != [name.starts_with("yes_"); 2] {
+                wrong.push((name, answers, reentry.show_way(&world, func.def)));
+            }
+        }
+    }
+    assert_eq!(wrong, []);
+    let declared = CALLS.matches("fn yes_").count() + CALLS.matches("fn no_").count();
+    assert_eq!(checked, declared);
+    let way = reentry.show_way(&world, world.find("demo::yes_two_calls")[0]);
+    assert_eq!(
+        way,
+        "`demo::yes_two_calls` → `demo::yes_direct` → `demo::run_script`"
+    );
+}
+
+#[test]
+fn the_call_graph_needs_the_foreign_keys_to_see_through_foreign_code() {
+    let (world, config) = world_of("calls_no_keys", CALLS, "reentry-points = \"run_script\"");
+    let reentry = Reentry::new(&world, &config.reentry_points);
+    let gets_there = |name| reentry.from(world.find(name)[0]);
+    assert!(!gets_there("demo::yes_foreign_runner"));
+    assert!(!gets_there("demo::yes_foreign_call"));
+    assert!(gets_there("demo::no_barrier"));
+}
+
+#[test]
+fn the_call_graph_knows_what_is_handed_over_and_what_fields_hold() {
+    let (world, _) = world_of("calls_given", CALLS, CALLS_CONFIG);
+    let calls = world.calls();
+    let names = |all: &[Instance]| {
+        let mut names: Vec<_> = (all.iter().map(|&it| world.name(calls.def_of(it)))).collect();
+        names.sort_unstable();
+        names
+    };
+    let given = calls.given_to(world.find("demo::each_later")[0]);
+    assert_eq!(names(given), ["from_drop", "script_callback"]);
+    let held: Vec<_> = (calls.in_fields())
+        .map(|(field, held)| (world.field_path(field), names(held)))
+        .filter(|it| it.0.contains("Hook"))
+        .collect();
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.contains(&("demo::ScriptHook::run".into(), vec!["run_script"])));
+    assert!(held.contains(&("demo::QuietHook::run".into(), vec!["quiet"])));
+    let cycles = calls.cycles(|_| true);
+    assert!(cycles.iter().any(|it| names(it) == ["even", "odd"]));
+}
+
+#[test]
+fn the_call_graph_answers_for_a_function_a_block_and_a_type() {
+    let (world, config) = world_of("calls_answers", CALLS, CALLS_CONFIG);
+    let (calls, def) = (world.calls(), |path| world.find(path)[0]);
+    let names = |all: &[(Def, Edge)]| -> Vec<_> { all.iter().map(|it| world.path(it.0)).collect() };
+    let script = "<demo::Script as demo::Job>::go";
+    assert_eq!(names(calls.callees(def(script))), ["demo::run_script"]);
+    assert_eq!(names(&calls.entered(def(script), 0)), ["demo::run_script"]);
+    let body = world.body(def("demo::generic")).expect("a body");
+    let Term::Call { callee, .. } = &body.block(0).term else {
+        panic!("{}", world.show_body(&body));
+    };
+    assert!(names(&world.targets(callee)).contains(&script));
+    assert!(calls.calls_indirectly(def("demo::yes_field")));
+    assert!(!calls.calls_indirectly(def("demo::yes_direct")));
+
+    let goal = def("demo::run_script");
+    let next = calls.reaching([goal], |_, _, _| true);
+    assert_eq!(next[&def("demo::yes_two_calls")], def("demo::yes_direct"));
+    assert!(!next.contains_key(&def("demo::no_call")));
+    let way = (calls.reach([goal], |_| true)).way_at(&world, def("demo::yes_two_calls"), 0);
+    assert_eq!(way, Some(vec![def("demo::yes_direct"), goal]));
+
+    let reentry = Reentry::new(&world, &config.reentry_points);
+    let at_a_block = |path| {
+        let blocks = world.body(def(path)).expect("a body").blocks.len() as u32;
+        (0..blocks).any(|it| reentry.at(&world, def(path), it))
+    };
+    assert!(!at_a_block("demo::barrier"));
+    for path in ["demo::check", "demo::forever"] {
+        assert!(at_a_block(path) && !reentry.from(def(path)), "{path}");
+    }
+    let in_drop =
+        |path| reentry.in_drop(&world, world.body(def(path)).expect("a body").locals[1].ty);
+    assert!(in_drop("demo::yes_drop_of_a_field"));
+    assert!(!in_drop("demo::no_manually_drop"));
+}
+
+#[test]
+fn patterns_find_what_they_match() {
+    let (world, _) = world_of("calls_patterns", CALLS, "");
+    for (pattern, one_of_them) in [
+        ("run_script", "demo::run_script"),
+        ("demo::run_script", "demo::run_script"),
+        ("yes_*", "demo::yes_direct"),
+        ("yes_*_calls", "demo::yes_two_calls"),
+        ("*_callback", "demo::script_callback"),
+        ("*", "demo::odd"),
+        ("Job::*", "<demo::Script as demo::Job>::go"),
+        ("Job::go", "<demo::Quiet as demo::Job>::go"),
+        ("Script::go", "<demo::Script as demo::Job>::go"),
+        ("demo::Script::g*", "<demo::Script as demo::Job>::go"),
+        ("demo::inner::**", "demo::inner::deep::leaf"),
+        ("demo::inn**", "demo::inner::deep::leaf"),
+        ("demo::Script::**", "<demo::Script as demo::Job>::go"),
+        ("**", "demo::odd"),
+        ("std::mem::drop", "core::mem::drop"),
+        ("std::mem::**", "core::mem::drop"),
+        (
+            "a_name_longer_than_a_key_2",
+            "demo::a_name_longer_than_a_key_2",
+        ),
+    ] {
+        let patterns = Patterns::new(&[pattern]);
+        let found = patterns.find(&world);
+        for def in world.defs() {
+            let path = world.path(def);
+            assert_eq!(
+                found.contains(&def),
+                patterns.matches(path),
+                "{pattern} {path}"
+            );
+        }
+        let has_it = found.iter().any(|&it| world.path(it) == one_of_them);
+        assert!(has_it, "{pattern} {one_of_them}");
+    }
+    let patterns = Patterns::new(&["!odd", "even"]);
+    let paths =
+        |it: &Patterns| -> Vec<_> { (it.find(&world).iter().map(|&it| world.path(it))).collect() };
+    assert_eq!(paths(&patterns), ["demo::even"]);
+    assert_eq!(paths(&patterns.negated()), ["demo::odd"]);
+    assert!(patterns.negated().negated().is_empty());
+}
+
+#[test]
+fn a_pattern_of_another_type_is_refused_with_what_is_expected() {
+    let error = toml::from_str::<Config>("cell-types = 5").expect_err("a number");
+    let error = error.to_string();
+    assert!(error.contains("a string or a list of strings"), "{error}");
+}
+
+#[test]
+fn a_helper_that_borrows_a_large_constant_is_still_seen_through() {
+    let main = "const TABLE: [u8; 100] = [1; 100];\n\
+                struct Door {\n    is_open: bool,\n    is_closed: bool,\n}\n\
+                fn set(door: &mut Door, to: bool) {\n    std::hint::black_box(&TABLE);\n    \
+                door.is_open = to;\n    door.is_closed = !to;\n}\n\
+                fn main() {\n    let mut door = Door { is_open: true, is_closed: false };\n    \
+                set(&mut door, false);\n    if door.is_open || door.is_closed {\n        \
+                set(&mut door, true);\n    }\n}\n";
+    let (world, _) = world_of("promoted_table", main, "");
+    let body = world.body(world.find("demo::set")[0]).expect("a body");
+    assert!(body.promoted.is_empty());
 }
